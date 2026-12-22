@@ -63,7 +63,8 @@ use fleet_store::WriteCmd;
 use futures::StreamExt as _;
 
 use super::Inner;
-use super::attach::inside_any;
+use super::attach::inside_any_async;
+use super::identity::{ResolvedPath, same_resolved_slot, with_blocking_probe_scope};
 use super::index::Attachment;
 use super::snapshot::Fingerprint;
 use super::status::{WatchTarget, WatchUrgency};
@@ -71,7 +72,7 @@ use super::status::{WatchTarget, WatchUrgency};
 /// How long the filesystem checks of one checkout may take. A checkout on a
 /// dead mount (or anywhere else a `stat` can block) costs its own slot, not
 /// the batch.
-const CHECK_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const CHECK_DEADLINE: Duration = Duration::from_secs(5);
 /// Checkouts checked at once.
 const CHECK_CONCURRENCY: usize = 16;
 /// Worktrees resolved (`rev-parse`) at once; the git runner's own budget
@@ -96,7 +97,8 @@ where
     let mut tasks = Vec::with_capacity(items.len());
     for (key, item) in items {
         tasks.push(async move {
-            let run = tokio::task::spawn_blocking(move || check(item));
+            let run =
+                tokio::task::spawn_blocking(move || with_blocking_probe_scope(|| check(item)));
             let out = tokio::time::timeout(deadline, run)
                 .await
                 .ok()
@@ -185,22 +187,12 @@ pub(super) enum Scope {
     /// The owned worktrees of a project (its mirror watcher).
     Project(ProjectId),
     /// The attached worktrees of a user repository (by common dir).
-    Repo {
-        common: PathBuf,
-        #[cfg(windows)]
-        key: super::identity::DirKey,
-    },
+    Repo(ResolvedPath),
 }
 
 impl Scope {
-    pub(super) fn repo(common: PathBuf) -> Self {
-        #[cfg(windows)]
-        let key = super::identity::DirKey::from_path(&common);
-        Self::Repo {
-            common,
-            #[cfg(windows)]
-            key,
-        }
+    pub(super) fn repo_resolved(resolved: ResolvedPath) -> Self {
+        Self::Repo(resolved)
     }
 }
 
@@ -210,7 +202,7 @@ impl PartialEq for Scope {
         match (self, other) {
             (Self::All, Self::All) => true,
             (Self::Project(a), Self::Project(b)) => a == b,
-            (Self::Repo { key: a, .. }, Self::Repo { key: b, .. }) => a == b,
+            (Self::Repo(a), Self::Repo(b)) => a.dir_key() == b.dir_key(),
             _ => false,
         }
     }
@@ -228,27 +220,30 @@ impl std::hash::Hash for Scope {
                 1_u8.hash(state);
                 project.hash(state);
             }
-            Self::Repo { key, .. } => {
+            Self::Repo(resolved) => {
                 2_u8.hash(state);
-                key.hash(state);
+                resolved.dir_key().hash(state);
             }
         }
     }
 }
 
 impl Scope {
-    /// Whether the worktree is one this scope covers.
+    /// Whether the worktree is one this scope covers (pure in-memory).
     pub(super) fn contains(&self, e: &super::index::Entry) -> bool {
         match self {
             Self::All => true,
             Self::Project(p) => e.row.project_id == *p && !e.row.origin.is_attached(),
             #[cfg(windows)]
-            Self::Repo { key, .. } => e
+            Self::Repo(resolved) => e
                 .attachment
                 .as_ref()
-                .is_some_and(|a| super::identity::DirKey::from_path(&a.common) == *key),
+                .is_some_and(|a| same_resolved_slot(&a.common_resolved, resolved)),
             #[cfg(not(windows))]
-            Self::Repo { common } => e.attachment.as_ref().is_some_and(|a| a.common == *common),
+            Self::Repo(resolved) => e
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.common == resolved.as_path()),
         }
     }
 }
@@ -406,14 +401,36 @@ impl Inner {
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
         let canonical = tokio::fs::canonicalize(path).await.ok();
-        if !canonical
-            .as_deref()
-            .is_some_and(|real| super::path_eq(real, path))
-        {
+        let is_canonical = match canonical.as_deref() {
+            Some(real) => {
+                #[cfg(windows)]
+                {
+                    let exact_ok = super::identity::ExactNormPath::from_path(real)
+                        == super::identity::ExactNormPath::from_path(path);
+                    if exact_ok {
+                        let (r_real, r_path) = tokio::join!(
+                            ResolvedPath::resolve_async(real),
+                            ResolvedPath::resolve_async(path),
+                        );
+                        matches!(r_real.probe(), super::identity::DirProbe::Live { .. })
+                            && super::identity::compare_dir_probes(&r_real, &r_path)
+                                == super::identity::DirMatch::Same
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    real == path
+                }
+            }
+            None => false,
+        };
+        if !is_canonical {
             return Err(Refusal::NotCanonical(path.to_owned()));
         }
         for inside in [path, probe.common_dir.as_path()] {
-            if inside_any(inside, &vetter.fleet_dirs) {
+            if inside_any_async(inside, &vetter.fleet_dirs).await {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
             }
         }
@@ -429,10 +446,8 @@ impl Inner {
         {
             return Err(Refusal::ForeignRepository(vetter.project.slug.to_string()));
         }
-        Ok(Attachment {
-            common: probe.common_dir.clone(),
-            admin: probe.admin_name(),
-        })
+        let common_resolved = ResolvedPath::resolve_async(&probe.common_dir).await;
+        Ok(Attachment::new(common_resolved, probe.admin_name()))
     }
 
     /// Takes over a vetted location: claims it (no other row may hold it) and
@@ -445,8 +460,9 @@ impl Inner {
             path.map(|path| {
                 let claim = st.claim_attachment(id, new.clone());
                 if claim.as_ref().is_ok_and(|old| {
-                    old.as_ref()
-                        .is_none_or(|old| !super::same_dir_key(&old.common, &new.common))
+                    old.as_ref().is_none_or(|old| {
+                        !same_resolved_slot(&old.common_resolved, &new.common_resolved)
+                    })
                 }) && let Some(entry) = st.get_mut(id)
                 {
                     // A cache key is meaningful only inside its repository.
@@ -537,6 +553,17 @@ impl Inner {
         self.resolve_rows(found.moved).await;
     }
 
+    async fn refresh_scope_identity(&self, scope: &Scope) -> Scope {
+        match scope {
+            Scope::Repo(resolved) => {
+                let fresh = ResolvedPath::resolve_async(resolved.as_path()).await;
+                self.state.write().reconcile_attached_common(&fresh);
+                Scope::Repo(fresh)
+            }
+            Scope::All | Scope::Project(_) => scope.clone(),
+        }
+    }
+
     /// Once every watcher is up: reads the fingerprint of every worktree
     /// whose status was adopted (or scanned) before that point, and queues a
     /// scan for each one that moved. Together with the watchers this leaves no
@@ -551,24 +578,33 @@ impl Inner {
         type Adopted = (PathBuf, PathBuf, Fingerprint);
         let targets: Vec<((WorktreeId, PathBuf), Adopted)> = {
             let st = self.state.read();
-            st.iter()
-                .filter(|e| matches!(e.row.state, WorktreeState::Ready))
-                .filter(|e| !held.contains(&e.row.id))
-                .filter(|e| scope.contains(e))
-                .filter_map(|e| {
-                    let admin_dir = if e.row.origin.is_attached() {
-                        let a = e.attachment.as_ref()?;
-                        attach::admin_dir(&a.common, &a.admin)
-                    } else {
-                        let mirror = self.deps.paths.mirror(e.row.project_id);
-                        worktree::admin_dir(&mirror, e.admin.as_ref()?)
-                    };
-                    Some((
-                        (e.row.id, e.row.path.clone()),
-                        (admin_dir, e.row.path.clone(), e.fingerprint?),
-                    ))
-                })
-                .collect()
+            let collect_entry = |e: &super::index::Entry| {
+                if !matches!(e.row.state, WorktreeState::Ready) || held.contains(&e.row.id) {
+                    return None;
+                }
+                let admin_dir = if e.row.origin.is_attached() {
+                    let a = e.attachment.as_ref()?;
+                    attach::admin_dir(&a.common, &a.admin)
+                } else {
+                    let mirror = self.deps.paths.mirror(e.row.project_id);
+                    worktree::admin_dir(&mirror, e.admin.as_ref()?)
+                };
+                Some((
+                    (e.row.id, e.row.path.clone()),
+                    (admin_dir, e.row.path.clone(), e.fingerprint?),
+                ))
+            };
+            if let Scope::Repo(resolved) = scope {
+                st.attached_in_resolved(resolved)
+                    .into_iter()
+                    .filter_map(|id| collect_entry(st.get(id)?))
+                    .collect()
+            } else {
+                st.iter()
+                    .filter(|e| scope.contains(e))
+                    .filter_map(collect_entry)
+                    .collect()
+            }
         };
         for ((id, path), changed) in check_each(targets, fingerprint_moved, CHECK_DEADLINE).await {
             if changed == Some(true) {
@@ -582,6 +618,7 @@ impl Inner {
     /// ref moves, then checks worktree fingerprints through [`Self::catch_up`].
     /// The periodic unproven-stream sweep remains metadata-only.
     pub(super) async fn catch_up_late(self: &Arc<Self>, scope: Scope) {
+        let scope = self.refresh_scope_identity(&scope).await;
         match &scope {
             // Boot's `All` pass reads tracking itself.
             Scope::All => {}
@@ -589,8 +626,8 @@ impl Inner {
                 self.refresh_tracking(*project, &self.deps.paths.mirror(*project), true)
                     .await;
             }
-            Scope::Repo { common, .. } => {
-                self.refresh_user_tracking(common, true).await;
+            Scope::Repo(resolved) => {
+                self.refresh_user_tracking(resolved.as_path(), true).await;
             }
         }
         self.catch_up(scope).await;
@@ -606,14 +643,25 @@ impl Inner {
             return;
         };
         loop {
-            self.recheck_adopted(&HashSet::new(), &scope).await;
+            let active = self.refresh_scope_identity(&scope).await;
+            self.recheck_adopted(&HashSet::new(), &active).await;
             let unverified: Vec<(WorktreeId, PathBuf)> = {
                 let st = self.state.read();
-                st.iter()
-                    .filter(|e| matches!(e.row.state, WorktreeState::Ready))
-                    .filter(|e| e.fingerprint.is_none() && scope.contains(e))
-                    .map(|e| (e.row.id, e.row.path.clone()))
-                    .collect()
+                let ready_unverified = |e: &super::index::Entry| {
+                    (matches!(e.row.state, WorktreeState::Ready) && e.fingerprint.is_none())
+                        .then(|| (e.row.id, e.row.path.clone()))
+                };
+                if let Scope::Repo(resolved) = &active {
+                    st.attached_in_resolved(resolved)
+                        .into_iter()
+                        .filter_map(|id| ready_unverified(st.get(id)?))
+                        .collect()
+                } else {
+                    st.iter()
+                        .filter(|e| active.contains(e))
+                        .filter_map(ready_unverified)
+                        .collect()
+                }
             };
             for (id, path) in unverified {
                 self.scheduler.mark_dirty(id, path, Priority::Background);
@@ -800,10 +848,8 @@ mod tests {
             format!("gitdir: {}\n", common.join("worktrees/feat").display()),
         )
         .unwrap();
-        let record = |admin: &str| Attachment {
-            common: common.clone(),
-            admin: admin.into(),
-        };
+        let record =
+            |admin: &str| Attachment::new(ResolvedPath::from_unprobed(&common), admin.into());
         assert_eq!(stale((checkout.clone(), record("feat"))), None);
         assert_eq!(
             stale((checkout.clone(), record("pruned-and-re-added"))),
@@ -823,81 +869,72 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn vet_accepts_case_and_verbatim_variants_and_rejects_foreign_repo() {
-        use fleet_core::model::{Project, ProjectSource, ProjectState, WorktreeReuse};
-        use fleet_core::{ProjectId, Slug, Timestamp};
-
-        use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+        use super::super::windows_tests::{
+            open_test_kernel, test_project, toggle_ascii_case, verbatim_form,
+        };
 
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("fleet-home");
         let kernel = open_test_kernel(&home).await;
         let inner = &kernel.worktrees.inner;
 
-        let repo_root = tmp.path().join("user-repo");
-        let common = repo_root.join(".git");
-        let checkout = tmp.path().join("user-checkout");
-        let admin_dir = common.join("worktrees").join("feat");
+        let (repo_root, checkout) = (
+            tmp.path().join("user-repo"),
+            tmp.path().join("user-checkout"),
+        );
+        let (common, admin_dir) = (
+            repo_root.join(".git"),
+            repo_root.join(".git/worktrees/feat"),
+        );
         std::fs::create_dir_all(&admin_dir).unwrap();
         std::fs::create_dir_all(&checkout).unwrap();
 
-        let canonical_checkout = std::fs::canonicalize(&checkout).unwrap();
-        let canonical_common = std::fs::canonicalize(&common).unwrap();
-        let canonical_admin = std::fs::canonicalize(&admin_dir).unwrap();
-
+        let (c_co, c_common, c_admin) = (
+            std::fs::canonicalize(&checkout).unwrap(),
+            std::fs::canonicalize(&common).unwrap(),
+            std::fs::canonicalize(&admin_dir).unwrap(),
+        );
         let vetter = Vetter {
-            project: Project {
-                id: ProjectId::new(),
-                slug: Slug::parse("demo").unwrap(),
-                name: "Demo".into(),
-                source: ProjectSource::Local { path: repo_root },
-                default_branch: "main".into(),
-                mirror_path: home.join("mirrors/demo.git"),
-                local_repo: None,
-                state: ProjectState::Ready,
-                created_at: Timestamp(1),
-                rank: None,
-                reuse: WorktreeReuse::default(),
-            },
+            project: test_project("demo", repo_root, home.join("mirrors/demo.git"), None),
             local_common: None,
             fleet_dirs: vec![std::fs::canonicalize(&home).unwrap()],
         };
         let probe = Probe {
-            toplevel: canonical_checkout.clone(),
-            git_dir: canonical_admin,
-            common_dir: canonical_common.clone(),
+            toplevel: c_co.clone(),
+            git_dir: c_admin,
+            common_dir: c_common.clone(),
         };
-        let old = Attachment {
-            common: toggle_ascii_case(&canonical_common),
-            admin: "feat".into(),
-        };
-
-        let alt_checkout = toggle_ascii_case(&canonical_checkout);
-        let vetted = inner
-            .vet(&vetter, &alt_checkout, &probe, Some(&old))
-            .await
-            .expect("case and verbatim mismatch should still pass vet");
+        let old = Attachment::new(
+            ResolvedPath::resolve_async(toggle_ascii_case(&c_common)).await,
+            "feat".into(),
+        );
+        let v_co = verbatim_form(&c_co);
+        let vetted = inner.vet(&vetter, &v_co, &probe, Some(&old)).await.unwrap();
         assert_eq!(vetted.admin.as_str(), "feat");
-        assert!(super::super::path_eq(&vetted.common, &canonical_common));
+        assert!(super::super::path_eq(&vetted.common, &c_common));
+        assert!(matches!(
+            inner
+                .vet(&vetter, &toggle_ascii_case(&c_co), &probe, Some(&old))
+                .await,
+            Err(Refusal::NotCanonical(_))
+        ));
 
-        let foreign_probe = Probe {
+        let foreign = Probe {
             common_dir: verbatim_form(&tmp.path().join("other-repo/.git")),
             ..probe.clone()
         };
         assert!(matches!(
-            inner
-                .vet(&vetter, &alt_checkout, &foreign_probe, Some(&old))
-                .await,
+            inner.vet(&vetter, &v_co, &foreign, Some(&old)).await,
             Err(Refusal::ForeignRepository(_))
         ));
 
-        let inside_home = home.join("inside-wt");
-        std::fs::create_dir_all(&inside_home).unwrap();
-        let inside_alt = toggle_ascii_case(&std::fs::canonicalize(&inside_home).unwrap());
+        let inside = home.join("inside-wt");
+        std::fs::create_dir_all(&inside).unwrap();
+        let inside_c = std::fs::canonicalize(&inside).unwrap();
         assert!(matches!(
-            inner.vet(&vetter, &inside_alt, &probe, Some(&old)).await,
+            inner.vet(&vetter, &inside_c, &probe, Some(&old)).await,
             Err(Refusal::InsideFleetDirs(_))
         ));
-
         kernel.shutdown().await;
     }
 }

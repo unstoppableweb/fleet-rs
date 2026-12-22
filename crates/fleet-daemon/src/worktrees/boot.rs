@@ -13,8 +13,9 @@ use fleet_store::worktrees::GitAttachment;
 use fleet_store::{MAX_PAGE_LIMIT, Page, WriteCmd, kv, projects, worktrees};
 use futures::StreamExt as _;
 
+use super::identity::ResolvedPath;
 use super::index::{Attachment, Index, PathMap};
-use super::resume::Scope;
+use super::resume::{CHECK_DEADLINE, Scope};
 use super::snapshot::{self, Fingerprint, Saved, Snapshot};
 use super::status::{WatchKey, WatchTarget, WatchUrgency};
 use super::{BASE_RESOLUTION_CONCURRENCY, Inner};
@@ -144,7 +145,15 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             .any(|r| r.origin == WorktreeOrigin::Owned)
         {
             match worktree::list_admin_dirs(&project.mirror_path).await {
-                Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
+                Ok(list) => {
+                    let (names, paths): (Vec<_>, Vec<_>) = list.into_iter().unzip();
+                    let resolved = ResolvedPath::resolve_batch_async(paths, CHECK_DEADLINE).await;
+                    let mut map = PathMap::new();
+                    for (resolved, name) in resolved.into_iter().zip(names) {
+                        map.insert(&resolved, name);
+                    }
+                    map
+                }
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
                     PathMap::new()
@@ -153,18 +162,21 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         } else {
             PathMap::new()
         };
+        let attach_commons: Vec<PathBuf> = attachments.iter().map(|a| a.common.clone()).collect();
+        let attach_resolved =
+            ResolvedPath::resolve_batch_async(attach_commons, CHECK_DEADLINE).await;
         let mut git: HashMap<WorktreeId, Attachment> = attachments
             .into_iter()
-            .map(|a| {
+            .zip(attach_resolved)
+            .map(|(a, common_resolved)| {
                 (
                     a.id,
-                    Attachment {
-                        common: a.common,
-                        admin: CompactString::from(a.admin),
-                    },
+                    Attachment::new(common_resolved, CompactString::from(a.admin)),
                 )
             })
             .collect();
+        let row_paths: Vec<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
+        let row_resolved = ResolvedPath::resolve_batch_async(row_paths, CHECK_DEADLINE).await;
         let mut stale = Vec::new();
         let mut saved = snapshot
             .as_deref()
@@ -175,15 +187,16 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         } else {
             let items = rows
                 .iter()
-                .filter(|r| matches!(r.state, WorktreeState::Ready))
-                .filter_map(|r| {
+                .zip(&row_resolved)
+                .filter(|(r, _)| matches!(r.state, WorktreeState::Ready))
+                .filter_map(|(r, resolved)| {
                     // Where the worktree's git state lives: recorded for an
                     // attached one, found in the mirror for an owned one.
                     let admin_dir = if r.origin.is_attached() {
                         let a = git.get(&r.id)?;
                         attach::admin_dir(&a.common, &a.admin)
                     } else {
-                        worktree::admin_dir(&project.mirror_path, admins.get(&r.path)?)
+                        worktree::admin_dir(&project.mirror_path, admins.get(resolved)?)
                     };
                     Some((r.id, admin_dir, r.path.clone()))
                 })
@@ -195,7 +208,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         };
         {
             let mut st = inner.state.write();
-            for mut row in rows {
+            for (mut row, resolved_path) in rows.into_iter().zip(row_resolved) {
                 if let Some(group) = clear_orphaned_group_membership(&mut row, &st) {
                     tracing::warn!(
                         worktree = %row.id,
@@ -215,11 +228,11 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 let admin = if attached {
                     None
                 } else {
-                    admins.get(&row.path).cloned()
+                    admins.get(&resolved_path).cloned()
                 };
                 let id = row.id;
                 let ready = matches!(row.state, WorktreeState::Ready);
-                st.insert(row, admin);
+                st.insert_resolved(row, resolved_path, admin);
                 if attached && let Some(a) = git.remove(&id) {
                     st.set_attachment(id, a);
                 }
@@ -288,14 +301,19 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     }
     // Leftovers of projects and repositories that no longer exist, swept before
     // anything is served (a create accepted after readiness may be probing).
-    let wanted: Vec<WatchKey> = {
-        let st = inner.state.read();
-        loaded
-            .iter()
-            .map(|l| WatchKey::Project(l.project.id))
-            .chain(st.attached_commons().map(|c| WatchKey::repo(c.to_owned())))
-            .collect()
-    };
+    let attached_commons: Vec<PathBuf> = inner
+        .state
+        .read()
+        .attached_commons()
+        .map(PathBuf::from)
+        .collect();
+    let resolved_commons =
+        ResolvedPath::resolve_batch_async(attached_commons, CHECK_DEADLINE).await;
+    let wanted: Vec<WatchKey> = loaded
+        .iter()
+        .map(|l| WatchKey::Project(l.project.id))
+        .chain(resolved_commons.iter().map(WatchKey::repo_resolved))
+        .collect();
     inner.sweep_stale_control_dirs(&wanted).await;
     // Snapshot of stale rows is taken before readiness, so a create accepted
     // right after cannot be mistaken for an interrupted one.
@@ -311,7 +329,8 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     }
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
-            let admin = l.admins.get(&row.path).cloned();
+            let resolved = ResolvedPath::resolve_async(&row.path).await;
+            let admin = l.admins.get(&resolved).cloned();
             inner.recover_row(&l.project, row.id, admin).await;
         }
     }

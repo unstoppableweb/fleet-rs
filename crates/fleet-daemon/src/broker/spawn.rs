@@ -737,11 +737,11 @@ impl Inner {
             .filter(|w| !w.is_empty())
             .unwrap_or("inherit")
         {
-            "inherit" => parent.worktree_id.map_or_else(
-                || Place::Cwd(parent.cwd.clone(), self.parent_checkout(parent)),
-                Place::Worktree,
-            ),
-            "none" => Place::Cwd(parent.cwd.clone(), self.parent_checkout(parent)),
+            "inherit" => match parent.worktree_id {
+                Some(id) => Place::Worktree(id),
+                None => Place::Cwd(parent.cwd.clone(), self.parent_checkout(parent).await),
+            },
+            "none" => Place::Cwd(parent.cwd.clone(), self.parent_checkout(parent).await),
             "new" => {
                 if parent.project_id.is_none() {
                     return Err(ToolError::invalid(
@@ -1422,10 +1422,11 @@ impl Inner {
     /// directory, else the owned one at that path now. Never an attached
     /// worktree (a cwd hold only covers checkouts fleet owns), so a parent
     /// in the user's own checkout expects none.
-    fn parent_checkout(&self, parent: &fleet_core::model::Session) -> Option<WorktreeId> {
-        parent
-            .checkout
-            .or_else(|| self.worktrees.checkout_at(&parent.cwd))
+    async fn parent_checkout(&self, parent: &fleet_core::model::Session) -> Option<WorktreeId> {
+        match parent.checkout {
+            Some(id) => Some(id),
+            None => self.worktrees.checkout_at(&parent.cwd).await,
+        }
     }
 
     async fn launch_child(

@@ -33,8 +33,8 @@ impl BaseProbes {
     pub(super) fn get(&self, scope: &TrackingScope) -> Option<&Arc<BaseProbe>> {
         match scope {
             TrackingScope::Owned(project) => self.owned.get(project),
-            TrackingScope::Attached { common, .. } => {
-                self.attached.get(common).map(|(_, probe)| probe)
+            TrackingScope::Attached { resolved, .. } => {
+                self.attached.get(resolved).map(|(_, probe)| probe)
             }
         }
     }
@@ -44,9 +44,9 @@ impl BaseProbes {
             TrackingScope::Owned(project) => {
                 self.owned.insert(*project, probe);
             }
-            TrackingScope::Attached { common, .. } => {
-                let common = common.clone();
-                self.attached.insert(&common, (scope, probe));
+            TrackingScope::Attached { resolved, .. } => {
+                let resolved = resolved.clone();
+                self.attached.insert(&resolved, (scope, probe));
             }
         }
     }
@@ -56,8 +56,8 @@ impl BaseProbes {
             TrackingScope::Owned(project) => {
                 self.owned.remove(project);
             }
-            TrackingScope::Attached { common, .. } => {
-                self.attached.remove(common);
+            TrackingScope::Attached { resolved, .. } => {
+                self.attached.remove(resolved);
             }
         }
     }
@@ -374,7 +374,7 @@ impl Inner {
 fn has_probe_members(state: &super::index::Index, scope: &TrackingScope) -> bool {
     match scope {
         TrackingScope::Owned(project) => state.has_live_owned(*project),
-        TrackingScope::Attached { common, .. } => state.has_attached_in(common),
+        TrackingScope::Attached { resolved, .. } => state.has_attached_in(resolved),
     }
 }
 
@@ -429,7 +429,7 @@ async fn poll(inner: &Inner) {
 }
 
 fn resolve_attached_scope(common: &Path) -> TrackingScope {
-    TrackingScope::attached(common)
+    TrackingScope::attached_blocking(common)
 }
 
 fn due_probes(inner: &Inner) -> impl Stream<Item = (TrackingScope, Arc<BaseProbe>)> + Send + use<> {
@@ -489,8 +489,8 @@ where
                                             TrackingScope::Owned(project) => {
                                                 TrackingScope::Owned(project)
                                             }
-                                            TrackingScope::Attached { common, .. } => {
-                                                resolve_scope(&common)
+                                            TrackingScope::Attached { resolved, .. } => {
+                                                resolve_scope(resolved.as_path())
                                             }
                                         })
                                     },
@@ -507,13 +507,13 @@ where
                                 TrackingScope::Owned(project) => {
                                     Some((TrackingScope::Owned(project), probe))
                                 }
-                                TrackingScope::Attached { common, .. } => {
+                                TrackingScope::Attached { resolved, .. } => {
                                     let resolved = checks
                                         .run_with_deadline(
                                             &probe.repository,
                                             probe.device,
                                             limit,
-                                            move || resolve_scope(&common),
+                                            move || resolve_scope(resolved.as_path()),
                                         )
                                         .await?;
                                     Some((resolved, probe))
@@ -538,41 +538,34 @@ mod windows_tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo.git");
         std::fs::create_dir_all(&repo).unwrap();
-        let packed = repo.join("packed-refs");
+        let (packed, repl) = (repo.join("packed-refs"), repo.join("packed-refs.new"));
         std::fs::write(
             &packed,
             b"0000000000000000000000000000000000000000 refs/heads/main\n",
         )
         .unwrap();
-
-        let before = stamp(&packed).expect("initial ref stamp");
-        let (before_id, _, _) = before.identity;
-        assert!(before_id.is_some());
-
-        let checks = Arc::new(RefChecks::default());
-        let captured = RefFiles::capture(&checks, &repo, None, &[])
+        let before = stamp(&packed).unwrap();
+        assert!(before.identity.0.is_some());
+        let captured = RefFiles::capture(&Arc::new(RefChecks::default()), &repo, None, &[])
             .await
-            .expect("capture ref files");
-        assert!(captured.device.is_some_and(|serial| serial != 0));
+            .unwrap();
+        assert!(captured.device.is_some_and(|s| s != 0));
 
-        // Replace with a distinct file of identical length and equal mtime.
-        let replacement = repo.join("packed-refs.new");
         std::fs::write(
-            &replacement,
+            &repl,
             b"1111111111111111111111111111111111111111 refs/heads/main\n",
         )
         .unwrap();
         if let Some(mtime) = before.modified {
             std::fs::File::options()
                 .write(true)
-                .open(&replacement)
+                .open(&repl)
                 .unwrap()
                 .set_modified(mtime)
                 .unwrap();
         }
-        std::fs::rename(&replacement, &packed).unwrap();
-
-        let after = stamp(&packed).expect("replacement ref stamp");
+        std::fs::rename(&repl, &packed).unwrap();
+        let after = stamp(&packed).unwrap();
         assert_eq!(after.len, before.len);
         assert_ne!(after.identity.0, before.identity.0);
         assert_ne!(after, before);
@@ -589,83 +582,67 @@ mod poll_tests {
     #[tokio::test]
     async fn due_probes_releases_mutex_before_resolve_and_bounds_slow_open() {
         let tmp = tempfile::tempdir().unwrap();
-        let fast_common = tmp.path().join("fast.git");
-        let slow_common = tmp.path().join("slow.git");
-        std::fs::create_dir_all(&fast_common).unwrap();
-        std::fs::create_dir_all(&slow_common).unwrap();
+        let (fast, slow) = (tmp.path().join("fast.git"), tmp.path().join("slow.git"));
+        std::fs::create_dir_all(&fast).unwrap();
+        std::fs::create_dir_all(&slow).unwrap();
 
         let probes = Arc::new(Mutex::new(BaseProbes::default()));
         let due_now = Instant::now();
+        let mk = |repository: PathBuf, dev| {
+            Arc::new(BaseProbe {
+                repository,
+                device: Some(dev),
+                next: NextCheck::Retry {
+                    at: due_now,
+                    delay: Duration::from_secs(1),
+                },
+            })
+        };
+        let (fs, ss) = (
+            TrackingScope::attached_async(&fast).await,
+            TrackingScope::attached_async(&slow).await,
+        );
         {
-            let mut guard = probes.lock();
-            guard.insert(
-                TrackingScope::attached(&fast_common),
-                Arc::new(BaseProbe {
-                    repository: fast_common.clone(),
-                    device: Some(1),
-                    next: NextCheck::Retry {
-                        at: due_now,
-                        delay: Duration::from_secs(1),
-                    },
-                }),
-            );
-            guard.insert(
-                TrackingScope::attached(&slow_common),
-                Arc::new(BaseProbe {
-                    repository: slow_common.clone(),
-                    device: Some(2),
-                    next: NextCheck::Retry {
-                        at: due_now,
-                        delay: Duration::from_secs(1),
-                    },
-                }),
-            );
+            let mut g = probes.lock();
+            g.insert(fs, mk(fast.clone(), 1));
+            g.insert(ss, mk(slow.clone(), 2));
         }
 
         let (release_tx, release_rx) = std_mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let mutex_was_free = Arc::new(AtomicBool::new(false));
-        let slow_started = Arc::new(AtomicBool::new(false));
-
+        let (release_rx, free, slow_hit) = (
+            Arc::new(Mutex::new(release_rx)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let snapshot = probes.lock().entries();
-        let checks = Arc::new(RefChecks::default());
-        let probes_obs = Arc::clone(&probes);
-        let fast_target = fast_common.clone();
-        let slow_target = slow_common.clone();
-        let free_obs = Arc::clone(&mutex_was_free);
-        let slow_obs = Arc::clone(&slow_started);
-        let rx_obs = Arc::clone(&release_rx);
-
+        let (p_obs, f_obs, s_obs, rx_obs, slow_t) = (
+            Arc::clone(&probes),
+            Arc::clone(&free),
+            Arc::clone(&slow_hit),
+            Arc::clone(&release_rx),
+            slow,
+        );
         let started = Instant::now();
         let results: Vec<_> = due_probes_from(
             snapshot,
-            checks,
+            Arc::new(RefChecks::default()),
             Duration::from_millis(120),
             move |common: &Path| {
-                assert!(
-                    probes_obs.try_lock().is_some(),
-                    "base_probes mutex must be released before resolving scopes"
-                );
-                free_obs.store(true, Ordering::Release);
-                if common == slow_target {
-                    slow_obs.store(true, Ordering::Release);
+                assert!(p_obs.try_lock().is_some());
+                f_obs.store(true, Ordering::Release);
+                if common == slow_t {
+                    s_obs.store(true, Ordering::Release);
                     let _ = rx_obs.lock().recv_timeout(Duration::from_secs(5));
                 }
-                TrackingScope::attached(common)
+                TrackingScope::attached_blocking(common)
             },
         )
         .collect()
         .await;
-        let elapsed = started.elapsed();
         let _ = release_tx.send(());
-
-        assert!(mutex_was_free.load(Ordering::Acquire));
-        assert!(slow_started.load(Ordering::Acquire));
+        assert!(free.load(Ordering::Acquire) && slow_hit.load(Ordering::Acquire));
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].1.repository, fast_target);
-        assert!(
-            elapsed < Duration::from_millis(1_500),
-            "slow scope resolution exceeded bounded metadata deadline: {elapsed:?}"
-        );
+        assert_eq!(results[0].1.repository, fast);
+        assert!(started.elapsed() < Duration::from_millis(1_500));
     }
 }

@@ -17,6 +17,7 @@ use fleet_protocol::event::EventBody;
 use tokio::sync::{SemaphorePermit, mpsc, watch};
 
 use super::base_poll::{BaseProbe, RefFiles};
+use super::identity::{ResolvedPath, same_resolved_slot};
 use super::resume::Scope;
 use super::{AbortOnDrop, Inner, Watch, snapshot};
 use crate::bus::{Delivery, Subscription};
@@ -65,46 +66,37 @@ pub(super) struct AttachedKey {
 pub(super) enum TrackingScope {
     Owned(ProjectId),
     Attached {
-        common: PathBuf,
+        resolved: ResolvedPath,
         #[cfg(windows)]
         key: Box<AttachedKey>,
     },
 }
 
 impl TrackingScope {
-    pub(super) fn attached(common: impl Into<PathBuf>) -> Self {
-        let common = common.into();
+    pub(super) fn attached_resolved(resolved: ResolvedPath) -> Self {
         #[cfg(windows)]
-        let key = {
-            let (dir, final_path) = match super::identity::lookup_dir_id_and_final(&common) {
-                Some((id, exact)) => (super::identity::DirKey::Live(id), Some(exact)),
-                None => (
-                    super::identity::DirKey::Path(super::identity::ExactNormPath::from_path(
-                        &common,
-                    )),
-                    None,
-                ),
-            };
-            Box::new(AttachedKey { dir, final_path })
-        };
+        let key = Box::new(AttachedKey {
+            dir: resolved.dir_key(),
+            final_path: resolved.final_exact().cloned(),
+        });
         Self::Attached {
-            common,
+            resolved,
             #[cfg(windows)]
             key,
         }
     }
 
+    pub(super) async fn attached_async(common: impl Into<PathBuf>) -> Self {
+        Self::attached_resolved(ResolvedPath::resolve_async(common).await)
+    }
+
+    pub(super) fn attached_blocking(common: impl Into<PathBuf>) -> Self {
+        Self::attached_resolved(ResolvedPath::resolve_blocking(common))
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn attached_offline(common: impl Into<PathBuf>) -> Self {
-        let common = common.into();
-        let dir = super::identity::DirKey::Path(super::identity::ExactNormPath::from_path(&common));
-        Self::Attached {
-            common,
-            key: Box::new(AttachedKey {
-                dir,
-                final_path: None,
-            }),
-        }
+        Self::attached_resolved(ResolvedPath::from_unprobed(common))
     }
 
     /// Ordered per-scope lock keys. On Windows, attached repositories acquire
@@ -114,15 +106,15 @@ impl TrackingScope {
         match self {
             Self::Owned(project) => vec![format!("tracking:owned:{project}")],
             #[cfg(windows)]
-            Self::Attached { common, key } => {
-                let common_exact = super::identity::ExactNormPath::from_path(common);
+            Self::Attached { resolved, key } => {
+                let common_exact = resolved.exact();
                 let mut keys = Vec::with_capacity(3);
                 keys.push(format!(
                     "tracking:attached:path:{}",
                     common_exact.encode_hex()
                 ));
                 if let Some(final_exact) = &key.final_path
-                    && *final_exact != common_exact
+                    && final_exact != common_exact
                 {
                     keys.push(format!(
                         "tracking:attached:path:{}",
@@ -136,9 +128,9 @@ impl TrackingScope {
                 keys
             }
             #[cfg(not(windows))]
-            Self::Attached { common } => vec![format!(
+            Self::Attached { resolved } => vec![format!(
                 "tracking:attached:{}",
-                data_encoding::HEXLOWER.encode(common.as_os_str().as_encoded_bytes())
+                data_encoding::HEXLOWER.encode(resolved.as_path().as_os_str().as_encoded_bytes())
             )],
         }
     }
@@ -216,14 +208,18 @@ pub(super) enum WatchKey {
 }
 
 impl WatchKey {
-    pub(super) fn repo(common: PathBuf) -> Self {
+    pub(super) fn repo_resolved(resolved: &ResolvedPath) -> Self {
         #[cfg(windows)]
-        let key = super::identity::DirKey::from_path(&common);
+        let key = resolved.dir_key();
         Self::Repo {
-            common,
+            common: resolved.as_path().to_path_buf(),
             #[cfg(windows)]
             key,
         }
+    }
+
+    pub(super) async fn repo_async(common: PathBuf) -> Self {
+        Self::repo_resolved(&ResolvedPath::resolve_async(common).await)
     }
 }
 
@@ -271,21 +267,6 @@ pub(super) enum WatchTarget {
 }
 
 impl WatchTarget {
-    fn key(&self) -> WatchKey {
-        match self {
-            Self::Project(p) => WatchKey::Project(p.id),
-            Self::Repo(c) => WatchKey::repo(c.clone()),
-        }
-    }
-
-    /// The worktrees a late watcher has to catch up on.
-    fn scope(&self) -> Scope {
-        match self {
-            Self::Project(p) => Scope::Project(p.id),
-            Self::Repo(c) => Scope::repo(c.clone()),
-        }
-    }
-
     fn label(&self) -> String {
         match self {
             Self::Project(p) => format!("mirror of project {}", p.id),
@@ -791,15 +772,26 @@ impl Inner {
         target: WatchTarget,
         urgency: WatchUrgency,
     ) -> Option<Awaiting> {
-        let already = match &target {
-            WatchTarget::Project(p) => self.watchers.lock().await.contains_key(&p.id),
-            WatchTarget::Repo(c) => self.repo_watchers.lock().await.contains_key(c),
+        let (already, key, scope) = match &target {
+            WatchTarget::Project(p) => (
+                self.watchers.lock().await.contains_key(&p.id),
+                WatchKey::Project(p.id),
+                Scope::Project(p.id),
+            ),
+            WatchTarget::Repo(c) => {
+                let resolved = ResolvedPath::resolve_async(c).await;
+                let already = self.repo_watchers.lock().await.contains_key(&resolved);
+                (
+                    already,
+                    WatchKey::repo_resolved(&resolved),
+                    Scope::repo_resolved(resolved),
+                )
+            }
         };
         if already {
             return None;
         }
-        let key = target.key();
-        let (scope, label) = (target.scope(), target.label());
+        let label = target.label();
         let done_tx = match self.claim_start(&key) {
             StartSlot::InFlight(done) => {
                 return Some(Awaiting {
@@ -925,12 +917,9 @@ impl Inner {
             watchers.remove(&project)
         };
         drop(removed);
-        self.tracking_bases
-            .lock()
-            .remove(&self.deps.paths.mirror(project));
-        self.packed_refs
-            .lock()
-            .remove(&self.deps.paths.mirror(project));
+        let mirror = ResolvedPath::resolve_async(self.deps.paths.mirror(project)).await;
+        self.tracking_bases.lock().remove(&mirror);
+        self.packed_refs.lock().remove(&mirror);
         self.remove_control_dir(&WatchKey::Project(project)).await;
     }
 
@@ -941,15 +930,17 @@ impl Inner {
         commons: impl IntoIterator<Item = PathBuf>,
     ) {
         for common in commons {
-            let needed = self.needed_roots(&Scope::repo(common.clone()));
+            let resolved = ResolvedPath::resolve_async(common).await;
+            let scope = Scope::repo_resolved(resolved.clone());
+            let needed = self.needed_roots(&scope);
             let unproven = self
                 .repo_watchers
                 .lock()
                 .await
-                .get(&common)
+                .get(&resolved)
                 .is_some_and(|w| !w.watcher.has_delivered(needed));
             if unproven {
-                self.catch_up(Scope::repo(common)).await;
+                self.catch_up(scope).await;
             }
         }
     }
@@ -990,7 +981,7 @@ impl Inner {
     /// ref walk and never embed both preferred and fallback candidates.
     async fn tracking_scan(
         &self,
-        repository: &Path,
+        repository: &ResolvedPath,
         default_branches: &[CompactString],
     ) -> Result<TrackingScan, GitError> {
         let supports_ahead_behind = self.supports_ahead_behind().await;
@@ -1098,17 +1089,17 @@ impl Inner {
 
     async fn query_tracking_scan(
         &self,
-        repository: &Path,
+        repository: &ResolvedPath,
         default_branches: &[CompactString],
         ahead_refs: &HashMap<CompactString, CompactString>,
     ) -> Result<TrackingScan, GitError> {
         let output = self
-            .run_tracking_query(repository, default_branches, ahead_refs)
+            .run_tracking_query(repository.as_path(), default_branches, ahead_refs)
             .await?;
         parse_tracking_scan(&output, default_branches, ahead_refs)
     }
 
-    fn remember_tracking_bases(&self, repository: &Path, scan: &TrackingScan) {
+    fn remember_tracking_bases(&self, repository: &ResolvedPath, scan: &TrackingScan) {
         self.tracking_bases
             .lock()
             .insert(repository, scan.base_refs.clone());
@@ -1156,7 +1147,11 @@ impl Inner {
     }
 
     /// Resolves the user-repository base only for named attached entries.
-    async fn ensure_user_diff_base_for_admins(&self, common: &Path, names: &[CompactString]) {
+    async fn ensure_user_diff_base_for_admins(
+        &self,
+        common: &ResolvedPath,
+        names: &[CompactString],
+    ) {
         let needs_resolution = {
             let state = self.state.read();
             names.iter().any(|name| {
@@ -1167,7 +1162,7 @@ impl Inner {
             })
         };
         if needs_resolution {
-            self.refresh_user_tracking(common, true).await;
+            self.refresh_user_tracking(common.as_path(), true).await;
         }
     }
 
@@ -1285,14 +1280,15 @@ impl Inner {
                 return;
             }
         };
+        let resolved = ResolvedPath::resolve_async(common).await;
         let task = tokio::spawn(repo_watch_loop(Arc::clone(self), common.to_owned(), events));
         let sweep = tokio::spawn(unproven_sweep(
             Arc::clone(self),
-            Scope::repo(common.to_owned()),
+            Scope::repo_resolved(resolved.clone()),
             Arc::clone(&handle),
         ));
         self.repo_watchers.lock().await.insert(
-            common,
+            &resolved,
             Watch {
                 watcher: handle,
                 _task: AbortOnDrop(task),
@@ -1301,7 +1297,7 @@ impl Inner {
         );
         // The last attached worktree may have been detached while the
         // watcher started.
-        if !self.state.read().has_attached_in(common) {
+        if !self.state.read().has_attached_in(&resolved) {
             self.drop_repo_watcher(common).await;
         }
     }
@@ -1309,35 +1305,44 @@ impl Inner {
     /// Stops the watcher of the user repository `common` if no attached
     /// worktree needs it any more.
     pub(super) async fn release_repo_watcher(&self, common: &Path) {
-        if !self.state.read().has_attached_in(common) {
-            self.drop_repo_watcher(common).await;
+        let resolved = ResolvedPath::resolve_async(common).await;
+        if !self.state.read().has_attached_in(&resolved) {
+            self.drop_repo_watcher_resolved(resolved).await;
         }
     }
 
     async fn drop_repo_watcher(&self, common: &Path) {
+        let resolved = ResolvedPath::resolve_async(common).await;
+        self.drop_repo_watcher_resolved(resolved).await;
+    }
+
+    async fn drop_repo_watcher_resolved(&self, resolved: ResolvedPath) {
+        let scope = TrackingScope::attached_resolved(resolved.clone());
         let removed = {
             let mut watchers = self.repo_watchers.lock().await;
-            if !self.forget_base_probe_if_unused(&TrackingScope::attached(common)) {
+            if !self.forget_base_probe_if_unused(&scope) {
                 return;
             }
-            watchers.remove(common)
+            watchers.remove(&resolved)
         };
         drop(removed);
-        self.tracking_bases.lock().remove(common);
-        self.packed_refs.lock().remove(common);
-        self.remove_control_dir(&WatchKey::repo(common.to_owned()))
+        self.tracking_bases.lock().remove(&resolved);
+        self.packed_refs.lock().remove(&resolved);
+        self.remove_control_dir(&WatchKey::repo_resolved(&resolved))
             .await;
     }
 
     /// Marks the attached worktrees behind these admin names dirty.
     async fn mark_user_dirty(&self, common: &std::path::Path, names: &[CompactString]) {
-        self.ensure_user_diff_base_for_admins(common, names).await;
+        let resolved = ResolvedPath::resolve_async(common).await;
+        self.ensure_user_diff_base_for_admins(&resolved, names)
+            .await;
         let targets: Vec<(WorktreeId, PathBuf)> = {
             let st = self.state.read();
             names
                 .iter()
                 .filter_map(|name| {
-                    let id = st.by_user_admin(common, name)?;
+                    let id = st.by_user_admin(&resolved, name)?;
                     let e = st.get(id)?;
                     matches!(e.row.state, WorktreeState::Ready).then(|| (id, e.row.path.clone()))
                 })
@@ -1349,10 +1354,11 @@ impl Inner {
     }
 
     /// Marks every ready attached worktree of the repository dirty.
-    fn mark_repo_dirty(&self, common: &std::path::Path) {
+    async fn mark_repo_dirty(&self, common: &std::path::Path) {
+        let resolved = ResolvedPath::resolve_async(common).await;
         let targets: Vec<(WorktreeId, PathBuf)> = {
             let st = self.state.read();
-            st.attached_in(common)
+            st.attached_in(&resolved)
                 .filter_map(|id| {
                     let e = st.get(id)?;
                     matches!(e.row.state, WorktreeState::Ready).then(|| (id, e.row.path.clone()))
@@ -1371,13 +1377,9 @@ impl Inner {
         common: &std::path::Path,
         schedule_scans: bool,
     ) -> Vec<(WorktreeId, PathBuf)> {
-        self.refresh_tracking_scope(
-            TrackingScope::attached(common),
-            common,
-            schedule_scans,
-            None,
-        )
-        .await
+        let scope = TrackingScope::attached_async(common).await;
+        self.refresh_tracking_scope(scope, common, schedule_scans, None)
+            .await
     }
 
     pub(super) async fn refresh_tracking_scope(
@@ -1423,12 +1425,17 @@ impl Inner {
         {
             return Vec::new();
         }
+        let repo_resolved = match &scope {
+            TrackingScope::Owned(_) => ResolvedPath::resolve_async(repository).await,
+            TrackingScope::Attached { resolved, .. } => resolved.clone(),
+        };
         let project_ids: Vec<_> = match &scope {
             TrackingScope::Owned(project) => vec![*project],
-            TrackingScope::Attached { common, .. } => {
+            TrackingScope::Attached { resolved, .. } => {
                 let state = self.state.read();
                 state
-                    .attached_in(common)
+                    .attached_in_resolved(resolved)
+                    .into_iter()
                     .filter_map(|id| state.get(id).map(|entry| entry.row.project_id))
                     .collect::<HashSet<_>>()
                     .into_iter()
@@ -1466,8 +1473,9 @@ impl Inner {
                         entry.row.base_branch.clone()
                     })
                     .collect(),
-                TrackingScope::Attached { common, .. } => state
-                    .attached_in(common)
+                TrackingScope::Attached { resolved, .. } => state
+                    .attached_in_resolved(resolved)
+                    .into_iter()
                     .filter_map(|id| state.get(id)?.row.base_branch.clone())
                     .collect(),
             }
@@ -1478,7 +1486,7 @@ impl Inner {
         let Some(_permit) = self.tracking_permit().await else {
             return Vec::new();
         };
-        let scan = match self.tracking_scan(repository, &defaults).await {
+        let scan = match self.tracking_scan(&repo_resolved, &defaults).await {
             Ok(scan) => scan,
             Err(error) => {
                 match &scope {
@@ -1486,13 +1494,13 @@ impl Inner {
                         tracing::warn!(%project, stage = "refs", scope = "owned", "tracking refresh failed");
                         tracing::debug!(%project, %error, "tracking refresh failure details");
                     }
-                    TrackingScope::Attached { common, .. } => {
+                    TrackingScope::Attached { resolved, .. } => {
                         tracing::warn!(
                             stage = "refs",
                             scope = "attached",
                             "tracking refresh failed"
                         );
-                        tracing::debug!(repo = %common.display(), %error, "tracking refresh failure details");
+                        tracing::debug!(repo = %resolved.as_path().display(), %error, "tracking refresh failure details");
                     }
                 }
                 self.remember_base_probe(&scope, repository, None);
@@ -1501,7 +1509,13 @@ impl Inner {
         };
         before_publish.await;
         let dirty = self
-            .apply_tracking_scan(repository, scope.clone(), contexts, scan, schedule_scans)
+            .apply_tracking_scan(
+                &repo_resolved,
+                scope.clone(),
+                contexts,
+                scan,
+                schedule_scans,
+            )
             .await;
         self.remember_base_probe(&scope, repository, files);
         dirty
@@ -1509,7 +1523,7 @@ impl Inner {
 
     async fn apply_tracking_scan(
         &self,
-        repository: &Path,
+        repository: &ResolvedPath,
         scope: TrackingScope,
         defaults: HashMap<ProjectId, CompactString>,
         scan: TrackingScan,
@@ -1522,7 +1536,7 @@ impl Inner {
             let state = self.state.read();
             let ids: Vec<_> = match &scope {
                 TrackingScope::Owned(project) => state.members(*project).collect(),
-                TrackingScope::Attached { common, .. } => state.attached_in(common).collect(),
+                TrackingScope::Attached { resolved, .. } => state.attached_in_resolved(resolved),
             };
             comparison_transitions(ids.iter().filter_map(|id| {
                 let entry = state.get(*id)?;
@@ -1539,7 +1553,7 @@ impl Inner {
         let mut fast_forwards: HashMap<CompactString, HashMap<CompactString, bool>> =
             HashMap::new();
         for (old, new) in transitions {
-            let proven = self.is_ancestor(repository, &old, &new).await == Some(true);
+            let proven = self.is_ancestor(repository.as_path(), &old, &new).await == Some(true);
             fast_forwards.entry(old).or_default().insert(new, proven);
         }
         let local_refs: HashMap<_, _> = scan
@@ -1591,7 +1605,10 @@ impl Inner {
             let mut state = self.state.write();
             let owned = match &scope {
                 TrackingScope::Owned(project) => Some(*project),
-                TrackingScope::Attached { .. } => None,
+                TrackingScope::Attached { resolved, .. } => {
+                    state.reconcile_attached_common(resolved);
+                    None
+                }
             };
             state.remember_diff_choices(repository, owned, choices);
             // A create during the ancestry await can inherit the old cached
@@ -1600,7 +1617,7 @@ impl Inner {
             // the newly published base instead. This stays O(repo members).
             let ids: Vec<_> = match &scope {
                 TrackingScope::Owned(project) => state.members(*project).collect(),
-                TrackingScope::Attached { common, .. } => state.attached_in(common).collect(),
+                TrackingScope::Attached { resolved, .. } => state.attached_in_resolved(resolved),
             };
             for (project, default) in &defaults {
                 let base = scan.bases.get(default).and_then(Option::as_ref);
@@ -1609,8 +1626,8 @@ impl Inner {
                     TrackingScope::Owned(_) => {
                         state.remember_owned_diff_base(*project, base, local);
                     }
-                    TrackingScope::Attached { common, .. } => {
-                        state.remember_user_diff_base(common, *project, base, local);
+                    TrackingScope::Attached { resolved, .. } => {
+                        state.remember_user_diff_base(resolved, *project, base, local);
                     }
                 }
             }
@@ -1816,7 +1833,8 @@ impl Inner {
         let Some((project, attached, repository, probes)) = target else {
             return;
         };
-        let cache = Arc::clone(self.packed_refs.lock().entry_or_default(&repository));
+        let repo_resolved = ResolvedPath::resolve_async(&repository).await;
+        let cache = Arc::clone(self.packed_refs.lock().entry_or_default(&repo_resolved));
         let common = repository.clone();
         let current = tokio::task::spawn_blocking(move || {
             let mut cache = cache.lock();
@@ -2002,18 +2020,22 @@ impl Inner {
     /// Retry a failed or not-yet-run base lookup without blocking status
     /// publication. One lookup per repository is active, with no failure loop.
     fn queue_diff_base_resolution(self: &Arc<Self>, id: WorktreeId) {
-        let key = {
+        let key_target = {
             let state = self.state.read();
             let Some(entry) = state.get(id) else { return };
             entry
                 .attachment
                 .as_ref()
-                .map_or(WatchKey::Project(entry.row.project_id), |attachment| {
-                    WatchKey::repo(attachment.common.clone())
+                .map_or(Ok(entry.row.project_id), |attachment| {
+                    Err(attachment.common.clone())
                 })
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
+            let key = match key_target {
+                Ok(project) => WatchKey::Project(project),
+                Err(common) => WatchKey::repo_async(common).await,
+            };
             let Some(mut run) = inner.resolving_diff.enter(key.clone()) else {
                 return;
             };
@@ -2134,19 +2156,10 @@ fn tracking_scope_contains(scope: &TrackingScope, entry: &super::index::Entry) -
         TrackingScope::Owned(project) => {
             entry.row.project_id == *project && entry.row.origin == WorktreeOrigin::Owned
         }
-        #[cfg(windows)]
-        TrackingScope::Attached { common, key } => {
-            entry.attachment.as_ref().is_some_and(|attachment| {
-                super::identity::ExactNormPath::from_path(&attachment.common)
-                    == super::identity::ExactNormPath::from_path(common)
-                    || super::identity::DirKey::from_path(&attachment.common) == key.dir
-            })
-        }
-        #[cfg(not(windows))]
-        TrackingScope::Attached { common } => entry
+        TrackingScope::Attached { resolved, .. } => entry
             .attachment
             .as_ref()
-            .is_some_and(|attachment| attachment.common == *common),
+            .is_some_and(|attachment| same_resolved_slot(&attachment.common_resolved, resolved)),
     }
 }
 
@@ -2234,7 +2247,11 @@ async fn watch_loop(
                 inner.refresh_tracking(project, &mirror, true).await;
             }
             WatchEvent::LocalRefsChanged(refs) => {
-                let needed = inner.state.read().has_diff_dependency(&mirror, &refs);
+                let mirror_resolved = ResolvedPath::resolve_async(&mirror).await;
+                let needed = inner
+                    .state
+                    .read()
+                    .has_diff_dependency(&mirror_resolved, &refs);
                 if needed {
                     inner.refresh_tracking(project, &mirror, true).await;
                 }
@@ -2289,7 +2306,7 @@ impl Inner {
         match scope {
             Scope::All => Roots::NONE,
             Scope::Project(_) => Roots::WORKTREES,
-            Scope::Repo { common, .. } => self.state.read().attached_roots(common),
+            Scope::Repo(resolved) => self.state.read().attached_roots(resolved),
         }
     }
 
@@ -2333,14 +2350,18 @@ async fn repo_watch_loop(inner: Arc<Inner>, common: PathBuf, mut rx: mpsc::Recei
                 inner.refresh_user_tracking(&common, true).await;
             }
             WatchEvent::LocalRefsChanged(refs) => {
-                let needed = inner.state.read().has_diff_dependency(&common, &refs);
+                let common_resolved = ResolvedPath::resolve_async(&common).await;
+                let needed = inner
+                    .state
+                    .read()
+                    .has_diff_dependency(&common_resolved, &refs);
                 if needed {
                     inner.refresh_user_tracking(&common, true).await;
                 }
             }
             WatchEvent::Overflow => {
                 inner.refresh_user_tracking(&common, true).await;
-                inner.mark_repo_dirty(&common);
+                inner.mark_repo_dirty(&common).await;
             }
         }
     }
@@ -2559,448 +2580,188 @@ mod tracking_tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_refresh_tracking_serializes_alias_spellings_through_probe_update() {
-        use std::os::windows::process::CommandExt as _;
-        use std::sync::atomic::AtomicBool;
+    async fn assert_serialized_pair(
+        inner: &Arc<Inner>,
+        first: (TrackingScope, PathBuf),
+        second: (TrackingScope, PathBuf),
+    ) {
         use tokio::sync::Notify;
 
-        use fleet_core::Slug;
-        use fleet_core::model::{
-            ProjectSource, ProjectState, Worktree, WorktreeReuse, WorktreeState,
-        };
-        use fleet_store::WriteCmd;
-
-        use super::super::index::Attachment;
-        use super::super::windows_tests::{
-            open_test_kernel, toggle_ascii_case, try_enable_case_sensitive, verbatim_form,
-        };
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let run_git = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let repo = tmp.path().join("RepoTrack");
-        std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]);
-        run_git(&repo, &["config", "user.name", "Test"]);
-        run_git(&repo, &["config", "user.email", "test@example.com"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        run_git(&repo, &["add", "README.md"]);
-        run_git(&repo, &["commit", "-m", "initial"]);
-
-        let common_a = std::fs::canonicalize(repo.join(".git")).unwrap();
-        let common_b = verbatim_form(&toggle_ascii_case(&common_a));
-
-        let kernel = open_test_kernel(&home).await;
-        let inner = Arc::clone(&kernel.worktrees.inner);
-        inner.ready().await.unwrap();
-
-        let project = Project {
-            id: ProjectId::new(),
-            slug: Slug::parse("track-proj").unwrap(),
-            name: "Track".into(),
-            source: ProjectSource::Local { path: repo.clone() },
-            default_branch: "main".into(),
-            mirror_path: inner.deps.paths.mirror(ProjectId::new()),
-            local_repo: Some(repo.clone()),
-            state: ProjectState::Ready,
-            created_at: Timestamp(1),
-            rank: None,
-            reuse: WorktreeReuse::default(),
-        };
-        inner
-            .deps
-            .store
-            .write(WriteCmd::UpsertProject(project.clone()))
-            .await
-            .unwrap();
-
-        let row = Worktree {
-            pinned: false,
-            base_branch: None,
-            id: WorktreeId::new(),
-            project_id: project.id,
-            slug: Slug::parse("main-wt").unwrap(),
-            branch: "main".into(),
-            base_ref: "refs/heads/main".into(),
-            path: repo.clone(),
-            state: WorktreeState::Ready,
-            created_at: Timestamp(1),
-            origin: WorktreeOrigin::Attached,
-            label: None,
-            rank: None,
-            created_by: None,
-            recyclable_since: None,
-            group: None,
-        };
-        {
-            let mut st = inner.state.write();
-            st.insert(row.clone(), None);
-            st.set_attachment(
-                row.id,
-                Attachment {
-                    common: common_a.clone(),
-                    admin: fleet_git::MAIN_CHECKOUT.into(),
-                },
-            );
-        }
-
-        let scope_a = TrackingScope::attached(common_a.clone());
-        let scope_b = TrackingScope::attached(common_b.clone());
-        assert_eq!(scope_a, scope_b);
-        assert_eq!(scope_a.lock_key(), scope_b.lock_key());
-
-        let entered_first = Arc::new(Notify::new());
-        let release_first = Arc::new(Notify::new());
-        let first_done = Arc::new(AtomicBool::new(false));
-        let second_overlapped = Arc::new(AtomicBool::new(false));
-
-        let inner_1 = Arc::clone(&inner);
-        let common_1 = common_a.clone();
-        let entered_1 = Arc::clone(&entered_first);
-        let release_1 = Arc::clone(&release_first);
-        let done_1 = Arc::clone(&first_done);
-        let task_1 = tokio::spawn(async move {
-            let scope = TrackingScope::attached(common_1.clone());
-            inner_1
-                .refresh_tracking_scope_inner(scope, &common_1, false, None, async {
-                    entered_1.notify_one();
-                    release_1.notified().await;
-                })
-                .await;
-            done_1.store(true, Ordering::Release);
-        });
-
-        // Wait until task_1 holds the refresh lock and is right before publish + probe update.
-        entered_first.notified().await;
-
-        // While task_1 holds the lock under spelling A, spelling B's lock key must be contended.
-        assert!(
-            inner.locks.try_lock(scope_b.lock_key()).is_none(),
-            "alias spelling must share the active refresh lock"
+        let (entered, release, waiter) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
         );
-        assert!(inner.base_probes.lock().get(&scope_b).is_none());
-
-        let inner_2 = Arc::clone(&inner);
-        let common_2 = common_b.clone();
-        let done_1_obs = Arc::clone(&first_done);
-        let overlap_2 = Arc::clone(&second_overlapped);
-        let task_2 = tokio::spawn(async move {
-            let scope = TrackingScope::attached(common_2.clone());
-            inner_2
-                .refresh_tracking_scope_inner(scope, &common_2, false, None, async {
-                    if !done_1_obs.load(Ordering::Acquire) {
-                        overlap_2.store(true, Ordering::Release);
-                    }
-                })
-                .await;
-        });
-
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !second_overlapped.load(Ordering::Acquire),
-            "alias refresh entered before first refresh published and updated base probe"
+        let (done, overlapped) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
-        assert!(inner.base_probes.lock().get(&scope_b).is_none());
-
-        release_first.notify_one();
-        task_1.await.unwrap();
-        task_2.await.unwrap();
-        assert!(!second_overlapped.load(Ordering::Acquire));
-        assert!(inner.base_probes.lock().get(&scope_a).is_some());
-        assert!(inner.base_probes.lock().get(&scope_b).is_some());
-
-        // Distinct case-sensitive NTFS repos must receive distinct TrackingScope lock keys.
-        let cs_parent = tmp.path().join("cs-track");
-        std::fs::create_dir(&cs_parent).unwrap();
-        if try_enable_case_sensitive(&cs_parent) {
-            let upper_git = cs_parent.join("Repo").join(".git");
-            let lower_git = cs_parent.join("repo").join(".git");
-            std::fs::create_dir_all(&upper_git).unwrap();
-            std::fs::create_dir_all(&lower_git).unwrap();
-            let s_upper = TrackingScope::attached(upper_git);
-            let s_lower = TrackingScope::attached(lower_git);
-            assert_ne!(s_upper, s_lower);
-            assert_ne!(s_upper.lock_key(), s_lower.lock_key());
-        }
-
-        kernel.shutdown().await;
+        let t1 = tokio::spawn({
+            let (inner, (scope, c), e, r, d) = (
+                Arc::clone(inner),
+                first,
+                Arc::clone(&entered),
+                Arc::clone(&release),
+                Arc::clone(&done),
+            );
+            async move {
+                inner
+                    .refresh_tracking_scope_inner(scope, &c, false, None, async {
+                        e.notify_one();
+                        r.notified().await;
+                    })
+                    .await;
+                d.store(true, Ordering::Release);
+            }
+        });
+        entered.notified().await;
+        let t2 = tokio::spawn({
+            let (inner, (scope, c), d, o, w) = (
+                Arc::clone(inner),
+                second,
+                Arc::clone(&done),
+                Arc::clone(&overlapped),
+                Arc::clone(&waiter),
+            );
+            async move {
+                inner
+                    .refresh_tracking_scope_inner(scope, &c, false, None, async {
+                        if !d.load(Ordering::Acquire) {
+                            o.store(true, Ordering::Release);
+                        }
+                        w.notify_one();
+                    })
+                    .await;
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), waiter.notified())
+                .await
+                .is_err()
+        );
+        release.notify_one();
+        t1.await.unwrap();
+        t2.await.unwrap();
+        assert!(!overlapped.load(Ordering::Acquire));
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_refresh_tracking_serializes_pre_and_post_recovery_scopes() {
-        use std::os::windows::process::CommandExt as _;
-        use std::sync::atomic::AtomicBool;
-        use tokio::sync::Notify;
-
-        use fleet_core::Slug;
-        use fleet_core::model::{
-            ProjectSource, ProjectState, Worktree, WorktreeReuse, WorktreeState,
+    async fn windows_refresh_tracking_serializes_aliases_recovery_and_catches_up_offline() {
+        use super::super::index::Attachment;
+        use super::super::windows_tests::{
+            init_git_repo, open_test_kernel, test_project, test_row, toggle_ascii_case,
+            try_enable_case_sensitive, verbatim_form,
         };
         use fleet_store::WriteCmd;
 
-        use super::super::index::Attachment;
-        use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let run_git = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let repo = tmp.path().join("RepoRecover");
-        std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]);
-        run_git(&repo, &["config", "user.name", "Test"]);
-        run_git(&repo, &["config", "user.email", "test@example.com"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        run_git(&repo, &["add", "README.md"]);
-        run_git(&repo, &["commit", "-m", "initial"]);
+        let repo = tmp.path().join("RepoTrack");
+        init_git_repo(&repo);
+        let common_a = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let common_b = verbatim_form(&toggle_ascii_case(&common_a));
 
-        let common_canonical = std::fs::canonicalize(repo.join(".git")).unwrap();
-        let common_alias = verbatim_form(&toggle_ascii_case(&common_canonical));
-
-        let kernel = open_test_kernel(&home).await;
+        let kernel = open_test_kernel(&tmp.path().join("home")).await;
         let inner = Arc::clone(&kernel.worktrees.inner);
         inner.ready().await.unwrap();
-
-        let project = Project {
-            id: ProjectId::new(),
-            slug: Slug::parse("recover-proj").unwrap(),
-            name: "Recover".into(),
-            source: ProjectSource::Local { path: repo.clone() },
-            default_branch: "main".into(),
-            mirror_path: inner.deps.paths.mirror(ProjectId::new()),
-            local_repo: Some(repo.clone()),
-            state: ProjectState::Ready,
-            created_at: Timestamp(1),
-            rank: None,
-            reuse: WorktreeReuse::default(),
-        };
+        let project = test_project(
+            "track-proj",
+            repo.clone(),
+            inner.deps.paths.mirror(ProjectId::new()),
+            Some(repo.clone()),
+        );
         inner
             .deps
             .store
             .write(WriteCmd::UpsertProject(project.clone()))
             .await
             .unwrap();
-
-        let row = Worktree {
-            pinned: false,
-            base_branch: None,
-            id: WorktreeId::new(),
-            project_id: project.id,
-            slug: Slug::parse("main-wt").unwrap(),
-            branch: "main".into(),
-            base_ref: "refs/heads/main".into(),
-            path: repo.clone(),
-            state: WorktreeState::Ready,
-            created_at: Timestamp(1),
-            origin: WorktreeOrigin::Attached,
-            label: None,
-            rank: None,
-            created_by: None,
-            recyclable_since: None,
-            group: None,
-        };
+        let row = test_row(
+            project.id,
+            "main-wt",
+            repo.clone(),
+            WorktreeOrigin::Attached,
+        );
+        let row_res = ResolvedPath::resolve_async(&repo).await;
         {
             let mut st = inner.state.write();
-            st.insert(row.clone(), None);
+            st.insert_resolved(row.clone(), row_res, None);
             st.set_attachment(
                 row.id,
-                Attachment {
-                    common: common_canonical.clone(),
-                    admin: fleet_git::MAIN_CHECKOUT.into(),
-                },
+                Attachment::new(
+                    ResolvedPath::from_unprobed(&common_a),
+                    fleet_git::MAIN_CHECKOUT.into(),
+                ),
             );
         }
 
-        // Direction 1: pre-recovery path-keyed refresh holds lock while post-recovery refreshes wait.
-        let entered_offline = Arc::new(Notify::new());
-        let release_offline = Arc::new(Notify::new());
-        let offline_done = Arc::new(AtomicBool::new(false));
-        let live_overlapped = Arc::new(AtomicBool::new(false));
-        let alias_overlapped = Arc::new(AtomicBool::new(false));
-
-        let task_offline = {
-            let inner = Arc::clone(&inner);
-            let common = common_canonical.clone();
-            let entered = Arc::clone(&entered_offline);
-            let release = Arc::clone(&release_offline);
-            let done = Arc::clone(&offline_done);
-            tokio::spawn(async move {
-                let scope = TrackingScope::attached_offline(common.clone());
-                inner
-                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
-                        entered.notify_one();
-                        release.notified().await;
-                    })
-                    .await;
-                done.store(true, Ordering::Release);
-            })
+        // Offline attachment reconciles live id and catches up on reconnect.
+        let has_live_id = || {
+            inner
+                .state
+                .read()
+                .get(row.id)
+                .and_then(|e| e.attachment.as_ref())
+                .is_some_and(|a| a.common_resolved.dir_id().is_some())
         };
-        entered_offline.notified().await;
-
-        let entered_live_waiter = Arc::new(Notify::new());
-        let entered_alias_waiter = Arc::new(Notify::new());
-
-        let task_live = {
-            let inner = Arc::clone(&inner);
-            let common = common_canonical.clone();
-            let done = Arc::clone(&offline_done);
-            let overlap = Arc::clone(&live_overlapped);
-            let entered = Arc::clone(&entered_live_waiter);
-            tokio::spawn(async move {
-                let scope = TrackingScope::attached(common.clone());
-                inner
-                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
-                        if !done.load(Ordering::Acquire) {
-                            overlap.store(true, Ordering::Release);
-                        }
-                        entered.notify_one();
-                    })
-                    .await;
-            })
-        };
-        let task_alias = {
-            let inner = Arc::clone(&inner);
-            let common = common_alias.clone();
-            let done = Arc::clone(&offline_done);
-            let overlap = Arc::clone(&alias_overlapped);
-            let entered = Arc::clone(&entered_alias_waiter);
-            tokio::spawn(async move {
-                let scope = TrackingScope::attached(common.clone());
-                inner
-                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
-                        if !done.load(Ordering::Acquire) {
-                            overlap.store(true, Ordering::Release);
-                        }
-                        entered.notify_one();
-                    })
-                    .await;
-            })
-        };
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), async {
-                tokio::select! {
-                    () = entered_live_waiter.notified() => {},
-                    () = entered_alias_waiter.notified() => {},
-                }
-            })
-            .await
-            .is_err(),
-            "post-recovery refresh reached publish while pre-recovery refresh held lock"
-        );
-        assert!(
-            !live_overlapped.load(Ordering::Acquire),
-            "post-recovery refresh overlapped active pre-recovery refresh"
-        );
-        assert!(
-            !alias_overlapped.load(Ordering::Acquire),
-            "post-recovery alias refresh overlapped active pre-recovery refresh"
+        assert!(!has_live_id());
+        inner
+            .catch_up_late(Scope::repo_resolved(ResolvedPath::from_unprobed(&common_a)))
+            .await;
+        assert!(has_live_id());
+        let live_alias = ResolvedPath::resolve_async(&common_b).await;
+        assert_eq!(
+            inner.state.read().attached_in_resolved(&live_alias),
+            vec![row.id]
         );
 
-        release_offline.notify_one();
-        task_offline.await.unwrap();
-        task_live.await.unwrap();
-        task_alias.await.unwrap();
-        assert!(!live_overlapped.load(Ordering::Acquire));
-        assert!(!alias_overlapped.load(Ordering::Acquire));
+        // Alias spellings share TrackingScope + lock key and serialize through probe updates.
+        let scope_a = TrackingScope::attached_async(common_a.clone()).await;
+        let scope_b = TrackingScope::attached_async(common_b.clone()).await;
+        assert_eq!(scope_a, scope_b);
+        assert_eq!(scope_a.lock_key(), scope_b.lock_key());
+        assert_serialized_pair(
+            &inner,
+            (scope_a.clone(), common_a.clone()),
+            (scope_b.clone(), common_b.clone()),
+        )
+        .await;
+        assert!(inner.base_probes.lock().get(&scope_a).is_some());
+        assert!(inner.base_probes.lock().get(&scope_b).is_some());
 
-        // Direction 2: live refresh holds lock while an offline-scope refresh waits.
-        let entered_live = Arc::new(Notify::new());
-        let release_live = Arc::new(Notify::new());
-        let live_done = Arc::new(AtomicBool::new(false));
-        let offline_overlapped = Arc::new(AtomicBool::new(false));
-        let entered_offline_waiter = Arc::new(Notify::new());
+        // Pre-recovery offline scope and post-recovery live/alias scopes serialize both ways.
+        assert_serialized_pair(
+            &inner,
+            (
+                TrackingScope::attached_offline(common_a.clone()),
+                common_a.clone(),
+            ),
+            (scope_b.clone(), common_b.clone()),
+        )
+        .await;
+        assert_serialized_pair(
+            &inner,
+            (scope_a, common_a.clone()),
+            (TrackingScope::attached_offline(common_a.clone()), common_a),
+        )
+        .await;
 
-        let task_live_first = {
-            let inner = Arc::clone(&inner);
-            let common = common_canonical.clone();
-            let entered = Arc::clone(&entered_live);
-            let release = Arc::clone(&release_live);
-            let done = Arc::clone(&live_done);
-            tokio::spawn(async move {
-                let scope = TrackingScope::attached(common.clone());
-                inner
-                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
-                        entered.notify_one();
-                        release.notified().await;
-                    })
-                    .await;
-                done.store(true, Ordering::Release);
-            })
-        };
-        entered_live.notified().await;
-
-        let task_offline_second = {
-            let inner = Arc::clone(&inner);
-            let common = common_canonical.clone();
-            let done = Arc::clone(&live_done);
-            let overlap = Arc::clone(&offline_overlapped);
-            let entered = Arc::clone(&entered_offline_waiter);
-            tokio::spawn(async move {
-                let scope = TrackingScope::attached_offline(common.clone());
-                inner
-                    .refresh_tracking_scope_inner(scope, &common, false, None, async {
-                        if !done.load(Ordering::Acquire) {
-                            overlap.store(true, Ordering::Release);
-                        }
-                        entered.notify_one();
-                    })
-                    .await;
-            })
-        };
-
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(500),
-                entered_offline_waiter.notified()
-            )
-            .await
-            .is_err(),
-            "offline refresh reached publish while live refresh held lock"
-        );
-        assert!(
-            !offline_overlapped.load(Ordering::Acquire),
-            "offline refresh overlapped active live refresh"
-        );
-
-        release_live.notify_one();
-        task_live_first.await.unwrap();
-        task_offline_second.await.unwrap();
-        assert!(!offline_overlapped.load(Ordering::Acquire));
-
+        let cs_parent = tmp.path().join("cs-track");
+        std::fs::create_dir(&cs_parent).unwrap();
+        if try_enable_case_sensitive(&cs_parent) {
+            let (u, l) = (
+                cs_parent.join("Repo").join(".git"),
+                cs_parent.join("repo").join(".git"),
+            );
+            std::fs::create_dir_all(&u).unwrap();
+            std::fs::create_dir_all(&l).unwrap();
+            let (su, sl) = (
+                TrackingScope::attached_async(u).await,
+                TrackingScope::attached_async(l).await,
+            );
+            assert_ne!(su, sl);
+            assert_ne!(su.lock_key(), sl.lock_key());
+        }
         kernel.shutdown().await;
     }
 }

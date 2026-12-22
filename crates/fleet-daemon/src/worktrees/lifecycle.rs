@@ -445,7 +445,10 @@ impl Inner {
             );
             match self.deps.store.write(cmd).await {
                 Ok(_) => {
-                    self.state.write().insert(row.clone(), None);
+                    let path_resolved = super::identity::ResolvedPath::from_unprobed(&row.path);
+                    self.state
+                        .write()
+                        .insert_resolved(row.clone(), path_resolved, None);
                     if let Some(change) = &group_change {
                         self.apply_group_change(change);
                         self.publish_group_upserts(change);
@@ -530,9 +533,11 @@ impl Inner {
                 .await;
             return Err(e.into());
         }
+        let path_resolved = super::identity::ResolvedPath::resolve_async(&row.path).await;
         let published = {
             let mut st = self.state.write();
             st.set_row(row.clone());
+            st.rebind_owned_path(row.id, path_resolved);
             st.set_admin(row.id, admin);
             st.get(row.id)
                 .map_or_else(|| row.clone(), |entry| entry.row.clone())
@@ -909,10 +914,19 @@ impl Inner {
         let root = tokio::fs::canonicalize(root)
             .await
             .unwrap_or_else(|_| root.clone());
-        super::path_eq(
-            &row.path,
-            &root.join(project.slug.as_str()).join(row.slug.as_str()),
-        )
+        let expected = root.join(project.slug.as_str()).join(row.slug.as_str());
+        #[cfg(windows)]
+        {
+            let (row_probe, expected_probe) = tokio::join!(
+                super::identity::ResolvedPath::resolve_async(&row.path),
+                super::identity::ResolvedPath::resolve_async(&expected),
+            );
+            owns_dir_probes(&row_probe, &expected_probe)
+        }
+        #[cfg(not(windows))]
+        {
+            row.path == expected
+        }
     }
 
     /// Persists and announces `Failed{reason}`.
@@ -1048,9 +1062,12 @@ impl Inner {
                         tracing::error!(worktree = %ready.id, error = %e, "recovery write failed");
                         return true;
                     }
+                    let path_resolved =
+                        super::identity::ResolvedPath::resolve_async(&ready.path).await;
                     let published = {
                         let mut st = self.state.write();
                         st.set_row(ready.clone());
+                        st.rebind_owned_path(ready.id, path_resolved);
                         st.set_admin(ready.id, Some(admin));
                         st.get(ready.id)
                             .map_or_else(|| ready.clone(), |entry| entry.row.clone())
@@ -1156,77 +1173,73 @@ impl Inner {
     }
 }
 
+#[cfg(windows)]
+fn owns_dir_probes(
+    row: &super::identity::ResolvedPath,
+    expected: &super::identity::ResolvedPath,
+) -> bool {
+    matches!(row.probe(), super::identity::DirProbe::Live { .. })
+        && super::identity::compare_dir_probes(row, expected) == super::identity::DirMatch::Same
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use fleet_core::model::{
-        Project, ProjectSource, ProjectState, Worktree, WorktreeOrigin, WorktreeReuse,
-        WorktreeState,
-    };
-    use fleet_core::{ProjectId, Slug, Timestamp, WorktreeId};
+    use fleet_core::model::{Worktree, WorktreeOrigin};
 
-    use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+    use super::super::windows_tests::{
+        ind_probe, live_probe, nf_probe, open_test_kernel, test_project, test_row,
+        toggle_ascii_case, verbatim_form,
+    };
 
     #[tokio::test]
-    async fn owns_dir_matches_case_and_verbatim_variants() {
+    async fn owns_dir_requires_live_identity_and_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let kernel = open_test_kernel(tmp.path()).await;
         let inner = &kernel.worktrees.inner;
-        let project_slug = Slug::parse("alpha").unwrap();
-        let wt_slug = Slug::parse("beta").unwrap();
-        let checkout = inner
-            .owned_root
-            .join(project_slug.as_str())
-            .join(wt_slug.as_str());
+        let checkout = inner.owned_root.join("alpha").join("beta");
         std::fs::create_dir_all(&checkout).unwrap();
 
-        let project = Project {
-            id: ProjectId::new(),
-            slug: project_slug,
-            name: "Alpha".into(),
-            source: ProjectSource::Local {
-                path: tmp.path().join("src"),
-            },
-            default_branch: "main".into(),
-            mirror_path: tmp.path().join("mirror.git"),
-            local_repo: None,
-            state: ProjectState::Ready,
-            created_at: Timestamp(1),
-            rank: None,
-            reuse: WorktreeReuse::default(),
-        };
-        let base_row = Worktree {
-            pinned: false,
-            base_branch: None,
-            id: WorktreeId::new(),
-            project_id: project.id,
-            slug: wt_slug,
-            branch: "fleet/beta".into(),
-            base_ref: "refs/heads/main".into(),
-            path: toggle_ascii_case(&checkout),
-            state: WorktreeState::Ready,
-            created_at: Timestamp(1),
-            origin: WorktreeOrigin::Owned,
-            label: None,
-            rank: None,
-            created_by: None,
-            recyclable_since: None,
-            group: None,
-        };
+        let project = test_project(
+            "alpha",
+            tmp.path().join("src"),
+            tmp.path().join("mirror.git"),
+            None,
+        );
+        let base_row = test_row(
+            project.id,
+            "beta",
+            toggle_ascii_case(&checkout),
+            WorktreeOrigin::Owned,
+        );
+        for (path, want) in [
+            (base_row.path.clone(), true),
+            (verbatim_form(&checkout), true),
+            (tmp.path().join("other"), false),
+        ] {
+            let row = Worktree {
+                path,
+                ..base_row.clone()
+            };
+            assert_eq!(inner.owns_dir(&project, &row).await, want);
+        }
 
-        assert!(inner.owns_dir(&project, &base_row).await);
-
-        let verbatim_row = Worktree {
-            path: verbatim_form(&checkout),
-            ..base_row.clone()
-        };
-        assert!(inner.owns_dir(&project, &verbatim_row).await);
-
-        let outside_row = Worktree {
-            path: tmp.path().join("elsewhere"),
-            ..base_row
-        };
-        assert!(!inner.owns_dir(&project, &outside_row).await);
-
+        std::fs::remove_dir(&checkout).unwrap();
+        assert!(!inner.owns_dir(&project, &base_row).await);
+        let (l1, l2, nf, ind) = (
+            live_probe(r"C:\wt\a\b", 1),
+            live_probe(r"C:\wt\a\B", 2),
+            nf_probe(r"C:\wt\a\b"),
+            ind_probe(r"C:\wt\a\b"),
+        );
+        for (a, b, want) in [
+            (&l1, &l1, true),
+            (&l2, &l1, false),
+            (&nf, &nf, false),
+            (&ind, &l1, false),
+            (&l1, &ind, false),
+        ] {
+            assert_eq!(super::owns_dir_probes(a, b), want);
+        }
         kernel.shutdown().await;
     }
 }

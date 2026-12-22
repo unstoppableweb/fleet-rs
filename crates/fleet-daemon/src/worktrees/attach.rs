@@ -29,8 +29,9 @@ use fleet_protocol::response::{AttachOutcome, AttachResult, WorktreeEntry};
 use fleet_store::{StoreError, WriteCmd};
 use futures::StreamExt as _;
 
+use super::identity::ResolvedPath;
 use super::index::{Attachment, PathMap};
-use super::{Inner, map_git, path_starts_with, same_dir_identity_async};
+use super::{Inner, map_git, same_dir_identity_async};
 use crate::error::{ServiceError, ServiceResult};
 
 /// Most candidates one discovery returns (a repository with more linked
@@ -56,14 +57,16 @@ struct Batch {
 /// A path that passed validation.
 enum Checked {
     /// Already tracked when it was looked at (re-checked under the lock).
-    Tracked(PathBuf),
+    Tracked(ResolvedPath),
     /// A worktree of the project's repository that is not tracked yet.
-    New(NewCheckout),
+    New(Box<NewCheckout>),
 }
 
 /// A validated, untracked checkout, ready to be inserted.
 struct NewCheckout {
     canonical: PathBuf,
+    canonical_resolved: ResolvedPath,
+    common_resolved: ResolvedPath,
     probe: Probe,
     branch: CompactString,
     /// The new row's label (see [`AttachItem::label`]), settled once the
@@ -121,12 +124,13 @@ impl Inner {
             let path = tokio::fs::canonicalize(&entry.path)
                 .await
                 .unwrap_or_else(|_| entry.path.clone());
-            if inside_any(&path, &home) {
+            if inside_any_async(&path, &home).await {
                 continue;
             }
+            let resolved = ResolvedPath::resolve_async(&path).await;
             let tracked = {
                 let st = self.state.read();
-                st.by_attached_path(&path)
+                st.by_attached_path(&resolved)
                     .filter(|id| st.get(*id).is_some_and(|e| e.row.project_id == project.id))
             };
             out.push(WorktreeCandidate {
@@ -252,17 +256,17 @@ impl Inner {
                             .as_ref()
                             .and_then(|hints| hints.get(&new.canonical).cloned())
                     });
-                    new
+                    *new
                 }
-                Ok(Checked::Tracked(canonical)) => {
+                Ok(Checked::Tracked(canonical_resolved)) => {
                     outcomes[i] = Some(
-                        self.tracked_outcome(&batch.project, &canonical)
+                        self.tracked_outcome(&batch.project, &canonical_resolved)
                             .unwrap_or_else(|| {
                                 // Detached between the check and the lock.
                                 AttachOutcome::Failed(
                                     ServiceError::conflict(format!(
                                         "{} was detached while it was being attached; try again",
-                                        canonical.display()
+                                        canonical_resolved.as_path().display()
                                     ))
                                     .into(),
                                 )
@@ -272,15 +276,15 @@ impl Inner {
                 }
             };
             // Another request may have attached it since the check.
-            if let Some(outcome) = self.tracked_outcome(&batch.project, &new.canonical) {
+            if let Some(outcome) = self.tracked_outcome(&batch.project, &new.canonical_resolved) {
                 outcomes[i] = Some(outcome);
                 continue;
             }
-            if let Some(&j) = first.get(&new.canonical) {
+            if let Some(&j) = first.get(&new.canonical_resolved) {
                 followers.push((i, j));
                 continue;
             }
-            first.insert(&new.canonical, i);
+            first.insert(&new.canonical_resolved, i);
             work.push((i, new, item.slug.clone()));
         }
 
@@ -295,8 +299,8 @@ impl Inner {
         for ((i, new, _), inserted) in work.iter().zip(inserted) {
             outcomes[*i] = Some(match inserted {
                 Ok(row) => {
-                    if !seen_commons.contains_key(&new.probe.common_dir) {
-                        seen_commons.insert(&new.probe.common_dir, ());
+                    if !seen_commons.contains_key(&new.common_resolved) {
+                        seen_commons.insert(&new.common_resolved, ());
                         commons.push(&new.probe.common_dir);
                     }
                     fresh.push((row.id, row.path.clone(), new.probe.common_dir.clone()));
@@ -359,14 +363,15 @@ impl Inner {
         let canonical = tokio::fs::canonicalize(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
-        if inside_any(&canonical, &batch.fleet_dirs) {
+        if inside_any_async(&canonical, &batch.fleet_dirs).await {
             return Err(ServiceError::invalid(format!(
                 "{} is inside fleet's own data directory; only worktrees of your own repository can be attached",
                 canonical.display()
             )));
         }
-        if self.attached_entry(&canonical).is_some() {
-            return Ok(Checked::Tracked(canonical));
+        let canonical_resolved = ResolvedPath::resolve_async(&canonical).await;
+        if self.attached_entry(&canonical_resolved).is_some() {
+            return Ok(Checked::Tracked(canonical_resolved));
         }
         let probe = attach::probe(&self.deps.git, &canonical, Priority::Interactive)
             .await
@@ -378,13 +383,16 @@ impl Inner {
             &probe,
         )
         .await?;
+        let common_resolved = ResolvedPath::resolve_async(&probe.common_dir).await;
         let branch = self.current_branch(&canonical).await;
-        Ok(Checked::New(NewCheckout {
+        Ok(Checked::New(Box::new(NewCheckout {
             canonical,
+            canonical_resolved,
+            common_resolved,
             probe,
             branch,
             label: None,
-        }))
+        })))
     }
 
     /// The common dir of the project's local repository, if it has one that
@@ -396,7 +404,7 @@ impl Inner {
             .ok()
     }
 
-    fn attached_entry(&self, path: &Path) -> Option<WorktreeEntry> {
+    fn attached_entry(&self, path: &ResolvedPath) -> Option<WorktreeEntry> {
         let st = self.state.read();
         let e = st.get(st.by_attached_path(path)?)?;
         Some(WorktreeEntry {
@@ -410,7 +418,11 @@ impl Inner {
     /// The result for a checkout that is already tracked: idempotent for the
     /// same project, a conflict for another one. `None` when it is not
     /// tracked.
-    fn tracked_outcome(&self, project: &Project, canonical: &Path) -> Option<AttachOutcome> {
+    fn tracked_outcome(
+        &self,
+        project: &Project,
+        canonical: &ResolvedPath,
+    ) -> Option<AttachOutcome> {
         let existing = self.attached_entry(canonical)?;
         Some(if existing.worktree.project_id == project.id {
             AttachOutcome::AlreadyAttached(existing)
@@ -418,7 +430,7 @@ impl Inner {
             AttachOutcome::Failed(
                 ServiceError::conflict(format!(
                     "{} is already attached to another project",
-                    canonical.display()
+                    canonical.as_path().display()
                 ))
                 .into(),
             )
@@ -487,10 +499,7 @@ impl Inner {
                 .file_name()
                 .and_then(|n| crate::projects::slug_from_name(&n.to_string_lossy()))
         });
-        let attachment = Attachment {
-            common: new.probe.common_dir.clone(),
-            admin: new.probe.admin_name(),
-        };
+        let attachment = Attachment::new(new.common_resolved.clone(), new.probe.admin_name());
         for attempt in 0..MAX_SLUG_ATTEMPTS {
             let slug = match (&preferred, attempt) {
                 (Some(s), 0) => s.clone(),
@@ -530,7 +539,7 @@ impl Inner {
                 Ok(_) => {
                     {
                         let mut st = self.state.write();
-                        st.insert(row.clone(), None);
+                        st.insert_resolved(row.clone(), new.canonical_resolved.clone(), None);
                         st.set_attachment(row.id, attachment);
                     }
                     self.deps
@@ -621,218 +630,218 @@ impl Inner {
     }
 }
 
-pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| path_starts_with(path, d))
+pub(super) async fn inside_any_async(path: &Path, dirs: &[PathBuf]) -> bool {
+    #[cfg(windows)]
+    {
+        let path = path.to_path_buf();
+        let dirs = dirs.to_vec();
+        let run = tokio::task::spawn_blocking(move || {
+            super::identity::with_blocking_probe_scope(|| {
+                inside_any_with(&path, &dirs, |p| ResolvedPath::resolve_blocking(p))
+            })
+        });
+        tokio::time::timeout(super::identity::IDENTITY_PROBE_DEADLINE, run)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        std::future::ready(dirs.iter().any(|d| path.starts_with(d))).await
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn inside_any_with(
+    path: &Path,
+    dirs: &[PathBuf],
+    mut probe: impl FnMut(&Path) -> ResolvedPath,
+) -> bool {
+    use super::identity::{DirMatch, DirProbe, ExactNormPath, compare_dir_probes};
+
+    let exact_path = ExactNormPath::from_path(path);
+    for dir in dirs {
+        let exact_dir = ExactNormPath::from_path(dir);
+        if exact_path.starts_with(&exact_dir) {
+            return true;
+        }
+        if !fleet_core::win_fs::path_starts_with_ci(path, dir) {
+            continue;
+        }
+        let dir_probe = probe(dir);
+        match dir_probe.probe() {
+            DirProbe::Indeterminate(_) | DirProbe::NotFound => return true,
+            DirProbe::Live { .. } => {
+                for ancestor in path.ancestors() {
+                    if !fleet_core::win_fs::path_starts_with_ci(ancestor, dir) {
+                        break;
+                    }
+                    let anc_probe = probe(ancestor);
+                    match compare_dir_probes(&anc_probe, &dir_probe) {
+                        DirMatch::Same | DirMatch::Indeterminate => return true,
+                        DirMatch::Distinct => {}
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use super::super::identity::{
+        DirMatch, DirProbe, ExactNormPath, WindowsAuthority, compare_dir_probes,
+    };
+    use super::super::windows_tests::{
+        ind_probe, init_git_repo, live_probe, nf_probe, open_test_kernel, run_git, test_project,
+        toggle_ascii_case, try_enable_case_sensitive, verbatim_form,
+    };
     use super::*;
 
     #[test]
-    fn inside_any_matches_case_separators_and_verbatim_prefixes() {
-        let fleet_dirs = vec![
+    fn inside_any_checks_identity_fails_closed_and_allows_case_sensitive_siblings() {
+        let dirs = vec![
             PathBuf::from(r"\\?\C:\Users\Alice\.fleet"),
             PathBuf::from(r"C:\Users\Alice\AppData\Local\Fleet\run"),
         ];
-        assert!(inside_any(
-            Path::new(r"c:\users\alice\.fleet\worktrees\proj\wt"),
-            &fleet_dirs
-        ));
-        assert!(inside_any(Path::new(r"C:/USERS/ALICE/.FLEET"), &fleet_dirs));
-        assert!(inside_any(
-            Path::new(r"\\?\c:\users\alice\appdata\local\fleet\run\nested"),
-            &fleet_dirs
-        ));
-        assert!(!inside_any(
-            Path::new(r"C:\Users\Alice\.fleet-extra\repo"),
-            &fleet_dirs
-        ));
-        assert!(!inside_any(
-            Path::new(r"C:\Users\Alice\Projects\repo"),
-            &fleet_dirs
-        ));
-    }
-
-    #[tokio::test]
-    async fn check_belongs_compares_directory_identity_for_local_common() {
-        use fleet_core::model::{ProjectState, WorktreeReuse};
-        use fleet_core::{ProjectId, Timestamp};
-
-        use super::super::identity::{WindowsAuthority, WindowsDirId, same_dir_identity_with};
-        use super::super::windows_tests::{
-            open_test_kernel, toggle_ascii_case, try_enable_case_sensitive, verbatim_form,
-        };
-
-        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (1u64, fid)) };
-        let unc = |host: &str, fid: u128| -> WindowsDirId {
-            (WindowsAuthority::Unc(host.to_owned()), (1u64, fid))
-        };
-        let lookup = |p: &Path| match p.to_str() {
-            Some(r"C:\cs\Repo\.git" | r"\\?\c:\cs\Repo\.git") => Ok(loc(100)),
-            Some(r"C:\cs\repo\.git") => Ok(loc(200)),
-            Some(r"\\srv\share\Repo\.git") => Ok(unc("srv", 100)),
-            _ => Err(std::io::ErrorKind::NotFound.into()),
-        };
-        assert!(!same_dir_identity_with(
-            Path::new(r"C:\cs\Repo\.git"),
-            Path::new(r"C:\cs\repo\.git"),
-            lookup,
-        ));
-        assert!(same_dir_identity_with(
-            Path::new(r"C:\cs\Repo\.git"),
-            Path::new(r"\\?\c:\cs\Repo\.git"),
-            lookup,
-        ));
-        assert!(!same_dir_identity_with(
-            Path::new(r"C:\cs\Repo\.git"),
-            Path::new(r"\\srv\share\Repo\.git"),
-            lookup,
-        ));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let kernel = open_test_kernel(tmp.path()).await;
-        let inner = &kernel.worktrees.inner;
-
-        let repo_a = tmp.path().join("RepoA");
-        let common_a = repo_a.join(".git");
-        let repo_b = tmp.path().join("RepoB");
-        let common_b = repo_b.join(".git");
-        std::fs::create_dir_all(&common_a).unwrap();
-        std::fs::create_dir_all(&common_b).unwrap();
-
-        let project = Project {
-            id: ProjectId::new(),
-            slug: Slug::parse("alpha").unwrap(),
-            name: "Alpha".into(),
-            source: ProjectSource::Local {
-                path: repo_a.clone(),
-            },
-            default_branch: "main".into(),
-            mirror_path: tmp.path().join("mirror.git"),
-            local_repo: Some(repo_a.clone()),
-            state: ProjectState::Ready,
-            created_at: Timestamp(1),
-            rank: None,
-            reuse: WorktreeReuse::default(),
-        };
-
-        let probe_same_alias = Probe {
-            git_dir: verbatim_form(&toggle_ascii_case(&common_a)),
-            common_dir: verbatim_form(&toggle_ascii_case(&common_a)),
-            toplevel: repo_a.clone(),
-        };
-        assert!(
-            inner
-                .check_belongs(&project, Some(&common_a), &repo_a, &probe_same_alias)
-                .await
-                .is_ok()
-        );
-
-        let probe_other = Probe {
-            git_dir: common_b.clone(),
-            common_dir: common_b.clone(),
-            toplevel: repo_b.clone(),
-        };
-        assert!(
-            inner
-                .check_belongs(&project, Some(&common_a), &repo_b, &probe_other)
-                .await
-                .is_err()
-        );
-
-        // Real case-sensitive NTFS siblings differing only in case must be refused.
-        let cs_parent = tmp.path().join("cs-attach");
-        std::fs::create_dir(&cs_parent).unwrap();
-        if try_enable_case_sensitive(&cs_parent) {
-            let cs_upper = cs_parent.join("Repo");
-            let cs_lower = cs_parent.join("repo");
-            let cs_upper_git = cs_upper.join(".git");
-            let cs_lower_git = cs_lower.join(".git");
-            std::fs::create_dir_all(&cs_upper_git).unwrap();
-            std::fs::create_dir_all(&cs_lower_git).unwrap();
-
-            let probe_lower = Probe {
-                git_dir: cs_lower_git.clone(),
-                common_dir: cs_lower_git.clone(),
-                toplevel: cs_lower.clone(),
-            };
-            assert!(
-                inner
-                    .check_belongs(&project, Some(&cs_upper_git), &cs_lower, &probe_lower)
-                    .await
-                    .is_err()
+        for (p, want) in [
+            (r"C:\Users\Alice\.fleet\worktrees\p\w", true),
+            (r"C:\Users\Alice\.fleet-extra\repo", false),
+            (r"C:\Users\Alice\Projects\repo", false),
+        ] {
+            assert_eq!(
+                inside_any_with(Path::new(p), &dirs, |_| panic!("no io")),
+                want
             );
         }
-
-        kernel.shutdown().await;
+        assert!(inside_any_with(
+            Path::new(r"c:\users\alice\.fleet\wt"),
+            &dirs,
+            |p| nf_probe(p)
+        ));
+        assert!(inside_any_with(
+            Path::new(r"C:/USERS/ALICE/.FLEET"),
+            &dirs,
+            |p| ind_probe(p)
+        ));
+        let anc_ind = |p: &Path| match p.to_str() {
+            Some(r"\\?\C:\Users\Alice\.fleet") => live_probe(p, 10),
+            _ => ind_probe(p),
+        };
+        assert!(inside_any_with(
+            Path::new(r"c:\users\alice\.fleet\wt"),
+            &dirs,
+            anc_ind
+        ));
+        let live_same = |p: &Path| match p.to_str() {
+            Some(
+                r"C:\Users\Alice\AppData\Local\Fleet\run"
+                | r"\\?\c:\users\alice\appdata\local\fleet\run",
+            ) => live_probe(p, 20),
+            _ => live_probe(p, 21),
+        };
+        assert!(inside_any_with(
+            Path::new(r"\\?\c:\users\alice\appdata\local\fleet\run\nested"),
+            &dirs,
+            live_same
+        ));
+        let sibling = |p: &Path| match p.to_str() {
+            Some(r"\\?\C:\Users\Alice\.fleet") => live_probe(p, 10),
+            Some(r"C:\Users\Alice\.FLEET") => live_probe(p, 30),
+            _ => live_probe(p, 31),
+        };
+        assert!(!inside_any_with(
+            Path::new(r"C:\Users\Alice\.FLEET\repo"),
+            &dirs,
+            sibling
+        ));
     }
 
     #[tokio::test]
-    async fn attach_after_same_volume_rename_attaches_new_path() {
-        use std::os::windows::process::CommandExt as _;
+    async fn check_belongs_and_same_volume_rename_enforce_directory_identity() {
+        use fleet_core::model::{CreatedVia, CreationKind};
 
-        use fleet_core::model::{CreatedVia, CreationKind, ProjectState, WorktreeReuse};
-
-        use super::super::identity;
-        use super::super::windows_tests::{open_test_kernel, toggle_ascii_case};
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let run_git = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
+        let unc = ResolvedPath::from_probe(
+            r"\\srv\share\Repo\.git",
+            DirProbe::Live {
+                id: (WindowsAuthority::Unc("srv".into()), (1, 100)),
+                final_exact: ExactNormPath::from_path(Path::new(r"\\srv\share\Repo\.git")),
+            },
+        );
+        assert_eq!(
+            compare_dir_probes(&live_probe(r"C:\cs\Repo\.git", 100), &unc),
+            DirMatch::Distinct
+        );
 
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let repo = tmp.path().join("main-repo");
-        let wt_old = tmp.path().join("wt-old");
-        let wt_new = tmp.path().join("wt-new");
-        std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]);
-        run_git(&repo, &["config", "user.name", "Test"]);
-        run_git(&repo, &["config", "user.email", "test@example.com"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        run_git(&repo, &["add", "README.md"]);
-        run_git(&repo, &["commit", "-m", "initial"]);
+        let (repo, wt_old, wt_new) = (
+            tmp.path().join("main-repo"),
+            tmp.path().join("wt-old"),
+            tmp.path().join("wt-new"),
+        );
+        init_git_repo(&repo);
         run_git(
             &repo,
             &["worktree", "add", "-b", "feat", wt_old.to_str().unwrap()],
         );
+        let (common_a, common_b) = (repo.join(".git"), tmp.path().join("RepoB").join(".git"));
+        std::fs::create_dir_all(&common_b).unwrap();
 
-        let kernel = open_test_kernel(&home).await;
+        let kernel = open_test_kernel(&tmp.path().join("home")).await;
         let inner = Arc::clone(&kernel.worktrees.inner);
         inner.ready().await.unwrap();
-
-        let project = Project {
-            id: ProjectId::new(),
-            slug: Slug::parse("rename-proj").unwrap(),
-            name: "Rename".into(),
-            source: ProjectSource::Local { path: repo.clone() },
-            default_branch: "main".into(),
-            mirror_path: inner.deps.paths.mirror(ProjectId::new()),
-            local_repo: Some(repo.clone()),
-            state: ProjectState::Ready,
-            created_at: Timestamp(1),
-            rank: None,
-            reuse: WorktreeReuse::default(),
-        };
+        let project = test_project(
+            "rename-proj",
+            repo.clone(),
+            inner.deps.paths.mirror(ProjectId::new()),
+            Some(repo.clone()),
+        );
         inner
             .deps
             .store
             .write(WriteCmd::UpsertProject(project.clone()))
             .await
             .unwrap();
+
+        let mk_probe = |dir: PathBuf, toplevel: PathBuf| Probe {
+            git_dir: dir.clone(),
+            common_dir: dir,
+            toplevel,
+        };
+        let alias_a = verbatim_form(&toggle_ascii_case(&common_a));
+        let p_ok = mk_probe(alias_a, repo.clone());
+        assert!(
+            inner
+                .check_belongs(&project, Some(&common_a), &repo, &p_ok)
+                .await
+                .is_ok()
+        );
+        let repo_b = tmp.path().join("RepoB");
+        let p_bad = mk_probe(common_b, repo_b.clone());
+        assert!(
+            inner
+                .check_belongs(&project, Some(&common_a), &repo_b, &p_bad)
+                .await
+                .is_err()
+        );
+
+        let cs_parent = tmp.path().join("cs-attach");
+        std::fs::create_dir(&cs_parent).unwrap();
+        if try_enable_case_sensitive(&cs_parent) {
+            let (u_git, l_git) = (cs_parent.join("Repo/.git"), cs_parent.join("repo/.git"));
+            std::fs::create_dir_all(&u_git).unwrap();
+            std::fs::create_dir_all(&l_git).unwrap();
+            let l_wt = cs_parent.join("repo");
+            let p_cs = mk_probe(l_git, l_wt.clone());
+            assert!(
+                inner
+                    .check_belongs(&project, Some(&u_git), &l_wt, &p_cs)
+                    .await
+                    .is_err()
+            );
+        }
 
         let origin = WorktreeCreation {
             via: CreatedVia::Daemon,
@@ -844,60 +853,42 @@ mod windows_tests {
             reused_from: None,
             reused_branch: None,
         };
-
-        let first = inner
-            .attach_many(
-                origin.clone(),
-                project.id,
-                vec![AttachItem::new(wt_old.clone())],
-            )
-            .await
-            .unwrap();
-        let old_entry = match &first[0].outcome {
-            AttachOutcome::Attached(entry) => entry.clone(),
-            other => panic!("expected Attached for initial path, got {other:?}"),
+        let attach_one = |p: PathBuf| {
+            let (inner, o, pid) = (Arc::clone(&inner), origin.clone(), project.id);
+            async move {
+                inner
+                    .attach_many(o, pid, vec![AttachItem::new(p)])
+                    .await
+                    .unwrap()
+                    .remove(0)
+                    .outcome
+            }
         };
-        let old_dir_id = identity::dir_id(&wt_old).unwrap();
-
-        // Same-volume rename keeps the NTFS directory id while removing the old path.
-        std::fs::rename(&wt_old, &wt_new).unwrap();
-        assert!(!wt_old.exists());
-        assert_eq!(identity::dir_id(&wt_new).unwrap(), old_dir_id);
-
-        let second = inner
-            .attach_many(
-                origin.clone(),
-                project.id,
-                vec![AttachItem::new(wt_new.clone())],
-            )
+        let AttachOutcome::Attached(old_entry) = attach_one(wt_old.clone()).await else {
+            panic!("expected Attached")
+        };
+        let old_id = ResolvedPath::resolve_async(&wt_old)
             .await
+            .dir_id()
+            .cloned()
             .unwrap();
-        let new_entry = match &second[0].outcome {
-            AttachOutcome::Attached(entry) => entry.clone(),
-            other => panic!("expected Attached after same-volume rename, got {other:?}"),
+        std::fs::rename(&wt_old, &wt_new).unwrap();
+        assert_eq!(
+            ResolvedPath::resolve_async(&wt_new).await.dir_id(),
+            Some(&old_id)
+        );
+        let AttachOutcome::Attached(new_entry) = attach_one(wt_new.clone()).await else {
+            panic!("expected Attached after rename")
         };
         assert_ne!(new_entry.worktree.id, old_entry.worktree.id);
         assert_eq!(
             new_entry.worktree.path,
             std::fs::canonicalize(&wt_new).unwrap()
         );
-
-        // Attaching the live renamed path via a case-toggled alias is idempotent.
-        let third = inner
-            .attach_many(
-                origin,
-                project.id,
-                vec![AttachItem::new(toggle_ascii_case(&wt_new))],
-            )
-            .await
-            .unwrap();
-        match &third[0].outcome {
-            AttachOutcome::AlreadyAttached(entry) => {
-                assert_eq!(entry.worktree.id, new_entry.worktree.id);
-            }
-            other => panic!("expected AlreadyAttached for live alias, got {other:?}"),
-        }
-
+        assert!(matches!(
+            attach_one(toggle_ascii_case(&wt_new)).await,
+            AttachOutcome::AlreadyAttached(e) if e.worktree.id == new_entry.worktree.id
+        ));
         kernel.shutdown().await;
     }
 }

@@ -522,10 +522,11 @@ impl Inner {
         cmds.push(WriteCmd::DeleteWorktree(old.id));
         cmds.push(WriteCmd::UpsertWorktree(row.clone()));
         self.deps.store.write(WriteCmd::Batch(cmds)).await?;
+        let path_resolved = super::identity::ResolvedPath::resolve_async(&row.path).await;
         {
             let mut st = self.state.write();
             st.remove(old.id);
-            st.insert(row.clone(), Some(admin));
+            st.insert_resolved(row.clone(), path_resolved, Some(admin));
             if let Some(entry) = st.get_mut(row.id) {
                 entry.busy = true;
                 entry.draining = true;
@@ -561,7 +562,7 @@ impl Inner {
             || ServiceError::conflict("checkout ownership proof failed; directory left untouched");
         if row.origin != WorktreeOrigin::Owned
             || !self.owns_dir(project, row).await
-            || !super::path_eq(
+            || !exact_path_matches(
                 &tokio::fs::canonicalize(&row.path)
                     .await
                     .map_err(|_| refuse())?,
@@ -582,7 +583,7 @@ impl Inner {
             .await
             .map_err(|_| refuse())?;
         let expected = mirror.join("worktrees").join(admin);
-        if !super::path_eq(
+        if !exact_path_matches(
             &tokio::fs::canonicalize(&expected)
                 .await
                 .map_err(|_| refuse())?,
@@ -794,7 +795,7 @@ impl Inner {
             let intent: Intent = serde_json::from_value(op.data.clone())
                 .map_err(|_| ServiceError::conflict("reuse intent is invalid"))?;
             if intent.new != row.id
-                || !super::path_eq(&intent.path, &row.path)
+                || !super::same_dir_identity_async(&intent.path, &row.path).await
                 || intent.branch != row.branch
                 || admin.as_ref().is_none_or(|admin| admin != intent.admin)
             {
@@ -998,6 +999,18 @@ fn hint_json_len(path: &Path) -> usize {
     escaped.saturating_add(2 + HINT_FIXED_JSON)
 }
 
+fn exact_path_matches(canonical: &Path, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        super::identity::ExactNormPath::from_path(canonical)
+            == super::identity::ExactNormPath::from_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        canonical == path
+    }
+}
+
 async fn verify_backlink(canonical_backlink: &Path, dotgit: &Path) -> bool {
     let same_file = super::same_file_identity_async(canonical_backlink, dotgit).await;
     verify_backlink_with(canonical_backlink, dotgit, |_, _| same_file)
@@ -1033,197 +1046,133 @@ fn is_regular_non_reparse_file(meta: &std::fs::Metadata) -> bool {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use fleet_core::model::{ProjectSource, ProjectState, WorktreeReuse};
-
-    use super::super::windows_tests::{open_test_kernel, toggle_ascii_case, verbatim_form};
+    use super::super::windows_tests::{
+        open_test_kernel, test_project, test_row, toggle_ascii_case, try_enable_case_sensitive,
+        verbatim_form,
+    };
     use super::*;
 
-    fn test_project(home: &Path, project_id: ProjectId, slug: Slug) -> Project {
-        Project {
-            id: project_id,
-            slug,
-            name: "Alpha".into(),
-            source: ProjectSource::Local {
-                path: home.join("origin"),
-            },
-            default_branch: "main".into(),
-            mirror_path: home.join("mirrors").join(format!("{project_id}.git")),
-            local_repo: None,
-            state: ProjectState::Ready,
-            created_at: Timestamp(1),
-            rank: None,
-            reuse: WorktreeReuse::default(),
-        }
-    }
-
-    fn test_row(project_id: ProjectId, slug: Slug, path: PathBuf) -> Worktree {
-        Worktree {
-            pinned: false,
-            base_branch: None,
-            id: WorktreeId::new(),
-            project_id,
-            slug,
-            branch: "fleet/reuse".into(),
-            base_ref: "refs/heads/main".into(),
-            path,
-            state: WorktreeState::Ready,
-            created_at: Timestamp(1),
-            origin: WorktreeOrigin::Owned,
-            label: None,
-            rank: None,
-            created_by: None,
-            recyclable_since: None,
-            group: None,
-        }
-    }
-
     #[tokio::test]
-    async fn prove_reuse_ownership_matches_case_and_verbatim_and_rejects_junctions() {
+    async fn prove_reuse_ownership_requires_exact_casing_and_rejects_junctions() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("fleet-home");
         let kernel = open_test_kernel(&home).await;
         let inner = &kernel.worktrees.inner;
-
-        let project_id = ProjectId::new();
-        let project_slug = Slug::parse("alpha").unwrap();
-        let wt_slug = Slug::parse("beta").unwrap();
-        let project = test_project(&home, project_id, project_slug.clone());
-
-        let checkout = inner
-            .owned_root
-            .join(project_slug.as_str())
-            .join(wt_slug.as_str());
-        let admin_name = "beta-admin";
+        let project = test_project(
+            "alpha",
+            home.join("origin"),
+            home.join("mirrors/p.git"),
+            None,
+        );
+        let (checkout, admin_name) = (inner.owned_root.join("alpha").join("beta"), "beta-admin");
         let admin_dir = project.mirror_path.join("worktrees").join(admin_name);
         std::fs::create_dir_all(&checkout).unwrap();
         std::fs::create_dir_all(&admin_dir).unwrap();
 
-        let plain_admin = fleet_core::win_fs::strip_verbatim(&admin_dir.to_string_lossy());
-        let plain_dotgit =
-            fleet_core::win_fs::strip_verbatim(&checkout.join(".git").to_string_lossy());
-        std::fs::write(
-            checkout.join(".git"),
-            format!("gitdir: {}\n", plain_admin.replace('\\', "/")),
-        )
-        .unwrap();
-        std::fs::write(
-            admin_dir.join("gitdir"),
-            format!("{}\n", plain_dotgit.replace('\\', "/")),
-        )
-        .unwrap();
+        let plain =
+            |p: &Path| fleet_core::win_fs::strip_verbatim(&p.to_string_lossy()).replace('\\', "/");
+        let (p_admin, p_dotgit) = (plain(&admin_dir), plain(&checkout.join(".git")));
+        std::fs::write(checkout.join(".git"), format!("gitdir: {p_admin}\n")).unwrap();
+        std::fs::write(admin_dir.join("gitdir"), format!("{p_dotgit}\n")).unwrap();
 
-        let row_case = test_row(project_id, wt_slug.clone(), toggle_ascii_case(&checkout));
+        // Mismatched casing refused; verbatim exact casing passes.
+        let row_case = test_row(
+            project.id,
+            "beta",
+            toggle_ascii_case(&checkout),
+            WorktreeOrigin::Owned,
+        );
+        assert!(
+            inner
+                .prove_reuse_ownership(&project, &row_case, admin_name)
+                .await
+                .is_err()
+        );
+        let row_verb = test_row(
+            project.id,
+            "beta",
+            verbatim_form(&checkout),
+            WorktreeOrigin::Owned,
+        );
         inner
-            .prove_reuse_ownership(&project, &row_case, admin_name)
+            .prove_reuse_ownership(&project, &row_verb, admin_name)
             .await
-            .expect("case and separator variant passes ownership proof");
+            .unwrap();
 
-        let row_verbatim = test_row(project_id, wt_slug, verbatim_form(&checkout));
-        inner
-            .prove_reuse_ownership(&project, &row_verbatim, admin_name)
-            .await
-            .expect("verbatim variant passes ownership proof");
-
-        // Replace expected/gitdir with an NTFS junction: must be refused.
+        // Junctions on gitdir, .git, and admin_dir must all be refused.
         let outside = tmp.path().join("outside-target");
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::remove_file(admin_dir.join("gitdir")).unwrap();
-        crate::win_fs::create_test_junction(&admin_dir.join("gitdir"), &outside);
-        assert!(
-            inner
-                .prove_reuse_ownership(&project, &row_case, admin_name)
-                .await
-                .is_err()
-        );
-        std::fs::remove_dir(admin_dir.join("gitdir")).unwrap();
-        std::fs::write(
-            admin_dir.join("gitdir"),
-            format!("{}\n", plain_dotgit.replace('\\', "/")),
-        )
-        .unwrap();
-
-        // Replace .git with an NTFS junction: must be refused.
-        std::fs::remove_file(checkout.join(".git")).unwrap();
-        crate::win_fs::create_test_junction(&checkout.join(".git"), &outside);
-        assert!(
-            inner
-                .prove_reuse_ownership(&project, &row_case, admin_name)
-                .await
-                .is_err()
-        );
-        std::fs::remove_dir(checkout.join(".git")).unwrap();
-
-        // Replace mirror/worktrees/<admin> with an NTFS junction pointing to a valid dir: refused.
-        std::fs::write(
-            checkout.join(".git"),
-            format!("gitdir: {}\n", plain_admin.replace('\\', "/")),
-        )
-        .unwrap();
-        std::fs::write(
-            outside.join("gitdir"),
-            format!("{}\n", plain_dotgit.replace('\\', "/")),
-        )
-        .unwrap();
+        for (target, restore) in [
+            (admin_dir.join("gitdir"), format!("{p_dotgit}\n")),
+            (checkout.join(".git"), format!("gitdir: {p_admin}\n")),
+        ] {
+            std::fs::remove_file(&target).unwrap();
+            crate::win_fs::create_test_junction(&target, &outside);
+            assert!(
+                inner
+                    .prove_reuse_ownership(&project, &row_verb, admin_name)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_dir(&target).unwrap();
+            std::fs::write(&target, restore).unwrap();
+        }
+        std::fs::write(outside.join("gitdir"), format!("{p_dotgit}\n")).unwrap();
         std::fs::remove_dir_all(&admin_dir).unwrap();
         crate::win_fs::create_test_junction(&admin_dir, &outside);
         assert!(
             inner
-                .prove_reuse_ownership(&project, &row_case, admin_name)
+                .prove_reuse_ownership(&project, &row_verb, admin_name)
                 .await
                 .is_err()
         );
-        // Direct no-follow open rejects traversing a junction ancestor even to a real file.
-        let direct_err = open_gitdir_no_follow(&admin_dir.join("gitdir")).unwrap_err();
-        assert_eq!(direct_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            open_gitdir_no_follow(&admin_dir.join("gitdir"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert!(open_gitdir_no_follow(&outside.join("gitdir")).is_ok());
         std::fs::remove_dir(&admin_dir).unwrap();
-
         kernel.shutdown().await;
     }
 
     #[tokio::test]
     async fn verify_backlink_refuses_distinct_case_only_dotgit() {
         use super::super::identity::{WindowsAuthority, WindowsDirId, same_dir_identity_with};
-        use super::super::windows_tests::try_enable_case_sensitive;
 
-        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (19u64, fid)) };
+        let loc = |fid: u128| -> WindowsDirId { (WindowsAuthority::Local, (19, fid)) };
         let lookup = |p: &Path| match p.to_str() {
             Some(r"C:\cs\Alpha\.git" | r"\\?\c:\cs\Alpha\.git" | r"C:\other\.git") => Ok(loc(10)),
             Some(r"C:\cs\alpha\.git") => Ok(loc(20)),
             _ => Err(std::io::ErrorKind::NotFound.into()),
         };
-
-        assert!(!verify_backlink_with(
-            Path::new(r"C:\cs\alpha\.git"),
-            Path::new(r"C:\cs\Alpha\.git"),
-            |a, b| same_dir_identity_with(a, b, lookup),
-        ));
-        assert!(!verify_backlink_with(
-            Path::new(r"C:\other\.git"),
-            Path::new(r"C:\cs\Alpha\.git"),
-            |a, b| same_dir_identity_with(a, b, lookup),
-        ));
-        assert!(verify_backlink_with(
-            Path::new(r"\\?\c:\cs\Alpha\.git"),
-            Path::new(r"C:\cs\Alpha\.git"),
-            |a, b| same_dir_identity_with(a, b, lookup),
-        ));
-
+        for (a, want) in [
+            (r"C:\cs\alpha\.git", false),
+            (r"C:\other\.git", false),
+            (r"\\?\c:\cs\Alpha\.git", true),
+        ] {
+            assert_eq!(
+                verify_backlink_with(Path::new(a), Path::new(r"C:\cs\Alpha\.git"), |x, y| {
+                    same_dir_identity_with(x, y, lookup)
+                }),
+                want
+            );
+        }
         let tmp = tempfile::tempdir().unwrap();
         let cs_dir = tmp.path().join("cs-backlink");
         std::fs::create_dir(&cs_dir).unwrap();
         if try_enable_case_sensitive(&cs_dir) {
-            let lower_wt = cs_dir.join("beta");
-            let upper_wt = cs_dir.join("Beta");
-            std::fs::create_dir(&lower_wt).unwrap();
-            std::fs::create_dir(&upper_wt).unwrap();
-            let lower_dotgit = lower_wt.join(".git");
-            let upper_dotgit = upper_wt.join(".git");
-            std::fs::write(&lower_dotgit, "gitdir: /a\n").unwrap();
-            std::fs::write(&upper_dotgit, "gitdir: /b\n").unwrap();
-
-            assert!(!verify_backlink(&upper_dotgit, &lower_dotgit).await);
-            assert!(verify_backlink(&lower_dotgit, &lower_dotgit).await);
+            let (l_dg, u_dg) = (
+                cs_dir.join("beta").join(".git"),
+                cs_dir.join("Beta").join(".git"),
+            );
+            std::fs::create_dir_all(l_dg.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(u_dg.parent().unwrap()).unwrap();
+            std::fs::write(&l_dg, "gitdir: /a\n").unwrap();
+            std::fs::write(&u_dg, "gitdir: /b\n").unwrap();
+            assert!(!verify_backlink(&u_dg, &l_dg).await);
+            assert!(verify_backlink(&l_dg, &l_dg).await);
         }
     }
 }
