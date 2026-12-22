@@ -50,7 +50,7 @@ fn single_line(placeholder: &str, cx: &mut gpui::App) -> Entity<TextInput> {
 }
 
 fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(std::path::PathBuf::from)
+    std::env::home_dir()
 }
 
 /// What the marketplace dialog is showing after the preview.

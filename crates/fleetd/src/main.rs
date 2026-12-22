@@ -235,6 +235,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let listeners = mcp::start(&kernel, &lock).await?;
     let remote_service = kernel.remote_control();
     let remote_connector = remote::connector(&home, kernel.remote_secret());
+    #[cfg(windows)]
+    let server = Server::bind_locked(std::sync::Arc::clone(&kernel), server_options, lock).await?;
+    #[cfg(not(windows))]
     let server = Server::bind_locked(std::sync::Arc::clone(&kernel), server_options, lock)?;
     signals::spawn(server.stop_token(), supervisor.clone())?;
     tokio::spawn(async move { kernel.release_startup_wakes().await });

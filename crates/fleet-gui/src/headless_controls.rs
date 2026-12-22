@@ -216,7 +216,7 @@ fn check_footer_keyboard(app: &mut HeadlessApp) -> Result<()> {
 
     // A shortcut to the sidebar takes the open menu with the keyboard.
     app.open_composer_menu("effort");
-    app.press("cmd-1")?;
+    app.press(crate::primary_key!("1"))?;
     expect(
         !app.composer_menu_open("effort") && !app.composer_focused(),
         "a menu does not outlive the keyboard leaving its dropdown",
@@ -768,7 +768,7 @@ fn check_new_session_entry_points(dir: &Path) -> Result<()> {
         "New session after closing another overlay",
     )?;
     app.dismiss_overlay();
-    app.press("cmd-t")?;
+    app.press(crate::primary_key!("t"))?;
     expect(app.has_overlay(), "cmd-t after closing an overlay")?;
     app.dismiss_overlay();
 
@@ -1168,10 +1168,10 @@ fn check_daemon_notice_and_projects_menu(dir: &Path) -> Result<()> {
         "Import from Canopy opens from the menu while projects exist",
     )?;
     app.dismiss_overlay();
-    app.press("cmd-shift-i")?;
+    app.press(crate::primary_key!("shift-i"))?;
     expect(app.has_overlay(), "cmd-shift-i opens the import flow")?;
     app.dismiss_overlay();
-    app.press("cmd-shift-o")?;
+    app.press(crate::primary_key!("shift-o"))?;
     expect(app.has_overlay(), "cmd-shift-o opens add project")?;
     app.dismiss_overlay();
     Ok(())

@@ -30,7 +30,7 @@ struct World {
 /// moves on, which the seed does not know.
 fn world() -> Result<World> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path().canonicalize()?;
+    let root = common::canon(tmp.path())?;
     let upstream = root.join("upstream");
     make_source(&upstream, "main", 40)?;
     git(&upstream, &["branch", "feature/x"])?;

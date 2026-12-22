@@ -293,6 +293,35 @@ async fn restoring_untracked_permissions_invalidates_the_cached_lower_bound() ->
 
 #[cfg(unix)]
 #[tokio::test]
+async fn untracked_edit_during_scan_discards_the_count() -> Result<()> {
+    let fx = fixture().await?;
+    let wt = add_wt(&fx, "untracked-edit").await?;
+    std::fs::write(wt.join("README"), "hello\ntracked\n")?;
+    std::fs::create_dir(wt.join("notes"))?;
+    let file = wt.join("notes/file");
+    std::fs::write(&file, "one\n")?;
+    let wrapper = common::fake_git(
+        &fx.root,
+        r#"for arg do if [ "$arg" = diff ]; then echo two >> notes/file; fi; done
+exec git "$@""#,
+    )?;
+    let runner = common::test_runner_with(|config| config.git_bin = wrapper);
+    let (status, cache) = status_with_diff(&runner, &wt, P, DiffInputs::default()).await?;
+    assert_eq!(std::fs::read_to_string(file)?, "one\ntwo\n");
+    assert!(cache.uncommitted.is_none());
+    assert!(status.diff.context("partial diff")?.untracked_capped);
+    let inputs = DiffInputs {
+        cache,
+        ..DiffInputs::default()
+    };
+    let (next, cache) = status_with_diff(&fx.runner, &wt, P, inputs).await?;
+    assert_eq!(next.diff.context("stable diff")?.uncommitted.added, 3);
+    assert!(cache.uncommitted.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn partial_diff_failures_keep_fresh_committed_counts_and_retry_on_the_next_scan() -> Result<()>
 {
     use std::os::unix::fs::PermissionsExt as _;
@@ -763,7 +792,12 @@ async fn conflict_marker_edits_are_counted_while_unmerged() -> Result<()> {
     git(&wt, &["commit", "-q", "-m", "main"])?;
     // The shared helper's identity: without one a runner with no global git
     // config refuses the merge before it can conflict.
-    let merge = Command::new("git")
+    #[cfg(windows)]
+    let null_cfg = "nul";
+    #[cfg(not(windows))]
+    let null_cfg = "/dev/null";
+    let mut merge_cmd = Command::new("git");
+    merge_cmd
         .args([
             "-c",
             "user.name=t",
@@ -776,9 +810,14 @@ async fn conflict_marker_edits_are_counted_while_unmerged() -> Result<()> {
             "topic",
         ])
         .current_dir(&wt)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()?;
+        .env("GIT_CONFIG_GLOBAL", null_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        merge_cmd.creation_flags(0x0800_0000);
+    }
+    let merge = merge_cmd.output()?;
     assert!(!merge.status.success());
     anyhow::ensure!(
         wt.join(".git").exists() && git(&wt, &["ls-files", "-u"])?.contains("README"),
@@ -1173,7 +1212,7 @@ async fn an_unborn_branch_measures_the_work_tree_against_the_empty_tree() -> Res
     // Staged, then deleted from the work tree: it is not in the work tree,
     // so it adds nothing (summing --cached and the unstaged diff gave +2/-2).
     std::fs::remove_file(repo.join("gone.txt"))?;
-    let repo = repo.canonicalize()?;
+    let repo = common::canon(&repo)?;
     let (st, _) = status_with_diff(&fx.runner, &repo, P, inputs(None)).await?;
     let diff = st.diff.context("diff")?;
     assert_eq!(

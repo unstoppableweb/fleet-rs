@@ -761,3 +761,75 @@ fn managed_name_deduplication_includes_reserved_namespace_rewrites() {
         assert!(fleet_core::mcp_servers::McpServerName::new(name).is_ok());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_symlinked_mcp_servers_dir_is_scanned() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_mcp = temp.path().join("real-mcp-servers");
+    fs::create_dir_all(&real_mcp).unwrap();
+    fs::write(
+        real_mcp.join("index.json"),
+        serde_json::to_vec(&json!({"version": 1, "servers": [{"id": "s1"}]})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        real_mcp.join("server-s1.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "server": {
+                "definition": {
+                    "id": "s1",
+                    "name": "Linked",
+                    "type": "command",
+                    "command": "npx",
+                    "args": ["-y", "linked"]
+                },
+                "configs": [{"id": "default", "name": "default"}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let root = temp.path().join("canopy");
+    fs::create_dir_all(&root).unwrap();
+    symlink(&real_mcp, root.join("mcp-servers")).unwrap();
+
+    let mut notes = Notes::default();
+    let items = scan(&root, &mut notes);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "Linked");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_migrations_accepts_relative_staging_path() {
+    let stdio = test_item(
+        json!({"id":"s", "name":"Files", "type":"command", "command":"npx", "args":["files"]}),
+        json!({"id":"default", "name":"default"}),
+    );
+    let scan = test_scan(vec![stdio.clone()]);
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::tempdir_in(&cwd).unwrap();
+    let staging = temp.path().join("imports").join("canopy");
+    stage_wrapper(
+        &staging,
+        "canopy-mcp-files",
+        stdio.id.as_str(),
+        &json!({"mcpServers":{"files":{"command":"npx", "args":["files"]}}}),
+    );
+
+    let rel = staging.strip_prefix(&cwd).unwrap();
+    assert!(
+        !rel.is_absolute(),
+        "expected relative path: {}",
+        rel.display()
+    );
+
+    let found = migrations(&scan, rel);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id.as_str(), "mcp_migration:canopy-mcp-files");
+}

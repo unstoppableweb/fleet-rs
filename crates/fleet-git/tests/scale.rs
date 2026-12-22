@@ -136,7 +136,7 @@ async fn scale(n: usize) -> Result<()> {
     for i in 0..n {
         let p = fx.path("wt").join(format!("w{i:04}"));
         if let Some(entry) = worktree::trash_checkout(&p, &trash).await? {
-            reaper.enqueue(entry);
+            reaper.enqueue(entry).await;
         }
     }
     let renamed = started.elapsed();

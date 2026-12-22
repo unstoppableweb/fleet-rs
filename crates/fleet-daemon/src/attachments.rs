@@ -28,9 +28,11 @@ mod cleanup;
 mod directory;
 
 pub(crate) use directory::Directory;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+#[cfg(any(unix, test))]
+use std::io::Write as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -40,9 +42,10 @@ use fleet_core::SessionId;
 use fleet_core::attachment::paths::SourceLocation;
 use fleet_core::attachment::{
     Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
-    MAX_PER_MESSAGE, MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION, SNIFF_BYTES, Size, classify,
-    disk_name,
+    MAX_PER_MESSAGE, SNIFF_BYTES, Size, classify, disk_name,
 };
+#[cfg(any(unix, test))]
+use fleet_core::attachment::{MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION};
 use fleet_core::event::{ContentBlock, TurnInput};
 use fleet_core::file_lock::FileLock;
 use fleet_protocol::StagedAttachment;
@@ -86,6 +89,15 @@ impl ReferenceScope {
 #[cfg(feature = "test-support")]
 type ClaimHook = fn(&Path, bool);
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct AccessProbes {
+    session_dir: std::sync::atomic::AtomicUsize,
+    caller_path: std::sync::atomic::AtomicUsize,
+    cancel_undo_done:
+        parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
+}
+
 /// The attachments store: one folder per session under the data root.
 #[derive(Debug, Clone)]
 pub struct Attachments {
@@ -96,6 +108,8 @@ pub struct Attachments {
     creates: std::sync::Arc<KeyedLocks>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
+    #[cfg(test)]
+    access_probes: Arc<AccessProbes>,
 }
 
 type SweepSnapshot = Vec<(SessionId, (KeyGuard, cleanup::Folder))>;
@@ -112,10 +126,18 @@ pub struct Resolved {
 }
 
 /// What [`Attachments::undo`] reverses.
+///
+/// On Windows, callers must drop bound file handles (`TurnInput` /
+/// `PreparedAttachment`) before calling [`Attachments::undo`], because
+/// verified file moves open the source exclusively.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Undo(Vec<Step>);
 
+/// Tracks initial-turn attachment copies until dispatch settles.
+///
+/// On Windows, callers must drop bound file handles before `finish` or
+/// `Drop` runs [`Attachments::undo`].
 pub(crate) struct InitialCopies {
     undo: Option<Undo>,
     dispatched: std::sync::atomic::AtomicBool,
@@ -166,15 +188,81 @@ impl Drop for InitialCopies {
 #[derive(Debug)]
 enum Step {
     /// A copy made for the message.
-    Remove(Directory, OsString, Arc<File>, Directory),
+    Remove(Directory, OsString, directory::EntryToken, Directory),
     /// An upload moved out of `staged/`: put it back.
     Restore {
         dir: Directory,
         now: OsString,
         staged: Directory,
         was: OsString,
-        expected: Arc<File>,
+        expected: directory::EntryToken,
     },
+}
+
+struct UndoOnDrop {
+    undo: Option<Undo>,
+    #[cfg(test)]
+    probes: Option<Arc<AccessProbes>>,
+}
+
+impl UndoOnDrop {
+    fn run(mut self) -> ServiceResult<()> {
+        let res = match self.undo.take() {
+            Some(undo) if !undo.0.is_empty() => undo.apply(),
+            _ => Ok(()),
+        };
+        #[cfg(test)]
+        self.notify_done();
+        res
+    }
+
+    #[cfg(test)]
+    fn notify_done(&mut self) {
+        if let Some(probes) = self.probes.take()
+            && let Some(tx) = probes.cancel_undo_done.lock().take()
+        {
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
+impl Drop for UndoOnDrop {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take()
+            && !undo.0.is_empty()
+        {
+            let _ = undo.apply();
+        }
+        #[cfg(test)]
+        self.notify_done();
+    }
+}
+
+struct PendingResolve {
+    inner: Option<(TurnInput, Vec<ContentBlock>, Undo)>,
+    #[cfg(test)]
+    probes: Arc<AccessProbes>,
+}
+
+impl Drop for PendingResolve {
+    fn drop(&mut self) {
+        if let Some((input, _blocks, undo)) = self.inner.take() {
+            // Release bound file handles before rollback (required on Windows).
+            drop(input);
+            let guard = UndoOnDrop {
+                undo: Some(undo),
+                #[cfg(test)]
+                probes: Some(Arc::clone(&self.probes)),
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = guard.run();
+                });
+            } else {
+                let _ = guard.run();
+            }
+        }
+    }
 }
 
 impl Resolved {
@@ -194,7 +282,35 @@ impl Attachments {
             creates: std::sync::Arc::default(),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
+            #[cfg(test)]
+            access_probes: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn note_session_dir_access(&self) {
+        self.access_probes
+            .session_dir
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn note_caller_path_probe(&self) {
+        self.access_probes
+            .caller_path
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn access_counts(&self) -> (usize, usize) {
+        (
+            self.access_probes
+                .session_dir
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.access_probes
+                .caller_path
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     #[cfg(feature = "test-support")]
@@ -261,6 +377,8 @@ impl Attachments {
             index.wait_for_reference_index().await?;
         }
         let home = self.home.clone();
+        #[cfg(test)]
+        let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let bind = |target: PathBuf| -> ServiceResult<Option<PathBuf>> {
                 let target = if target.is_absolute() {
@@ -272,6 +390,8 @@ impl Attachments {
                         .ok_or_else(refused_reference)?;
                     scope.cwd.join(target)
                 };
+                #[cfg(test)]
+                this.note_caller_path_probe();
                 check_target(&target, &home, |real| match &receiver {
                     Some((index, scope)) => index.reference_checkout(real, scope.owner, &scope.cwd),
                     None => Ok(None),
@@ -333,7 +453,19 @@ impl Attachments {
                         )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
-                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            #[cfg(windows)]
+                            if kind == HarnessKind::Claude {
+                                let path_str = path.to_str().ok_or_else(refused_reference)?;
+                                fleet_core::file_uri::try_path_to_literal_uri(path_str)
+                                    .filter(|uri| uri.starts_with("file:///"))
+                                    .ok_or_else(refused_reference)?
+                            } else {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
                         } else {
                             url::Url::from_file_path(path)
                                 .map_err(|()| refused_reference())?
@@ -353,10 +485,16 @@ impl Attachments {
     pub(crate) async fn resolve_with_privacy(
         &self,
         session: SessionId,
-        mut input: TurnInput,
+        input: TurnInput,
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
+        #[cfg(windows)]
+        if !input.attachments.is_empty() {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
         refuse_forged(&input)?;
         if input.attachments.is_empty() {
             self.reference_blocks(&input, receiver, false).await?;
@@ -365,6 +503,51 @@ impl Attachments {
                 undo: Undo::default(),
             });
         }
+        if !cfg!(unix) {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
+        self.resolve_local(session, input, hide_diagnostics, receiver)
+            .await
+    }
+
+    async fn resolve_local(
+        &self,
+        session: SessionId,
+        input: TurnInput,
+        hide_diagnostics: bool,
+        receiver: Option<ReferenceReceiver>,
+    ) -> ServiceResult<Resolved> {
+        self.resolve_local_with(
+            session,
+            input,
+            hide_diagnostics,
+            receiver,
+            bind_prepared_copy,
+        )
+        .await
+    }
+
+    async fn resolve_local_with<B>(
+        &self,
+        session: SessionId,
+        mut input: TurnInput,
+        hide_diagnostics: bool,
+        receiver: Option<ReferenceReceiver>,
+        mut bind: B,
+    ) -> ServiceResult<Resolved>
+    where
+        B: FnMut(
+                &Path,
+                SessionId,
+                &Path,
+                Arc<File>,
+                &mut fleet_core::handoff::InputMeta,
+            ) -> io::Result<(u64, Vec<u8>)>
+            + Send
+            + 'static,
+    {
         if input.attachments.len() > MAX_PER_MESSAGE {
             return Err(ServiceError::invalid(format!(
                 "{} files attached; a message can carry at most {MAX_PER_MESSAGE}",
@@ -378,21 +561,31 @@ impl Attachments {
         }
         let requests = std::mem::take(&mut input.attachments);
         let this = self.clone();
-        let (mut input, blocks, undo) = tokio::task::spawn_blocking(move || {
+        let mut pending = tokio::task::spawn_blocking(move || {
             let mut undo = Undo::default();
             if requests.is_empty() {
-                return Ok((input, Vec::new(), undo));
+                return Ok(PendingResolve {
+                    inner: Some((input, Vec::new(), undo)),
+                    #[cfg(test)]
+                    probes: Arc::clone(&this.access_probes),
+                });
             }
-            match this.copy_in(
+            match this.copy_in_with(
                 session,
                 &requests,
                 &mut input.meta,
                 &mut undo,
                 hide_diagnostics,
                 receiver.as_ref(),
+                &mut bind,
             ) {
-                Ok(blocks) => Ok((input, blocks, undo)),
+                Ok(blocks) => Ok(PendingResolve {
+                    inner: Some((input, blocks, undo)),
+                    #[cfg(test)]
+                    probes: Arc::clone(&this.access_probes),
+                }),
                 Err(e) => {
+                    drop(input);
                     undo.apply()?;
                     Err(e)
                 }
@@ -406,6 +599,9 @@ impl Attachments {
                 ServiceError::internal(format!("attachment task: {error}"))
             }
         })??;
+        let Some((mut input, blocks, undo)) = pending.inner.take() else {
+            return Err(ServiceError::internal("attachment result unavailable"));
+        };
         input.content.extend(blocks);
         Ok(Resolved { input, undo })
     }
@@ -419,12 +615,21 @@ impl Attachments {
         if undo.0.is_empty() {
             return Ok(());
         }
-        tokio::task::spawn_blocking(move || undo.apply())
+        let guard = UndoOnDrop {
+            undo: Some(undo),
+            #[cfg(test)]
+            probes: None,
+        };
+        tokio::task::spawn_blocking(move || guard.run())
             .await
             .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
 
-    fn copy_in(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal copy helper threads bind seam through batch loop"
+    )]
+    fn copy_in_with<B>(
         &self,
         session: SessionId,
         requests: &[AttachmentRequest],
@@ -432,7 +637,17 @@ impl Attachments {
         undo: &mut Undo,
         hide_diagnostics: bool,
         receiver: Option<&ReferenceReceiver>,
-    ) -> ServiceResult<Vec<ContentBlock>> {
+        bind: &mut B,
+    ) -> ServiceResult<Vec<ContentBlock>>
+    where
+        B: FnMut(
+            &Path,
+            SessionId,
+            &Path,
+            Arc<File>,
+            &mut fleet_core::handoff::InputMeta,
+        ) -> io::Result<(u64, Vec<u8>)>,
+    {
         let io_failure = |action, error: &std::io::Error| {
             if let Some(reason) = filesystem_refusal(error) {
                 reason
@@ -442,6 +657,8 @@ impl Attachments {
                 internal(action, error)
             }
         };
+        #[cfg(test)]
+        self.note_session_dir_access();
         let dir = Directory::session(&self.home, session)
             .map_err(|e| io_failure("open the attachments folder", &e))?;
         if dir.path.to_str().is_none_or(|d| d.contains(['\n', '\r'])) {
@@ -459,7 +676,9 @@ impl Attachments {
             let read_failure = |error: std::io::Error| {
                 if let Some(reason) = filesystem_refusal(&error) {
                     reason
-                } else if error.kind() == io::ErrorKind::ResourceBusy {
+                } else if error.kind() == io::ErrorKind::ResourceBusy
+                    || (cfg!(windows) && error.raw_os_error() == Some(32))
+                {
                     ServiceError::conflict(error.to_string())
                 } else if error.kind() == io::ErrorKind::PermissionDenied {
                     ServiceError::invalid(
@@ -478,12 +697,17 @@ impl Attachments {
                     "cannot attach {shown}: the path must be absolute"
                 )));
             }
+            #[cfg(test)]
+            self.note_caller_path_probe();
             let location = SourceLocation::resolve(&request.path)
                 .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
             if let Some((index, scope)) = receiver {
                 index.reference_checkout(location.path(), scope.owner, &scope.cwd)?;
             }
-            let real = location.attachment(&home, session).map_err(read_failure)?;
+            let admitted = location
+                .admit_attachment(&home, session)
+                .map_err(read_failure)?;
+            let real = admitted.path().to_path_buf();
             let leaf = real.file_name();
             let staging = (real.parent() == Some(staged.as_path()))
                 .then(|| dir.child(STAGED))
@@ -493,8 +717,15 @@ impl Attachments {
                 .as_ref()
                 .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
             let source = match owned {
-                Some(parent) => parent.entry(leaf.ok_or_else(refused_reference)?),
-                None => fleet_core::attachment::paths::open_regular(&real),
+                Some(parent) => {
+                    parent
+                        .entry(leaf.ok_or_else(refused_reference)?)
+                        .and_then(|file| {
+                            admitted.verify_file(&file)?;
+                            Ok(file)
+                        })
+                }
+                None => admitted.open_regular(),
             }
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::IsADirectory {
@@ -505,6 +736,7 @@ impl Attachments {
                     read_failure(error)
                 }
             })?;
+            drop(admitted);
             let meta = source.metadata().map_err(read_failure)?;
             if meta.len() > MAX_FILE_BYTES {
                 return Err(ServiceError::invalid(format!(
@@ -532,9 +764,22 @@ impl Attachments {
                     staged.claim_hook = *self.claim_hook.read();
                     staged
                 };
+                #[cfg(unix)]
+                let (source, expected) = {
+                    let source = Arc::new(source);
+                    let expected = directory::EntryToken::from_arc(&source);
+                    (source, expected)
+                };
+                #[cfg(not(unix))]
+                let expected = directory::EntryToken::from_file(&source).map_err(read_failure)?;
+                #[cfg(windows)]
+                let expected_id = directory::file_ino(&source).map_err(read_failure)?;
+                #[cfg(windows)]
+                drop(source);
+                #[cfg(not(any(unix, windows)))]
                 let source = Arc::new(source);
                 let (to, ()) = staged
-                    .with_claim(was, &source, &dir, |entry| {
+                    .with_claim(was, &expected, &dir, |entry| {
                         with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
                     })
                     .map_err(|error| match error.kind() {
@@ -546,34 +791,36 @@ impl Attachments {
                     now: to.clone(),
                     staged,
                     was: was.into(),
-                    expected: Arc::clone(&source),
+                    expected,
                 });
+                #[cfg(windows)]
+                let source = {
+                    let reopened = dir.entry(&to).map_err(read_failure)?;
+                    if directory::file_ino(&reopened).map_err(read_failure)? != expected_id {
+                        return Err(read_failure(io::Error::new(
+                            io::ErrorKind::ResourceBusy,
+                            "attachment entry changed",
+                        )));
+                    }
+                    Arc::new(reopened)
+                };
                 (dir.path.join(to), source)
             } else if real.parent() == Some(dir.path.as_path()) {
                 // Already this session's (sent before): attach it again.
                 (real, Arc::new(source))
             } else {
-                let (to, file, workspace) =
+                let (to, file, expected, workspace) =
                     copy_file(source, &dir, &file_name).map_err(read_failure)?;
-                let file = Arc::new(file);
-                undo.0.push(Step::Remove(
-                    dir.clone(),
-                    to.clone(),
-                    Arc::clone(&file),
-                    workspace,
-                ));
+                undo.0
+                    .push(Step::Remove(dir.clone(), to.clone(), expected, workspace));
                 (dir.path.join(to), file)
             };
             let name = match &request.name {
                 Some(name) => display_name(name)?,
                 None => CompactString::from(file_name),
             };
-            let copy = fleet_core::attachment::paths::PreparedAttachment::bind(
-                &home, session, &stored, file,
-            )
-            .map_err(read_failure)?;
-            let (size, head) = copy.prefix(SNIFF_BYTES).map_err(read_failure)?;
-            delivery.add_copy(copy);
+            let (size, head) =
+                bind(&home, session, &stored, file, delivery).map_err(read_failure)?;
             let (kind, mime) = classify(&name, &head);
             let path = stored
                 .to_str()
@@ -598,9 +845,35 @@ impl Attachments {
     ///
     /// `InvalidRequest` for an empty or oversized upload or a bad name,
     /// `Conflict` when the session already holds
-    /// [`MAX_STAGED_PER_SESSION`] unsent uploads, `Internal` when the folder
-    /// cannot be written.
+    /// [`fleet_core::attachment::MAX_STAGED_PER_SESSION`] unsent uploads,
+    /// `Internal` when the folder cannot be written.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "Unix stages uploads asynchronously in the attachment workspace"
+        )
+    )]
     pub async fn stage(
+        &self,
+        session: SessionId,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        #[cfg(not(unix))]
+        {
+            let _ = (session, name, data);
+            Err(ServiceError::unsupported(
+                "attachment staging is unavailable on this platform",
+            ))
+        }
+        #[cfg(unix)]
+        self.stage_local(session, name, data).await
+    }
+
+    #[cfg(any(unix, test))]
+    async fn stage_local(
         &self,
         session: SessionId,
         name: String,
@@ -618,13 +891,19 @@ impl Attachments {
             )));
         }
         let home = self.home.clone();
+        #[cfg(test)]
+        let this = self.clone();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            this.note_session_dir_access();
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
-            parent.fd.try_lock_shared().map_err(|error| match error {
-                fs::TryLockError::WouldBlock => ServiceError::conflict("staged uploads are in use"),
-                fs::TryLockError::Error(error) => internal("lock the uploads folder", &error),
+            let _shared = parent.try_lock_staged_shared().map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    ServiceError::conflict("staged uploads are in use")
+                } else {
+                    internal("lock the uploads folder", &error)
+                }
             })?;
-            let _shared = FileLock::adopt(Arc::clone(&parent.fd));
             let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
@@ -635,7 +914,10 @@ impl Attachments {
             let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
-                dir.with_claim(&leaf, &file, &parent, directory::Claim::discard)
+                let expected =
+                    directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
+                drop(file);
+                dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard)
                     .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
             }
@@ -675,9 +957,24 @@ impl Attachments {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
         }
+        if !cfg!(unix) && send.is_some() {
+            return Err(ServiceError::unsupported(
+                "attachment delivery is unavailable on this platform",
+            ));
+        }
+        self.staged_uploads_local(session, send).await
+    }
+
+    async fn staged_uploads_local(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(files) = send {
+                #[cfg(test)]
+                store.note_session_dir_access();
                 let dir = match store
                     .cleanup_root()
                     .and_then(|root| root.dir.existing(session.to_string().as_ref()))
@@ -688,6 +985,8 @@ impl Attachments {
                 let staged = dir.path.join(STAGED);
                 let mut uploads = Vec::new();
                 for file in files {
+                    #[cfg(test)]
+                    store.note_caller_path_probe();
                     match file.path.canonicalize() {
                         Ok(path) if path.parent() == Some(staged.as_path()) => {
                             uploads.push((file.path, Some(path)));
@@ -705,8 +1004,7 @@ impl Attachments {
                 if uploads.is_empty() {
                     return Ok(None);
                 }
-                dir.fd.try_lock_shared()?;
-                let lock = FileLock::adopt(dir.fd);
+                let lock = dir.try_lock_staged_shared()?;
                 if uploads.into_iter().any(|(path, resolved)| {
                     resolved.is_none() || path.canonicalize().ok() != resolved
                 }) {
@@ -714,6 +1012,8 @@ impl Attachments {
                 }
                 return Ok(Some(lock));
             }
+            #[cfg(test)]
+            store.note_session_dir_access();
             let folder = match store
                 .cleanup_root()
                 .and_then(|root| root.folder_for_discard(session))
@@ -764,7 +1064,7 @@ impl Attachments {
                     }
                     let reservation = creates.try_lock(key)?;
                     let folder = root.folder(id).ok()?;
-                    (directory::file_ino(&folder.dir.fd.metadata().ok()?) == Some(ino))
+                    (directory::file_ino(&folder.dir.fd).ok() == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
                 .collect()
@@ -916,6 +1216,98 @@ fn check_reference_for(
         .ok_or_else(refused_reference)
 }
 
+#[cfg(windows)]
+fn windows_claude_relative_literal(trimmed: &str) -> Option<PathBuf> {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let literal = &trimmed[7..];
+    if literal.is_empty()
+        || literal.contains(['\\', ':', '%', '?', '#'])
+        || literal.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if literal == "." || literal.starts_with("./") {
+        let path = Path::new(literal);
+        if path.is_absolute()
+            || !path.components().all(|component| match component {
+                std::path::Component::CurDir => true,
+                std::path::Component::Normal(seg) => seg
+                    .to_str()
+                    .is_some_and(|s| !fleet_core::file_uri::is_invalid_windows_component(s)),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        return Some(path.to_path_buf());
+    }
+    if !literal.contains('/') && !fleet_core::file_uri::is_invalid_windows_component(literal) {
+        return Some(PathBuf::from(literal));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_claude_drive_uri(trimmed: &str) -> Option<PathBuf> {
+    let rest = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &trimmed[7..])?;
+    let rest = if rest
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    let after_slash = rest.strip_prefix('/')?;
+    if !fleet_core::file_uri::is_windows_drive_path(after_slash)
+        || after_slash.contains(['\\', '?', '#'])
+        || after_slash.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let hex = |b: u8| u8::try_from(char::from(b).to_digit(16)?).ok();
+    let bytes = after_slash.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let val = (bytes.get(i + 1).copied().and_then(hex)? << 4)
+                | bytes.get(i + 2).copied().and_then(hex)?;
+            if val == 0 || matches!(val, b'/' | b'\\') {
+                return None;
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) || decoded[2..].contains('\\') {
+        return None;
+    }
+    let tail = &decoded[3..];
+    if !tail.is_empty()
+        && tail
+            .strip_suffix('/')
+            .unwrap_or(tail)
+            .split('/')
+            .any(fleet_core::file_uri::is_invalid_windows_component)
+    {
+        return None;
+    }
+    Some(PathBuf::from(decoded.replace('/', r"\")))
+}
+
 fn reference_path(
     uri: &str,
     kind: fleet_core::model::HarnessKind,
@@ -924,6 +1316,18 @@ fn reference_path(
     use fleet_core::model::HarnessKind::{Claude, Codex};
     if uri.trim().is_empty() || uri.eq_ignore_ascii_case("file://") {
         return Err(refused_reference());
+    }
+    #[cfg(windows)]
+    if kind == Claude {
+        let trimmed = uri.trim_start();
+        if trimmed
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        {
+            return windows_claude_relative_literal(trimmed)
+                .or_else(|| windows_claude_drive_uri(trimmed))
+                .ok_or_else(refused_reference);
+        }
     }
     let target = if matches!(kind, Claude | Codex)
         && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
@@ -991,6 +1395,8 @@ fn cleanup_ok(result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
         Err(e) => {
             tracing::warn!(kind = ?e.kind(), "could not remove attachments");
             false
@@ -1016,6 +1422,10 @@ fn with_free_name<T>(
     let name = disk_name(name);
     for n in 1..=MAX_SUFFIX {
         let leaf = candidate(&name, n);
+        #[cfg(windows)]
+        if fleet_core::win_fs::is_reserved_device_name(&leaf) {
+            continue;
+        }
         match reserve(&leaf) {
             Ok(value) => return Ok((leaf.into(), value)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1028,21 +1438,96 @@ fn with_free_name<T>(
     ))
 }
 
+fn bind_prepared_copy(
+    home: &Path,
+    session: SessionId,
+    stored: &Path,
+    file: Arc<File>,
+    delivery: &mut fleet_core::handoff::InputMeta,
+) -> io::Result<(u64, Vec<u8>)> {
+    let copy =
+        fleet_core::attachment::paths::PreparedAttachment::bind(home, session, stored, file)?;
+    let prefix = copy.prefix(SNIFF_BYTES)?;
+    delivery.add_copy(copy);
+    Ok(prefix)
+}
+
 /// Copies the open source (already checked to be a regular file within the limit)
 /// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
 /// a file that grew past it meanwhile is refused.
 fn copy_file(
+    source: File,
+    dir: &Directory,
+    name: &str,
+) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
+    copy_file_with_reopen(source, dir, name, directory::Directory::entry)
+}
+
+fn copy_file_with_reopen(
     mut source: File,
     dir: &Directory,
     name: &str,
-) -> io::Result<(OsString, File, Directory)> {
+    reopen: impl FnOnce(&Directory, &OsStr) -> io::Result<File>,
+) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
+    #[cfg(not(windows))]
+    let _ = reopen;
     let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
+    #[cfg(not(unix))]
+    let expected = directory::EntryToken::from_file(&dest);
+    #[cfg(windows)]
+    drop(dest);
     let error = match copied {
         Ok(n) if n <= MAX_FILE_BYTES => {
-            match with_free_name(name, |name| entry.move_to(dir, name.as_ref())) {
-                Ok((leaf, ())) => return Ok((leaf, dest, entry.into_workspace())),
+            let moved =
+                || with_free_name(name, |n| entry.move_to(dir, n.as_ref())).map(|(l, ())| l);
+            #[cfg(not(unix))]
+            let res = expected.and_then(|t| moved().map(|l| (l, t)));
+            #[cfg(unix)]
+            let res = moved().map(|l| {
+                let d = Arc::new(dest);
+                let t = directory::EntryToken::from_arc(&d);
+                (l, d, t)
+            });
+            match res {
+                #[cfg(unix)]
+                Ok((leaf, dest, expected)) => {
+                    return Ok((leaf, dest, expected, entry.into_workspace()));
+                }
+                #[cfg(not(unix))]
+                Ok((leaf, expected)) => {
+                    let workspace = entry.into_workspace();
+                    #[cfg(windows)]
+                    let dest = match reopen(dir, &leaf) {
+                        Ok(reopened) => {
+                            if !expected.matches(&reopened)? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ResourceBusy,
+                                    "attachment entry changed",
+                                ));
+                            }
+                            Arc::new(reopened)
+                        }
+                        Err(err) => {
+                            return match dir.claim_in(
+                                &leaf,
+                                &expected,
+                                workspace,
+                                directory::Claim::discard,
+                            ) {
+                                Ok(()) => Err(err),
+                                Err(_) => Err(io::Error::new(
+                                    io::ErrorKind::ResourceBusy,
+                                    "attachment rollback could not finish",
+                                )),
+                            };
+                        }
+                    };
+                    #[cfg(not(windows))]
+                    let dest = Arc::new(dest);
+                    return Ok((leaf, dest, expected, workspace));
+                }
                 Err(error) => error,
             }
         }
@@ -1066,14 +1551,20 @@ mod tests {
         let store = Attachments::new(&Paths::new(base.path()));
         let session = SessionId::new();
         for name in ["first", "second"] {
-            store.stage(session, name.into(), vec![1]).await.unwrap();
+            store
+                .stage_local(session, name.into(), vec![1])
+                .await
+                .unwrap();
         }
         let staged = store.session_dir(session).join(STAGED);
         store.staged_uploads(session, None).await.unwrap();
         assert!(staged.is_dir(), "discard removed the staging directory");
         assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
         store.staged_uploads(session, None).await.unwrap();
-        let fresh = store.stage(session, "fresh".into(), vec![2]).await.unwrap();
+        let fresh = store
+            .stage_local(session, "fresh".into(), vec![2])
+            .await
+            .unwrap();
         assert_eq!(fs::read(fresh.path).unwrap(), [2]);
     }
 
@@ -1084,7 +1575,8 @@ mod tests {
         let session = SessionId::new();
         let dir = Directory::session(base.path(), session).unwrap();
         let sent = dir.path.join(STAGED);
-        fs::write(&sent, b"sent file").unwrap();
+        dir.create(STAGED).unwrap().write_all(b"sent file").unwrap();
+        drop(dir);
         store
             .staged_uploads(session, None)
             .await
@@ -1099,17 +1591,38 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let store = Attachments::new(&Paths::new(base.path()));
         let session = SessionId::new();
-        let upload = store.stage(session, "note".into(), vec![1]).await.unwrap();
-        let folder = store.cleanup_root().unwrap().folder(session).unwrap();
-        folder.dir.fd.try_lock().unwrap();
+        let upload = store
+            .stage_local(session, "note".into(), vec![1])
+            .await
+            .unwrap();
+        #[cfg(windows)]
+        let mut folder = store
+            .cleanup_root()
+            .unwrap()
+            .folder_for_discard(session)
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
+        #[cfg(not(windows))]
+        let lock = folder.dir.try_lock_staged_exclusive().unwrap();
         folder.stop().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
-        let busy = store.staged_uploads(session, files()).await.unwrap_err();
+        let busy = store
+            .staged_uploads_local(session, files())
+            .await
+            .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
+        #[cfg(not(windows))]
+        drop(lock);
         drop(folder);
-        let missing = store.staged_uploads(session, files()).await.unwrap_err();
+        let missing = store
+            .staged_uploads_local(session, files())
+            .await
+            .unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidRequest);
         assert!(missing.not_sent);
+        let (session_hits, path_hits) = store.access_counts();
+        assert!(session_hits > 0 && path_hits > 0);
     }
 
     #[cfg(unix)]
@@ -1182,6 +1695,16 @@ mod tests {
             let literal = dir.path().join(name);
             fs::write(&literal, b"synthetic").unwrap();
             let uri = format!("file://{}", literal.display());
+            #[cfg(windows)]
+            {
+                let claude_uri =
+                    fleet_core::file_uri::try_path_to_literal_uri(literal.to_str().unwrap())
+                        .unwrap();
+                check_reference_for(&claude_uri, &home, Claude, |_| Ok(None)).unwrap();
+                assert!(check_reference_for(&uri, &home, Claude, |_| Ok(None)).is_err());
+                check_reference_for(&uri, &home, Codex, |_| Ok(None)).unwrap();
+            }
+            #[cfg(not(windows))]
             for kind in [Claude, Codex] {
                 check_reference_for(&uri, &home, kind, |_| Ok(None)).unwrap();
             }
@@ -1257,9 +1780,10 @@ mod tests {
         let session = SessionId::new();
         let writing = store.hold_create(session).await;
         let folder = store.session_dir(session);
-        Directory::session(base.path(), session).unwrap();
+        let dir = Directory::session(base.path(), session).unwrap();
+        dir.create("note").unwrap().write_all(b"fixture").unwrap();
+        drop(dir);
         let copy = folder.join("note");
-        fs::write(&copy, b"fixture").unwrap();
         let snapshot = store.sweep_snapshot().await;
         assert_eq!(store.sweep(snapshot, |_| false).await, 0);
         assert!(copy.exists());
@@ -1285,5 +1809,1034 @@ mod tests {
         assert!(display_name("").is_err());
         assert!(display_name("a\nb").is_err());
         assert!(display_name(&"x".repeat(300)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_resolve_staged_external_and_rollback() {
+        let base = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+
+        let ext_file = ext.path().join("ext.txt");
+        fs::write(&ext_file, b"external").unwrap();
+        let dir = Directory::session(base.path(), session).unwrap();
+        let src = File::open(&ext_file).unwrap();
+        let (leaf, copied, tok, workspace) = copy_file(src, &dir, "ext.txt").unwrap();
+        assert_eq!(leaf, "ext.txt");
+        drop(copied);
+        assert_eq!(fs::read(dir.path.join(&leaf)).unwrap(), b"external");
+        Undo(vec![Step::Remove(
+            dir.clone(),
+            leaf.clone(),
+            tok,
+            workspace,
+        )])
+        .apply()
+        .unwrap();
+        assert!(!dir.path.join(&leaf).exists());
+        drop(dir);
+
+        let up = store
+            .stage_local(session, "up.txt".into(), b"staged".to_vec())
+            .await
+            .unwrap();
+        match store
+            .resolve_local(
+                session,
+                TurnInput::text("s").with_attachments(vec![AttachmentRequest::new(&up.path)]),
+                false,
+                None,
+            )
+            .await
+        {
+            Ok(res) => {
+                assert!(!up.path.exists());
+                assert_eq!(
+                    fs::read(store.session_dir(session).join("up.txt")).unwrap(),
+                    b"staged"
+                );
+                let (input, undo) = res.into_parts();
+                drop(input);
+                store.undo(undo).await.unwrap();
+                assert_eq!(fs::read(&up.path).unwrap(), b"staged");
+            }
+            Err(err) => {
+                assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+                assert!(err.message.contains("unsupported"), "{}", err.message);
+                assert_eq!(fs::read(&up.path).unwrap(), b"staged");
+                assert!(!store.session_dir(session).join("up.txt").exists());
+            }
+        }
+
+        match store
+            .resolve_local(
+                session,
+                TurnInput::text("e").with_attachments(vec![AttachmentRequest::new(&ext_file)]),
+                false,
+                None,
+            )
+            .await
+        {
+            Ok(res) => {
+                assert_eq!(
+                    fs::read(store.session_dir(session).join("ext.txt")).unwrap(),
+                    b"external"
+                );
+                let (input, undo) = res.into_parts();
+                drop(input);
+                store.undo(undo).await.unwrap();
+                assert!(!store.session_dir(session).join("ext.txt").exists());
+            }
+            Err(err) => {
+                assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+                assert!(
+                    err.message.contains("unsupported") || err.message.contains("unavailable"),
+                    "{}",
+                    err.message
+                );
+                assert!(!store.session_dir(session).join("ext.txt").exists());
+            }
+        }
+
+        let rb_sess = SessionId::new();
+        let rb_up = store
+            .stage_local(rb_sess, "rb-up.txt".into(), b"rb-up".to_vec())
+            .await
+            .unwrap();
+        let id_of = |p: &Path| directory::file_ino(&File::open(p).unwrap()).unwrap();
+        let orig_id = id_of(&rb_up.path);
+        let ops = store.session_dir(rb_sess).join(".operations");
+        assert!(!ops.exists());
+        let missing = ext.path().join("missing.txt");
+        let bound = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let bound_ref = Arc::clone(&bound);
+        let err = store
+            .resolve_local_with(
+                rb_sess,
+                TurnInput::text("r").with_attachments(vec![
+                    AttachmentRequest::new(&rb_up.path),
+                    AttachmentRequest::new(&missing),
+                ]),
+                false,
+                None,
+                move |_, _, stored, file, _| {
+                    let size = file.metadata()?.len();
+                    let mut head = Vec::new();
+                    (&*file).take(SNIFF_BYTES as u64).read_to_end(&mut head)?;
+                    bound_ref.lock().push(stored.to_path_buf());
+                    Ok((size, head))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+        assert!(!err.message.contains("unsupported"), "{}", err.message);
+        assert_eq!(
+            *bound.lock(),
+            vec![
+                fs::canonicalize(store.session_dir(rb_sess))
+                    .unwrap()
+                    .join("rb-up.txt")
+            ]
+        );
+        assert!(ops.is_dir() && fs::read_dir(&ops).unwrap().count() == 0);
+        assert!(!store.session_dir(rb_sess).join("rb-up.txt").exists());
+        assert_eq!(fs::read(&rb_up.path).unwrap(), b"rb-up");
+        assert_eq!(id_of(&rb_up.path), orig_id);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stage_request_returns_unsupported() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let err = store
+            .stage(session, "up.txt".into(), b"s".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
+        assert!(!store.session_dir(session).exists());
+    }
+
+    #[tokio::test]
+    async fn discard_does_not_remove_replaced_staging_directory() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        store
+            .stage_local(session, "old.txt".into(), b"old".to_vec())
+            .await
+            .unwrap();
+        let pinned = store.cleanup_root().unwrap().folder(session).unwrap();
+        store.discard_staged(session).await;
+        let fresh = store
+            .stage_local(session, "new.txt".into(), b"new".to_vec())
+            .await
+            .unwrap();
+        assert!(pinned.discard().is_err());
+        assert_eq!(fs::read(&fresh.path).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_sweep_removes_session_with_staged_upload() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        store
+            .stage_local(session, "up.txt".into(), b"staged".to_vec())
+            .await
+            .unwrap();
+        let snap = store.sweep_snapshot().await;
+        assert_eq!(store.sweep(snap, |_| false).await, 1);
+        assert!(!store.session_dir(session).exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_batch_rollback_reverts_first_promotion_after_second_fails() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let first = store
+            .stage_local(session, "first.txt".into(), b"first".to_vec())
+            .await
+            .unwrap();
+        let second = store
+            .stage_local(session, "second.txt".into(), b"second".to_vec())
+            .await
+            .unwrap();
+        let dir = Directory::session(base.path(), session).unwrap();
+        let staged = dir.child(STAGED).unwrap();
+        let f1 = staged.entry("first.txt".as_ref()).unwrap();
+        let first_id = directory::file_ino(&f1).unwrap();
+        let first_tok = directory::EntryToken::from_file(&f1).unwrap();
+        drop(f1);
+        let (to, ()) = staged
+            .with_claim("first.txt".as_ref(), &first_tok, &dir, |e| {
+                with_free_name("first.txt", |n| e.move_to(&dir, n.as_ref()))
+            })
+            .unwrap();
+        let undo = Undo(vec![Step::Restore {
+            dir: dir.clone(),
+            now: to.clone(),
+            staged: staged.clone(),
+            was: "first.txt".into(),
+            expected: first_tok,
+        }]);
+        assert!(!first.path.exists());
+        assert_eq!(fs::read(dir.path.join(&to)).unwrap(), b"first");
+        let reader = staged.entry("second.txt".as_ref()).unwrap();
+        let second_tok = directory::EntryToken::from_file(&reader).unwrap();
+        assert!(
+            staged
+                .with_claim("second.txt".as_ref(), &second_tok, &dir, |e| {
+                    e.move_to(&dir, "second.txt".as_ref())
+                })
+                .is_err()
+        );
+        drop((reader, staged, dir));
+        store.undo(undo).await.unwrap();
+        assert!(!store.session_dir(session).join(&to).exists());
+        assert_eq!(fs::read(&first.path).unwrap(), b"first");
+        assert_eq!(
+            directory::file_ino(&File::open(&first.path).unwrap()).unwrap(),
+            first_id
+        );
+        assert_eq!(fs::read(&second.path).unwrap(), b"second");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_public_attachment_requests_reject_unc_before_access() {
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let unc = AttachmentRequest::new(r"\\192.0.2.1\share\file.txt");
+        let input = || TurnInput::text("u").with_attachments(vec![unc.clone()]);
+        for attempt in 0..2 {
+            if attempt == 1 {
+                drop(Directory::session(base.path(), session).unwrap());
+            }
+            assert_eq!(
+                store
+                    .stage(session, "up.txt".into(), b"s".to_vec())
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                store.resolve(session, input()).await.unwrap_err().code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                store
+                    .resolve_with_privacy(session, input(), true, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                store
+                    .staged_uploads(session, Some(vec![unc.clone()]))
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(store.access_counts(), (0, 0));
+            if attempt == 0 {
+                assert!(!store.session_dir(session).exists());
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut forged_mixed = input();
+            forged_mixed.content.push(ContentBlock::attached(
+                "file:///C:/forged.txt",
+                Attachment {
+                    name: "forged.txt".into(),
+                    kind: fleet_core::attachment::AttachmentKind::File,
+                    mime: "text/plain".into(),
+                    size: 1,
+                },
+            ));
+            assert_eq!(
+                store
+                    .resolve_with_privacy(session, forged_mixed, false, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                fleet_protocol::ErrorCode::Unsupported
+            );
+        }
+        assert!(
+            store
+                .resolve(session, TurnInput::text("plain"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .staged_uploads(session, Some(Vec::new()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.access_counts(), (0, 0));
+        let local_probe = base.path().join("probe.txt");
+        assert!(
+            store
+                .staged_uploads_local(session, Some(vec![AttachmentRequest::new(&local_probe)]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (session_hits, path_hits) = store.access_counts();
+        assert!(session_hits > 0 && path_hits > 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_resolve_rolls_back_promoted_upload() {
+        let exec_tid = std::thread::current().id();
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let up = store
+            .stage_local(session, "cancel.txt".into(), b"payload".to_vec())
+            .await
+            .unwrap();
+        let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx);
+
+        let mut entered = Some(entered_tx);
+        let input = TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&up.path)]);
+        let store_task = store.clone();
+        let handle = tokio::spawn(async move {
+            let _ = store_task
+                .resolve_local_with(session, input, false, None, move |_, _, _, file, _| {
+                    let size = file.metadata()?.len();
+                    let mut head = Vec::new();
+                    (&*file).take(SNIFF_BYTES as u64).read_to_end(&mut head)?;
+                    drop(file);
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.recv();
+                    Ok((size, head))
+                })
+                .await;
+        });
+
+        entered_rx.await.unwrap();
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("cancel.txt").exists());
+        handle.abort();
+        let _ = handle.await;
+        let _ = release_tx.send(());
+        let rollback_tid = done_rx.await.unwrap();
+        assert_ne!(
+            rollback_tid, exec_tid,
+            "in-flight cancel rollback ran on executor thread"
+        );
+
+        assert!(!store.session_dir(session).join("cancel.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"payload");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+
+        // Unread completed PendingResolve dropped on the Tokio executor thread also offloads rollback.
+        let up2 = store
+            .stage_local(session, "unread.txt".into(), b"unread-data".to_vec())
+            .await
+            .unwrap();
+        let orig_id2 = directory::file_ino(&File::open(&up2.path).unwrap()).unwrap();
+        let resolved = store
+            .resolve_local(
+                session,
+                TurnInput::text("u").with_attachments(vec![AttachmentRequest::new(&up2.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!up2.path.exists());
+        assert!(store.session_dir(session).join("unread.txt").exists());
+        let (done_tx2, done_rx2) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx2);
+        let (input2, undo2) = resolved.into_parts();
+        let pending = PendingResolve {
+            inner: Some((input2, Vec::new(), undo2)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+        let unread_tid = done_rx2.await.unwrap();
+        assert_ne!(
+            unread_tid, exec_tid,
+            "unread completed PendingResolve rollback ran on executor thread"
+        );
+        assert!(!store.session_dir(session).join("unread.txt").exists());
+        assert_eq!(fs::read(&up2.path).unwrap(), b"unread-data");
+        assert_eq!(
+            directory::file_ino(&File::open(&up2.path).unwrap()).unwrap(),
+            orig_id2
+        );
+    }
+
+    #[test]
+    fn cancel_resolve_rolls_back_when_runtime_is_shut_down() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let (base, ext, session) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            SessionId::new(),
+        );
+        let store = Attachments::new(&Paths::new(base.path()));
+        let ext_path = ext.path().join("shut-ext.txt");
+        fs::write(&ext_path, b"ext-body").unwrap();
+
+        let (up, orig_id, input, undo) = rt.block_on(async {
+            let up = store
+                .stage_local(session, "shut-up.txt".into(), b"staged-body".to_vec())
+                .await
+                .unwrap();
+            let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+            let resolved = store
+                .resolve_local(
+                    session,
+                    TurnInput::text("s").with_attachments(vec![
+                        AttachmentRequest::new(&up.path),
+                        AttachmentRequest::new(&ext_path),
+                    ]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (input, undo) = resolved.into_parts();
+            (up, orig_id, input, undo)
+        });
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("shut-up.txt").exists());
+        assert!(store.session_dir(session).join("shut-ext.txt").exists());
+
+        rt.shutdown_timeout(std::time::Duration::ZERO);
+        let _entered = handle.enter();
+        let pending = PendingResolve {
+            inner: Some((input, Vec::new(), undo)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+
+        assert!(!store.session_dir(session).join("shut-up.txt").exists());
+        assert!(!store.session_dir(session).join("shut-ext.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"staged-body");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_file_reopen_failure_discards_promoted_copy() {
+        let (base, ext) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = Directory::session(base.path(), SessionId::new()).unwrap();
+        let src_path = ext.path().join("ext.txt");
+        fs::write(&src_path, b"payload").unwrap();
+
+        let err = copy_file_with_reopen(File::open(&src_path).unwrap(), &dir, "ext.txt", |_, _| {
+            Err(io::Error::other("injected reopen error"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(!dir.path.join("ext.txt").exists());
+        assert_eq!(
+            dir.existing(".operations".as_ref())
+                .unwrap()
+                .count()
+                .unwrap(),
+            0
+        );
+
+        let swap_err = copy_file_with_reopen(
+            File::open(&src_path).unwrap(),
+            &dir,
+            "swap.txt",
+            |d, leaf| {
+                let target = d.path.join(leaf);
+                fs::remove_file(&target)?;
+                let mut rep = d.create("swap.txt")?;
+                rep.write_all(b"replacement")?;
+                rep.sync_all()?;
+                drop(rep);
+                d.entry(leaf)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(swap_err.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read(dir.path.join("swap.txt")).unwrap(), b"replacement");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserved_device_names_use_prefix_and_advance_on_collision() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = Directory::session(base.path(), SessionId::new()).unwrap();
+        for (input, first, second) in [
+            ("con.txt", "file-con.txt", "file-con-2.txt"),
+            ("nul", "file-nul", "file-nul-2"),
+            ("aux.md", "file-aux.md", "file-aux-2.md"),
+            ("com1.txt", "file-com1.txt", "file-com1-2.txt"),
+        ] {
+            let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(leaf, OsStr::new(first));
+            let (next, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(next, OsStr::new(second));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_resolve_local_maps_sharing_violation_to_conflict() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let staged = store
+            .stage_local(session, "note.txt".into(), b"hello".to_vec())
+            .await
+            .unwrap();
+        let _promoted = store
+            .resolve_local(
+                session,
+                TurnInput::text("a").with_attachments(vec![AttachmentRequest::new(&staged.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let stored_path = store.session_dir(session).join("note.txt");
+        let _reattached = store
+            .resolve_local(
+                session,
+                TurnInput::text("b").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let _del = fs::OpenOptions::new()
+            .access_mode(fleet_core::win_fs::DELETE)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .open(&stored_path)
+            .unwrap();
+        let err = store
+            .resolve_local(
+                session,
+                TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict, "{err:?}");
+    }
+
+    #[cfg(windows)]
+    async fn test_claude_kernel(
+        home: &Path,
+    ) -> (Arc<crate::kernel::Kernel>, crate::server::InstanceLock) {
+        let paths = Paths::new(home);
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+        (kernel, lock)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_bound_resource_renders_as_at_mention_with_client_composed() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::TurnId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{CloseMode, HarnessDriver as _, SessionSpec};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let note = work.join("note#appendix.md");
+        fs::write(&note, b"synthetic").unwrap();
+        let expected_native =
+            fleet_core::file_uri::strip_verbatim(&note.canonicalize().unwrap().to_string_lossy());
+        let input_uri =
+            fleet_core::file_uri::try_path_to_literal_uri(note.to_str().unwrap()).unwrap();
+        let scope = ReferenceScope {
+            kind: HarnessKind::Claude,
+            owner: None,
+            cwd: work.clone(),
+        };
+        let receiver = Some((Arc::clone(&kernel.worktrees), scope));
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+
+        // Reject unverified backslash, UNC, and traversal URIs for Claude.
+        for bad in [
+            format!("file://{}", note.display()),
+            "file://filesrv/share/note.md".to_owned(),
+            "file:///C:/work/../other.md".to_owned(),
+        ] {
+            let bad_input = TurnInput::blocks(vec![ContentBlock::resource(bad.clone())]);
+            assert!(
+                attachments
+                    .reference_blocks(&bad_input, receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        let mut turn_input = TurnInput::blocks(vec![
+            ContentBlock::Text {
+                text: "/compact".into(),
+            },
+            ContentBlock::resource(&input_uri),
+        ]);
+        let bound = attachments
+            .reference_blocks(&turn_input, receiver, false)
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1);
+        let (idx, block) = bound.into_iter().next().unwrap();
+        assert_eq!(idx, 1);
+        let ContentBlock::Resource { ref uri, .. } = block else {
+            panic!("expected bound resource block");
+        };
+        assert!(
+            uri.starts_with("file:///"),
+            "bound URI must be canonical: {uri}"
+        );
+        assert!(
+            !uri.contains('\\'),
+            "bound URI must not contain backslashes: {uri}"
+        );
+        turn_input.content[idx] = block;
+
+        // Send the daemon-bound TurnInput through a real ClaudeSession and inspect
+        // the exact NDJSON user frame written to Claude's stdin.
+        let frame_path = base.path().join("user-frame.json");
+        let fixture_src = base.path().join("claude_echo_fixture.rs");
+        let fixture_exe = base.path().join("claude_echo_fixture.exe");
+        fs::write(
+            &fixture_src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+
+fn main() {
+    let frame_path = std::path::PathBuf::from(__FRAME_PATH__);
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.expect("stdin line");
+        if line.contains("\"subtype\":\"initialize\"") {
+            let key = "\"request_id\":\"";
+            let start = line.find(key).expect("request_id") + key.len();
+            let end = line[start..].find('"').expect("closing quote") + start;
+            let req_id = &line[start..end];
+            writeln!(
+                stdout,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}"
+            )
+            .expect("write init ok");
+            stdout.flush().expect("flush");
+        } else if line.contains("\"type\":\"user\"") {
+            std::fs::write(&frame_path, &line).expect("write captured user frame");
+            writeln!(
+                stdout,
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"total_cost_usd\":0.0,\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}"
+            )
+            .expect("write result");
+            stdout.flush().expect("flush");
+        }
+    }
+}
+"#
+            .replace("__FRAME_PATH__", &format!("{frame_path:?}")),
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&fixture_exe)
+            .output()
+            .expect("compile claude echo fixture");
+        assert!(
+            output.status.success(),
+            "rustc echo fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: fixture_exe,
+                runtime_dir: Some(home.join("run")),
+                ..ClaudeConfig::default()
+            },
+            fleet_proc::Supervisor::new(),
+        );
+        let (sink, mut events) = fleet_harness::sink::channel(32);
+        let spec = SessionSpec::new(SessionId::new(), HarnessKind::Claude, work);
+        let session = driver.open(spec, sink).await.unwrap();
+        session.start_turn(TurnId::new(), turn_input).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(
+                    ev,
+                    fleet_harness::HarnessEvent::Event(
+                        fleet_core::event::EventKind::TurnEnded { .. }
+                    )
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn completed");
+        let _ = session.close(CloseMode::Stop).await;
+        driver.shutdown().await;
+
+        let wire: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&frame_path).unwrap()).unwrap();
+        assert_eq!(
+            wire.get("client_composed"),
+            Some(&serde_json::Value::Bool(true)),
+            "daemon-bound Windows resource must set client_composed: {wire}"
+        );
+        assert_eq!(
+            wire["message"]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "/compact"},
+                {"type": "text", "text": format!("@{expected_native}")}
+            ])
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_cwd_relative_file_uri_binds_to_canonical_drive_uri() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let notes = work.join("notes.md");
+        let readme = work.join("README");
+        let spaced = work.join("my file.txt");
+        let cafe = work.join("caf\u{00e9}.txt");
+        let nested = sub.join("notes.md");
+        let protected = home.join("daemon-state.txt");
+        fs::write(&notes, b"synthetic").unwrap();
+        fs::write(&readme, b"synthetic").unwrap();
+        fs::write(&spaced, b"synthetic").unwrap();
+        fs::write(&cafe, b"synthetic").unwrap();
+        fs::write(&nested, b"synthetic").unwrap();
+        fs::write(&protected, b"synthetic").unwrap();
+
+        let expected_work = fleet_core::file_uri::try_path_to_literal_uri(
+            work.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_notes = fleet_core::file_uri::try_path_to_literal_uri(
+            notes.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_readme = fleet_core::file_uri::try_path_to_literal_uri(
+            readme.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_spaced = fleet_core::file_uri::try_path_to_literal_uri(
+            spaced.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_cafe = fleet_core::file_uri::try_path_to_literal_uri(
+            cafe.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_nested = fleet_core::file_uri::try_path_to_literal_uri(
+            nested.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let trimmed_upper_drive = format!("  {}", expected_notes.replacen("file://", "FILE://", 1));
+        let encoded_upper_spaced = format!("FILE://{}/my%20file.txt", &expected_work[7..]);
+        let encoded_cafe = format!("{expected_work}/caf%C3%A9.txt");
+        let encoded_localhost_spaced =
+            format!("file://localhost{}/my%20file.txt", &expected_work[7..]);
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+        let sub_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: sub.clone(),
+            },
+        ));
+        let protected_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: home.clone(),
+            },
+        ));
+
+        for (raw, receiver, expected) in [
+            ("file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://notes.md", &work_receiver, &expected_notes),
+            ("  file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://README", &work_receiver, &expected_readme),
+            ("  file://my file.txt", &work_receiver, &expected_spaced),
+            ("file://./notes.md", &work_receiver, &expected_notes),
+            ("FILE://./notes.md", &work_receiver, &expected_notes),
+            ("file://./sub/notes.md", &work_receiver, &expected_nested),
+            ("file://notes.md", &sub_receiver, &expected_nested),
+            ("file://.", &work_receiver, &expected_work),
+            ("file://./", &work_receiver, &expected_work),
+            (
+                trimmed_upper_drive.as_str(),
+                &work_receiver,
+                &expected_notes,
+            ),
+            (
+                encoded_upper_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+            (encoded_cafe.as_str(), &work_receiver, &expected_cafe),
+            (
+                encoded_localhost_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            let bound = attachments
+                .reference_blocks(&input, receiver.clone(), false)
+                .await
+                .unwrap_or_else(|err| panic!("expected cwd-relative literal {raw} to bind: {err}"));
+            assert_eq!(bound.len(), 1, "{raw}");
+            let (idx, ContentBlock::Resource { uri, .. }) = &bound[0] else {
+                panic!("expected bound resource block for {raw}");
+            };
+            assert_eq!(*idx, 0);
+            assert_eq!(uri, expected, "{raw}");
+            assert!(uri.starts_with("file:///"), "{uri}");
+            assert!(!uri.contains('\\'), "{uri}");
+        }
+
+        for bad in [
+            "file://CON",
+            "file://CONIN$",
+            "file://notes.md.",
+            "file://notes.md ",
+            "file://..",
+            "file://../notes.md",
+            "file://./sub/../notes.md",
+            "file://notes.md:ads",
+            "file://%2e%2e",
+            "file://notes.md?x=1",
+            "file://notes.md#frag",
+            r"file://.\notes.md",
+            r"file://./sub\notes.md",
+            "file://missing.md",
+            "file://./missing.md",
+            "file://./pipe/x",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Protected-store checks apply to bare and dot-prefixed cwd-relative literals.
+        for protected_raw in ["file://daemon-state.txt", "file://./daemon-state.txt"] {
+            let protected_input = TurnInput::blocks(vec![ContentBlock::resource(protected_raw)]);
+            assert!(
+                attachments
+                    .reference_blocks(&protected_input, protected_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected protected-store refusal for {protected_raw}"
+            );
+        }
+
+        // Without a cwd receiver, cwd-relative literals are refused.
+        for raw in ["file://notes.md", "file://./notes.md", "file://."] {
+            let no_cwd = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            assert!(
+                attachments
+                    .reference_blocks(&no_cwd, None, false)
+                    .await
+                    .is_err(),
+                "expected refusal without cwd for {raw}"
+            );
+        }
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_unc_and_verbatim_file_uris_refused_with_zero_probes() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("notes.md"), b"synthetic").unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+
+        for bad in [
+            "file://server/share/notes.md",
+            "file://sub/notes.md",
+            "file:////server/share/notes.md",
+            r"file:///\\server\share\notes.md",
+            r"file:///\\?\C:\work\notes.md",
+            "file://CON",
+            "file://notes.md.",
+            "file://..",
+            "file://../notes.md",
+            "file://notes.md:ads",
+            "file://%2e%2e",
+            "file://notes.md?x=1",
+            "file://notes.md#frag",
+            "file:///C:/work/my%2",
+            "file:///C:/work/my%ZZ",
+            "file:///C:/work/my%00file.txt",
+            "file:///C:/work/a%2Fb.txt",
+            "file:///C:/work/a%5Cb.txt",
+            "file:///C:/work/bad%FF.txt",
+            "file:///C:/work/%2e%2e/other.txt",
+            "file:///C:/work/notes.md%3Aads",
+            "file:///C:/work/C%4FN",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+            assert_eq!(
+                attachments.access_counts(),
+                (0, 0),
+                "expected zero filesystem probes for {bad}"
+            );
+        }
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 }

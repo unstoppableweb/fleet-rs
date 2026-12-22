@@ -3972,6 +3972,7 @@ struct Probe {
     mcp_http: bool,
     opened_forks: std::sync::Mutex<Vec<(SessionId, NativeRef, fleet_harness::ResumeMode)>>,
     acp: bool,
+    acp_journal: bool,
     claude: bool,
     codex: bool,
     acp_latest_fork: std::sync::Mutex<Option<TurnId>>,
@@ -4177,6 +4178,10 @@ fn probe_registry(probe: &Arc<Probe>, resume: bool) -> DriverRegistry {
 
 #[async_trait]
 impl HarnessDriver for ProbeDriver {
+    fn uses_acp_journal(&self) -> bool {
+        self.probe.acp_journal
+    }
+
     fn agents(&self) -> Vec<fleet_harness::AgentInfo> {
         if !self.probe.antigravity_preset {
             return Vec::new();
@@ -6131,49 +6136,49 @@ async fn dispatch_rechecks_receiver_and_authority() {
 #[cfg(unix)]
 #[tokio::test]
 async fn registered_mode_edit_blocks_held_enqueue() {
-    held_mode_edit(HeldModeChange::Queued).await;
+    Box::pin(held_mode_edit(HeldModeChange::Queued)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn applied_mode_edit_refuses_waiting_input() {
-    held_mode_edit(HeldModeChange::Applied).await;
+    Box::pin(held_mode_edit(HeldModeChange::Applied)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_mode_report_blocks_held_enqueue() {
-    held_mode_edit(HeldModeChange::Provider).await;
+    Box::pin(held_mode_edit(HeldModeChange::Provider)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_checks_current_mode_withdrawal() {
-    held_mode_edit(HeldModeChange::Withdrawal {
+    Box::pin(held_mode_edit(HeldModeChange::Withdrawal {
         config_option: false,
-    })
+    }))
     .await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_checks_config_mode_withdrawal() {
-    held_mode_edit(HeldModeChange::Withdrawal {
+    Box::pin(held_mode_edit(HeldModeChange::Withdrawal {
         config_option: true,
-    })
+    }))
     .await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_input_checks_config_publication() {
-    held_mode_edit(HeldModeChange::ConfigPublication).await;
+    Box::pin(held_mode_edit(HeldModeChange::ConfigPublication)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn custom_antigravity_agent_cannot_hold_input() {
-    held_mode_edit(HeldModeChange::CustomAgent).await;
+    Box::pin(held_mode_edit(HeldModeChange::CustomAgent)).await;
 }
 
 #[cfg(unix)]
@@ -15239,6 +15244,39 @@ mod leases {
             Supervisor::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn failed_acp_start_discards_inherited_consent() {
+        use crate::plugins::{install_notes, notes_patch};
+        use fleet_daemon::plugins::SelectionChange;
+
+        let probe = Arc::new(Probe {
+            acp: true,
+            acp_journal: true,
+            ..Probe::default()
+        });
+        *probe.open_failure.lock().unwrap() = Some(HarnessError::Unavailable("offline".into()));
+        let rig = wt_rig(Limits::default(), probe_registry(&probe, true)).await;
+        let kernel = &rig.kernel;
+        let digest = install_notes(kernel, &rig.tmp.path().join("notes")).await;
+        let plugins = &kernel.deps.plugins;
+        let change = SelectionChange::Patch(notes_patch(&digest, "declared"));
+        let project = rig.project;
+        let defaults = plugins
+            .change_project_selection(project, change)
+            .await
+            .unwrap();
+        let mut request = rig.create_in_worktree(Some("synthetic"));
+        request.harness.kind = HarnessKind::Acp;
+        let ctx = RequestCtx::internal();
+        assert!(kernel.sessions.create(&ctx, request).await.is_err());
+        assert!(probe.open_failure.lock().unwrap().is_none());
+        let store = &kernel.deps.store;
+        let selections = store.read(fleet_store::plugins::selections).await.unwrap();
+        assert_eq!(selections.len(), 1);
+        assert_eq!(plugins.project_selection(project).await.unwrap(), defaults);
+        kernel.shutdown().await;
     }
 
     async fn wt_rig_at(limits: Limits, drivers: DriverRegistry, canopy_origin: Origin) -> WtRig {

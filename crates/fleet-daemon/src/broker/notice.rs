@@ -299,6 +299,77 @@ impl Inner {
         });
     }
 
+    pub(super) async fn queue_reclaim(
+        self: &Arc<Self>,
+        child: SessionId,
+        parent: SessionId,
+        (floor, processes): crate::reach::Grant,
+    ) {
+        let skip = |reason: &str| tracing::debug!(%child, %parent, reason, "reclaim mail skipped");
+        if self.closing() || processes.unresolved || self.state.lock().runs.contains_key(&child) {
+            skip("shutdown or invalid sender");
+            return;
+        }
+        let Ok(sender) = self.sessions.get(child).await else {
+            skip("sender unavailable");
+            return;
+        };
+        let before_epoch = self.state.lock().terminal_epoch;
+        let Ok(Some(target)) = self.notice_receiver(parent).await else {
+            skip("parent unavailable");
+            return;
+        };
+        let modes = self.sessions.autonomy(parent, target.permission_mode);
+        if sender.parent != Some(parent)
+            || sender.state != SessionState::Stopped
+            || sender.project_id.is_none()
+            || sender.project_id != target.project_id
+            || target.hidden
+            || !(target.state.is_busy()
+                || matches!(target.state, SessionState::Idle | SessionState::Parked))
+            || !modes.ceiling.within(floor)
+        {
+            skip("state, project or authority");
+            return;
+        }
+        let mail = Mail {
+            from: child,
+            text: format!(
+                "Fleet stopped delegate {child} because background tasks remained five minutes after wait expiry."
+            ),
+            authority: Some(crate::reach::QueuedAuthority {
+                floor,
+                processes,
+                senders: vec![child],
+                followups: Vec::new(),
+            }),
+        };
+        let Some(auth) = &mail.authority else { return };
+        let limit = self.reach.queued_sender_floor(child, auth).await;
+        #[cfg(test)]
+        self.gates.peer_sending.pause(parent).await;
+        let mut st = self.state.lock();
+        if st.terminal_epoch != before_epoch {
+            let hooks = super::Hooks(Arc::downgrade(self));
+            let cap = (floor, auth.processes.clone());
+            return super::SessionHooks::background_reclaimed(&hooks, child, parent, cap);
+        }
+        let gone = st.away.get(&parent) == Some(&Away::Stopped) || st.ends.contains_key(&parent);
+        if self.closing() || gone || st.runs.contains_key(&child) || !modes.ceiling.within(limit) {
+            skip("shutdown, session or authority changed");
+            return;
+        }
+        if let Err(error) = st.push_mail(parent, mail, super::state::Caps::of(&self.limits())) {
+            tracing::warn!(%child, %parent, reason = error.code, "reclaim mail refused");
+            return;
+        }
+        self.interest_changed(&st, parent);
+        drop(st);
+        if self.sessions.is_live(parent) {
+            self.after_idle(parent);
+        }
+    }
+
     /// Called when `session` just became idle: deliver what waits for it.
     pub(super) fn after_idle(self: &Arc<Self>, session: SessionId) {
         let (notices, mail) = {
@@ -330,6 +401,7 @@ impl Inner {
             session,
             token: Some(token),
             may_send: false,
+            receipt_actor: None,
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
@@ -1418,6 +1490,9 @@ impl Inner {
             let mail_life = if self.closing() {
                 None
             } else {
+                if matches!(from, TurnFrom::Person | TurnFrom::HeldPerson) {
+                    st.mail_refused.remove(&session);
+                }
                 st.claim_mail(
                     session,
                     usize::MAX,
@@ -1552,6 +1627,7 @@ impl Inner {
             session,
             token: Some(token),
             may_send: false,
+            receipt_actor: None,
         };
         let inner = Arc::clone(self);
         (
@@ -1577,6 +1653,12 @@ impl Inner {
     }
 
     fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        if self.closing()
+            || !st.mail.contains_key(&session)
+            || self.sessions.mail_actor(session).as_ref() != Some(&actor)
+        {
+            return;
+        }
         let cancel = self.deps.shutdown.child_token();
         st.mail_waits
             .insert(session, (actor.clone(), cancel.clone().drop_guard()));
@@ -1733,15 +1815,21 @@ pub struct MailAttempt {
     actor: crate::sessions::MailActor,
     id: uuid::Uuid,
     writer: Arc<OnceLock<uuid::Uuid>>,
+    provider_receipt: bool,
 }
 
 impl MailClaimHandle {
-    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
+    pub(crate) fn bind(
+        self,
+        actor: crate::sessions::MailActor,
+        provider_receipt: bool,
+    ) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
             actor,
             id: uuid::Uuid::now_v7(),
             writer: Arc::new(OnceLock::new()),
+            provider_receipt,
         };
         attempt.observe(super::MailEvidence::Bind);
         attempt
@@ -1749,6 +1837,23 @@ impl MailClaimHandle {
 }
 
 impl MailAttempt {
+    pub(crate) fn transfer_worker(&mut self) -> Option<Box<dyn TurnClaim>> {
+        let claim = &mut self.claim;
+        let token = claim
+            .inner
+            .state
+            .lock()
+            .transfer_mail(claim.session, claim.token)?;
+        claim.token = token;
+        Some(Box::new(MailWorker {
+            inner: Arc::clone(&claim.inner),
+            session: claim.session,
+            token: Some(token),
+            may_send: false,
+            receipt_actor: Some(self.actor.clone()),
+        }))
+    }
+
     pub(crate) fn observe(&self, evidence: super::MailEvidence) {
         let claim = &self.claim;
         let mut state = claim.inner.state.lock();
@@ -1779,6 +1884,7 @@ struct MailWorker {
     session: SessionId,
     token: Option<Life>,
     may_send: bool,
+    receipt_actor: Option<ActorLife>,
 }
 
 impl MailWorker {
@@ -1786,14 +1892,43 @@ impl MailWorker {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
         let idle = st.finish_mail(self.session, token, keep)?;
-        if st.mail.contains_key(&self.session)
-            && let Some(actor) = sent_by
-            && self.inner.sessions.mail_actor(self.session).as_ref() == Some(&actor)
-        {
+        if let Some(actor) = sent_by {
             self.inner.arm_mail_wait(&mut st, self.session, actor);
         }
         self.inner.interest_changed(&st, self.session);
         Some(idle)
+    }
+}
+
+impl TurnClaim for MailWorker {
+    fn commit(mut self: Box<Self>) {
+        let actor = self.receipt_actor.take();
+        if let Some(idle) = self.finish(false, actor) {
+            self.inner.spawn_mail(self.session, idle);
+        }
+    }
+
+    fn undo(self: Box<Self>) {
+        self.provider_refused();
+    }
+
+    fn provider_refused(mut self: Box<Self>) {
+        if let Some(token) = self.token.take() {
+            let mut state = self.inner.state.lock();
+            if state.finish_mail(self.session, token, true).is_some() {
+                state.mail_refused.insert(self.session);
+                self.inner.interest_changed(&state, self.session);
+            }
+        }
+    }
+
+    fn retire_unknown_mail(mut self: Box<Self>, wake_tail: bool) {
+        let actor = self.receipt_actor.take().filter(|_| wake_tail);
+        let _ = self.finish(false, actor);
+    }
+
+    fn restore_after_unknown_dispatch(self: Box<Self>) {
+        self.retire_unknown_mail(false);
     }
 }
 
@@ -1877,6 +2012,8 @@ struct Claim {
 enum ClaimDisposition {
     Restore,
     RestoreWithoutWake,
+    ProviderRefused,
+    RetireUnknownMail { wake_tail: bool },
     Consumed,
     Committed,
 }
@@ -1888,12 +2025,22 @@ impl Claim {
             ClaimDisposition::Consumed | ClaimDisposition::Committed
         );
         let entries = std::mem::take(&mut self.entries);
+        let preserve_mail = matches!(disposition, ClaimDisposition::Committed)
+            && self
+                .mail_attempt
+                .as_ref()
+                .is_some_and(|mail| mail.provider_receipt);
+        let (mail_life, riders) = if preserve_mail {
+            (None, Vec::new())
+        } else {
+            (self.mail_life.take(), std::mem::take(&mut self.mail))
+        };
         // A refused rider is consumed even if the surrounding turn fails.
-        let mail: Vec<Mail> = std::mem::take(&mut self.mail)
+        let mail: Vec<Mail> = riders
             .into_iter()
             .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
             .collect();
-        if entries.is_empty() && self.mail_life.is_none() {
+        if entries.is_empty() && mail_life.is_none() {
             return;
         }
         let inner = &self.inner;
@@ -1951,12 +2098,19 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
-            let mail_idle = self
-                .mail_life
-                .take()
-                .and_then(|token| st.finish_mail(self.session, token, false));
-            if !delivered && mail_idle.is_some() {
+            let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
+            if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {
+                if wake_tail
+                    && mail_idle.is_some()
+                    && let Some(attempt) = &self.mail_attempt
+                {
+                    inner.arm_mail_wait(&mut st, self.session, attempt.actor.clone());
+                }
+            } else if !delivered && mail_idle.is_some() && !mail.is_empty() {
                 st.restore_mail(self.session, mail);
+                if matches!(disposition, ClaimDisposition::ProviderRefused) {
+                    st.mail_refused.insert(self.session);
+                }
             }
             inner.interest_changed(&st, self.session);
             if current && !self.sender_releases {
@@ -1964,7 +2118,14 @@ impl Claim {
             }
             mail_idle
         };
-        if mail_idle == Some(true) && !matches!(disposition, ClaimDisposition::RestoreWithoutWake) {
+        if mail_idle == Some(true)
+            && matches!(
+                disposition,
+                ClaimDisposition::Restore
+                    | ClaimDisposition::Consumed
+                    | ClaimDisposition::Committed
+            )
+        {
             inner.spawn_mail(self.session, true);
         }
         if !entries.is_empty() {
@@ -2069,6 +2230,7 @@ impl TurnClaim for Claim {
                         .pause(parent)
                         .await;
                     self.release(ClaimDisposition::Committed);
+                    self.accepting = false;
                     Ok(true)
                 }
                 cutover::InputCommit::Rejected => {
@@ -2098,6 +2260,14 @@ impl TurnClaim for Claim {
 
     fn undo(mut self: Box<Self>) {
         self.release(ClaimDisposition::Restore);
+    }
+
+    fn provider_refused(mut self: Box<Self>) {
+        self.release(ClaimDisposition::ProviderRefused);
+    }
+
+    fn retire_unknown_mail(mut self: Box<Self>, wake_tail: bool) {
+        self.release(ClaimDisposition::RetireUnknownMail { wake_tail });
     }
 
     fn restore_after_unknown_dispatch(mut self: Box<Self>) {

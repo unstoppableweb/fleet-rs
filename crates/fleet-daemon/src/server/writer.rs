@@ -257,7 +257,7 @@ async fn flush(
     sock: &mut StreamWriteHalf,
     buf: &mut BytesMut,
     limit: Duration,
-    check: Option<(&RunToolReply, Codec)>,
+    check: Option<(&mut RunToolReply, Codec)>,
 ) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
@@ -265,59 +265,44 @@ async fn flush(
     let write = async {
         let mut count = 0;
         if let Some((reply, codec)) = check {
-            let mut refused = false;
-            let mut retry = ToolRetry::default();
-            let mut stop = reply.list.as_ref().map(|list| Box::pin(list.stopped()));
             // The socket may wait before it accepts the first byte.
-            count = poll_fn(|cx| {
-                let wake = stop.as_mut().map(|wait| wait.as_mut().poll(cx));
-                let mut write = |cx: &mut Context<'_>, bytes: &[u8]| {
-                    #[cfg(all(test, unix))]
-                    std::task::ready!(
-                        RUN_TOOL_POLL
-                            .try_with(|probe| probe.borrow_mut()(cx))
-                            .unwrap_or(std::task::Poll::Ready(()))
-                    );
-                    Pin::new(&mut *sock).poll_write(cx, bytes)
-                };
-                if !refused {
-                    let result = match (&reply.list, wake) {
-                        (_, Some(std::task::Poll::Ready(error))) => Err(error),
-                        (Some(list), _) => ready!(list.release(
-                            cx,
-                            &mut retry,
-                            &reply.sessions,
-                            &reply.caller,
-                            reply.generation,
-                            |cx| write(cx, buf)
-                        )),
-                        (None, _) => ready!(retry.poll(
-                            cx,
-                            ServiceError::run_tool_unauthorized,
-                            |retry, cx| {
-                                reply.sessions.with_tool_caller(
-                                    retry,
-                                    &reply.caller,
-                                    reply.generation,
-                                    |_| write(cx, buf),
-                                )
-                            }
-                        )),
-                    };
-                    let error = match result {
-                        Ok(result) => return result,
-                        Err(error) => Response::err(reply.reply.id, error.into()),
-                    };
-                    refused = true;
-                    stop = None;
+            let mut write = |cx: &mut Context<'_>| {
+                #[cfg(all(test, unix))]
+                ready!(
+                    RUN_TOOL_POLL
+                        .try_with(|probe| probe.borrow_mut()(cx))
+                        .unwrap_or(std::task::Poll::Ready(()))
+                );
+                Pin::new(&mut *sock).poll_write(cx, buf)
+            };
+            let result = if let Some(list) = &mut reply.list {
+                list.guarded(&reply.sessions, &reply.caller, reply.generation, write)
+                    .await
+            } else {
+                let mut retry = ToolRetry::default();
+                poll_fn(|cx| {
+                    ready!(
+                        retry.poll(cx, ServiceError::run_tool_unauthorized, |retry, cx| {
+                            reply.sessions.with_tool_caller(
+                                retry,
+                                &reply.caller,
+                                reply.generation,
+                                |_| write(cx),
+                            )
+                        })
+                    )?
+                    .map(Ok)
+                })
+                .await
+            };
+            match result {
+                Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => count = written?,
+                Err(error) => {
+                    let error = Response::err(reply.reply.id, error.into());
                     buf.clear();
                     encode_or_substitute(buf, codec, &Outbound::response(error));
                 }
-                write(cx, buf)
-            })
-            .await?;
-            if count == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
             }
         }
         sock.write_all(&buf[count..]).await
@@ -343,12 +328,14 @@ async fn append(
     accounts: &AccountOutput,
     msg: Outbound,
 ) -> io::Result<()> {
-    if let Outbound::RunTool(reply) = &msg {
+    if matches!(msg, Outbound::RunTool(_)) {
         flush(sock, buf, limit, None).await?;
-        encode_or_substitute(buf, codec, &msg);
+    }
+    let mut msg = accounts.project(msg);
+    encode_or_substitute(buf, codec, &msg);
+    if let Outbound::RunTool(reply) = &mut msg {
         return flush(sock, buf, limit, Some((reply, codec))).await;
     }
-    encode_or_substitute(buf, codec, &accounts.project(msg));
     Ok(())
 }
 

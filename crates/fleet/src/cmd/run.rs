@@ -2,26 +2,100 @@ use std::io::Read as _;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
-use fleet_protocol::{MAX_FRAME_LEN, RequestBody, ResponseBody};
+use fleet_core::mcp_servers::MAX_MANAGED_MCP_LINE;
+use fleet_protocol::{CallSessionMcpTool, ErrorCode, MAX_FRAME_LEN, RequestBody, ResponseBody};
 use serde_json::Value;
 
 use crate::{cli::RunCommand, ctx::Ctx, out};
 
-pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
-    let RunCommand::Tool { name, arguments } = command else {
-        return list_mcp(ctx).await;
-    };
+#[cfg(windows)]
+async fn connect_tool_client(ctx: &Ctx) -> Result<fleet_client::Client> {
+    connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+}
+
+#[cfg(windows)]
+async fn connect_tool_client_with_clock<C: crate::ctx::ProbeClock>(
+    ctx: &Ctx,
+    clock: &C,
+    budget: std::time::Duration,
+) -> Result<fleet_client::Client> {
+    let res = ctx
+        .running_client_with_clock_for(clock, &Ctx::connect_options(), budget)
+        .await;
+    tool_connect_result(ctx, res, Ctx::fallback_classify_deadline()).await
+}
+
+#[cfg(all(test, windows))]
+async fn connect_tool_client_with_virtual_clock(
+    ctx: &Ctx,
+    budget: std::time::Duration,
+) -> Result<fleet_client::Client> {
+    let clock = crate::ctx::VirtualClock::with_io_timeout(std::time::Duration::from_secs(3));
+    connect_tool_client_with_clock(ctx, &clock, budget).await
+}
+
+#[cfg(all(test, windows))]
+async fn connect_tool_client_with_hook(
+    ctx: &Ctx,
+    budget: std::time::Duration,
+    on_retryable: impl FnMut(&fleet_client::ClientError),
+) -> Result<fleet_client::Client> {
+    let res = ctx
+        .running_client_with_hook(&Ctx::connect_options(), budget, on_retryable)
+        .await;
+    tool_connect_result(ctx, res, Ctx::fallback_classify_deadline()).await
+}
+
+#[cfg(windows)]
+async fn tool_connect_result(
+    ctx: &Ctx,
+    running: Result<Option<fleet_client::Client>>,
+    fallback_deadline: tokio::time::Instant,
+) -> Result<fleet_client::Client> {
+    match running {
+        Ok(Some(client)) => Ok(client),
+        Ok(None) => bail!("fleet daemon is not running"),
+        Err(err) if Ctx::is_outdated_discovery_error(&err) => ctx
+            .classify_starting_fallback("fleet run tool", fallback_deadline)
+            .await?
+            .context("fleet daemon is not running"),
+        Err(err) => Err(err),
+    }
+}
+
+fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
     let mut input = arguments.into_bytes();
     if input == b"-" {
         input.clear();
-        let mut stdin = std::io::stdin().take(MAX_FRAME_LEN as u64 + 1);
+        let mut stdin = std::io::stdin().take(limit as u64 + 1);
         stdin.read_to_end(&mut input).context("read stdin")?;
-        anyhow::ensure!(input.len() <= MAX_FRAME_LEN, "stdin exceeds the limit");
+        anyhow::ensure!(input.len() <= limit, "stdin exceeds the limit");
+    } else {
+        anyhow::ensure!(input.len() <= limit, "input exceeds the limit");
     }
+    Ok(input)
+}
+
+pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
+    let (name, arguments) = match command {
+        RunCommand::Mcp { server: None, .. } => return list_mcp(ctx).await,
+        RunCommand::Mcp {
+            server: Some(server),
+            tool,
+            arguments,
+        } => {
+            return call_mcp(ctx, server, tool.context("missing tool name")?, arguments).await;
+        }
+        RunCommand::Tool { name, arguments } => (name, arguments),
+    };
+    let input = input_bytes(arguments, MAX_FRAME_LEN)?;
     let args: Value = serde_json::from_slice(&input).context("parse tool arguments")?;
     if !args.is_object() {
         bail!("tool arguments must be a JSON object");
     }
+    #[cfg(windows)]
+    let client = connect_tool_client(ctx).await?;
+    #[cfg(not(windows))]
     let client = ctx
         .running_client()
         .await?
@@ -48,6 +122,56 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     })
 }
 
+async fn call_mcp(
+    ctx: &Ctx,
+    server: String,
+    tool: String,
+    input: Option<String>,
+) -> Result<ExitCode> {
+    let input = input_bytes(
+        input.unwrap_or_else(|| "{}".into()),
+        MAX_MANAGED_MCP_LINE.min(MAX_FRAME_LEN),
+    )?;
+    let Ok(Value::Object(arguments)) = serde_json::from_slice(&input) else {
+        bail!("tool arguments must be a JSON object");
+    };
+    let body = RequestBody::CallSessionMcpTool(CallSessionMcpTool {
+        server: server.parse()?,
+        tool,
+        arguments,
+    });
+    let Ok(Some(client)) = ctx.running_client().await else {
+        bail!("unavailable: cannot call managed MCP tool");
+    };
+    let client = client.with_timeout(Some(std::time::Duration::from_secs(75)));
+    match client.request(body).await {
+        Ok(ResponseBody::SessionMcpToolResult(result)) => {
+            out::json(&result)?;
+            Ok(if result.is_error == Some(true) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        Err(fleet_client::ClientError::Timeout { .. }) => {
+            bail!("managed MCP call timed out. The tool may have run.")
+        }
+        Err(error) => match error.code() {
+            Some(ErrorCode::InvalidRequest) => bail!("invalid managed MCP payload"),
+            Some(ErrorCode::Unauthorized) => {
+                bail!("refused: this session cannot call this managed MCP tool")
+            }
+            Some(ErrorCode::Unsupported) => {
+                bail!("unsupported: managed MCP calls require a stdio server")
+            }
+            Some(ErrorCode::ResourceExhausted) => bail!("unavailable: too many active requests"),
+            Some(ErrorCode::Timeout) => bail!("managed MCP call timed out. The tool may have run."),
+            _ => bail!("unavailable: cannot call managed MCP tool"),
+        },
+        _ => bail!("unavailable: cannot call managed MCP tool"),
+    }
+}
+
 async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
     let request = async {
         let Ok(Some(client)) = ctx.running_client().await else {
@@ -66,5 +190,195 @@ async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
             bail!("refused: this session cannot list managed MCP servers")
         }
         _ => bail!("unavailable: cannot list managed MCP servers"),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::ctx::tests::{accept_one_mock_pipe, setup_bound_mock_home, write_private};
+    use fleet_client::{ClientError, Paths, SpawnOptions};
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_tool_client_waits_on_outdated_discovery_without_spawning() {
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let dp = fleet_daemon::config::Paths::new(home.path());
+        let lock = fleet_daemon::server::InstanceLock::acquire(&dp)
+            .await
+            .unwrap();
+        let ctx = Ctx {
+            paths: Paths::new(home.path()),
+            json: false,
+            spawn: SpawnOptions {
+                fleetd_bin: Some(home.path().join("missing-fleetd")),
+                timeout: Duration::from_secs(3),
+                ..SpawnOptions::default()
+            },
+        };
+        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
+        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
+        write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
+        let virtual_budget = Duration::from_millis(200);
+        let starting_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
+        let msg = starting_err.to_string();
+        assert!(
+            msg.contains("still starting") && msg.contains(&cur.to_string()),
+            "{msg}"
+        );
+        // Bound lock reports verified starting PID even without starting.json.
+        std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
+        let no_marker_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
+        assert!(
+            no_marker_err.to_string().contains("still starting")
+                && no_marker_err.to_string().contains(&cur.to_string()),
+            "{no_marker_err}"
+        );
+        let id_err = tool_connect_result(
+            &ctx,
+            Err(anyhow::Error::new(ClientError::ServerIdentity("id".into()))),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            id_err.downcast_ref::<ClientError>(),
+            Some(ClientError::ServerIdentity(_))
+        ));
+        drop(lock);
+        // Daemon exiting before fallback maps outdated error to "not running".
+        let exited_err = tool_connect_result(
+            &ctx,
+            Err(anyhow::Error::new(ClientError::Io {
+                context: "verify discovery pid".into(),
+                source: fleet_core::win_ipc_acl::outdated_pipe_server_pid(old, cur),
+            })),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            exited_err.to_string().contains("not running"),
+            "{exited_err}"
+        );
+        let not_run = connect_tool_client(&ctx).await.unwrap_err();
+        assert!(not_run.to_string().contains("not running"), "{not_run}");
+
+        // Discovery catch-up mid-wait connects cleanly without spawning.
+        let home2 = fleet_test_tempdir::tempdir().unwrap();
+        let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70010002"));
+        let inst = fleet_protocol::Nonce([0x44; 32]);
+        let (ctx2, lf, dir_h) = setup_bound_mock_home(
+            home2.path(),
+            &pipe,
+            b"tok-tool",
+            inst,
+            old,
+            std::path::Path::new(r"\\.\pipe\fleetd-000000000000cafe"),
+        )
+        .unwrap();
+        let good_disc = serde_json::json!({"pid": cur, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
+        let srv = tokio::spawn(accept_one_mock_pipe(
+            pipe,
+            b"tok-tool".to_vec(),
+            inst,
+            false,
+        ));
+        let disc_path = ctx2.paths.discovery.clone();
+        let good_bytes = good_disc.to_string().into_bytes();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut seen_tx = Some(seen_tx);
+        let updater = tokio::spawn(async move {
+            seen_rx.await.unwrap();
+            write_private(&disc_path, &good_bytes).unwrap();
+        });
+        let client = connect_tool_client_with_hook(&ctx2, ctx2.spawn.timeout, |err| {
+            if err.is_outdated_discovery()
+                && let Some(tx) = seen_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            seen_tx.is_none(),
+            "retry branch must observe outdated discovery before catch-up"
+        );
+        assert_eq!(client.daemon().pid, cur);
+        drop(client);
+        updater.await.unwrap();
+        srv.await.unwrap().unwrap();
+        drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_tool_client_connects_within_final_500ms_of_budget() {
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
+        let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70010003"));
+        let inst = fleet_protocol::Nonce([0x45; 32]);
+        let (ctx, lf, dir_h) = setup_bound_mock_home(
+            home.path(),
+            &pipe,
+            b"tok-tool-late",
+            inst,
+            old,
+            std::path::Path::new(r"\\.\pipe\fleetd-000000000000cafe"),
+        )
+        .unwrap();
+        let good_disc = serde_json::json!({
+            "pid": cur,
+            "started_at": 0,
+            "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": pipe,
+        });
+        let srv = tokio::spawn(accept_one_mock_pipe(
+            pipe,
+            b"tok-tool-late".to_vec(),
+            inst,
+            false,
+        ));
+        let disc_path = ctx.paths.discovery.clone();
+        let good_bytes = good_disc.to_string().into_bytes();
+        let budget = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut seen_tx = Some(seen_tx);
+        let updater = tokio::spawn(async move {
+            seen_rx.await.unwrap();
+            tokio::time::sleep_until(started + Duration::from_millis(1600)).await;
+            write_private(&disc_path, &good_bytes).unwrap();
+        });
+        let client = connect_tool_client_with_hook(&ctx, budget, |err| {
+            if err.is_outdated_discovery()
+                && let Some(tx) = seen_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            seen_tx.is_none(),
+            "retry branch must observe outdated discovery before late readiness"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "connection completed before final 500ms interval: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(client.daemon().pid, cur);
+        drop(client);
+        updater.await.unwrap();
+        srv.await.unwrap().unwrap();
+        drop((lf, dir_h));
     }
 }

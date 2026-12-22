@@ -987,13 +987,14 @@ impl TurnState {
     fn begin(&mut self, compacting: bool) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.activate(TurnId::new(), sequence, compacting);
+        self.activate(TurnId::new(), sequence, compacting, false);
         sequence
     }
 
-    fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool) {
+    fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool, overlapping: bool) {
         self.active = Some(ActiveTurn {
             id,
+            overlapping,
             steered: false,
             first_sequence: sequence,
             compacting,
@@ -1010,6 +1011,7 @@ impl TurnState {
 
 struct ActiveTurn {
     id: TurnId,
+    overlapping: bool,
     steered: bool,
     first_sequence: u64,
     compacting: bool,
@@ -1020,6 +1022,13 @@ struct ActiveTurn {
     interrupted_on_form: bool,
     permission_requests: usize,
     permission_tools: HashSet<CompactString>,
+}
+
+struct AwaitingPrompt {
+    first_sequence: u64,
+    sequence: u64,
+    echo: ItemId,
+    cancelled: bool,
 }
 
 pub(crate) type PromptResult = Result<acp::PromptResponse, agent_client_protocol::Error>;
@@ -1164,6 +1173,11 @@ impl CheckedPrompt {
             {
                 return Err(HarnessError::AuthorityChanged);
             }
+            let overlapping = shared.agent.limit_stops
+                && shared
+                    .guard
+                    .as_ref()
+                    .is_none_or(|guard| guard.sole_prompt(session, key.route, key.turn).is_none());
             shared.sink.enqueue_turn(pending.turn, || {
                 pending.refused.with_generation(|generation| {
                     claims.commit_prompt(id, session, key.route, None, || {
@@ -1175,7 +1189,7 @@ impl CheckedPrompt {
                         }
                         enqueue()?;
                         let accepted = pending.compact_deadline.as_ref().map(|_| Instant::now());
-                        turns.activate(pending.turn, key.turn, pending.compacting);
+                        turns.activate(pending.turn, key.turn, pending.compacting, overlapping);
                         *generation = Some(key.turn);
                         if let Cmd::StartTurn { attribution, .. } = &start {
                             options.applied_turn_model =
@@ -5704,11 +5718,18 @@ impl AcpSession {
             .conn
             .router
             .work_until(Instant::now() + ENQUEUE_BUDGET)
-            .await?;
+            .await
+            .map_err(HarnessError::not_dispatched)?;
         if !compacting {
             self.preflight_turn(&input)?;
         }
-        let (prompt, echo) = self.prepare_prompt(&input).await?;
+        let (prompt, echo) = self
+            .prepare_prompt(&input)
+            .await
+            .map_err(|error| match error {
+                HarnessError::Unsupported(_) | HarnessError::NotDispatched(_) => error,
+                _ => error.not_dispatched(),
+            })?;
         let (compact_deadline, compact) = if compacting {
             let permit = reserve_dispatch(&self.tx).await?;
             let (deadline, accepted) = oneshot::channel();
@@ -5734,7 +5755,7 @@ impl AcpSession {
         let verdict = PromptVerdict::default();
         let check = {
             let mut turns = shared.turns.lock();
-            shared.check_open()?;
+            shared.check_open().map_err(HarnessError::not_dispatched)?;
             AuthorityEpoch::check(epoch.as_ref())?;
             if turns.busy() {
                 return Err(HarnessError::Busy);
@@ -5972,7 +5993,9 @@ impl HarnessSession for AcpSession {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
-        self.shared.check_open()?;
+        self.shared
+            .check_open()
+            .map_err(HarnessError::not_dispatched)?;
         validate_prompt(input, self.shared.guard.is_some())
     }
 
@@ -6137,7 +6160,9 @@ impl HarnessSession for AcpSession {
         {
             return Err(HarnessError::Unsupported("compact instructions"));
         }
-        self.shared.check_open()?;
+        self.shared
+            .check_open()
+            .map_err(HarnessError::not_dispatched)?;
         self.dispatch_prompt(turn, TurnInput::text("/compact"), epoch, None, None, true)
             .await
     }
@@ -6566,7 +6591,7 @@ struct Actor {
     out: Output,
     /// Prompts sent for inputs the daemon gave an echo id, by sequence,
     /// until the agent's response to each (see `await_response`).
-    awaiting_response: Vec<(u64, ItemId)>,
+    awaiting_response: Vec<AwaitingPrompt>,
     local_ends: HashSet<TurnId>,
     tuning: Tuning,
     cancel_deadline: Option<Instant>,
@@ -7237,6 +7262,7 @@ impl Actor {
             self.norm.update(update, &mut self.out);
         } else {
             tracing::debug!("undecodable session update");
+            self.norm.note_other_output();
             unknown(&mut self.out, "undecodable session update");
         }
     }
@@ -7269,7 +7295,10 @@ impl Actor {
                 self.account_refusal(refusal);
                 self.then_flush().await
             }
-            Inbound::Form(form, responder) => self.on_form(*form, responder).await,
+            Inbound::Form(form, responder) => {
+                self.norm.note_other_output();
+                self.on_form(*form, responder).await
+            }
             Inbound::PromptDone {
                 origin_route,
                 first_sequence,
@@ -7623,8 +7652,8 @@ impl Actor {
         else {
             return;
         };
-        let accepted = shared.check_open().and_then(|()| {
-            check_admission(shared.build_check.as_ref())?;
+        let accepted = shared.check_open().map_err(HarnessError::not_dispatched).and_then(|()| {
+            check_admission(shared.build_check.as_ref()).map_err(HarnessError::not_dispatched)?;
             if !self.compact_available {
                 Err(HarnessError::Unsupported("compact"))
             } else if shared.guard.as_ref().is_some_and(|guard| guard.pending(&shared.acp_id.0)) {
@@ -7676,7 +7705,7 @@ impl Actor {
             .as_ref()
             .map(|active| active.first_sequence);
         if let Some(first) = first {
-            self.await_response(first, content.0);
+            self.await_response(first, first, content.0);
         }
         self.record_prompt(turn, content);
         if let Some(notice) = model_notice {
@@ -7738,21 +7767,26 @@ impl Actor {
         };
         let (turn, sequence) = turn;
         self.norm.expect_echo(echo);
-        self.await_response(sequence, content.0);
+        self.await_response(first_sequence, sequence, content.0);
         self.record_prompt(turn, content);
     }
 
     /// Waits for the agent's response to the prompt sent as `sequence`,
     /// for an input the daemon gave an echo id: only that response proves
     /// the agent took it (the prompt being queued or published does not).
-    fn await_response(&mut self, sequence: u64, echo: Option<ItemId>) {
+    fn await_response(&mut self, first_sequence: u64, sequence: u64, echo: Option<ItemId>) {
         let Some(echo) = echo else {
             return;
         };
         if self.awaiting_response.len() == MAX_AWAITING_RESPONSE {
             self.awaiting_response.remove(0);
         }
-        self.awaiting_response.push((sequence, echo));
+        self.awaiting_response.push(AwaitingPrompt {
+            first_sequence,
+            sequence,
+            echo,
+            cancelled: false,
+        });
     }
 
     fn record_interrupt(&mut self, first_sequence: u64) -> bool {
@@ -7812,6 +7846,7 @@ impl Actor {
             self.account_refusal(refusal);
         }
         if refused.without_details > 0 {
+            self.norm.note_other_output();
             Self::count_permissions(
                 &mut self.shared.turns.lock(),
                 refused.without_details,
@@ -7903,6 +7938,7 @@ impl Actor {
         if self.norm.turn().is_none() {
             return false;
         }
+        self.norm.note_other_output();
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
         let agy = turns.agy_permissions;
@@ -8103,6 +8139,17 @@ impl Actor {
             };
             if agy_full_access && automatic.as_ref().is_some_and(Result::is_err) {
                 cancel_permission(responder);
+                if !first
+                    && self
+                        .refused
+                        .permission_history_overflowed_for(tool_call.tool_call_id.0.as_ref())
+                {
+                    self.out.push(notice_event(
+                        Severity::Error,
+                        "permission_history_full",
+                        "The Antigravity tool ID history is full. When the session is idle, park it. Send a new message to retry.",
+                    ));
+                }
                 break 'prepare None;
             }
             let tool = self
@@ -8397,24 +8444,38 @@ impl Actor {
         sequence: u64,
         result: PromptResult,
     ) -> Flow {
-        // The agent's response to that very prompt: it consumed the input
-        // sent as `sequence`. An error, or a response that says the prompt
-        // was cancelled, is not consumption.
-        if let Some(at) = self
-            .awaiting_response
-            .iter()
-            .position(|(waiting, _)| *waiting == sequence)
-        {
-            let (_, echo) = self.awaiting_response.remove(at);
-            let consumed = matches!(
-                &result,
-                Ok(response) if response.stop_reason != acp::StopReason::Cancelled
-            );
-            let settled = HarnessEvent::InputSettled {
-                echo,
-                item: consumed.then_some(echo),
+        // Only the response to this sequence can settle this input.
+        let lost = prompt_transport_lost(&result);
+        if let Some(at) = self.awaiting_response.iter().position(|waiting| {
+            waiting.first_sequence == first_sequence && waiting.sequence == sequence
+        }) {
+            let waiting = self.awaiting_response.remove(at);
+            let echo = waiting.echo;
+            let cancelled = match &result {
+                Ok(reply) => reply.stop_reason == acp::StopReason::Cancelled,
+                Err(_) if !lost => {
+                    waiting.cancelled
+                        || self
+                            .shared
+                            .turns
+                            .lock()
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| {
+                                active.first_sequence == first_sequence && active.cancelled
+                            })
+                }
+                Err(_) => false,
             };
-            if self.sink.send(settled).await.is_err() {
+            let receipt = if lost || cancelled {
+                HarnessEvent::InputDeliveryUnknown { echo, cancelled }
+            } else {
+                HarnessEvent::InputSettled {
+                    echo,
+                    item: result.is_ok().then_some(echo),
+                }
+            };
+            if self.sink.send(receipt).await.is_err() {
                 return Flow::SinkGone;
             }
         }
@@ -8447,7 +8508,8 @@ impl Actor {
         };
         // Let the loss notification report the exit status, stderr tail or
         // clean shutdown instead of replacing it with a prompt error.
-        if prompt_transport_lost(&result) {
+        let lost = prompt_transport_lost(&result);
+        if lost {
             return Flow::Continue;
         }
         // The agent answered: it has the session now, so a restore checks
@@ -8468,15 +8530,15 @@ impl Actor {
             return Flow::Continue;
         };
         let confirmed_point = result.is_ok();
-        // A usage-limit stop is read only from the agent's own structured
-        // error, never from assistant text (a model can write any text).
-        let limit = match &result {
-            Err(error) if !active.cancelled && !active.compacting => self.limit_of_error(error),
-            _ => None,
-        };
+        let limit = self.prompt_limit(&result, &active, last_sequence);
         let (outcome, usage) = match result {
             Ok(response) => (
-                if active.cancelled
+                if limit.is_some() {
+                    TurnOutcome::Failed {
+                        message: TurnOutcome::ASSISTANT_TEXT_LIMIT.to_owned(),
+                        retryable: false,
+                    }
+                } else if active.cancelled
                     && (active.steered
                         || active.interrupted_on_form
                         || last_sequence != first_sequence)
@@ -8555,23 +8617,39 @@ impl Actor {
             .await
     }
 
-    /// The usage limit a `session/prompt` error reports, for an agent with
-    /// [`limit_stops`](AcpAgentConfig::limit_stops): read from the error's own
-    /// message and `data` ([`limits::classify_error`](crate::limits::classify_error)),
-    /// never from assistant text. `None` for a sign-in error.
-    fn limit_of_error(
+    fn prompt_limit(
         &self,
-        error: &agent_client_protocol::Error,
+        result: &PromptResult,
+        active: &ActiveTurn,
+        last_sequence: u64,
     ) -> Option<fleet_core::event::LimitNotice> {
-        if !self.shared.agent.limit_stops
-            || error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-        {
+        if !self.shared.agent.limit_stops || active.cancelled || active.compacting {
             return None;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        crate::limits::classify_error(&error.message, error.data.as_ref(), now)
+        match result {
+            Err(error) if error.code != agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                crate::limits::classify_error(
+                    &error.message,
+                    error.data.as_ref(),
+                    jiff::Timestamp::now().as_second(),
+                )
+            }
+            Ok(reply)
+                if self.shared.agent.antigravity_preset.is_some()
+                    && !self.shared.conn.key.routed
+                    && !active.overlapping
+                    && !active.steered
+                    && active.first_sequence == last_sequence
+                    && reply.stop_reason == acp::StopReason::EndTurn
+                    && reply.usage.is_none() =>
+            {
+                crate::limits::standalone_quota(
+                    self.norm.sole_assistant_text()?,
+                    jiff::Timestamp::now().as_second(),
+                )
+            }
+            _ => None,
+        }
     }
 
     async fn on_cancel_timeout(&mut self) -> Flow {
@@ -8629,6 +8707,14 @@ impl Actor {
         self.cancel_pending_approvals();
         let mut active = self.shared.take_turn();
         if let Some(active) = active.as_mut() {
+            if active.cancelled {
+                // A local end can precede the cancellation reply or even the next turn.
+                for waiting in &mut self.awaiting_response {
+                    if waiting.first_sequence == active.first_sequence {
+                        waiting.cancelled = true;
+                    }
+                }
+            }
             self.record_cancelled_approvals(std::mem::take(&mut active.cancelled_approvals));
         }
         active
@@ -9207,6 +9293,137 @@ mod permission_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn scripted_prompt_replies(
+        replies: Vec<(u64, PromptResult)>,
+    ) -> (ItemId, Vec<HarnessEvent>) {
+        use agent_client_protocol::{Channel, Client};
+
+        let (client, _peer) = Channel::duplex();
+        let test = Client.v1().connect_with(client, async move |cx| {
+            let conn = Connection::in_memory(Duration::from_secs(1));
+            let (session, mut events) = teardown_tests::attach_in_mode(cx, conn, false, PermissionMode::Ask);
+            let (turn, first_sequence) = {
+                let mut turns = session.shared.turns.lock();
+                let first_sequence = turns.begin(false);
+                let active = turns.active.as_mut().unwrap();
+                active.outstanding = u64::try_from(replies.len()).unwrap();
+                (active.id, first_sequence)
+            };
+            let echo = ItemId::new();
+            session.tx.send(Inbound::Cmd(Cmd::StartTurn {
+                turn, content: (Some(echo), Vec::new()), echo: String::new(),
+                attribution: (None, None), model_notice: None,
+            })).await.unwrap();
+            for (offset, result) in replies {
+                session.tx.send(Inbound::PromptDone {
+                    origin_route: session.shared.route_token.load(Ordering::Acquire),
+                    first_sequence, sequence: first_sequence + offset, result, settlement: None,
+                }).await.unwrap();
+            }
+            session.tx.send(Inbound::ReplayTruncated(1)).await.unwrap();
+            let mut observed = Vec::new();
+            while let Some(event) = events.recv().await {
+                if matches!(&event, HarnessEvent::Event(EventKind::ItemUpserted { item })
+                    if matches!(&item.body, ItemBody::Notice(notice) if notice.code == "acp_replay_truncated"))
+                {
+                    return Ok((echo, observed));
+                }
+                observed.push(event);
+            }
+            panic!("the actor did not reach the replay marker");
+        });
+        tokio::time::timeout(Duration::from_secs(5), test)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_prompt_reports_uncertain_input_and_ends_interrupted() {
+        let (echo, events) = scripted_prompt_replies(vec![(
+            0,
+            Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
+        )])
+        .await;
+        let receipt = events.iter().position(|event| {
+            matches!(event, HarnessEvent::InputDeliveryUnknown { echo: actual, cancelled: true } if *actual == echo)
+        }).unwrap();
+        let end = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    HarnessEvent::Event(EventKind::TurnEnded {
+                        outcome: TurnOutcome::Interrupted,
+                        ..
+                    })
+                )
+            })
+            .unwrap();
+        assert!(receipt < end);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::InputSettled { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_prompt_replies_use_the_latest_sequence_for_transport_loss() {
+        use agent_client_protocol::{Channel, Client};
+        use futures::StreamExt as _;
+
+        let (client, mut peer) = Channel::duplex();
+        let expect_loss = Client.v1().connect_with(client, async move |cx| {
+            let prompt =
+                cx.send_request(PromptRequest::new(acp::SessionId::new("loss"), Vec::new()));
+            let (result, ()) = tokio::join!(prompt.block_task(), async move {
+                peer.rx.next().await.unwrap();
+                drop(peer);
+            });
+            Ok(result.unwrap_err())
+        });
+        let lost = Err(tokio::time::timeout(Duration::from_secs(5), expect_loss)
+            .await
+            .unwrap()
+            .unwrap());
+        assert!(prompt_transport_lost(&lost));
+
+        for latest_lost in [false, true] {
+            let success = Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
+            let (latest, earlier) = if latest_lost {
+                (lost.clone(), success)
+            } else {
+                (success, lost.clone())
+            };
+            let (echo, events) = scripted_prompt_replies(vec![(1, latest), (0, earlier)]).await;
+            let receipts: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::InputSettled { echo: actual, item } if *actual == echo => {
+                        Some(*item)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(receipts, latest_lost.then_some(Some(echo)).as_slice());
+            assert_eq!(events.iter().filter(|event| {
+                matches!(event, HarnessEvent::InputDeliveryUnknown { echo: actual, cancelled: false } if *actual == echo)
+            }).count(), usize::from(!latest_lost));
+            let ends: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::Event(EventKind::TurnEnded { outcome, .. }) => Some(outcome),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ends,
+                (!latest_lost).then_some(&TurnOutcome::Completed).as_slice()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn gate230_closed_command_queue_proves_no_turn_submitted() {

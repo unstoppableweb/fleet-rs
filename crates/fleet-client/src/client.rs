@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Result as IoRes};
 #[cfg(windows)]
-use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsHandle as _, OwnedHandle};
 use std::pin::Pin;
 use std::sync::{
     Arc,
@@ -102,6 +102,12 @@ impl Connector {
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
     ) -> Result<Client> {
+        #[cfg(windows)]
+        {
+            self.connect_with_target_until_detailed(deadline, budget, &ConnectTarget::LiveDaemon)
+                .await
+        }
+        #[cfg(not(windows))]
         match self.connect_once_detailed(deadline, budget).await {
             Err(_) if budget.token_rotated && (budget.max == 0 || budget.retries < budget.max) => {
                 budget.retries += u8::from(budget.retries < budget.max);
@@ -113,8 +119,52 @@ impl Connector {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn connect_with_target_until_detailed(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+        target: &ConnectTarget,
+    ) -> Result<Client> {
+        match self
+            .connect_probe_with_target_until_detailed(deadline, budget, target, None)
+            .await?
+        {
+            ConnectProbe::Connected(client) => Ok(client),
+            ConnectProbe::MissingDiscovery => {
+                Err(ClientError::NotRunning(self.inner.paths.socket.clone()))
+            }
+            ConnectProbe::LeftoverDiscovery(sock) => Err(ClientError::NotRunning(sock)),
+        }
+    }
+
+    #[cfg(windows)]
+    async fn connect_probe_with_target_until_detailed(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+        target: &ConnectTarget,
+        observed_holder: Option<&mut Option<crate::paths::WindowsDaemonIdentity>>,
+    ) -> Result<ConnectProbe> {
+        match self
+            .connect_once_probe_until(deadline, budget, target, observed_holder)
+            .await
+        {
+            Err(_) if budget.token_rotated && (budget.max == 0 || budget.retries < budget.max) => {
+                budget.retries += u8::from(budget.retries < budget.max);
+                let out = self
+                    .connect_once_probe_until(deadline, budget, target, None)
+                    .await;
+                budget.token_rotated = false;
+                out
+            }
+            other => other,
+        }
+    }
+
+    #[cfg(not(windows))]
     #[cfg_attr(
-        not(any(unix, windows)),
+        not(unix),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
@@ -123,77 +173,70 @@ impl Connector {
     )]
     async fn connect_once_detailed(
         &self,
-        #[cfg(any(unix, windows))] deadline: tokio::time::Instant,
-        #[cfg(not(any(unix, windows)))] _deadline: tokio::time::Instant,
+        #[cfg(unix)] deadline: tokio::time::Instant,
+        #[cfg(not(unix))] _deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
     ) -> Result<Client> {
         (budget.rejected, budget.token_rotated) = (false, false);
-        #[cfg(windows)]
+        #[cfg(unix)]
+        let after = self.inner.options.handshake_timeout;
+        #[cfg(unix)]
+        let (discovery, token) = {
+            let (tok_p, disc_p) = (self.inner.paths.clone(), self.inner.paths.clone());
+            let (disc, tok) = read_connect_inputs_until(
+                (deadline, after),
+                Some(&self.inner.blocking_reads),
+                tok_p.socket.clone(),
+                move || disc_p.read_discovery(),
+                move || tok_p.read_token(),
+            )
+            .await?;
+            (disc, self.resolve_token(tok)?)
+        };
+        #[cfg(not(unix))]
+        let (discovery, token) = {
+            let paths = &self.inner.paths;
+            let Some(discovery) = paths.read_discovery()? else {
+                return Err(ClientError::NotRunning(paths.socket.clone()));
+            };
+            (discovery, self.resolve_token(paths.read_token())?)
+        };
+        #[cfg(unix)]
         {
-            self.connect_once_until(deadline, budget).await
+            let conn =
+                tokio::time::timeout_at(deadline, UnixStream::connect(&discovery.socket)).await;
+            let stream = match conn.map_err(|_| handshake_timeout(after))? {
+                Ok(stream) => stream,
+                Err(e) if is_absent(&e) => {
+                    return Err(ClientError::NotRunning(discovery.socket));
+                }
+                Err(e) => {
+                    return Err(ClientError::io(
+                        format!("connect {}", discovery.socket.display()),
+                        e,
+                    ));
+                }
+            };
+            Client::start_detailed(
+                stream,
+                token.as_deref(),
+                &self.inner.options,
+                Some(self.clone()),
+                Some(deadline),
+                budget,
+            )
+            .await
         }
-        #[cfg(not(windows))]
+        #[cfg(not(unix))]
         {
-            #[cfg(unix)]
-            let after = self.inner.options.handshake_timeout;
-            #[cfg(unix)]
-            let (discovery, token) = {
-                let (tok_p, disc_p) = (self.inner.paths.clone(), self.inner.paths.clone());
-                let (disc, tok) = read_connect_inputs_until(
-                    (deadline, after),
-                    Some(&self.inner.blocking_reads),
-                    tok_p.socket.clone(),
-                    move || disc_p.read_discovery(),
-                    move || tok_p.read_token(),
-                )
-                .await?;
-                (disc, self.resolve_token(tok)?)
-            };
-            #[cfg(not(unix))]
-            let (discovery, token) = {
-                let paths = &self.inner.paths;
-                let Some(discovery) = paths.read_discovery()? else {
-                    return Err(ClientError::NotRunning(paths.socket.clone()));
-                };
-                (discovery, self.resolve_token(paths.read_token())?)
-            };
-            #[cfg(unix)]
-            {
-                let conn =
-                    tokio::time::timeout_at(deadline, UnixStream::connect(&discovery.socket)).await;
-                let stream = match conn.map_err(|_| handshake_timeout(after))? {
-                    Ok(stream) => stream,
-                    Err(e) if is_absent(&e) => {
-                        return Err(ClientError::NotRunning(discovery.socket));
-                    }
-                    Err(e) => {
-                        return Err(ClientError::io(
-                            format!("connect {}", discovery.socket.display()),
-                            e,
-                        ));
-                    }
-                };
-                Client::start_detailed(
-                    stream,
-                    token.as_deref(),
-                    &self.inner.options,
-                    Some(self.clone()),
-                    Some(deadline),
-                    budget,
-                )
-                .await
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (token, budget);
-                Err(ClientError::io(
-                    format!("connect {}", discovery.socket.display()),
-                    std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "daemon transport is not implemented on this platform",
-                    ),
-                ))
-            }
+            let _ = (token, budget);
+            Err(ClientError::io(
+                format!("connect {}", discovery.socket.display()),
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "daemon transport is not implemented on this platform",
+                ),
+            ))
         }
     }
 
@@ -202,6 +245,7 @@ impl Connector {
             Ok(Some(token)) => Ok(Some(token)),
             Ok(None) if self.inner.options.session_credential.is_some() => Ok(None),
             Ok(None) => Err(ClientError::NotRunning(self.inner.paths.socket.clone())),
+            #[cfg(not(windows))]
             Err(error)
                 if self.inner.options.session_credential.is_some()
                     && matches!(
@@ -223,36 +267,355 @@ impl Connector {
             .await
     }
 
+    /// Connects before `deadline`, also returning the verified holder identity
+    /// observed on the first lock read when present.
     #[cfg(windows)]
-    async fn connect_once_until(
+    pub async fn connect_until_observing_holder(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> (Result<Client>, Option<crate::paths::WindowsDaemonIdentity>) {
+        let mut observed = None;
+        let res = match self
+            .connect_probe_with_target_until_detailed(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                Some(&mut observed),
+            )
+            .await
+        {
+            Ok(ConnectProbe::Connected(client)) => Ok(client),
+            Ok(ConnectProbe::MissingDiscovery) => {
+                Err(ClientError::NotRunning(self.inner.paths.socket.clone()))
+            }
+            Ok(ConnectProbe::LeftoverDiscovery(sock)) => Err(ClientError::NotRunning(sock)),
+            Err(err) => Err(err),
+        };
+        (res, observed)
+    }
+
+    /// Probes daemon connectivity before `deadline`, returning `(Some(client), true)`
+    /// when connected, `(None, false)` when `run/daemon.json` is absent, and
+    /// `(None, true)` when `run/daemon.json` exists without a serving daemon.
+    #[cfg(windows)]
+    pub async fn probe_status_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Option<Client>, bool)> {
+        match self
+            .connect_probe_with_target_until_detailed(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                None,
+            )
+            .await?
+        {
+            ConnectProbe::Connected(client) => Ok((Some(client), true)),
+            ConnectProbe::MissingDiscovery => Ok((None, false)),
+            ConnectProbe::LeftoverDiscovery(_) => Ok((None, true)),
+        }
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) async fn probe_status_until_with_lock(
+        &self,
+        deadline: tokio::time::Instant,
+        lock_op: impl Fn(
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> io::Result<crate::paths::LiveLockHolder>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(Option<Client>, bool)> {
+        match self
+            .connect_once_probe_until_with(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                lock_op,
+                None,
+            )
+            .await?
+        {
+            ConnectProbe::Connected(client) => Ok((Some(client), true)),
+            ConnectProbe::MissingDiscovery => Ok((None, false)),
+            ConnectProbe::LeftoverDiscovery(_) => Ok((None, true)),
+        }
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) async fn connect_until_observing_holder_with_lock(
+        &self,
+        deadline: tokio::time::Instant,
+        lock_op: impl Fn(
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> io::Result<crate::paths::LiveLockHolder>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (Result<Client>, Option<crate::paths::WindowsDaemonIdentity>) {
+        let mut observed = None;
+        let res = match self
+            .connect_once_probe_until_with(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                lock_op,
+                Some(&mut observed),
+            )
+            .await
+        {
+            Ok(ConnectProbe::Connected(client)) => Ok(client),
+            Ok(ConnectProbe::MissingDiscovery) => {
+                Err(ClientError::NotRunning(self.inner.paths.socket.clone()))
+            }
+            Ok(ConnectProbe::LeftoverDiscovery(sock)) => Err(ClientError::NotRunning(sock)),
+            Err(err) => Err(err),
+        };
+        (res, observed)
+    }
+
+    #[cfg(windows)]
+    async fn connect_once_probe_until(
         &self,
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
-    ) -> Result<Client> {
-        (budget.rejected, budget.token_rotated) = (false, false);
-        let paths = &self.inner.paths;
-        let Some(discovery) = paths.read_discovery_until(deadline).await? else {
-            return Err(ClientError::NotRunning(paths.socket.clone()));
-        };
-        if discovery.pid == 0 {
-            return Err(ClientError::ServerIdentity(
-                "invalid discovery daemon pid 0".into(),
-            ));
-        }
-        let token = self.resolve_token(paths.read_token_until(deadline).await)?;
-        let (stream, server_pid, server_handle) =
-            connect_named_pipe(&discovery.socket, deadline, Some(discovery.pid)).await?;
-        let pipe = stream.as_handle().try_clone_to_owned().ok();
-        Client::start_detailed(
-            stream,
-            token.as_deref(),
-            &self.inner.options,
-            Some(self.clone()),
-            Some(deadline),
-            Some((server_pid, server_handle, pipe)),
+        target: &ConnectTarget,
+        observed_holder: Option<&mut Option<crate::paths::WindowsDaemonIdentity>>,
+    ) -> Result<ConnectProbe> {
+        self.connect_once_probe_until_with(
+            deadline,
             budget,
+            target,
+            crate::paths::read_live_lock_holder_checked,
+            observed_holder,
         )
         .await
+    }
+
+    #[cfg(windows)]
+    async fn connect_once_probe_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        budget: &mut AuthBudget,
+        target: &ConnectTarget,
+        lock_op: impl Fn(
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> io::Result<crate::paths::LiveLockHolder>
+        + Send
+        + Sync
+        + 'static,
+        mut observed_holder: Option<&mut Option<crate::paths::WindowsDaemonIdentity>>,
+    ) -> Result<ConnectProbe> {
+        use crate::paths::LiveLockHolder;
+        use fleet_core::win_ipc_acl as acl;
+        let paths = &self.inner.paths;
+        let lock_op = Arc::new(lock_op);
+        let mut pending_discovery: Option<crate::paths::Discovery> = None;
+        let mut first_lock_read = true;
+        loop {
+            (budget.rejected, budget.token_rotated) = (false, false);
+            let discovery = match pending_discovery.take() {
+                Some(d) => d,
+                None => match paths.read_discovery_until(deadline).await {
+                    Ok(Some(d)) => d,
+                    Ok(None) => {
+                        return match check_unsupported_lock_or(
+                            paths,
+                            deadline,
+                            ClientError::NotRunning(paths.socket.clone()),
+                        )
+                        .await
+                        {
+                            ClientError::NotRunning(_) => Ok(ConnectProbe::MissingDiscovery),
+                            err => Err(err),
+                        };
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
+            macro_rules! finish_or_retry_unlocked {
+                ($sock:expr) => {
+                    match recheck_unlocked_discovery_until(paths, deadline, &discovery, $sock)
+                        .await?
+                    {
+                        UnlockedRecheck::Missing => {
+                            return Ok(ConnectProbe::MissingDiscovery);
+                        }
+                        UnlockedRecheck::Leftover(sock) => {
+                            return Ok(ConnectProbe::LeftoverDiscovery(sock));
+                        }
+                        UnlockedRecheck::Replaced(fresh) => {
+                            first_lock_read = false;
+                            pending_discovery = Some(fresh);
+                            continue;
+                        }
+                    }
+                };
+            }
+            if discovery.pid == 0 {
+                return Err(check_unsupported_lock_or(
+                    paths,
+                    deadline,
+                    ClientError::ServerIdentity("invalid discovery daemon pid 0".into()),
+                )
+                .await);
+            }
+            if let Err(e) = validate_local_pipe_path(&discovery.socket) {
+                return Err(check_unsupported_lock_or(
+                    paths,
+                    deadline,
+                    ClientError::io("connect local named pipe", e),
+                )
+                .await);
+            }
+            let holder = match target {
+                ConnectTarget::ExpectedHolder(h) => h.clone(),
+                ConnectTarget::LiveDaemon | ConnectTarget::ExpectedPid(_) => {
+                    let op = Arc::clone(&lock_op);
+                    match paths
+                        .read_live_lock_holder_until_with(deadline, move |p, a| op(p, a))
+                        .await?
+                    {
+                        LiveLockHolder::Unlocked => {
+                            finish_or_retry_unlocked!(paths.socket.clone());
+                        }
+                        LiveLockHolder::Starting => {
+                            return Err(ClientError::io(
+                                "daemon instance lock is updating",
+                                acl::outdated_pipe_server_publishing(),
+                            ));
+                        }
+                        LiveLockHolder::Unbound => {
+                            return Err(crate::paths::unbound_lock_identity_error());
+                        }
+                        LiveLockHolder::UnsupportedFormat => {
+                            return Err(crate::paths::unsupported_lock_format_error());
+                        }
+                        LiveLockHolder::Bound(h) => h,
+                    }
+                }
+            };
+            let expected_inst = holder
+                .instance_id_bytes()
+                .map(fleet_protocol::Nonce)
+                .ok_or_else(|| {
+                    ClientError::ServerIdentity("invalid daemon lock instance id".into())
+                })?;
+            if first_lock_read
+                && let Some(slot) = observed_holder.as_deref_mut()
+                && slot.is_none()
+            {
+                *slot = Some(crate::paths::WindowsDaemonIdentity {
+                    pid: holder.pid,
+                    creation_time: holder.creation_time,
+                    instance_id: expected_inst.0,
+                });
+            }
+            if let ConnectTarget::ExpectedPid(spid) = *target
+                && holder.pid != spid
+            {
+                return Err(ClientError::io(
+                    "verify spawned daemon pid",
+                    acl::outdated_pipe_server_pid(spid, holder.pid),
+                ));
+            }
+            if discovery.pid != holder.pid {
+                return Err(ClientError::io(
+                    "verify discovery pid",
+                    acl::outdated_pipe_server_pid(discovery.pid, holder.pid),
+                ));
+            }
+            let Some(pipe_name) = paths.read_pipe_name_until(deadline).await? else {
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "missing persisted named pipe path in run/pipe-name",
+                    false,
+                )
+                .await
+                {
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
+                }
+            };
+            if pipe_name != std::path::Path::new(&holder.pipe) {
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "persisted named pipe path does not match daemon lock",
+                    false,
+                )
+                .await
+                {
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
+                }
+            }
+            if discovery.socket != pipe_name {
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "discovery pipe path does not match run/pipe-name",
+                    true,
+                )
+                .await
+                {
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
+                }
+            }
+            let token = match self.resolve_token(paths.read_token_until(deadline).await) {
+                Ok(token) => token,
+                Err(ClientError::NotRunning(sock)) => finish_or_retry_unlocked!(sock),
+                Err(err) => return Err(err),
+            };
+            let (stream, server_pid, server_handle) =
+                match connect_named_pipe(&pipe_name, deadline, Some(holder.pid)).await {
+                    Ok(conn) => conn,
+                    Err(ClientError::NotRunning(sock)) => finish_or_retry_unlocked!(sock),
+                    Err(err) => return Err(err),
+                };
+            let ct = acl::process_creation_time(server_handle.as_handle()).map_err(|e| {
+                ClientError::ServerIdentity(format!(
+                    "could not read named pipe server creation time: {e}"
+                ))
+            })?;
+            if ct != holder.creation_time {
+                drop((stream, server_handle));
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "named pipe server creation time does not match daemon lock",
+                    false,
+                )
+                .await
+                {
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
+                }
+            }
+            let pipe = stream.as_handle().try_clone_to_owned().ok();
+            let client = Client::start_detailed(
+                stream,
+                token.as_deref(),
+                &self.inner.options,
+                Some(self.clone()),
+                Some(deadline),
+                Some((server_pid, server_handle, pipe, Some(expected_inst))),
+                budget,
+            )
+            .await?;
+            return Ok(ConnectProbe::Connected(client));
+        }
     }
 
     /// Connects, starting `fleetd` first when none is running. See
@@ -260,6 +623,174 @@ impl Connector {
     pub async fn connect_or_spawn(&self, spawn: &SpawnOptions) -> Result<Client> {
         crate::spawn::connect_or_spawn(self, spawn).await
     }
+
+    /// Like [`Connector::connect_or_spawn`], also reporting whether this call
+    /// connected to an existing daemon, connected to a daemon it launched, or
+    /// handed off to a concurrent daemon after launching.
+    pub async fn connect_or_spawn_with_status(
+        &self,
+        spawn: &SpawnOptions,
+    ) -> Result<(Client, crate::ConnectSpawnStatus)> {
+        crate::spawn::connect_or_spawn_with_status(self, spawn).await
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn check_unsupported_lock_or(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    fallback: ClientError,
+) -> ClientError {
+    check_unsupported_lock_or_with(paths, deadline, fallback, |p, a| {
+        crate::paths::read_live_lock_holder_checked(p, a)
+    })
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn check_unsupported_lock_or_with(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    fallback: ClientError,
+    read_op: impl Fn(
+        &std::path::Path,
+        &dyn Fn() -> bool,
+    ) -> std::io::Result<crate::paths::LiveLockHolder>
+    + Send
+    + Sync
+    + 'static,
+) -> ClientError {
+    match paths
+        .read_live_lock_holder_until_with(deadline, read_op)
+        .await
+    {
+        Ok(crate::paths::LiveLockHolder::UnsupportedFormat) => {
+            crate::paths::unsupported_lock_format_error()
+        }
+        Ok(_) => fallback,
+        Err(err) => err,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn pipe_mismatch_error(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    holder: &fleet_core::win_ipc_acl::LockHolder,
+    stable_msg: &str,
+    discovery_mismatch: bool,
+) -> ClientError {
+    pipe_mismatch_error_with(
+        paths,
+        deadline,
+        holder,
+        stable_msg,
+        discovery_mismatch,
+        crate::paths::read_live_lock_holder_checked,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn pipe_mismatch_error_with(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    holder: &fleet_core::win_ipc_acl::LockHolder,
+    stable_msg: &str,
+    discovery_mismatch: bool,
+    lock_op: impl Fn(
+        &std::path::Path,
+        &dyn Fn() -> bool,
+    ) -> std::io::Result<crate::paths::LiveLockHolder>
+    + Send
+    + Sync
+    + 'static,
+) -> ClientError {
+    use crate::paths::{
+        LiveLockHolder, unbound_lock_identity_error, unsupported_lock_format_error,
+    };
+    use fleet_core::win_ipc_acl as acl;
+    match paths
+        .read_live_lock_holder_until_with(deadline, lock_op)
+        .await
+    {
+        Ok(LiveLockHolder::Unlocked) => ClientError::NotRunning(paths.socket.clone()),
+        Ok(LiveLockHolder::Starting) => ClientError::io(
+            "daemon instance lock is updating",
+            acl::outdated_pipe_server_publishing(),
+        ),
+        Ok(LiveLockHolder::Unbound) => unbound_lock_identity_error(),
+        Ok(LiveLockHolder::UnsupportedFormat) => unsupported_lock_format_error(),
+        Ok(LiveLockHolder::Bound(fresh)) if fresh != *holder => {
+            if fresh.pid == holder.pid {
+                ClientError::io(
+                    "daemon lock holder updated",
+                    acl::outdated_pipe_server_publishing(),
+                )
+            } else {
+                ClientError::io(
+                    "verify lock holder pid",
+                    acl::outdated_pipe_server_pid(holder.pid, fresh.pid),
+                )
+            }
+        }
+        Ok(LiveLockHolder::Bound(fresh)) => {
+            if discovery_mismatch {
+                match paths
+                    .starting_marker_matches_holder_until(&fresh, deadline)
+                    .await
+                {
+                    Ok(true) => ClientError::io(
+                        "daemon discovery is updating",
+                        acl::outdated_pipe_server_publishing(),
+                    ),
+                    Ok(false) => ClientError::ServerIdentity(stable_msg.into()),
+                    Err(err) => err,
+                }
+            } else {
+                ClientError::ServerIdentity(stable_msg.into())
+            }
+        }
+        Err(err) => err,
+    }
+}
+
+#[cfg(windows)]
+enum UnlockedRecheck {
+    Missing,
+    Leftover(std::path::PathBuf),
+    Replaced(crate::paths::Discovery),
+}
+
+#[cfg(windows)]
+async fn recheck_unlocked_discovery_until(
+    paths: &Paths,
+    deadline: tokio::time::Instant,
+    observed: &crate::paths::Discovery,
+    socket: std::path::PathBuf,
+) -> Result<UnlockedRecheck> {
+    match paths.read_discovery_until(deadline).await? {
+        None => Ok(UnlockedRecheck::Missing),
+        Some(fresh) if fresh != *observed && tokio::time::Instant::now() < deadline => {
+            Ok(UnlockedRecheck::Replaced(fresh))
+        }
+        Some(_) => Ok(UnlockedRecheck::Leftover(socket)),
+    }
+}
+
+#[cfg(windows)]
+enum ConnectProbe {
+    Connected(Client),
+    MissingDiscovery,
+    LeftoverDiscovery(std::path::PathBuf),
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub(crate) enum ConnectTarget {
+    LiveDaemon,
+    ExpectedPid(u32),
+    ExpectedHolder(fleet_core::win_ipc_acl::LockHolder),
 }
 
 /// Validates that the discovery file specifies a local `fleetd` Windows named-pipe path.
@@ -420,6 +951,8 @@ struct Core {
     connector: Option<Connector>,
     #[cfg(windows)]
     server_process: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(windows)]
+    server_identity: Option<crate::paths::WindowsDaemonIdentity>,
 }
 
 /// What an opened session's subscription carries besides durable events
@@ -497,6 +1030,18 @@ impl Client {
             .await
     }
 
+    /// Like [`Client::connect_or_spawn_with`], also reporting whether this call
+    /// launched a daemon process or connected to an existing one.
+    pub async fn connect_or_spawn_with_status(
+        paths: &Paths,
+        options: &ConnectOptions,
+        spawn: &SpawnOptions,
+    ) -> Result<(Self, crate::ConnectSpawnStatus)> {
+        Connector::new(paths.clone(), options.clone())
+            .connect_or_spawn_with_status(spawn)
+            .await
+    }
+
     /// Performs the handshake over any byte stream and starts the I/O tasks.
     ///
     /// `token` is the daemon's token text as raw bytes (the HMAC key). This
@@ -536,7 +1081,7 @@ impl Client {
             connector,
             deadline,
             #[cfg(windows)]
-            server.map(|(p, h)| (p, h, None)),
+            server.map(|(p, h)| (p, h, None, None)),
             &mut AuthBudget::new(0),
         )
         .await
@@ -548,18 +1093,34 @@ impl Client {
         options: &ConnectOptions,
         connector: Option<Connector>,
         deadline: Option<tokio::time::Instant>,
-        #[cfg(windows)] server: Option<(u32, OwnedHandle, Option<OwnedHandle>)>,
+        #[cfg(windows)] server: Option<(
+            u32,
+            OwnedHandle,
+            Option<OwnedHandle>,
+            Option<fleet_protocol::Nonce>,
+        )>,
         budget: &mut AuthBudget,
     ) -> Result<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         #[cfg(windows)]
-        let expected_pid = server.as_ref().map(|(pid, _, _)| *pid);
+        let (expected_pid, expected_inst) = match &server {
+            Some((pid, _, _, inst)) => (Some(*pid), inst.as_ref()),
+            None => (None, None),
+        };
         #[cfg(not(windows))]
-        let expected_pid = None;
+        let (expected_pid, expected_inst) = (None, None);
         let io = DeadlineIo(io, deadline, None);
-        let run = handshake(io, token, options, connector.as_ref(), expected_pid, budget);
+        let run = handshake(
+            io,
+            token,
+            options,
+            connector.as_ref(),
+            expected_pid,
+            expected_inst,
+            budget,
+        );
         let limit = options.handshake_timeout;
         let (framed, welcome) = if let Some(dl) = deadline {
             match tokio::time::timeout_at(dl, run).await {
@@ -576,7 +1137,7 @@ impl Client {
                 .map_err(|_| handshake_timeout(limit))??
         };
         #[cfg(windows)]
-        if let Some((expected_pid, _, _)) = &server
+        if let Some((expected_pid, _, _, _)) = &server
             && welcome.daemon.pid != *expected_pid
         {
             return Err(ClientError::ServerIdentity(format!(
@@ -596,10 +1157,22 @@ impl Client {
         let (out, queue) = mpsc::channel(options.outbound_queue.max(1));
         let shared = Shared::new(options.codec, out.downgrade());
         #[cfg(windows)]
-        let server_process = server.map(|(_, h, p)| {
-            *shared.pipe.lock() = p;
-            h
-        });
+        let (server_process, server_identity) = match server {
+            Some((pid, h, p, inst)) => {
+                *shared.pipe.lock() = p;
+                let identity = inst.and_then(|nonce| {
+                    fleet_core::win_ipc_acl::process_creation_time(h.as_handle())
+                        .ok()
+                        .map(|creation_time| crate::paths::WindowsDaemonIdentity {
+                            pid,
+                            creation_time,
+                            instance_id: nonce.0,
+                        })
+                });
+                (Some(h), identity)
+            }
+            None => (None, None),
+        };
         tokio::spawn(read_loop(frames, Arc::clone(&shared)));
         tokio::spawn(write_loop(
             write_half,
@@ -628,41 +1201,24 @@ impl Client {
                 connector,
                 #[cfg(windows)]
                 server_process,
+                #[cfg(windows)]
+                server_identity,
             }),
             timeout: options.request_timeout,
         })
     }
 
     #[cfg(windows)]
-    pub(crate) async fn wait_if_pipe_closed(&self, deadline: tokio::time::Instant) -> bool {
-        type V = *mut std::ffi::c_void;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn PeekNamedPipe(h: V, b: V, n: u32, r: *mut u32, a: *mut u32, l: *mut u32) -> i32;
-        }
-        let peek = || {
-            let guard = self.core.shared.pipe.lock();
-            let (raw, np, mut avail) = (guard.as_ref()?.as_raw_handle(), std::ptr::null_mut(), 0);
-            // SAFETY: `guard` holds the duplicated `OwnedHandle` open for the call.
-            let ok = unsafe { PeekNamedPipe(raw, np, 0, np.cast(), &raw mut avail, np.cast()) };
-            let err = io::Error::last_os_error().raw_os_error();
-            let dead = ok == 0 && matches!(err, Some(109 | 233));
-            Some((dead, u32::from(ok != 0) * avail))
-        };
-        if let Some((dead, avail)) = self.is_connected().then(peek).flatten()
-            && (dead || avail > 0)
-        {
-            let lim = deadline.min(tokio::time::Instant::now() + Duration::from_millis(50));
-            let _ = tokio::time::timeout_at(if dead { deadline } else { lim }, self.closed()).await;
-            return dead || matches!(peek(), Some((true, _))) || !self.is_connected();
-        }
-        !self.is_connected()
-    }
-
-    #[cfg(windows)]
     pub(crate) fn server_process(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
         use std::os::windows::io::AsHandle;
         self.core.server_process.as_ref().map(AsHandle::as_handle)
+    }
+
+    /// Verified Windows daemon identity bound to this named-pipe connection.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn windows_daemon_identity(&self) -> Option<crate::paths::WindowsDaemonIdentity> {
+        self.core.server_identity
     }
 
     // -- connection facts -----------------------------------------------------
@@ -968,6 +1524,15 @@ impl Client {
                     ),
                 ));
             }
+        }
+        if let RequestBody::UpdateSessionPlugins { patch, .. }
+        | RequestBody::UpdateProjectPlugins { patch, .. } = body
+            && !patch.extensions.is_empty()
+            && !self
+                .manifest()
+                .has_feature(fleet_protocol::handshake::feature::EXTENSION_CONSENT)
+        {
+            return Err(ClientError::Unsupported { method });
         }
         let managed = match body {
             RequestBody::CreateSession(params)
@@ -1303,6 +1868,7 @@ pub(crate) struct ChallengeCheck<'a> {
     pub(crate) client_nonce: &'a fleet_protocol::Nonce,
     pub(crate) challenge: &'a fleet_protocol::Challenge,
     pub(crate) expected_pid: Option<u32>,
+    pub(crate) expected_instance_id: Option<&'a fleet_protocol::Nonce>,
     pub(crate) token: Option<&'a [u8]>,
     pub(crate) session_credential: Option<&'a fleet_core::session_credential::SessionCredential>,
     pub(crate) is_session_home: bool,
@@ -1329,6 +1895,11 @@ pub(crate) fn verify_challenge_proofs(check: &ChallengeCheck<'_>) -> ChallengeCh
             "challenge daemon pid {:?} does not match expected pid {expected}",
             ch.daemon_pid
         ));
+    }
+    if let Some(expected_inst) = check.expected_instance_id
+        && ch.instance_id.as_ref() != Some(expected_inst)
+    {
+        return mismatch("challenge instance id does not match daemon lock");
     }
     if check.strict {
         if ch.daemon_pid.is_none() {
@@ -1452,6 +2023,7 @@ async fn handshake<T>(
     options: &ConnectOptions,
     connector: Option<&Connector>,
     expected_pid: Option<u32>,
+    expected_instance_id: Option<&fleet_protocol::Nonce>,
     budget: &mut AuthBudget,
 ) -> Result<(Framed<DeadlineIo<T>, ClientCodec>, Welcome)>
 where
@@ -1522,6 +2094,7 @@ where
         client_nonce: &client_nonce,
         challenge: &challenge,
         expected_pid,
+        expected_instance_id,
         token,
         session_credential: options.session_credential.as_ref(),
         is_session_home,
@@ -1912,6 +2485,7 @@ mod auth_write_tests {
                 &opts,
                 None,
                 Some(4242),
+                None,
                 &mut bd,
             );
             let mut ft = Box::pin(run);

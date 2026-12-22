@@ -105,6 +105,7 @@ impl QueuedAuthority {
 
 /// Rechecks authorization immediately before each attempt to start a turn.
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
+pub type Grant = (PermissionMode, HarnessProcesses);
 pub(crate) type CommitCheck = fleet_harness::spi::CommitGate;
 
 /// Shared authority checks for socket requests and scheduled delivery.
@@ -300,6 +301,10 @@ impl Reach {
             floor = lower(floor, live);
         }
         floor
+    }
+
+    pub(crate) fn authority_settled(&self, epoch: u64) -> bool {
+        self.credentials.authority_settled(epoch)
     }
 
     /// Runs `check` until no autonomy floor was lowered while it ran

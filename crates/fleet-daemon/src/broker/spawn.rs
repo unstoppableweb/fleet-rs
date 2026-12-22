@@ -184,7 +184,7 @@ impl Inner {
         path: &str,
         max: usize,
     ) -> Result<String, ToolError> {
-        use fleet_core::attachment::paths::{SourceLocation, open_regular};
+        use fleet_core::attachment::paths::SourceLocation;
 
         let unreadable = || ToolError::invalid("prompt_file_unreadable");
         let path = PathBuf::from(path);
@@ -212,8 +212,11 @@ impl Inner {
                 return None;
             }
             let allowed = index.reference_checkout(real, owner, &cwd).ok()?;
-            let real = location.reference(&home, allowed.as_deref()).ok()??;
-            let file = open_regular(&real).ok()?;
+            let file = location
+                .admit_reference(&home, allowed.as_deref())
+                .ok()??
+                .open_regular()
+                .ok()?;
             let mut text = String::new();
             file.take(max as u64 + 1).read_to_string(&mut text).ok()?;
             (text.len() <= max && !text.trim().is_empty()).then_some(text)
@@ -373,7 +376,7 @@ impl Inner {
             tree.created += 1;
             let mut run = Run::new(rec);
             run.planned_mode = Some(plan.permission_mode);
-            st.runs.insert(child, run);
+            st.insert_run(run);
             st.push_job(
                 parent.root,
                 Job::Spawn(Box::new(SpawnJob {
@@ -388,7 +391,6 @@ impl Inner {
                 })),
                 false,
             );
-            st.add_kid(parent.id);
             let launched = self.pump(&mut st, parent.root, run_cap);
             // Recorded once, waiting on its tree or not (the launch records
             // what happens next).
@@ -419,8 +421,9 @@ impl Inner {
         });
         if plan.permission_lowered {
             view["permission_note"] = json!(
-                "permission_mode was lowered to the most cautious one you may grant (ask) because the \
-                 delegate works in a different checkout than yours; it will ask before acting"
+                "permission_mode was lowered because you named a different checkout that may contain \
+                 someone else's work. The maximum there is `ask`. Use `new` or `reuse` for a fresh \
+                 branch with the selected mode."
             );
         }
         let planned_settings = (plan.model, plan.reasoning_effort);
@@ -807,7 +810,8 @@ impl Inner {
                     .ok_or_else(|| {
                         ToolError::new(
                             "capability_unavailable",
-                            "that agent supports no permission_mode as cautious as `ask`, which is required to work in a worktree other than yours",
+                            "that agent supports neither `ask` nor `plan`. Naming a different existing \
+                             worktree requires one of those modes. Use `new` or `reuse` for a fresh branch.",
                         )
                     })?
             };
@@ -1533,6 +1537,8 @@ impl Inner {
             endpoint: plan.endpoint,
             title: Some(plan.title.clone()),
             no_endpoint: plan.no_endpoint,
+            // Resolve the project's extension approvals in create_inner after
+            // admission, never from the queued plan or the parent's selection.
             plugins: None,
             disabled_skills: Vec::new(),
             // The delegate's task: its requester's words (a handoff replays
@@ -2236,5 +2242,25 @@ mod tests {
             launch_error(&ServiceError::internal("boom")).code,
             "launch_failed"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prompt_under_temp_resolves_and_admits_regular_file() {
+        let home = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let prompt = temp_dir.path().join("prompt.txt");
+        std::fs::write(&prompt, "delegate task").unwrap();
+        let loc = fleet_core::attachment::paths::SourceLocation::resolve(&prompt).unwrap();
+        assert!(prompt_under_temp(&prompt, loc.path()));
+        let mut file = loc
+            .admit_reference(home.path(), None)
+            .unwrap()
+            .expect("existing prompt file")
+            .open_regular()
+            .unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "delegate task");
     }
 }

@@ -1927,10 +1927,7 @@ fn move_private_child_into_with(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let (lock_sd, final_sd) = (
-        OwnerOnlySd::from_dacl_body("(A;;FR;;;OW)")?,
-        owner_only_sd(is_dir)?,
-    );
+    let lock_sd = OwnerOnlySd::from_dacl_body("(A;;FR;;;OW)")?;
     let acc = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | wfs::WRITE_DAC | SYNCHRONIZE;
     let oe = ChildDisposition::OpenExisting;
     let src = if is_dir {
@@ -1960,23 +1957,34 @@ fn move_private_child_into_with(
         let ov = MOVE_ORIG_OWNER.with(|o| o.replace(null_mut()));
         if ov.is_null() { orig_owner } else { ov }
     };
-    if let Err(err) = verify_strict_owner_sid(orig_owner) {
+    if let Err(err) = verify_strict_owner_sid(orig_owner)
+        .and_then(|()| verify_private_secinfo((orig_sd, orig_owner, orig_dacl), is_dir, true))
+    {
         return Err(rel(op, err));
+    }
+    let (mut known_id, mut known_name): (Option<StableFileId>, Option<OsString>) = (None, None);
+    let pre_lock_id = match verify_ow_locked_identity(&src, is_dir, &mut known_id) {
+        Ok(id) => id,
+        Err(err) => return Err(rel(op, err)),
+    };
+    if expected_id.is_some_and(|exp| exp != pre_lock_id) {
+        return Err(rel(
+            op,
+            io::Error::new(ErrorKind::ResourceBusy, "stable id mismatch"),
+        ));
     }
     let lock_res = before_lock(op.as_ref().map_or(null_mut(), Oplock::event))
         .and_then(|()| apply_protected_dacl(src.as_handle(), lock_sd.raw_descriptor()));
     if let Err(err) = lock_res {
         return Err(rel(op, err));
     }
-    let (mut known_id, mut known_name): (Option<StableFileId>, Option<OsString>) = (None, None);
     let pre_stage = (|| -> io::Result<(StableFileId, String, OsString)> {
         if let Some(o) = op {
             o.release()?;
         }
-        verify_private_secinfo((orig_sd, orig_owner, orig_dacl), is_dir, true)?;
         let pre_id = verify_ow_locked_identity(&src, is_dir, &mut known_id)?;
         verify_ow_locked_security(&src, FILE_GENERIC_READ)?;
-        if expected_id.is_some_and(|exp| exp != pre_id) {
+        if pre_id != pre_lock_id {
             return Err(io::Error::new(
                 ErrorKind::ResourceBusy,
                 "stable id mismatch",
@@ -2025,7 +2033,7 @@ fn move_private_child_into_with(
         check_moved_id(pub_id, pre_id, is_dir)?;
         verify_ow_locked_handle(&published, is_dir, FILE_GENERIC_READ)?;
         drop(published);
-        apply_protected_dacl(src.as_handle(), final_sd.raw_descriptor())
+        apply_protected_dacl(src.as_handle(), orig_sd)
     })();
     if let Err(err) = finish {
         return Err(restore(dst_name, err));
@@ -2112,7 +2120,11 @@ pub fn unlink_child_verified(
     delete_handle(&h)
 }
 
-fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+/// Streams direct child `(name, file_attributes, file_id)` entries handle-relative from `dir`.
+pub(crate) fn for_each_dir_child_id(
+    dir: &File,
+    mut visit: impl FnMut(&OsStr, u32, i64) -> io::Result<std::ops::ControlFlow<()>>,
+) -> io::Result<()> {
     let scan = reopen_dir_handle_no_follow(
         dir,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2123,11 +2135,10 @@ fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)
         size_of::<wfs::FILE_ID_BOTH_DIR_INFO>(),
         align_of::<wfs::FILE_ID_BOTH_DIR_INFO>().max(8),
     );
-    let (h, mut buf, mut class, mut out) = (
+    let (h, mut buf, mut class) = (
         scan.as_raw_handle().cast(),
         vec![0u64; 1024],
         wfs::FileIdBothDirectoryRestartInfo,
-        Vec::new(),
     );
     loop {
         let bytes = buf.len() * size_of::<u64>();
@@ -2137,7 +2148,7 @@ fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)
         {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(i32::cast_unsigned) {
-                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(out),
+                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(()),
                 Some(wf::ERROR_MORE_DATA | wf::ERROR_INSUFFICIENT_BUFFER) if buf.len() < 65_536 => {
                     buf.resize(buf.len().saturating_mul(2), 0);
                     continue;
@@ -2174,7 +2185,10 @@ fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)
                 std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
             };
             if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
-                out.push((OsString::from_wide(wide), attrs, fid));
+                let name = OsString::from_wide(wide);
+                if visit(&name, attrs, fid)?.is_break() {
+                    return Ok(());
+                }
             }
             if next == 0 {
                 break;
@@ -2188,13 +2202,22 @@ fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)
     }
 }
 
+pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+    let mut out = Vec::new();
+    for_each_dir_child_id(dir, |name, attrs, fid| {
+        out.push((name.to_os_string(), attrs, fid));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(out)
+}
+
 /// Enumerates direct child `(name, file_attributes)` entries handle-relative from `dir`.
 pub(crate) fn enumerate_dir_children(dir: &File) -> io::Result<Vec<(OsString, u32)>> {
     let entries = enumerate_dir_children_ids(dir)?;
     Ok(entries.into_iter().map(|(n, a, _)| (n, a)).collect())
 }
 
-fn nt_file_index(file: &File) -> io::Result<i64> {
+pub(crate) fn nt_file_index(file: &File) -> io::Result<i64> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryInformationFile(
@@ -2867,7 +2890,33 @@ pub(crate) fn create_test_junction(junc: &Path, target: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) fn test_apply_sddl(path: &Path, sddl: &str, is_dir: bool) {
+    let sd = tests::sd_from_sddl(sddl).unwrap();
+    let (parent, leaf) = open_parent_and_leaf_no_follow(path).unwrap();
+    let kind = if is_dir {
+        ChildKind::Directory
+    } else {
+        ChildKind::File
+    };
+    let h = open_child_no_follow(
+        parent.dir(),
+        &leaf,
+        wfs::WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        kind,
+    )
+    .unwrap();
+    apply_protected_dacl(h.as_handle(), sd.0).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_sd_snapshot(file: &File) -> String {
+    tests::sd_snapshot(file)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
 
@@ -2876,7 +2925,7 @@ mod tests {
 
     use super::*;
 
-    fn sd_from_sddl(sddl: &str) -> io::Result<LocalMem> {
+    pub(super) fn sd_from_sddl(sddl: &str) -> io::Result<LocalMem> {
         let wide = encode_wide_nul(OsStr::new(sddl))?;
         let mut raw: ws::PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: `wide` is NUL-terminated UTF-16; `raw` is freed by `LocalMem`.
@@ -2902,7 +2951,7 @@ mod tests {
         owner
     }
 
-    fn sd_snapshot(f: &File) -> String {
+    pub(super) fn sd_snapshot(f: &File) -> String {
         let (sd, _, _, _g) = query_security(f).unwrap();
         let (mut ptr, mut len) = (null_mut::<u16>(), 0u32);
         let fl = ws::OWNER_SECURITY_INFORMATION | ws::DACL_SECURITY_INFORMATION;
@@ -3491,7 +3540,7 @@ mod tests {
             || Ok(()),
         )
         .unwrap_err());
-        assert!(saw_pubf && pdir.join("pubf.bin").is_file() && !pdir.join("pubf_mv.bin").exists());
+        assert!(!saw_pubf && pdir.join("pubf.bin").is_file() && !pdir.join("pubf_mv.bin").exists());
         let pubf_after = of("pubf.bin", dacc).unwrap();
         let (pfc, pfs) = dacl_ctrl(&pubf_after);
         assert_ne!(pfc & ws::SE_DACL_PROTECTED, 0);
@@ -4380,7 +4429,7 @@ mod tests {
             Ok(())
         };
         ck(mfw(fl_bad, fd, bl2, || Ok(())), K::ResourceBusy);
-        assert!(lk);
+        assert!(!lk);
         verify_private_handle(&of("mf.bin", dacc).unwrap(), false, true).unwrap();
         let bs = || {
             d5(&pdir.join("mf.bin"), wfs::FILE_WRITE_ATTRIBUTES);
@@ -5993,5 +6042,199 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&target).unwrap(), b"swapped");
+    }
+
+    #[test]
+    fn for_each_dir_child_id_streams_and_stops_early() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let pdir = dir.path().join("stream");
+        let ph = create_private_dir(&pdir).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(pdir.join(name), b"ok").unwrap();
+        }
+        let mut all = Vec::new();
+        for_each_dir_child_id(&ph, |name, _, fid| {
+            assert_ne!(fid, 0);
+            all.push(name.to_os_string());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+        assert_eq!(all.len(), 3);
+
+        let mut stopped = 0usize;
+        for_each_dir_child_id(&ph, |_, _, _| {
+            stopped += 1;
+            Ok(std::ops::ControlFlow::Break(()))
+        })
+        .unwrap();
+        assert_eq!(stopped, 1);
+    }
+
+    #[test]
+    fn move_private_validates_before_dacl_mutation_and_keeps_original_dacl() {
+        let root = tempfile::tempdir().unwrap();
+        let pdir = root.path().join("p");
+        let outside = tempfile::tempdir().unwrap();
+        let ph = create_private_dir(&pdir).unwrap();
+
+        let weak_file = create_private_file_new_in(&ph, OsStr::new("rep.bin")).unwrap();
+        let wrong_id = (sid_of(&weak_file).0, sid_of(&weak_file).1 ^ 1);
+        drop(weak_file);
+        test_apply_sddl(&pdir.join("rep.bin"), "D:P(A;;FA;;;WD)", false);
+        let weak_before = test_sd_snapshot(&std::fs::File::open(pdir.join("rep.bin")).unwrap());
+        let mut locked = false;
+        let err = mfw(
+            (&ph, OsStr::new("rep.bin"), Some(wrong_id)),
+            (&ph, OsStr::new("rep_dst.bin")),
+            |_| {
+                locked = true;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(!locked);
+        assert_eq!(
+            test_sd_snapshot(&std::fs::File::open(pdir.join("rep.bin")).unwrap()),
+            weak_before
+        );
+
+        let us = current_user_sid_string().unwrap();
+        let junc_sd = sd_from_sddl(&format!("O:{us}D:P(A;OICI;FA;;;{us})")).unwrap();
+        let junc = pdir.join("junc");
+        create_test_junction(&junc, outside.path());
+        let junc_h = open_child_no_follow_raw(
+            &ph,
+            OsStr::new("junc"),
+            (
+                wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                SHARE_ALL,
+                ChildDisposition::OpenExisting,
+                ChildKind::Directory,
+            ),
+        )
+        .unwrap();
+        apply_protected_dacl(junc_h.as_handle(), junc_sd.0).unwrap();
+        let (jsd, jowner, jdacl, jg) = query_security(&junc_h).unwrap();
+        verify_strict_owner_sid(jowner).unwrap();
+        verify_private_secinfo((jsd, jowner, jdacl), true, true).unwrap();
+        let junc_before = test_sd_snapshot(&junc_h);
+        drop((jg, junc_h));
+        let j_err = move_private_child_into_with(
+            (&ph, OsStr::new("junc"), None),
+            (&ph, OsStr::new("junc_dst")),
+            true,
+            (
+                |_| {
+                    locked = true;
+                    Ok(())
+                },
+                || Ok(()),
+                file_identity,
+                |_: &OsStr| Ok(()),
+                default_post_probe,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(j_err.kind(), ErrorKind::PermissionDenied);
+        assert!(!locked);
+        let junc_after = open_child_metadata_allow_reparse(&ph, OsStr::new("junc")).unwrap();
+        assert_eq!(test_sd_snapshot(&junc_after), junc_before);
+        drop(junc_after);
+        std::fs::remove_dir(&junc).unwrap();
+
+        let nc = sd_from_sddl(&format!("O:{us}D:P(A;;FR;;;{us})(A;;FA;;;{us})")).unwrap();
+        let priv_f = create_private_file_new_in(&ph, OsStr::new("keep_acl.bin")).unwrap();
+        let priv_id = sid_of(&priv_f);
+        drop(priv_f);
+        let wd_h = open_child_no_follow(
+            &ph,
+            OsStr::new("keep_acl.bin"),
+            wfs::WRITE_DAC | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        apply_protected_dacl(wd_h.as_handle(), nc.0).unwrap();
+        verify_private_handle(&wd_h, false, true).unwrap();
+        let nc_before = sd_snapshot(&wd_h);
+        drop(wd_h);
+        move_private_file_into(
+            &ph,
+            OsStr::new("keep_acl.bin"),
+            Some(priv_id),
+            &ph,
+            OsStr::new("moved_acl.bin"),
+        )
+        .unwrap();
+        let moved_h = open_child_no_follow(
+            &ph,
+            OsStr::new("moved_acl.bin"),
+            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .unwrap();
+        assert_eq!(sd_snapshot(&moved_h), nc_before);
+    }
+
+    pub(crate) fn create_raw_ntfs_junction(
+        junction: &Path,
+        sub: &str,
+        print: &str,
+    ) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        std::fs::create_dir(junction)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut rb = Vec::with_capacity(8 + usize::from(dlen));
+        rb.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            rb.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            rb.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw = encode_wide_nul(junction.as_os_str()).unwrap();
+        let (mut ret, rl, z) = (0u32, u32::try_from(rb.len()).unwrap(), null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16 (`BACKUP_SEMANTICS | OPEN_REPARSE_POINT`) and
+        // `rb` holds a valid `REPARSE_DATA_BUFFER` for `FSCTL_SET_REPARSE_POINT`.
+        unsafe {
+            let r = wfs::CreateFileW(
+                jw.as_ptr(),
+                wfs::FILE_WRITE_ATTRIBUTES,
+                SHARE_ALL,
+                null_mut(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            if r == wf::INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let h = File::from_raw_handle(r.cast());
+            let ok = DeviceIoControl(
+                h.as_raw_handle().cast(),
+                0x0009_00A4,
+                rb.as_ptr().cast(),
+                rl,
+                z,
+                0,
+                &raw mut ret,
+                null_mut(),
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }

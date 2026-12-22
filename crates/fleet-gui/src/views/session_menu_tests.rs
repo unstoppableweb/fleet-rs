@@ -397,7 +397,14 @@ fn the_menu_closes_when_its_page_goes_away(cx: &mut TestAppContext) {
     });
     gui.settle(cx);
     gui.open_menu(cx);
-    gui.keys(cx, "cmd-,");
+    gui.keys(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-,"
+        } else {
+            "ctrl-,"
+        },
+    );
     assert!(!gui.menu_open(cx), "Settings takes the page away");
 }
 
@@ -406,9 +413,16 @@ fn the_menu_closes_when_the_keyboard_leaves_it(cx: &mut TestAppContext) {
     let mut gui = Gui::boot(cx);
     gui.sent(cx);
     gui.open_menu(cx);
-    // `cmd-1` focuses the sidebar; the arrows then move the sidebar, and
-    // nothing the menu would do can reach the previous session.
-    gui.keys(cx, "cmd-1");
+    // `cmd-1` (`ctrl-1` off macOS) focuses the sidebar; the arrows then move
+    // the sidebar, and nothing the menu would do can reach the previous session.
+    gui.keys(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-1"
+        } else {
+            "ctrl-1"
+        },
+    );
     assert!(!gui.overlay_open(cx));
     gui.keys(cx, "down enter");
     assert_eq!(gui.sent(cx), [] as [Action; 0]);
@@ -446,7 +460,14 @@ fn the_menu_closes_when_its_session_is_removed(cx: &mut TestAppContext) {
 fn the_menu_closes_when_the_plugins_page_opens(cx: &mut TestAppContext) {
     let mut gui = Gui::boot(cx);
     gui.open_menu(cx);
-    gui.keys(cx, "cmd-shift-p");
+    gui.keys(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-shift-p"
+        } else {
+            "ctrl-shift-p"
+        },
+    );
     assert!(gui.state.read_with(cx, |s, _| s.plugins_page_open()));
     assert!(!gui.menu_open(cx), "Plugins takes the page away");
 }
@@ -457,7 +478,14 @@ fn the_menu_closes_with_its_tab(cx: &mut TestAppContext) {
     let id = gui.session;
     gui.open_menu(cx);
     gui.sent(cx);
-    gui.keys(cx, "cmd-w");
+    gui.keys(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-w"
+        } else {
+            "ctrl-w"
+        },
+    );
     assert!(!gui.menu_open(cx), "the menu goes with its tab");
     // What `cmd-w` sends is the tab's own business; the menu sent nothing.
     let menu_rows = [

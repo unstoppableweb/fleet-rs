@@ -12,7 +12,10 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::BenchEnv;
-use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, wait_status};
+use super::daemon::{
+    BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, LIVE_AT_SHUTDOWN_LABEL, SHUTDOWN_SECTION,
+    SHUTDOWN_TO_EXIT_LABEL, wait_status,
+};
 use super::load::{self, Collected, Waiters};
 use super::report::{Report, Section, Slo};
 use super::sample::{self, Sampler};
@@ -330,7 +333,11 @@ pub(super) async fn run(args: SessionsArgs, bx: &BenchEnv) -> Result<Report> {
         )
         .num("cpu idle", idle_window.cpu_percent(), "% of one core")
         .num("idle window", ms(idle_window.wall) / 1000.0, "s")
-        .int("open fds", fds.unwrap_or(0), "")
+        .int(
+            sample::OPEN_RESOURCES_LABEL,
+            fds.unwrap_or(0),
+            sample::OPEN_RESOURCES_UNIT,
+        )
         .num(
             "store ops/s during turns",
             per_sec(ops, turns_wall),
@@ -406,9 +413,9 @@ pub(super) async fn run(args: SessionsArgs, bx: &BenchEnv) -> Result<Report> {
         // The daemon's own descriptors (sockets, store, pipes) are a small
         // constant; the rest is the children's three pipes each.
         sec.num(
-            "fds per child (whole daemon / children)",
+            sample::WHOLE_DAEMON_PER_CHILD_RESOURCES_LABEL,
             fds.unwrap_or(0) as f64 / status_end.counters.child_processes as f64,
-            "fds",
+            sample::RESOURCES_UNIT,
         );
     }
     report.sections.push(sec);
@@ -428,9 +435,12 @@ pub(super) async fn run(args: SessionsArgs, bx: &BenchEnv) -> Result<Report> {
     drop(ctl);
     let live_at_shutdown = live;
     let term = daemon.terminate(BENCH_SHUTDOWN_TIMEOUT).await?;
-    let mut sec = Section::new("graceful shutdown (SIGTERM)");
-    sec.int("live sessions at SIGTERM", live_at_shutdown, "")
-        .num("SIGTERM to exit", ms(term), "ms");
+    let mut sec = Section::new(SHUTDOWN_SECTION);
+    sec.int(LIVE_AT_SHUTDOWN_LABEL, live_at_shutdown, "").num(
+        SHUTDOWN_TO_EXIT_LABEL,
+        ms(term),
+        "ms",
+    );
     report.sections.push(sec);
 
     // ---- SLOs --------------------------------------------------------------

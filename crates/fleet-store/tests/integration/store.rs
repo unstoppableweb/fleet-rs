@@ -1959,7 +1959,7 @@ async fn batch_is_atomic() {
 
 // ---- open / migrate ----------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn older_database_with_main_and_wal_rows(path: &std::path::Path) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(include_str!("../../src/migrations/0001_init.sql"))
@@ -2234,6 +2234,308 @@ fn parent_directory_aliases_serialize_fresh_opens_and_label_one_older_snapshot()
             assert_eq!(count, 2, "snapshot includes committed WAL rows");
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn win_database_and_sidecar_aliases_refuse_before_changes() {
+    let read_db_set = |base: &std::path::Path, prefix: &str| -> Vec<_> {
+        ["", "-wal", "-shm"]
+            .into_iter()
+            .map(|s| {
+                let p = base.join(format!("{prefix}{s}"));
+                let bytes = std::fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    };
+    for kind in ["directory", "hardlink", "symlink", "dir_symlink"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let conn = older_database_with_main_and_wal_rows(&source);
+        let target_dir = dir.path().join("target-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let homes = [dir.path().join("home-a"), dir.path().join("home-b")];
+        let mut skipped = false;
+        for home in &homes {
+            std::fs::create_dir(home).unwrap();
+            let alias = home.join("fleet.db");
+            let res = match kind {
+                "directory" => std::fs::create_dir(&alias),
+                "hardlink" => std::fs::hard_link(&source, &alias),
+                "symlink" => std::os::windows::fs::symlink_file(&source, &alias),
+                "dir_symlink" => std::os::windows::fs::symlink_dir(&target_dir, &alias),
+                _ => unreachable!("unknown database-leaf fixture"),
+            };
+            if let Err(error) = res {
+                assert_eq!(error.raw_os_error(), Some(1314), "{kind}: {error}");
+                skipped = true;
+                break;
+            }
+        }
+        if skipped {
+            continue;
+        }
+        let before = read_db_set(dir.path(), "source.db");
+        for home in &homes {
+            let alias = home.join("fleet.db");
+            assert!(matches!(
+                Store::open_read_only(&alias),
+                Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+            ));
+            let StoreError::Io(err) = Store::open(&alias, StoreConfig::default()).unwrap_err()
+            else {
+                panic!("expected {kind} refusal for {}", alias.display());
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{kind}");
+            let msg = err.to_string();
+            let canon = std::fs::canonicalize(home).unwrap().join("fleet.db");
+            assert!(
+                msg.contains(&canon.display().to_string()) && msg.contains("stop"),
+                "{msg}"
+            );
+            let entries: Vec<_> = std::fs::read_dir(home)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, [std::ffi::OsString::from("fleet.db")]);
+        }
+        for (path, bytes) in &before {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes, "{}", path.display());
+        }
+        let ver: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT count(*) FROM alias_sentinel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((ver, cnt), (1, 2));
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let foreign = dir.path().join("foreign-sidecar");
+        std::fs::write(&foreign, b"sidecar sentinel").unwrap();
+        std::fs::hard_link(&foreign, dir.path().join(format!("fleet.db{suffix}"))).unwrap();
+        let StoreError::Io(err) = Store::open(&path, StoreConfig::default()).unwrap_err() else {
+            panic!("expected {suffix} hardlink refusal");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{suffix}");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"sidecar sentinel");
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn win_foreign_store_open_locks_refuse_without_touching_foreign_files_or_database() {
+    for kind in ["hardlink", "directory", "symlink"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let conn = older_database_with_main_and_wal_rows(&path);
+        let foreign = dir.path().join("foreign-lock-sentinel");
+        std::fs::write(&foreign, b"foreign lock sentinel").unwrap();
+        let lock = dir.path().join("fleet.db.open-lock");
+        let res = match kind {
+            "hardlink" => std::fs::hard_link(&foreign, &lock),
+            "directory" => std::fs::create_dir(&lock),
+            "symlink" => std::os::windows::fs::symlink_file(&foreign, &lock),
+            _ => unreachable!("unknown store-open-lock kind"),
+        };
+        if let Err(error) = res {
+            assert_eq!(error.raw_os_error(), Some(1314), "{kind}: {error}");
+            continue;
+        }
+        let before: Vec<_> = ["", "-wal", "-shm"]
+            .into_iter()
+            .map(|s| {
+                let p = dir.path().join(format!("fleet.db{s}"));
+                let bytes = std::fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect();
+        let before_names: std::collections::BTreeSet<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        let open_path = path.clone();
+        let opener = std::thread::spawn(move || {
+            done.send(Store::open(open_path, StoreConfig::default()).map(drop))
+                .unwrap();
+        });
+        let result = wait
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("foreign store-open lock must refuse without blocking");
+        opener.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)), "{kind}: {error}");
+        let msg = error.to_string();
+        let expected_lock = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("fleet.db.open-lock");
+        assert!(
+            msg.contains(&expected_lock.display().to_string()) && msg.contains("stop"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign lock sentinel");
+        for (p, bytes) in &before {
+            assert_eq!(std::fs::read(p).unwrap(), *bytes, "{}", p.display());
+        }
+        let ver: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+        let after_names: std::collections::BTreeSet<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(after_names, before_names);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn win_inherited_open_and_writer_locks_upgrade_in_place_on_store_open() {
+    use fleet_core::{win_fs, win_ipc_acl};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("upgraded-store");
+    std::fs::create_dir(&store_dir).unwrap();
+    let path = store_dir.join("fleet.db");
+    let open_lock = store_dir.join("fleet.db.open-lock");
+    let writer_lock = store_dir.join("fleet.db.writer-lock");
+    std::fs::write(&open_lock, b"").unwrap();
+    std::fs::write(&writer_lock, b"").unwrap();
+
+    let probe_id = |p: &std::path::Path| {
+        let h = win_fs::open_file_walk_no_follow(
+            p,
+            win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+            win_fs::SHARE_ALL,
+        )
+        .unwrap();
+        let priv_ok = win_ipc_acl::verify_private_handle(&h, false).is_ok();
+        let id = win_fs::file_identity(&h).unwrap().stable_id().unwrap();
+        (id, priv_ok)
+    };
+    let (open_before_id, open_before_priv) = probe_id(&open_lock);
+    let (writer_before_id, writer_before_priv) = probe_id(&writer_lock);
+    assert!(!open_before_priv, "open lock starts with inherited DACL");
+    assert!(
+        !writer_before_priv,
+        "writer lock starts with inherited DACL"
+    );
+
+    let store = Store::open(&path, StoreConfig::default()).unwrap();
+    let (open_after_id, open_after_priv) = probe_id(&open_lock);
+    assert_eq!(open_after_id, open_before_id);
+    assert!(open_after_priv, "open lock upgraded in place");
+    store.close().await.unwrap();
+
+    let (broker_store, issuer) =
+        Store::open_with_broker_reservations(&path, &StoreConfig::default()).unwrap();
+    let (writer_after_id, writer_after_priv) = probe_id(&writer_lock);
+    assert_eq!(writer_after_id, writer_before_id);
+    assert!(writer_after_priv, "writer lock upgraded in place");
+    assert!(matches!(
+        Store::open_with_broker_reservations(&path, &StoreConfig::default()),
+        Err(StoreError::Refused(_))
+    ));
+    assert!(
+        win_ipc_acl::verify_private_handle(
+            &win_fs::open_dir_walk_no_follow(&store_dir).unwrap(),
+            true
+        )
+        .is_err(),
+        "parent store directory keeps its inherited DACL"
+    );
+    drop(issuer);
+    broker_store.close().await.unwrap();
+
+    // Multi-link writer lock is still refused without touching the foreign file.
+    let foreign = store_dir.join("foreign-writer");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    std::fs::remove_file(&writer_lock).unwrap();
+    std::fs::hard_link(&foreign, &writer_lock).unwrap();
+    assert!(matches!(
+        Store::open_with_broker_reservations(&path, &StoreConfig::default()),
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+
+    // Concurrent store opens over an existing inherited open lock all succeed cleanly.
+    let concurrent_dir = dir.path().join("concurrent-upgraded-store");
+    std::fs::create_dir(&concurrent_dir).unwrap();
+    let concurrent_db = concurrent_dir.join("fleet.db");
+    let concurrent_lock = concurrent_dir.join("fleet.db.open-lock");
+    std::fs::write(&concurrent_lock, b"").unwrap();
+    let (concurrent_before_id, concurrent_before_priv) = probe_id(&concurrent_lock);
+    assert!(
+        !concurrent_before_priv,
+        "concurrent open lock starts with inherited DACL"
+    );
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let db = concurrent_db.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                let cfg = StoreConfig {
+                    wal_presize_bytes: 0,
+                    ..StoreConfig::default()
+                };
+                Store::open(db, cfg).map(drop)
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
+    let (concurrent_after_id, concurrent_after_priv) = probe_id(&concurrent_lock);
+    assert_eq!(concurrent_after_id, concurrent_before_id);
+    assert!(
+        concurrent_after_priv,
+        "concurrent open lock upgraded in place"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn win_parent_directory_alias_serializes_fresh_concurrent_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let alias = dir.path().join("home-alias");
+    if let Err(error) = std::os::windows::fs::symlink_dir(&home, &alias) {
+        assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+        return;
+    }
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let threads: Vec<_> = (0..6)
+        .map(|i| {
+            let p = if i % 2 == 0 { &home } else { &alias }.join("fleet.db");
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                let cfg = StoreConfig {
+                    wal_presize_bytes: 0,
+                    ..StoreConfig::default()
+                };
+                Store::open(p, cfg).map(drop)
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
+    let conn = rusqlite::Connection::open(home.join("fleet.db")).unwrap();
+    let ver: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, fleet_store::SCHEMA_VERSION);
 }
 
 #[tokio::test]

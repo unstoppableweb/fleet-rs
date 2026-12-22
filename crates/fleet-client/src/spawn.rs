@@ -339,29 +339,43 @@ async fn try_acquire_lock_until(
 }
 
 #[cfg(windows)]
-async fn daemon_is_locked_until(
+async fn read_live_lock_holder_until(
     paths: &Paths,
     deadline: Instant,
     timeout_error: &impl Fn() -> ClientError,
-) -> Result<bool> {
-    let Some(op_deadline) = capped_win_deadline(deadline) else {
+) -> Result<crate::paths::LiveLockHolder> {
+    if Instant::now() >= deadline {
         return Err(timeout_error());
-    };
-    let paths = paths.clone();
-    let handle = tokio::task::spawn_blocking(move || {
-        if std::time::Instant::now() >= op_deadline {
-            return None;
-        }
-        Some(paths.daemon_is_locked_until(op_deadline))
-    });
-    match tokio::time::timeout_at(deadline, handle).await {
-        Ok(Ok(Some(res))) => res,
-        Ok(Ok(None)) | Err(_) => Err(timeout_error()),
-        Ok(Err(error)) => Err(ClientError::io(
-            "probe daemon lock task",
-            io::Error::other(error),
-        )),
     }
+    match paths.read_live_lock_holder_until(deadline).await {
+        Err(ClientError::Timeout { .. }) if Instant::now() >= deadline => Err(timeout_error()),
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+async fn read_final_handoff_lock_holder_until(
+    paths: &Paths,
+    deadline: Instant,
+    timeout_error: &impl Fn() -> ClientError,
+) -> Result<crate::paths::LiveLockHolder> {
+    #[cfg(test)]
+    if let Ok(h) = WAIT_HOOK.try_with(std::sync::Arc::clone)
+        && h.pause.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        h.n[2].notify_one();
+        h.n[3].notified().await;
+    }
+    let fresh = read_live_lock_holder_until(paths, deadline, timeout_error).await?;
+    #[cfg(test)]
+    if let Ok(h) = WAIT_HOOK.try_with(std::sync::Arc::clone)
+        && h.pause_after_lock_read
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        h.n[2].notify_one();
+        h.n[3].notified().await;
+    }
+    Ok(fresh)
 }
 
 #[cfg(windows)]
@@ -595,6 +609,19 @@ fn should_retry_connect(error: &ClientError, budget: &mut AuthBudget) -> bool {
 }
 
 #[cfg(windows)]
+fn live_lock_is_held(holder: &crate::paths::LiveLockHolder) -> Result<bool> {
+    use crate::paths::{
+        LiveLockHolder, unbound_lock_identity_error, unsupported_lock_format_error,
+    };
+    match holder {
+        LiveLockHolder::Bound(_) | LiveLockHolder::Starting => Ok(true),
+        LiveLockHolder::Unlocked => Ok(false),
+        LiveLockHolder::Unbound => Err(unbound_lock_identity_error()),
+        LiveLockHolder::UnsupportedFormat => Err(unsupported_lock_format_error()),
+    }
+}
+
+#[cfg(windows)]
 async fn poll_child_exit(
     paths: &Paths,
     child: &mut Child,
@@ -608,7 +635,8 @@ async fn poll_child_exit(
     {
         // After AlreadyRunning, wait while another daemon holds the lock,
         // including during a long pre-migration backup.
-        let locked = daemon_is_locked_until(paths, deadline, timeout_error).await?;
+        let holder = read_live_lock_holder_until(paths, deadline, timeout_error).await?;
+        let locked = live_lock_is_held(&holder)?;
         *other_daemon_holds_lock = locked
             || read_tail_bounded(stderr_path(paths))
                 .await
@@ -638,64 +666,20 @@ fn poll_child_exit(
 }
 
 #[cfg(test)]
-pub(crate) type WaitHook = ([tokio::sync::Notify; 4], std::sync::atomic::AtomicBool);
+#[derive(Default)]
+pub(crate) struct WaitHook {
+    pub(crate) n: [tokio::sync::Notify; 4],
+    #[cfg(windows)]
+    pub(crate) pause: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    pub(crate) pause_after_lock_read: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    pub(crate) outdated_seen: std::sync::atomic::AtomicUsize,
+    #[cfg(windows)]
+    pub(crate) budget_retries_after_outdated: std::sync::atomic::AtomicU8,
+}
 #[cfg(test)]
 tokio::task_local! { pub(crate) static WAIT_HOOK: std::sync::Arc<WaitHook>; }
-
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpawnedPidCheck {
-    Accept,
-    WaitingForChildExit,
-}
-
-#[cfg(windows)]
-async fn check_spawned_server_pid(
-    paths: &Paths,
-    client_pid: u32,
-    child: &mut Option<Child>,
-    exited: &mut Option<(ExitStatus, Instant)>,
-    other_daemon_holds_lock: &mut bool,
-    deadline: Instant,
-    timeout_error: &impl Fn() -> ClientError,
-) -> Result<SpawnedPidCheck> {
-    let Some(spawned) = child.as_mut() else {
-        return Ok(SpawnedPidCheck::Accept);
-    };
-    let spawned_pid = spawned.id();
-    if client_pid == spawned_pid {
-        return Ok(SpawnedPidCheck::Accept);
-    }
-    poll_child_exit(
-        paths,
-        spawned,
-        exited,
-        other_daemon_holds_lock,
-        deadline,
-        timeout_error,
-    )
-    .await?;
-    #[cfg(all(test, windows))]
-    if let Ok(h) = WAIT_HOOK.try_with(std::sync::Arc::clone)
-        && h.1.swap(false, std::sync::atomic::Ordering::AcqRel)
-    {
-        h.0[2].notify_one();
-        h.0[3].notified().await;
-    }
-    if daemon_is_locked_until(paths, deadline, timeout_error).await? {
-        if exited.is_some() {
-            *other_daemon_holds_lock = true;
-            return Ok(SpawnedPidCheck::Accept);
-        }
-        return Ok(SpawnedPidCheck::WaitingForChildExit);
-    }
-    if exited.is_some() && *other_daemon_holds_lock {
-        return Err(ClientError::NotRunning(paths.socket.clone()));
-    }
-    Err(ClientError::ServerIdentity(format!(
-        "connected daemon pid {client_pid} does not match spawned fleetd pid {spawned_pid}"
-    )))
-}
 
 async fn connect_before(
     connector: &Connector,
@@ -706,11 +690,63 @@ async fn connect_before(
     connector.connect_until_detailed(limit, budget).await
 }
 
+#[cfg(windows)]
+async fn connect_before_with_target(
+    connector: &Connector,
+    deadline: Instant,
+    budget: &mut AuthBudget,
+    target: &crate::client::ConnectTarget,
+) -> Result<Client> {
+    let limit = deadline.min(Instant::now() + connector.options().handshake_timeout);
+    connector
+        .connect_with_target_until_detailed(limit, budget, target)
+        .await
+}
+
+/// Launch outcome reported by [`crate::Client::connect_or_spawn_with_status`]
+/// and [`crate::Connector::connect_or_spawn_with_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectSpawnStatus {
+    /// Connected to an already-existing daemon without launching a child.
+    Existing,
+    /// Launched a daemon process and connected to it.
+    Spawned,
+    /// Launched a daemon process that lost the startup race and handed off to
+    /// a concurrent daemon.
+    HandedOffAfterSpawn,
+}
+
+impl ConnectSpawnStatus {
+    /// Returns `true` when the connected daemon is the process launched by
+    /// this call.
+    #[must_use]
+    pub const fn connected_to_spawned(self) -> bool {
+        matches!(self, Self::Spawned)
+    }
+
+    /// Returns `true` when this call spent its single launch allowance,
+    /// whether it connected to its own child or handed off to a concurrent
+    /// daemon.
+    #[must_use]
+    pub const fn launched(self) -> bool {
+        !matches!(self, Self::Existing)
+    }
+}
+
 pub(crate) async fn connect_or_spawn(
     connector: &Connector,
     spawn: &SpawnOptions,
 ) -> Result<Client> {
-    connect_or_spawn_with_limit(connector, spawn, MAX_UNAUTHORIZED_RETRIES).await
+    connect_or_spawn_with_status(connector, spawn)
+        .await
+        .map(|(client, _)| client)
+}
+
+pub(crate) async fn connect_or_spawn_with_status(
+    connector: &Connector,
+    spawn: &SpawnOptions,
+) -> Result<(Client, ConnectSpawnStatus)> {
+    connect_or_spawn_with_limit_status(connector, spawn, MAX_UNAUTHORIZED_RETRIES).await
 }
 
 pub(crate) async fn connect_or_spawn_with_limit(
@@ -718,6 +754,16 @@ pub(crate) async fn connect_or_spawn_with_limit(
     spawn: &SpawnOptions,
     max_unauthorized_retries: u8,
 ) -> Result<Client> {
+    connect_or_spawn_with_limit_status(connector, spawn, max_unauthorized_retries)
+        .await
+        .map(|(client, _)| client)
+}
+
+async fn connect_or_spawn_with_limit_status(
+    connector: &Connector,
+    spawn: &SpawnOptions,
+    max_unauthorized_retries: u8,
+) -> Result<(Client, ConnectSpawnStatus)> {
     let mut result = connect_or_spawn_inner(connector, spawn, max_unauthorized_retries).await;
     if let Err(ClientError::Spawn(SpawnError::Timeout { log, .. })) = &mut result {
         *log = read_tail_bounded(stderr_path(connector.paths())).await;
@@ -729,7 +775,7 @@ async fn connect_or_spawn_inner(
     connector: &Connector,
     spawn: &SpawnOptions,
     max_unauthorized_retries: u8,
-) -> Result<Client> {
+) -> Result<(Client, ConnectSpawnStatus)> {
     let paths = connector.paths();
     let deadline = Instant::now() + spawn.timeout;
     let mut budget = AuthBudget::new(max_unauthorized_retries);
@@ -749,7 +795,7 @@ async fn connect_or_spawn_inner(
             Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
                 return Err(timeout_error());
             }
-            Ok(Ok(client)) => return Ok(client),
+            Ok(Ok(client)) => return Ok((client, ConnectSpawnStatus::Existing)),
             Ok(Err(error)) if budget.spent() => return Err(error),
             Ok(Err(error)) if budget.token_rotated && should_retry_connect(&error, &mut budget) => {
             }
@@ -797,7 +843,7 @@ async fn connect_or_spawn_inner(
             Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
                 return Err(timeout_error());
             }
-            Ok(Ok(client)) => return Ok(client),
+            Ok(Ok(client)) => return Ok((client, ConnectSpawnStatus::Existing)),
             Ok(Err(error)) if should_retry_connect(&error, &mut budget) => {}
             Ok(Err(error)) => return Err(error),
         }
@@ -812,7 +858,7 @@ async fn connect_or_spawn_inner(
     match tokio::time::timeout_at(deadline, connect_before(connector, deadline, &mut budget)).await
     {
         Err(_) => return Err(timeout_error()),
-        Ok(Ok(client)) => return Ok(client),
+        Ok(Ok(client)) => return Ok((client, ConnectSpawnStatus::Existing)),
         Ok(Err(error)) if should_retry_connect(&error, &mut budget) => {}
         Ok(Err(error)) => return Err(error),
     }
@@ -823,7 +869,7 @@ async fn connect_or_spawn_inner(
     // Keep ownership of any launched child until the attempt ends. None
     // means we still have our one launch available when the old owner exits.
     let mut child = None;
-    let result = wait_for_daemon(
+    let result = wait_for_daemon_with_status(
         connector,
         &mut child,
         spawn,
@@ -843,6 +889,7 @@ async fn connect_or_spawn_inner(
     result
 }
 
+#[cfg(test)]
 pub(crate) async fn wait_for_daemon(
     connector: &Connector,
     child: &mut Option<Child>,
@@ -851,13 +898,24 @@ pub(crate) async fn wait_for_daemon(
     budget: &mut AuthBudget,
     timeout_error: impl Fn() -> ClientError,
 ) -> Result<Client> {
+    wait_for_daemon_with_status(connector, child, spawn, deadline, budget, timeout_error)
+        .await
+        .map(|(client, _)| client)
+}
+
+pub(crate) async fn wait_for_daemon_with_status(
+    connector: &Connector,
+    child: &mut Option<Child>,
+    spawn: &SpawnOptions,
+    deadline: Instant,
+    budget: &mut AuthBudget,
+    timeout_error: impl Fn() -> ClientError,
+) -> Result<(Client, ConnectSpawnStatus)> {
     #[cfg(test)]
-    let _ = WAIT_HOOK.try_with(|h| h.0[0].notify_one());
+    let _ = WAIT_HOOK.try_with(|h| h.n[0].notify_one());
     let mut delay = POLL_START;
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let mut other_daemon_holds_lock = false;
-    #[cfg(windows)]
-    let mut pending_client: Option<Client> = None;
     #[cfg(windows)]
     let disc = |c: Option<&Client>| {
         ClientError::Disconnected(
@@ -867,51 +925,183 @@ pub(crate) async fn wait_for_daemon(
     };
     loop {
         #[cfg(windows)]
-        let connected = match pending_client.take() {
-            Some(c) if c.is_connected() => Ok(Ok(c)),
-            Some(c) if budget.spent() => return Err(disc(Some(&c))),
-            _ if budget.spent() => return Err(disc(None)),
-            _ => {
-                tokio::time::timeout_at(deadline, connect_before(connector, deadline, budget)).await
+        {
+            use crate::client::ConnectTarget;
+            use crate::paths::LiveLockHolder;
+            if budget.spent() {
+                return Err(disc(None));
             }
-        };
-        #[cfg(not(windows))]
-        let connected =
-            tokio::time::timeout_at(deadline, connect_before(connector, deadline, budget)).await;
-        match connected {
-            Err(_) => return Err(timeout_error()),
-            Ok(Ok(client)) => {
-                #[cfg(windows)]
-                match check_spawned_server_pid(
+            if let Some(spawned) = child.as_mut()
+                && exited.is_none()
+            {
+                poll_child_exit(
                     connector.paths(),
-                    client.daemon().pid,
-                    child,
+                    spawned,
                     &mut exited,
                     &mut other_daemon_holds_lock,
                     deadline,
                     &timeout_error,
                 )
-                .await
-                {
-                    Ok(SpawnedPidCheck::WaitingForChildExit) => {
-                        pending_client = Some(client);
-                        #[cfg(test)]
-                        let _ = WAIT_HOOK.try_with(|h| h.0[1].notify_one());
-                    }
-                    Ok(SpawnedPidCheck::Accept) if client.is_connected() => return Ok(client),
-                    Ok(SpawnedPidCheck::Accept) if !budget.spent() => {}
-                    Ok(SpawnedPidCheck::Accept) => return Err(disc(Some(&client))),
-                    Err(e @ ClientError::ServerIdentity(_)) => {
-                        if !client.wait_if_pipe_closed(deadline).await {
-                            return Err(e);
-                        } else if budget.spent() {
-                            return Err(disc(Some(&client)));
+                .await?;
+            }
+            let target_and_holder = if let Some(spawned) = child.as_ref() {
+                if let Some((status, at)) = exited {
+                    match read_live_lock_holder_until(connector.paths(), deadline, &timeout_error)
+                        .await?
+                    {
+                        LiveLockHolder::Unlocked => {
+                            if other_daemon_holds_lock {
+                                return Err(ClientError::NotRunning(
+                                    connector.paths().socket.clone(),
+                                ));
+                            }
+                            if at.elapsed() >= EXIT_GRACE {
+                                let log = read_tail_bounded(stderr_path(connector.paths())).await;
+                                return Err(ClientError::Spawn(SpawnError::Exited { status, log }));
+                            }
+                            None
+                        }
+                        LiveLockHolder::Starting => {
+                            other_daemon_holds_lock = true;
+                            None
+                        }
+                        LiveLockHolder::Unbound => {
+                            return Err(crate::paths::unbound_lock_identity_error());
+                        }
+                        LiveLockHolder::UnsupportedFormat => {
+                            return Err(crate::paths::unsupported_lock_format_error());
+                        }
+                        LiveLockHolder::Bound(holder) => {
+                            other_daemon_holds_lock = true;
+                            Some((ConnectTarget::ExpectedHolder(holder.clone()), Some(holder)))
                         }
                     }
-                    Err(e) => return Err(e),
+                } else {
+                    Some((ConnectTarget::ExpectedPid(spawned.id()), None))
                 }
-                #[cfg(not(windows))]
-                return Ok(client);
+            } else {
+                Some((ConnectTarget::LiveDaemon, None))
+            };
+            if let Some((target, handoff_holder)) = target_and_holder {
+                let connected = tokio::time::timeout_at(
+                    deadline,
+                    connect_before_with_target(connector, deadline, budget, &target),
+                )
+                .await;
+                match connected {
+                    Err(_) => return Err(timeout_error()),
+                    Ok(Ok(client)) => {
+                        if let Some(holder) = handoff_holder {
+                            let fresh = read_final_handoff_lock_holder_until(
+                                connector.paths(),
+                                deadline,
+                                &timeout_error,
+                            )
+                            .await?;
+                            let alive = client
+                                .server_process()
+                                .is_some_and(fleet_core::win_ipc_acl::is_process_handle_alive);
+                            if alive && fresh == LiveLockHolder::Bound(holder.clone()) {
+                                if client.is_connected() {
+                                    return Ok((client, ConnectSpawnStatus::HandedOffAfterSpawn));
+                                } else if budget.spent() {
+                                    return Err(disc(Some(&client)));
+                                }
+                            } else {
+                                drop(client);
+                                if !alive && fresh == LiveLockHolder::Bound(holder) {
+                                    return Err(ClientError::NotRunning(
+                                        connector.paths().socket.clone(),
+                                    ));
+                                }
+                                return match fresh {
+                                    LiveLockHolder::Unlocked => Err(ClientError::NotRunning(
+                                        connector.paths().socket.clone(),
+                                    )),
+                                    LiveLockHolder::Unbound => {
+                                        Err(crate::paths::unbound_lock_identity_error())
+                                    }
+                                    LiveLockHolder::UnsupportedFormat => {
+                                        Err(crate::paths::unsupported_lock_format_error())
+                                    }
+                                    LiveLockHolder::Starting | LiveLockHolder::Bound(_) => {
+                                        Err(ClientError::ServerIdentity(
+                                            "daemon lock holder changed during startup handoff"
+                                                .into(),
+                                        ))
+                                    }
+                                };
+                            }
+                        } else if let Some(spawned) = child.as_mut() {
+                            #[cfg(test)]
+                            if let Ok(h) = WAIT_HOOK.try_with(std::sync::Arc::clone)
+                                && h.pause.swap(false, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                h.n[2].notify_one();
+                                h.n[3].notified().await;
+                            }
+                            poll_child_exit(
+                                connector.paths(),
+                                spawned,
+                                &mut exited,
+                                &mut other_daemon_holds_lock,
+                                deadline,
+                                &timeout_error,
+                            )
+                            .await?;
+                            let alive = client
+                                .server_process()
+                                .is_some_and(fleet_core::win_ipc_acl::is_process_handle_alive);
+                            if exited.is_some() || !alive {
+                                drop(client);
+                                if exited.is_some() {
+                                    continue;
+                                }
+                            } else if client.is_connected() {
+                                return Ok((client, ConnectSpawnStatus::Spawned));
+                            } else if budget.spent() {
+                                return Err(disc(Some(&client)));
+                            }
+                        } else {
+                            let alive = client
+                                .server_process()
+                                .is_some_and(fleet_core::win_ipc_acl::is_process_handle_alive);
+                            if alive && client.is_connected() {
+                                return Ok((client, ConnectSpawnStatus::Existing));
+                            } else if budget.spent() {
+                                return Err(disc(Some(&client)));
+                            }
+                            drop(client);
+                        }
+                    }
+                    Ok(Err(error)) if should_retry_connect(&error, budget) => {
+                        #[cfg(test)]
+                        if error.is_outdated_discovery() {
+                            let _ = WAIT_HOOK.try_with(|h| {
+                                h.outdated_seen
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                h.budget_retries_after_outdated
+                                    .store(budget.retries, std::sync::atomic::Ordering::Release);
+                                h.n[1].notify_one();
+                            });
+                        }
+                    }
+                    Ok(Err(error)) => return Err(error),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        match tokio::time::timeout_at(deadline, connect_before(connector, deadline, budget)).await {
+            Err(_) => return Err(timeout_error()),
+            Ok(Ok(client)) => {
+                let status = match child.as_ref() {
+                    None => ConnectSpawnStatus::Existing,
+                    Some(c) if exited.is_none() && c.id() == client.daemon().pid => {
+                        ConnectSpawnStatus::Spawned
+                    }
+                    Some(_) => ConnectSpawnStatus::HandedOffAfterSpawn,
+                };
+                return Ok((client, status));
             }
             Ok(Err(error)) if should_retry_connect(&error, budget) => {}
             Ok(Err(error)) => return Err(error),
@@ -924,8 +1114,9 @@ pub(crate) async fn wait_for_daemon(
         // retaining Some even after exit prevents any second launch.
         if child.is_none() {
             #[cfg(windows)]
-            let locked =
-                daemon_is_locked_until(connector.paths(), deadline, &timeout_error).await?;
+            let locked = live_lock_is_held(
+                &read_live_lock_holder_until(connector.paths(), deadline, &timeout_error).await?,
+            )?;
             #[cfg(not(windows))]
             let locked = connector.paths().daemon_is_locked()?;
             if !locked {
@@ -949,6 +1140,10 @@ pub(crate) async fn wait_for_daemon(
                     *child = Some(launch(&bin, connector.paths(), &spawn.args, detach)?);
                 }
             }
+            #[cfg(all(test, windows))]
+            if locked {
+                let _ = WAIT_HOOK.try_with(|h| h.n[2].notify_one());
+            }
         }
         if let Some(spawned) = child.as_mut() {
             #[cfg(windows)]
@@ -971,17 +1166,18 @@ pub(crate) async fn wait_for_daemon(
         }
         if other_daemon_holds_lock {
             #[cfg(windows)]
-            let locked =
-                daemon_is_locked_until(connector.paths(), deadline, &timeout_error).await?;
+            let locked = live_lock_is_held(
+                &read_live_lock_holder_until(connector.paths(), deadline, &timeout_error).await?,
+            )?;
             #[cfg(not(windows))]
             let locked = connector.paths().daemon_is_locked()?;
             if !locked {
-                // Our single launch is spent and the winner is gone. Release
+                // Our single launch is spent and the other daemon is gone. Release
                 // spawn.lock via the caller so another attempt can recover.
                 return Err(ClientError::NotRunning(connector.paths().socket.clone()));
             }
         }
-        // Our daemon died, but a rival may be coming up: allow it a moment,
+        // Our daemon died, but another daemon may be coming up: allow a moment,
         // then report what ours said.
         if let Some((status, at)) = exited
             && !other_daemon_holds_lock
@@ -1287,262 +1483,6 @@ mod tests {
             assert!(!should_retry_connect(&plain_aborted, &mut cred_budget));
             assert!(!id_err.is_outdated_discovery());
         }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn check_spawned_server_pid_enforces_match_unless_another_daemon_holds_the_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path().join("home"));
-        fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
-        fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let timeout_error = || {
-            ClientError::Spawn(SpawnError::Timeout {
-                after: Duration::from_secs(5),
-                log: String::new(),
-            })
-        };
-
-        let mut no_child = None;
-        let mut exited = None;
-        let mut lost = false;
-        assert_eq!(
-            check_spawned_server_pid(
-                &paths,
-                1234,
-                &mut no_child,
-                &mut exited,
-                &mut lost,
-                deadline,
-                &timeout_error,
-            )
-            .await
-            .unwrap(),
-            SpawnedPidCheck::Accept
-        );
-
-        let exe = std::env::current_exe().unwrap();
-        let spawn_dummy = || {
-            use std::os::windows::process::CommandExt as _;
-            Command::new(&exe)
-                .arg("--help")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .unwrap()
-        };
-        let spawn_live = || {
-            use std::os::windows::process::CommandExt as _;
-            Command::new("sort.exe")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .unwrap()
-        };
-
-        // Matching PID succeeds.
-        let mut c1 = Some(spawn_dummy());
-        let pid1 = c1.as_ref().unwrap().id();
-        let (mut e1, mut l1) = (None, false);
-        assert_eq!(
-            check_spawned_server_pid(
-                &paths,
-                pid1,
-                &mut c1,
-                &mut e1,
-                &mut l1,
-                deadline,
-                &timeout_error,
-            )
-            .await
-            .unwrap(),
-            SpawnedPidCheck::Accept
-        );
-        let _ = c1.unwrap().wait();
-
-        // Non-matching PID after child exit, with no other daemon holding the lock, returns ServerIdentity.
-        let mut c2 = Some(spawn_dummy());
-        let pid2 = c2.as_ref().unwrap().id();
-        let _ = c2.as_mut().unwrap().wait();
-        let (mut e2, mut l2) = (None, false);
-        let err = check_spawned_server_pid(
-            &paths,
-            pid2.wrapping_add(4),
-            &mut c2,
-            &mut e2,
-            &mut l2,
-            deadline,
-            &timeout_error,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
-
-        // Live child with non-matching PID fails fast when fleetd.lock is not held,
-        // waits while fleetd.lock is held, and accepts once the child exits.
-        let mut live = Some(spawn_live());
-        let live_pid = live.as_ref().unwrap().id();
-        let (mut el, mut ll) = (None, false);
-        let err = check_spawned_server_pid(
-            &paths,
-            live_pid.wrapping_add(4),
-            &mut live,
-            &mut el,
-            &mut ll,
-            deadline,
-            &timeout_error,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ClientError::ServerIdentity(_)), "{err:?}");
-        assert!(el.is_none() && !ll);
-
-        let lock =
-            fleet_core::win_ipc_acl::open_private_file(&paths.run_dir.join("fleetd.lock"), true)
-                .unwrap();
-        lock.try_lock().unwrap();
-        assert_eq!(
-            check_spawned_server_pid(
-                &paths,
-                live_pid.wrapping_add(4),
-                &mut live,
-                &mut el,
-                &mut ll,
-                deadline,
-                &timeout_error,
-            )
-            .await
-            .unwrap(),
-            SpawnedPidCheck::WaitingForChildExit
-        );
-        assert!(el.is_none() && !ll);
-
-        drop(live.as_mut().unwrap().stdin.take());
-        let _ = live.as_mut().unwrap().wait();
-        assert_eq!(
-            check_spawned_server_pid(
-                &paths,
-                live_pid.wrapping_add(4),
-                &mut live,
-                &mut el,
-                &mut ll,
-                deadline,
-                &timeout_error,
-            )
-            .await
-            .unwrap(),
-            SpawnedPidCheck::Accept
-        );
-        assert!(el.is_some() && ll);
-        drop(lock);
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn check_spawned_server_pid_rechecks_live_lock_after_child_exit() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path().join("home"));
-        fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
-        fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let timeout_error = || {
-            ClientError::Spawn(SpawnError::Timeout {
-                after: Duration::from_secs(5),
-                log: String::new(),
-            })
-        };
-
-        let exe = std::env::current_exe().unwrap();
-        let mut child = {
-            use std::os::windows::process::CommandExt as _;
-            Some(
-                Command::new(&exe)
-                    .arg("--help")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000)
-                    .spawn()
-                    .unwrap(),
-            )
-        };
-        let child_pid = child.as_ref().unwrap().id();
-        let _ = child.as_mut().unwrap().wait();
-
-        // Poll exit while fleetd.lock is free.
-        let (mut exited, mut other_holds_lock) = (None, false);
-        poll_child_exit(
-            &paths,
-            child.as_mut().unwrap(),
-            &mut exited,
-            &mut other_holds_lock,
-            deadline,
-            &timeout_error,
-        )
-        .await
-        .unwrap();
-        assert!(exited.is_some() && !other_holds_lock);
-
-        // With fleetd.lock free and other_holds_lock false, a mismatched PID returns ServerIdentity.
-        let id_err = check_spawned_server_pid(
-            &paths,
-            child_pid.wrapping_add(4),
-            &mut child,
-            &mut exited,
-            &mut other_holds_lock,
-            deadline,
-            &timeout_error,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(id_err, ClientError::ServerIdentity(_)),
-            "{id_err:?}"
-        );
-
-        // Another same-user daemon acquires fleetd.lock afterward.
-        let lock =
-            fleet_core::win_ipc_acl::open_private_file(&paths.run_dir.join("fleetd.lock"), true)
-                .unwrap();
-        lock.try_lock().unwrap();
-        assert_eq!(
-            check_spawned_server_pid(
-                &paths,
-                child_pid.wrapping_add(4),
-                &mut child,
-                &mut exited,
-                &mut other_holds_lock,
-                deadline,
-                &timeout_error,
-            )
-            .await
-            .unwrap(),
-            SpawnedPidCheck::Accept
-        );
-        assert!(other_holds_lock);
-        drop(lock);
-
-        // Once fleetd.lock is released while other_holds_lock is true, a mismatched PID returns NotRunning.
-        let err = check_spawned_server_pid(
-            &paths,
-            child_pid.wrapping_add(4),
-            &mut child,
-            &mut exited,
-            &mut other_holds_lock,
-            deadline,
-            &timeout_error,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, ClientError::NotRunning(ref p) if p == &paths.socket),
-            "{err:?}"
-        );
     }
 
     #[cfg(windows)]

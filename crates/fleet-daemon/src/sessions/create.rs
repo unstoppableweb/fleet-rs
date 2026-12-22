@@ -847,8 +847,13 @@ impl Env {
         // The plugin and managed-MCP choices are decided independently and
         // validated before any resource is taken.
         let mcp_servers = mcp_servers.or_else(|| project_id.is_none().then(Vec::new));
-        let selection =
-            self.initial_plugin_selection(defaults_id, plugins, mcp_servers, disabled_skills);
+        let selection = self.initial_plugin_selection(
+            &harness,
+            defaults_id,
+            plugins,
+            mcp_servers,
+            disabled_skills,
+        );
         let selection = if let Some(request) = &fork_request {
             tokio::time::timeout_at(request.admission_deadline, selection)
                 .await
@@ -1236,23 +1241,18 @@ impl Env {
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                 }
             });
-            if !selection.mcp_servers.is_empty()
-                || !selection.enabled.is_empty()
-                || !selection.disabled_skills.is_empty()
-            {
-                // Stored before the harness opens, which reads it back, so the
-                // open and every later change see one source of truth.
-                self.deps
-                    .plugins
-                    .put_session_selection(
-                        id,
-                        fleet_core::plugins::SelectionRecord {
-                            selection,
-                            generation: 0,
-                        },
-                    )
-                    .await?;
-            }
+            self.deps
+                .plugins
+                .put_session_selection_for_target(
+                    id,
+                    project_id,
+                    crate::plugins::Target::for_harness(&session.harness),
+                    fleet_core::plugins::SelectionRecord {
+                        selection,
+                        generation: 0,
+                    },
+                )
+                .await?;
             let row = if let Some(admission) = lineage.and_then(|lineage| lineage.admission.clone())
             {
                 WriteCmd::BrokerDelivery(Box::new(

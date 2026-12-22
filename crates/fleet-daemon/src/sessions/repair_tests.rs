@@ -644,6 +644,62 @@ async fn review4_queued_send_resumes_after_idle_park_with_the_same_turn() {
 }
 
 #[tokio::test]
+async fn guarded_park_rechecks_authority_under_the_row_lock() {
+    use super::super::{actor::ClosePolicy, index::Phase};
+
+    let rig = Rig::new().await;
+    let session = rig.live_session().await;
+    let env = &rig.kernel.sessions.env;
+    let live = env.index.live(session).unwrap();
+    let target = Arc::clone(&live);
+    let credentials = Arc::clone(&env.deps.credentials);
+    let guard: crate::reach::SendGuard = Arc::new(move || {
+        let target = Arc::clone(&target);
+        let credentials = Arc::clone(&credentials);
+        let (locked, ready) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _row = target.row.lock();
+            locked.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !target.provisional.is_locked() {
+                assert!(start.elapsed() < WAIT);
+                std::thread::yield_now();
+            }
+            credentials.floor_lowered();
+        });
+        Box::pin(async move {
+            ready.await.unwrap();
+            Ok(())
+        })
+    });
+    tokio::time::pause();
+    let error = env
+        .close_session(
+            session,
+            fleet_harness::CloseMode::Park,
+            ClosePolicy::RequestPark(crate::ctx::OpenOrigin::Agent),
+            false,
+            None,
+            None,
+            Some((
+                &live.generation,
+                Some(&super::super::actor::ParkGuard {
+                    reach: Some(guard),
+                    dispatch_fence: None,
+                }),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(
+        error.message,
+        crate::credentials::authority_unsettled().message
+    );
+    assert_eq!(live.phase(), Phase::Idle);
+}
+
+#[tokio::test]
 async fn gate230_send_after_mailbox_close_resolves_idle_park() {
     send_after_parked_mailbox_close(super::super::actor::ClosePolicy::IdleOnly).await;
 }

@@ -1434,15 +1434,7 @@ impl FleetMcp {
 
     async fn worktree_create(&self, args: WorktreeCreateArgs) -> Result<String, ToolError> {
         let project = parse_id::<ProjectId>("project", "prj", &args.project)?;
-        let slug = opt_text(args.slug)
-            .map(|s| {
-                Slug::parse(s.trim()).ok_or_else(|| {
-                    ToolError::invalid(
-                        "`slug` must be 1-64 chars of [a-z0-9-], not starting or ending with `-`",
-                    )
-                })
-            })
-            .transpose()?;
+        let slug = parse_worktree_slug(args.slug)?;
         let meta = meta(args.idempotency_key)?;
         let wait = args.wait.unwrap_or(true);
         let budget = wait_budget(args.timeout_s.or(Some(60)), self.limits());
@@ -2997,6 +2989,15 @@ fn choose(
     })
 }
 
+fn parse_worktree_slug(raw: Option<String>) -> Result<Option<Slug>, ToolError> {
+    opt_text(raw)
+        .map(|s| {
+            Slug::parse_reason(s.trim())
+                .map_err(|reason| ToolError::invalid(format!("invalid `slug`: {reason}")))
+        })
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use fleet_core::TurnId;
@@ -3197,5 +3198,35 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn parse_worktree_slug_reports_reason() {
+        let syntax_err = parse_worktree_slug(Some("BAD".into())).unwrap_err();
+        assert!(
+            syntax_err.message().contains("1-64 chars"),
+            "{}",
+            syntax_err.message()
+        );
+
+        #[cfg(windows)]
+        {
+            let err = parse_worktree_slug(Some("aux".into())).unwrap_err();
+            assert!(
+                err.message().contains("Windows reserved device name"),
+                "{}",
+                err.message()
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                parse_worktree_slug(Some("aux".into()))
+                    .unwrap()
+                    .as_ref()
+                    .map(Slug::as_str),
+                Some("aux")
+            );
+        }
     }
 }

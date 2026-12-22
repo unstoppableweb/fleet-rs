@@ -359,9 +359,11 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
     pub(crate) settlement_pending: bool,
+    pub(super) settlement_status: DelegationStatus,
     pub(super) pending_expiry: Option<crate::sessions::OwnedEnd>,
     pub(super) settlement_waiters: Vec<oneshot::Sender<bool>>,
     pub(super) resume_after_stop: bool,
@@ -484,9 +486,11 @@ impl Drop for BackgroundWait {
 impl Run {
     pub(crate) fn new(rec: Delegation) -> Self {
         Self {
+            settlement_status: rec.status,
             rec,
             planned_mode: None,
             reservation: None,
+            report_park_pending: false,
             settling: false,
             settlement_pending: false,
             pending_expiry: None,
@@ -681,6 +685,7 @@ impl Run {
                 .observed_turn()
                 .is_none_or(|current| current.turn != turn)
         {
+            self.report_park_pending = false;
             self.submitting = Some(self.stamp(turn));
         }
         true
@@ -690,6 +695,7 @@ impl Run {
         if self.settling || self.turn.is_some_and(|current| current.turn == turn) {
             return;
         }
+        self.report_park_pending = false;
         self.turn = Some(
             self.submitting
                 .take()
@@ -716,6 +722,7 @@ impl Run {
                 self.turn = Some(*stamp);
             }
         } else {
+            self.report_park_pending = false;
             self.wait_completion = None;
             self.owned_wait = None;
             self.retry_sender = None;
@@ -1285,11 +1292,12 @@ enum MailPhase {
     },
 }
 
-/// The verdict records the adapter result for one submission.
+/// The verdict records the adapter or provider result for one submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MailVerdict {
     Sent,
     Refused,
+    Cancelled,
     Unknown,
 }
 
@@ -1299,7 +1307,7 @@ pub(crate) enum MailEvidence {
     WriterResult(Uuid, InputCommit),
     Submit(Uuid),
     Adapter(Uuid, MailVerdict),
-    Receipt(Uuid, Option<fleet_core::ItemId>),
+    Receipt(Uuid, MailVerdict),
 }
 
 pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
@@ -1348,6 +1356,7 @@ pub(crate) enum Away {
 /// Everything under the broker's mutex.
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) terminal_epoch: u64,
     pub(crate) trees: HashMap<SessionId, Tree>,
     pub(crate) runs: HashMap<SessionId, Run>,
     pub(super) idle_wait_grants: HashMap<SessionId, (crate::sessions::OwnedEnd, u64)>,
@@ -1357,13 +1366,15 @@ pub(crate) struct State {
         HashMap<(SessionId, CompactString), std::sync::Arc<super::person_send::PersonSendReceipt>>,
     pub(super) settlement_epoch: u64,
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
-    pub(crate) kids: HashMap<SessionId, u32>,
+    pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
     mail_claims: HashMap<SessionId, MailClaim>,
+    // A refusal holds the prefix through idle wakes until new mail or a person turn.
+    pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
@@ -1577,7 +1588,9 @@ impl State {
 
     /// Active delegates of `parent`.
     pub(crate) fn kids_of(&self, parent: SessionId) -> u32 {
-        self.kids.get(&parent).copied().unwrap_or(0)
+        self.kids
+            .get(&parent)
+            .map_or(0, |kids| u32::try_from(kids.len()).unwrap_or(u32::MAX))
     }
 
     /// Why `id` must not be evicted or idle-parked.
@@ -1604,22 +1617,23 @@ impl State {
             })
     }
 
-    pub(crate) fn add_kid(&mut self, parent: SessionId) -> u32 {
-        let n = self.kids.entry(parent).or_insert(0);
-        *n += 1;
-        *n
+    pub(super) fn insert_run(&mut self, run: Run) -> Option<Run> {
+        let child = run.rec.child;
+        let previous = self.remove_run(child);
+        self.kids.entry(run.rec.parent).or_default().insert(child);
+        self.runs.insert(child, run);
+        previous
     }
 
-    pub(crate) fn remove_kid(&mut self, parent: SessionId) -> u32 {
-        let Some(n) = self.kids.get_mut(&parent) else {
-            return 0;
-        };
-        *n = n.saturating_sub(1);
-        let left = *n;
-        if left == 0 {
-            self.kids.remove(&parent);
+    pub(super) fn remove_run(&mut self, child: SessionId) -> Option<Run> {
+        let run = self.runs.remove(&child)?;
+        if let Some(kids) = self.kids.get_mut(&run.rec.parent)
+            && kids.remove(&child)
+            && kids.is_empty()
+        {
+            self.kids.remove(&run.rec.parent);
         }
-        left
+        Some(run)
     }
 
     // ---- the byte budget ---------------------------------------------------
@@ -2179,6 +2193,9 @@ impl State {
         on_idle: bool,
         actor: Option<crate::sessions::MailActor>,
     ) -> Option<Life> {
+        if self.mail_refused.contains(&to) {
+            return None;
+        }
         if let Some(claim) = self.mail_claims.get_mut(&to) {
             claim.idle_pending |= on_idle;
             return None;
@@ -2277,13 +2294,9 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Receipt(submission, item),
+                MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                *outcome = Some(if item.is_some() {
-                    MailVerdict::Sent
-                } else {
-                    MailVerdict::Refused
-                });
+                *outcome = Some(verdict);
             }
             _ => return false,
         }
@@ -2294,6 +2307,16 @@ impl State {
         self.mail_claims
             .get(&to)
             .is_some_and(|claim| claim.token == token)
+    }
+
+    /// Transfers the prefix to the receipt owner and fences the old worker.
+    pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
+        if !self.mail_claim_is_current(to, token) {
+            return None;
+        }
+        let next = self.new_life();
+        self.mail_claims.get_mut(&to)?.token = next;
+        Some(next)
     }
 
     /// Returns the pending idle notice for the claim that settled.
@@ -2334,6 +2357,7 @@ impl State {
         }
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
+        self.mail_refused.remove(&to);
         Ok(())
     }
 
@@ -2343,6 +2367,7 @@ impl State {
         let mail = queue.pop_front();
         if queue.is_empty() {
             self.mail.remove(&to);
+            self.mail_refused.remove(&to);
         }
         if let Some(m) = &mail {
             self.queued_bytes = self.queued_bytes.saturating_sub(m.text.len());
@@ -2353,6 +2378,7 @@ impl State {
     /// Every message waiting for `to`, oldest first.
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
         self.mail_claims.remove(&to);
+        self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
@@ -2447,6 +2473,12 @@ mod tests {
             }
         }
 
+        pub(in crate::broker) fn mail_idle_pending(&self, session: SessionId) -> bool {
+            self.mail_claims
+                .get(&session)
+                .is_some_and(|claim| claim.idle_pending)
+        }
+
         pub(in crate::broker) fn mail_submission(
             &self,
             session: SessionId,
@@ -2496,7 +2528,7 @@ mod tests {
         (0..n)
             .map(|_| {
                 let child = SessionId::new();
-                st.runs.insert(child, Run::new(rec(child, root)));
+                st.insert_run(Run::new(rec(child, root)));
                 st.trees
                     .get_mut(&root)
                     .unwrap()
@@ -2574,7 +2606,7 @@ mod tests {
         let root = SessionId::new();
         let mut st = State::default();
         let ids = queued(&mut st, root, 3);
-        st.runs.remove(&ids[0]); // cancelled
+        st.remove_run(ids[0]); // cancelled
         assert!(st.take_queued(root, ids[1]).is_some());
         assert!(st.take_queued(root, ids[1]).is_none());
         let got = st.pump(root, 8, &issuer);
@@ -2604,7 +2636,7 @@ mod tests {
         let mut r = rec(child, root);
         r.status = DelegationStatus::Running;
         r.phase = fleet_core::model::DelegationPhase::Idle;
-        st.runs.insert(child, Run::new(r));
+        st.insert_run(Run::new(r));
         child
     }
 
@@ -2797,7 +2829,7 @@ mod tests {
         let (under, elsewhere) = (SessionId::new(), SessionId::new());
         let (a, b) = (SessionId::new(), SessionId::new());
         for child in [a, b] {
-            st.runs.insert(child, Run::new(rec(child, root)));
+            st.insert_run(Run::new(rec(child, root)));
         }
         let token = |st: &State, child| st.trees[&root].spawning[&child].cancel.clone();
         st.push_job(root, spawn_job(a, under, root, "p"), false);
@@ -2824,8 +2856,7 @@ mod tests {
         let root = SessionId::new();
         let mut st = State::default();
         let d = idle_delegate(&mut st, root);
-        st.add_kid(d);
-        st.add_kid(root);
+        idle_delegate(&mut st, d);
         assert_eq!(st.pin_of(d), 0, "a waiting delegate may be parked");
         assert_eq!(st.pin_of(root), 1, "a user's tab stays");
         let now = Instant::now();
@@ -2974,13 +3005,22 @@ mod tests {
 
     #[test]
     fn kids_count_up_and_down_without_leaking_entries() {
-        let p = SessionId::new();
+        let parent = SessionId::new();
         let mut st = State::default();
-        assert_eq!(st.add_kid(p), 1);
-        assert_eq!(st.add_kid(p), 2);
-        assert_eq!(st.remove_kid(p), 1);
-        assert_eq!(st.remove_kid(p), 0);
-        assert_eq!(st.remove_kid(p), 0);
+        let first = idle_delegate(&mut st, parent);
+        assert_eq!(st.kids_of(parent), 1);
+        let second = idle_delegate(&mut st, parent);
+        assert_eq!(st.kids_of(parent), 2);
+        st.remove_run(first);
+        assert!(st.remove_run(first).is_none());
+        assert_eq!(st.kids_of(parent), 1);
+        let other = SessionId::new();
+        st.insert_run(Run::new(rec(second, other)));
+        assert_eq!(st.kids_of(parent), 0);
+        assert_eq!(st.kids_of(other), 1);
+        st.remove_run(second);
+        assert_eq!(st.kids_of(parent), 0);
+        assert_eq!(st.kids_of(other), 0);
         assert!(st.kids.is_empty());
     }
 

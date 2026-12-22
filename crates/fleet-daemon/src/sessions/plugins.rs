@@ -78,6 +78,11 @@ pub(super) struct PluginState {
 
 impl super::SessionManager {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn close_started_gate(&self) -> &crate::test_gate::Gate {
+        &self.env.close_started_gate
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn change_list_kind(&self, id: SessionId) {
         let Some(live) = self.env.index.live(id) else {
             return;
@@ -136,6 +141,9 @@ impl super::SessionManager {
                         return Ok(None);
                     }
                     probed.try_with_authority(Some(epoch), || {
+                        if live.phase() == super::index::Phase::Closing {
+                            return None;
+                        }
                         Some(use_caller(*selection, &live.plugins.managed_at_open))
                     })
                 })
@@ -313,7 +321,7 @@ impl Env {
     ) -> OpenPlugins {
         let service = &self.deps.plugins;
         let claude = session.harness.kind == HarnessKind::Claude;
-        let selection = service.session_selection(session.id).await;
+        let selection = service.selection_for_open(session.id).await;
         let loaded = selection.is_ok();
         let managed_env_names = (!claude || loaded).then(Vec::new);
         let record = match selection {
@@ -471,6 +479,7 @@ impl Env {
     /// and MCP overrides applied independently.
     pub(super) async fn initial_plugin_selection(
         &self,
+        harness: &fleet_core::model::HarnessRef,
         project: Option<fleet_core::ProjectId>,
         plugins: Option<Vec<compact_str::CompactString>>,
         mcp_servers: Option<Vec<compact_str::CompactString>>,
@@ -481,6 +490,7 @@ impl Env {
             Some(project) => service.project_selection(project).await?.selection,
             None => PluginSelection::none(),
         };
+        selection.extensions.clear();
         if let Some(enabled) = plugins {
             selection.enabled = enabled;
             selection.disabled_skills.clear();
@@ -496,7 +506,9 @@ impl Env {
         {
             // A default that names a plugin removed since is scrubbed at
             // removal; anything else invalid is the caller's mistake.
-            service.validate(&selection).await?;
+            service
+                .validate_for_target(&selection, Target::for_harness(harness))
+                .await?;
         }
         Ok(selection)
     }
@@ -552,7 +564,7 @@ impl Env {
         let (record, changed) = self
             .deps
             .plugins
-            .change_session_selection(id, change)
+            .change_session_selection(id, Target::for_harness(&session.harness), change)
             .await?;
         if changed {
             self.note_plugins_changed(&session, &record);
@@ -629,6 +641,11 @@ pub(super) enum Prepared {
         known: bool,
         notices: Vec<Notice>,
     },
+    /// Replacing retired plugin links requires a fresh harness and link farm.
+    RestartRequired {
+        notices: Vec<Notice>,
+        reason: &'static str,
+    },
     /// Nothing to do but report.
     Skip {
         generation: u64,
@@ -656,7 +673,7 @@ pub(super) async fn prepare(
         let row = live.row.lock();
         (row.id, Target::for_harness(&row.harness), row.harness.kind)
     };
-    let record = match service.session_selection(id).await {
+    let record = match service.selection_for_open(id).await {
         Ok(record) => record.unwrap_or_default(),
         Err(e) => {
             let notices = vec![notice(
@@ -683,6 +700,7 @@ pub(super) async fn prepare(
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
     let mut plugin_failed = false;
+    let mut plugin_restart_required = false;
     let mut change = None;
     if caps.plugins {
         match service
@@ -693,13 +711,18 @@ pub(super) async fn prepare(
                 change: staged,
                 mut set,
                 warnings,
+                restart_required,
                 ..
             }) => {
                 change = Some(staged);
                 notices.extend(warning_notices(&warnings));
-                plugin_fingerprint = materialized_fingerprint(&mut set);
-                roots = set.roots;
-                mcp = set.mcp_servers;
+                if restart_required {
+                    plugin_restart_required = true;
+                } else {
+                    plugin_fingerprint = materialized_fingerprint(&mut set);
+                    roots = set.roots;
+                    mcp = set.mcp_servers;
+                }
             }
             Err(e) => {
                 notices.push(notice(
@@ -750,6 +773,11 @@ pub(super) async fn prepare(
                     known: false,
                     notices,
                 }
+            } else if plugin_restart_required {
+                Prepared::RestartRequired {
+                    notices,
+                    reason: "Restart the session to replace retired plugin links.",
+                }
             } else {
                 Prepared::Skip {
                     generation,
@@ -769,6 +797,13 @@ pub(super) async fn prepare(
         return Prepared::ManagedRestart {
             known: true,
             notices,
+        };
+    }
+    if plugin_restart_required {
+        discard_change(change).await;
+        return Prepared::RestartRequired {
+            notices,
+            reason: "Restart the session to replace retired plugin links.",
         };
     }
     if plugin_failed {

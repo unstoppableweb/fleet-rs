@@ -49,6 +49,8 @@ pub(crate) struct Script {
     pub(crate) daemon_pid: Option<u32>,
     #[cfg(windows)]
     pub(crate) challenge_pid: Option<u32>,
+    #[cfg(windows)]
+    pub(crate) instance_id: Option<fleet_protocol::Nonce>,
 }
 
 impl Default for Script {
@@ -64,6 +66,8 @@ impl Default for Script {
             daemon_pid: None,
             #[cfg(windows)]
             challenge_pid: None,
+            #[cfg(windows)]
+            instance_id: None,
         }
     }
 }
@@ -89,6 +93,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Fake<T> {
         let challenge_pid = script.challenge_pid.or(script.daemon_pid).unwrap_or(4242);
         #[cfg(not(windows))]
         let challenge_pid = 4242_u32;
+        #[cfg(windows)]
+        let instance_id = script
+            .instance_id
+            .unwrap_or_else(fleet_protocol::Nonce::random);
+        #[cfg(not(windows))]
         let instance_id = fleet_protocol::Nonce::random();
         let (daemon_pid, inst, server_proof, session_server_proof) =
             if let Some(cn) = hello.client_nonce {

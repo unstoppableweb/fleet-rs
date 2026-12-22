@@ -36,7 +36,10 @@ failures retain `resume_error`. Per-session `restart_resumed`, `restart_continue
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
-seconds, absent when the reset is unknown. Fleet schedules a retry shortly after the reset.
+seconds, absent when the reset is unknown. For native Antigravity stops detected from
+assistant text, the last turn's reason names that source and the provider reset time
+in UTC. This is not a retry time. It remains visible even if the retry is cancelled.
+When enabled, Fleet schedules a retry shortly after the reset.
 When the reset is unknown, it retries on a ladder: 5, 10, 20 and 40 minutes, then every 60
 minutes (each with a small per-session offset). At daemon start, fleet does not resume a
 usage-limit stop at once. The pending retry is cancelled (`superseded`) when the session moves
@@ -174,6 +177,7 @@ endpoint and Remote Control are still refused. Never turn the setting on yoursel
 Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal, credential clearing, or a per-session disable.
 Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
 The separate CLI command `fleet run mcp` lists permitted managed stdio names and static readiness only.
+Fleet refuses the list when the session starts to close.
 It requires an identified, dedicated local Claude session on macOS or Linux with Fleet tools and full access.
 The session selection and revision at open must match an operator rule and the current catalog revision.
 No rule means an empty list. Server hints do not grant access. The list starts no server and adds no MCP tool.
@@ -302,6 +306,28 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
+  On Linux and macOS, a remote `url` can also be a plain absolute path or
+  `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
+  local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows
+  refuses plain drive, UNC, device, and `file:` (without `//`) values in `url`.
+  Fleet refuses plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms
+  (`~/repo`, `~user/repo`). Every existing local or `file://` candidate must
+  stay outside Fleet's home and run directories, even if Git would not use it.
+  This includes `.git` entries and Git and common directories. On Windows, local
+  paths, seeds, and local `file://` targets require non-removable local drives
+  (`DRIVE_FIXED` or `DRIVE_RAMDISK`) before and after canonicalization; Fleet
+  walks components without following reparse points before canonicalizing and
+  accepts only symlink and mount-point targets that stay on non-removable local
+  drives (UNC, device, volume-GUID, removable, remote, and unknown
+  name-surrogate targets are refused). A missing pointer target counts as
+  absent. A stored seed can still supply the mirror on retry.
+  A pointer file read error always fails the path check. Fleet ignores a
+  `commondir` parse error only outside a `.git` entry in a candidate directory
+  without a Git-like `HEAD`. If Fleet refuses a new seed, the add or import
+  item fails without a URL clone. If Fleet refuses a stored seed on retry
+  or restart, it tries to clone the URL. That clone can fail.
+  The add tool does not switch sources. A source switch requires a ready
+  project and a URL, not a plain path. New `file://` URLs get the same checks.
 - `fleet_worktree_create` - a new owned worktree (waits until ready by default).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.
@@ -380,7 +406,7 @@ Create and change things:
   When adding ri creates multiple choices, name the agent
   in the request or set `[acp].default_agent` to keep your previous default.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
-  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
+  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
@@ -550,9 +576,13 @@ Destructive (confirm with the user first):
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
   and branch). The reset discards uncommitted and ignored files, except `target/` and the
-  project's kept paths. A named checkout can also be clean and idle without being recycled;
-  `force` stops its sessions and permits discarding uncommitted work. Without `worktree` it takes the most recently recycled one.
-  Requires the `worktree.reuse` daemon feature.
+  project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
+  before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. A named checkout can also be clean and idle without being
+  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).
 
@@ -653,6 +683,12 @@ binary and its working directory. Fleet does not check the tool kind, title, com
 MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
 first request of a live tool with unambiguous turn ownership. It cancels other
 permission requests without a card. This includes requests with no `allow_once` option.
+Fleet tracks up to 8,192 distinct tool IDs per open session. Fleet counts every
+tool call the agent starts, even if the agent never asks for permission. The count
+resets when you park and reopen the session. When the history is full, Fleet
+cancels permission requests for untracked IDs. Fleet reports the error
+`permission_history_full` only if such a request reaches the automatic approval check.
+When the session is idle, call `fleet_session_park`. Send a new message to retry.
 Actual question forms still need the person. A running delegate keeps its mode after
 its parent is downgraded.
 
@@ -792,8 +828,14 @@ still controls confirmation before each prompt.
 `fleet_session_create` takes `model` and `effort` too. The delegation tools take them as
 well: `fleet_delegate {model?, reasoning_effort?}` (alias `effort`) and
 `fleet_delegate_message {model?, reasoning_effort?}` to change a delegate for its next run
-(see [references/delegation.md](references/delegation.md)). A level the agent or model
-refuses is rejected up front with the accepted ones named.
+(see [references/delegation.md](references/delegation.md)). If you specify an unsupported
+effort, Fleet rejects it and lists the accepted levels. A model-only `fleet_session_set`
+keeps the current effort without a new check. A delegate retune or restore that changes
+the model checks the retained effort against that model.
+Fleet refuses the retune if that effort changes after the broker checks it.
+For a `delegate_retry_wait` restore, Fleet makes one initial attempt.
+Fleet retries at most three times, only for a stale snapshot, never for a permanent conflict.
+All attempts share one 30-second deadline to start the write. Provider capacity retries use a separate schedule.
 
 For `fleet_delegate`, supply exactly one of `prompt` or `prompt_file`.
 Use an absolute file path in your checkout or the system temp folder. Without a
@@ -810,6 +852,8 @@ Claude speed support is deferred. Ultrafast requires native auth and an affirmat
 metadata, a custom endpoint or an account proxy does not establish availability.
 Choose an explicit model for ultrafast; a resumed thread can retain a different
 model than the catalog default. Normal and fast also work with Default.
+If the harness or model changes during a speed-only edit, Fleet returns
+`conflict`. Check the new settings before you retry.
 Unavailable choices are refused without downgrading; when switching from ultrafast
 to a model without it, set `model` and `speed: "normal"` in the same request.
 Permission-only and effort-only edits can still be saved when the retained speed
@@ -852,9 +896,14 @@ are refused without changing the selection. Requires daemon feature `session.end
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex
 process names: `FLEET_SESSION_HOME`, `FLEET_SESSION_CREDENTIAL`,
 `FLEET_ENDPOINT_API_KEY`, `PATH`, `HOME`, `CODEX_HOME`, `USER`, `SHELL`, `TMPDIR`,
-or `LANG`. A switch to a profile with one of these references is refused and
-leaves the current selection unchanged. The endpoint test also refuses direct
-profiles with these references.
+or `LANG`. On Windows, matching ignores ASCII letter case and also reserves
+`FLEET_SESSION_ID`, `LOGNAME`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `SYSTEMROOT`,
+`WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
+`HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`,
+`PROGRAMFILES`, `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `OS`,
+`NUMBER_OF_PROCESSORS`, and `PROCESSOR_ARCHITECTURE`. A switch to a profile with
+one of these references is refused and leaves the current selection unchanged. The
+endpoint test also refuses direct profiles with these references.
 The returned session and session queries expose `endpoint` as a profile id or `null`.
 Endpoint lists report an Antigravity default in `default_for_agents`, not
 as a default for all ACP agents. Antigravity's Gemini endpoint sessions use a separate home. Start a new session
@@ -870,6 +919,11 @@ Use `fleet_session_set` separately for model, effort, speed or permission change
 
 Discovery checks `~/.canopy` and `~/.unstoppable-code`, each with `-rc`, `-dev`
 and `-internal` variants, plus `$CANOPY_DATA_DIR` and explicit roots.
+On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
+`%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity).
+`fleet_import_scan` (with `root`) and `fleet_import_apply` require an absolute
+local drive path: UNC, device, and non-local drive paths are refused with
+`InvalidRequest`, and symlinked or junctioned roots fail as not a directory.
 
 1. `fleet_import_scan {}` lists Canopy data directories found on this machine (`root`,
    `label`, counts). Choose one with the user.
@@ -1022,6 +1076,7 @@ and advances the schedule. Do not schedule a replacement for an accepted send.
 whether it sent the message. Schedule a replacement only after you confirm that Fleet did
 not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
+On Windows, scheduled sends with non-empty attachments are refused with `Unsupported`.
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with
 `ResourceExhausted`.

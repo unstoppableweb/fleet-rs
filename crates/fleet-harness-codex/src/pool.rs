@@ -456,6 +456,7 @@ impl Lease {
     #[must_use]
     pub fn process_floor(&self) -> ProcessFloor {
         ProcessFloor {
+            stop: self.process.stop_result.subscribe(),
             pool: Weak::clone(&self.release.pool),
             profile: Arc::clone(&self.release.profile),
             slot: self.release.slot,
@@ -573,6 +574,7 @@ impl ProcessStop {
 /// The sticky floor of one pooled process (see the module docs).
 #[derive(Clone)]
 pub struct ProcessFloor {
+    pub(crate) stop: StopReceiver,
     pool: Weak<Inner>,
     profile: Arc<SpawnProfile>,
     slot: u64,

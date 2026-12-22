@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{McpSignInId, Timestamp, endpoint::SecretRef};
 
+pub const MAX_MANAGED_MCP_LINE: usize = 1024 * 1024;
+
 /// A lower-case catalog slug, excluding fleet's own and plugin namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]

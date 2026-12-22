@@ -215,6 +215,10 @@ pub fn parse_head_name(contents: &[u8]) -> Option<CompactString> {
 // git for-each-ref
 // ---------------------------------------------------------------------------
 
+pub fn is_full_oid(bytes: &[u8]) -> bool {
+    matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// The `--format` for [`parse_tracking`]; pass with `refs/heads`.
 pub const TRACKING_FORMAT: &str =
     "--format=%(refname)%00%(upstream)%00%(upstream:track,nobracket)%00%(objectname)";
@@ -243,12 +247,19 @@ pub fn parse_tracking(out: &[u8]) -> Result<HashMap<CompactString, Tracking>, Pa
     const WHAT: &str = "git for-each-ref";
     let mut map = HashMap::new();
     for line in out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
         let mut f = line.split(|&b| b == 0);
         let (Some(refname), Some(upstream), Some(track), Some(oid), None) =
             (f.next(), f.next(), f.next(), f.next(), f.next())
         else {
             return Err(malformed(WHAT, line));
         };
+        if !is_full_oid(oid) {
+            return Err(malformed(WHAT, line));
+        }
         let refname = text(refname);
         let branch = refname.strip_prefix("refs/heads/").unwrap_or(&refname);
         let (ahead, behind, gone) = parse_track(track).ok_or_else(|| malformed(WHAT, line))?;
@@ -540,12 +551,12 @@ mod tests {
     #[test]
     fn tracking_all_states() {
         let out = fe(&[
-            "refs/heads/fleet/a|refs/remotes/origin/main||aaa",
-            "refs/heads/fleet/b|refs/remotes/origin/main|ahead 2|bbb",
-            "refs/heads/fleet/c|refs/remotes/origin/main|behind 3|ccc",
-            "refs/heads/fleet/d|refs/remotes/origin/main|ahead 1, behind 4|ddd",
-            "refs/heads/fleet/e|refs/remotes/origin/gone|gone|eee",
-            "refs/heads/main|||fff",
+            &format!("refs/heads/fleet/a|refs/remotes/origin/main||{OID}"),
+            &format!("refs/heads/fleet/b|refs/remotes/origin/main|ahead 2|{OID}"),
+            &format!("refs/heads/fleet/c|refs/remotes/origin/main|behind 3|{OID}"),
+            &format!("refs/heads/fleet/d|refs/remotes/origin/main|ahead 1, behind 4|{OID}"),
+            &format!("refs/heads/fleet/e|refs/remotes/origin/gone|gone|{OID}"),
+            &format!("refs/heads/main|||{OID}"),
         ]);
         let m = parse_tracking(&out).unwrap();
         assert_eq!(m.len(), 6);
@@ -559,15 +570,19 @@ mod tests {
         assert_eq!((m["fleet/d"].ahead, m["fleet/d"].behind), (1, 4));
         assert!(m["fleet/e"].gone);
         assert_eq!(m["main"].upstream, None);
-        assert_eq!(m["main"].head, "fff");
+        assert_eq!(m["main"].head, OID);
         assert!(!m["main"].gone);
     }
 
     #[test]
     fn tracking_rejects_bad_records() {
         assert!(parse_tracking(b"refs/heads/x\0\0\n").is_err());
-        assert!(parse_tracking(&fe(&["refs/heads/x|u|sideways 1|abc"])).is_err());
+        assert!(parse_tracking(&fe(&[&format!("refs/heads/x|u|sideways 1|{OID}")])).is_err());
         assert!(parse_tracking(b"").unwrap().is_empty());
+        let crlf = format!("refs/heads/main\0refs/remotes/origin/main\0ahead 1\0{OID}\r\n");
+        let parsed = parse_tracking(crlf.as_bytes()).unwrap();
+        assert_eq!(parsed["main"].head, OID);
+        assert_eq!(parsed["main"].ahead, 1);
     }
 
     #[test]

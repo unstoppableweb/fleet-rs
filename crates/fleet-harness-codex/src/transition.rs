@@ -298,17 +298,85 @@ fn seed_from_reader_limited<R: BufRead>(mut reader: R, max_bytes: u64) -> Result
     })
 }
 
-/// Reads the rollout at `path` (see [`seed_from_reader`]).
-pub(crate) fn read_seed(home: &Path, path: &Path) -> Result<Seed, SeedError> {
-    let relative = path.strip_prefix(home).map_err(io::Error::other)?;
-    let (file, size) = open_rollout(&home.canonicalize()?.join(relative))?;
-    if size > MAX_ROLLOUT_FILE_BYTES {
+/// Reads a bounded raw stream into a [`Seed`], refusing inputs larger than
+/// `max_file_bytes` even if the file grows while being read.
+fn seed_from_bounded_reader<R: Read>(reader: R, max_file_bytes: u64) -> Result<Seed, SeedError> {
+    let cap = max_file_bytes.saturating_add(1);
+    let mut buffered = BufReader::with_capacity(256 * 1024, reader.take(cap));
+    let seed = seed_from_reader(&mut buffered)?;
+    let read_bytes = cap - buffered.get_ref().limit();
+    if read_bytes > max_file_bytes {
         return Err(SeedError::TooLarge {
-            size,
-            limit: MAX_ROLLOUT_FILE_BYTES,
+            size: read_bytes,
+            limit: max_file_bytes,
         });
     }
-    seed_from_reader(BufReader::with_capacity(256 * 1024, file))
+    Ok(seed)
+}
+
+fn validated_relative_components(relative: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part),
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rollout path must be a normal relative path under codex home",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rollout path must name a file under codex home",
+        ));
+    }
+    Ok(parts)
+}
+
+fn strip_codex_home(home: &Path, path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    let relative = fleet_core::win_fs::strip_prefix_ci(path, home)
+        .ok_or_else(|| io::Error::other("rollout path is outside codex home"))?;
+    #[cfg(not(windows))]
+    let relative = path
+        .strip_prefix(home)
+        .map_err(io::Error::other)?
+        .to_path_buf();
+    let _ = validated_relative_components(&relative)?;
+    Ok(relative)
+}
+
+/// Reads the rollout at `path` (see [`seed_from_reader`]).
+pub(crate) fn read_seed(home: &Path, path: &Path) -> Result<Seed, SeedError> {
+    read_seed_limited(home, path, MAX_ROLLOUT_FILE_BYTES)
+}
+
+fn read_seed_limited(home: &Path, path: &Path, max_file_bytes: u64) -> Result<Seed, SeedError> {
+    let relative = strip_codex_home(home, path)?;
+    let (file, size) = open_rollout_in_home(home, &relative)?;
+    if size > max_file_bytes {
+        return Err(SeedError::TooLarge {
+            size,
+            limit: max_file_bytes,
+        });
+    }
+    seed_from_bounded_reader(file, max_file_bytes)
+}
+
+#[cfg(unix)]
+fn open_rollout_in_home(home: &Path, relative: &Path) -> io::Result<(std::fs::File, u64)> {
+    let parts = validated_relative_components(relative)?;
+    let mut resolved = home.canonicalize()?;
+    for part in parts {
+        resolved.push(part);
+    }
+    open_rollout(&resolved)
 }
 
 #[cfg(unix)]
@@ -326,9 +394,118 @@ fn open_rollout(path: &Path) -> io::Result<(std::fs::File, u64)> {
     Ok((file, metadata.len()))
 }
 
-#[cfg(not(unix))]
-fn open_rollout(_path: &Path) -> io::Result<(std::fs::File, u64)> {
+#[cfg(windows)]
+fn open_codex_home(home: &Path) -> io::Result<Vec<std::fs::File>> {
+    let mut components = home.components();
+    let drive = match components.next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => drive,
+            std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "non-local codex home",
+                ));
+            }
+            std::path::Prefix::DeviceNS(_) | std::path::Prefix::Verbatim(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsupported codex home prefix",
+                ));
+            }
+        },
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "codex home must be an absolute local drive path",
+            ));
+        }
+    };
+    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "codex home must be an absolute local drive path",
+        ));
+    }
+    fleet_core::win_fs::ensure_local_drive_letter(drive)?;
+    let (pinned, tail) =
+        fleet_core::win_fs::walk_existing_prefix_pinned_no_follow(&home.join("sessions"))?;
+    if tail.len() != 1 {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    let dir = pinned
+        .last()
+        .ok_or_else(|| io::Error::other("missing codex home handle"))?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(dir)?;
+    Ok(pinned)
+}
+
+#[cfg(windows)]
+fn open_rollout_in_home(home: &Path, relative: &Path) -> io::Result<(std::fs::File, u64)> {
+    open_rollout_in_home_with(home, relative, || {})
+}
+
+#[cfg(windows)]
+fn open_rollout_in_home_with(
+    home: &Path,
+    relative: &Path,
+    before_leaf: impl FnOnce(),
+) -> io::Result<(std::fs::File, u64)> {
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+        SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, ensure_handle_on_local_disk, file_identity,
+        open_child_no_follow,
+    };
+
+    let parts = validated_relative_components(relative)?;
+    let Some((leaf, dirs)) = parts.split_last() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut pinned = open_codex_home(home)?;
+    let dir_access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    for part in dirs {
+        let parent = pinned
+            .last()
+            .ok_or_else(|| io::Error::other("missing rollout parent handle"))?;
+        let next = open_child_no_follow(
+            parent,
+            part,
+            dir_access,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )?;
+        ensure_handle_on_local_disk(&next)?;
+        pinned.push(next);
+    }
+    before_leaf();
+    let parent = pinned
+        .last()
+        .ok_or_else(|| io::Error::other("missing rollout parent handle"))?;
+    let file = open_child_no_follow(
+        parent,
+        leaf,
+        FILE_GENERIC_READ,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        ChildKind::File,
+    )?;
+    ensure_handle_on_local_disk(&file)?;
+    let id = file_identity(&file)?;
+    if id.is_reparse_point() || id.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    drop(pinned);
+    Ok((file, id.size))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_rollout_in_home(_home: &Path, _relative: &Path) -> io::Result<(std::fs::File, u64)> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+fn is_link_meta(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -340,6 +517,7 @@ pub(crate) enum RolloutLookup {
     InvalidId,
 }
 
+#[cfg(not(windows))]
 fn exact_rollout(
     home: &Path,
     id: Uuid,
@@ -361,17 +539,346 @@ fn exact_rollout(
             let mut path = home.to_path_buf();
             for part in dir {
                 path.push(part);
-                if !metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                if !metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link_meta(&meta)) {
                     return None;
                 }
             }
             path.push(&name);
-            metadata(&path).ok()?.is_file().then_some(path)
+            let meta = metadata(&path).ok()?;
+            (meta.is_file() && !is_link_meta(&meta)).then_some(path)
         })
+}
+
+#[cfg(windows)]
+fn exact_rollout_win(
+    home_dir: &std::fs::File,
+    home: &Path,
+    id: Uuid,
+    suffix: &str,
+) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL,
+        SHARE_NO_DELETE, SYNCHRONIZE, ensure_handle_on_local_disk, file_identity,
+        open_child_no_follow,
+    };
+
+    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let (seconds, _) = id.get_timestamp()?.to_unix();
+    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
+    let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
+    let name = format!("{ROLLOUT_PREFIX}{stamp}{suffix}");
+    let year = local.strftime("%Y").to_string();
+    let month = local.strftime("%m").to_string();
+    let day = local.strftime("%d").to_string();
+    let session_parts = ["sessions", year.as_str(), month.as_str(), day.as_str()];
+    let archive_parts = ["archived_sessions"];
+    let candidates: [&[&str]; 2] = [&session_parts, &archive_parts];
+    let dir_access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    candidates.into_iter().find_map(|parts| {
+        let mut held: Vec<std::fs::File> = Vec::with_capacity(parts.len());
+        let mut path = home.to_path_buf();
+        for part in parts {
+            let parent = held.last().unwrap_or(home_dir);
+            let next = open_child_no_follow(
+                parent,
+                OsStr::new(part),
+                dir_access,
+                SHARE_NO_DELETE,
+                ChildDisposition::OpenExisting,
+                ChildKind::Directory,
+            )
+            .ok()?;
+            ensure_handle_on_local_disk(&next).ok()?;
+            path.push(part);
+            held.push(next);
+        }
+        let parent = held.last()?;
+        let file = open_child_no_follow(
+            parent,
+            OsStr::new(&name),
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildKind::File,
+        )
+        .ok()?;
+        ensure_handle_on_local_disk(&file).ok()?;
+        let info = file_identity(&file).ok()?;
+        if info.is_reparse_point() || info.is_dir() {
+            return None;
+        }
+        drop(held);
+        path.push(&name);
+        Some(path)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn is_utf8_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some()
+}
+
+#[cfg(windows)]
+fn should_descend_win_entry(name: &std::ffi::OsStr, attrs: u32, depth: u8) -> bool {
+    (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+        && (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && depth < 4
+        && is_utf8_dir_name(name)
+}
+
+#[cfg(windows)]
+enum ChildDirOpen {
+    Dir(std::fs::File),
+    Skip,
+    NotFound,
+    Err,
+}
+
+#[cfg(windows)]
+fn open_child_dir_no_follow(parent: &std::fs::File, name: &std::ffi::OsStr) -> ChildDirOpen {
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SHARE_NO_DELETE,
+        SYNCHRONIZE, ensure_handle_on_local_disk, file_identity, open_child_no_follow_raw,
+    };
+
+    let list_access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let child = match open_child_no_follow_raw(
+        parent,
+        name,
+        (
+            list_access,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Any,
+        ),
+    ) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return ChildDirOpen::NotFound,
+        Err(_) => return ChildDirOpen::Err,
+    };
+    let Ok(info) = file_identity(&child) else {
+        return ChildDirOpen::Err;
+    };
+    if info.is_reparse_point() || !info.is_dir() {
+        return ChildDirOpen::Skip;
+    }
+    if info.stable_id().is_err() || ensure_handle_on_local_disk(&child).is_err() {
+        return ChildDirOpen::Err;
+    }
+    ChildDirOpen::Dir(child)
+}
+
+#[cfg(windows)]
+fn verify_child_rollout_file(parent: &std::fs::File, name: &std::ffi::OsStr) -> bool {
+    use fleet_core::win_fs::{
+        ChildDisposition, ChildKind, FILE_READ_ATTRIBUTES, SHARE_ALL, SYNCHRONIZE,
+        ensure_handle_on_local_disk, file_identity, open_child_no_follow,
+    };
+
+    let Ok(file) = open_child_no_follow(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        ChildKind::File,
+    ) else {
+        return false;
+    };
+    if ensure_handle_on_local_disk(&file).is_err() {
+        return false;
+    }
+    file_identity(&file).is_ok_and(|info| !info.is_reparse_point() && !info.is_dir())
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, PartialEq, Eq)]
+enum EntryAction {
+    Skip,
+    Unreadable,
+    MatchFile,
+    DescendDir,
+}
+
+#[cfg(not(windows))]
+fn classify_entry(
+    name: &std::ffi::OsStr,
+    expected_len: usize,
+    suffix: &str,
+    depth: u8,
+    file_type: impl FnOnce() -> io::Result<std::fs::FileType>,
+) -> EntryAction {
+    let Some(name) = name.to_str() else {
+        return EntryAction::Skip;
+    };
+    let Ok(kind) = file_type() else {
+        return EntryAction::Unreadable;
+    };
+    if kind.is_file() {
+        if name.len() == expected_len && name.starts_with(ROLLOUT_PREFIX) && name.ends_with(suffix)
+        {
+            return EntryAction::MatchFile;
+        }
+    } else if kind.is_dir() && depth < 4 {
+        return EntryAction::DescendDir;
+    }
+    EntryAction::Skip
 }
 
 /// Check exact paths before the bounded search.
 pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) -> RolloutLookup {
+    #[cfg(windows)]
+    {
+        find_rollout_win(codex_home, thread_id, budget)
+    }
+    #[cfg(not(windows))]
+    {
+        find_rollout_with(codex_home, thread_id, budget, std::fs::DirEntry::file_type)
+    }
+}
+
+#[cfg(windows)]
+fn find_rollout_win(codex_home: &Path, thread_id: &str, budget: usize) -> RolloutLookup {
+    use std::ffi::{OsStr, OsString};
+
+    use fleet_core::win_fs::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, visit_dir_entries,
+    };
+
+    struct WalkFrame {
+        dir: std::fs::File,
+        path: PathBuf,
+        children: Option<Vec<OsString>>,
+        depth: u8,
+    }
+
+    let id = match thread_id.parse::<Uuid>() {
+        Ok(id) if id.hyphenated().to_string() == thread_id => id,
+        _ => return RolloutLookup::InvalidId,
+    };
+    let suffix = format!("-{id}.jsonl");
+    let home_pinned = match open_codex_home(codex_home) {
+        Ok(pinned) => pinned,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return RolloutLookup::NotFound,
+        Err(_) => return RolloutLookup::Unreadable("CODEX_HOME"),
+    };
+    let Some(home_dir) = home_pinned.last() else {
+        return RolloutLookup::Unreadable("CODEX_HOME");
+    };
+    if let Some(path) = exact_rollout_win(home_dir, codex_home, id, &suffix) {
+        return RolloutLookup::Found(path);
+    }
+    let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
+    let mut limited = None;
+    let mut unreadable = None;
+    'roots: for root in ["sessions", "archived_sessions"] {
+        let root_dir = match open_child_dir_no_follow(home_dir, OsStr::new(root)) {
+            ChildDirOpen::Dir(dir) => dir,
+            ChildDirOpen::NotFound | ChildDirOpen::Skip => continue 'roots,
+            ChildDirOpen::Err => {
+                unreadable.get_or_insert(root);
+                continue 'roots;
+            }
+        };
+        let mut stack = vec![WalkFrame {
+            dir: root_dir,
+            path: codex_home.join(root),
+            children: None,
+            depth: 0,
+        }];
+        let mut remaining = budget;
+        while let Some(frame) = stack.last_mut() {
+            if frame.children.is_none() {
+                let mut subdirs = Vec::new();
+                let mut found = None;
+                let mut hit_limit = false;
+                let depth = frame.depth;
+                let dir_path = &frame.path;
+                let dir_handle = &frame.dir;
+                let visit_res = visit_dir_entries(dir_handle, |name, attrs| {
+                    if remaining == 0 {
+                        hit_limit = true;
+                        return false;
+                    }
+                    remaining -= 1;
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return true;
+                    }
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        if should_descend_win_entry(&name, attrs, depth) {
+                            subdirs.push(name);
+                        }
+                        return true;
+                    }
+                    let Some(name_str) = name.to_str() else {
+                        return true;
+                    };
+                    if name_str.len() == expected_len
+                        && name_str.starts_with(ROLLOUT_PREFIX)
+                        && name_str.ends_with(&suffix)
+                        && verify_child_rollout_file(dir_handle, &name)
+                    {
+                        found = Some(dir_path.join(&name));
+                        return false;
+                    }
+                    true
+                });
+                if let Some(path) = found {
+                    return RolloutLookup::Found(path);
+                }
+                if hit_limit {
+                    limited.get_or_insert(root);
+                    continue 'roots;
+                }
+                if visit_res.is_err() {
+                    unreadable.get_or_insert(root);
+                    stack.pop();
+                    continue;
+                }
+                // Pushed so the lexically greatest (newest date) pops first.
+                subdirs.sort();
+                frame.children = Some(subdirs);
+            }
+            let Some(child_name) = frame.children.as_mut().and_then(Vec::pop) else {
+                stack.pop();
+                continue;
+            };
+            match open_child_dir_no_follow(&frame.dir, &child_name) {
+                ChildDirOpen::Dir(child_dir) => {
+                    let child_path = frame.path.join(&child_name);
+                    let next_depth = frame.depth + 1;
+                    stack.push(WalkFrame {
+                        dir: child_dir,
+                        path: child_path,
+                        children: None,
+                        depth: next_depth,
+                    });
+                }
+                ChildDirOpen::Skip => {}
+                ChildDirOpen::NotFound | ChildDirOpen::Err => {
+                    unreadable.get_or_insert(root);
+                }
+            }
+        }
+    }
+    limited
+        .map(RolloutLookup::LimitReached)
+        .or_else(|| unreadable.map(RolloutLookup::Unreadable))
+        .unwrap_or(RolloutLookup::NotFound)
+}
+
+#[cfg(not(windows))]
+fn find_rollout_with(
+    codex_home: &Path,
+    thread_id: &str,
+    budget: usize,
+    mut entry_file_type: impl FnMut(&std::fs::DirEntry) -> io::Result<std::fs::FileType>,
+) -> RolloutLookup {
     let id = match thread_id.parse::<Uuid>() {
         Ok(id) if id.hyphenated().to_string() == thread_id => id,
         _ => return RolloutLookup::InvalidId,
@@ -390,7 +897,7 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
         let mut stack = vec![(codex_home.join(root), 0u8)];
         let mut remaining = budget;
         while let Some((dir, depth)) = stack.pop() {
-            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink()) {
+            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| is_link_meta(&meta)) {
                 continue;
             }
             let Ok(entries) = std::fs::read_dir(&dir).inspect_err(|err| {
@@ -411,21 +918,15 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
                     unreadable.get_or_insert(root);
                     continue;
                 };
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Ok(kind) = entry.file_type() else {
-                    unreadable.get_or_insert(root);
-                    continue;
-                };
-                if kind.is_file() {
-                    if name.len() == expected_len
-                        && name.starts_with(ROLLOUT_PREFIX)
-                        && name.ends_with(&suffix)
-                    {
-                        return RolloutLookup::Found(entry.path());
+                match classify_entry(&entry.file_name(), expected_len, &suffix, depth, || {
+                    entry_file_type(&entry)
+                }) {
+                    EntryAction::Skip => {}
+                    EntryAction::Unreadable => {
+                        unreadable.get_or_insert(root);
                     }
-                } else if kind.is_dir() && depth < 4 {
-                    subdirs.push(entry.path());
+                    EntryAction::MatchFile => return RolloutLookup::Found(entry.path()),
+                    EntryAction::DescendDir => subdirs.push(entry.path()),
                 }
             }
             // Pushed so the lexically greatest (newest date) pops first.

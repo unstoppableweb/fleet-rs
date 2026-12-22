@@ -304,6 +304,8 @@ pub(super) struct Env {
     #[cfg(test)]
     pub(crate) fail_restart_target_read: crate::test_gate::FailOnce,
     #[cfg(test)]
+    pub(crate) close_started_gate: crate::test_gate::Gate,
+    #[cfg(test)]
     pub(crate) before_actor_mailbox_close: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) after_actor_mailbox_close: crate::test_gate::Gate,
@@ -755,6 +757,8 @@ impl Env {
             reopen_first_turn: crate::test_gate::FailOnce::default(),
             #[cfg(test)]
             fail_restart_target_read: crate::test_gate::FailOnce::default(),
+            #[cfg(test)]
+            close_started_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]
             before_actor_mailbox_close: crate::test_gate::Gate::default(),
             #[cfg(test)]

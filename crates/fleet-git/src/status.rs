@@ -161,18 +161,18 @@ async fn uncommitted_delta(
         None
     };
     let cache_path = worktree.to_owned();
-    let (cache_fingerprint, preloaded_listing) = tokio::task::spawn_blocking(move || {
+    let (before, preloaded, porcelain, scan_head) = tokio::task::spawn_blocking(move || {
         let expanded_untracked = preloaded_listing
             .as_ref()
             .filter(|(_, capped)| !capped)
             .map(|(listing, _)| listing.as_slice());
-        let cache_fingerprint = fingerprint(
+        let before = fingerprint(
             &cache_path,
             fingerprint_head.as_ref(),
             &porcelain,
             expanded_untracked,
         );
-        (cache_fingerprint, preloaded_listing)
+        (before, preloaded_listing, porcelain, fingerprint_head)
     })
     .await
     .map_err(|error| {
@@ -181,7 +181,7 @@ async fn uncommitted_delta(
             std::io::Error::other(error),
         )
     })?;
-    let cache_fingerprint = cache_fingerprint?;
+    let cache_fingerprint = before?;
 
     if !status.is_dirty() {
         let cached = cache_fingerprint.map(|fingerprint| UncommittedCache {
@@ -204,8 +204,9 @@ async fn uncommitted_delta(
             LineDelta::default()
         };
         let mut capped = false;
+        let mut cacheable = true;
         if status.untracked > 0 {
-            let (paths, stdout_capped) = if let Some(listing) = preloaded_listing {
+            let (paths, stdout_capped) = if let Some(listing) = preloaded {
                 listing
             } else {
                 let output = runner
@@ -214,20 +215,37 @@ async fn uncommitted_delta(
                 (output.stdout, output.stdout_capped)
             };
             let path = worktree.to_owned();
-            let summary = tokio::task::spawn_blocking(move || count_untracked(&path, &paths))
-                .await
-                .map_err(|error| {
-                    GitError::io("join untracked-file counter", std::io::Error::other(error))
-                })?;
+            let summary = tokio::task::spawn_blocking(move || {
+                let summary = count_untracked(&path, &paths);
+                if cache_fingerprint.is_some()
+                    && fingerprint(&path, scan_head.as_ref(), &porcelain, Some(&paths))?
+                        != cache_fingerprint
+                {
+                    return Err(GitError::io(
+                        "worktree changed during untracked count",
+                        std::io::ErrorKind::Interrupted.into(),
+                    ));
+                }
+                Ok(summary)
+            })
+            .await
+            .map_err(|error| {
+                GitError::io("join untracked-file counter", std::io::Error::other(error))
+            })??;
             delta = delta.saturating_add(summary.delta);
             capped = summary.capped || stdout_capped;
+            cacheable = summary.cacheable;
         }
-        let cached = cache_fingerprint.map(|fingerprint| UncommittedCache {
-            head: head.clone(),
-            fingerprint,
-            delta,
-            untracked_capped: capped,
-        });
+        let cached = if cacheable {
+            cache_fingerprint.map(|fingerprint| UncommittedCache {
+                head: head.clone(),
+                fingerprint,
+                delta,
+                untracked_capped: capped,
+            })
+        } else {
+            None
+        };
         Ok((delta, capped, cached))
     }
 }

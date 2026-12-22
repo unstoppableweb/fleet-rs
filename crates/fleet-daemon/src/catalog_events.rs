@@ -315,6 +315,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stepwise_import_can_announce_plugins_in_two_windows() {
+        let (events, mut sub) = rig();
+        let mut witness = events
+            .inner
+            .bus
+            .subscribe(
+                SubscriptionFilter {
+                    include_catalogs: true,
+                    ..SubscriptionFilter::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        batched(&events, async { events.announce(Catalog::Plugins) }).await;
+        // Let virtual time advance until the first request's window flushes.
+        let first = tokio::time::timeout(CAP, witness.next()).await.unwrap();
+        assert!(matches!(first, Some(Delivery::Event(entry))
+            if *entry.body == EventBody::CatalogChanged(Catalog::Plugins)));
+
+        for _ in 0..2 {
+            batched(&events, async { events.announce(Catalog::Plugins) }).await;
+        }
+        assert_eq!(held(&mut sub), [Catalog::Plugins], "first window");
+        pass(QUIET * 2).await;
+        assert_eq!(held(&mut sub), [Catalog::Plugins], "second window");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_batch_hands_each_catalog_over_once_when_it_ends() {
         let (events, mut sub) = rig();
         let project = ProjectId::new();

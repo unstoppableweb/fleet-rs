@@ -105,8 +105,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
   `interrupted`, `completed`; absent before any turn ended), `fleet session list` a LAST
   TURN column (`failed`, `interrupted`, `limit`, `completed`, `-`), and `--json` carries
-  `last_turn` (`{turn, ended_at, outcome}`). A definite Codex start refusal is also
-  a visible outcome. It does not change the native fork point. A local stop or crash
+  `last_turn` (`{turn, ended_at, outcome}`). For native Antigravity usage-limit
+  stops inferred from assistant text, both commands show that source and the
+  provider reset time in UTC. This is not a retry time. Use `fleet scheduled list`
+  to check for a pending retry. A definite Codex start refusal is also a visible
+  outcome. It does not change the native fork point. A local stop or crash
   does not replace the outcome. The transcript has a line where it happened
   (below). Read these before re-sending a prompt to a session that "ignores" you.
   `fleet session show <ses>` prints `dispatch blocked` with the reason and
@@ -279,8 +282,36 @@ Success returns exit `0` and JSON on stdout, with or without `--json`:
 `{"servers":[{"name":"docs","readiness":"configured"}]}`.
 `needs_value` means an unset slot. `configured` does not guarantee that the server runs.
 Fleet starts no server and calls no tool. Native MCP delivery stays the same.
-`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon and a timeout.
-Both errors use stderr and exit `1`. Extra arguments return exit `2`.
+`refused` means the caller lacks permission. `unavailable` includes an absent or older daemon, a busy caller check and a timeout.
+Both errors use stderr and exit `1`.
+
+## Call a permitted managed MCP tool
+
+Use `fleet run mcp <server> <tool> [arguments]` in the same session.
+The exact tool must match the operator rule for the selected stdio server and revision.
+A listed server does not grant access to every tool. Fleet refuses HTTP servers.
+Omit `arguments` for `{}` or supply one JSON object. Use `-` for stdin, especially for sensitive input.
+The input and the complete MCP message must each fit in 1 MiB.
+
+For example, `fleet run mcp docs search '{"query":"install"}'` starts one server for one call.
+Fleet permits one active call per session and 16 per daemon. It rejects excess calls.
+The CLI prints JSON on stdout, with or without `--json`: `content`, optional `structuredContent` and optional `isError`.
+Treat the result as sensitive. Do not copy it to logs or public messages.
+Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
+Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool` for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
+The CLI reports `refused: this session cannot call this managed MCP tool` for both.
+If the complete call exceeds 1 MiB, the daemon returns `InvalidRequest` with `invalid managed MCP payload`. The CLI prints the same message.
+Fleet rechecks permission and selection until it starts writing the tool request, and again before it starts delivering the result.
+The 60-second deadline includes up to one second for the server to exit after stdin closes.
+Cleanup can add about seven seconds.
+Fleet can report `unavailable` if the caller check stays busy, even after the tool runs.
+Fleet can refuse delivery (`Unauthorized`) after the tool returns a result, including when the session starts to close.
+After a timeout, `unavailable` or `refused`, check the outcome before you retry.
+Only MCP `2025-03-26` permits nonempty batches after initialization. Fleet sends one reply array per batch with requests.
+Notifications alone get no reply. Fleet queues at most 16 reply frames for server requests.
+After Fleet sends `tools/call`, a failed reply write stops replies, not reads.
+A valid tool result ends the exchange, even in a batch. Fleet discards pending replies.
 
 ## Tracked worktree base
 
@@ -304,7 +335,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Every command starts the daemon if it is not running, except
-  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when down) and `fleet daemon stop`.
+  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
   `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
@@ -325,6 +356,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   unverified. Status gives the file paths. **If you are an agent:**
   report this state to the person and never stop fleetd or change
   these files.
+  On Windows, while `run/fleetd.lock` is held and `run/daemon.json` is missing
+  or retryably outdated, `fleet daemon status` reports `state: starting` and
+  the PID (exit `0`) when a supported lock holder has a verified
+  `run/starting.json` marker; without a verified marker it reports not running
+  (exit `3`) when discovery is missing and exits `1` when discovery is
+  outdated. When `run/daemon.json` is left behind with no live daemon or
+  verified startup marker, `fleet daemon status` exits `1` rather than `3`.
+  Malformed `run/daemon.json` exits `1` with a protocol error even when a
+  matching startup marker exists, and an unsupported lock format, unmatched
+  discovery identity, or fallback lock/marker probe timeout or sharing conflict
+  also exits `1`.
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
   initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
@@ -344,7 +386,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   session-credential-only `Unauthorized` rejection fails immediately without
   retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
-  valid only while `run/fleetd.lock` is held. Only regular, non-symlink
+  valid only while `run/fleetd.lock` is held. On Windows, `fleet daemon stop`
+  connects with a 3-second budget (leaving `--timeout` for the exit wait) and
+  `fleet run tool` connects with up to `$FLEET_SPAWN_TIMEOUT` without spawning;
+  both retry outdated discovery (`run/daemon.json` pointing to an earlier pipe
+  or PID while a new holder is starting or rotating) through the full connect
+  budget and, if the daemon is still initializing at the deadline, report
+  `"fleetd is still starting..."` with a verified PID when bound. When
+  `run/daemon.json` is missing (including during a cold start before discovery
+  is written), neither retries missing discovery: `fleet daemon stop` reports
+  not running (`running: false` with `--json`) and `fleet run tool` reports
+  that the daemon is not running. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or
   corrupt progress metadata fall back to generic progress (or down status until
   the socket is ready); progress publication failures warn and do not abort
@@ -481,7 +533,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
 - Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
-  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon;
+  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
   an active turn (`details.feature` says which; see "Conditional sends and steering").
@@ -517,8 +569,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 | Goal | Command |
 |---|---|
-| Is the daemon up? | `fleet daemon status` (exit 3 when down), `fleet status` |
-| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` |
+| Is the daemon up? | `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows with leftover `run/daemon.json` and no live daemon or verified startup marker), `fleet status` |
+| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` (on Windows with an unsupported lock format, stop it with its matching `fleet` binary or end the `fleetd` process before starting the new version) |
 | GitHub PR polling status | `fleet status` (daemon-wide auth, tracked branches and quota; without a token, run `gh auth login`) |
 | Agent limits (depth, concurrency, ...) | `fleet daemon limits`; `fleet daemon limits set --max-tree-concurrency 32` |
 | Interrupted-session policy | `fleet daemon settings`; `fleet daemon settings set --on-restart manual` |
@@ -691,7 +743,8 @@ due time through the same path as `fleet session send`: a parked session is resu
   `--at` or `--in` sets the first due time. For daily UTC, use a UTC `--at` and `--every 24h`.
 - At most 366 days ahead, at most 64 text blocks and 1 MiB of text. Attachments must be
   absolute paths of files on disk that exist; a folder or a pasted upload is refused
-  (fleet removes uploads after a day).
+  (fleet removes uploads after a day). On Windows, scheduled sends with non-empty
+  attachments are refused with `Unsupported`.
 - Fleet allows at most 100 open sends per session and 10 000 in all. The 64 MiB
   open-queue budget includes text, attachment paths, and creator trees.
   Fleet refuses a send that exceeds a limit with `ResourceExhausted`.
@@ -774,6 +827,25 @@ fleet project set app --source https://github.com/me/app.git  # keep worktrees, 
 fleet project rm app
 ```
 
+- `project add` resolves an existing path and sends it as a local source.
+  For a remote source, use a URL with `://` or `user@host:path`. To specify
+  a missing local origin, use an absolute `file://` URL and a seed.
+  The daemon refuses plain relative sources (`repo`, `./repo`, `../repo`)
+  and `~` forms (`~/repo`, `~user/repo`), including on retry or restart.
+  Fleet checks every existing local source and seed candidate, even if Git
+  would not use it. This includes `.git` entries and Git and common directories.
+  A missing pointer target counts as absent. A seed can still supply the mirror.
+  A pointer file read error always fails the path check. Fleet ignores a
+  `commondir` parse error only outside a `.git` entry in a candidate directory
+  without a Git-like `HEAD`. On Windows, local project paths, `--seed-from`
+  paths, and local `file://` URLs (`file:///X:/...` or `file://localhost/X:/...`,
+  without percent encoding) require non-removable local drives (`DRIVE_FIXED` or
+  `DRIVE_RAMDISK`) before and after canonicalization, and remote URLs refuse
+  plain drive, UNC, device, and `file:` (without `//`) paths. Before
+  canonicalization on Windows, Fleet walks components without following reparse
+  points and accepts only symlink and mount-point targets that stay on
+  non-removable local drives; UNC, device, volume-GUID, removable, remote, and
+  unknown name-surrogate reparse targets are refused.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it
@@ -782,10 +854,15 @@ fleet project rm app
 - `--seed-from PATH` (URL sources only) builds the mirror from a local clone of the
   same repository instead of downloading it: objects are hard-linked, the clone is only
   read and becomes the project's local repository, and the first fetch from the URL
-  catches up. If the clone cannot be used, fleet falls back to cloning the URL and says
-  so. With a local path source it is an error.
-- Adding a local path sets that path as the project's local repository. Adding a URL
-  does not, until you `set-repo` or seed it.
+  catches up. Fleet refuses a new source or seed inside its home or run directory.
+  If Fleet refuses a new seed, the add or import item fails without a URL clone.
+  If the seed is missing or Fleet cannot build the mirror from an accepted
+  seed, Fleet tries the URL. Fleet also tries the URL if it refuses a stored
+  seed on retry or restart. The URL clone can fail. Local sources cannot take a seed.
+- Fleet mirrors a local repository directly. The mirror's `origin` is the local path,
+  not the checkout's own `origin`. The path also becomes the project's local repository.
+  Adding a URL keeps the URL as `origin` and sets no local repository unless you seed
+  it or use `set-repo`.
 
 - `project set <project> --source <url>` switches a ready project's mirror to a git
   URL of the same repository. Fleet checks shared default-branch history before
@@ -793,13 +870,14 @@ fleet project rm app
   old source. Worktree branches, sessions and settings stay; the old local path stays
   as `local_repo` for scanning/attaching. All owned worktrees immediately use the URL
   for `git push` and `gh`; attached checkouts keep their own git configuration.
-  Repeating the URL is a no-op. SSH aliases (`host:repo.git`) and `git@host:repo.git`
+  Repeating the URL validates the source before returning. SSH aliases (`host:repo.git`) and `git@host:repo.git`
   work. Credentials, query parameters and fragments are refused in URLs; use git's
   credential helper or an SSH agent (SSH usernames are allowed).
   Remote-helper `transport::address` wrappers are refused; use the direct URL.
   Non-file URLs must name the host immediately after `://` (no extra slashes).
   Related URL-to-URL moves work. Fleet refuses unrelated history by default.
-  Local-path targets and Fleet's own directories are always refused. An older daemon needs
+  A switch refuses plain paths, even absolute ones. A new `file://` URL gets
+  the same directory checks as an add, but no seed. An older daemon needs
   the new build and `fleet daemon restart`. `project set-repo` still sets the checkout
   used for `wt scan`; it does not change the mirror's source.
 - Add `--allow-unrelated-history` to switch to a URL with no shared history. The URL must
@@ -817,7 +895,8 @@ fleet project rm app
 ## Worktrees: create vs. scan vs. attach
 
 `fleet wt new <project>` makes a fresh **owned** worktree under `$FLEET_HOME/worktrees`
-on a new branch (`fleet/<slug>` by default) and waits until the checkout is ready
+on a new branch (`fleet/<slug>` by default; `--slug` uses 1-64 chars of `[a-z0-9-]`
+without leading or trailing `-`, and on Windows rejects reserved DOS device names) and waits until the checkout is ready
 (`--no-wait` returns once registered). Checkout, clone, fetch, and local mirror
 seeding have a one-hour git budget; quick git calls keep their 60-second bound.
 A failed, timed-out, or cancelled checkout removes its partial directory and
@@ -1001,9 +1080,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   changes. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
-- Before the reset, every process whose working directory or executable is inside the checkout
-  is stopped (TERM, then KILL): a shell `cd`'d there, a dev server, a stale `fleetd` from
-  `target/`. Leave the directory before recycling.
+- On Unix, every process whose working directory or executable is inside the checkout is stopped
+  (TERM, then KILL) before the reset: a shell `cd`'d there, a dev server, or an older `fleetd`
+  from `target/`. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. Leave the directory before recycling.
 - The reset discards tracked changes and deletes untracked and ignored files, except `target/`
   and the project's `reuse.keep` paths (which must not be tracked by git, in any letter case).
   It also clears per-worktree git config and a sparse checkout. Commit or push what you need
@@ -1120,7 +1201,7 @@ and nothing is sent. The transcript shows `[attachment NAME (KIND, SIZE) PATH]`.
 stay while the session's worktree does.
 
 The first prompt and later sends use the same file checks. Protected stores cannot be
-attachments or local file references. Linux attachments must be on a supported data filesystem.
+attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
@@ -1183,6 +1264,12 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
   first request of a live tool with unambiguous turn ownership. It cancels other
   permission requests without a card. This includes requests with no `allow_once` option.
+  Fleet tracks up to 8,192 distinct tool IDs per open session. Fleet counts every
+  tool call the agent starts, even if the agent never asks for permission. The count
+  resets when you park and reopen the session. When the history is full, Fleet
+  cancels permission requests for untracked IDs. Fleet reports the error
+  `permission_history_full` only if such a request reaches the automatic approval check.
+  When the session is idle, run `fleet session park <ses>`. Send a new message to retry.
   Actual question forms still need the person. Other modes keep their approval behavior.
   A running delegate keeps its mode after its parent is downgraded.
 
@@ -1511,10 +1598,16 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `fleet session set <ses> --model M --effort E` (at least one; `default` resets). It
   applies **before the next turn**; a running turn is never touched. Some harnesses
   restart the agent process to switch, and the session stays resumable. Check valid
-  values with `fleet harnesses`. An effort the harness or the model does not list is
-  refused at once, naming the accepted levels. Model ids are advisory: a model the
-  catalog does not list is accepted and passed through (behind an endpoint, through its
-  model map).
+  values with `fleet harnesses`. If you specify an unsupported effort, Fleet
+  rejects it and lists the accepted levels. A model-only session edit keeps the
+  current effort without a new check. A delegate retune or restore that changes
+  the model checks the retained effort against that model.
+  Fleet refuses the retune if that effort changes after the broker checks it.
+  For a `delegate_retry_wait` restore, Fleet makes one initial attempt.
+  Fleet retries at most three times, only for a stale snapshot, never for a permanent conflict.
+  All attempts share one 30-second deadline to start the write. Provider capacity retries use a separate schedule.
+  Model ids are advisory. Fleet accepts unlisted models and passes them through
+  the endpoint's model map when applicable.
   For a custom ACP agent, an update that names a model requires `model_select = true`
   in its `[[acp.custom]]` entry. The setting defaults to false. `require_model`
   still controls confirmation before each prompt.
@@ -1527,6 +1620,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   for an explicitly selected model. A resumed thread can retain a different model
   than the catalog default, so choose `--model` before using ultrafast (or give
   `--model` and `--speed ultrafast` together). Normal and fast work with Default.
+  If the harness or model changes during a speed-only edit, Fleet returns
+  `conflict`. Check the new settings before you retry.
   Missing metadata does not enable ultrafast;
   custom endpoints and account proxies cannot use a native account's entitlement.
   The daemon refuses unavailable choices rather than silently downgrading them.
@@ -1689,6 +1784,11 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The `fleet_delegate` tool takes `prompt` or `prompt_file`, not both.
 Use `expect_prompt_sha256` to check the prompt before launch. These arguments apply only to MCP.
+Naming your own worktree id acts like `inherit`. Any other id must name a Fleet-created
+worktree in your project. It may hold another task's work, so even an explicit mode is
+capped at `ask`. Check the receipt's `permission_mode` and any `permission_note`.
+Use `new` or `reuse` for a fresh branch without that extra cap.
+
 The CLI is how a human or supervising agent *observes* that:
 
 Fleet retries a Codex delegate up to five times if the selected model is at capacity.
@@ -1706,6 +1806,12 @@ fleet session delegates <ses> --tree   # same as: fleet session tree <ses>
 fleet session interrupt <ses> --tree   # interrupt the whole subtree
 fleet session stop <ses> --tree        # stop the whole subtree
 ```
+
+`fleet session tree <ses> --json` (also `fleet session delegates <ses> --tree --json`)
+returns an array of direct delegates with nested `children` arrays. Each top-level
+row carries the same tree-wide `count` (delegates shown at all depths, excluding
+the root), `limit` (2000), and `truncated` (true only if the limit omitted a
+delegate). An empty tree is still `[]`: zero delegates, not truncated.
 
 The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
@@ -1938,6 +2044,11 @@ short version:
   The plan can also offer `mcp_migration` items for importer-owned wrappers:
   `--mcp [names or ids]` selects servers and migrations; `--all` leaves migrations
   unselected. Migration preserves project/session selections atomically.
+  On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
+  `%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity);
+  `--from` / `--canopy-home` requires an existing non-reparse local drive
+  directory (UNC, device, non-local drive, and symlinked or junctioned paths
+  are skipped by discovery and reported as not Canopy data).
 
 ## Managed MCP servers
 
@@ -1967,7 +2078,9 @@ for the scopes the server advertises.
 Run `fleet mcp-server login` only when the person asked for it (see Ground rules).
 For an OAuth server, `fleet mcp-server login <name>` prints the authorization
 URL, opens it with the system browser, and waits for either the loopback
-callback or a callback URL pasted on stdin. Use `--no-browser` for a headless
+callback or a callback URL pasted on stdin. On Windows, Fleet tries to open
+the authorization URL in the system browser and prints the URL if that fails.
+Use `--no-browser` for a headless
 flow: open the printed URL elsewhere, then paste the callback URL and press
 Enter. `--json` prints a JSON line with the authorization URL before waiting,
 then a tagged JSON result line. An invalid pasted callback (`InvalidRequest`)
@@ -1975,10 +2088,12 @@ keeps the sign-in attempt open and asks for another callback URL; paste the
 correct callback URL to retry. Ctrl-C cancels the pending attempt. A successful
 login reports the access-token expiry; terminal typed sign-in failures produce
 a clear message and a failing exit code. Tokens stay in fleet's vault, sealed
-with a key held in the OS keychain (the macOS Keychain or the Linux Secret
-Service), and never appear in CLI output. If that keychain is unavailable or
-locked, login is refused before the browser step, and `status` shows "signed
-out" with the reason "the OS keychain is unavailable or locked". A stored grant
+with a key held in the OS keychain (the macOS Keychain, the Linux Secret
+Service, or the Windows Credential Manager), and never appear in CLI output.
+User `keychain:SERVICE/ACCOUNT` secret references remain macOS-only. If that
+keychain is unavailable or locked, login is refused before the browser step,
+and `status` shows "signed out" with the reason "the OS keychain is unavailable
+or locked". A stored grant
 is kept. If the macOS prompt is allowed late, the grant returns on its own
 within about a minute. After Deny or a locked keychain, it returns at the next
 `login` or daemon start, since fleet never prompts in the background.
@@ -2084,15 +2199,19 @@ An organization requirement is shown as a warning, but fleet does not turn
 sharing on for you. `--json` returns the current or updated `CanopyAccount`.
 
 The Canopy key lives in fleetd's sealed vault and never reaches the CLI. Fleetd
-seals the vault key with the operating system keychain (macOS Keychain or Linux
-Secret Service); that keychain must be available and unlocked for sign-in. If
+seals the vault key with the operating system keychain (macOS Keychain, Linux
+Secret Service, or Windows Credential Manager); user `keychain:SERVICE/ACCOUNT`
+secret references remain macOS-only. That keychain must be available and
+unlocked for sign-in. If
 it is unavailable or locked, `fleet canopy login` is refused before the browser
 opens so fleetd cannot obtain a key it cannot store securely. `status` reports
 that signed-out reason.
 
 Use `fleet canopy login --no-browser` on a headless host. Open the printed
 authorization URL on another device, approve the Fleet app, then paste the
-callback URL into the waiting CLI and press Enter. Ctrl-C cancels the attempt,
+callback URL into the waiting CLI and press Enter. On Windows, `fleet canopy
+login` tries to open the authorization URL in the system browser and prints
+the URL if that fails. Ctrl-C cancels the attempt,
 even while a pasted callback is being exchanged. Ctrl-C then reports what fleetd
 settled on: `cancelled`, or `signed_in` (with any cleanup) if the sign-in had
 already committed.
@@ -2191,6 +2310,9 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
 
 - `fleet serve mcp` serves fleet's tools over stdio. The host starts it.
   `fleet serve mcp --http` serves loopback HTTP and prints the URL and bearer-token file path.
+  With `--token-file`, Unix writes the file with mode `0600` and replaces an existing file on
+  startup; Windows restricts the file to the current user and refuses to replace an existing
+  file on startup (remove any leftover file before restarting with the same path).
   Run `fleet serve mcp --help` for registration examples. See the `fleet-mcp` skill for tool details.
 - `fleet bench sessions`, `fleet bench subscribers`, `fleet bench delegation`,
   `fleet bench worktrees`, `fleet bench idle` and `fleet bench procs` are maintainer
@@ -2198,9 +2320,12 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
   heavy load. Do not run them as part of ordinary agent work. When a benchmark stops
   its daemon, it does not signal the processes that daemon left behind: it prints how
   many of the groups in the daemon's child registry still run (`not signalled`).
-  The fake harness's `proc=1` child is `cat`, which exits when its daemon's stdin
-  pipe closes. `fleet bench` runs on Unix only and returns an unsupported-platform
-  error on other platforms.
+  The fake harness's `proc=1` child is `cat` on Unix (`findstr.exe` on Windows),
+  which exits when its daemon's stdin pipe closes. On Windows, `fleet bench`
+  reports process handles rather than Unix file descriptors, stops its daemon
+  over the `Shutdown` RPC, and runs `fleet bench procs` once under the
+  `windows job` backend regardless of `--reaper`. `fleet bench` runs on Unix
+  and Windows and returns an unsupported-platform error on other platforms.
 
 ## Practising safely (no tokens, no network)
 

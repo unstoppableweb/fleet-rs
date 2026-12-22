@@ -103,6 +103,8 @@ pub enum WriteCmd {
         /// Project ids and their new ranks, usually produced by `plan_move`.
         ranks: Vec<(ProjectId, i64)>,
     },
+    /// Refuse the batch if the project has any extension approval.
+    RequireNoProjectApprovals(ProjectId),
     /// Delete a project; fails with a constraint error while worktrees reference it.
     DeleteProject(ProjectId),
     /// Insert or update a worktree by id. On conflict, stored rank and group
@@ -553,6 +555,10 @@ pub enum WriteCmd {
         /// The selection.
         record: SelectionRecord,
     },
+    UpdatePluginSelection {
+        scope: SelectionScope,
+        record: SelectionRecord,
+    },
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
     /// Set a key-value entry.
@@ -756,6 +762,7 @@ pub(crate) enum Op {
         created_at: i64,
     },
     SetProjectRanks(Vec<(IdBytes, i64)>),
+    RequireNoProjectApprovals(IdBytes),
     DeleteProject(IdBytes),
     UpsertWorktree {
         id: IdBytes,
@@ -1037,6 +1044,11 @@ pub(crate) enum Op {
         data: String,
         updated_at: i64,
     },
+    UpdatePluginSelection {
+        scope: SelectionScope,
+        data: String,
+        updated_at: i64,
+    },
     DeletePluginSelection {
         scope: &'static str,
         id: IdBytes,
@@ -1153,6 +1165,7 @@ impl WriteCmd {
                     .map(|(id, rank)| (*id.as_bytes(), rank))
                     .collect(),
             ),
+            Self::RequireNoProjectApprovals(id) => Op::RequireNoProjectApprovals(*id.as_bytes()),
             Self::DeleteProject(id) => Op::DeleteProject(*id.as_bytes()),
             Self::UpsertWorktree(w) => Op::UpsertWorktree {
                 id: *w.id.as_bytes(),
@@ -1749,6 +1762,11 @@ impl WriteCmd {
                 data: serde_json::to_string(&record)?,
                 updated_at: now.as_millis(),
             },
+            Self::UpdatePluginSelection { scope, record } => Op::UpdatePluginSelection {
+                scope,
+                data: serde_json::to_string(&record)?,
+                updated_at: now.as_millis(),
+            },
             Self::DeletePluginSelection(scope) => Op::DeletePluginSelection {
                 scope: scope.tag(),
                 id: scope.id_bytes(),
@@ -2075,6 +2093,15 @@ impl Op {
                     rows += stmt.execute(params![id, rank])?;
                 }
                 rows
+            }
+            Self::RequireNoProjectApprovals(id) => {
+                if conn.prepare_cached(
+                    "SELECT 1 FROM plugin_selections WHERE scope = 'project' AND scope_id = ?1 \
+                     AND json_array_length(data, '$.selection.extensions') > 0",
+                )?.exists(params![id])? {
+                    return Err(StoreError::GuardRefused);
+                }
+                0
             }
             Self::DeleteProject(id) => {
                 let mut rows = conn
@@ -3043,6 +3070,12 @@ impl Op {
                      updated_at = excluded.updated_at",
                 )?
                 .execute(params![scope, id, data, updated_at])?,
+            Self::UpdatePluginSelection { scope, data, updated_at } => conn
+                .prepare_cached(
+                    "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
+                     WHERE scope = ?1 AND scope_id = ?2",
+                )?
+                .execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?,
             Self::DeletePluginSelection { scope, id } => conn
                 .prepare_cached("DELETE FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2")?
                 .execute(params![scope, id])?,

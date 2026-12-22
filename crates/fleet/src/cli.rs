@@ -11,7 +11,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use fleet_core::capabilities::SelectChoice;
 use fleet_core::limits::{LimitKey, LimitSetting};
 use fleet_core::model::{HarnessKind, InterruptionCause, OnRestart, PermissionMode};
-use fleet_core::plugins::SkillRef;
+use fleet_core::plugins::{ExtensionConsent, ExtensionMode, SkillRef};
 use fleet_core::remote::MessagingChannel;
 use fleet_core::setting_sources::SettingSources;
 use fleet_protocol::SessionStateKind;
@@ -225,17 +225,23 @@ pub(crate) enum BenchCommand {
 /// Which reaper `fleet-proc` uses (see `FLEET_PROC_REAPER`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum ReaperArg {
-    /// Both, one after the other (`procs` only; on macOS: tokio, then kqueue).
+    /// Both, one after the other (`procs` only; on macOS: tokio, then kqueue; on Windows: windows job once).
     Both,
-    /// The platform's best (kqueue on macOS, pidfd on Linux).
+    /// The platform's best (kqueue on macOS, pidfd on Linux, windows job on Windows).
     Auto,
-    /// Force tokio's reaper (SIGCHLD-driven on macOS).
+    /// Force tokio's reaper (SIGCHLD-driven on macOS; uses windows job on Windows).
     Tokio,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ReaperArg {
     pub(crate) const fn as_str(self) -> &'static str {
+        #[cfg(windows)]
+        {
+            let _ = self;
+            "windows job"
+        }
+        #[cfg(not(windows))]
         match self {
             Self::Both | Self::Auto => "auto",
             Self::Tokio => "tokio",
@@ -896,10 +902,54 @@ fn parse_skill_ref(text: &str) -> Result<SkillRef, String> {
     })
 }
 
+fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
+    let mut fields = text.split(':');
+    let (Some(id), Some(digest), Some(grants), Some(mode), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err("use ID:DIGEST:GRANTS:MODE from `fleet plugin skills <plugin>`".into());
+    };
+    if id.is_empty() || digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("supply the extension ID and the full root SHA-256".into());
+    }
+    let grants = if grants == "-" {
+        Vec::new()
+    } else {
+        grants.split('+').map(str::to_owned).collect()
+    };
+    let mode = match mode {
+        "declared" => ExtensionMode::Declared,
+        "tools_only" => ExtensionMode::ToolsOnly,
+        "panel_only" => ExtensionMode::PanelOnly,
+        _ => return Err("use declared, tools_only or panel_only".into()),
+    };
+    Ok(ExtensionConsent {
+        id: id.into(),
+        digest: digest.to_ascii_lowercase(),
+        grants,
+        mode,
+        stale: false,
+    })
+}
+
 /// How to change a plugin selection (a session's or a project's default).
 /// Without any flag the selection is shown.
 #[derive(Debug, Args)]
 pub(crate) struct PluginToggles {
+    /// Person only: approve an extension. Use + between grants or - for none.
+    /// Modes: declared, tools_only, panel_only. Select the plugin separately.
+    #[arg(long, value_name = "ID:DIGEST:GRANTS:MODE", value_parser = parse_extension_review, conflicts_with_all = ["none", "only"])]
+    pub(crate) enable_extension: Vec<ExtensionConsent>,
+    /// Person only: change the mode of a current approval. Keep the full grant list.
+    #[arg(long, value_name = "ID:DIGEST:GRANTS:MODE", value_parser = parse_extension_review, conflicts_with_all = ["none", "only"])]
+    pub(crate) extension_mode: Vec<ExtensionConsent>,
+    /// Person only: remove the approval without disabling the plugin.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["none", "only"])]
+    pub(crate) disable_extension: Vec<String>,
     /// Switch a plugin on (repeatable).
     #[arg(long = "enable", value_name = "PLUGIN")]
     pub(crate) enable: Vec<String>,
@@ -934,12 +984,18 @@ pub(crate) struct PluginToggles {
     pub(crate) only: Vec<String>,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub(crate) enum RunCommand {
     #[command(
-        about = "List permitted managed stdio servers for this Claude session as JSON. Starts no server."
+        about = "List permitted managed stdio servers for this Claude session or call a permitted tool. Returns JSON."
     )]
-    Mcp,
+    Mcp {
+        #[arg(requires = "tool")]
+        server: Option<String>,
+        tool: Option<String>,
+        #[arg(help = "JSON object (default: {}), or - to read it from stdin")]
+        arguments: Option<String>,
+    },
     /// Call a read-only Fleet tool.
     Tool {
         /// Fleet tool name.
@@ -948,6 +1004,15 @@ pub(crate) enum RunCommand {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+}
+
+impl std::fmt::Debug for RunCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Mcp { .. } => "Mcp(<redacted>)",
+            Self::Tool { .. } => "Tool(<redacted>)",
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1139,7 +1204,9 @@ pub(crate) enum DaemonCommand {
         #[arg(long, value_name = "SECS", default_value_t = 30)]
         timeout: u64,
     },
-    /// Show daemon status without starting it (exit 3 if it is not running).
+    /// Show daemon status without starting it (exit 3 if it is not running;
+    /// on Windows, exit 1 if leftover discovery exists without a live daemon
+    /// or verified startup marker).
     Status,
     /// Stop the daemon gracefully, wait for it to exit, and start it again
     /// from the `fleetd` next to `fleet` (e.g. after rebuilding).
@@ -1354,7 +1421,8 @@ fn limit(key: LimitKey) -> impl Fn(&str) -> Result<LimitSetting, String> + Clone
 pub(crate) enum ProjectCommand {
     /// Register a repository (a local path or a git URL).
     Add {
-        /// Path to a local repository, or a git URL.
+        /// Local path or remote Git URL. Fleet mirrors a local repository directly.
+        /// The mirror's origin is the local path, not the checkout's own origin.
         source: String,
         /// Display name (default: derived from the source).
         #[arg(long)]
@@ -1367,10 +1435,10 @@ pub(crate) enum ProjectCommand {
         /// state). Without it the command waits for the mirror.
         #[arg(long)]
         background: bool,
-        /// Build the mirror from this local clone of the repository instead
-        /// of downloading it (only with a URL): its objects are hard-linked,
-        /// its upstream branches become the mirror's, and the first fetch from
-        /// the URL brings it up to date. The clone is only read, and becomes
+        /// Git URLs only (including file://): build the mirror from a local clone
+        /// instead of downloading it. The URL remains the mirror's origin. Fleet
+        /// hard-links the clone's objects and uses its upstream branches. The first
+        /// fetch brings the mirror up to date. The clone is only read, and becomes
         /// the project's local repository. If it cannot be used (another
         /// repository, shallow, missing) the mirror is cloned from the URL
         /// and the command says so.
@@ -2540,9 +2608,12 @@ pub(crate) struct McpArgs {
         default_value = "127.0.0.1:0"
     )]
     pub(crate) addr: std::net::SocketAddr,
-    /// Where --http writes its bearer token, mode 0600, regenerated on every
-    /// run (default: $FLEET_HOME/run/mcp-cli-<pid>.token, removed when the
-    /// server exits).
+    /// Where --http writes its bearer token (default:
+    /// $FLEET_HOME/run/mcp-cli-<pid>.token, removed when the server exits).
+    /// On Unix, writes with mode 0600 and replaces an existing file on
+    /// startup. On Windows, restricts the file to the current user and
+    /// refuses to replace an existing file on startup; remove any leftover
+    /// file before restarting with the same path.
     #[arg(long, requires = "http", value_name = "FILE")]
     pub(crate) token_file: Option<PathBuf>,
 }

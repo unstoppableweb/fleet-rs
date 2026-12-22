@@ -1549,21 +1549,77 @@ fn discovery_profile(
     )
 }
 
+fn has_old_slot_prefix(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name.get(..OLD_SLOT_PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(OLD_SLOT_PREFIX))
+    }
+    #[cfg(not(windows))]
+    {
+        name.starts_with(OLD_SLOT_PREFIX)
+    }
+}
+
 fn clear_old_slots(
     env: &mut Vec<(String, Option<String>)>,
     configured: &[(String, Option<String>)],
 ) {
     for (name, value) in env.iter_mut() {
-        if name.starts_with(OLD_SLOT_PREFIX) {
+        if has_old_slot_prefix(name) {
             *value = None;
         }
     }
     env.extend(
         configured
             .iter()
-            .filter(|(name, _)| name.starts_with(OLD_SLOT_PREFIX))
+            .filter(|(name, _)| has_old_slot_prefix(name))
             .map(|(name, _)| (name.clone(), None)),
     );
+}
+
+#[cfg(windows)]
+const MAX_NON_VERBATIM_DIR_UTF16: usize = 248;
+
+#[cfg(windows)]
+fn strip_verbatim_if_safe(path: &std::path::Path, path_raw: &str) -> Option<String> {
+    let mut components = path.components();
+    let Some(std::path::Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    match prefix.kind() {
+        std::path::Prefix::VerbatimDisk(_) => {}
+        std::path::Prefix::VerbatimUNC(server, share) => {
+            let server = server.to_str()?;
+            let share = share.to_str()?;
+            if server.contains('/')
+                || share.contains('/')
+                || server.ends_with(['.', ' '])
+                || share.ends_with(['.', ' '])
+                || fleet_core::win_fs::is_reserved_device_name(server)
+                || fleet_core::win_fs::is_reserved_device_name(share)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let components_safe = components.all(|component| match component {
+        std::path::Component::RootDir => true,
+        std::path::Component::Normal(part) => part.to_str().is_some_and(|segment| {
+            !segment.ends_with(['.', ' '])
+                && !segment.contains('/')
+                && !fleet_core::win_fs::is_reserved_device_name(segment)
+        }),
+        std::path::Component::Prefix(_)
+        | std::path::Component::CurDir
+        | std::path::Component::ParentDir => false,
+    });
+    if !components_safe {
+        return None;
+    }
+    let stripped = fleet_core::win_fs::strip_verbatim(path_raw);
+    (stripped.encode_utf16().count() < MAX_NON_VERBATIM_DIR_UTF16).then_some(stripped)
 }
 
 /// `selectedCapabilityRoots` entries for the session's plugin roots. The id
@@ -1573,18 +1629,21 @@ fn capability_roots(roots: &[PathBuf]) -> Result<Vec<SelectedCapabilityRoot>, Ha
         .iter()
         .map(|root| {
             let absolute = std::path::absolute(root)?;
-            let path = absolute.to_str().ok_or_else(|| {
-                HarnessError::Protocol(format!(
-                    "plugin root {} is not valid UTF-8, which the app-server protocol requires",
-                    root.display()
-                ))
+            let path_raw = absolute.to_str().ok_or_else(|| {
+                HarnessError::Protocol(
+                    "plugin root is not valid UTF-8, which the app-server protocol requires"
+                        .to_owned(),
+                )
             })?;
+            #[cfg(windows)]
+            let path =
+                strip_verbatim_if_safe(&absolute, path_raw).unwrap_or_else(|| path_raw.to_owned());
+            #[cfg(not(windows))]
+            let path = path_raw;
             let id = absolute
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| {
-                    HarnessError::Protocol(format!("plugin root {} has no name", root.display()))
-                })?;
+                .ok_or_else(|| HarnessError::Protocol("plugin root has no name".to_owned()))?;
             Ok(SelectedCapabilityRoot::local(id, path))
         })
         .collect()

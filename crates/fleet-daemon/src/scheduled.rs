@@ -2702,9 +2702,9 @@ impl ScheduledSendService {
             ));
         }
         check_input(&input)?;
-        self.check_attachments(&input).await?;
         let authority = self.reach.authority(&ctx.caller).await;
         self.reach.check_reach(&authority, session).await?;
+        self.check_attachments(&input).await?;
         let row = self.sessions.get(session).await?;
         if row.hidden {
             return Err(ServiceError::conflict(format!(
@@ -3452,35 +3452,18 @@ impl ScheduledSendService {
     /// cannot wait for a due time. Paths are compared resolved (`..`,
     /// symlinks), not as written.
     async fn check_attachments(&self, input: &TurnInput) -> ServiceResult<()> {
+        #[cfg(not(unix))]
+        check_scheduled_attachments_support(&input.attachments)?;
         if input.attachments.is_empty() {
             return Ok(());
         }
         let root = tokio::fs::canonicalize(&self.attachments)
             .await
             .unwrap_or_else(|_| self.attachments.clone());
-        for attachment in &input.attachments {
-            let path = tokio::fs::canonicalize(&attachment.path)
-                .await
-                .map_err(|e| {
-                    ServiceError::invalid(format!(
-                        "cannot attach {}: {e}",
-                        attachment.path.display()
-                    ))
-                })?;
-            if path.starts_with(&root) {
-                return Err(ServiceError::invalid(
-                    "a pasted or uploaded file cannot be scheduled (fleet removes uploads after \
-                     a day); attach a file from disk instead",
-                ));
-            }
-            if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
-                return Err(ServiceError::invalid(format!(
-                    "{} is a folder; attach files",
-                    attachment.path.display()
-                )));
-            }
-        }
-        Ok(())
+        check_scheduled_attachments_with(&input.attachments, &root, |p| async move {
+            tokio::fs::canonicalize(&p).await
+        })
+        .await
     }
 
     /// Waits (bounded) for deliveries and receipt writes to finish,
@@ -3944,6 +3927,49 @@ fn code_name(code: ErrorCode) -> CompactString {
         .unwrap_or_else(|| "internal".into())
 }
 
+#[cfg(not(unix))]
+fn check_scheduled_attachments_support(
+    attachments: &[fleet_core::attachment::AttachmentRequest],
+) -> ServiceResult<()> {
+    if !attachments.is_empty() {
+        return Err(ServiceError::unsupported(
+            "attachment delivery is unavailable on this platform",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_scheduled_attachments_with<Fut>(
+    attachments: &[fleet_core::attachment::AttachmentRequest],
+    root: &std::path::Path,
+    mut canon_fn: impl FnMut(std::path::PathBuf) -> Fut,
+) -> ServiceResult<()>
+where
+    Fut: std::future::Future<Output = std::io::Result<std::path::PathBuf>>,
+{
+    for attachment in attachments {
+        fleet_core::attachment::paths::reject_unc_or_device(&attachment.path).map_err(|e| {
+            ServiceError::invalid(format!("cannot attach {}: {e}", attachment.path.display()))
+        })?;
+        let path = canon_fn(attachment.path.clone()).await.map_err(|e| {
+            ServiceError::invalid(format!("cannot attach {}: {e}", attachment.path.display()))
+        })?;
+        if path.starts_with(root) {
+            return Err(ServiceError::invalid(
+                "a pasted or uploaded file cannot be scheduled (fleet removes uploads after \
+                 a day); attach a file from disk instead",
+            ));
+        }
+        if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
+            return Err(ServiceError::invalid(format!(
+                "{} is a folder; attach files",
+                attachment.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3989,6 +4015,103 @@ mod tests {
         let delays = [60_000, 120_000, 300_000, 600_000, 600_000, 600_000, 600_000];
         for (attempt, base) in [1, 2, 3, 4, 5, 6, u32::MAX].into_iter().zip(delays) {
             assert!((base..base + 30_000).contains(&super::short_retry_delay(attempt, id)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_scheduled_attachments_refuse_non_empty_and_unc_before_canon() {
+        use super::{PageRequest, RequestCtx, Timestamp, TurnInput};
+        use fleet_core::attachment::AttachmentRequest;
+        use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode};
+        use fleet_harness::fake::{FakeConfig, FakeDriver};
+        use fleet_protocol::request::{CreateSession, SendOptions};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let local_file = home.path().join("note.txt");
+        std::fs::write(&local_file, b"ok").unwrap();
+        let driver = Arc::new(FakeDriver::new(FakeConfig::default()));
+        let kernel = crate::test_support::open(
+            crate::Paths::new(home.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new().with(driver),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let session = kernel
+            .sessions
+            .create(
+                &RequestCtx::internal(),
+                CreateSession {
+                    labels: fleet_core::session_labels::SessionLabels::default(),
+                    select: None,
+                    mcp_servers: None,
+                    harness: HarnessRef::new(HarnessKind::Fake),
+                    worktree: None,
+                    cwd: Some(home.path().to_owned()),
+                    model: None,
+                    reasoning_effort: None,
+                    speed: None,
+                    permission_mode: Some(PermissionMode::Ask),
+                    endpoint: None,
+                    title: None,
+                    no_endpoint: false,
+                    plugins: None,
+                    disabled_skills: Vec::new(),
+                    initial_prompt: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let err = kernel
+            .scheduled
+            .schedule(
+                &RequestCtx::internal(),
+                session,
+                TurnInput::text("hi").with_attachments(vec![AttachmentRequest::new(&local_file)]),
+                SendOptions::default(),
+                Timestamp(Timestamp::now().0 + 60_000),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
+        let stored = kernel
+            .scheduled
+            .list(None, Vec::new(), PageRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            stored.items.is_empty(),
+            "refused scheduled send must not persist a record"
+        );
+        kernel.shutdown().await;
+
+        let called = Arc::new(AtomicBool::new(false));
+        let root = std::path::Path::new(r"C:\fleet\attachments");
+        for bad in [
+            r"\\192.0.2.1\share\file.txt",
+            r"\\?\UNC\192.0.2.1\share\file.txt",
+            r"\\.\pipe\x",
+        ] {
+            let hit = Arc::clone(&called);
+            let req = [AttachmentRequest::new(bad)];
+            let err = super::check_scheduled_attachments_with(&req, root, move |_| {
+                let hit = Arc::clone(&hit);
+                async move {
+                    hit.store(true, Ordering::SeqCst);
+                    Err(std::io::Error::other("unexpected"))
+                }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
+            assert!(!called.load(Ordering::SeqCst), "{bad}");
         }
     }
 }

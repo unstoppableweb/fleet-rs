@@ -30,6 +30,7 @@ use crate::secrets::{SecretError, SecretStore, vault::Vault};
 use crate::sessions::SessionManager;
 
 pub mod auth;
+mod calls;
 pub(crate) mod stdio;
 
 type Locks = Arc<Mutex<HashMap<McpServerName, Weak<tokio::sync::Mutex<()>>>>>;
@@ -42,6 +43,7 @@ pub struct McpServerService {
     secrets: Arc<SecretStore>,
     catalogs: CatalogEvents,
     locks: Locks,
+    pub(crate) calls: Arc<calls::ActiveCalls>,
     selection_lock: Arc<AsyncMutex<()>>,
     sessions: Arc<OnceLock<Weak<SessionManager>>>,
     auth: Arc<OnceLock<Arc<auth::McpAuthService>>>,
@@ -148,6 +150,7 @@ impl McpServerService {
             secrets,
             catalogs,
             locks: Arc::default(),
+            calls: Arc::default(),
             selection_lock,
             sessions: Arc::new(OnceLock::new()),
             auth: Arc::new(OnceLock::new()),
@@ -242,16 +245,8 @@ impl McpServerService {
         let reads = Arc::clone(&self.catalog_reads);
         self.db
             .read(move |conn| {
-                let mut selected =
-                    fleet_store::plugins::selection(conn, SelectionScope::Session(session))?
-                        .unwrap_or_default()
-                        .selection;
-                selected.validate().map_err(|_| {
-                    fleet_store::StoreError::Corrupt("invalid session selection".into())
-                })?;
-                selected.normalize();
                 let mut servers = Vec::new();
-                for name in selected.mcp_servers {
+                for name in calls::selected_names(conn, session)? {
                     let Some((_, revision)) = opened.iter().find(|(server, _)| *server == name)
                     else {
                         continue;
@@ -440,20 +435,7 @@ impl McpServerService {
                     .push((name.clone(), sign_in_id));
             }
             if claude {
-                result
-                    .env_names
-                    .extend(
-                        entry
-                            .config
-                            .slots()
-                            .into_iter()
-                            .filter_map(|(_, slot)| match slot {
-                                SecretSlot::Ref(reference) => {
-                                    reference.0.strip_prefix("env:").map(str::to_owned)
-                                }
-                                _ => None,
-                            }),
-                    );
+                result.env_names.extend(calls::env_names(&entry.config));
                 let message = match entry.config.transport {
                     McpServerTransport::Http { .. } => {
                         "Claude sessions do not use managed HTTP MCP servers."
@@ -933,7 +915,6 @@ impl McpServerService {
         complete(async move {
             let lock = this.lock(&name);
             let _guard = lock.mutex.lock().await;
-            let selection_guard = this.selection_lock.lock().await;
             let mut entry = this
                 .find(&name)
                 .await?
@@ -951,8 +932,6 @@ impl McpServerService {
                 .validate_for_update(&previous_config)
                 .map_err(|error| ServiceError::invalid(error.to_string()))?;
             let key = vault_key(&name, &slot);
-            let (updates, affected_sessions, _) =
-                this.selection_updates_locked(&name, false).await?;
             let vault = Arc::clone(&this.vault);
             // The revision and slot checks run before any vault read or write.
             let (key, previous) = blocking(move || {
@@ -969,25 +948,18 @@ impl McpServerService {
             entry.revision = revision;
             entry.updated_at = Timestamp::now();
             entry.status = entry.config.status();
-            let mut writes = Vec::with_capacity(updates.len() + 1);
-            writes.push(WriteCmd::PutMcpServer {
-                entry: entry.clone(),
-                expected_revision: Some(expected_revision),
-            });
-            writes.extend(updates);
-            let result = this.db.write(WriteCmd::Batch(writes)).await;
-            if result.as_ref().is_err() || result.as_ref().is_ok_and(|outcome| outcome.rows == 0) {
-                let vault = Arc::clone(&this.vault);
-                blocking(move || match previous {
-                    Some(value) => vault.put(&key, &value),
-                    None => vault.delete(&key),
-                })
-                .await?;
-                result?;
-                return Err(ServiceError::conflict("MCP server revision changed"));
-            }
-            this.catalogs.announce(Catalog::McpServers);
-            drop(selection_guard);
+            let affected_sessions = match this.commit_secret(&entry, expected_revision).await {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    let vault = Arc::clone(&this.vault);
+                    blocking(move || match previous {
+                        Some(value) => vault.put(&key, &value),
+                        None => vault.delete(&key),
+                    })
+                    .await?;
+                    return Err(error);
+                }
+            };
             this.notify_sessions(&affected_sessions).await;
             this.decorate(&mut entry);
             Ok(entry)
@@ -1006,7 +978,6 @@ impl McpServerService {
         complete(async move {
             let lock = this.lock(&name);
             let _guard = lock.mutex.lock().await;
-            let selection_guard = this.selection_lock.lock().await;
             let mut entry = this
                 .find(&name)
                 .await?
@@ -1023,20 +994,7 @@ impl McpServerService {
             // Commit the row and selection generations first: a failed write
             // must leave a Stored slot with its value. A failed delete only
             // leaves an orphan file.
-            let (updates, affected_sessions, _) =
-                this.selection_updates_locked(&name, false).await?;
-            let mut writes = Vec::with_capacity(updates.len() + 1);
-            writes.push(WriteCmd::PutMcpServer {
-                entry: entry.clone(),
-                expected_revision: Some(expected_revision),
-            });
-            writes.extend(updates);
-            let outcome = this.db.write(WriteCmd::Batch(writes)).await?;
-            if outcome.rows == 0 {
-                return Err(ServiceError::conflict("MCP server revision changed"));
-            }
-            this.catalogs.announce(Catalog::McpServers);
-            drop(selection_guard);
+            let affected_sessions = this.commit_secret(&entry, expected_revision).await?;
             this.notify_sessions(&affected_sessions).await;
             this.delete_values_after_commit(vec![vault_key(&name, &slot)])
                 .await;
@@ -1044,6 +1002,29 @@ impl McpServerService {
             Ok(entry)
         })
         .await
+    }
+
+    async fn commit_secret(
+        &self,
+        entry: &McpServerEntry,
+        expected_revision: u64,
+    ) -> ServiceResult<Vec<SessionId>> {
+        let _guard = self.selection_lock.lock().await;
+        let (updates, affected_sessions, _) = self
+            .selection_updates_locked(&entry.config.name, false)
+            .await?;
+        let mut writes = Vec::with_capacity(updates.len() + 1);
+        writes.push(WriteCmd::PutMcpServer {
+            entry: entry.clone(),
+            expected_revision: Some(expected_revision),
+        });
+        writes.extend(updates);
+        let outcome = self.db.write(WriteCmd::Batch(writes)).await?;
+        if outcome.rows == 0 {
+            return Err(ServiceError::conflict("MCP server revision changed"));
+        }
+        self.catalogs.announce(Catalog::McpServers);
+        Ok(affected_sessions)
     }
 
     /// Deletes values whose slots a committed write already stopped using.

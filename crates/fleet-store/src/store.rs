@@ -79,6 +79,18 @@ fn apply_pragmas(conn: &Connection, cfg: &StoreConfig, cache_kib: u32) -> Result
     Ok(())
 }
 
+#[cfg(windows)]
+const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+
+#[cfg(windows)]
+fn is_reparse_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        && error.raw_os_error().is_none()
+        && error
+            .get_ref()
+            .is_some_and(|source| source.to_string() == "reparse point")
+}
+
 fn normalize_database_path(path: &Path, create_parent: bool) -> io::Result<(PathBuf, bool)> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
@@ -96,7 +108,153 @@ fn normalize_database_path(path: &Path, create_parent: bool) -> io::Result<(Path
     // Resolve directory aliases without following a database-leaf symlink.
     let path = std::fs::canonicalize(parent)?.join(name);
     let exists = reject_database_alias(&path)?;
+    if exists || create_parent {
+        reject_database_sidecar_aliases(&path)?;
+    }
     Ok((path, exists))
+}
+
+#[cfg(windows)]
+const SIDECAR_RETRY_BUDGET: std::time::Duration = fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+
+#[cfg(windows)]
+fn is_transient_sidecar_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(windows)]
+fn check_sidecar_with_retry(
+    budget: std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
+    mut check: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut delay_ms = 0u64;
+    loop {
+        match check() {
+            Ok(_) => return Ok(()),
+            Err(error) if is_transient_sidecar_error(&error) => {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err(error);
+                };
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                if delay_ms == 0 {
+                    std::thread::yield_now();
+                    delay_ms = 1;
+                } else {
+                    let step = std::time::Duration::from_millis(delay_ms).min(remaining);
+                    pause(step);
+                    delay_ms = (delay_ms * 2).min(25);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+const UNIX_SIDECAR_ZERO_LINK_RETRIES: usize = 8;
+
+fn refuse_database_alias(path: &Path, reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "refusing database {}: {reason}; stop all owners and use a regular database file with a single link at one store location",
+            path.display()
+        ),
+    )
+}
+
+#[cfg(unix)]
+enum UnixAliasOutcome {
+    Valid,
+    Unlinked,
+}
+
+#[cfg(unix)]
+fn inspect_unix_path(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_alias_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> io::Result<UnixAliasOutcome> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if metadata.file_type().is_symlink() {
+        return Err(refuse_database_alias(
+            path,
+            "the database leaf is a symbolic link",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(refuse_database_alias(
+            path,
+            "the database leaf is not a regular file",
+        ));
+    }
+    match metadata.nlink() {
+        1 => Ok(UnixAliasOutcome::Valid),
+        0 => Ok(UnixAliasOutcome::Unlinked),
+        _ => Err(refuse_database_alias(
+            path,
+            "the database must have exactly one hard link",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_sidecar_with_retry(
+    path: &Path,
+    max_attempts: usize,
+    mut inspect: impl FnMut(&Path) -> io::Result<Option<std::fs::Metadata>>,
+) -> io::Result<()> {
+    for _ in 0..max_attempts {
+        let Some(metadata) = inspect(path)? else {
+            return Ok(());
+        };
+        match check_unix_alias_metadata(path, &metadata)? {
+            UnixAliasOutcome::Valid => return Ok(()),
+            UnixAliasOutcome::Unlinked => {}
+        }
+    }
+    Err(refuse_database_alias(
+        path,
+        "the database must have exactly one hard link",
+    ))
+}
+
+#[cfg(unix)]
+fn reject_unix_sidecar_alias(path: &Path) -> io::Result<()> {
+    check_unix_sidecar_with_retry(path, UNIX_SIDECAR_ZERO_LINK_RETRIES, inspect_unix_path)
+}
+
+fn reject_database_sidecar_aliases(path: &Path) -> io::Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar_path = Path::new(&sidecar);
+        #[cfg(windows)]
+        check_sidecar_with_retry(SIDECAR_RETRY_BUDGET, std::thread::sleep, || {
+            reject_database_alias(sidecar_path)
+        })?;
+        #[cfg(unix)]
+        reject_unix_sidecar_alias(sidecar_path)?;
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = reject_database_alias(sidecar_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn reject_database_alias(path: &Path) -> io::Result<bool> {
@@ -105,15 +263,7 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let refuse = |reason: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "refusing database {}: {reason}; stop all owners and use a regular database file with a single link at one store location",
-                path.display()
-            ),
-        )
-    };
+    let refuse = |reason: &str| refuse_database_alias(path, reason);
     if metadata.file_type().is_symlink() {
         return Err(refuse("the database leaf is a symbolic link"));
     }
@@ -127,6 +277,41 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
             return Err(refuse("the database must have exactly one hard link"));
         }
     }
+    #[cfg(windows)]
+    {
+        use fleet_core::win_fs;
+
+        let file = match win_fs::retry_sharing_with(
+            || {
+                win_fs::open_file_walk_no_follow(
+                    path,
+                    win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                    win_fs::SHARE_ALL,
+                )
+            },
+            |_| {},
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+                return Err(refuse("the database leaf is not a regular file"));
+            }
+            Err(error) if is_reparse_error(&error) => {
+                return Err(refuse("the database path crosses a reparse point"));
+            }
+            Err(error) => return Err(error),
+        };
+        let identity = win_fs::file_identity(&file)?;
+        if identity.is_reparse_point() {
+            return Err(refuse("the database leaf is a reparse point"));
+        }
+        if identity.is_dir() {
+            return Err(refuse("the database leaf is not a regular file"));
+        }
+        if identity.links != 1 {
+            return Err(refuse("the database must have exactly one hard link"));
+        }
+    }
     Ok(true)
 }
 
@@ -137,7 +322,7 @@ impl Store {
     /// Blocking: call from `spawn_blocking` inside async code.
     ///
     /// Parent-directory aliases are resolved. Nonregular database leaves, symlinks
-    /// and Unix hardlink aliases are refused. Stop all owners before restoring or
+    /// and hardlink aliases are refused. Stop all owners before restoring or
     /// relocating a database.
     ///
     /// # Errors
@@ -173,6 +358,7 @@ impl Store {
         if !reject_database_alias(&path)? {
             return Ok(None);
         }
+        reject_database_sidecar_aliases(&path)?;
         let conn = conn?;
         if migrate::check_version(&conn, migrate::STEPS)? < migrate::SCHEMA_VERSION {
             return Err(StoreError::SchemaTooOld);
@@ -227,6 +413,7 @@ impl Store {
         let _open_lock = DatabaseLock::acquire(path, LockPurpose::Configure)?;
         // Recheck after waiting for a cooperative opener, before SQLite touches it.
         reject_database_alias(path)?;
+        reject_database_sidecar_aliases(path)?;
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -235,6 +422,7 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         reject_database_alias(path)?;
+        reject_database_sidecar_aliases(path)?;
         conn.busy_timeout(config.busy_timeout)?;
         // Refuse a too-new file before changing anything about it.
         migrate::check_version(&conn, steps)?;
@@ -634,6 +822,56 @@ impl Store {
 /// Appending frames, restarting the log and truncating it all need that lock,
 /// in this process and in any other that has the database open, so the length
 /// the check saw is the length `set_len` replaces.
+fn open_wal_for_presize(wal: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let file = std::fs::File::from(rustix::fs::open(
+            wal,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("WAL must be a regular file"));
+        }
+        if metadata.nlink() != 1 {
+            return Err(io::Error::other("WAL must have exactly one hard link"));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use fleet_core::win_fs;
+
+        let file = win_fs::open_file_walk_no_follow(
+            wal,
+            FILE_GENERIC_WRITE | win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+            win_fs::SHARE_ALL,
+        )?;
+        let identity = win_fs::file_identity(&file)?;
+        if identity.is_reparse_point() || identity.is_dir() {
+            return Err(io::Error::other("WAL must be a regular file"));
+        }
+        if identity.links != 1 {
+            return Err(io::Error::other("WAL must have exactly one hard link"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = std::fs::OpenOptions::new().write(true).open(wal)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("WAL must be a regular file"));
+        }
+        Ok(file)
+    }
+}
+
 fn presize_wal(conn: &mut Connection, db: &Path, bytes: u64) {
     if bytes == 0 {
         return;
@@ -650,29 +888,8 @@ fn presize_wal(conn: &mut Connection, db: &Path, bytes: u64) {
     };
     let grown = (|| -> io::Result<()> {
         reject_database_alias(&wal)?;
-        #[cfg(unix)]
-        let file = std::fs::File::from(rustix::fs::open(
-            &wal,
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        )?);
-        #[cfg(not(unix))]
-        let file = std::fs::OpenOptions::new().write(true).open(&wal)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("WAL must be a regular file"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if metadata.nlink() != 1 {
-                return Err(io::Error::other("WAL must have exactly one hard link"));
-            }
-        }
-        if metadata.len() < bytes {
+        let file = open_wal_for_presize(&wal)?;
+        if file.metadata()?.len() < bytes {
             file.set_len(bytes)?;
         }
         Ok(())
@@ -714,6 +931,21 @@ impl LockPurpose {
             TryLockError::Error(error) => error,
         })
     }
+}
+
+#[cfg(windows)]
+fn verify_private_lock_handle(
+    file: &std::fs::File,
+) -> io::Result<fleet_core::win_fs::StableFileId> {
+    fleet_core::win_ipc_acl::verify_private_handle(file, false)?;
+    let identity = fleet_core::win_fs::file_identity(file)?;
+    if identity.links != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lock must be a regular file owned by the current user with exactly one link",
+        ));
+    }
+    identity.stable_id()
 }
 
 impl DatabaseLock {
@@ -797,7 +1029,40 @@ impl DatabaseLock {
             }
             Ok(Self { file })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use fleet_core::{win_fs, win_ipc_acl};
+
+            let probe_access =
+                win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+            // Verify any existing lock file without write-data access and apply
+            // the protected owner-only DACL in place when its DACL is inherited.
+            let before = win_ipc_acl::ensure_private_existing_file(name)?;
+            let file = win_ipc_acl::open_private_file(name, true)?;
+            let opened_id = verify_private_lock_handle(&file)?;
+            if before.is_some_and(|before| before != opened_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock path or ownership changed before opening",
+                ));
+            }
+            purpose.lock(&file)?;
+            let guard = Self { file };
+            let locked_id = verify_private_lock_handle(&guard.file)?;
+            let named = win_fs::retry_sharing_with(
+                || win_fs::open_file_walk_no_follow(name, probe_access, win_fs::SHARE_ALL),
+                |_| {},
+            )?;
+            let named_id = verify_private_lock_handle(&named)?;
+            if locked_id != named_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock path or ownership changed during acquisition",
+                ));
+            }
+            Ok(guard)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -898,5 +1163,336 @@ mod tests {
             .await
             .expect("the cancelled preparation must release the slot")
             .unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, reason = "Windows store path and lock tests")]
+mod win_tests {
+    use fleet_core::{win_fs, win_ipc_acl};
+
+    use super::{
+        DatabaseLock, LockPurpose, check_sidecar_with_retry, open_wal_for_presize,
+        reject_database_alias, reject_database_sidecar_aliases,
+    };
+
+    fn allow_priv(res: std::io::Result<()>) -> bool {
+        match res {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(1314) => false,
+            Err(error) => panic!("symlink failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn alias_and_wal_presize_reject_hardlinks_and_reparse_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fleet.db");
+        assert!(!reject_database_alias(&db).unwrap());
+        std::fs::write(&db, b"db").unwrap();
+        assert!(reject_database_alias(&db).unwrap());
+
+        let db_hl = dir.path().join("alias.db");
+        std::fs::hard_link(&db, &db_hl).unwrap();
+        assert_eq!(
+            reject_database_alias(&db_hl).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_file(&db_hl).unwrap();
+
+        let wal = dir.path().join("fleet.db-wal");
+        std::fs::write(&wal, b"wal").unwrap();
+        open_wal_for_presize(&wal).unwrap().set_len(8192).unwrap();
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 8192);
+        let wal_hl = dir.path().join("wal.hl");
+        std::fs::hard_link(&wal, &wal_hl).unwrap();
+        assert!(open_wal_for_presize(&wal).is_err());
+        std::fs::remove_file(&wal_hl).unwrap();
+
+        let wal_sym = dir.path().join("wal.sym");
+        if allow_priv(std::os::windows::fs::symlink_file(&wal, &wal_sym)) {
+            assert!(open_wal_for_presize(&wal_sym).is_err());
+        }
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::write(real_dir.join("inner.db"), b"db").unwrap();
+        std::fs::write(real_dir.join("inner.db-wal"), b"wal").unwrap();
+        let dir_link = dir.path().join("dir-link");
+        if allow_priv(std::os::windows::fs::symlink_dir(&real_dir, &dir_link)) {
+            assert_eq!(
+                reject_database_alias(&dir_link.join("inner.db"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(open_wal_for_presize(&dir_link.join("inner.db-wal")).is_err());
+        }
+    }
+
+    #[test]
+    fn database_lock_enforces_private_single_link_without_altering_parent_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("plain-store");
+        std::fs::create_dir(&store_dir).unwrap();
+        let check_dir = || {
+            win_ipc_acl::verify_private_handle(
+                &win_fs::open_dir_walk_no_follow(&store_dir).unwrap(),
+                true,
+            )
+        };
+        assert!(check_dir().is_err());
+
+        let lock_path = store_dir.join("fleet.db.open-lock");
+        let lock = DatabaseLock::acquire_file(&lock_path, LockPurpose::Issuer).unwrap();
+        win_ipc_acl::verify_private_handle(&lock.file, false).unwrap();
+        assert_eq!(
+            DatabaseLock::acquire_file(&lock_path, LockPurpose::Issuer)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(lock);
+        assert!(check_dir().is_err());
+        drop(DatabaseLock::acquire_file(&lock_path, LockPurpose::Configure).unwrap());
+
+        let alias = store_dir.join("lock-alias");
+        std::fs::hard_link(&lock_path, &alias).unwrap();
+        assert!(DatabaseLock::acquire_file(&lock_path, LockPurpose::Configure).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        drop(DatabaseLock::acquire_file(&lock_path, LockPurpose::Configure).unwrap());
+
+        let parent_link = dir.path().join("lock-parent-link");
+        if allow_priv(std::os::windows::fs::symlink_dir(&store_dir, &parent_link)) {
+            assert!(
+                DatabaseLock::acquire_file(
+                    &parent_link.join("fleet.db.open-lock"),
+                    LockPurpose::Configure
+                )
+                .is_err()
+            );
+        }
+
+        // Pre-existing inherited lock file inside a trusted store dir is updated in place.
+        let inherited_lock = store_dir.join("inherited.writer-lock");
+        std::fs::write(&inherited_lock, b"").unwrap();
+        let acquired = DatabaseLock::acquire_file(&inherited_lock, LockPurpose::Issuer).unwrap();
+        win_ipc_acl::verify_private_handle(&acquired.file, false).unwrap();
+        drop(acquired);
+        assert!(check_dir().is_err());
+    }
+
+    #[test]
+    fn sidecar_retry_recovers_delete_pending_revalidates_and_rejects_persistent_denied() {
+        use std::io;
+        use std::time::Duration;
+
+        // Deterministic seam: transient 5/32 retries until gone, valid, or alias error.
+        let mut seq = [
+            Err(io::Error::from_raw_os_error(5)),
+            Err(io::Error::from_raw_os_error(32)),
+            Ok(false),
+        ]
+        .into_iter();
+        check_sidecar_with_retry(Duration::from_millis(50), |_| {}, || seq.next().unwrap())
+            .unwrap();
+
+        let mut alias_after_pending = [
+            Err(io::Error::from_raw_os_error(5)),
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "hardlink")),
+        ]
+        .into_iter();
+        let err = check_sidecar_with_retry(
+            Duration::from_millis(50),
+            |_| {},
+            || alias_after_pending.next().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Non-transient alias error is not retried.
+        let mut calls = 0usize;
+        let err = check_sidecar_with_retry(
+            Duration::from_millis(50),
+            |_| {},
+            || {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "reparse"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(calls, 1);
+
+        // Persistent os error 5 (unreadable ACL) fails once the retry budget elapses.
+        let err = check_sidecar_with_retry(Duration::from_millis(5), std::thread::sleep, || {
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+
+        // Real NTFS delete-pending sidecar through the production entry point.
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("fleet.db");
+            let wal = dir.path().join("fleet.db-wal");
+            std::fs::write(&wal, b"old-wal").unwrap();
+            let hold = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(win_fs::SHARE_ALL)
+                .open(&wal)
+                .unwrap();
+            drop(
+                std::fs::OpenOptions::new()
+                    .access_mode(win_fs::DELETE)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .custom_flags(0x0400_0000)
+                    .open(&wal)
+                    .unwrap(),
+            );
+            assert_eq!(
+                reject_database_alias(&wal).unwrap_err().raw_os_error(),
+                Some(5)
+            );
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                drop(hold);
+            });
+            reject_database_sidecar_aliases(&db).unwrap();
+            releaser.join().unwrap();
+            assert!(!wal.exists());
+        }
+
+        // Real NTFS delete-pending followed synchronously by regular vs hardlink replacement.
+        for outcome in ["regular", "hardlink"] {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let wal = dir.path().join("fleet.db-wal");
+            let foreign = dir.path().join("foreign-wal");
+            std::fs::write(&wal, b"old-wal").unwrap();
+            std::fs::write(&foreign, b"foreign").unwrap();
+            let mut hold = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .open(&wal)
+                    .unwrap(),
+            );
+            drop(
+                std::fs::OpenOptions::new()
+                    .access_mode(win_fs::DELETE)
+                    .share_mode(win_fs::SHARE_ALL)
+                    .custom_flags(0x0400_0000)
+                    .open(&wal)
+                    .unwrap(),
+            );
+            assert_eq!(
+                reject_database_alias(&wal).unwrap_err().raw_os_error(),
+                Some(5)
+            );
+
+            let res = check_sidecar_with_retry(
+                Duration::from_millis(100),
+                |_| {
+                    if let Some(h) = hold.take() {
+                        drop(h);
+                        match outcome {
+                            "regular" => std::fs::write(&wal, b"new-wal").unwrap(),
+                            "hardlink" => std::fs::hard_link(&foreign, &wal).unwrap(),
+                            _ => unreachable!("unknown replacement kind"),
+                        }
+                    }
+                },
+                || reject_database_alias(&wal),
+            );
+            assert!(hold.is_none());
+            match outcome {
+                "regular" => res.unwrap(),
+                "hardlink" => assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput),
+                _ => unreachable!("unknown replacement kind"),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, reason = "Unix store sidecar alias tests")]
+mod unix_tests {
+    use std::io;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    use super::{
+        UNIX_SIDECAR_ZERO_LINK_RETRIES, check_unix_sidecar_with_retry, inspect_unix_path,
+        reject_database_sidecar_aliases,
+    };
+
+    #[test]
+    fn sidecar_zero_link_recheck_handles_removal_replacement_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fleet.db");
+        let wal = dir.path().join("fleet.db-wal");
+        let foreign = dir.path().join("foreign-wal");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+
+        // Keep an unlinked sidecar descriptor open so its metadata reports zero links.
+        std::fs::write(&wal, b"old-wal").unwrap();
+        let unlinked = std::fs::File::open(&wal).unwrap();
+        std::fs::remove_file(&wal).unwrap();
+        assert_eq!(unlinked.metadata().unwrap().nlink(), 0);
+
+        let run_after_zero_link = |sidecar: &std::path::Path| {
+            let mut first = true;
+            check_unix_sidecar_with_retry(sidecar, UNIX_SIDECAR_ZERO_LINK_RETRIES, |p| {
+                if first {
+                    first = false;
+                    Ok(Some(unlinked.metadata()?))
+                } else {
+                    inspect_unix_path(p)
+                }
+            })
+        };
+
+        // Zero-link observation followed by absence succeeds.
+        run_after_zero_link(&wal).unwrap();
+
+        // Zero-link observation followed by a regular replacement file succeeds.
+        std::fs::write(&wal, b"new-wal").unwrap();
+        run_after_zero_link(&wal).unwrap();
+        reject_database_sidecar_aliases(&db).unwrap();
+
+        // Zero-link observation followed by a hardlink replacement is refused.
+        std::fs::remove_file(&wal).unwrap();
+        std::fs::hard_link(&foreign, &wal).unwrap();
+        assert_eq!(
+            run_after_zero_link(&wal).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Direct sidecar check on a multi-link regular file is also refused.
+        assert_eq!(
+            reject_database_sidecar_aliases(&db).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Zero-link observation followed by a symlink replacement is refused.
+        std::fs::remove_file(&wal).unwrap();
+        symlink(&foreign, &wal).unwrap();
+        assert_eq!(
+            run_after_zero_link(&wal).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_file(&wal).unwrap();
+
+        // Repeated zero-link observations past the retry limit fail closed.
+        let mut attempts = 0usize;
+        let err = check_unix_sidecar_with_retry(&wal, 3, |_| {
+            attempts += 1;
+            Ok(Some(unlinked.metadata()?))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(attempts, 3);
     }
 }

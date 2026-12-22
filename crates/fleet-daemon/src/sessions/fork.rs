@@ -1166,8 +1166,8 @@ impl Env {
             } else {
                 None
             };
-            // The source's own selection, not the project's current default: the
-            // fork carries on the same conversation with the same tools.
+            // Copy ordinary choices only. At admission the fork gets the project's
+            // current extension approvals, not the source session's decisions.
             let selection = self
                 .deps
                 .plugins

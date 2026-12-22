@@ -700,6 +700,37 @@ fn canopy_web_link_debug_redacts_all_nested_wire_carriers() {
 }
 
 #[test]
+fn session_mcp_call_contract() {
+    use serde_json::json;
+
+    let mut wire = json!({"method":"call_session_mcp_tool","params":{
+        "server":"docs","tool":"search","arguments":{"query":"fixture-detail"}
+    }});
+    let request: RequestBody = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+    assert!(!format!("{request:?}").contains("fixture-detail"));
+    round_trip(&request);
+    for input in [json!([]), json!(null), json!("fixture-detail")] {
+        wire["params"]["arguments"] = input;
+        let error = serde_json::from_value::<RequestBody>(wire.clone()).unwrap_err();
+        assert!(!error.to_string().contains("fixture-detail"));
+    }
+    let bad = json!({"type":"session_mcp_tool_result","data":{"content":"fixture-detail"}});
+    let error = serde_json::from_value::<ResponseBody>(bad).unwrap_err();
+    assert!(!error.to_string().contains("fixture-detail"));
+    for data in [
+        json!({"content":[{"type":"text","text":"fixture-detail"}]}),
+        json!({"content":[],"isError":true,"structuredContent":{"value":"fixture-detail"}}),
+    ] {
+        let wire = json!({"type":"session_mcp_tool_result","data":data});
+        let reply: ResponseBody = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+        assert!(!format!("{reply:?}").contains("fixture-detail"));
+        round_trip(&reply);
+    }
+}
+
+#[test]
 fn request_catalog_covers_every_method_name_once() {
     let mut names: Vec<_> = all_requests().iter().map(RequestBody::method).collect();
     let total = names.len();
@@ -2110,7 +2141,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 13 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 14 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2136,6 +2167,8 @@ fn golden_json_requests() {
                 acp_binding_id + 8
             } else if matches!(&body, RequestBody::BackgroundJob { .. }) {
                 acp_binding_id + 9
+            } else if matches!(&body, RequestBody::CallSessionMcpTool(_)) {
+                acp_binding_id + 10
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -4122,6 +4155,96 @@ fn turn_outcomes_are_additive_and_downgrade_for_old_clients() {
             .downgraded_for_turn_outcomes()
             .is_none()
     );
+}
+
+#[test]
+fn consent_reads_accept_future_modes_but_requests_do_not() {
+    use fleet_core::plugins::{PluginPatch, PluginSelection};
+    use serde_json::{from_value, json};
+
+    let mut entry = plugin_entry();
+    let grants = ["tools", "ui.session_panel"];
+    entry.inventory.extension =
+        Some(from_value(json!({"id":entry.name,"executable":true,"grants":grants})).unwrap());
+    let mut row = json!({"id":entry.name,"digest":entry.root,"grants":grants,"mode":"future"});
+    let replace = json!({"method":"set_project_plugins","params":{
+        "project":project_id(),"selection":{"extensions":[row]}}});
+    assert!(from_value::<RequestBody>(replace).is_err());
+    for op in ["enable", "set_mode"] {
+        let mut change = row.clone();
+        change["op"] = json!(op);
+        let patch = |value| from_value::<PluginPatch>(json!({"extensions":[value]}));
+        assert!(patch(change.clone()).is_err());
+        change["mode"] = json!("declared");
+        change["restriction"] = json!(true);
+        assert!(patch(change).is_err());
+    }
+    row["restriction"] = json!(true);
+    let mut selection: PluginSelection =
+        from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
+    assert_eq!(selection.extensions[0].mode.as_str(), "unknown");
+    assert!(selection.active_extension(&entry).is_none());
+    selection.extensions[0].mode = fleet_core::plugins::ExtensionMode::Declared;
+    assert!(selection.active_extension(&entry).is_some());
+    round_trip(&RequestBody::SetProjectPlugins {
+        project: project_id(),
+        selection,
+        mcp_servers: None,
+    });
+}
+
+#[test]
+fn consent_wire() {
+    use fleet_core::plugins::{PluginPatch, PluginSelection};
+    use serde_json::{json, to_value};
+
+    let digest = "1".repeat(64);
+    let changes = json!([
+        {"op":"enable","id":"notes","digest":digest,"grants":["tools"],"mode":"tools_only"},
+        {"op":"set_mode","id":"demo","digest":digest,"grants":[],"mode":"declared"},
+        {"op":"disable","id":"todo"}
+    ]);
+    let patch: PluginPatch = serde_json::from_value(json!({"extensions":changes})).unwrap();
+    assert_eq!(to_value(&patch).unwrap()["extensions"], changes);
+    round_trip(&RequestBody::UpdateSessionPlugins {
+        session: session_id(),
+        patch: patch.clone(),
+    });
+    round_trip(&RequestBody::UpdateProjectPlugins {
+        project: project_id(),
+        patch,
+    });
+    let records = json!([{"id":"demo","digest":digest,"grants":[],"mode":"declared"},
+        {"id":"notes","digest":digest,"grants":["tools"],"mode":"tools_only","stale":true}]);
+    let selection: PluginSelection = serde_json::from_value(json!({"extensions":records})).unwrap();
+    assert_eq!(to_value(&selection).unwrap()["extensions"], records);
+    let mut info = session_plugins_info();
+    info.selection = selection.clone();
+    round_trip(&EventBody::SessionPlugins(info.clone()));
+    round_trip(&ResponseBody::SessionPlugins(info));
+    round_trip(&ResponseBody::ProjectPlugins(selection));
+    for old in [
+        to_value(plugin_selection()).unwrap(),
+        to_value(plugin_patch()).unwrap(),
+    ] {
+        assert!(old.get("extensions").is_none());
+    }
+    let old = json!({"id":"notes","executable":true});
+    let member: fleet_core::plugins::PluginExtension = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(to_value(member).unwrap(), old);
+    let mut entry = plugin_entry();
+    entry.inventory.extension = Some(
+        serde_json::from_value(json!({
+            "id":"notes", "executable":true, "grants":[]
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        to_value(&entry).unwrap()["inventory"]["extension"]["grants"],
+        json!([])
+    );
+    round_trip(&ResponseBody::Plugin(entry));
+    assert!(Manifest::current().has_feature("extensions.consent"));
 }
 
 #[test]

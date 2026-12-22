@@ -55,13 +55,97 @@ fn run_mcp_compat() {
     assert_eq!(offline.status.code(), Some(1));
     assert_eq!(offline.stdout, b"");
     assert!(String::from_utf8_lossy(&offline.stderr).contains("unavailable"));
-    for args in [
-        vec!["run", "mcp", "docs"],
-        vec!["run", "mcp", "docs", "get"],
-    ] {
-        assert_eq!(fleet.output(&args).status.code(), Some(2));
+    assert_eq!(fleet.output(&["run", "mcp", "docs"]).status.code(), Some(2));
+    let args = ["run", "mcp", "docs", "get"];
+    assert_eq!(fleet.output(&args).status.code(), Some(1));
+    for input in ["[]", "null", "{fixture-detail"] {
+        let output = fleet.output(&["run", "mcp", "docs", "get", input]);
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("JSON object"));
+        assert!(!error.contains("fixture-detail"));
     }
+    let input = vec![b' '; fleet_harness::managed_mcp::MAX_MANAGED_MCP_LINE + 1];
+    let output = fleet.output_with_stdin(&["run", "mcp", "docs", "get", "-"], &input);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the limit"));
     assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_mcp_call_io() {
+    use fleet_protocol::{ErrorCode, Manifest, ProtoError, RequestBody};
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt as _;
+
+    let request = |arguments: Value| -> RequestBody {
+        serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
+            "server":"docs","tool":"get","arguments":arguments
+        }}))
+        .unwrap()
+    };
+    for (input, status) in [(None, 0), (Some("-"), 1), (Some(r#"{"count":2}"#), 0)] {
+        let mut args = vec!["run", "mcp", "docs", "get"];
+        args.extend(input);
+        let mut data = json!({"content":[{"type":"text","text":"done"}]});
+        if status == 1 {
+            data["isError"] = json!(true);
+            data["structuredContent"] = json!({"count":0});
+        }
+        let arguments = if input.is_some() {
+            json!({"count":2})
+        } else {
+            json!({})
+        };
+        let reply = json!({"ok":{"type":"session_mcp_tool_result","data":data}});
+        let output = run_with_contract_daemon(
+            &args,
+            Manifest::current(),
+            [(request(arguments), reply)],
+            async |mut command| {
+                if input != Some("-") {
+                    return command.output().await.unwrap();
+                }
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(br#"{"count":2}"#)
+                    .await
+                    .unwrap();
+                child.wait_with_output().await.unwrap()
+            },
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            data
+        );
+        assert_eq!(output.stderr, b"");
+    }
+    for (code, expected) in [
+        (ErrorCode::InvalidRequest, "invalid managed MCP payload"),
+        (ErrorCode::Timeout, "timed out"),
+        (ErrorCode::Unavailable, "unavailable"),
+    ] {
+        let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
+        let output = run_scripted_cli(
+            &["run", "mcp", "docs", "get", "--json"],
+            [(request(json!({})), reply)],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected));
+        assert!(!error.contains("fixture-detail"));
+    }
 }
 
 #[test]
@@ -125,6 +209,7 @@ async fn run_mcp_io() {
         for (code, expected) in [
             (ErrorCode::Unauthorized, "refused"),
             (ErrorCode::Timeout, "unavailable"),
+            (ErrorCode::Unavailable, "unavailable"),
         ] {
             let reply = json!({"err":ProtoError::new(code, "fixture-detail")});
             let output =
@@ -4514,7 +4599,7 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
         if let Some(m) = direct
             .as_array()
             .and_then(|a| a.first())
-            .filter(|m| m["status"] == "completed")
+            .filter(|m| m["status"] == "completed" && m["notified"] == true)
         {
             let mid_id = m["child"].as_str().unwrap().to_owned();
             let below = fleet.json(&["session", "delegates", &mid_id]);
@@ -4530,7 +4615,6 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
             start.elapsed() < Duration::from_secs(30),
             "delegations did not settle"
         );
-        std::thread::sleep(Duration::from_millis(200));
     };
 
     let direct = fleet.json(&["session", "delegates", &root]);
@@ -4565,12 +4649,80 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
     assert_eq!(tree, fleet.ok(&["session", "delegates", &root, "--tree"]));
     let nested = fleet.json(&["session", "tree", &root]);
     assert_eq!(nested[0]["child"], mid_id.as_str());
+    assert_eq!(nested[0]["truncated"], false);
+    assert_eq!(nested[0]["count"], 2);
+    assert_eq!(nested[0]["limit"], 2_000);
     assert_eq!(nested[0]["children"][0]["child"], leaf_id.as_str());
     assert_eq!(nested[0]["children"][0]["children"], serde_json::json!([]));
+    assert!(nested[0]["children"][0].get("truncated").is_none());
 
     // A session that never delegated.
     let lonely = fleet.ok(&["session", "delegates", &leaf_id]);
     assert!(lonely.contains("no delegates"), "{lonely}");
+    assert_eq!(
+        fleet.json(&["session", "tree", &leaf_id]),
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn session_tree_json_distinguishes_exact_limit_from_truncation() {
+    use fleet_core::SessionId;
+    use fleet_protocol::{MAX_PAGE, PageRequest, RequestBody, SessionFilter};
+    use serde_json::json;
+
+    let root = SessionId::new();
+    for (total, truncated) in [(2_000, false), (2_001, true)] {
+        let mut page = PageRequest::first(MAX_PAGE);
+        let mut replies = vec![(
+            RequestBody::ListSessions {
+                filter: SessionFilter {
+                    root: Some(root),
+                    include_hidden: true,
+                    ..SessionFilter::default()
+                },
+                page: page.clone(),
+            },
+            json!({"ok": {"type": "sessions", "data": {"items": []}}}),
+        )];
+        for start in (0..total).step_by(MAX_PAGE as usize) {
+            let end = (start + MAX_PAGE).min(total);
+            let items: Vec<_> = (start..end)
+                .map(|_| {
+                    json!({
+                        "child": SessionId::new(), "parent": root, "root": root, "depth": 1,
+                        "generation": 1, "status": "queued", "description": "waiting",
+                        "created_at": 0, "updated_at": 0,
+                    })
+                })
+                .collect();
+            let next = (end < total).then(|| end.to_string());
+            replies.push((
+                RequestBody::ListDelegations { parent: root, page },
+                json!({"ok": {"type": "delegations", "data": {"items": items, "next": next}}}),
+            ));
+            page = PageRequest {
+                limit: MAX_PAGE,
+                after: next,
+            };
+        }
+        let output =
+            run_scripted_cli(&["session", "tree", &root.to_string(), "--json"], replies).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let tree: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(tree.len(), 2_000);
+        for node in tree {
+            assert_eq!(node["truncated"], truncated);
+            assert_eq!(node["count"], 2_000);
+            assert_eq!(node["limit"], 2_000);
+            assert_eq!(node["status"], "queued");
+            assert_eq!(node["children"], json!([]));
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5946,6 +6098,176 @@ fn usage_says_which_projects_and_sessions_select_a_plugin() {
         "{}",
         String::from_utf8_lossy(&unknown.stderr)
     );
+}
+
+#[test]
+fn revoke_consent_after_skill_removal() {
+    let fleet = Fleet::new_as_person();
+    let repo = temp_repo();
+    let path = repo.path().to_str().unwrap();
+    fleet.ok(&["project", "add", path, "--name", "demo"]);
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
+    let scopes = [
+        ("project", "demo"),
+        ("session", session["id"].as_str().unwrap()),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"notes"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("skills/list")).unwrap();
+    std::fs::write(
+        dir.join("skills/list/SKILL.md"),
+        "---\nname: list\ndescription: List notes.\n---\nList notes.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+    std::fs::write(dir.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let plugin = fleet.json(&["plugin", "add", dir.to_str().unwrap()]);
+    let approval = format!("notes:{}:-:declared", plugin["root"].as_str().unwrap());
+    for (scope, id) in scopes {
+        fleet.ok(&[
+            scope,
+            "plugins",
+            id,
+            "--enable",
+            "notes",
+            "--disable-skill",
+            "notes:list",
+            "--enable-extension",
+            &approval,
+        ]);
+    }
+    std::fs::rename(dir.join("skills"), dir.join("retired")).unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    for (scope, id) in scopes {
+        let mixed = fleet.output(&[
+            scope,
+            "plugins",
+            id,
+            "--disable",
+            "notes",
+            "--disable-extension",
+            "notes",
+        ]);
+        assert!(!mixed.status.success());
+        let read = || {
+            let result = fleet.json(&[scope, "plugins", id]);
+            result.get("selection").cloned().unwrap_or(result)
+        };
+        let before = read();
+        assert_eq!(before["extensions"][0]["stale"], true);
+        fleet.ok(&[scope, "plugins", id, "--disable-extension", "notes"]);
+        let after = read();
+        assert!(after.get("extensions").is_none());
+        assert_eq!(after["disabled_skills"], before["disabled_skills"]);
+        assert_eq!(after["enabled"], serde_json::json!(["notes"]));
+    }
+}
+
+#[test]
+fn consent_json() {
+    let fleet = Fleet::new_as_person();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"notes"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fleet-extension.toml"),
+        "api='0.1'\ngrants=['tools']",
+    )
+    .unwrap();
+    std::fs::write(dir.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let path = dir.to_str().unwrap();
+    let plugin = fleet.json(&["plugin", "add", path]);
+    let root = plugin["root"].as_str().unwrap();
+    let review = format!("notes:{root}:tools:declared");
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
+    let id = session["id"].as_str().unwrap();
+    let change = |flag, value: &str| fleet.json(&["session", "plugins", id, flag, value]);
+    let info = change("--enable-extension", &review);
+    assert_eq!(info["session"], id);
+    assert_eq!(
+        info["selection"]["extensions"],
+        serde_json::json!([{
+            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared"
+        }])
+    );
+    assert_eq!(info["selection"]["enabled"], serde_json::json!([]));
+    let text = fleet.ok(&["session", "plugins", id]);
+    assert!(text.contains("inactive"), "{text}");
+    let enabled = change("--enable", "notes");
+    let text = fleet.ok(&["session", "plugins", id]);
+    assert!(
+        text.contains("approved") && !text.contains("inactive"),
+        "{text}"
+    );
+    assert_eq!(
+        enabled["selection"]["extensions"],
+        info["selection"]["extensions"]
+    );
+    let restricted = change(
+        "--extension-mode",
+        &format!("notes:{root}:tools:tools_only"),
+    );
+    assert_eq!(
+        restricted["selection"]["extensions"][0]["mode"],
+        "tools_only"
+    );
+    let bad = format!("notes:{root}:tools:panel_only");
+    assert!(
+        !fleet
+            .output(&["session", "plugins", id, "--extension-mode", &bad])
+            .status
+            .success()
+    );
+    let conflict = fleet.output(&[
+        "session",
+        "plugins",
+        id,
+        "--none",
+        "--disable-extension",
+        "notes",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+    std::fs::write(dir.join("README"), "changed").unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    let stale = fleet.json(&["session", "plugins", id]);
+    assert_eq!(stale["selection"]["extensions"][0]["stale"], true);
+    let disabled = change("--disable-extension", "notes");
+    assert!(disabled["selection"].get("extensions").is_none());
+    assert_eq!(
+        disabled["selection"]["enabled"],
+        serde_json::json!(["notes"])
+    );
+    let repo = temp_repo();
+    fleet.ok(&[
+        "project",
+        "add",
+        repo.path().to_str().unwrap(),
+        "--name",
+        "demo",
+    ]);
+    let member = fleet.json(&["plugin", "skills", "notes"]);
+    let digest = member["root"].as_str().unwrap();
+    let approval = format!("notes:{digest}:tools:declared");
+    let defaults = fleet.json(&[
+        "project",
+        "plugins",
+        "demo",
+        "--enable-extension",
+        &approval,
+    ]);
+    assert_eq!(defaults["extensions"][0]["digest"], digest);
+    assert_eq!(defaults["enabled"], serde_json::json!([]));
 }
 
 #[test]
