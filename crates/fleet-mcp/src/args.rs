@@ -196,19 +196,43 @@ mod tests {
 
     #[test]
     fn project_source_needs_exactly_one_origin() {
+        #[cfg(windows)]
+        let abs_repo = r"C:\repo";
+        #[cfg(not(windows))]
+        let abs_repo = "/repo";
+
         assert!(matches!(
-            project_source(Some("/repo"), None).unwrap(),
+            project_source(Some(abs_repo), None).unwrap(),
             ProjectSource::Local { .. }
         ));
         assert!(matches!(
             project_source(None, Some("https://example.com/r.git")).unwrap(),
             ProjectSource::Remote { .. }
         ));
-        assert!(project_source(Some("/a"), Some("https://x")).is_err());
+        assert!(project_source(Some(abs_repo), Some("https://x")).is_err());
         assert!(project_source(None, None).is_err());
         assert!(project_source(Some("  "), None).is_err());
         let err = project_source(Some("relative/dir"), None).unwrap_err();
         assert!(err.message().contains("absolute"));
+
+        #[cfg(windows)]
+        {
+            assert!(matches!(
+                project_source(Some("C:/repo/sub"), None).unwrap(),
+                ProjectSource::Local { .. }
+            ));
+            for rel in ["/repo", r"\repo", "C:relative"] {
+                let err = project_source(Some(rel), None).unwrap_err();
+                assert!(
+                    err.message().contains("absolute"),
+                    "{rel}: {}",
+                    err.message()
+                );
+            }
+            let att = attachment_paths(&[r"C:\tmp\a.txt".into(), "C:/tmp/b.txt".into()]).unwrap();
+            assert_eq!(att.len(), 2);
+            assert!(attachment_paths(&["/tmp/a.txt".into()]).is_err());
+        }
     }
 
     #[test]
