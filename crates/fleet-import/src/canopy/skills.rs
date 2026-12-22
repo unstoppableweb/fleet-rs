@@ -44,16 +44,24 @@ const MAX_DESCRIPTION: usize = 200;
 const MAX_SKILL_NAME: usize = 64;
 /// Most individual skipped-link warnings emitted per skill scan.
 const MAX_SKIPPED_LINK_WARNINGS: usize = 32;
+/// Most individual unreadable-descriptor warnings emitted per skill scan.
+const MAX_DESCRIPTOR_WARNINGS: usize = 32;
 
 #[derive(Default)]
-struct SkippedLinkWarnings {
+struct WarningCap {
     emitted: usize,
     suppressed: usize,
 }
 
-impl SkippedLinkWarnings {
-    fn warn(&mut self, what: &str, problem: &str, notes: &mut Notes) {
-        if self.emitted < MAX_SKIPPED_LINK_WARNINGS {
+impl WarningCap {
+    fn warn(
+        &mut self,
+        limit: usize,
+        what: &str,
+        problem: impl std::fmt::Display,
+        notes: &mut Notes,
+    ) {
+        if self.emitted < limit {
             self.emitted += 1;
             notes.warn(what, problem);
         } else {
@@ -61,13 +69,34 @@ impl SkippedLinkWarnings {
         }
     }
 
-    fn finish(self, notes: &mut Notes) {
+    fn finish(self, noun: &str, notes: &mut Notes) {
         if self.suppressed > 0 {
-            notes.warn(
-                "skills",
-                format!("... and {} more skipped link(s)", self.suppressed),
-            );
+            notes.warn("skills", format!("... and {} more {noun}", self.suppressed));
         }
+    }
+}
+
+#[derive(Default)]
+struct SkillWarnings {
+    links: WarningCap,
+    descriptors: WarningCap,
+}
+
+impl SkillWarnings {
+    fn warn_link(&mut self, what: &str, problem: &str, notes: &mut Notes) {
+        self.links
+            .warn(MAX_SKIPPED_LINK_WARNINGS, what, problem, notes);
+    }
+
+    fn warn_descriptor(&mut self, what: &str, problem: impl std::fmt::Display, notes: &mut Notes) {
+        self.descriptors
+            .warn(MAX_DESCRIPTOR_WARNINGS, what, problem, notes);
+    }
+
+    fn finish(self, notes: &mut Notes) {
+        self.links.finish("skipped link(s)", notes);
+        self.descriptors
+            .finish("unreadable SKILL.md descriptor(s)", notes);
     }
 }
 
@@ -164,7 +193,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let lock = read_lock(&skills_dir, notes);
     dirs.sort();
     let mut items = Vec::new();
-    let mut link_warnings = SkippedLinkWarnings::default();
+    let mut warnings = SkillWarnings::default();
     for (dir_name, attrs, dir) in dirs {
         if dir_name.starts_with('.') || is_builtin(&dir_name) {
             continue;
@@ -197,16 +226,10 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
                 descriptor_linked,
                 &rel,
                 notes,
-                &mut link_warnings,
+                &mut warnings,
             ));
         } else {
-            items.extend(source_items(
-                &dir_name,
-                &dir,
-                &lock,
-                notes,
-                &mut link_warnings,
-            ));
+            items.extend(source_items(&dir_name, &dir, &lock, notes, &mut warnings));
         }
         if items.len() >= MAX_SKILLS {
             notes.warn(
@@ -217,7 +240,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
             break;
         }
     }
-    link_warnings.finish(notes);
+    warnings.finish(notes);
     items
 }
 
@@ -359,13 +382,13 @@ fn source_items(
     dir: &Path,
     lock: &Lock,
     notes: &mut Notes,
-    link_warnings: &mut SkippedLinkWarnings,
+    warnings: &mut SkillWarnings,
 ) -> Vec<SourceItem> {
     let safe_dir = escape_note_segment(dir_name);
     let source_linked = is_symlink(dir);
     #[cfg(windows)]
     if source_linked {
-        link_warnings.warn(
+        warnings.warn_link(
             &format!("skills/{safe_dir}"),
             "is a symbolic link, which fleet does not follow; skipped",
             notes,
@@ -400,7 +423,7 @@ fn source_items(
                         .get_ref()
                         .is_some_and(|src| src.to_string() == "reparse point")
                 {
-                    link_warnings.warn(
+                    warnings.warn_link(
                         &format!("skills/{safe_dir}"),
                         "is a symbolic link, which fleet does not follow; skipped",
                         notes,
@@ -436,7 +459,7 @@ fn source_items(
             if is_reparse {
                 if is_entry_dir || !name.eq_ignore_ascii_case("source.json") {
                     let safe_name = escape_note_segment(&name);
-                    link_warnings.warn(
+                    warnings.warn_link(
                         &format!("skills/{safe_dir}/{safe_name}"),
                         "is a symbolic link, which fleet does not follow; skipped",
                         notes,
@@ -507,7 +530,7 @@ fn source_items(
                 source_linked || descriptor_linked,
                 &rel,
                 notes,
-                link_warnings,
+                warnings,
             )
         })
         .collect()
@@ -653,7 +676,7 @@ fn skill_item(
     source_linked: bool,
     rel: &str,
     scan_notes: &mut Notes,
-    link_warnings: &mut SkippedLinkWarnings,
+    warnings: &mut SkillWarnings,
 ) -> Option<SourceItem> {
     if !valid_skill_name(name) {
         return None;
@@ -668,9 +691,10 @@ fn skill_item(
             Ok(head) => (head, None),
             Err(err) => {
                 let kind = err.kind();
-                scan_notes.warn(
+                warnings.warn_descriptor(
                     &format!("{rel}/SKILL.md"),
                     format!("could not be read ({kind})"),
+                    scan_notes,
                 );
                 (String::new(), Some(kind))
             }
@@ -686,15 +710,15 @@ fn skill_item(
             )
         })
         .filter(|d| !d.is_empty());
-    let (files, truncated, skipped_links) = if linked {
+    let (files, truncated, nested_link) = if linked {
         (0, false, false)
     } else {
         count_files(dir)
     };
-    if skipped_links {
-        link_warnings.warn(
+    if nested_link {
+        warnings.warn_link(
             rel,
-            "contains a symbolic link, which fleet does not follow; skipped",
+            "contains a symbolic link, which fleet does not follow; unavailable",
             scan_notes,
         );
     }
@@ -731,9 +755,12 @@ fn skill_item(
     }
     let unavailable = if linked {
         Some("The skill is (or sits in) a symbolic link, which fleet does not follow".to_owned())
+    } else if nested_link {
+        Some("The skill contains a symbolic link, which fleet does not follow".to_owned())
     } else {
         descriptor_error.map(|kind| format!("SKILL.md could not be read ({kind})"))
     };
+    let descriptor_unreadable = !linked && !nested_link && descriptor_error.is_some();
     Some(SourceItem {
         id: ImportItemId::new(format!("skill:{}/{name}", source.id)),
         kind: ImportItemKind::Skill,
@@ -749,6 +776,7 @@ fn skill_item(
             skill: name.to_owned(),
             member,
             dir: dir.to_path_buf(),
+            descriptor_unreadable,
         }),
     })
 }
@@ -763,32 +791,40 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Regular files under `dir`, bounded; the flags say the bound was hit and
-/// whether any nested symbolic link was skipped.
+/// whether any non-excluded nested symbolic link was found.
 fn count_files(dir: &Path) -> (usize, bool, bool) {
+    let exclude = &fleet_plugins::ReadDirOptions::default().exclude_names;
     let mut count = 0usize;
     let mut seen = 0usize;
-    let mut skipped_links = false;
+    let mut nested_link = false;
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((current, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| exclude.iter().any(|ex| ex == name))
+            {
+                continue;
+            }
             seen += 1;
             if seen > MAX_COUNTED_ENTRIES {
-                return (count, true, skipped_links);
+                return (count, true, nested_link);
             }
             let child = entry.path();
             #[cfg(windows)]
             if is_symlink(&child) {
-                skipped_links = true;
+                nested_link = true;
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             if kind.is_symlink() {
-                skipped_links = true;
+                nested_link = true;
                 continue;
             }
             if kind.is_file() {
@@ -798,7 +834,7 @@ fn count_files(dir: &Path) -> (usize, bool, bool) {
             }
         }
     }
-    (count, false, skipped_links)
+    (count, false, nested_link)
 }
 
 #[cfg(test)]
@@ -1084,7 +1120,7 @@ mod tests {
         assert!(
             items
                 .iter()
-                .any(|i| i.name == "plain" && i.unavailable.is_none())
+                .any(|i| i.name == "plain" && i.unavailable.is_some())
         );
         assert!(
             items
@@ -1110,7 +1146,7 @@ mod tests {
         );
         assert!(
             warnings.iter().any(|w| {
-                w == "skills/custom%3Aapp/plain: contains a symbolic link, which fleet does not follow; skipped"
+                w == "skills/custom%3Aapp/plain: contains a symbolic link, which fleet does not follow; unavailable"
             }),
             "{warnings:?}"
         );
@@ -1307,6 +1343,133 @@ mod tests {
             warnings.last().map(String::as_str),
             Some("skills: ... and 8 more skipped link(s)")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_nested_links_match_staging_rejection_and_exclusions() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let make_junction = |link: &Path, target: &Path| {
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+                ])
+                .env("FLEET_TEST_LINK", link)
+                .env("FLEET_TEST_TARGET", target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(status.success(), "junction creation failed: {status}");
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let source = root.join("skills").join("custom%3Aapp");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let has_link = source.join("has-link");
+        fs::create_dir_all(&has_link).unwrap();
+        fs::write(has_link.join("SKILL.md"), "body").unwrap();
+        make_junction(&has_link.join("refs-link"), &outside);
+
+        let excluded_link = source.join("excluded-link");
+        fs::create_dir_all(&excluded_link).unwrap();
+        fs::write(excluded_link.join("SKILL.md"), "body").unwrap();
+        make_junction(&excluded_link.join(".git"), &outside);
+        fs::create_dir_all(excluded_link.join("__pycache__")).unwrap();
+        make_junction(&excluded_link.join("__pycache__").join("inner"), &outside);
+
+        let mut notes = Notes::default();
+        let items = scan(&root, &mut notes);
+        let linked_item = items
+            .iter()
+            .find(|i| i.name == "has-link")
+            .expect("has-link is listed");
+        assert!(
+            linked_item
+                .unavailable
+                .as_deref()
+                .is_some_and(|why| why.contains("symbolic link")),
+            "{:?}",
+            linked_item.unavailable
+        );
+        assert!(
+            !linked_item
+                .to_item(fleet_core::import::ImportState::Unavailable, None, None, 0)
+                .selected
+        );
+
+        let excluded_item = items
+            .iter()
+            .find(|i| i.name == "excluded-link")
+            .expect("excluded-link is listed");
+        assert_eq!(excluded_item.unavailable, None);
+        assert!(
+            excluded_item
+                .to_item(fleet_core::import::ImportState::New, None, None, 0)
+                .selected
+        );
+
+        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert!(
+            warnings.iter().any(|w| {
+                w == "skills/custom%3Aapp/has-link: contains a symbolic link, which fleet does not follow; unavailable"
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("excluded-link")),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unreadable_descriptor_warnings_are_capped_with_summary() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let source = root.join("skills").join("custom%3Aapp");
+        let mut locks = Vec::new();
+        for idx in 0..40usize {
+            let dir = source.join(format!("locked-{idx:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            let md = dir.join("SKILL.md");
+            fs::write(&md, "body").unwrap();
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&md)
+                .unwrap();
+            locks.push(lock);
+        }
+
+        let mut notes = Notes::default();
+        let items = scan(&root, &mut notes);
+        assert_eq!(items.len(), 40);
+        assert!(items.iter().all(|item| {
+            item.unavailable
+                .as_deref()
+                .is_some_and(|why| why.contains("SKILL.md could not be read"))
+        }));
+        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert_eq!(warnings.len(), 33, "{warnings:?}");
+        assert_eq!(
+            warnings.last().map(String::as_str),
+            Some("skills: ... and 8 more unreadable SKILL.md descriptor(s)")
+        );
+        drop(locks);
     }
 
     #[test]

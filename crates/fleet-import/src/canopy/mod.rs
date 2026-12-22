@@ -839,7 +839,12 @@ mod win_tests {
         let scan = CanopySource.scan(&root).unwrap();
         let plain_item = scan.items.iter().find(|i| i.name == "plain").unwrap();
         let linked_item = scan.items.iter().find(|i| i.name == "linked").unwrap();
-        assert!(plain_item.unavailable.is_none());
+        assert!(
+            plain_item
+                .unavailable
+                .as_deref()
+                .is_some_and(|why| why.contains("symbolic link"))
+        );
         assert_eq!(
             plain_item
                 .facts

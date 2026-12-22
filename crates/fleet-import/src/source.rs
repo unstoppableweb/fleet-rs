@@ -427,13 +427,19 @@ pub struct WorktreeLabels {
     id_by_path: BTreeMap<WinCiPath, Vec<fleet_core::win_fs::StableFileId>>,
     id_parents: BTreeMap<WinCiPath, usize>,
     non_canonical_ids: usize,
-    by_path: BTreeMap<WinCiPath, WorktreeLabel>,
+    by_path: BTreeMap<WinCiPath, (PathBuf, WorktreeLabel)>,
 }
 
 #[cfg(windows)]
 impl PartialEq for WorktreeLabels {
     fn eq(&self, other: &Self) -> bool {
-        self.by_path == other.by_path
+        self.by_path.len() == other.by_path.len()
+            && self.by_path.iter().all(|(key, (_, label))| {
+                other
+                    .by_path
+                    .get(key)
+                    .is_some_and(|(_, other_label)| label == other_label)
+            })
             && self.by_id.len() == other.by_id.len()
             && self.by_id.iter().all(|(id, (_, label))| {
                 other
@@ -530,7 +536,20 @@ impl WorktreeLabels {
     ) {
         let id = resolve_id(&path);
         let path_key = WinCiPath(path.clone());
-        self.by_path.remove(&path_key);
+        match id {
+            Some(id) => {
+                let remove_fallback = self
+                    .by_path
+                    .get(&path_key)
+                    .is_some_and(|(fallback_path, _)| resolve_id(fallback_path) == Some(id));
+                if remove_fallback {
+                    self.by_path.remove(&path_key);
+                }
+            }
+            None => {
+                self.by_path.remove(&path_key);
+            }
+        }
 
         if let Some(prev_ids) = self.id_by_path.remove(&path_key) {
             let mut keep = Vec::with_capacity(prev_ids.len());
@@ -575,7 +594,7 @@ impl WorktreeLabels {
                 }
             }
             None => {
-                self.by_path.insert(path_key, label);
+                self.by_path.insert(path_key, (path, label));
             }
         }
     }
@@ -591,13 +610,15 @@ impl WorktreeLabels {
         }
         let path_key = WinCiPath(path.to_path_buf());
         if !self.may_match_identity(path, &path_key) {
-            return self.by_path.get(&path_key);
+            return self.by_path.get(&path_key).map(|(_, label)| label);
         }
         if let Some(id) = resolve_id(path) {
             if let Some((_, label)) = self.by_id.get(&id) {
                 return Some(label);
             }
-            if let Some(label) = self.by_path.get(&path_key) {
+            if let Some((fallback_path, label)) = self.by_path.get(&path_key)
+                && resolve_id(fallback_path) == Some(id)
+            {
                 return Some(label);
             }
             if let Some(prev_ids) = self.id_by_path.get(&path_key) {
@@ -611,7 +632,49 @@ impl WorktreeLabels {
             }
             None
         } else {
-            self.by_path.get(&path_key)
+            self.by_path.get(&path_key).map(|(_, label)| label)
+        }
+    }
+
+    #[cfg(windows)]
+    fn merge_with(
+        &mut self,
+        other: Self,
+        mut resolve_id: impl FnMut(&Path) -> Option<fleet_core::win_fs::StableFileId>,
+    ) {
+        for (id, (path, label)) in other.by_id {
+            if self.by_id.contains_key(&id) {
+                continue;
+            }
+            let path_key = WinCiPath(path.clone());
+            let same_fallback = self
+                .by_path
+                .get(&path_key)
+                .is_some_and(|(fallback_path, _)| resolve_id(fallback_path) == Some(id));
+            let label = if same_fallback {
+                self.by_path
+                    .remove(&path_key)
+                    .map_or(label, |(_, existing)| existing)
+            } else {
+                label
+            };
+            self.track_id_path(&path);
+            self.by_id.insert(id, (path, label));
+            let bucket = self.id_by_path.entry(path_key).or_default();
+            if !bucket.contains(&id) {
+                bucket.push(id);
+            }
+        }
+        for (path_key, (fallback_path, label)) in other.by_path {
+            let shadowed_by_id = self.id_by_path.get(&path_key).is_some_and(|ids| {
+                resolve_id(&fallback_path).is_some_and(|resolved| ids.contains(&resolved))
+            });
+            if shadowed_by_id {
+                continue;
+            }
+            self.by_path
+                .entry(path_key)
+                .or_insert((fallback_path, label));
         }
     }
 
@@ -619,25 +682,7 @@ impl WorktreeLabels {
     pub fn merge(&mut self, other: Self) {
         #[cfg(windows)]
         {
-            for (id, (path, label)) in other.by_id {
-                if self.by_id.contains_key(&id) {
-                    continue;
-                }
-                let path_key = WinCiPath(path.clone());
-                let label = self.by_path.remove(&path_key).unwrap_or(label);
-                self.track_id_path(&path);
-                self.by_id.insert(id, (path, label));
-                let bucket = self.id_by_path.entry(path_key).or_default();
-                if !bucket.contains(&id) {
-                    bucket.push(id);
-                }
-            }
-            for (path_key, label) in other.by_path {
-                if self.id_by_path.contains_key(&path_key) {
-                    continue;
-                }
-                self.by_path.entry(path_key).or_insert(label);
-            }
+            self.merge_with(other, local_path_stable_id);
         }
         #[cfg(not(windows))]
         {
@@ -714,6 +759,9 @@ pub struct SkillIntent {
     pub member: String,
     /// The skill's directory in the source.
     pub dir: PathBuf,
+    /// Whether `SKILL.md` failed to read during the scan and may recover without
+    /// changing the source's top-level stamp.
+    pub descriptor_unreadable: bool,
 }
 
 /// One managed MCP server. A fresh scan carries only unfilled slots;
@@ -811,6 +859,7 @@ mod tests {
                 skill: "x".into(),
                 member: "x".into(),
                 dir: PathBuf::from("/s/x"),
+                descriptor_unreadable: false,
             }),
         };
         assert!(item.to_item(ImportState::New, None, None, 0).selected);
@@ -1098,6 +1147,52 @@ mod tests {
         });
         assert_eq!(got_sibling_hit, Some(&l_alpha));
         assert_eq!(sibling_hit_probes, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_merge_keeps_distinct_missing_case_sibling() {
+        let l_missing = WorktreeLabel::fit("missing-upper").unwrap();
+        let l_live = WorktreeLabel::fit("live-lower").unwrap();
+        let missing_upper = PathBuf::from(r"C:\cs\Repo");
+        let live_lower = PathBuf::from(r"C:\cs\repo");
+        let cs_lookup = |p: &Path| (p == Path::new(r"C:\cs\repo")).then_some((1u64, 200u128));
+
+        let mut first = WorktreeLabels::default();
+        first.insert_with(missing_upper.clone(), l_missing.clone(), cs_lookup);
+        let mut second = WorktreeLabels::default();
+        second.insert_with(live_lower.clone(), l_live.clone(), cs_lookup);
+
+        first.merge(second);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first.get_with(&live_lower, cs_lookup), Some(&l_live));
+        assert_eq!(first.get_with(&missing_upper, cs_lookup), Some(&l_missing));
+
+        let mut rev_first = WorktreeLabels::default();
+        rev_first.insert_with(live_lower.clone(), l_live.clone(), cs_lookup);
+        let mut rev_second = WorktreeLabels::default();
+        rev_second.insert_with(missing_upper.clone(), l_missing.clone(), cs_lookup);
+        rev_first.merge(rev_second);
+        assert_eq!(rev_first.len(), 2);
+        assert_eq!(rev_first.get_with(&live_lower, cs_lookup), Some(&l_live));
+        assert_eq!(
+            rev_first.get_with(&missing_upper, cs_lookup),
+            Some(&l_missing)
+        );
+
+        // Same real checkout in a case-insensitive directory still folds with `self` winning.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("Repo");
+        let upper_alias = tmp.path().join("REPO");
+        let mut ci_first = WorktreeLabels::default();
+        ci_first.insert(upper_alias.clone(), l_missing.clone());
+        std::fs::create_dir(&real_dir).unwrap();
+        let mut ci_second = WorktreeLabels::default();
+        ci_second.insert(real_dir.clone(), l_live);
+        ci_first.merge(ci_second);
+        assert_eq!(ci_first.len(), 1);
+        assert_eq!(ci_first.get(&real_dir), Some(&l_missing));
+        assert_eq!(ci_first.get(&upper_alias), Some(&l_missing));
     }
 
     #[cfg(windows)]

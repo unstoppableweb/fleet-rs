@@ -202,9 +202,17 @@ impl ImportService {
         } else {
             Some(self.apply_lock.lock().await)
         };
-        let scan = self.read_source(kind, root, true).await?;
-        let view = self.view(kind).await?;
+        let (mut scan, reused) = self.read_source_checked(kind, root, true).await?;
         let wanted: HashSet<&str> = ids.iter().map(ImportItemId::as_str).collect();
+        if reused
+            && scan.items.iter().any(|item| {
+                wanted.contains(item.id.as_str())
+                    && matches!(&item.intent, Intent::Skill(skill) if skill.descriptor_unreadable)
+            })
+        {
+            scan = self.read_source(kind, root, false).await?;
+        }
+        let view = self.view(kind).await?;
         let wanted_at: HashSet<usize> = scan
             .items
             .iter()
@@ -323,6 +331,17 @@ impl ImportService {
         root: &Path,
         reuse: bool,
     ) -> ServiceResult<Arc<SourceScan>> {
+        self.read_source_checked(kind, root, reuse)
+            .await
+            .map(|(scan, _)| scan)
+    }
+
+    async fn read_source_checked(
+        &self,
+        kind: ImportSourceKind,
+        root: &Path,
+        reuse: bool,
+    ) -> ServiceResult<(Arc<SourceScan>, bool)> {
         require_absolute(root, "import root")?;
         if !fleet_import::is_valid_local_root(root) {
             return Err(ServiceError::invalid(
@@ -334,16 +353,18 @@ impl ImportService {
         })?;
         let root = root.to_owned();
         let kept = reuse.then(|| self.kept_scan(kind, &root)).flatten();
-        let (source_scan, stamp) = {
+        let (source_scan, stamp, reused) = {
             let root = root.clone();
             tokio::task::spawn_blocking(move || {
                 let stamp = source.stamp(&root);
                 if let (Some((kept, was)), Some(now)) = (kept, stamp)
                     && was == now
                 {
-                    return Ok((kept, stamp));
+                    return Ok((kept, stamp, true));
                 }
-                source.scan(&root).map(|scan| (Arc::new(scan), stamp))
+                source
+                    .scan(&root)
+                    .map(|scan| (Arc::new(scan), stamp, false))
             })
             .await
             .map_err(|e| ServiceError::internal(format!("scan task failed: {e}")))?
@@ -371,9 +392,9 @@ impl ImportService {
             let mut combined = (*source_scan).clone();
             combined.items.extend(migrations);
             combined.notes.extend(notes);
-            Ok(Arc::new(combined))
+            Ok((Arc::new(combined), reused))
         } else {
-            Ok(source_scan)
+            Ok((source_scan, reused))
         }
     }
 
@@ -655,6 +676,114 @@ mod tests {
             }),
             "{:?}",
             plan.notes
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[tokio::test]
+    async fn windows_apply_rechecks_cached_unreadable_skill_descriptor() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let paths = Paths::new(base.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = Kernel::open_after_sweep(
+            paths,
+            DaemonConfig {
+                vault_keys: VaultKeys::Ephemeral,
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new(),
+            Supervisor::new(),
+            RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+
+        let canopy_root = base.path().join("canopy-root");
+        let skill_dir = canopy_root
+            .join("skills")
+            .join("custom%3Aapp")
+            .join("recovering");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(canopy_root.join("workspaces")).unwrap();
+        std::fs::write(
+            canopy_root.join("workspaces").join("index.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+        .unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "---\nname: recovered-member\n---\nbody\n").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&skill_md)
+            .unwrap();
+
+        let plan = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy_root)
+            .await
+            .unwrap();
+        let item = plan
+            .items
+            .iter()
+            .find(|item| item.name == "recovering")
+            .expect("unreadable skill is listed");
+        assert_eq!(item.state, ImportState::Unavailable);
+        let skill_id = item.id.clone();
+
+        drop(held);
+
+        let ctx = RequestCtx::internal();
+        let dry = kernel
+            .imports
+            .apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &canopy_root,
+                vec![skill_id.clone()],
+                ImportOptions {
+                    dry_run: true,
+                    attach_worktrees: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(dry.results.len(), 1);
+        assert_eq!(
+            dry.results[0].outcome,
+            ImportOutcome::WouldImport,
+            "{:?}",
+            dry.results[0]
+        );
+
+        let applied = kernel
+            .imports
+            .apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &canopy_root,
+                vec![skill_id],
+                ImportOptions {
+                    dry_run: false,
+                    attach_worktrees: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.results.len(), 1);
+        assert_eq!(
+            applied.results[0].outcome,
+            ImportOutcome::Imported,
+            "{:?}",
+            applied.results[0]
         );
 
         kernel.deps.shutdown.cancel();

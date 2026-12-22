@@ -899,3 +899,49 @@ fn windows_staging_refusal_classifies_ancestor_junction_and_unc_without_reopen()
         "{unc_notes:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_unreadable_wrapper_ledger_emits_warning_while_missing_stays_silent() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("imports").join("canopy");
+
+    let locked_dir = staging.join("canopy-mcp-locked");
+    fs::create_dir_all(&locked_dir).unwrap();
+    let locked_ledger = locked_dir.join("import.json");
+    fs::write(
+        &locked_ledger,
+        r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#,
+    )
+    .unwrap();
+    let _hold = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&locked_ledger)
+        .unwrap();
+
+    fs::create_dir_all(staging.join("canopy-mcp-missing")).unwrap();
+    let invalid_dir = staging.join("canopy-mcp-invalid");
+    fs::create_dir_all(&invalid_dir).unwrap();
+    fs::write(invalid_dir.join("import.json"), "{not json").unwrap();
+
+    let scan = test_scan(Vec::new());
+    let (items, notes) = super::super::mcp_migrations_with_notes(&scan, &staging);
+    assert!(items.is_empty());
+    let warnings: Vec<String> = notes.into_iter().map(|n| n.text).collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("mcp-migrations/canopy-mcp-locked: could not be read")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|w| !w.contains("canopy-mcp-missing") && !w.contains("canopy-mcp-invalid")),
+        "{warnings:?}"
+    );
+}

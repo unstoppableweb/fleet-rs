@@ -835,8 +835,23 @@ pub(super) fn migrations_with_notes(
                 continue;
             }
         }
-        let Some(source_item) = read_wrapper_ledger(&wrapper) else {
-            continue;
+        let source_item = match read_wrapper_ledger(&wrapper) {
+            LedgerRead::Found(item) => item,
+            LedgerRead::MissingOrInvalid => continue,
+            LedgerRead::Symlink => {
+                notes.warn(
+                    &format!("mcp-migrations/{plugin}"),
+                    "is a symbolic link, which fleet does not follow; skipped",
+                );
+                continue;
+            }
+            LedgerRead::Unreadable(kind) => {
+                notes.warn(
+                    &format!("mcp-migrations/{plugin}"),
+                    format!("could not be read ({kind}); skipped"),
+                );
+                continue;
+            }
         };
         items.push(migration_item(
             &plugin,
@@ -860,40 +875,103 @@ fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link_meta(&metadata))
 }
 
-#[cfg(not(windows))]
-fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && !is_link_meta(&metadata))
+enum JsonFileRead {
+    Found(Value),
+    MissingOrInvalid,
+    Symlink,
+    Unreadable(std::io::ErrorKind),
+}
+
+enum LedgerRead {
+    Found(String),
+    MissingOrInvalid,
+    Symlink,
+    Unreadable(std::io::ErrorKind),
+}
+
+fn read_json_file_checked(path: &Path) -> JsonFileRead {
+    #[cfg(windows)]
+    let mut file = match super::files::open_regular_no_follow(path) {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            return JsonFileRead::MissingOrInvalid;
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && err
+                    .get_ref()
+                    .is_some_and(|src| src.to_string() == "reparse point") =>
+        {
+            return JsonFileRead::Symlink;
+        }
+        Err(err) => return JsonFileRead::Unreadable(err.kind()),
+    };
+    #[cfg(not(windows))]
+    let mut file = {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if is_link_meta(&metadata) => return JsonFileRead::Symlink,
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return JsonFileRead::MissingOrInvalid,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return JsonFileRead::MissingOrInvalid;
+            }
+            Err(err) => return JsonFileRead::Unreadable(err.kind()),
+        }
+        match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return JsonFileRead::MissingOrInvalid;
+            }
+            Err(err) => return JsonFileRead::Unreadable(err.kind()),
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => return JsonFileRead::Unreadable(err.kind()),
+    };
+    let limit = super::files::MAX_JSON_BYTES;
+    if !metadata.is_file() || metadata.len() > limit {
+        return JsonFileRead::MissingOrInvalid;
+    }
+    let Ok(capacity) = usize::try_from(metadata.len()) else {
+        return JsonFileRead::MissingOrInvalid;
+    };
+    let mut bytes = Vec::with_capacity(capacity);
+    if let Err(err) = file.by_ref().take(limit + 1).read_to_end(&mut bytes) {
+        return JsonFileRead::Unreadable(err.kind());
+    }
+    if bytes.len() as u64 > limit {
+        return JsonFileRead::MissingOrInvalid;
+    }
+    serde_json::from_slice(&bytes).map_or(JsonFileRead::MissingOrInvalid, JsonFileRead::Found)
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
-    #[cfg(windows)]
-    let mut file = super::files::open_regular_no_follow(path).ok()?;
-    #[cfg(not(windows))]
-    let mut file = {
-        if !is_regular_file(path) {
-            return None;
+    match read_json_file_checked(path) {
+        JsonFileRead::Found(value) => Some(value),
+        JsonFileRead::MissingOrInvalid | JsonFileRead::Symlink | JsonFileRead::Unreadable(_) => {
+            None
         }
-        fs::File::open(path).ok()?
-    };
-    let metadata = file.metadata().ok()?;
-    let limit = super::files::MAX_JSON_BYTES;
-    if !metadata.is_file() || metadata.len() > limit {
-        return None;
     }
-    let capacity = usize::try_from(metadata.len()).ok()?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.by_ref().take(limit + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > limit {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
 }
 
-fn read_wrapper_ledger(wrapper: &Path) -> Option<String> {
-    let value = read_json_file(&wrapper.join("import.json"))?;
-    let ledger: WrapperLedger = serde_json::from_value(value).ok()?;
+fn read_wrapper_ledger(wrapper: &Path) -> LedgerRead {
+    let value = match read_json_file_checked(&wrapper.join("import.json")) {
+        JsonFileRead::Found(value) => value,
+        JsonFileRead::MissingOrInvalid => return LedgerRead::MissingOrInvalid,
+        JsonFileRead::Symlink => return LedgerRead::Symlink,
+        JsonFileRead::Unreadable(kind) => return LedgerRead::Unreadable(kind),
+    };
+    let Ok(ledger) = serde_json::from_value::<WrapperLedger>(value) else {
+        return LedgerRead::MissingOrInvalid;
+    };
     if ledger.version != 1 || ledger.source != "canopy" {
-        return None;
+        return LedgerRead::MissingOrInvalid;
     }
     let mut item_ids: Vec<String> = ledger
         .items
@@ -902,7 +980,11 @@ fn read_wrapper_ledger(wrapper: &Path) -> Option<String> {
         .collect();
     item_ids.sort();
     item_ids.dedup();
-    (item_ids.len() == 1).then(|| item_ids.remove(0))
+    if item_ids.len() == 1 {
+        LedgerRead::Found(item_ids.remove(0))
+    } else {
+        LedgerRead::MissingOrInvalid
+    }
 }
 
 fn valid_mcp_item_id(item: &str) -> bool {
