@@ -303,6 +303,7 @@ pub(crate) struct Gates {
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
+    pub(crate) wake_undo_lost: crate::test_gate::FailOnce,
     #[cfg(feature = "test-support")]
     pub(crate) background_observed: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
@@ -705,6 +706,7 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
@@ -715,7 +717,6 @@ impl SessionHooks for Hooks {
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
-                let _ = wait.wake_undo.as_ref().map(|sender| sender.try_send(()));
                 wait.notify_expiry()
             });
             if let Some((proof, epoch)) = check {

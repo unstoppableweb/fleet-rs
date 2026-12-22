@@ -977,7 +977,6 @@ impl Inner {
             timer: timer.abort_handle(),
             phase: ExpiryPhase::Armed,
             proof: run.owned_wait,
-            wake_undo: None,
         });
     }
 
@@ -1283,13 +1282,13 @@ impl Inner {
         state.idle_wait_grants.retain(|child, (proof, _)| {
             (*child, proof.key.incarnation, proof.key.life) != (session, life.0, Some(life.1))
         });
-        if let Some(run) = state.runs.get_mut(&session)
-            && let Some(wait) = &mut run.background_wait
-            && let Some(proof) = wait.proof
-            && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
-        {
-            wait.wake_undo = None;
-            if !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying) {
+        if let Some(run) = state.runs.get_mut(&session) {
+            run.notify_wake_undo();
+            if let Some(wait) = &run.background_wait
+                && let Some(proof) = wait.proof
+                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
+                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
+            {
                 run.background_wait = None;
             }
         }

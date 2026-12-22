@@ -1694,7 +1694,7 @@ impl Inner {
             });
             let source = retry.as_ref().map(super::state::Continuation::Retry);
             let continuation = match self.claim_continuation(attempt, source).await {
-                Ok(claim) => claim.map(|(wake, ..)| wake),
+                Ok(claim) => claim,
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();

@@ -15,7 +15,7 @@ use super::state::{Continuation, ExpiryPhase};
 use super::{Inner, ResumeAttempt};
 use crate::error::{ServiceError, ServiceResult};
 
-type WakeClaim = (WakeReservation, (Uuid, SessionId, u64));
+const WAKE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// A committed reopen Begin. Cleanup can only clear this exact marker.
 #[derive(Debug)]
@@ -228,9 +228,9 @@ impl Inner {
         &self,
         attempt: ResumeAttempt,
         source: Option<Continuation<'_>>,
-    ) -> ServiceResult<Option<WakeClaim>> {
+    ) -> ServiceResult<Option<WakeReservation>> {
         let child = attempt.key.child;
-        let (proof, end, scope) = {
+        let (proof, end) = {
             let state = self.state.lock();
             let run = state
                 .runs
@@ -238,8 +238,7 @@ impl Inner {
                 .filter(|run| attempt.can_send(run) && run.admits(source))
                 .ok_or_else(stale)?;
             let grant = run.reservation.as_ref().ok_or_else(stale)?;
-            let scope = (run.turn_life, run.rec.root, run.background_epoch);
-            (grant.proof(), run.owned_wait, scope)
+            (grant.proof(), run.owned_wait)
         };
         let Some(end) = end else {
             return Ok(None);
@@ -257,75 +256,112 @@ impl Inner {
             },
             reservation: attempt.reservation,
         };
-        self.write_continuation(Write::ClaimWake { wake, proof })
-            .await?;
-        Ok(Some((wake, scope)))
+        let mut delay = WAKE_RETRY_DELAY;
+        let mut replaying = false;
+        loop {
+            let claim = Write::ClaimWake {
+                wake,
+                proof: proof.clone(),
+            };
+            match self.write_continuation(claim).await {
+                Ok(()) => return Ok(Some(wake)),
+                Err(error @ StoreError::Refused(_)) => return Err(continuation_error(error)),
+                Err(error) => {
+                    let error = continuation_error(error);
+                    if !replaying && error.not_sent {
+                        return Err(error);
+                    }
+                    if proof.live_id_for(child) != Some(attempt.reservation) {
+                        return Err(stale());
+                    }
+                    replaying = true;
+                    self.retry_wake(&mut delay, None).await?;
+                }
+            }
+        }
     }
 
     pub(super) async fn restore_continuation(
         self: &Arc<Self>,
         wake: &WakeReservation,
-        retry: Option<(mpsc::Receiver<()>, oneshot::Sender<()>)>,
+        mut blocked: Option<oneshot::Sender<()>>,
     ) -> ServiceResult<()> {
         let session = wake.receiver;
-        let (mut retry, mut blocked) = retry.unzip();
+        let reserved = InputOwner {
+            reservation: Some(wake.reservation),
+            ..wake.predecessor
+        };
+        let (notify, mut retry) = mpsc::channel(1);
+        {
+            let mut state = self.state.lock();
+            let run = state
+                .runs
+                .get_mut(&session)
+                .filter(|run| run.matches_owner(reserved))
+                .ok_or_else(stale)?;
+            run.wake_undo = Some(notify);
+        }
         let operation = Uuid::now_v7();
-        let mut first = true;
-        let (owner, revision) = loop {
-            let current = self
+        let mut delay = WAKE_RETRY_DELAY;
+        let (owner, revision) = 'probe: loop {
+            if retry.is_closed() || self.closing() {
+                return Err(stale());
+            }
+            let current = match self
                 .deps
                 .store
                 .read(move |conn| owner_snapshot(conn, session))
-                .await?
-                .ok_or_else(stale)?;
+                .await
+            {
+                Ok(Some(current)) => current,
+                Ok(None) => return Err(stale()),
+                Err(_) => {
+                    self.retry_wake(&mut delay, blocked.take()).await?;
+                    continue;
+                }
+            };
             let owner = InputOwner {
                 life: current.key.life,
                 revision: current.key.revision,
-                reservation: Some(wake.reservation),
-                ..wake.predecessor
+                ..reserved
             };
-            if current.key != owner {
-                return Err(stale());
-            }
-            if !first
-                && let Some(retry) = &retry
-                && (retry.is_closed()
-                    || owner.life != wake.predecessor.life
-                    || !owner.life.is_some_and(|life| {
-                        self.sessions.writer_life(session) == Some((owner.incarnation, life))
-                    })
-                    || owner.revision != next_revision(wake.predecessor)?
-                    || current.turn != Some(wake.waiting.stamp)
-                    || current.wait != Some(wake.waiting.wait)
-                    || (current.phase, current.slot_held) != (OwnerPhase::Reserved, true)
-                    || current.reopening
-                    || current.dispatch_attempt.is_some())
+            if current.key != owner
+                || current.turn != Some(wake.waiting.stamp)
+                || current.wait != Some(wake.waiting.wait)
+                || (current.phase, current.slot_held) != (OwnerPhase::Reserved, true)
+                || current.dispatch_attempt.is_some()
             {
                 return Err(stale());
             }
+            if current.reopening {
+                self.retry_wake(&mut delay, blocked.take()).await?;
+                continue;
+            }
             let revision = next_revision(owner)?;
-            if first || current.provider_fence.is_none() {
-                let undo = || Write::UndoWake {
-                    operation,
-                    wake: *wake,
-                    owner,
-                };
-                let mut result = self.write_continuation(undo()).await;
-                if retry.is_some() && result.as_ref().is_err_and(|error| !error.not_sent) {
-                    result = self.write_continuation(undo()).await;
-                }
-                match result {
-                    Ok(()) => break (owner, revision),
-                    Err(error) if retry.is_some() && error.message == "receiver_busy" => {
-                        if std::mem::take(&mut first) {
-                            continue;
-                        }
+            if current.provider_fence.is_none() {
+                loop {
+                    let undo = Write::UndoWake {
+                        operation,
+                        wake: *wake,
+                        owner,
+                    };
+                    match self.write_continuation(undo).await {
+                        Ok(()) => break 'probe (owner, revision),
+                        Err(StoreError::Refused(reason)) => match reason.as_str() {
+                            "receiver_busy"
+                            | "reopen_in_progress"
+                            | "reopen_revision_changed"
+                            | "turn_owner_mismatch" => continue 'probe,
+                            _ => return Err(ServiceError::conflict(reason).not_sent()),
+                        },
+                        Err(_) if retry.is_closed() => return Err(stale()),
+                        Err(_) => self.retry_wake(&mut delay, blocked.take()).await?,
                     }
-                    Err(error) => return Err(error),
                 }
             }
-            let retry = retry.as_mut().ok_or_else(stale)?;
-            let _ = blocked.take().map(|blocked| blocked.send(()));
+            if let Some(blocked) = blocked.take() {
+                let _ = blocked.send(());
+            }
             #[cfg(all(test, feature = "test-support"))]
             self.gates.wake_blocked.pause_bounded(session).await;
             let notice = retry.recv();
@@ -351,6 +387,7 @@ impl Inner {
             && let Some(end) = run.owned_wait.as_mut()
             && end.key == wake.predecessor
         {
+            run.wake_undo = None;
             let previous = *end;
             end.key = InputOwner {
                 reservation: wake.predecessor.reservation,
@@ -370,7 +407,6 @@ impl Inner {
                 && (wait.phase == ExpiryPhase::Armed || previous.key.life == end.key.life)
             {
                 wait.proof = Some(*end);
-                wait.wake_undo = None;
                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
                 check = wait.notify_expiry();
                 if let Some(grant) = state.idle_wait_grants.get_mut(&session)
@@ -387,10 +423,33 @@ impl Inner {
         Ok(())
     }
 
-    async fn write_continuation(&self, command: Write) -> ServiceResult<()> {
+    async fn retry_wake(
+        &self,
+        delay: &mut Duration,
+        blocked: Option<oneshot::Sender<()>>,
+    ) -> ServiceResult<()> {
+        if let Some(blocked) = blocked {
+            let _ = blocked.send(());
+        }
+        let wait = *delay;
+        *delay = (wait * 2).min(Duration::from_secs(2));
+        tokio::select! {
+            () = self.deps.shutdown.cancelled() => Err(ServiceError::unavailable("the delegation broker is closing")),
+            () = tokio::time::sleep(wait) => Ok(()),
+        }
+    }
+
+    async fn write_continuation(&self, command: Write) -> fleet_store::Result<()> {
         #[cfg(test)]
         if let Write::UndoWake { wake, .. } = &command {
             self.gates.before_wake_undo.pause(wake.receiver).await;
+            if self.gates.wake_undo_lost.take(wake.receiver) {
+                self.deps
+                    .store
+                    .write(WriteCmd::BrokerDelivery(Box::new(command)))
+                    .await?;
+                return Err(StoreError::Closed);
+            }
         }
         #[cfg(all(test, feature = "test-support"))]
         if let Write::UndoWake { wake, .. } = &command
@@ -400,14 +459,13 @@ impl Inner {
                 .wake_undo_reply
                 .pause_bounded(wake.receiver)
                 .await;
-            return Err(continuation_error(StoreError::Closed));
+            return Err(StoreError::Closed);
         }
         self.deps
             .store
             .write(WriteCmd::BrokerDelivery(Box::new(command)))
             .await
             .map(|_| ())
-            .map_err(continuation_error)
     }
 }
 

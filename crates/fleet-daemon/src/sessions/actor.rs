@@ -2431,7 +2431,7 @@ impl Actor {
                     let _ = reply.send(Err(CallError::Gone));
                 }
                 Command::StartTurn(c) => {
-                    let error = if c.scheduled {
+                    let error = if c.dequeued.is_some() {
                         self.live.undispatched_start_error(true).into()
                     } else {
                         CallError::Gone

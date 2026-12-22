@@ -10768,6 +10768,63 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 }
 
 #[tokio::test]
+async fn cutover_person_send_across_mailbox_close_keeps_one_reservation() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        let (closing, queued) = sessions.start_mailbox_gates();
+        let (at_close, close) = closing.arm(receiver);
+        let (enqueued, _release) = queued.arm(receiver);
+        let (claimed, proceed) = rig.inner().gates.person_wake_claimed.arm(receiver);
+        let text = "message across park";
+        let mut send = retry_person_send_input(&rig, receiver, text);
+        claimed.await.unwrap();
+        let before = retry_owner(&rig, receiver).await;
+        assert!(before.slot_held);
+        let (dispatching, dispatch) = sessions.dispatch_pause().arm(receiver);
+        let (parked, ()) = tokio::join!(sessions.park(receiver), async {
+            at_close.await.unwrap();
+            proceed.send(()).unwrap();
+            enqueued.await.unwrap();
+            close.send(()).unwrap();
+        });
+        parked.unwrap();
+        tokio::select! {
+            result = &mut send => panic!("send ended before dispatch: {result:?}"),
+            ready = dispatching => ready.unwrap(),
+        }
+        let after = retry_owner(&rig, receiver).await;
+        assert_eq!(after.key.reservation, before.key.reservation);
+        assert_ne!(after.key.life, before.key.life);
+        dispatch.send(()).unwrap();
+        let ResponseBody::TurnStarted { turn } = send.await.unwrap().unwrap() else {
+            panic!("expected a started turn");
+        };
+        assert_eq!(after.turn.unwrap().turn, turn);
+        rig.turn_ended(receiver, turn).await;
+        let replay = retry_person_send_input(&rig, receiver, text)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(replay, ResponseBody::TurnStarted { turn: same } if same == turn));
+        assert_eq!(
+            rig.user_texts(receiver)
+                .await
+                .iter()
+                .filter(|item| *item == text)
+                .count(),
+            1
+        );
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
     use super::state::{Continuation, ResumeAttempt};
     use fleet_core::Change::{Keep, Set};
@@ -10794,7 +10851,7 @@ async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
             state.trees.get_mut(&root).unwrap().running += 1;
             attempt
         };
-        let (wake, _) = inner
+        let wake = inner
             .claim_continuation(attempt, Some(Continuation::Person))
             .await
             .unwrap()
@@ -11407,6 +11464,119 @@ async fn cutover_send_reject_leaves_the_fifo_empty_but_default_queues() {
 }
 
 #[tokio::test]
+async fn cutover_ordinary_wait_restores_person_wake_after_native_end() {
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy, SessionStateKind};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let before = retry_owner(&rig, receiver).await;
+        assert!(inner.state.lock().runs[&receiver].background_wait.is_none());
+        let (claimed, proceed) = inner.gates.person_wake_claimed.arm(receiver);
+        let ctx = RequestCtx::internal();
+        let send = rig.kernel.handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: receiver,
+                input: TurnInput::text("person message"),
+                options: SendOptions {
+                    if_state: Some(vec![SessionStateKind::Idle]),
+                    ..SendOptions::default()
+                },
+                if_busy: SendTurnIfBusy::Reject,
+                source_label: None,
+            },
+        );
+        let (result, native) = tokio::join!(send, async {
+            claimed.await.unwrap();
+            let turn = native_start(&rig, receiver).await;
+            proceed.send(()).unwrap();
+            turn
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::StateMismatch);
+        assert!(error.not_sent);
+        let reserved = retry_owner(&rig, receiver).await;
+        assert!(reserved.slot_held);
+        assert_eq!(reserved.provider_fence, Some(native.as_uuid()));
+        native_end(&rig, receiver, native).await;
+        wait_for("the original wait is available", || async {
+            inner.state.lock().runs[&receiver]
+                .reservation
+                .is_none()
+                .then_some(())
+        })
+        .await;
+        let restored = retry_owner(&rig, receiver).await;
+        assert_eq!(restored.turn, before.turn);
+        assert_eq!(restored.wait, before.wait);
+        assert_eq!(restored.key.reservation, before.key.reservation);
+        assert_eq!(restored.key.revision, before.key.revision + 2);
+        assert!(!restored.slot_held);
+        assert_eq!(
+            inner.state.lock().runs[&receiver].owned_wait.unwrap().key,
+            restored.key
+        );
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_ordinary_wait_reconciles_report_wake_after_native_end() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let child = rig.long_delegate(parent).await;
+        rig.end_person_send_wait(parent).await;
+        let inner = rig.inner();
+        let before = retry_owner(&rig, parent).await;
+        rig.finish(parent, child).await;
+        wait_for("the report is ready", || async {
+            rig.queued(parent).contains(&child).then_some(())
+        })
+        .await;
+        let (sending, proceed) = inner.gates.send.arm(parent);
+        let (blocked, resume) = inner.gates.wake_blocked.arm(parent);
+        let delivery = inner.deliver_now(parent);
+        tokio::pin!(delivery);
+        let native = async {
+            sending.await.unwrap();
+            let turn = native_start(&rig, parent).await;
+            proceed.send(()).unwrap();
+            blocked.await.unwrap();
+            assert!(retry_owner(&rig, parent).await.slot_held);
+            inner.gates.wake_undo_lost.arm(parent);
+            native_end(&rig, parent, turn).await;
+            resume.send(()).unwrap();
+        };
+        tokio::select! {
+            result = &mut delivery => panic!("delivery finished during native turn: {result:?}"),
+            () = native => {}
+        }
+        assert_ne!(delivery.await, Some(Delivery::InFlight));
+        let restored = retry_owner(&rig, parent).await;
+        assert_eq!(restored.turn, before.turn);
+        assert_eq!(restored.wait, before.wait);
+        assert_eq!(restored.key.revision, before.key.revision + 2);
+        assert!(!restored.slot_held);
+        assert!(inner.state.lock().runs[&parent].reservation.is_none());
+        assert_eq!(rig.queued(parent), [child]);
+        assert_eq!(rig.mentions(parent, child).await, 0);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_rejected_wake_keeps_the_wait_turn_across_reopen() {
     use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
@@ -11842,7 +12012,7 @@ async fn commit_test_wait_dispatch(
         )
         .unwrap()
     };
-    let (wake, ..) = inner
+    let wake = inner
         .claim_continuation(attempt, None)
         .await
         .unwrap()
