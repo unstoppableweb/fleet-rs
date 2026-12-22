@@ -280,29 +280,10 @@ impl Inner {
             },
             reservation: attempt.reservation,
         };
-        let mut delay = WAKE_RETRY_DELAY;
-        let mut replaying = false;
-        loop {
-            let claim = Write::ClaimWake {
-                wake,
-                proof: proof.clone(),
-            };
-            match self.write_continuation(claim).await {
-                Ok(()) => return Ok(Some(wake)),
-                Err(error @ StoreError::Refused(_)) => return Err(continuation_error(error)),
-                Err(error) => {
-                    let error = continuation_error(error);
-                    if !replaying && error.not_sent {
-                        return Err(error);
-                    }
-                    if proof.live_id_for(child) != Some(attempt.reservation) {
-                        return Err(stale());
-                    }
-                    replaying = true;
-                    self.retry_wake(&mut delay, None).await?;
-                }
-            }
-        }
+        self.write_continuation(Write::ClaimWake { wake, proof })
+            .await
+            .map_err(continuation_error)?;
+        Ok(Some(wake))
     }
 
     pub(super) async fn restore_continuation(
@@ -316,6 +297,11 @@ impl Inner {
             ..wake.predecessor
         };
         let (notify, mut retry) = mpsc::channel(1);
+        let _guard = RestoreGuard {
+            inner: self,
+            session,
+            notify: notify.downgrade(),
+        };
         {
             let mut state = self.state.lock();
             let run = state
@@ -508,6 +494,32 @@ impl Inner {
             .write(WriteCmd::BrokerDelivery(Box::new(command)))
             .await
             .map(|_| ())
+    }
+}
+
+struct RestoreGuard<'a> {
+    inner: &'a Arc<Inner>,
+    session: SessionId,
+    notify: mpsc::WeakSender<()>,
+}
+
+impl Drop for RestoreGuard<'_> {
+    fn drop(&mut self) {
+        let Some(notify) = self.notify.upgrade() else {
+            return;
+        };
+        let mut state = self.inner.state.lock();
+        if let Some(run) = state.runs.get_mut(&self.session)
+            && let Some(undo) = run
+                .wake_undo
+                .take_if(|undo| undo.notify.same_channel(&notify))
+            && let Some(outcome) = undo.settlement
+        {
+            run.settlement_pending = false;
+            let proof = run.owned_wait;
+            self.inner
+                .begin_durable_settlement_with(&mut state, self.session, *outcome, proof);
+        }
     }
 }
 

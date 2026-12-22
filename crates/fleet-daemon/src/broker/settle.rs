@@ -821,7 +821,6 @@ impl Inner {
                     root,
                     Job::Resume(Box::new(ResumeJob {
                         retry: Some(retry),
-                        retry_deadline: None,
                         child,
                         from,
                         text: RETRY_TEXT.into(),
@@ -1552,6 +1551,7 @@ impl Inner {
             && proof.is_some()
             && proof == run.owned_wait
             && let Some(undo) = &mut run.wake_undo
+            && !undo.notify.is_closed()
         {
             run.settling = true;
             run.settlement_pending = true;

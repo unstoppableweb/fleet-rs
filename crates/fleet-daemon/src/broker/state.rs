@@ -208,7 +208,6 @@ pub(crate) struct RestartContinuation {
 
 pub(crate) struct ResumeJob {
     pub(super) retry: Option<RetryWait>,
-    pub(super) retry_deadline: Option<tokio::time::Instant>,
     pub(crate) restart: Option<RestartContinuation>,
     pub(crate) child: SessionId,
     /// Who sent it (the follow-up's author).
@@ -1816,7 +1815,6 @@ impl State {
             }
             *job = Job::Resume(Box::new(ResumeJob {
                 retry: None,
-                retry_deadline: None,
                 restart: None,
                 child,
                 from,
@@ -1853,7 +1851,6 @@ impl State {
                 root,
                 Job::Resume(Box::new(ResumeJob {
                     retry: None,
-                    retry_deadline: None,
                     child,
                     from,
                     text,
@@ -2639,7 +2636,6 @@ mod tests {
     fn resume(child: SessionId, text: &str) -> Job {
         Job::Resume(Box::new(ResumeJob {
             retry: None,
-            retry_deadline: None,
             restart: None,
             authority: None,
             child,

@@ -468,21 +468,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
-        let mut park_retry_until = None;
-        let park_timeout =
-            || ServiceError::conflict("reopen_timeout").unsent(UnsentCause::OpeningInProgress);
         while attempts < MAX_ATTEMPTS {
-            if let Some(until) = park_retry_until {
-                if request.caller.is_cancelled() || self.is_closing() {
-                    return Err(self.send_cancelled().not_sent());
-                }
-                if Instant::now() >= until {
-                    return Err(park_timeout());
-                }
-                if let Some(fence) = &plan.dispatch_fence {
-                    fence.check().map_err(ServiceError::not_sent)?;
-                }
-            }
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
             }
@@ -584,7 +570,7 @@ impl Env {
                         }
                     };
                     let restart = match &sent {
-                        Err(CallError::Rejected(error)) if plan.scheduled || continuation => {
+                        Err(CallError::Rejected(error)) if plan.scheduled => {
                             Some(classify_scheduled_send(DeliveryEvidence::Error(error)))
                         }
                         Err(CallError::Reopen) | Ok(StartTurnOutcome::Handoff(_)) => {
@@ -592,41 +578,10 @@ impl Env {
                         }
                         _ => None,
                     };
-                    if continuation
-                        && matches!(
-                            restart,
-                            Some(
-                                DeliveryOutcome::ParkBeforeDispatch | DeliveryOutcome::Restartable
-                            )
-                        )
-                        && let Some(fence) = &mut plan.dispatch_fence
-                    {
-                        let until = request
-                            .wait
-                            .response_deadline()
-                            .map_or(settling_deadline, |at| at.min(settling_deadline));
-                        let until = fence.deadline.map_or(until, |at| at.min(until));
-                        Arc::make_mut(fence).deadline = Some(until);
-                        park_retry_until = Some(until);
-                    }
                     if restart == Some(DeliveryOutcome::ParkBeforeDispatch) {
                         #[cfg(test)]
                         self.scheduled_waiting_for_actor.signal(id);
-                        let parked =
-                            Box::pin(self.wait_for_parked_actor(id, &live, request.caller));
-                        if let Some(until) = park_retry_until {
-                            tokio::select! {
-                                () = self.deps.shutdown.cancelled() => return Err(ServiceError::shutting_down()),
-                                () = tokio::time::sleep_until(until) => return Err(park_timeout()),
-                                result = parked => result?,
-                            }
-                        } else {
-                            parked.await?;
-                        }
-                        #[cfg(test)]
-                        if continuation {
-                            self.reopen_gate.pause(id).await;
-                        }
+                        Box::pin(self.wait_for_parked_actor(id, &live, request.caller)).await?;
                         attempts -= 1;
                         continue;
                     }
@@ -743,10 +698,6 @@ impl Env {
                             ServiceError::not_found(format_args!("session {id}")).not_sent()
                         );
                     }
-                    #[cfg(test)]
-                    if continuation {
-                        self.reopen_gate.signal(id);
-                    }
                     if let Some(fence) = &plan.dispatch_fence
                         && fence.retry_cancel.is_some()
                     {
@@ -761,7 +712,7 @@ impl Env {
                     // A scheduled send waits for the start to settle, then
                     // checks its predicate against the state it delivers in.
                     let restart_wait = restart_park.is_some().then_some(settling_deadline);
-                    if let Some(until) = park_retry_until.or(plan.wait_until).or(restart_wait)
+                    if let Some(until) = plan.wait_until.or(restart_wait)
                         && Instant::now() < until
                     {
                         attempts -= 1;

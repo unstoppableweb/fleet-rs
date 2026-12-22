@@ -1411,16 +1411,6 @@ impl Inner {
         parent: SessionId,
         id: ReservationId,
     ) -> Vec<GrantedJob> {
-        self.undo_wake_with_followup_locked(st, parent, id, None)
-    }
-
-    pub(super) fn undo_wake_with_followup_locked(
-        self: &Arc<Self>,
-        st: &mut State,
-        parent: SessionId,
-        id: ReservationId,
-        followup: Option<super::state::ResumeJob>,
-    ) -> Vec<GrantedJob> {
         if !Self::owns_wake(st, parent, id) {
             return Vec::new();
         }
@@ -1440,14 +1430,13 @@ impl Inner {
                 st.waiting.remove(&parent);
             }
         }
-        let run = &st.runs[&parent];
-        if run.rec.phase == DelegationPhase::Idle && !run.settling {
-            if let Some(job) = followup.filter(|_| run.pending_end.is_none()) {
-                st.push_job(root, Job::Resume(Box::new(job)), true);
-            }
-            if let Some((from, text, authority)) = st.take_followup(parent) {
-                st.enqueue_resume(root, parent, from, text, true, authority);
-            }
+        if st
+            .runs
+            .get(&parent)
+            .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
+            && let Some((from, text, authority)) = st.take_followup(parent)
+        {
+            st.enqueue_resume(root, parent, from, text, true, authority);
         }
         self.reconcile_parent_wait_locked(st, parent);
         if st.runs[&parent]
