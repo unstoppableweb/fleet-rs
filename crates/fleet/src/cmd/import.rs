@@ -742,8 +742,12 @@ mod tests {
         let two = [make(&dir_a), make(&dir_b)];
 
         // Case, slash, trailing separator, dot-segment, and verbatim forms match the local install.
-        let lower_slash = PathBuf::from(dir_b.to_string_lossy().to_lowercase().replace('\\', "/"));
-        let upper_trail = PathBuf::from(format!("{}\\", dir_b.to_string_lossy().to_uppercase()));
+        let tmp_plain = fleet_core::win_fs::strip_verbatim(&tmp.path().to_string_lossy());
+        let lower_slash = PathBuf::from(format!("{}/parent/canopyb", tmp_plain.replace('\\', "/")));
+        let upper_trail = PathBuf::from(format!(
+            "{}\\",
+            tmp.path().join("PARENT").join("CANOPYB").to_string_lossy()
+        ));
         let dot_trail = dir_b.join(".");
         let verbatim = PathBuf::from(format!(
             r"\\?\{}",

@@ -3058,8 +3058,21 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_local_drive_path_normalizes_separators_and_rejects_non_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let abs = std::path::absolute(tmp.path()).unwrap();
+        let drive = match abs.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                    letter.to_ascii_uppercase()
+                }
+                other => panic!("unexpected prefix {other:?}"),
+            },
+            other => panic!("unexpected root component {other:?}"),
+        };
+        let drv_upper = char::from(drive);
+        let drv_lower = drv_upper.to_ascii_lowercase();
         let expected = (
-            b'C',
+            drive,
             vec![
                 OsString::from("canopy"),
                 OsString::from("workspaces"),
@@ -3067,22 +3080,22 @@ pub(crate) mod tests {
             ],
         );
         for raw in [
-            r"C:\canopy\workspaces\alpha",
-            r"c:/canopy//workspaces\\alpha/",
-            r"\\?\C:\canopy\\workspaces\alpha",
-            r"\\?\C:\\canopy\workspaces\alpha",
+            format!(r"{drv_upper}:\canopy\workspaces\alpha"),
+            format!(r"{drv_lower}:/canopy//workspaces\\alpha/"),
+            format!(r"\\?\{drv_upper}:\canopy\\workspaces\alpha"),
+            format!(r"\\?\{drv_upper}:\\canopy\workspaces\alpha"),
         ] {
-            assert_eq!(parse_local_drive_path(Path::new(raw)).unwrap(), expected);
+            assert_eq!(parse_local_drive_path(Path::new(&raw)).unwrap(), expected);
         }
         for bad in [
-            r"\\server\share\alpha",
-            r"\\?\UNC\server\share\alpha",
-            r"\\.\C:\canopy",
-            r"\\?\C:\canopy/workspaces",
-            r"\\?\C:\canopy\..\workspaces",
-            r"relative\path",
+            r"\\server\share\alpha".to_owned(),
+            r"\\?\UNC\server\share\alpha".to_owned(),
+            format!(r"\\.\{drv_upper}:\canopy"),
+            format!(r"\\?\{drv_upper}:\canopy/workspaces"),
+            format!(r"\\?\{drv_upper}:\canopy\..\workspaces"),
+            r"relative\path".to_owned(),
         ] {
-            assert!(parse_local_drive_path(Path::new(bad)).is_err(), "{bad}");
+            assert!(parse_local_drive_path(Path::new(&bad)).is_err(), "{bad}");
         }
     }
 

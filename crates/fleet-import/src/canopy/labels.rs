@@ -187,10 +187,101 @@ impl WorkspaceRoots {
 }
 
 #[cfg(windows)]
+const MAX_INCOMPLETE_ROOTS: usize = 256;
+
+#[cfg(windows)]
+fn incomplete_roots()
+-> &'static std::sync::Mutex<std::collections::HashSet<fleet_core::win_fs::StableFileId>> {
+    static ROOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<fleet_core::win_fs::StableFileId>>,
+    > = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(windows)]
+fn set_root_incomplete(ws_handle: &File, incomplete: bool) {
+    let Ok(id) = fleet_core::win_fs::file_identity(ws_handle).and_then(|info| info.stable_id())
+    else {
+        return;
+    };
+    let mut guard = incomplete_roots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if incomplete {
+        if guard.len() >= MAX_INCOMPLETE_ROOTS {
+            guard.clear();
+        }
+        guard.insert(id);
+    } else {
+        guard.remove(&id);
+    }
+}
+
+#[cfg(windows)]
+fn is_root_incomplete(ws_handle: &File) -> Option<bool> {
+    let id = fleet_core::win_fs::file_identity(ws_handle)
+        .and_then(|info| info.stable_id())
+        .ok()?;
+    let guard = incomplete_roots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(guard.contains(&id))
+}
+
+#[cfg(windows)]
+fn is_retryable_open_error(err: &std::io::Error) -> bool {
+    const ERROR_NOT_READY: i32 = 21;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_DRIVE_LOCKED: i32 = 108;
+    const ERROR_BUSY: i32 = 170;
+    matches!(
+        err.raw_os_error(),
+        Some(
+            ERROR_NOT_READY
+                | ERROR_SHARING_VIOLATION
+                | ERROR_LOCK_VIOLATION
+                | ERROR_DRIVE_LOCKED
+                | ERROR_BUSY
+        )
+    ) || matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    )
+}
+
+#[cfg(windows)]
+enum ChildRead<T> {
+    Found(T),
+    Unavailable,
+    Retryable,
+}
+
+#[cfg(windows)]
+enum CheckoutKeyOutcome {
+    Resolved(PathBuf),
+    Skipped,
+    Retryable,
+}
+
+#[cfg(windows)]
+struct WinReadCtx<'a> {
+    root: &'a Path,
+    ws_handle: &'a File,
+    ws_roots: WorkspaceRoots,
+    drive_available: &'a dyn Fn(u8) -> bool,
+    open_external: &'a dyn Fn(&Path) -> std::io::Result<File>,
+    incomplete: bool,
+}
+
+#[cfg(windows)]
 fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels {
-    read_from_workspaces_handle_with(root, ws_handle, |drive| {
-        fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
-    })
+    read_from_workspaces_handle_with(
+        root,
+        ws_handle,
+        |drive| fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok(),
+        super::files::open_dir_no_follow,
+    )
 }
 
 #[cfg(windows)]
@@ -198,12 +289,27 @@ fn read_from_workspaces_handle_with(
     root: &Path,
     ws_handle: &File,
     drive_available: impl Fn(u8) -> bool,
+    open_external: impl Fn(&Path) -> std::io::Result<File>,
 ) -> WorktreeLabels {
-    let Some(index): Option<WorkspaceIndex> = read_versioned_child(ws_handle, "index.json", &[1])
-    else {
-        return WorktreeLabels::default();
+    let index: WorkspaceIndex = match read_versioned_child(ws_handle, "index.json", &[1]) {
+        ChildRead::Found(index) => index,
+        ChildRead::Retryable => {
+            set_root_incomplete(ws_handle, true);
+            return WorktreeLabels::default();
+        }
+        ChildRead::Unavailable => {
+            set_root_incomplete(ws_handle, false);
+            return WorktreeLabels::default();
+        }
     };
-    let ws_roots = WorkspaceRoots::from_handle(root, ws_handle);
+    let mut ctx = WinReadCtx {
+        root,
+        ws_handle,
+        ws_roots: WorkspaceRoots::from_handle(root, ws_handle),
+        drive_available: &drive_available,
+        open_external: &open_external,
+        incomplete: false,
+    };
     let mut out = WorktreeLabels::default();
     for entry in &index.workspaces {
         if !matches!(
@@ -213,39 +319,38 @@ fn read_from_workspaces_handle_with(
         {
             continue;
         }
-        let Ok(entry_handle) = super::files::open_child_dir_no_follow(ws_handle, &entry.id) else {
-            continue;
+        let entry_handle = match super::files::open_child_dir_no_follow(ws_handle, &entry.id) {
+            Ok(dir) => dir,
+            Err(e) => {
+                if is_retryable_open_error(&e) {
+                    ctx.incomplete = true;
+                }
+                continue;
+            }
         };
-        read_workspace_entry_from_handle_with(
-            root,
-            ws_handle,
-            &ws_roots,
-            entry,
-            &entry_handle,
-            &drive_available,
-            &mut out,
-        );
+        read_workspace_entry_from_handle_with(&mut ctx, entry, &entry_handle, &mut out);
     }
+    set_root_incomplete(ws_handle, ctx.incomplete);
     out
 }
 
 #[cfg(windows)]
 fn read_workspace_entry_from_handle_with(
-    root: &Path,
-    ws_handle: &File,
-    ws_roots: &WorkspaceRoots,
+    ctx: &mut WinReadCtx<'_>,
     entry: &super::model::IndexEntry,
     entry_handle: &File,
-    drive_available: &impl Fn(u8) -> bool,
     out: &mut WorktreeLabels,
 ) {
     if !handle_leaf_matches(entry_handle, entry.id.as_ref()) {
         return;
     }
-    let Some(file): Option<WorktreesFile> =
-        read_versioned_child(entry_handle, "worktrees.json", &[1])
-    else {
-        return;
+    let file: WorktreesFile = match read_versioned_child(entry_handle, "worktrees.json", &[1]) {
+        ChildRead::Found(file) => file,
+        ChildRead::Retryable => {
+            ctx.incomplete = true;
+            return;
+        }
+        ChildRead::Unavailable => return,
     };
     let labelled: Vec<(WorktreeRow, WorktreeLabel)> = file
         .worktrees
@@ -259,8 +364,16 @@ fn read_workspace_entry_from_handle_with(
     if labelled.is_empty() {
         return;
     }
-    let repos = repo_ids_from_handle(entry_handle, entry.kind);
-    insert_workspace_checkouts_windows(root, &entry.id, entry_handle, &repos, &labelled, out);
+    let repos = repo_ids_from_handle(entry_handle, entry.kind, &mut ctx.incomplete);
+    insert_workspace_checkouts_windows(
+        ctx.root,
+        &entry.id,
+        entry_handle,
+        &repos,
+        &labelled,
+        &mut ctx.incomplete,
+        out,
+    );
     for (row, label) in labelled {
         for checkout in row
             .creation
@@ -270,37 +383,39 @@ fn read_workspace_entry_from_handle_with(
             .map(Path::new)
             .filter(|p| crate::is_valid_local_root(p))
         {
-            if let Some(key) =
-                recorded_checkout_key_windows(ws_handle, ws_roots, checkout, drive_available)
-            {
-                out.insert(key, label.clone());
+            match recorded_checkout_key_windows(ctx, checkout) {
+                CheckoutKeyOutcome::Resolved(key) => {
+                    out.insert(key, label.clone());
+                }
+                CheckoutKeyOutcome::Retryable => {
+                    ctx.incomplete = true;
+                }
+                CheckoutKeyOutcome::Skipped => {}
             }
         }
     }
 }
 
 #[cfg(windows)]
-fn recorded_checkout_key_windows(
-    ws_handle: &File,
-    ws_roots: &WorkspaceRoots,
-    checkout: &Path,
-    drive_available: &impl Fn(u8) -> bool,
-) -> Option<PathBuf> {
-    if ws_roots.bases.is_empty() {
-        return None;
+fn recorded_checkout_key_windows(ctx: &WinReadCtx<'_>, checkout: &Path) -> CheckoutKeyOutcome {
+    if ctx.ws_roots.bases.is_empty() {
+        return CheckoutKeyOutcome::Skipped;
     }
-    let parsed = ParsedLocalPath::parse(checkout)?;
-    if let Some(rel) = ws_roots
+    let Some(parsed) = ParsedLocalPath::parse(checkout) else {
+        return CheckoutKeyOutcome::Skipped;
+    };
+    if let Some(rel) = ctx
+        .ws_roots
         .bases
         .iter()
         .find_map(|base| parsed.strip_prefix_ci(base))
     {
-        return resolve_under_handle_windows(ws_handle, &ws_roots.fallback, rel);
+        return resolve_under_handle_windows(ctx.ws_handle, &ctx.ws_roots.fallback, rel);
     }
-    if !drive_available(parsed.drive) {
-        return None;
+    if !(ctx.drive_available)(parsed.drive) {
+        return CheckoutKeyOutcome::Skipped;
     }
-    checkout_key_windows(parsed.to_path_buf())
+    checkout_key_windows(parsed.to_path_buf(), ctx.open_external)
 }
 
 #[cfg(windows)]
@@ -308,7 +423,7 @@ fn resolve_under_handle_windows(
     base_handle: &File,
     base_fallback: &Path,
     rel: &[std::ffi::OsString],
-) -> Option<PathBuf> {
+) -> CheckoutKeyOutcome {
     use fleet_core::win_fs::{
         ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_ALL, ensure_handle_on_local_disk,
         handle_final_path, open_child_no_follow,
@@ -327,9 +442,9 @@ fn resolve_under_handle_windows(
             ChildKind::Directory,
         ) {
             Ok(dir) => {
-                ensure_handle_on_local_disk(&dir).ok()?;
-                if !handle_leaf_matches(&dir, segment) {
-                    return None;
+                if ensure_handle_on_local_disk(&dir).is_err() || !handle_leaf_matches(&dir, segment)
+                {
+                    return CheckoutKeyOutcome::Skipped;
                 }
                 current = Some(dir);
             }
@@ -340,13 +455,14 @@ fn resolve_under_handle_windows(
                 for rest in iter {
                     missing.push(rest);
                 }
-                return Some(missing);
+                return CheckoutKeyOutcome::Resolved(missing);
             }
-            Err(_) => return None,
+            Err(e) if is_retryable_open_error(&e) => return CheckoutKeyOutcome::Retryable,
+            Err(_) => return CheckoutKeyOutcome::Skipped,
         }
     }
     let reached = current.as_ref().unwrap_or(base_handle);
-    Some(handle_final_path(reached).unwrap_or_else(|_| {
+    CheckoutKeyOutcome::Resolved(handle_final_path(reached).unwrap_or_else(|_| {
         let mut fallback = base_fallback.to_path_buf();
         for segment in rel {
             fallback.push(segment);
@@ -362,6 +478,7 @@ fn insert_workspace_checkouts_windows(
     entry_handle: &File,
     repos: &[String],
     labelled: &[(WorktreeRow, WorktreeLabel)],
+    incomplete: &mut bool,
     out: &mut WorktreeLabels,
 ) {
     let fallback_entry = || root.join("workspaces").join(entry_id);
@@ -382,7 +499,9 @@ fn insert_workspace_checkouts_windows(
                             .unwrap_or_else(|_| wt_root_base.join(&row.id));
                         out.insert(wt_path.clone(), label.clone());
                         if !repos.is_empty() {
-                            insert_repo_checkouts_windows(&wt_dir, &wt_path, repos, label, out);
+                            insert_repo_checkouts_windows(
+                                &wt_dir, &wt_path, repos, label, incomplete, out,
+                            );
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -391,6 +510,9 @@ fn insert_workspace_checkouts_windows(
                         for repo in repos {
                             out.insert(dir.join("repos").join(repo), label.clone());
                         }
+                    }
+                    Err(e) if is_retryable_open_error(&e) => {
+                        *incomplete = true;
                     }
                     Err(_) => {}
                 }
@@ -408,6 +530,9 @@ fn insert_workspace_checkouts_windows(
                 }
             }
         }
+        Err(e) if is_retryable_open_error(&e) => {
+            *incomplete = true;
+        }
         Err(_) => {}
     }
 }
@@ -418,6 +543,7 @@ fn insert_repo_checkouts_windows(
     wt_path: &Path,
     repos: &[String],
     label: &WorktreeLabel,
+    incomplete: &mut bool,
     out: &mut WorktreeLabels,
 ) {
     match super::files::open_child_dir_no_follow(wt_dir, "repos") {
@@ -440,6 +566,9 @@ fn insert_repo_checkouts_windows(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         out.insert(repos_base.join(repo), label.clone());
                     }
+                    Err(e) if is_retryable_open_error(&e) => {
+                        *incomplete = true;
+                    }
                     Err(_) => {}
                 }
             }
@@ -448,6 +577,9 @@ fn insert_repo_checkouts_windows(
             for repo in repos {
                 out.insert(wt_path.join("repos").join(repo), label.clone());
             }
+        }
+        Err(e) if is_retryable_open_error(&e) => {
+            *incomplete = true;
         }
         Err(_) => {}
     }
@@ -458,50 +590,83 @@ fn read_versioned_child<T: DeserializeOwned>(
     dir: &File,
     name: &str,
     supported: &[u64],
-) -> Option<T> {
-    let mut file = super::files::open_child_file_no_follow(dir, name).ok()?;
-    let meta = file.metadata().ok()?;
+) -> ChildRead<T> {
+    let mut file = match super::files::open_child_file_no_follow(dir, name) {
+        Ok(file) => file,
+        Err(e) if is_retryable_open_error(&e) => return ChildRead::Retryable,
+        Err(_) => return ChildRead::Unavailable,
+    };
+    let Ok(meta) = file.metadata() else {
+        return ChildRead::Unavailable;
+    };
     if !meta.is_file() || meta.len() > super::files::MAX_JSON_BYTES {
-        return None;
+        return ChildRead::Unavailable;
     }
     let mut text = String::new();
-    file.by_ref()
+    if let Err(e) = file
+        .by_ref()
         .take(super::files::MAX_JSON_BYTES)
         .read_to_string(&mut text)
-        .ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let version = value.get("version").and_then(Value::as_u64)?;
-    if !supported.contains(&version) {
-        return None;
+    {
+        return if is_retryable_open_error(&e) {
+            ChildRead::Retryable
+        } else {
+            ChildRead::Unavailable
+        };
     }
-    serde_json::from_value(value).ok()
+    let Ok(value): Result<Value, _> = serde_json::from_str(&text) else {
+        return ChildRead::Unavailable;
+    };
+    let Some(version) = value.get("version").and_then(Value::as_u64) else {
+        return ChildRead::Unavailable;
+    };
+    if !supported.contains(&version) {
+        return ChildRead::Unavailable;
+    }
+    serde_json::from_value(value).map_or(ChildRead::Unavailable, ChildRead::Found)
 }
 
 #[cfg(windows)]
-fn repo_ids_from_handle(entry_handle: &File, kind: WorkspaceKind) -> Vec<String> {
+fn repo_ids_from_handle(
+    entry_handle: &File,
+    kind: WorkspaceKind,
+    incomplete: &mut bool,
+) -> Vec<String> {
     if kind != WorkspaceKind::MultiRepo {
         return Vec::new();
     }
     match read_versioned_child::<WorkspaceConfig>(entry_handle, "workspace.json", &[1]) {
-        Some(config) => config
+        ChildRead::Found(config) => config
             .repos
             .into_iter()
             .map(|repo| repo.id)
             .filter(|id| is_safe_segment(id))
             .collect(),
-        None => Vec::new(),
+        ChildRead::Retryable => {
+            *incomplete = true;
+            Vec::new()
+        }
+        ChildRead::Unavailable => Vec::new(),
     }
 }
 
 #[cfg(windows)]
-fn checkout_key_windows(checkout: PathBuf) -> Option<PathBuf> {
+fn checkout_key_windows(
+    checkout: PathBuf,
+    open_external: &dyn Fn(&Path) -> std::io::Result<File>,
+) -> CheckoutKeyOutcome {
     if !crate::is_valid_local_root(&checkout) {
-        return None;
+        return CheckoutKeyOutcome::Skipped;
     }
-    match super::files::open_dir_no_follow(&checkout) {
-        Ok(dir) => Some(fleet_core::win_fs::handle_final_path(&dir).unwrap_or(checkout)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(checkout),
-        Err(_) => None,
+    match open_external(&checkout) {
+        Ok(dir) => CheckoutKeyOutcome::Resolved(
+            fleet_core::win_fs::handle_final_path(&dir).unwrap_or(checkout),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            CheckoutKeyOutcome::Resolved(checkout)
+        }
+        Err(e) if is_retryable_open_error(&e) => CheckoutKeyOutcome::Retryable,
+        Err(_) => CheckoutKeyOutcome::Skipped,
     }
 }
 
@@ -594,6 +759,10 @@ fn stamp_from_workspaces_handle_with(
         FILE_ATTRIBUTE_REPARSE_POINT, SHARE_ALL, ensure_handle_on_local_disk, open_child_no_follow,
         visit_dir_entries,
     };
+
+    if is_root_incomplete(ws_handle)? {
+        return None;
+    }
 
     let mut names = Vec::new();
     let mut saw_reparse = false;
@@ -808,24 +977,22 @@ mod tests {
         let entry_h = super::super::files::open_child_dir_no_follow(&ws_h, "alpha").unwrap();
         let other = ws.join("other");
         fs::rename(&alpha, &other).unwrap();
-        let ws_roots = WorkspaceRoots::from_handle(&root, &ws_h);
-
         let allow_local = |drive: u8| fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok();
+        let mut ctx = WinReadCtx {
+            root: &root,
+            ws_handle: &ws_h,
+            ws_roots: WorkspaceRoots::from_handle(&root, &ws_h),
+            drive_available: &allow_local,
+            open_external: &super::super::files::open_dir_no_follow,
+            incomplete: false,
+        };
         let mismatch_entry = super::super::model::IndexEntry {
             id: "alpha".to_owned(),
             name: "alpha".to_owned(),
             kind: WorkspaceKind::SingleRepo,
         };
         let mut skipped = WorktreeLabels::default();
-        read_workspace_entry_from_handle_with(
-            &root,
-            &ws_h,
-            &ws_roots,
-            &mismatch_entry,
-            &entry_h,
-            &allow_local,
-            &mut skipped,
-        );
+        read_workspace_entry_from_handle_with(&mut ctx, &mismatch_entry, &entry_h, &mut skipped);
         assert!(skipped.is_empty());
 
         let matched_entry = super::super::model::IndexEntry {
@@ -834,15 +1001,7 @@ mod tests {
             kind: WorkspaceKind::SingleRepo,
         };
         let mut loaded = WorktreeLabels::default();
-        read_workspace_entry_from_handle_with(
-            &root,
-            &ws_h,
-            &ws_roots,
-            &matched_entry,
-            &entry_h,
-            &allow_local,
-            &mut loaded,
-        );
+        read_workspace_entry_from_handle_with(&mut ctx, &matched_entry, &entry_h, &mut loaded);
         assert_eq!(
             loaded
                 .get(&other.join("worktrees/wt1"))
@@ -1037,7 +1196,12 @@ mod tests {
         // While the recorded checkout's drive is unavailable, the label map omits it.
         let drives_before = live_drives.wrapping_add(1);
         let stamp_before = stamp_from_workspaces_handle_with(&ws, &ws_h, drives_before).unwrap();
-        let labels_before = read_from_workspaces_handle_with(&root, &ws_h, |_| false);
+        let labels_before = read_from_workspaces_handle_with(
+            &root,
+            &ws_h,
+            |_| false,
+            super::super::files::open_dir_no_follow,
+        );
         assert_eq!(labels_before.get(&external_ok), None);
 
         // When local drive availability changes without editing any Canopy JSON file,
@@ -1048,13 +1212,81 @@ mod tests {
             stamp_from_workspaces_handle_with(&ws, &ws_h, live_drives),
             Some(stamp_after)
         );
-        let labels_after = read_from_workspaces_handle_with(&root, &ws_h, |drive| {
-            fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
-        });
+        let labels_after = read_from_workspaces_handle_with(
+            &root,
+            &ws_h,
+            |drive| fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok(),
+            super::super::files::open_dir_no_follow,
+        );
         assert_eq!(
             labels_after.get(&external_ok).map(WorktreeLabel::as_str),
             Some("External Label")
         );
+    }
+
+    #[test]
+    fn transient_sharing_error_marks_stamp_incomplete_until_next_clean_read() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let ws = root.join("workspaces");
+        let alpha = ws.join("alpha");
+        let external_ok = tmp.path().join("external-busy-wt");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&external_ok).unwrap();
+
+        let ext_json = serde_json::to_string(&external_ok).unwrap();
+        fs::write(
+            ws.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            alpha.join("worktrees.json"),
+            format!(
+                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"Busy Label","creation":{{"checkouts":[{{"checkoutPath":{ext_json}}}]}}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let initial_stamp = stamp(&root).unwrap();
+        let root_h = super::super::files::open_dir_no_follow(&root).unwrap();
+        let ws_h = super::super::files::open_child_dir_no_follow(&root_h, "workspaces").unwrap();
+
+        // A transient sharing violation omits the checkout and marks the root incomplete
+        // so `stamp` returns `None` without any JSON or drive change.
+        let labels_busy = read_from_workspaces_handle_with(
+            &root,
+            &ws_h,
+            |drive| fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok(),
+            |_| Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)),
+        );
+        assert_eq!(labels_busy.get(&external_ok), None);
+        assert_eq!(stamp(&root), None);
+
+        // Once access returns, the next read loads the checkout and clears the incomplete mark.
+        let labels_ready = read(&root);
+        assert_eq!(
+            labels_ready.get(&external_ok).map(WorktreeLabel::as_str),
+            Some("Busy Label")
+        );
+        assert_eq!(stamp(&root), Some(initial_stamp));
+
+        // Permanent open refusals do not mark the root incomplete.
+        let labels_denied = read_from_workspaces_handle_with(
+            &root,
+            &ws_h,
+            |drive| fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok(),
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "reparse point",
+                ))
+            },
+        );
+        assert_eq!(labels_denied.get(&external_ok), None);
+        assert_eq!(stamp(&root), Some(initial_stamp));
     }
 
     #[test]
