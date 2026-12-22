@@ -5166,7 +5166,20 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged.
+     stop reuse and leave the old row unchanged. On Windows, the sweep detects
+     active or unverifiable checkout holders (resolving local disk roots to
+     their validated `HarddiskVolume` target and walking handle-relative
+     components without following reparse points, matching 128-bit directory
+     file identity), reports each PID, executable image name, and static
+     refusal reason for unverified processes, and returns conflict without
+     terminating processes. Only processes proven to have exited, proven to
+     belong to a different user, or proven to have both executable and working
+     directory outside the checkout clear; any unreadable or unproven process
+     (access denied on process open, unavailable token or start-time identity,
+     cross-logon session, unreadable working directory, denied handle-relative
+     path traversal, or network or directory-mounted volume working directory)
+     is classified as `Unknown` and refuses reuse. An incomplete ancestor walk
+     (for example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
