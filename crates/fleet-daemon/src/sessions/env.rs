@@ -101,6 +101,7 @@ pub(super) struct Env {
     /// session (no deadline): a stop of the session cancels the wait instead
     /// of finding it "starting" for as long as the queue is.
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    tab_reads: Mutex<HashMap<SessionId, Weak<AtomicBool>>>,
     /// The delegation broker's hooks, registered once after construction
     /// (the broker needs the manager, so the manager cannot take it).
     pub(super) hooks: OnceLock<SharedHooks>,
@@ -602,6 +603,21 @@ impl Env {
         attempts.is_empty()
     }
 
+    pub(super) fn tab_closed(&self, id: SessionId, hide: bool) -> Arc<AtomicBool> {
+        let mut tabs = self.tab_reads.lock();
+        if let Some(flag) = tabs.get(&id).and_then(Weak::upgrade)
+            && (!hide || flag.swap(true, Ordering::AcqRel))
+        {
+            return flag;
+        }
+        if tabs.len() == tabs.capacity() {
+            tabs.retain(|_, flag| flag.strong_count() > 0);
+        }
+        let flag = Arc::new(AtomicBool::new(hide));
+        tabs.insert(id, Arc::downgrade(&flag));
+        flag
+    }
+
     pub(super) fn new(
         deps: Deps,
         drivers: DriverRegistry,
@@ -616,6 +632,7 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            tab_reads: Mutex::default(),
             jobs: super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown),
             deps,
             drivers,

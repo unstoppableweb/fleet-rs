@@ -12,10 +12,9 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::{CanopyError, Origin};
-use fleet_core::SessionId;
 use fleet_core::remote::MessagingChannel::{self, Slack};
 use fleet_core::{
-    Timestamp,
+    SessionId, Timestamp, TurnId,
     remote::{
         AdmitRefusal, LeaseEnd, MessagingChange, MintFailure, PairingOutcome, PairingRequest,
         PinRecord, RemoteControl, RemoteDevice, RemoteErrorReason, RemoteKind, RemoteMessaging,
@@ -53,6 +52,9 @@ const RATE: &str = "Slack message rate limit reached. Try again shortly.";
 const REFUSED: &str = "Slack message could not be delivered.";
 type SlackReply = Result<serde_json::Value, &'static str>;
 type SlackThreads = HashMap<String, HashMap<String, fleet_core::SessionId>>;
+type SlackTurns = std::collections::VecDeque<(String, SessionId, TurnId, String)>;
+type Wire = fleet_relay::codec::Value;
+type ReadAccess = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -65,6 +67,7 @@ enum SlackIndex {
 }
 
 struct SlackPending {
+    message: String,
     source: Option<(u64, String)>,
     active: crate::reach::CommitCheck,
     account: String,
@@ -75,6 +78,8 @@ struct SlackPending {
 
 #[derive(Default)]
 struct SlackState {
+    stale: Arc<AtomicBool>,
+    turns: Arc<SlackTurns>,
     threads: SlackThreads,
     recent: std::collections::VecDeque<(String, serde_json::Value)>,
     last: Option<std::time::Instant>,
@@ -83,6 +88,17 @@ struct SlackState {
     #[cfg(feature = "test-support")]
     before_send: Option<(oneshot::Sender<SessionId>, oneshot::Receiver<()>)>,
     pending: Option<Arc<SlackPending>>,
+}
+
+impl SlackState {
+    fn withdraw_status(&mut self) {
+        std::mem::take(&mut self.stale).store(true, Ordering::Release);
+    }
+
+    fn set_threads(&mut self, threads: SlackThreads) {
+        self.withdraw_status();
+        self.threads = threads;
+    }
 }
 
 /// One live host generation. Secret bytes are zeroized and never formatted.
@@ -335,6 +351,13 @@ impl RemoteService {
             Some(SlackIndex::Accounts(map)) => map,
             _ => HashMap::new(),
         };
+        let turns = load::<SlackTurns>(&store, format!("remote.slack-turns/{}", origin.key()))
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("Could not load Slack turns; starting with an empty index");
+                None
+            })
+            .unwrap_or_default();
         let service = Arc::new(Self {
             sessions: OnceLock::new(),
             origin,
@@ -348,6 +371,7 @@ impl RemoteService {
             name: watch::channel(settings.name.clone()).0,
             inner: Mutex::new(Inner {
                 slack: SlackState {
+                    turns: Arc::new(turns),
                     threads,
                     ..SlackState::default()
                 },
@@ -464,6 +488,93 @@ impl RemoteService {
             })
     }
 
+    pub async fn read_slack(
+        &self,
+        source: Option<(u64, String)>,
+        chat: &str,
+        message: &str,
+        open: impl Fn() -> bool + Send + Sync,
+    ) -> Result<(Wire, ReadAccess), &'static str> {
+        const DENY: &str = "This remote channel is not available.";
+        let scope = |inner: &Inner| {
+            if !inner.messaging.active(Slack)
+                || !Self::slack_owner(inner, source.as_ref())
+                || !open()
+            {
+                return Err(SLACK_OFF);
+            }
+            let tree = inner.messaging.channels["slack"]
+                .worktree
+                .ok_or(SLACK_OFF)?;
+            let account = &inner.auth.as_ref().ok_or(SLACK_OFF)?.account;
+            let chats = inner.slack.threads.get(account);
+            let id = chats.and_then(|map| map.get(&format!("{tree}:{chat}")).copied());
+            Ok((account.clone(), tree, id))
+        };
+        let (key, links, stale) = {
+            let inner = self.inner.lock();
+            (
+                scope(&inner)?,
+                inner.slack.turns.clone(),
+                inner.slack.stale.clone(),
+            )
+        };
+        let enabled = move || !stale.load(Ordering::Acquire);
+        let missing = || Wire::object([("state", Wire::from("not_found"))]);
+        let (account, tree, session) = &key;
+        let Some(id) = *session else {
+            return Ok((missing(), Arc::new(enabled)));
+        };
+        let linked = links
+            .iter()
+            .find(|(owner, session, _, key)| owner == account && *session == id && key == message);
+        let Some((_, _, turn, _)) = linked else {
+            return Ok((missing(), Arc::new(enabled)));
+        };
+        let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(DENY)?;
+        let closed = sessions.tab_closed(id);
+        if closed.load(Ordering::Acquire) {
+            return Err(DENY);
+        }
+        let trees = sessions.worktrees();
+        let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
+        let Some(row) = get().await? else {
+            return Ok((missing(), Arc::new(enabled)));
+        };
+        let checkout = trees.verify_checkout(*tree).await.ok_or(DENY)?;
+        if row.hidden || row.parent.is_some() || row.worktree_id != Some(*tree) {
+            return Err(DENY);
+        }
+        let (state, stopped) = sessions.slack_status(&row, *turn).await.map_err(|_| DENY)?;
+        let mut reply = serde_json::json!({"state":state,"worktreeId":tree});
+        if stopped {
+            reply["closed"] = true.into();
+        }
+        let Some(latest) = get().await? else {
+            return Ok((missing(), Arc::new(enabled)));
+        };
+        if latest.hidden
+            || latest.parent.is_some()
+            || latest.worktree_id != Some(*tree)
+            || trees.verify_checkout(*tree).await.as_ref() != Some(&checkout)
+        {
+            return Err(DENY);
+        }
+        let mut current = Err(DENY);
+        trees.with_verified_checkout(*tree, &checkout, &mut || {
+            current = scope(&self.inner.lock());
+        });
+        if current? != key || closed.load(Ordering::Acquire) {
+            return Err(DENY);
+        }
+        let trees = Arc::clone(trees);
+        let tree = *tree;
+        let access = move || {
+            enabled() && !closed.load(Ordering::Acquire) && trees.checkout_current(tree, &checkout)
+        };
+        Ok((reply.into(), Arc::new(access)))
+    }
+
     #[cfg(feature = "test-support")]
     pub fn authority_held(&self) -> bool {
         self.inner.try_lock().is_none()
@@ -541,6 +652,7 @@ impl RemoteService {
                 state.last = Some(now);
                 let (done, result) = watch::channel(None);
                 let pending = Arc::new(SlackPending {
+                    message: message.to_owned(),
                     source,
                     active: Arc::new(active),
                     account,
@@ -666,7 +778,7 @@ impl RemoteService {
             accounts.clone_from(&self.inner.lock().slack.threads);
             accounts.retain(prune);
             self.save("slack", &accounts).await.map_err(|_| REFUSED)?;
-            self.inner.lock().slack.threads.clone_from(&accounts);
+            self.inner.lock().slack.set_threads(accounts.clone());
         }
         let threads = accounts.get(&pending.account);
         let thread = format!("{worktree}:{thread}");
@@ -728,7 +840,7 @@ impl RemoteService {
                 sessions.stop_if_unused(id).await;
                 return Err(SLACK_OFF);
             }
-            self.inner.lock().slack.threads = accounts;
+            self.inner.lock().slack.set_threads(accounts);
             created = true;
             id
         };
@@ -771,7 +883,8 @@ impl RemoteService {
             }
         }
         let send = sessions.send_checked(&ctx, id, input, guard, current);
-        if let Err(error) = send.await {
+        let sent = send.await;
+        if let Err(error) = sent {
             if created && (error.not_sent || !allowed()) {
                 let commit = self.commit.lock().await;
                 let mut rows = self.inner.lock().slack.threads.clone();
@@ -783,7 +896,7 @@ impl RemoteService {
                     if self.save("slack", &rows).await.is_err() {
                         tracing::warn!("Could not save Slack chats after refusal");
                     }
-                    self.inner.lock().slack.threads = rows;
+                    self.inner.lock().slack.set_threads(rows);
                 }
                 drop(commit);
                 sessions.stop_if_unused(id).await;
@@ -795,6 +908,19 @@ impl RemoteService {
             } else {
                 REFUSED
             });
+        }
+        let turn = sent.map_err(|_| REFUSED)?;
+        let _commit = self.commit.lock().await;
+        let links = {
+            let mut inner = self.inner.lock();
+            let links = Arc::make_mut(&mut inner.slack.turns);
+            links.retain(|(_, chat, ..)| !dead.contains(chat));
+            links.push_front((pending.account.clone(), id, turn, pending.message.clone()));
+            links.truncate(256);
+            inner.slack.turns.clone()
+        };
+        if self.save("slack-turns", links.as_ref()).await.is_err() {
+            tracing::warn!("Could not save Slack turns");
         }
         Ok(id)
     }
@@ -899,6 +1025,7 @@ impl RemoteService {
     }
 
     fn cancel_slack(inner: &mut Inner) {
+        inner.slack.withdraw_status();
         if let Some(pending) = &inner.slack.pending {
             pending.cancel.cancel();
         }

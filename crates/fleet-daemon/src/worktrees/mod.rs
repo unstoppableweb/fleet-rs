@@ -710,6 +710,13 @@ impl WorktreeService {
         true
     }
 
+    pub(crate) fn checkout_current(&self, id: WorktreeId, expected: &CheckoutIdentity) -> bool {
+        self.inner
+            .state
+            .try_read()
+            .is_some_and(|state| self.checkout(&state, id).as_ref() == Some(expected))
+    }
+
     fn checkout(&self, state: &Index, id: WorktreeId) -> Option<CheckoutIdentity> {
         let entry = state.get(id)?;
         check_leaseable(entry).ok()?;
