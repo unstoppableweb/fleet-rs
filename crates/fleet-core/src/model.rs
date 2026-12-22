@@ -964,8 +964,12 @@ pub struct Session {
     /// `high`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select: Option<Box<crate::capabilities::SelectChoice>>,
+    /// Stored ACP select choice or native subagent override; absent inherits the harness default.
+    #[serde(
+        flatten,
+        deserialize_with = "crate::capabilities::HarnessSelection::deserialize_flat"
+    )]
+    pub select: Option<Box<crate::capabilities::HarnessSelection>>,
     /// Requested inference speed; absent in older rows means normal.
     #[serde(default)]
     pub speed: crate::SessionSpeed,
@@ -1071,8 +1075,6 @@ pub struct Session {
     /// resolves the new harness's default only for `Some(false)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_sign_in: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disable_native_subagents: Option<bool>,
     /// For a session started by directory (`worktree_id` absent) inside a
     /// fleet-owned checkout: the worktree that checkout belonged to when the
     /// session was admitted. A resume or fork is refused once the checkout

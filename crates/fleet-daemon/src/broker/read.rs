@@ -868,7 +868,6 @@ mod tests {
             labels: fleet_core::session_labels::SessionLabels::default(),
             select: None,
             native_sign_in: None,
-            disable_native_subagents: None,
             last_turn: None,
             interrupted: Some(Box::new(Interruption {
                 at: Timestamp(30),

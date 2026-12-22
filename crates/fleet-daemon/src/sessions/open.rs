@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{EventKind, Notice};
 use fleet_core::model::{
@@ -19,7 +20,7 @@ use fleet_core::{Capabilities, OperationId, Timestamp};
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
-    CloseMode, HarnessDriver, HarnessError, ProcessHook, ResumeMode, SessionSpec,
+    CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook, ResumeMode, SessionSpec,
     StartupEffortCheck,
 };
 use fleet_protocol::event::EventBody;
@@ -692,6 +693,17 @@ async fn open_session_inner(
         process_bindings.bind(pid);
     });
     let check_open = agent_build.open_check();
+    let (select, native_subagents) = match session.select.as_deref() {
+        Some(HarnessSelection::DisableNativeSubagents(true)) => (None, NativeSubagents::Disabled),
+        Some(HarnessSelection::DisableNativeSubagents(false)) => {
+            (None, NativeSubagents::Unrestricted)
+        }
+        Some(HarnessSelection::Acp(choice)) if is_new => (
+            Some(Box::new(choice.clone())),
+            NativeSubagents::HarnessDefault,
+        ),
+        None | Some(HarnessSelection::Acp(_)) => (None, NativeSubagents::HarnessDefault),
+    };
     let mut spec = SessionSpec {
         session: session.id,
         parent: session.parent,
@@ -722,7 +734,8 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
-        select: if is_new { session.select.clone() } else { None },
+        select,
+        native_subagents,
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {
@@ -731,7 +744,6 @@ async fn open_session_inner(
             _ => StartupEffortCheck::None,
         },
         speed: session.speed,
-        disable_native_subagents: session.disable_native_subagents,
         mcp_servers: plugins.mcp_servers,
         managed_mcp: None,
         managed_mcp_env_names: plugins.managed_env_names,
@@ -1864,7 +1876,6 @@ mod origin_tests {
                         endpoint: None,
                         title: None,
                         no_endpoint: true,
-                        disable_native_subagents: None,
                         plugins: None,
                         mcp_servers: None,
                         disabled_skills: Vec::new(),

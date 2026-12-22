@@ -1994,6 +1994,7 @@ pub(crate) struct SessionNew {
     #[arg(
         long,
         value_name = "true|false",
+        conflicts_with = "select",
         help = "Override the Codex or Claude native subagent restriction at launch"
     )]
     pub(crate) disable_native_subagents: Option<bool>,
@@ -2630,19 +2631,10 @@ mod tests {
 
     #[test]
     fn session_new_accepts_explicit_native_subagent_choices() {
-        for choice in [false, true] {
-            let cli = Cli::try_parse_from([
-                "fleet",
-                "session",
-                "new",
-                "--harness",
-                "codex",
-                "--cwd",
-                ".",
-                "--disable-native-subagents",
-                &choice.to_string(),
-            ])
-            .unwrap();
+        let args = "fleet session new --harness codex --cwd . --disable-native-subagents"
+            .split_whitespace();
+        for (choice, value) in [(false, "false"), (true, "true")] {
+            let cli = Cli::try_parse_from(args.clone().chain([value])).unwrap();
             let Command::Session {
                 command: SessionCommand::New(args),
             } = cli.command
@@ -2651,6 +2643,7 @@ mod tests {
             };
             assert_eq!(args.disable_native_subagents, Some(choice));
         }
+        assert!(Cli::try_parse_from(args.chain(["false", "--select", "other=tiny"])).is_err());
     }
 
     #[test]

@@ -217,6 +217,7 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
             "--thinking-display=summarized",
             "--setting-sources=",
             "--strict-mcp-config",
+            "--disallowedTools=Agent,Task",
             "--model=haiku",
             "--permission-mode=acceptEdits",
             &format!("--session-id={session_id}"),

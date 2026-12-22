@@ -96,6 +96,62 @@ pub enum UsageReporting {
     Cumulative,
 }
 
+/// One harness-specific launch choice: ACP select or a native subagent override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum HarnessSelection {
+    #[serde(rename = "select")]
+    Acp(SelectChoice),
+    #[serde(rename = "disable_native_subagents")]
+    DisableNativeSubagents(bool),
+}
+
+impl HarnessSelection {
+    pub fn from_parts(
+        select: Option<SelectChoice>,
+        disable: Option<bool>,
+    ) -> Result<Option<Box<Self>>, &'static str> {
+        match (select, disable) {
+            (Some(_), Some(_)) => Err("select and disable_native_subagents are mutually exclusive"),
+            (Some(choice), None) => Ok(Some(Box::new(Self::Acp(choice)))),
+            (None, Some(value)) => Ok(Some(Box::new(Self::DisableNativeSubagents(value)))),
+            (None, None) => Ok(None),
+        }
+    }
+
+    pub fn deserialize_flat<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Box<Self>>, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default, deserialize_with = "acp")]
+            select: Option<SelectChoice>,
+            #[serde(default, deserialize_with = "native")]
+            disable_native_subagents: Option<bool>,
+        }
+        fn acp<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<SelectChoice>, D::Error> {
+            SelectChoice::deserialize(de)
+                .map(Some)
+                .map_err(|err| D::Error::custom(format!("invalid select: {err}")))
+        }
+        fn native<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+            bool::deserialize(de)
+                .map(Some)
+                .map_err(|err| D::Error::custom(format!("invalid disable_native_subagents: {err}")))
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::from_parts(fields.select, fields.disable_native_subagents).map_err(D::Error::custom)
+    }
+
+    #[must_use]
+    pub fn acp(&self) -> Option<&SelectChoice> {
+        match self {
+            Self::Acp(choice) => Some(choice),
+            Self::DisableNativeSubagents(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectChoice {
     pub id: String,

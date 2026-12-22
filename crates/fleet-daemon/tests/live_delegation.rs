@@ -140,7 +140,6 @@ async fn a_claude_parent_delegates_to_a_codex_child_and_hears_back() {
                 endpoint: None,
                 title: Some("live parent".into()),
                 no_endpoint: false,
-                disable_native_subagents: None,
                 reasoning_effort: None,
                 plugins: None,
                 disabled_skills: Vec::new(),

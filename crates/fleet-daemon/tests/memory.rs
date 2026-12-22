@@ -265,7 +265,6 @@ fn create_req(cwd: &Path, agent: &str) -> CreateSession {
         title: None,
         initial_prompt: None,
         no_endpoint: true,
-        disable_native_subagents: None,
         reasoning_effort: None,
         plugins: Some(Vec::new()),
         disabled_skills: Vec::new(),

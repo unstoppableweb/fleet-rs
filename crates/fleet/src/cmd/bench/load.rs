@@ -61,7 +61,6 @@ pub(super) fn create_req(agent: &str, cwd: &Path) -> CreateSession {
         title: None,
         initial_prompt: None,
         no_endpoint: true,
-        disable_native_subagents: None,
         reasoning_effort: None,
         speed: None,
         plugins: Some(Vec::new()),

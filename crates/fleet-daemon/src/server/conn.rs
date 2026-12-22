@@ -1638,7 +1638,6 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                         endpoint: None,
                         title: None,
                         no_endpoint: true,
-                        disable_native_subagents: None,
                         plugins: None,
                         disabled_skills: vec![],
                         initial_prompt: None,

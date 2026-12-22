@@ -1606,7 +1606,8 @@ mod tests {
             let stale = send(start(old), active);
             assert!(stale.is_none(), "sent on a replacement connection");
             let fresh = send(start(active), active);
-            assert_eq!(fresh, Some(Some(Box::new(choice.clone()))));
+            let expected = fleet_core::capabilities::HarnessSelection::Acp(choice.clone());
+            assert_eq!(fresh, Some(Some(Box::new(expected))));
         }
     }
 

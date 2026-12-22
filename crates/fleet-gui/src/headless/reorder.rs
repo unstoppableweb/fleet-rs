@@ -168,7 +168,6 @@ fn session(
         labels: fleet_core::session_labels::SessionLabels::default(),
         select: None,
         native_sign_in: None,
-        disable_native_subagents: None,
         interrupted: None,
         checkout: None,
         open_questions: 0,

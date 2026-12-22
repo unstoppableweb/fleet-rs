@@ -2326,11 +2326,8 @@ async fn native_subagent_overrides_require_a_supporting_daemon() {
     let mut script = Script::default();
     script.manifest.features.clear();
     let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
-    for form in [
-        CreateSession,
-        CreateSessionWithTurn,
-        CreateSessionWithTurnAndSubscribe,
-    ] {
+    let subscribe = CreateSessionWithTurnAndSubscribe;
+    for form in [CreateSession, CreateSessionWithTurn, subscribe] {
         let request = serde_json::from_value(serde_json::json!({
             "harness": {"kind": "codex"}, "disable_native_subagents": false
         }))

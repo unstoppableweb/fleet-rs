@@ -103,7 +103,6 @@ fn session(project: ProjectId, worktree: WorktreeId, title: &str, state: Session
         labels: fleet_core::session_labels::SessionLabels::default(),
         select: None,
         native_sign_in: None,
-        disable_native_subagents: None,
         id,
         parent: None,
         root: id,

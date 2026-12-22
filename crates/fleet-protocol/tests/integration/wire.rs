@@ -111,6 +111,49 @@ fn session_labels_round_trip_and_default() {
 }
 
 #[test]
+fn legacy_create_choices_decode_in_both_codecs() {
+    for raw in [
+        serde_json::json!({"harness":{"kind":"claude"}}),
+        serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}}),
+    ] {
+        for request in across::<_, request::CreateSession>(&raw) {
+            assert_eq!(serde_json::to_value(request).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
+fn conflicting_or_malformed_harness_choices_are_rejected() {
+    use serde_json::json;
+    for (mut raw, message) in [
+        (
+            json!({"select":{"id":"other","value":"tiny"},"disable_native_subagents":false}),
+            "mutually exclusive",
+        ),
+        (json!({"select":42}), "select"),
+        (
+            json!({"disable_native_subagents":"false"}),
+            "disable_native_subagents",
+        ),
+    ] {
+        let mut row = serde_json::to_value(session()).unwrap();
+        row.as_object_mut()
+            .unwrap()
+            .extend(raw.as_object().unwrap().clone());
+        let error = serde_json::from_value::<fleet_core::model::Session>(row).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        raw["harness"] = json!({"kind":"codex"});
+        for codec in CODECS {
+            let frame = Frame::encode_message(codec, &raw).unwrap();
+            let error = frame
+                .decode_message::<request::CreateSession>()
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+}
+
+#[test]
 fn native_subagent_override_distinguishes_omission_from_false() {
     for choice in [None, Some(false), Some(true)] {
         let mut raw = serde_json::json!({"harness": {"kind": "codex"}});
@@ -118,7 +161,6 @@ fn native_subagent_override_distinguishes_omission_from_false() {
             raw["disable_native_subagents"] = value.into();
         }
         let request: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(request.disable_native_subagents, choice);
         assert_eq!(serde_json::to_value(&request).unwrap(), raw);
         round_trip(&RequestBody::CreateSession(request));
     }
@@ -3230,7 +3272,7 @@ fn old_session_rows_decode_with_tab_defaults() {
     let old: fleet_core::model::Session = serde_json::from_value(value).unwrap();
     assert_eq!(old.tab_order, 0);
     assert!(!old.hidden);
-    assert_eq!(old.disable_native_subagents, None);
+    assert!(old.select.is_none());
 }
 
 #[test]

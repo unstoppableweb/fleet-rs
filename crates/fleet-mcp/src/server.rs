@@ -1857,14 +1857,17 @@ impl FleetMcp {
             (Some(_), None) => None,
         };
         let mut meta = meta(args.idempotency_key)?;
+        let has_select = args.select.is_some();
         let params = CreateSession {
-            disable_native_subagents: args.disable_native_subagents,
-            select: args.select.map(|choice| {
-                Box::new(fleet_core::capabilities::SelectChoice {
-                    id: choice.id,
-                    value: choice.value,
-                })
-            }),
+            select: fleet_core::capabilities::HarnessSelection::from_parts(
+                args.select
+                    .map(|choice| fleet_core::capabilities::SelectChoice {
+                        id: choice.id,
+                        value: choice.value,
+                    }),
+                args.disable_native_subagents,
+            )
+            .map_err(ToolError::invalid)?,
             labels: fleet_core::session_labels::SessionLabels::default(),
             harness: HarnessRef {
                 kind: args
@@ -1890,7 +1893,7 @@ impl FleetMcp {
             initial_prompt: opt_text(args.prompt).map(TurnInput::text),
         };
         let has_prompt = params.initial_prompt.is_some();
-        if has_prompt && params.select.is_some() {
+        if has_prompt && has_select {
             return Err(ToolError::invalid("Use select without a prompt."));
         }
         meta.include_initial_turn = has_prompt;

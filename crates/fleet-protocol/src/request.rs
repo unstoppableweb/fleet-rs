@@ -298,8 +298,12 @@ pub struct CreateSession {
     /// `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
+    /// ACP select choice or native subagent override; absent inherits the harness default.
+    #[serde(
+        flatten,
+        deserialize_with = "fleet_core::capabilities::HarnessSelection::deserialize_flat"
+    )]
+    pub select: Option<Box<fleet_core::capabilities::HarnessSelection>>,
     /// Inference speed; absent = normal. Requires `session.speed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<fleet_core::SessionSpeed>,
@@ -323,8 +327,6 @@ pub struct CreateSession {
     /// the harness's own authentication. Ignored when `endpoint` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_endpoint: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disable_native_subagents: Option<bool>,
     /// Plugins to enable for the session. `None` = the project's default
     /// selection (its enabled plugins *and* its disabled skills); `Some`
     /// replaces the default plugin list (`Some(vec![])` = none) and the

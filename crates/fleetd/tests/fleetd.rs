@@ -897,7 +897,6 @@ async fn startup_releases_orphan_recheck_notices() {
                 endpoint: None,
                 title: None,
                 no_endpoint: true,
-                disable_native_subagents: None,
                 plugins: None,
                 mcp_servers: None,
                 disabled_skills: Vec::new(),

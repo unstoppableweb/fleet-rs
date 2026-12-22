@@ -450,7 +450,6 @@ impl Rig {
                     title: None,
                     initial_prompt: None,
                     no_endpoint: false,
-                    disable_native_subagents: None,
                     plugins: Some(Vec::new()),
                     disabled_skills: Vec::new(),
                 },

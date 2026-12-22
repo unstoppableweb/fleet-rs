@@ -717,7 +717,6 @@ async fn exercise_harness(
                 endpoint: None,
                 title: Some("managed MCP OAuth live test".into()),
                 no_endpoint: false,
-                disable_native_subagents: None,
                 reasoning_effort: None,
                 plugins: Some(Vec::new()),
                 disabled_skills: Vec::new(),

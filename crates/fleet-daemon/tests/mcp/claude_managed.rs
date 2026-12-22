@@ -134,7 +134,6 @@ impl Rig {
                     plugins: Some(vec![]),
                     disabled_skills: vec![],
                     no_endpoint: true,
-                    disable_native_subagents: None,
                     speed: None,
                     worktree: None,
                     model: None,

@@ -414,7 +414,6 @@ fn request(agent: &str, worktree: Option<WorktreeId>, cwd: Option<&Path>) -> Cre
         endpoint: None,
         title: None,
         no_endpoint: false,
-        disable_native_subagents: None,
         reasoning_effort: None,
         plugins: None,
         disabled_skills: Vec::new(),

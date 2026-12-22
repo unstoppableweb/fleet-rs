@@ -1065,7 +1065,11 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         (!args.mcp_server.is_empty()).then(|| args.mcp_server.iter().map(Into::into).collect());
     let mut request = CreateSession {
         harness,
-        select: args.select,
+        select: fleet_core::capabilities::HarnessSelection::from_parts(
+            args.select.map(|choice| *choice),
+            args.disable_native_subagents,
+        )
+        .map_err(anyhow::Error::msg)?,
         labels: fleet_core::session_labels::SessionLabels::default(),
         worktree,
         cwd,
@@ -1075,7 +1079,6 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         permission_mode: args.mode.map(Into::into),
         endpoint,
         no_endpoint: args.no_endpoint,
-        disable_native_subagents: args.disable_native_subagents,
         plugins,
         mcp_servers,
         disabled_skills: args.disable_skill,

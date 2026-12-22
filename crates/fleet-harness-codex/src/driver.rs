@@ -1096,10 +1096,7 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     for (key, value) in &cfg.extra_thread_config {
         config.set(key.clone(), value.clone());
     }
-    if spec
-        .disable_native_subagents
-        .unwrap_or(cfg.disable_native_subagents)
-    {
+    if spec.native_subagents.disabled(cfg.disable_native_subagents) {
         config.set("features.multi_agent", false);
         config.set("features.multi_agent_v2", false);
     }

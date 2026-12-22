@@ -177,7 +177,6 @@ fn fake_session(
         title: None,
         initial_prompt: None,
         no_endpoint: true,
-        disable_native_subagents: None,
         reasoning_effort: None,
         plugins: Some(Vec::new()),
         mcp_servers: Some(Vec::new()),

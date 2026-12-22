@@ -5944,6 +5944,9 @@ copy the choice; handoff to a harness without native subagents clears it.
 Fleet applies the policy only when opening a process or thread, never to a
 running session. `false` leaves native configuration alone. `true` removes
 the native delegation path independently of whether Fleet tools are granted.
+ACP `select` and `disable_native_subagents` are mutually exclusive wire keys.
+The daemon explicitly selects inheritance for an omitted override. A direct
+`SessionSpec::new` launch without that decision disables native subagents.
 Native transcript normalization and wait recovery still handle older sessions.
 
 **Session speed (Codex only).** `Session.speed` is `normal` (default, including

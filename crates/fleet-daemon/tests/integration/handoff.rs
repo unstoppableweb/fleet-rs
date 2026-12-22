@@ -535,7 +535,10 @@ async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &st
     req.reasoning_effort = effort.then(|| "high".into());
     req.initial_prompt = (case != "resume").then(|| TurnInput::text("hello"));
     let value = if case == "learned" { "Tiny" } else { "tiny" };
-    req.select = serde_json::from_value(serde_json::json!({"id":"other","value":value})).unwrap();
+    let choice = serde_json::from_value(serde_json::json!({"id":"other","value":value})).unwrap();
+    req.select = Some(Box::new(fleet_core::capabilities::HarnessSelection::Acp(
+        choice,
+    )));
     let result = sessions.create(&ctx, req).await;
     if let Ok(row) = &result {
         rig.wait(row.id, case, |row| !row.state.is_busy()).await;
@@ -2317,7 +2320,6 @@ fn create_req(cwd: &Path) -> CreateSession {
         endpoint: None,
         title: None,
         no_endpoint: false,
-        disable_native_subagents: None,
         plugins: None,
         disabled_skills: Vec::new(),
         initial_prompt: None,

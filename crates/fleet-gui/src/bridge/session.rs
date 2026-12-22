@@ -334,7 +334,9 @@ impl From<NewSession> for CreateSession {
         Self {
             mcp_servers: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
-            select: new.select.map(|choice| Box::new(choice.1)),
+            select: new
+                .select
+                .map(|choice| Box::new(fleet_core::capabilities::HarnessSelection::Acp(choice.1))),
             harness: new.harness,
             worktree: Some(new.worktree),
             cwd: None,
@@ -345,7 +347,6 @@ impl From<NewSession> for CreateSession {
             endpoint,
             title: None,
             no_endpoint,
-            disable_native_subagents: None,
             plugins: None,
             disabled_skills: Vec::new(),
             initial_prompt: None,

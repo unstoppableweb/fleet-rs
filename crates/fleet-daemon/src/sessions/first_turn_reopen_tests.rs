@@ -71,7 +71,6 @@ impl Rig {
                     endpoint: None,
                     title: None,
                     no_endpoint: true,
-                    disable_native_subagents: None,
                     plugins: None,
                     disabled_skills: Vec::new(),
                     initial_prompt: Some(TurnInput::text(prompt)),

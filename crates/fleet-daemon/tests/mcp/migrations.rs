@@ -206,7 +206,6 @@ impl Rig {
                     title: Some("migration fixture".into()),
                     initial_prompt: None,
                     no_endpoint: false,
-                    disable_native_subagents: None,
                     plugins: Some(vec![plugin.into()]),
                     disabled_skills: vec![SkillRef {
                         plugin: plugin.into(),

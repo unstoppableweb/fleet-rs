@@ -118,7 +118,6 @@ async fn rows_follow_turns_and_hidden_tabs_without_session_events() {
                     endpoint: None,
                     title: None,
                     no_endpoint: false,
-                    disable_native_subagents: None,
                     plugins: None,
                     disabled_skills: Vec::new(),
                     mcp_servers: None,

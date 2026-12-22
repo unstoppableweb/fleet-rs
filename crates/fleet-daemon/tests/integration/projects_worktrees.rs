@@ -1020,7 +1020,6 @@ async fn creation_attribution_uses_daemon_verified_session_caller() -> TestResul
                 title: None,
                 initial_prompt: None,
                 no_endpoint: false,
-                disable_native_subagents: None,
                 plugins: None,
                 disabled_skills: Vec::new(),
             },

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::acp_lifecycle::NativeKey;
+use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
 use fleet_core::event::{Notice, Severity};
 use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
 use fleet_core::order::Place;
@@ -1177,7 +1178,9 @@ impl Env {
                 .unwrap_or_default();
             let req = CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
-                select: None,
+                select: source
+                    .select
+                    .filter(|choice| matches!(**choice, DisableNativeSubagents(_))),
                 harness: source.harness.clone(),
                 worktree: source.worktree_id,
                 cwd: source.worktree_id.is_none().then(|| source.cwd.clone()),
@@ -1188,7 +1191,6 @@ impl Env {
                 permission_mode: Some(mode),
                 endpoint: fresh.then_some(source.endpoint).flatten(),
                 no_endpoint: !fresh || source.endpoint.is_none(),
-                disable_native_subagents: source.disable_native_subagents,
                 title: Some(fork_title(&source.title)),
                 initial_prompt: None,
                 plugins: Some(selection.enabled),

@@ -235,7 +235,6 @@ fn session_in(cwd: &Path) -> CreateSession {
         title: None,
         initial_prompt: None,
         no_endpoint: false,
-        disable_native_subagents: None,
         plugins: None,
         disabled_skills: Vec::new(),
     }

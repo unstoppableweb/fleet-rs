@@ -551,7 +551,6 @@ async fn create_in(rig: &Rig, permission_mode: Option<PermissionMode>) -> Sessio
         endpoint: None,
         title: None,
         no_endpoint: true,
-        disable_native_subagents: None,
         plugins: None,
         disabled_skills: Vec::new(),
         initial_prompt: None,

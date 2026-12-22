@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use compact_str::CompactString;
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::event::{ContentBlock, Provenance, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
@@ -684,7 +685,6 @@ impl Env {
             permission_mode,
             mut endpoint,
             mut no_endpoint,
-            disable_native_subagents,
             title,
             mut labels,
             initial_prompt,
@@ -790,16 +790,18 @@ impl Env {
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
-            if disable_native_subagents.is_some()
-                && !driver
-                    .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
-                    .native_subagents
+            if matches!(
+                select.as_deref(),
+                Some(HarnessSelection::DisableNativeSubagents(_))
+            ) && !driver
+                .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
+                .native_subagents
             {
                 return Err(ServiceError::unsupported(
                     "this harness does not support disable_native_subagents",
                 ));
             }
-            if let Some(choice) = &select
+            if let Some(HarnessSelection::Acp(choice)) = select.as_deref()
                 && (harness.kind != HarnessKind::Acp
                     || !choice.offered_by(&self.deps.endpoints.select_options(
                         driver,
@@ -1130,7 +1132,6 @@ impl Env {
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
             let session = Session {
-                disable_native_subagents,
                 pinned: false,
                 open_questions: 0,
                 focus: false,
@@ -1543,6 +1544,22 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_create_binding_is_byte_stable() {
+        for raw in [
+            r#"{"harness":{"kind":"claude"},"title":"old"}"#,
+            r#"{"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"},"title":"old"}"#,
+        ] {
+            let request = serde_json::from_str(raw).unwrap();
+            assert_eq!(serde_json::to_vec(&request).unwrap(), raw.as_bytes());
+            let bytes = format!(r#"["fleet.create.v2",["person"],"create_session",{raw}]"#);
+            assert_eq!(
+                create_binding(&Caller::Person, "create_session", &request),
+                Some(data_encoding::HEXLOWER.encode(&Sha256::digest(bytes.as_bytes())))
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
