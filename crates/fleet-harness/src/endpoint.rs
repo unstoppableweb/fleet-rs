@@ -327,6 +327,17 @@ pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
 #[cfg(windows)]
 pub const CODEX_HOME_ENV: &str = "CODEX_HOME";
 
+/// Non-essential POSIX allowlist environment variable names that cannot serve
+/// as gateway or account-proxy `env:` references on Windows.
+///
+/// Ordinary launches inherit these variables through `SAFE_ENV_ALLOWLIST`.
+/// When startup rejects a stored or configured entry naming one of them, the
+/// daemon records the name in the shared removal set so child processes do not
+/// inherit the rejected credential value.
+#[cfg(windows)]
+pub const WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES: &[&str] =
+    &["LOGNAME", "LC_ALL", "LC_CTYPE", "TERM", "TZ"];
+
 /// Essential OS, runtime, and Fleet-owned environment variable names that
 /// Windows environment suppression never strips from any harness child.
 #[cfg(windows)]
@@ -338,14 +349,9 @@ pub const WINDOWS_ESSENTIAL_ENV_NAMES: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
-    "LOGNAME",
     "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
     "TMPDIR",
     "SHELL",
-    "TZ",
     "SYSTEMROOT",
     "WINDIR",
     "SYSTEMDRIVE",
@@ -385,7 +391,8 @@ pub fn is_codex_home_env_name(name: &str) -> bool {
 }
 
 /// Whether `name` matches an entry in [`RESERVED_CODEX_ENV_NAMES`] (or, on
-/// Windows, [`WINDOWS_ESSENTIAL_ENV_NAMES`]).
+/// Windows, [`WINDOWS_ESSENTIAL_ENV_NAMES`] or
+/// [`WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES`]).
 ///
 /// On Windows, names compare with ASCII case-insensitive matching consistent
 /// with ordinal environment key lookup.
@@ -395,6 +402,7 @@ pub fn is_reserved_codex_env_name(name: &str) -> bool {
     {
         RESERVED_CODEX_ENV_NAMES
             .iter()
+            .chain(WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES)
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
             || is_essential_windows_env_name(name)
     }
@@ -627,6 +635,16 @@ mod tests {
         assert!(is_codex_home_env_name("codex_home"));
         assert!(!is_essential_windows_env_name("CODEX_HOME"));
         assert!(!is_essential_windows_env_name("codex_home"));
+        for reserved_allowlist in ["LOGNAME", "logname", "LC_ALL", "lc_ctype", "TERM", "tz"] {
+            assert!(
+                is_reserved_codex_env_name(reserved_allowlist),
+                "{reserved_allowlist}"
+            );
+            assert!(
+                !is_essential_windows_env_name(reserved_allowlist),
+                "{reserved_allowlist}"
+            );
+        }
         for essential in [
             "home",
             "user",

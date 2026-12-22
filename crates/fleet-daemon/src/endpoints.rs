@@ -5052,6 +5052,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             let cmds = vec![
                 WriteCmd::UpsertEndpointProfile(p_ord),
                 WriteCmd::UpsertEndpointProfile(make_stored("ch", "codex_home")),
+                WriteCmd::UpsertEndpointProfile(make_stored("logname", "logname")),
                 WriteCmd::UpsertEndpointProfile(make_stored("ess", "windir")),
                 WriteCmd::UpsertEndpointProfile(make_stored("bad", "1BAD_NAME")),
             ];
@@ -5059,6 +5060,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             let err = service.get_for_use(p_ord_id).await.unwrap_err();
             assert_eq!(err.code, fleet_protocol::error::ErrorCode::InvalidRequest);
             assert_membership(label, &service, ord_key, true, false);
+            assert_membership(label, &service, "logname", true, false);
             assert_membership(label, &service, "codex_home", false, codex_compat);
             assert_membership(label, &service, "windir", false, false);
             assert_membership(label, &service, "1BAD_NAME", false, false);
@@ -5493,25 +5495,21 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_rejected_anthropic_env_dropped_across_drivers_while_active_endpoint_wins() {
-        use fleet_harness::endpoint::{
-            GatewayEnvBinding, ResolvedAuth, ResolvedEndpoint, Secret, claude_env,
-        };
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_harness::endpoint::{ResolvedAuth, ResolvedEndpoint, Secret};
         use fleet_harness::{EnvInherit, HarnessDriver as _, SessionSpec};
         use fleet_harness_acp::{
             AcpAgentConfig, AcpDriver, AcpDriverConfig, CLAUDE_ACP_ID, CLAUDE_ACP_INHERIT,
             CODEX_ACP_ID, CODEX_ACP_INHERIT, EndpointEnvMapping,
         };
-        use fleet_proc::{EnvPolicy, SpawnSpec, StdioMode};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+        use fleet_harness_codex::{CodexConfig, CodexDriver};
 
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const PARENT_MODE: &str = "FLEET_DAEMON_ACTIVE_PRECEDENCE_PARENT";
         const CHILD_DUMP_PATH: &str = "FLEET_DAEMON_ACTIVE_PRECEDENCE_DUMP";
         const TEST_NAME: &str = "endpoints::tests::windows_rejected_anthropic_env_dropped_across_drivers_while_active_endpoint_wins";
-
-        if let Ok(dump_path) = std::env::var(CHILD_DUMP_PATH) {
-            let val = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "<missing>".to_owned());
-            std::fs::write(&dump_path, format!("ANTHROPIC_API_KEY={val}\n")).unwrap();
-            return;
-        }
 
         if std::env::var_os(PARENT_MODE).is_none() {
             let exe = std::env::current_exe().unwrap();
@@ -5519,6 +5517,10 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                 .args(["--exact", TEST_NAME, "--nocapture"])
                 .env(PARENT_MODE, "1")
                 .env("ANTHROPIC_API_KEY", "ambient-rejected-anthropic-key")
+                .env("CODEX_HOME", r"C:\ambient\codex-home")
+                .env("LOGNAME", "ambient-user-logname")
+                .env("HOME", r"C:\ambient\home")
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .expect("run ambient parent helper");
             assert!(
@@ -5530,6 +5532,64 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             return;
         }
 
+        let helper_dir = tempfile::tempdir().unwrap();
+        let helper_src = helper_dir.path().join("env_dump.rs");
+        let helper_exe = helper_dir.path().join("env_dump.exe");
+        std::fs::write(
+            &helper_src,
+            format!(
+                r#"fn main() {{
+    let dump = std::env::var("{CHILD_DUMP_PATH}").unwrap();
+    let read = |k: &str| std::env::var(k).unwrap_or_else(|_| "<missing>".to_owned());
+    let body = format!(
+        "ANTHROPIC_API_KEY={{}}\nCODEX_HOME={{}}\nLOGNAME={{}}\nHOME={{}}\n",
+        read("ANTHROPIC_API_KEY"),
+        read("CODEX_HOME"),
+        read("LOGNAME"),
+        read("HOME"),
+    );
+    let tmp = format!("{{dump}}.tmp");
+    std::fs::write(&tmp, body).unwrap();
+    std::fs::rename(&tmp, &dump).unwrap();
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compile = std::process::Command::new(rustc)
+            .args(["--edition=2024", "-C", "opt-level=0"])
+            .arg(&helper_src)
+            .arg("-o")
+            .arg(&helper_exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("compile test env_dump helper");
+        assert!(
+            compile.status.success(),
+            "rustc failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let wait_and_parse = |path: std::path::PathBuf| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !path.exists() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for env dump at {}",
+                    path.display()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect::<BTreeMap<String, String>>()
+        };
+
+        // Phase A: rejected Anthropic, Codex-compatible CODEX_HOME, and LOGNAME startup profiles.
         let home = tempfile::tempdir().unwrap();
         let paths = crate::Paths::new(home.path());
         let store = Store::open(&paths.db, fleet_store::StoreConfig::default()).unwrap();
@@ -5540,24 +5600,41 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         stored_anthropic.auth = EndpointAuth::Bearer {
             secret: SecretRef("env:ANTHROPIC_API_KEY".into()),
         };
+
+        let mut stored_codex_home = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        stored_codex_home.name = "stored-codex-home".into();
+        stored_codex_home.api = EndpointApi::OpenAiResponses;
+        stored_codex_home.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:CODEX_HOME".into()),
+        };
+
+        let mut stored_logname = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        stored_logname.name = "stored-logname".into();
+        stored_logname.api = EndpointApi::OpenAiResponses;
+        stored_logname.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:LOGNAME".into()),
+        };
+
         store
-            .write(WriteCmd::UpsertEndpointProfile(stored_anthropic))
+            .write(WriteCmd::Batch(vec![
+                WriteCmd::UpsertEndpointProfile(stored_anthropic),
+                WriteCmd::UpsertEndpointProfile(stored_codex_home),
+                WriteCmd::UpsertEndpointProfile(stored_logname),
+            ]))
             .await
             .unwrap();
         store.close().await.unwrap();
 
-        let exe = std::env::current_exe().unwrap();
-        let codex_unrouted_dump = home.path().join("codex-unrouted.env");
+        let codex_all_dump = home.path().join("codex-all.env");
+        let codex_min_dump = home.path().join("codex-min.env");
         let codex_acp_dump = home.path().join("codex-acp.env");
         let claude_acp_routed_dump = home.path().join("claude-acp-routed.env");
         let claude_routed_dump = home.path().join("claude-routed.env");
 
-        let codex_acp_agent = AcpAgentConfig::new(CODEX_ACP_ID, &exe)
-            .args(["--exact", TEST_NAME, "--nocapture"])
+        let codex_acp_agent = AcpAgentConfig::new(CODEX_ACP_ID, &helper_exe)
             .inherit_env(CODEX_ACP_INHERIT.iter().copied())
             .env(CHILD_DUMP_PATH, codex_acp_dump.to_string_lossy().as_ref());
-        let mut claude_acp_agent = AcpAgentConfig::new(CLAUDE_ACP_ID, &exe)
-            .args(["--exact", TEST_NAME, "--nocapture"])
+        let mut claude_acp_agent = AcpAgentConfig::new(CLAUDE_ACP_ID, &helper_exe)
             .inherit_env(CLAUDE_ACP_INHERIT.iter().copied())
             .env(
                 CHILD_DUMP_PATH,
@@ -5566,6 +5643,20 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         claude_acp_agent.env_from_endpoint = Some(EndpointEnvMapping::Claude);
 
         let supervisor = fleet_proc::Supervisor::new();
+        let codex_driver = Arc::new(CodexDriver::with_supervisor(
+            CodexConfig {
+                binary: helper_exe.clone(),
+                ..CodexConfig::default()
+            },
+            supervisor.clone(),
+        ));
+        let claude_driver = Arc::new(ClaudeDriver::new(
+            ClaudeConfig {
+                binary: helper_exe.clone(),
+                ..ClaudeConfig::default()
+            },
+            supervisor.clone(),
+        ));
         let acp_driver = Arc::new(AcpDriver::new(
             AcpDriverConfig::new()
                 .agent(codex_acp_agent)
@@ -5575,32 +5666,33 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         let kernel = crate::Kernel::open_with(
             paths,
             crate::DaemonConfig::default(),
-            crate::DriverRegistry::new().with(acp_driver.clone()),
-            supervisor.clone(),
+            crate::DriverRegistry::new()
+                .with(codex_driver.clone())
+                .with(claude_driver.clone())
+                .with(acp_driver.clone()),
+            supervisor,
             RoutingConfig::default(),
         )
         .await
         .unwrap();
 
-        // 1. Unrouted native Codex child drops ambient ANTHROPIC_API_KEY from rejected Anthropic row.
-        let codex_removals = kernel
-            .deps
-            .endpoints
-            .gateway_env_names_for(HarnessKind::Codex);
-        let codex_spec = SpawnSpec::new(&exe)
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(EnvPolicy::inherit().set(
-                CHILD_DUMP_PATH,
-                codex_unrouted_dump.to_string_lossy().as_ref(),
-            ))
-            .stdin(StdioMode::Null)
-            .stdout(StdioMode::Null);
-        let codex_child = supervisor
-            .spawn_with_env_removals(codex_spec, Some(&codex_removals), &[])
-            .expect("spawn codex child");
-        assert!(codex_child.wait().await.unwrap().success());
+        // 1. Registered native Codex driver drops ANTHROPIC_API_KEY, CODEX_HOME, and LOGNAME.
+        for (inherit, dump_path) in [
+            (EnvInherit::All, &codex_all_dump),
+            (EnvInherit::Minimal, &codex_min_dump),
+        ] {
+            let mut spec =
+                SessionSpec::new(SessionId::new(), HarnessKind::Codex, home.path().into());
+            spec.env_inherit = inherit;
+            spec.env.push((
+                CHILD_DUMP_PATH.to_owned(),
+                Some(dump_path.to_string_lossy().into_owned()),
+            ));
+            let (sink, _stream) = fleet_harness::sink::channel(1);
+            let _ = codex_driver.open(spec, sink).await;
+        }
 
-        // 2. Unrouted codex-acp (even with EnvInherit::All) drops ambient ANTHROPIC_API_KEY.
+        // 2. Registered ACP driver: unrouted codex-acp drops ANTHROPIC_API_KEY & LOGNAME, keeps CODEX_HOME.
         let mut codex_acp_spec =
             SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
         codex_acp_spec.harness.agent = Some(CODEX_ACP_ID.into());
@@ -5608,7 +5700,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         let (sink1, _stream1) = fleet_harness::sink::channel(1);
         let _ = acp_driver.open(codex_acp_spec, sink1).await;
 
-        // 3. Routed claude-acp with an active valid endpoint receives its active ANTHROPIC_API_KEY.
+        // 3. Registered ACP driver: routed claude-acp keeps its active ANTHROPIC_API_KEY, drops LOGNAME.
         let active_acp_endpoint = ResolvedEndpoint {
             name: "active-acp".into(),
             api: EndpointApi::Anthropic,
@@ -5625,16 +5717,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         let (sink2, _stream2) = fleet_harness::sink::channel(1);
         let _ = acp_driver.open(claude_acp_spec, sink2).await;
 
-        // 4. Routed native Claude spawn keeps its active endpoint ANTHROPIC_API_KEY via protected edits.
-        let claude_binding = GatewayEnvBinding::default();
-        claude_binding
-            .bind(
-                &kernel
-                    .deps
-                    .endpoints
-                    .gateway_env_names_for(HarnessKind::Claude),
-            )
-            .unwrap();
+        // 4. Registered native Claude driver: routed session keeps active ANTHROPIC_API_KEY, drops LOGNAME.
         let active_claude_endpoint = ResolvedEndpoint {
             name: "active-claude".into(),
             api: EndpointApi::Anthropic,
@@ -5644,49 +5727,174 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             compat: EndpointCompat::default(),
             model_override: None,
         };
-        let claude_edits = claude_env(&active_claude_endpoint);
-        let mut claude_policy = EnvPolicy::inherit().set(
-            CHILD_DUMP_PATH,
-            claude_routed_dump.to_string_lossy().as_ref(),
-        );
-        for (k, v) in &claude_edits {
-            claude_policy = match v {
-                Some(val) => claude_policy.set(k, val),
-                None => claude_policy.remove(k),
-            };
-        }
-        let claude_spec = SpawnSpec::new(&exe)
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(claude_policy)
-            .stdin(StdioMode::Null)
-            .stdout(StdioMode::Null);
-        let claude_child = claude_binding
-            .spawn_session(&supervisor, claude_spec, &[], &claude_edits)
-            .expect("spawn routed claude child");
-        assert!(claude_child.wait().await.unwrap().success());
+        let mut claude_spec =
+            SessionSpec::new(SessionId::new(), HarnessKind::Claude, home.path().into());
+        claude_spec.endpoint = Some(active_claude_endpoint);
+        claude_spec.env.push((
+            CHILD_DUMP_PATH.to_owned(),
+            Some(claude_routed_dump.to_string_lossy().into_owned()),
+        ));
+        let (sink3, _stream3) = fleet_harness::sink::channel(1);
+        let _claude_session = claude_driver.open(claude_spec, sink3).await;
+
+        let codex_all = wait_and_parse(codex_all_dump).await;
+        let codex_min = wait_and_parse(codex_min_dump).await;
+        let codex_acp = wait_and_parse(codex_acp_dump).await;
+        let claude_acp = wait_and_parse(claude_acp_routed_dump).await;
+        let claude_routed = wait_and_parse(claude_routed_dump).await;
 
         acp_driver.shutdown().await;
         kernel.shutdown().await;
 
         assert_eq!(
-            std::fs::read_to_string(&codex_unrouted_dump)
-                .unwrap()
-                .trim(),
-            "ANTHROPIC_API_KEY=<missing>"
+            codex_all.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("<missing>")
         );
         assert_eq!(
-            std::fs::read_to_string(&codex_acp_dump).unwrap().trim(),
-            "ANTHROPIC_API_KEY=<missing>"
+            codex_all.get("CODEX_HOME").map(String::as_str),
+            Some("<missing>")
         );
         assert_eq!(
-            std::fs::read_to_string(&claude_acp_routed_dump)
-                .unwrap()
-                .trim(),
-            "ANTHROPIC_API_KEY=active-acp-endpoint-key"
+            codex_all.get("LOGNAME").map(String::as_str),
+            Some("<missing>")
         );
         assert_eq!(
-            std::fs::read_to_string(&claude_routed_dump).unwrap().trim(),
-            "ANTHROPIC_API_KEY=active-claude-endpoint-key"
+            codex_all.get("HOME").map(String::as_str),
+            Some(r"C:\ambient\home")
+        );
+
+        assert_eq!(
+            codex_min.get("CODEX_HOME").map(String::as_str),
+            Some("<missing>")
+        );
+        assert_eq!(
+            codex_min.get("LOGNAME").map(String::as_str),
+            Some("<missing>")
+        );
+        assert_eq!(
+            codex_min.get("HOME").map(String::as_str),
+            Some(r"C:\ambient\home")
+        );
+
+        assert_eq!(
+            codex_acp.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("<missing>")
+        );
+        assert_eq!(
+            codex_acp.get("CODEX_HOME").map(String::as_str),
+            Some(r"C:\ambient\codex-home")
+        );
+        assert_eq!(
+            codex_acp.get("LOGNAME").map(String::as_str),
+            Some("<missing>")
+        );
+        assert_eq!(
+            codex_acp.get("HOME").map(String::as_str),
+            Some(r"C:\ambient\home")
+        );
+
+        assert_eq!(
+            claude_acp.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("active-acp-endpoint-key")
+        );
+        assert_eq!(
+            claude_acp.get("LOGNAME").map(String::as_str),
+            Some("<missing>")
+        );
+
+        assert_eq!(
+            claude_routed.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("active-claude-endpoint-key")
+        );
+        assert_eq!(
+            claude_routed.get("LOGNAME").map(String::as_str),
+            Some("<missing>")
+        );
+        assert_eq!(
+            claude_routed.get("HOME").map(String::as_str),
+            Some(r"C:\ambient\home")
+        );
+
+        // Phase B: ordinary startup without rejected references keeps LOGNAME and CODEX_HOME.
+        let clean_home = tempfile::tempdir().unwrap();
+        let clean_paths = crate::Paths::new(clean_home.path());
+        let clean_sup = fleet_proc::Supervisor::new();
+        let clean_codex = Arc::new(CodexDriver::with_supervisor(
+            CodexConfig {
+                binary: helper_exe.clone(),
+                ..CodexConfig::default()
+            },
+            clean_sup.clone(),
+        ));
+        let clean_claude = Arc::new(ClaudeDriver::new(
+            ClaudeConfig {
+                binary: helper_exe,
+                ..ClaudeConfig::default()
+            },
+            clean_sup.clone(),
+        ));
+        let clean_kernel = crate::Kernel::open_with(
+            clean_paths,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new()
+                .with(clean_codex.clone())
+                .with(clean_claude.clone()),
+            clean_sup,
+            RoutingConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let clean_codex_dump = clean_home.path().join("clean-codex.env");
+        let clean_claude_dump = clean_home.path().join("clean-claude.env");
+
+        let mut clean_codex_spec = SessionSpec::new(
+            SessionId::new(),
+            HarnessKind::Codex,
+            clean_home.path().into(),
+        );
+        clean_codex_spec.env.push((
+            CHILD_DUMP_PATH.to_owned(),
+            Some(clean_codex_dump.to_string_lossy().into_owned()),
+        ));
+        let (sink4, _stream4) = fleet_harness::sink::channel(1);
+        let _ = clean_codex.open(clean_codex_spec, sink4).await;
+
+        let mut clean_claude_spec = SessionSpec::new(
+            SessionId::new(),
+            HarnessKind::Claude,
+            clean_home.path().into(),
+        );
+        clean_claude_spec.env.push((
+            CHILD_DUMP_PATH.to_owned(),
+            Some(clean_claude_dump.to_string_lossy().into_owned()),
+        ));
+        let (sink5, _stream5) = fleet_harness::sink::channel(1);
+        let _clean_claude_session = clean_claude.open(clean_claude_spec, sink5).await;
+
+        let clean_codex_seen = wait_and_parse(clean_codex_dump).await;
+        let clean_claude_seen = wait_and_parse(clean_claude_dump).await;
+        clean_kernel.shutdown().await;
+
+        assert_eq!(
+            clean_codex_seen.get("LOGNAME").map(String::as_str),
+            Some("ambient-user-logname")
+        );
+        assert_eq!(
+            clean_codex_seen.get("CODEX_HOME").map(String::as_str),
+            Some(r"C:\ambient\codex-home")
+        );
+        assert_eq!(
+            clean_codex_seen.get("HOME").map(String::as_str),
+            Some(r"C:\ambient\home")
+        );
+        assert_eq!(
+            clean_claude_seen.get("LOGNAME").map(String::as_str),
+            Some("ambient-user-logname")
+        );
+        assert_eq!(
+            clean_claude_seen.get("HOME").map(String::as_str),
+            Some(r"C:\ambient\home")
         );
     }
 
