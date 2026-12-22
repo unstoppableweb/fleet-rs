@@ -154,6 +154,89 @@ fn check_sidecar_with_retry(
     }
 }
 
+#[cfg(unix)]
+const UNIX_SIDECAR_ZERO_LINK_RETRIES: usize = 8;
+
+fn refuse_database_alias(path: &Path, reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "refusing database {}: {reason}; stop all owners and use a regular database file with a single link at one store location",
+            path.display()
+        ),
+    )
+}
+
+#[cfg(unix)]
+enum UnixAliasOutcome {
+    Valid,
+    Unlinked,
+}
+
+#[cfg(unix)]
+fn inspect_unix_path(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_alias_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> io::Result<UnixAliasOutcome> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if metadata.file_type().is_symlink() {
+        return Err(refuse_database_alias(
+            path,
+            "the database leaf is a symbolic link",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(refuse_database_alias(
+            path,
+            "the database leaf is not a regular file",
+        ));
+    }
+    match metadata.nlink() {
+        1 => Ok(UnixAliasOutcome::Valid),
+        0 => Ok(UnixAliasOutcome::Unlinked),
+        _ => Err(refuse_database_alias(
+            path,
+            "the database must have exactly one hard link",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_sidecar_with_retry(
+    path: &Path,
+    max_attempts: usize,
+    mut inspect: impl FnMut(&Path) -> io::Result<Option<std::fs::Metadata>>,
+) -> io::Result<()> {
+    for _ in 0..max_attempts {
+        let Some(metadata) = inspect(path)? else {
+            return Ok(());
+        };
+        match check_unix_alias_metadata(path, &metadata)? {
+            UnixAliasOutcome::Valid => return Ok(()),
+            UnixAliasOutcome::Unlinked => {}
+        }
+    }
+    Err(refuse_database_alias(
+        path,
+        "the database must have exactly one hard link",
+    ))
+}
+
+#[cfg(unix)]
+fn reject_unix_sidecar_alias(path: &Path) -> io::Result<()> {
+    check_unix_sidecar_with_retry(path, UNIX_SIDECAR_ZERO_LINK_RETRIES, inspect_unix_path)
+}
+
 fn reject_database_sidecar_aliases(path: &Path) -> io::Result<()> {
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_owned();
@@ -163,7 +246,9 @@ fn reject_database_sidecar_aliases(path: &Path) -> io::Result<()> {
         check_sidecar_with_retry(SIDECAR_RETRY_BUDGET, std::thread::sleep, || {
             reject_database_alias(sidecar_path)
         })?;
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        reject_unix_sidecar_alias(sidecar_path)?;
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = reject_database_alias(sidecar_path)?;
         }
@@ -177,15 +262,7 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let refuse = |reason: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "refusing database {}: {reason}; stop all owners and use a regular database file with a single link at one store location",
-                path.display()
-            ),
-        )
-    };
+    let refuse = |reason: &str| refuse_database_alias(path, reason);
     if metadata.file_type().is_symlink() {
         return Err(refuse("the database leaf is a symbolic link"));
     }
@@ -1217,5 +1294,85 @@ mod win_tests {
                 _ => unreachable!("unknown replacement kind"),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, reason = "Unix store sidecar alias tests")]
+mod unix_tests {
+    use std::io;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    use super::{
+        UNIX_SIDECAR_ZERO_LINK_RETRIES, check_unix_sidecar_with_retry, inspect_unix_path,
+        reject_database_sidecar_aliases,
+    };
+
+    #[test]
+    fn sidecar_zero_link_recheck_handles_removal_replacement_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fleet.db");
+        let wal = dir.path().join("fleet.db-wal");
+        let foreign = dir.path().join("foreign-wal");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&foreign, b"foreign").unwrap();
+
+        // Keep an unlinked sidecar descriptor open so its metadata reports zero links.
+        std::fs::write(&wal, b"old-wal").unwrap();
+        let unlinked = std::fs::File::open(&wal).unwrap();
+        std::fs::remove_file(&wal).unwrap();
+        assert_eq!(unlinked.metadata().unwrap().nlink(), 0);
+
+        let run_after_zero_link = |sidecar: &std::path::Path| {
+            let mut first = true;
+            check_unix_sidecar_with_retry(sidecar, UNIX_SIDECAR_ZERO_LINK_RETRIES, |p| {
+                if first {
+                    first = false;
+                    Ok(Some(unlinked.metadata()?))
+                } else {
+                    inspect_unix_path(p)
+                }
+            })
+        };
+
+        // Zero-link observation followed by absence succeeds.
+        run_after_zero_link(&wal).unwrap();
+
+        // Zero-link observation followed by a regular replacement file succeeds.
+        std::fs::write(&wal, b"new-wal").unwrap();
+        run_after_zero_link(&wal).unwrap();
+        reject_database_sidecar_aliases(&db).unwrap();
+
+        // Zero-link observation followed by a hardlink replacement is refused.
+        std::fs::remove_file(&wal).unwrap();
+        std::fs::hard_link(&foreign, &wal).unwrap();
+        assert_eq!(
+            run_after_zero_link(&wal).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Direct sidecar check on a multi-link regular file is also refused.
+        assert_eq!(
+            reject_database_sidecar_aliases(&db).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Zero-link observation followed by a symlink replacement is refused.
+        std::fs::remove_file(&wal).unwrap();
+        symlink(&foreign, &wal).unwrap();
+        assert_eq!(
+            run_after_zero_link(&wal).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_file(&wal).unwrap();
+
+        // Repeated zero-link observations past the retry limit fail closed.
+        let mut attempts = 0usize;
+        let err = check_unix_sidecar_with_retry(&wal, 3, |_| {
+            attempts += 1;
+            Ok(Some(unlinked.metadata()?))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(attempts, 3);
     }
 }
