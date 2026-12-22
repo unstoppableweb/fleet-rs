@@ -873,6 +873,8 @@ struct Core {
     connector: Option<Connector>,
     #[cfg(windows)]
     server_process: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(windows)]
+    server_identity: Option<crate::paths::WindowsDaemonIdentity>,
 }
 
 /// What an opened session's subscription carries besides durable events
@@ -1077,10 +1079,22 @@ impl Client {
         let (out, queue) = mpsc::channel(options.outbound_queue.max(1));
         let shared = Shared::new(options.codec, out.downgrade());
         #[cfg(windows)]
-        let server_process = server.map(|(_, h, p, _)| {
-            *shared.pipe.lock() = p;
-            h
-        });
+        let (server_process, server_identity) = match server {
+            Some((pid, h, p, inst)) => {
+                *shared.pipe.lock() = p;
+                let identity = inst.and_then(|nonce| {
+                    fleet_core::win_ipc_acl::process_creation_time(h.as_handle())
+                        .ok()
+                        .map(|creation_time| crate::paths::WindowsDaemonIdentity {
+                            pid,
+                            creation_time,
+                            instance_id: nonce.0,
+                        })
+                });
+                (Some(h), identity)
+            }
+            None => (None, None),
+        };
         tokio::spawn(read_loop(frames, Arc::clone(&shared)));
         tokio::spawn(write_loop(
             write_half,
@@ -1109,6 +1123,8 @@ impl Client {
                 connector,
                 #[cfg(windows)]
                 server_process,
+                #[cfg(windows)]
+                server_identity,
             }),
             timeout: options.request_timeout,
         })
@@ -1118,6 +1134,13 @@ impl Client {
     pub(crate) fn server_process(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
         use std::os::windows::io::AsHandle;
         self.core.server_process.as_ref().map(AsHandle::as_handle)
+    }
+
+    /// Verified Windows daemon identity bound to this named-pipe connection.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn windows_daemon_identity(&self) -> Option<crate::paths::WindowsDaemonIdentity> {
+        self.core.server_identity
     }
 
     // -- connection facts -----------------------------------------------------

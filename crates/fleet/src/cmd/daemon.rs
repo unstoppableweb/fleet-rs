@@ -333,6 +333,7 @@ struct RestartReport {
 #[cfg(windows)]
 async fn restart_from_starting<F1, F2, Fut1, Fut2>(
     timeout: Duration,
+    observed: Option<fleet_client::WindowsDaemonIdentity>,
     first: F1,
     second: F2,
 ) -> Result<(Option<u32>, Client, bool)>
@@ -345,6 +346,11 @@ where
     let (client, status) = first().await?;
     if status.launched() {
         return Ok((None, client, status.connected_to_spawned()));
+    }
+    let matches_observed =
+        observed.is_some_and(|obs| client.windows_daemon_identity() == Some(obs));
+    if !matches_observed {
+        return Ok((None, client, false));
     }
     let old = client.daemon().pid;
     client
@@ -362,6 +368,33 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     // Before stopping anything: an agent could stop the person's daemon but
     // not start it again.
     refuse_if_session_home(ctx, "restarting")?;
+    #[cfg(windows)]
+    let (stopped_pid, client, spawned) = match ctx.running_state_for_restart().await? {
+        crate::ctx::RestartRunningState::Running(client) => {
+            let pid = client.daemon().pid;
+            client
+                .shutdown_and_wait(timeout)
+                .await
+                .with_context(|| format!("stopping fleetd (pid {pid})"))?;
+            let (new_client, status) = ctx.client_with_spawn_status().await?;
+            (Some(pid), new_client, status.connected_to_spawned())
+        }
+        crate::ctx::RestartRunningState::NotRunning => {
+            let (client, status) = ctx.client_with_spawn_status().await?;
+            (None, client, status.connected_to_spawned())
+        }
+        crate::ctx::RestartRunningState::Starting(observed) => {
+            restart_from_starting(
+                timeout,
+                observed,
+                || ctx.client_with_spawn_status(),
+                || ctx.client_with_spawn_status(),
+            )
+            .await?
+        }
+        crate::ctx::RestartRunningState::Replaced(client) => (None, client, false),
+    };
+    #[cfg(not(windows))]
     let (stopped_pid, client, spawned) = match Ctx::classify_running(ctx.running_client().await)? {
         crate::ctx::RunningState::Running(client) => {
             let pid = client.daemon().pid;
@@ -375,15 +408,6 @@ async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
         crate::ctx::RunningState::NotRunning => {
             let (client, status) = ctx.client_with_spawn_status().await?;
             (None, client, status.connected_to_spawned())
-        }
-        #[cfg(windows)]
-        crate::ctx::RunningState::Starting => {
-            restart_from_starting(
-                timeout,
-                || ctx.client_with_spawn_status(),
-                || ctx.client_with_spawn_status(),
-            )
-            .await?
         }
     };
     let pid = client.daemon().pid;
@@ -1186,8 +1210,7 @@ mod tests {
         );
         drop((lf, dir_h));
 
-        // Real stop --timeout 0 on a ready daemon sends Shutdown; discovery catch-up connects cleanly
-        // and client_with_spawned reports spawned=false for an already-existing daemon.
+        // Real stop on a ready daemon sends Shutdown and bounds exit wait by timeout.
         let home2 = fleet_test_tempdir::tempdir().unwrap();
         let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}57090001"));
         let inst = fleet_protocol::Nonce([0x33; 32]);
@@ -1199,17 +1222,14 @@ mod tests {
             inst,
             true,
         ));
-        let stop_res = stop(&ctx2, Duration::ZERO).await;
-        assert!(
-            srv_stop.await.unwrap().unwrap(),
-            "stop --timeout 0 must send Shutdown"
-        );
+        let stop_res = stop(&ctx2, Duration::from_millis(150)).await;
+        assert!(srv_stop.await.unwrap().unwrap(), "stop must send Shutdown");
         assert!(
             stop_res
                 .unwrap_err()
                 .to_string()
                 .contains("stopping fleetd"),
-            "exit wait with --timeout 0 runs only after Shutdown"
+            "exit wait runs after Shutdown"
         );
 
         let good_disc = serde_json::json!({"pid": cur, "started_at": 0, "version": "0.1.0",
@@ -1270,9 +1290,15 @@ mod tests {
         };
 
         let cur = std::process::id();
+        let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
         let home = fleet_test_tempdir::tempdir().unwrap();
         let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}57090003"));
         let inst = fleet_protocol::Nonce([0x36; 32]);
+        let observed = fleet_client::WindowsDaemonIdentity {
+            pid: cur,
+            creation_time: ct,
+            instance_id: inst.0,
+        };
         let (ctx, lf, dir_h) =
             setup_bound_mock_home(home.path(), &pipe, b"tok-restart", inst, cur, &pipe).unwrap();
 
@@ -1287,7 +1313,8 @@ mod tests {
         let second_calls = Arc::new(AtomicUsize::new(0));
         let second_calls_c = Arc::clone(&second_calls);
         let (stopped, client, spawned) = restart_from_starting(
-            Duration::ZERO,
+            Duration::from_millis(150),
+            Some(observed),
             || async {
                 let c = ctx.running_client().await?.expect("mock daemon");
                 Ok((c, fleet_client::ConnectSpawnStatus::HandedOffAfterSpawn))
@@ -1308,7 +1335,7 @@ mod tests {
             "restart must not shut down the concurrent daemon after spending its launch"
         );
 
-        // Existing spent zero launches: restart shuts down the existing daemon before calling second.
+        // Existing matching the observed starting holder sends Shutdown before calling second.
         let srv2 = tokio::spawn(accept_one_mock_pipe(
             pipe,
             b"tok-restart".to_vec(),
@@ -1316,7 +1343,8 @@ mod tests {
             true,
         ));
         let existing_res = restart_from_starting(
-            Duration::ZERO,
+            Duration::from_millis(150),
+            Some(observed),
             || async {
                 let c = ctx.running_client().await?.expect("mock daemon");
                 Ok((c, fleet_client::ConnectSpawnStatus::Existing))
@@ -1326,7 +1354,7 @@ mod tests {
         .await;
         assert!(
             srv2.await.unwrap().unwrap(),
-            "Existing status must send Shutdown before starting a replacement"
+            "Existing matching observed identity must send Shutdown before replacement"
         );
         assert!(
             existing_res
@@ -1335,6 +1363,93 @@ mod tests {
                 .contains("stopping fleetd")
         );
         drop((lf, dir_h));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_restart_from_starting_preserves_concurrent_successor_on_identity_change() {
+        use crate::ctx::tests::{accept_one_mock_pipe, setup_bound_mock_home};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let cur = std::process::id();
+        let old_pid = u32::from(cur == 1) + 1;
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let old_pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}57090005"));
+        let old_inst = fleet_protocol::Nonce([0x41; 32]);
+        let (ctx_old, lf_old, dir_h_old) = setup_bound_mock_home(
+            home.path(),
+            &old_pipe,
+            b"tok-succ",
+            old_inst,
+            old_pid,
+            std::path::Path::new(r"\\.\pipe\fleetd-000000000000beef"),
+        )
+        .unwrap();
+
+        // Observe the starting holder identity during the non-spawning connect window.
+        let state = ctx_old
+            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(90))
+            .await
+            .unwrap();
+        let observed = match state {
+            crate::ctx::RestartRunningState::Starting(obs) => obs.expect("observed bound holder"),
+            other => panic!("expected Starting(Some(observed)), got {other:?}"),
+        };
+        assert_eq!(observed.pid, cur);
+        assert_eq!(observed.instance_id, old_inst.0);
+
+        // Observed starting holder exits and a concurrent successor binds the home with a new
+        // instance identity and pipe before the startup wait connects as Existing.
+        drop((lf_old, dir_h_old));
+        let new_pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}57090006"));
+        let new_inst = fleet_protocol::Nonce([0x42; 32]);
+        let (ctx_new, lf_new, dir_h_new) = setup_bound_mock_home(
+            home.path(),
+            &new_pipe,
+            b"tok-succ",
+            new_inst,
+            cur,
+            &new_pipe,
+        )
+        .unwrap();
+        let srv_succ = tokio::spawn(accept_one_mock_pipe(
+            new_pipe,
+            b"tok-succ".to_vec(),
+            new_inst,
+            true,
+        ));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls_c = Arc::clone(&second_calls);
+        let (stopped, client, spawned) = restart_from_starting(
+            Duration::from_millis(150),
+            Some(observed),
+            || async {
+                let c = ctx_new.running_client().await?.expect("successor daemon");
+                Ok((c, fleet_client::ConnectSpawnStatus::Existing))
+            },
+            || async move {
+                second_calls_c.fetch_add(1, Ordering::AcqRel);
+                anyhow::bail!("unexpected second launch for concurrent successor")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped, None);
+        assert!(!spawned);
+        assert_eq!(second_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            client.windows_daemon_identity().unwrap().instance_id,
+            new_inst.0
+        );
+        drop(client);
+        assert!(
+            !srv_succ.await.unwrap().unwrap(),
+            "restart must preserve a concurrent successor without sending Shutdown"
+        );
+        drop((lf_new, dir_h_new));
     }
 
     #[cfg(windows)]

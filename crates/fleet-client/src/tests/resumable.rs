@@ -2764,54 +2764,64 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     assert!(share_calls.load(Ordering::Acquire) >= 2);
 
     // Case 3: Confirmed UnsupportedFormat followed by a late poll timing out at the
-    // 50 ms confirmation deadline while outer deadline remains returns UnsupportedFormat.
+    // confirmation deadline while outer deadline remains returns UnsupportedFormat.
     let late_calls = Arc::new(AtomicUsize::new(0));
     let late_calls_c = Arc::clone(&late_calls);
     let started = tokio::time::Instant::now();
     let res = paths
-        .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, active| {
-            let n = late_calls_c.fetch_add(1, Ordering::AcqRel);
-            if n < 2 {
-                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
-            }
-            while active() {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "late confirmation read timed out",
-            ))
-        })
+        .read_live_lock_holder_until_with_budget(
+            started + Duration::from_secs(2),
+            Duration::from_millis(120),
+            Duration::from_millis(5),
+            move |_p, active| {
+                let n = late_calls_c.fetch_add(1, Ordering::AcqRel);
+                if n < 2 {
+                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                }
+                while active() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "late confirmation read timed out",
+                ))
+            },
+        )
         .await
         .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(res, crate::paths::LiveLockHolder::UnsupportedFormat);
     assert!(
         elapsed < Duration::from_millis(400),
-        "late confirmation read exceeded 50 ms budget: {elapsed:?}"
+        "late confirmation read exceeded budget: {elapsed:?}"
     );
     assert!(late_calls.load(Ordering::Acquire) >= 3);
 
     // Case 4: Confirmed UnsupportedFormat followed by OS error 32 sharing-violation
-    // exhaustion of the 50 ms confirmation budget while outer deadline remains returns
-    // UnsupportedFormat instead of ClientError::Io(32).
+    // exhaustion of the confirmation budget while outer deadline remains returns
+    // UnsupportedFormat.
     let conf_share_calls = Arc::new(AtomicUsize::new(0));
     let conf_share_c = Arc::clone(&conf_share_calls);
     let started = tokio::time::Instant::now();
     let res = paths
-        .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, _active| {
-            if conf_share_c.fetch_add(1, Ordering::AcqRel) < 2 {
-                return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
-            }
-            Err(std::io::Error::from_raw_os_error(32))
-        })
+        .read_live_lock_holder_until_with_budget(
+            started + Duration::from_secs(2),
+            Duration::from_millis(120),
+            Duration::from_millis(5),
+            move |_p, _active| {
+                if conf_share_c.fetch_add(1, Ordering::AcqRel) < 2 {
+                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                }
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+        )
         .await
         .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(res, crate::paths::LiveLockHolder::UnsupportedFormat);
     assert!(
         elapsed < Duration::from_millis(400),
-        "confirmed sharing-violation retries exceeded 50 ms budget: {elapsed:?}"
+        "confirmed sharing-violation retries exceeded budget: {elapsed:?}"
     );
     assert!(conf_share_calls.load(Ordering::Acquire) >= 3);
 
@@ -3642,5 +3652,154 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
                 })
         ),
         "expected deadline stop or leftover classification, got {churn_res:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit() {
+    // Case 1: Mock pipe server completes handshake and stalls without replying to Shutdown;
+    // shutdown_and_wait times out at the shared deadline rather than hanging.
+    let dm_stall = FakeDaemon::start_private();
+    let conn_stall = dm_stall.connector();
+    let (client_stall, mut fake_stall) = tokio::join!(conn_stall.connect(), dm_stall.accept());
+    let client_stall = client_stall.unwrap();
+    let (got_req_tx, got_req_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_stall = tokio::spawn(async move {
+        let req = fake_stall.request().await;
+        assert!(matches!(req.body, RequestBody::Shutdown));
+        let _ = got_req_tx.send(());
+        let _ = release_rx.await;
+        drop(fake_stall);
+    });
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        client_stall.shutdown_and_wait(Duration::from_millis(150)),
+    )
+    .await
+    .expect("shutdown_and_wait must not hang on stalled Shutdown reply");
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+    let _ = srv_stall.await;
+    assert!(
+        got_req_rx.await.is_ok(),
+        "stalled server must receive Shutdown request"
+    );
+    let err = res.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClientError::Timeout {
+                method: "shutdown",
+                ..
+            }
+        ),
+        "expected shutdown Timeout on stalled reply, got {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(450),
+        "stalled Shutdown reply exceeded shared deadline: {elapsed:?}"
+    );
+
+    // Case 2: Reply arrives near the deadline and the server closes the pipe; close and
+    // process exit share only the remaining budget (never doubling timeout).
+    let dm_close = FakeDaemon::start_private();
+    let conn_close = dm_close.connector();
+    let (client_close, mut fake_close) = tokio::join!(conn_close.connect(), dm_close.accept());
+    let client_close = client_close.unwrap();
+    let srv_close = tokio::spawn(async move {
+        let req = fake_close.request().await;
+        assert!(matches!(req.body, RequestBody::Shutdown));
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        fake_close.respond(req.id, ResponseBody::Ok).await;
+        drop(fake_close);
+    });
+    let started = tokio::time::Instant::now();
+    let err_close = client_close
+        .shutdown_and_wait(Duration::from_millis(350))
+        .await
+        .unwrap_err();
+    let elapsed_close = started.elapsed();
+    srv_close.await.unwrap();
+    assert!(
+        matches!(
+            err_close,
+            ClientError::Timeout {
+                method: "daemon exit",
+                ..
+            }
+        ),
+        "expected daemon exit Timeout after delayed reply, got {err_close:?}"
+    );
+    assert!(
+        elapsed_close >= Duration::from_millis(320) && elapsed_close < Duration::from_millis(480),
+        "delayed reply plus exit wait must share one 350 ms deadline: {elapsed_close:?}"
+    );
+
+    // Case 3: Reply arrives near the deadline while the server keeps the pipe open;
+    // connection close and exit wait share the same single deadline.
+    let dm_open = FakeDaemon::start_private();
+    let conn_open = dm_open.connector();
+    let (client_open, mut fake_open) = tokio::join!(conn_open.connect(), dm_open.accept());
+    let client_open = client_open.unwrap();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_open = tokio::spawn(async move {
+        let req = fake_open.request().await;
+        assert!(matches!(req.body, RequestBody::Shutdown));
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        fake_open.respond(req.id, ResponseBody::Ok).await;
+        let _ = hold_rx.await;
+        drop(fake_open);
+    });
+    let started = tokio::time::Instant::now();
+    let err_open = client_open
+        .shutdown_and_wait(Duration::from_millis(350))
+        .await
+        .unwrap_err();
+    let elapsed_open = started.elapsed();
+    let _ = hold_tx.send(());
+    srv_open.await.unwrap();
+    assert!(
+        matches!(
+            err_open,
+            ClientError::Timeout {
+                method: "daemon exit",
+                ..
+            }
+        ),
+        "expected daemon exit Timeout with open pipe, got {err_open:?}"
+    );
+    assert!(
+        elapsed_open >= Duration::from_millis(320) && elapsed_open < Duration::from_millis(480),
+        "delayed reply, open pipe, and exit wait must share one 350 ms deadline: {elapsed_open:?}"
+    );
+
+    // Case 4: Zero timeout on a stalled server fails immediately without hanging.
+    let dm_zero = FakeDaemon::start_private();
+    let conn_zero = dm_zero.connector();
+    let (client_zero, fake_zero) = tokio::join!(conn_zero.connect(), dm_zero.accept());
+    let client_zero = client_zero.unwrap();
+    let started = tokio::time::Instant::now();
+    let err_zero = client_zero
+        .shutdown_and_wait(Duration::ZERO)
+        .await
+        .unwrap_err();
+    let elapsed_zero = started.elapsed();
+    drop(fake_zero);
+    assert!(
+        matches!(
+            err_zero,
+            ClientError::Timeout {
+                method: "shutdown",
+                ..
+            }
+        ),
+        "expected shutdown Timeout for zero timeout, got {err_zero:?}"
+    );
+    assert!(
+        elapsed_zero < Duration::from_millis(150),
+        "zero timeout shutdown_and_wait took too long: {elapsed_zero:?}"
     );
 }

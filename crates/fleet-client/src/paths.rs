@@ -297,6 +297,28 @@ impl Paths {
         }
     }
 
+    /// Reads the verified live `Bound` daemon identity from `run/fleetd.lock`,
+    /// bounded by `deadline`.
+    #[cfg(windows)]
+    pub async fn windows_bound_identity_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Option<WindowsDaemonIdentity> {
+        let Ok(LiveLockHolder::Bound(holder)) = self.read_live_lock_holder_until(deadline).await
+        else {
+            return None;
+        };
+        if !verify_live_holder_process(&holder) {
+            return None;
+        }
+        let instance_id = holder.instance_id_bytes()?;
+        Some(WindowsDaemonIdentity {
+            pid: holder.pid,
+            creation_time: holder.creation_time,
+            instance_id,
+        })
+    }
+
     /// Classifies the live Windows daemon lock within `deadline` without relying on
     /// the advisory `starting.json` marker or spawning a daemon.
     #[cfg(windows)]
@@ -723,6 +745,19 @@ impl Paths {
 enum ConfirmProbe {
     Resolved(LiveLockHolder),
     Inconclusive,
+}
+
+/// Verified Windows daemon process identity bound to a live lock holder or
+/// authenticated named-pipe connection.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsDaemonIdentity {
+    /// Daemon process identifier.
+    pub pid: u32,
+    /// OS process creation timestamp (`FILETIME` ticks).
+    pub creation_time: u64,
+    /// Daemon instance nonce from the instance lock and handshake challenge.
+    pub instance_id: [u8; 32],
 }
 
 /// Live Windows daemon lock classification used by non-spawning CLI commands.

@@ -94,9 +94,9 @@ pub use methods::{
     UpdateWorktreeGroup,
 };
 pub use options::{ConnectOptions, SpawnOptions};
-#[cfg(windows)]
-pub use paths::WindowsStartupState;
 pub use paths::{Discovery, FLEET_HOME_ENV, Paths};
+#[cfg(windows)]
+pub use paths::{WindowsDaemonIdentity, WindowsStartupState};
 pub use resumable::{ResumableSubscription, ResumeOptions};
 pub use spawn::{ConnectSpawnStatus, FLEETD_BIN_ENV, resolve_fleetd};
 pub use subscription::{Subscription, SubscriptionItem};
