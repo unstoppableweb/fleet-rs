@@ -346,6 +346,11 @@ impl Link {
         let _ = self.actor.await;
     }
 
+    #[cfg(windows)]
+    pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.actor.abort_handle()
+    }
+
     /// Spawns a watchdog that kills the process and the actor when a close
     /// has not finished within `patience` (for example the daemon stopped
     /// draining events and the actor is stuck on a full sink), then reports

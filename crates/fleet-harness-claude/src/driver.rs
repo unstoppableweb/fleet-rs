@@ -347,8 +347,13 @@ impl HarnessDriver for ClaudeDriver {
             #[cfg(windows)]
             let outcome = {
                 let mut spills = self.mcp_spills.lock();
-                (!spills.shutting_down).then(|| {
-                    self.gateway_env
+                if spills.shutting_down {
+                    Err(HarnessError::Closed)
+                } else if let Err(error) = spec.ensure_can_open() {
+                    Err(error)
+                } else {
+                    Ok(self
+                        .gateway_env
                         .spawn_session(&self.supervisor, process, &[], &launch.env)
                         .map(|mut child| {
                             let pipes = child.take_stdin().zip(child.take_stdout());
@@ -362,15 +367,21 @@ impl HarnessDriver for ClaudeDriver {
                             let guard = InitializingGuard {
                                 spills: Arc::clone(&self.mcp_spills),
                                 key: Some(key),
+                                child: Arc::clone(&child),
+                                actor_abort: None,
+                                fork_discard: None,
                             };
                             (child, pipes, guard, cancel)
-                        })
-                })
+                        }))
+                }
             };
             #[cfg(windows)]
-            let Some(result) = outcome else {
-                cleanup_windows_mcp_file(mcp_file_guard).await;
-                return Err(HarnessError::Closed);
+            let result = match outcome {
+                Ok(result) => result,
+                Err(error) => {
+                    cleanup_windows_mcp_file(mcp_file_guard).await;
+                    return Err(error);
+                }
             };
             #[cfg(not(windows))]
             let result =
@@ -407,6 +418,8 @@ impl HarnessDriver for ClaudeDriver {
         #[cfg(not(windows))]
         let child = Arc::new(child);
         let Some((stdin, stdout)) = pipes else {
+            #[cfg(windows)]
+            init_guard.unregister_and_disarm();
             let _ = child.kill_tree();
             #[cfg(windows)]
             cleanup_windows_mcp_file(mcp_file_guard).await;
@@ -475,6 +488,11 @@ impl HarnessDriver for ClaudeDriver {
                 build_check: spec.check_open,
             },
         );
+        #[cfg(windows)]
+        {
+            init_guard.actor_abort = Some(link.abort_handle());
+            init_guard.fork_discard = fork_discard.clone();
+        }
 
         #[cfg(all(windows, test))]
         if !init_cancel.is_cancelled()
@@ -505,7 +523,7 @@ impl HarnessDriver for ClaudeDriver {
             #[cfg(windows)]
             let canceled = init_cancel.is_cancelled();
             #[cfg(windows)]
-            drop(init_guard);
+            init_guard.unregister_and_disarm();
             let _ = child.kill_tree();
             link.abort_and_wait().await;
             #[cfg(windows)]
@@ -546,7 +564,7 @@ impl HarnessDriver for ClaudeDriver {
         #[cfg(windows)]
         let inserted = {
             let mut spills = self.mcp_spills.lock();
-            if let Some(init_key) = init_guard.key.take() {
+            if let Some(init_key) = init_guard.disarm() {
                 spills.initializing.remove(&init_key);
             }
             if spills.shutting_down {
@@ -705,13 +723,54 @@ struct InitializingSession {
 struct InitializingGuard {
     spills: Arc<Mutex<McpSpillRegistry>>,
     key: Option<u64>,
+    child: Arc<Child>,
+    actor_abort: Option<tokio::task::AbortHandle>,
+    fork_discard: Option<(EventSink, String)>,
+}
+
+#[cfg(windows)]
+impl InitializingGuard {
+    fn disarm(&mut self) -> Option<u64> {
+        self.actor_abort = None;
+        self.fork_discard = None;
+        self.key.take()
+    }
+
+    fn unregister_and_disarm(&mut self) {
+        if let Some(key) = self.disarm() {
+            self.spills.lock().initializing.remove(&key);
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Drop for InitializingGuard {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            self.spills.lock().initializing.remove(&key);
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        self.spills.lock().initializing.remove(&key);
+        let _ = self.child.kill_tree();
+        if let Some(abort) = self.actor_abort.take() {
+            abort.abort();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let child = Arc::clone(&self.child);
+            let discard = self.fork_discard.take();
+            handle.spawn(async move {
+                if matches!(
+                    tokio::time::timeout(REAP_WAIT, child.wait()).await,
+                    Ok(Ok(_))
+                ) && let Some((sink, id)) = discard
+                {
+                    let _ = sink
+                        .confirm_fork_discard(NativeRef {
+                            id: Some(id),
+                            ..NativeRef::default()
+                        })
+                        .await;
+                }
+            });
         }
     }
 }
@@ -1363,12 +1422,98 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_mcp_config_spill_cleans_up_on_spawn_and_init_failure() {
+    fn compile_windows_claude_stub(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::windows::process::CommandExt as _;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (src, exe) = (dir.join("claude_stub.rs"), dir.join("claude_stub.exe"));
+        std::fs::write(
+            &src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--spawn-marker=")) {
+        let _ = std::fs::write(p, b"1");
+    }
+    let stdin = std::io::stdin();
+    if args.iter().any(|a| a == "--block-sink") {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(b"{bad-1\n{bad-2\n{bad-3\n");
+        let _ = out.flush();
+        if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--sent-marker=")) {
+            let _ = std::fs::write(p, b"1");
+        }
+        for rest in stdin.lock().lines() { if rest.is_err() { break; } }
+        return;
+    }
+    if args.iter().any(|a| a == "--hang-init") {
+        for rest in stdin.lock().lines() { if rest.is_err() { break; } }
+        return;
+    }
+    let mut line = String::new();
+    let n = stdin.lock().read_line(&mut line).expect("read initialize");
+    assert!(n > 0 && line.contains("\"subtype\":\"initialize\""));
+    let key = "\"request_id\":\"";
+    let start = line.find(key).expect("request_id") + key.len();
+    let end = line[start..].find('"').expect("closing quote") + start;
+    let req_id = &line[start..end];
+    if let Some(marker) = args.iter().find_map(|a| a.strip_prefix("--check-spill=")) {
+        let spill = args.iter().find_map(|a| a.strip_prefix("--mcp-config=").map(std::path::PathBuf::from)).unwrap();
+        assert!(spill.is_file() && std::fs::read_to_string(&spill).unwrap().contains("server_000"));
+        std::fs::write(marker, format!("spill={}\ninit={req_id}\n", spill.display())).unwrap();
+    }
+    let mut out = std::io::stdout().lock();
+    if args.iter().any(|a| a == "--succeed-init") {
+        writeln!(out, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}").unwrap();
+        out.flush().unwrap();
+        for rest in stdin.lock().lines() { if rest.is_err() { break; } }
+    } else {
+        writeln!(out, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"{req_id}\",\"error\":\"stub initialize refused\"}}}}").unwrap();
+        out.flush().unwrap();
+    }
+}
+"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("compile windows claude stub");
+        assert!(
+            output.status.success(),
+            "rustc stub failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        exe
+    }
 
+    #[cfg(windows)]
+    fn windows_test_driver(
+        binary: std::path::PathBuf,
+        run_dir: std::path::PathBuf,
+        extra_args: Vec<std::ffi::OsString>,
+        supervisor: Supervisor,
+    ) -> ClaudeDriver {
+        ClaudeDriver::new(
+            ClaudeConfig {
+                binary,
+                runtime_dir: Some(run_dir),
+                startup_timeout: Duration::from_secs(30),
+                extra_args,
+                ..ClaudeConfig::default()
+            },
+            supervisor,
+        )
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mcp_config_spill_cleans_up_on_spawn_and_init_failure() {
         let dir = tempfile::tempdir().unwrap();
         let run_dir_spawn = dir.path().join("run-spawn");
         let run_dir_init = dir.path().join("run-init");
@@ -1379,12 +1524,10 @@ mod tests {
         let make_spec = || make_oversized_mcp_spec(cwd.clone());
 
         // Case 1: spawn failure (missing binary) cleans up spill file immediately.
-        let missing_driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: dir.path().join("missing-claude.exe"),
-                runtime_dir: Some(run_dir_spawn.clone()),
-                ..ClaudeConfig::default()
-            },
+        let missing_driver = windows_test_driver(
+            dir.path().join("missing-claude.exe"),
+            run_dir_spawn.clone(),
+            Vec::new(),
             Supervisor::new(),
         );
         let (sink, _events) = fleet_harness::sink::channel(8);
@@ -1393,117 +1536,36 @@ mod tests {
             Err(HarnessError::Launch { .. })
         ));
         assert!(run_dir_spawn.is_dir());
-        assert!(
-            std::fs::read_dir(&run_dir_spawn).unwrap().next().is_none(),
-            "spill file must be cleaned up after spawn failure"
-        );
+        assert!(std::fs::read_dir(&run_dir_spawn).unwrap().next().is_none());
 
         // Case 2: real child observes the spill file on disk and receives the
         // `initialize` control request before refusing it; spill file is cleaned up.
         let marker = dir.path().join("init-marker.txt");
-        let fixture_src = dir.path().join("init_fail_fixture.rs");
-        let fixture_exe = dir.path().join("init_fail_fixture.exe");
-        std::fs::write(
-            &fixture_src,
-            r#"
-use std::io::{BufRead as _, Write as _};
-
-fn main() {
-    let marker = std::path::PathBuf::from(__MARKER__);
-    let spill = std::env::args()
-        .find_map(|arg| arg.strip_prefix("--mcp-config=").map(std::path::PathBuf::from))
-        .expect("missing --mcp-config flag");
-    assert!(spill.is_file(), "spill file missing on disk");
-    let body = std::fs::read_to_string(&spill).expect("read spill file");
-    assert!(body.contains("server_000"), "spill file missing server payload");
-
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    let n = stdin.lock().read_line(&mut line).expect("read initialize line");
-    assert!(n > 0 && line.contains("\"subtype\":\"initialize\""), "unexpected line: {line}");
-    let key = "\"request_id\":\"";
-    let start = line.find(key).expect("request_id") + key.len();
-    let end = line[start..].find('"').expect("closing quote") + start;
-    let req_id = &line[start..end];
-
-    std::fs::write(&marker, format!("spill={}\ninit={req_id}\n", spill.display()))
-        .expect("write marker");
-    let mut out = std::io::stdout().lock();
-    if std::env::args().any(|arg| arg == "--succeed-init") {
-        writeln!(
-            out,
-            "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}"
-        )
-        .expect("write success response");
-        out.flush().expect("flush");
-        for rest in stdin.lock().lines() {
-            if rest.is_err() {
-                break;
-            }
-        }
-    } else {
-        writeln!(
-            out,
-            "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"{req_id}\",\"error\":\"fixture initialize refused\"}}}}"
-        )
-        .expect("write error response");
-        out.flush().expect("flush");
-    }
-}
-"#
-            .replace("__MARKER__", &format!("{marker:?}")),
-        )
-        .unwrap();
-        let output = std::process::Command::new("rustc")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["--edition=2024"])
-            .arg(&fixture_src)
-            .arg("-o")
-            .arg(&fixture_exe)
-            .output()
-            .expect("compile init failure fixture");
-        assert!(
-            output.status.success(),
-            "rustc init fixture failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let failing_driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: fixture_exe.clone(),
-                runtime_dir: Some(run_dir_init.clone()),
-                ..ClaudeConfig::default()
-            },
+        let stub_exe = compile_windows_claude_stub(dir.path());
+        let failing_driver = windows_test_driver(
+            stub_exe.clone(),
+            run_dir_init.clone(),
+            vec![format!("--check-spill={}", marker.display()).into()],
             Supervisor::new(),
         );
         let (sink, _events) = fleet_harness::sink::channel(8);
         let err = failing_driver.open(make_spec(), sink).await.unwrap_err();
         match &err {
             HarnessError::Protocol(msg) => {
-                assert!(
-                    msg.contains("fixture initialize refused"),
-                    "unexpected initialize error: {msg}"
-                );
+                assert!(msg.contains("stub initialize refused"), "{msg}");
             }
             other => panic!("expected Protocol initialize error, got {other:?}"),
         }
-        let seen = std::fs::read_to_string(&marker).expect("fixture recorded spill and init");
-        assert!(seen.contains("spill="), "{seen}");
-        assert!(seen.contains("init="), "{seen}");
+        let seen = std::fs::read_to_string(&marker).expect("stub recorded spill and init");
+        assert!(seen.contains("spill=") && seen.contains("init="), "{seen}");
         assert!(run_dir_init.is_dir());
-        assert!(
-            std::fs::read_dir(&run_dir_init).unwrap().next().is_none(),
-            "spill file must be cleaned up after initialize failure"
-        );
+        assert!(std::fs::read_dir(&run_dir_init).unwrap().next().is_none());
 
         // Case 3: graceful shutdown awaits the blocking spill file deletion before returning.
-        let shutdown_driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: fixture_exe,
-                runtime_dir: Some(run_dir_shutdown.clone()),
-                extra_args: vec!["--succeed-init".into()],
-                ..ClaudeConfig::default()
-            },
+        let shutdown_driver = windows_test_driver(
+            stub_exe,
+            run_dir_shutdown.clone(),
+            vec!["--succeed-init".into()],
             Supervisor::new(),
         );
         let (sink, _events) = fleet_harness::sink::channel(8);
@@ -1514,154 +1576,136 @@ fn main() {
             std::fs::read_dir(&run_dir_shutdown)
                 .unwrap()
                 .next()
-                .is_none(),
-            "spill file must be removed before graceful shutdown returns"
+                .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    type SpillPauseHandles = (
+        std::sync::mpsc::Receiver<(std::thread::ThreadId, Option<TempMcpCleanupBarrier>)>,
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
+    #[cfg(windows)]
+    fn make_spill_pause_hooks() -> (SpillTestHooks, SpillPauseHandles) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (sent_tx, sent_rx) = std::sync::mpsc::sync_channel(1);
+        let hooks = SpillTestHooks {
+            after_write: Box::new(move |tid, barrier| {
+                let _ = entered_tx.send((tid, barrier));
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }),
+            after_send: Box::new(move || {
+                let _ = sent_tx.send(());
+            }),
+        };
+        (hooks, (entered_rx, release_tx, sent_rx))
+    }
+
+    #[cfg(windows)]
+    fn install_delete_pause(
+        driver: &ClaudeDriver,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *driver.test_hooks.before_delete.lock() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }));
+        (entered_rx, release_tx)
     }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn windows_mcp_config_spill_runs_on_blocking_pool_and_cleans_up_on_cancel() {
         use std::future::Future as _;
-        use std::sync::mpsc::sync_channel;
         use std::task::{Context, Poll, Waker};
 
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
+        let wait = Duration::from_secs(5);
 
         // 1. Failing open-authority check returns before creating the spill directory.
         let denied_run_dir = dir.path().join("run-denied");
-        let mut denied_spec = make_oversized_mcp_spec(cwd.clone());
+        let mut denied_spec = make_oversized_mcp_spec(cwd);
         denied_spec.check_open = Some(Arc::new(|| Err(HarnessError::Closed)));
-        let denied_driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: dir.path().join("missing-claude.exe"),
-                runtime_dir: Some(denied_run_dir.clone()),
-                ..ClaudeConfig::default()
-            },
+        let denied_driver = windows_test_driver(
+            dir.path().join("missing-claude.exe"),
+            denied_run_dir.clone(),
+            Vec::new(),
             Supervisor::new(),
         );
-        let (sink, _events) = fleet_harness::sink::channel(8);
         assert!(matches!(
-            denied_driver.open(denied_spec, sink).await,
+            denied_driver
+                .open(denied_spec, fleet_harness::sink::channel(8).0)
+                .await,
             Err(HarnessError::Closed)
         ));
-        assert!(
-            !denied_run_dir.exists(),
-            "failed open-authority check must prevent spill directory creation"
-        );
+        assert!(!denied_run_dir.exists());
 
-        // 2. Cancellation while `spawn_blocking` is in flight runs on a separate
-        // blocking thread and deletes the spill file on channel drop.
+        let start_mat = |run_dir: std::path::PathBuf, sid: &str, hooks: SpillTestHooks| {
+            Box::pin(materialize_windows_mcp_config_async(
+                dir.path().join("claude.exe"),
+                Some(run_dir),
+                sid.to_owned(),
+                Vec::new(),
+                Some(launch::SpilledMcpConfig {
+                    insert_at: 0,
+                    json: "{\"mcpServers\":{}}".to_owned(),
+                }),
+                PendingWriteGuard::new(TempMcpCleanup::new_unregistered()),
+                Some(hooks),
+            ))
+        };
+
+        // 2. Cancellation while `spawn_blocking` is in flight runs on a blocking thread.
         let caller_tid = std::thread::current().id();
         let inflight_run_dir = dir.path().join("run-inflight");
-        let (entered_tx, entered_rx) = sync_channel(1);
-        let (release_tx, release_rx) = sync_channel(1);
-        let (done_tx, done_rx) = sync_channel(1);
-        let mut fut = Box::pin(materialize_windows_mcp_config_async(
-            dir.path().join("claude.exe"),
-            Some(inflight_run_dir.clone()),
-            "sess-cancel-inflight".to_owned(),
-            Vec::new(),
-            Some(launch::SpilledMcpConfig {
-                insert_at: 0,
-                json: "{\"mcpServers\":{}}".to_owned(),
-            }),
-            PendingWriteGuard::new(TempMcpCleanup::new_unregistered()),
-            Some(SpillTestHooks {
-                after_write: Box::new(move |worker_tid, _barrier| {
-                    let _ = entered_tx.send(worker_tid);
-                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                }),
-                after_send: Box::new(move || {
-                    let _ = done_tx.send(());
-                }),
-            }),
-        ));
+        let (hooks, (entered_rx, release_tx, done_rx)) = make_spill_pause_hooks();
+        let mut fut = start_mat(inflight_run_dir.clone(), "sess-cancel-inflight", hooks);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        let worker_tid = entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking worker entered spill materialization");
-        assert_ne!(
-            worker_tid, caller_tid,
-            "spill file creation must run on Tokio's blocking pool, not the worker thread"
-        );
+        let (worker_tid, _) = entered_rx.recv_timeout(wait).unwrap();
+        assert_ne!(worker_tid, caller_tid);
         assert_eq!(std::fs::read_dir(&inflight_run_dir).unwrap().count(), 1);
-        // Drop the future before the blocking worker sends its result.
         drop(fut);
         release_tx.send(()).unwrap();
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking worker completed send and cleanup");
+        done_rx.recv_timeout(wait).unwrap();
         assert!(
             std::fs::read_dir(&inflight_run_dir)
                 .unwrap()
                 .next()
-                .is_none(),
-            "in-flight cancellation must remove the spill file"
+                .is_none()
         );
 
-        // 3. Cancellation after `tx.send` completed (before a second poll) drops
-        // the buffered guard on the Tokio worker thread and offloads deletion
-        // onto the blocking pool.
+        // 3. Cancellation after `tx.send` completed offloads deletion onto the blocking pool.
         let buffered_run_dir = dir.path().join("run-buffered");
-        let (entered2_tx, entered2_rx) = sync_channel(1);
-        let (allow_send_tx, allow_send_rx) = sync_channel(1);
-        let (sent_tx, sent_rx) = sync_channel(1);
-        let mut fut2 = Box::pin(materialize_windows_mcp_config_async(
-            dir.path().join("claude.exe"),
-            Some(buffered_run_dir.clone()),
-            "sess-cancel-buffered".to_owned(),
-            Vec::new(),
-            Some(launch::SpilledMcpConfig {
-                insert_at: 0,
-                json: "{\"mcpServers\":{}}".to_owned(),
-            }),
-            PendingWriteGuard::new(TempMcpCleanup::new_unregistered()),
-            Some(SpillTestHooks {
-                after_write: Box::new(move |worker_tid, barrier| {
-                    let _ = entered2_tx.send((worker_tid, barrier));
-                    let _ = allow_send_rx.recv_timeout(Duration::from_secs(5));
-                }),
-                after_send: Box::new(move || {
-                    let _ = sent_tx.send(());
-                }),
-            }),
-        ));
+        let (hooks2, (entered2_rx, allow_send_tx, sent_rx)) = make_spill_pause_hooks();
+        let mut fut2 = start_mat(buffered_run_dir.clone(), "sess-cancel-buffered", hooks2);
         assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
-        let (worker2_tid, cleanup_barrier) = entered2_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking worker entered buffered spill materialization");
-        assert_ne!(
-            worker2_tid, caller_tid,
-            "buffered spill materialization must run on Tokio's blocking pool"
-        );
-        let cleanup_barrier = cleanup_barrier.expect("cleanup barrier captured");
+        let (worker2_tid, cleanup_barrier) = entered2_rx.recv_timeout(wait).unwrap();
+        assert_ne!(worker2_tid, caller_tid);
+        let cleanup_barrier = cleanup_barrier.unwrap();
         assert_eq!(std::fs::read_dir(&buffered_run_dir).unwrap().count(), 1);
         allow_send_tx.send(()).unwrap();
-        sent_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking worker sent result into oneshot");
+        sent_rx.recv_timeout(wait).unwrap();
         assert_eq!(std::fs::read_dir(&buffered_run_dir).unwrap().count(), 1);
         drop(fut2);
-        tokio::time::timeout(Duration::from_secs(5), cleanup_barrier.wait())
+        tokio::time::timeout(wait, cleanup_barrier.wait())
             .await
-            .expect("buffered cancellation cleanup completed on blocking pool");
-        let delete_tid = cleanup_barrier
-            .delete_thread()
-            .expect("buffered cancellation delete ran");
-        assert_ne!(
-            delete_tid, caller_tid,
-            "buffered cancellation delete must run on Tokio's blocking pool"
-        );
+            .unwrap();
+        assert_ne!(cleanup_barrier.delete_thread().unwrap(), caller_tid);
         assert!(
             std::fs::read_dir(&buffered_run_dir)
                 .unwrap()
                 .next()
-                .is_none(),
-            "post-send cancellation must remove the buffered spill file"
+                .is_none()
         );
     }
 
@@ -1689,222 +1733,96 @@ fn main() {
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn windows_shutdown_waits_for_cancelled_open_paused_spill_writer() {
-        use std::sync::mpsc::sync_channel;
-
         let dir = tempfile::tempdir().unwrap();
-        let run_dir = dir.path().join("run-t1");
-        let cwd = dir.path().join("work");
+        let (run_dir, cwd, wait) = (
+            dir.path().join("run-t1"),
+            dir.path().join("work"),
+            Duration::from_secs(5),
+        );
         std::fs::create_dir_all(&cwd).unwrap();
-
-        let driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: dir.path().join("missing-claude.exe"),
-                runtime_dir: Some(run_dir.clone()),
-                ..ClaudeConfig::default()
-            },
+        let driver = windows_test_driver(
+            dir.path().join("missing-claude.exe"),
+            run_dir.clone(),
+            Vec::new(),
             Supervisor::new(),
         );
-        let (entered_tx, entered_rx) = sync_channel(1);
-        let (allow_send_tx, allow_send_rx) = sync_channel(1);
-        let (done_tx, done_rx) = sync_channel(1);
-        *driver.test_hooks.spill_hooks.lock() = Some(SpillTestHooks {
-            after_write: Box::new(move |worker_tid, _barrier| {
-                let _ = entered_tx.send(worker_tid);
-                let _ = allow_send_rx.recv_timeout(Duration::from_secs(5));
-            }),
-            after_send: Box::new(move || {
-                let _ = done_tx.send(());
-            }),
-        });
+        let (hooks, (entered_rx, allow_send_tx, done_rx)) = make_spill_pause_hooks();
+        *driver.test_hooks.spill_hooks.lock() = Some(hooks);
 
-        let (sink, _events) = fleet_harness::sink::channel(8);
-        let mut open_fut = Box::pin(driver.open(make_oversized_mcp_spec(cwd), sink));
+        let mut open_fut = Box::pin(driver.open(
+            make_oversized_mcp_spec(cwd),
+            fleet_harness::sink::channel(8).0,
+        ));
         assert!(futures::poll!(&mut open_fut).is_pending());
-        let _worker_tid = entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking writer created spill file");
+        let _ = entered_rx.recv_timeout(wait).unwrap();
         assert_eq!(std::fs::read_dir(&run_dir).unwrap().count(), 1);
         assert_eq!(driver.active_spill_count(), 1);
 
         // Cancel open while the blocking writer is paused, then start shutdown.
         drop(open_fut);
         let mut sd = Box::pin(driver.shutdown());
-        assert!(
-            futures::poll!(&mut sd).is_pending(),
-            "shutdown must stay pending while cancelled open's paused writer owns the spill file"
-        );
-
-        // Release the writer and confirm shutdown completes only after deletion finishes.
+        assert!(futures::poll!(&mut sd).is_pending());
         allow_send_tx.send(()).unwrap();
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking writer completed send and inline cleanup");
-        tokio::time::timeout(Duration::from_secs(5), sd)
-            .await
-            .expect("shutdown completed after spill cleanup");
+        done_rx.recv_timeout(wait).unwrap();
+        tokio::time::timeout(wait, sd).await.unwrap();
         assert_eq!(driver.active_spill_count(), 0);
-        assert!(
-            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
-            "spill file must be deleted before shutdown returns"
-        );
+        assert!(std::fs::read_dir(&run_dir).unwrap().next().is_none());
     }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn windows_shutdown_waits_for_buffered_cancel_blocking_delete() {
-        use std::sync::mpsc::sync_channel;
-
         let dir = tempfile::tempdir().unwrap();
-        let run_dir = dir.path().join("run-t2a");
-        let cwd = dir.path().join("work");
+        let (run_dir, cwd, wait) = (
+            dir.path().join("run-t2a"),
+            dir.path().join("work"),
+            Duration::from_secs(5),
+        );
         std::fs::create_dir_all(&cwd).unwrap();
-
-        let driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: dir.path().join("missing-claude.exe"),
-                runtime_dir: Some(run_dir.clone()),
-                ..ClaudeConfig::default()
-            },
+        let driver = windows_test_driver(
+            dir.path().join("missing-claude.exe"),
+            run_dir.clone(),
+            Vec::new(),
             Supervisor::new(),
         );
-        let (entered_tx, entered_rx) = sync_channel(1);
-        let (allow_send_tx, allow_send_rx) = sync_channel(1);
-        let (sent_tx, sent_rx) = sync_channel(1);
-        let (delete_entered_tx, delete_entered_rx) = sync_channel(1);
-        let (allow_delete_tx, allow_delete_rx) = sync_channel(1);
+        let (hooks, (entered_rx, allow_send_tx, sent_rx)) = make_spill_pause_hooks();
+        *driver.test_hooks.spill_hooks.lock() = Some(hooks);
+        let (delete_entered_rx, allow_delete_tx) = install_delete_pause(&driver);
 
-        *driver.test_hooks.spill_hooks.lock() = Some(SpillTestHooks {
-            after_write: Box::new(move |worker_tid, _barrier| {
-                let _ = entered_tx.send(worker_tid);
-                let _ = allow_send_rx.recv_timeout(Duration::from_secs(5));
-            }),
-            after_send: Box::new(move || {
-                let _ = sent_tx.send(());
-            }),
-        });
-        *driver.test_hooks.before_delete.lock() = Some(Box::new(move || {
-            let _ = delete_entered_tx.send(());
-            let _ = allow_delete_rx.recv_timeout(Duration::from_secs(5));
-        }));
-
-        let (sink, _events) = fleet_harness::sink::channel(8);
-        let mut open_fut = Box::pin(driver.open(make_oversized_mcp_spec(cwd), sink));
+        let mut open_fut = Box::pin(driver.open(
+            make_oversized_mcp_spec(cwd),
+            fleet_harness::sink::channel(8).0,
+        ));
         assert!(futures::poll!(&mut open_fut).is_pending());
-        let _ = entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking writer created spill file");
+        let _ = entered_rx.recv_timeout(wait).unwrap();
         allow_send_tx.send(()).unwrap();
-        sent_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("writer buffered guard in oneshot");
+        sent_rx.recv_timeout(wait).unwrap();
         assert_eq!(std::fs::read_dir(&run_dir).unwrap().count(), 1);
 
         // Drop open after send completed so BlockingDeleteGuard runs and pauses.
         drop(open_fut);
-        delete_entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking delete guard paused before removing spill file");
+        delete_entered_rx.recv_timeout(wait).unwrap();
         assert_eq!(std::fs::read_dir(&run_dir).unwrap().count(), 1);
-
         let mut sd = Box::pin(driver.shutdown());
-        assert!(
-            futures::poll!(&mut sd).is_pending(),
-            "shutdown must stay pending while BlockingDeleteGuard is paused"
-        );
-
+        assert!(futures::poll!(&mut sd).is_pending());
         allow_delete_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), sd)
-            .await
-            .expect("shutdown completed after blocking delete resumed");
+        tokio::time::timeout(wait, sd).await.unwrap();
         assert_eq!(driver.active_spill_count(), 0);
-        assert!(
-            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
-            "spill file must be deleted before shutdown returns"
-        );
+        assert!(std::fs::read_dir(&run_dir).unwrap().next().is_none());
     }
 
     #[cfg(windows)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_late_shutdown_before_live_insert_aborts_open_without_deadlock() {
-        use std::os::windows::process::CommandExt as _;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         let dir = tempfile::tempdir().unwrap();
         let run_dir = dir.path().join("run-t2b");
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
-
-        let fixture_src = dir.path().join("late_shutdown_fixture.rs");
-        let fixture_exe = dir.path().join("late_shutdown_fixture.exe");
-        std::fs::write(
-            &fixture_src,
-            r#"
-use std::io::{BufRead as _, Write as _};
-
-fn main() {
-    if let Some(p) = std::env::args().find_map(|a| a.strip_prefix("--spawn-marker=").map(str::to_owned)) {
-        let _ = std::fs::write(p, b"1");
-    }
-    let stdin = std::io::stdin();
-    if std::env::args().any(|a| a == "--hang-init") {
-        for rest in stdin.lock().lines() {
-            if rest.is_err() {
-                break;
-            }
-        }
-        return;
-    }
-    let mut line = String::new();
-    let n = stdin.lock().read_line(&mut line).expect("read initialize");
-    assert!(n > 0 && line.contains("\"subtype\":\"initialize\""));
-    let key = "\"request_id\":\"";
-    let start = line.find(key).expect("request_id") + key.len();
-    let end = line[start..].find('"').expect("closing quote") + start;
-    let req_id = &line[start..end];
-    let mut out = std::io::stdout().lock();
-    writeln!(
-        out,
-        "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}"
-    )
-    .expect("write init ok");
-    out.flush().expect("flush");
-    for rest in stdin.lock().lines() {
-        if rest.is_err() {
-            break;
-        }
-    }
-}
-"#,
-        )
-        .unwrap();
-        let output = std::process::Command::new("rustc")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["--edition=2024"])
-            .arg(&fixture_src)
-            .arg("-o")
-            .arg(&fixture_exe)
-            .output()
-            .expect("compile late shutdown fixture");
-        assert!(
-            output.status.success(),
-            "rustc late shutdown fixture failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let make_drv = |run: &std::path::Path, extra: Vec<std::ffi::OsString>| {
-            ClaudeDriver::new(
-                ClaudeConfig {
-                    binary: fixture_exe.clone(),
-                    runtime_dir: Some(run.to_path_buf()),
-                    startup_timeout: Duration::from_secs(30),
-                    extra_args: extra,
-                    ..ClaudeConfig::default()
-                },
-                Supervisor::new(),
-            )
+        let stub_exe = compile_windows_claude_stub(dir.path());
+        let make_drv = |run: &std::path::Path, extra: Vec<std::ffi::OsString>, sup: Supervisor| {
+            windows_test_driver(stub_exe.clone(), run.to_path_buf(), extra, sup)
         };
-        let driver = make_drv(&run_dir, Vec::new());
+        let driver = make_drv(&run_dir, vec!["--succeed-init".into()], Supervisor::new());
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
         *driver.test_hooks.before_live_insert.lock() = Some(BeforeLiveInsertHook {
@@ -1958,7 +1876,7 @@ fn main() {
 
         // Shutdown while a spawned child is blocked inside initialize cancels and cleans up promptly.
         let hang_run_dir = dir.path().join("run-init-hang");
-        let hang_driver = make_drv(&hang_run_dir, vec!["--hang-init".into()]);
+        let hang_driver = make_drv(&hang_run_dir, vec!["--hang-init".into()], Supervisor::new());
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
         *hang_driver.test_hooks.on_initializing.lock() = Some(init_tx);
         let hang_open_driver = hang_driver.clone();
@@ -1994,16 +1912,10 @@ fn main() {
         let spill_drv = make_drv(
             &spill_dir,
             vec![format!("--spawn-marker={}", marker.display()).into()],
+            Supervisor::new(),
         );
-        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        *spill_drv.test_hooks.spill_hooks.lock() = Some(SpillTestHooks {
-            after_write: Box::new(move |_, _| {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv_timeout(wait);
-            }),
-            after_send: Box::new(|| {}),
-        });
+        let (hooks, (entered_rx, release_tx, _sent_rx)) = make_spill_pause_hooks();
+        *spill_drv.test_hooks.spill_hooks.lock() = Some(hooks);
         let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut spill_spec = make_oversized_mcp_spec(dir.path().join("work"));
         let flag = Arc::clone(&hook_ran);
@@ -2011,7 +1923,7 @@ fn main() {
         let mut spill_open =
             Box::pin(spill_drv.open(spill_spec, fleet_harness::sink::channel(8).0));
         assert!(futures::poll!(&mut spill_open).is_pending());
-        entered_rx.recv_timeout(wait).unwrap();
+        let _ = entered_rx.recv_timeout(wait).unwrap();
         let mut spill_sd = Box::pin(spill_drv.shutdown());
         assert!(futures::poll!(&mut spill_sd).is_pending());
         release_tx.send(()).unwrap();
@@ -2023,13 +1935,113 @@ fn main() {
         assert!(!hook_ran.load(Ordering::SeqCst) && !marker.exists());
         assert_eq!(spill_drv.active_spill_count(), 0);
         assert!(std::fs::read_dir(&spill_dir).unwrap().next().is_none());
+
+        // Revoked caller authority while waiting on the spill lock blocks spawn and cleans up.
+        let (auth_dir, auth_marker) = (dir.path().join("run-auth"), dir.path().join("auth.txt"));
+        let auth_drv = make_drv(
+            &auth_dir,
+            vec![
+                "--succeed-init".into(),
+                format!("--spawn-marker={}", auth_marker.display()).into(),
+            ],
+            Supervisor::new(),
+        );
+        let (auth_pre_tx, auth_pre_rx) = std::sync::mpsc::sync_channel(1);
+        let auth_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let auth_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let auth_hook = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut auth_spec = make_oversized_mcp_spec(dir.path().join("work"));
+        let (c_calls, c_ok) = (Arc::clone(&auth_calls), Arc::clone(&auth_ok));
+        auth_spec.check_open = Some(Arc::new(move || {
+            if c_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                let _ = auth_pre_tx.send(());
+            }
+            if c_ok.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(HarnessError::Unavailable("authority revoked".into()))
+            }
+        }));
+        let h_flag = Arc::clone(&auth_hook);
+        auth_spec.on_process = Some(Arc::new(move |_| h_flag.store(true, Ordering::SeqCst)));
+        let (auth_hooks, (w_rx, r_tx, _)) = make_spill_pause_hooks();
+        *auth_drv.test_hooks.spill_hooks.lock() = Some(auth_hooks);
+        let auth_open_drv = auth_drv.clone();
+        let auth_task = tokio::spawn(async move {
+            auth_open_drv
+                .open(auth_spec, fleet_harness::sink::channel(8).0)
+                .await
+                .map(|_| ())
+        });
+        let _ = w_rx.recv_timeout(wait).unwrap();
+        let hold = auth_drv.mcp_spills.lock();
+        r_tx.send(()).unwrap();
+        auth_pre_rx.recv_timeout(wait).unwrap();
+        auth_ok.store(false, Ordering::SeqCst);
+        drop(hold);
+        let auth_res = tokio::time::timeout(wait, auth_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(auth_res, Err(HarnessError::Unavailable(ref m)) if m == "authority revoked"),
+            "unexpected result: {auth_res:?}"
+        );
+        assert!(!auth_hook.load(Ordering::SeqCst) && !auth_marker.exists());
+        assert_eq!(auth_drv.active_spill_count(), 0);
+        assert!(std::fs::read_dir(&auth_dir).unwrap().next().is_none());
+
+        // Dropping an initializing open with a full sink kills the child, aborts the actor, and cleans up.
+        let (cancel_dir, sent_marker) =
+            (dir.path().join("run-cancel"), dir.path().join("sent.txt"));
+        let cancel_sup = Supervisor::new();
+        let cancel_drv = make_drv(
+            &cancel_dir,
+            vec![
+                "--block-sink".into(),
+                format!("--sent-marker={}", sent_marker.display()).into(),
+            ],
+            cancel_sup.clone(),
+        );
+        let (c_init_tx, c_init_rx) = tokio::sync::oneshot::channel();
+        *cancel_drv.test_hooks.on_initializing.lock() = Some(c_init_tx);
+        let (full_sink, _rx_held) = fleet_harness::sink::channel(1);
+        let cancel_open_drv = cancel_drv.clone();
+        let cancel_work = dir.path().join("work");
+        let cancel_task = tokio::spawn(async move {
+            cancel_open_drv
+                .open(make_oversized_mcp_spec(cancel_work), full_sink)
+                .await
+                .map(|_| ())
+        });
+        tokio::time::timeout(Duration::from_secs(10), c_init_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + wait;
+        while !sent_marker.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sent_marker.exists() && cancel_sup.live_count() == 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_task.abort();
+        let _ = cancel_task.await;
+        tokio::time::timeout(budget, cancel_drv.shutdown_with_spill_drain_timeout(budget))
+            .await
+            .unwrap();
+        let reap_deadline = Instant::now() + budget;
+        while cancel_sup.live_count() > 0 && Instant::now() < reap_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cancel_sup.live_count(), 0);
+        assert_eq!(cancel_drv.active_spill_count(), 0);
+        assert!(std::fs::read_dir(&cancel_dir).unwrap().next().is_none());
     }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn windows_shutdown_spill_drain_timeout_returns_bounded_with_path_free_warn() {
         use std::fmt::Write as _;
-        use std::sync::mpsc::sync_channel;
 
         struct CaptureWarn(Arc<Mutex<Vec<String>>>);
 
@@ -2071,53 +2083,33 @@ fn main() {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let run_dir = dir.path().join("run-t2c-unique-marker");
-        let cwd = dir.path().join("work");
+        let (run_dir, cwd, wait) = (
+            dir.path().join("run-t2c-unique-marker"),
+            dir.path().join("work"),
+            Duration::from_secs(5),
+        );
         std::fs::create_dir_all(&cwd).unwrap();
-
-        let driver = ClaudeDriver::new(
-            ClaudeConfig {
-                binary: dir.path().join("missing-claude.exe"),
-                runtime_dir: Some(run_dir.clone()),
-                ..ClaudeConfig::default()
-            },
+        let driver = windows_test_driver(
+            dir.path().join("missing-claude.exe"),
+            run_dir.clone(),
+            Vec::new(),
             Supervisor::new(),
         );
-        let (entered_tx, entered_rx) = sync_channel(1);
-        let (allow_send_tx, allow_send_rx) = sync_channel(1);
-        let (sent_tx, sent_rx) = sync_channel(1);
-        let (delete_entered_tx, delete_entered_rx) = sync_channel(1);
-        let (allow_delete_tx, allow_delete_rx) = sync_channel(1);
+        let (hooks, (entered_rx, allow_send_tx, sent_rx)) = make_spill_pause_hooks();
+        *driver.test_hooks.spill_hooks.lock() = Some(hooks);
+        let (delete_entered_rx, allow_delete_tx) = install_delete_pause(&driver);
 
-        *driver.test_hooks.spill_hooks.lock() = Some(SpillTestHooks {
-            after_write: Box::new(move |_worker_tid, barrier| {
-                let _ = entered_tx.send(barrier);
-                let _ = allow_send_rx.recv_timeout(Duration::from_secs(5));
-            }),
-            after_send: Box::new(move || {
-                let _ = sent_tx.send(());
-            }),
-        });
-        *driver.test_hooks.before_delete.lock() = Some(Box::new(move || {
-            let _ = delete_entered_tx.send(());
-            let _ = allow_delete_rx.recv_timeout(Duration::from_secs(5));
-        }));
-
-        let (sink, _events) = fleet_harness::sink::channel(8);
-        let mut open_fut = Box::pin(driver.open(make_oversized_mcp_spec(cwd), sink));
+        let mut open_fut = Box::pin(driver.open(
+            make_oversized_mcp_spec(cwd),
+            fleet_harness::sink::channel(8).0,
+        ));
         assert!(futures::poll!(&mut open_fut).is_pending());
-        let barrier = entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking writer entered")
-            .expect("barrier captured");
+        let (_, barrier) = entered_rx.recv_timeout(wait).unwrap();
+        let barrier = barrier.unwrap();
         allow_send_tx.send(()).unwrap();
-        sent_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("writer sent guard");
+        sent_rx.recv_timeout(wait).unwrap();
         drop(open_fut);
-        delete_entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking delete paused");
+        delete_entered_rx.recv_timeout(wait).unwrap();
 
         let logs = Arc::new(Mutex::new(Vec::new()));
         let _guard = tracing::subscriber::set_default(CaptureWarn(Arc::clone(&logs)));
@@ -2126,28 +2118,20 @@ fn main() {
             driver.shutdown_with_spill_drain_timeout(Duration::from_millis(50)),
         )
         .await
-        .expect("shutdown returned within bounded spill drain budget");
+        .unwrap();
 
         let captured = logs.lock().clone();
-        assert!(
-            captured.iter().any(|line| {
-                line.contains("timed out waiting for temporary MCP config cleanup during shutdown")
-                    && line.contains("remaining=1")
-            }),
-            "expected bounded drain warning, got {captured:?}"
-        );
+        assert!(captured.iter().any(|line| {
+            line.contains("timed out waiting for temporary MCP config cleanup during shutdown")
+                && line.contains("remaining=1")
+        }));
         for line in &captured {
-            assert!(
-                !line.contains("run-t2c-unique-marker") && !line.contains("claude-mcp-"),
-                "warning must not include temporary paths: {line}"
-            );
+            assert!(!line.contains("run-t2c-unique-marker") && !line.contains("claude-mcp-"));
         }
 
         // Release paused delete so background cleanup finishes cleanly before tempdir drops.
         allow_delete_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
-            .await
-            .expect("released delete completed");
+        tokio::time::timeout(wait, barrier.wait()).await.unwrap();
         assert_eq!(driver.active_spill_count(), 0);
         assert!(std::fs::read_dir(&run_dir).unwrap().next().is_none());
     }
