@@ -1022,7 +1022,9 @@ impl SessionManager {
             .store()
             .read(move |db| fleet_store::turns::get(db, id, turn))
             .await?;
-        let state = match entry.and_then(|entry| entry.outcome) {
+        let stored = entry.and_then(|entry| entry.outcome);
+        let last = row.last_turn.as_ref().filter(|last| last.turn == turn);
+        let state = match stored.as_ref().or(last.map(|last| &last.outcome)) {
             Some(Completed) => "completed",
             Some(Interrupted) => "cancelled",
             Some(_) => "failed",

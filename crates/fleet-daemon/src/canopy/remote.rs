@@ -510,6 +510,12 @@ impl RemoteService {
         let Some(id) = *session else {
             return Ok((missing(), Arc::new(enabled)));
         };
+        let linked = links
+            .iter()
+            .find(|(owner, session, _, key)| owner == account && *session == id && key == message);
+        let Some((_, _, turn, _)) = linked else {
+            return Ok((missing(), Arc::new(enabled)));
+        };
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(DENY)?;
         let closed = sessions.tab_closed(id);
         if closed.load(Ordering::Acquire) {
@@ -524,19 +530,11 @@ impl RemoteService {
         if row.hidden || row.parent.is_some() || row.worktree_id != Some(*tree) {
             return Err(DENY);
         }
-        let linked = links
-            .iter()
-            .find(|(owner, session, _, key)| owner == account && *session == id && key == message);
-        let reply = if let Some((_, _, turn, _)) = linked {
-            let (state, stopped) = sessions.slack_status(&row, *turn).await.map_err(|_| DENY)?;
-            let mut reply = serde_json::json!({"state":state,"worktreeId":tree});
-            if stopped {
-                reply["closed"] = true.into();
-            }
-            reply.into()
-        } else {
-            missing()
-        };
+        let (state, stopped) = sessions.slack_status(&row, *turn).await.map_err(|_| DENY)?;
+        let mut reply = serde_json::json!({"state":state,"worktreeId":tree});
+        if stopped {
+            reply["closed"] = true.into();
+        }
         let Some(latest) = get().await? else {
             return Ok((missing(), Arc::new(enabled)));
         };
@@ -559,7 +557,7 @@ impl RemoteService {
         let access = move || {
             enabled() && !closed.load(Ordering::Acquire) && trees.checkout_current(tree, &checkout)
         };
-        Ok((reply, Arc::new(access)))
+        Ok((reply.into(), Arc::new(access)))
     }
 
     #[cfg(feature = "test-support")]

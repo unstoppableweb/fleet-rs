@@ -14823,6 +14823,7 @@ mod leases {
 
     #[tokio::test]
     async fn slack_account_owns_threads_and_replies() {
+        use fleet_store::WriteCmd::UpsertTurn;
         use serde_json::json;
         let (rig, provider) = slack_rig().await;
         let remote = rig.kernel.remote_control();
@@ -14836,11 +14837,20 @@ mod leases {
         let id = raw.parse().unwrap();
         let read = async |chat: &str, message: &str| {
             let result = remote.read_slack(None, chat, message, || true);
-            result.await.map(|(reply, _)| reply.to_json())
+            result.await.map(|(reply, access)| {
+                let value = reply.to_json();
+                if value["state"] == "not_found" {
+                    assert!(access(), "Missing reply");
+                }
+                value
+            })
         };
         let missing = Ok(json!({"state":"not_found"}));
         assert_eq!(read(raw, "msg").await, missing, "Direct session");
         assert_eq!(read("thread", "other").await, missing);
+        let stale = Some((0, String::new()));
+        let unknown = remote.read_slack(stale, "thread", "other", || true);
+        assert!(unknown.await.is_err(), "Unknown message owner");
         let checks = AtomicU64::new(0);
         let open = || checks.fetch_add(1, Ordering::SeqCst) == 0;
         let late = remote.read_slack(None, "thread", "msg", open);
@@ -14854,6 +14864,23 @@ mod leases {
         assert_eq!(read("thread", "msg").await.unwrap(), done);
         let failure = read("thread", "next").await.unwrap();
         assert_eq!(failure["state"], "failed");
+        let store = &kernel.deps.store;
+        for (key, message, expected) in [(failed, "next", "failed"), (turn, "msg", "queued")] {
+            let record = store.read(move |db| fleet_store::turns::get(db, id, key));
+            let saved = record.await.unwrap().unwrap();
+            let mut entry = saved.clone();
+            entry.outcome = Some(TurnOutcome::Interrupted);
+            store.write(UpsertTurn(entry.clone())).await.unwrap();
+            let status = read("thread", message).await.unwrap();
+            assert_eq!(status["state"], "cancelled", "Stored outcome {message}");
+            entry.outcome = None;
+            entry.ended_at = None;
+            entry.native_end = None;
+            store.write(UpsertTurn(entry)).await.unwrap();
+            let status = read("thread", message).await.unwrap();
+            assert_eq!(status["state"], expected, "Pending outcome {message}");
+            store.write(UpsertTurn(saved)).await.unwrap();
+        }
         remote.advance_slack_time();
         let next = remote.deliver_slack("three", "other", "msg", "hi", || true);
         slack_idle(kernel, &next.await.unwrap(), None).await;
@@ -14870,7 +14897,10 @@ mod leases {
         assert!(!access(), "Status at tab close");
         wait_for("Other tab", || async { visible().then_some(()) }).await;
         assert!(prepare().await.is_err(), "Status during close");
+        assert_eq!(read("thread", "other").await, missing, "Closing tab");
         close.await.unwrap();
+        assert_eq!(read("thread", "other").await, missing, "Hidden tab");
+        assert!(prepare().await.is_err(), "Hidden status");
         tab(false).await.unwrap();
         assert!(pending.await.is_err(), "Status across close");
         let (_, fresh) = prepare().await.expect("Status on reopen");
@@ -14880,6 +14910,7 @@ mod leases {
             slack_settings(kernel, rig.worktree, enabled, master).await;
             let off = Err("This computer isn't listening for Slack mentions yet.");
             assert_eq!(read("thread", "msg").await, off, "Read switch");
+            assert_eq!(read("thread", "other").await, off, "Unknown message switch");
         }
         slack_settings(kernel, rig.worktree, true, true).await;
         provider.second_account.store(true, Ordering::SeqCst);
@@ -14933,6 +14964,12 @@ mod leases {
         let current = prepare().await;
         trees.set_draining(rig.worktree, true).unwrap();
         assert!(!current(), "Status during drain");
+        let known = remote.read_slack(None, "thread", "msg", || true);
+        assert!(known.await.is_err(), "Checkout status");
+        let unknown = remote.read_slack(None, "thread", "other", || true);
+        let (reply, access) = unknown.await.expect("Unknown message during drain");
+        assert_eq!(reply.to_json(), serde_json::json!({"state":"not_found"}));
+        assert!(access(), "Unknown message reply");
         trees.set_draining(rig.worktree, false).unwrap();
         rig.kernel.sessions.park(id).await.unwrap();
         let src = rig.tmp.path().join("src");
