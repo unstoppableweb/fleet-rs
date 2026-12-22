@@ -1865,6 +1865,15 @@ impl Kernel {
             crate::policy::authority(&body),
             &self.deps.config.agent_grants,
         )?;
+        if let R::UpdateSessionPlugins { patch, .. } | R::UpdateProjectPlugins { patch, .. } = &body
+            && !patch.extensions.is_empty()
+            && !matches!(ctx.caller, Caller::Person)
+        {
+            return Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Unauthorized,
+                "Only the person can change extension consent.",
+            ));
+        }
         if admitted == crate::policy::Admitted::AgentMcpSignIn {
             self.audit_agent_mcp_sign_in(ctx, &body);
         }

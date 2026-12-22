@@ -12,6 +12,11 @@ caller's delegates and descendants. Discovery, peer messages and usage reads use
 the scopes below.
 Session rows include the `labels` map. The map is `{}` when the session has no labels.
 
+`fleet_delegate` uses the current project extension approvals when the child
+gets a slot. It does not copy the parent's own approvals. Only an effective
+plugin can use an approval. A resumed child keeps its own snapshot. Delegation
+cannot grant consent or change an extension mode.
+
 | Tool | Use it to |
 |---|---|
 | `fleet_delegate` | start a background agent session on a task |

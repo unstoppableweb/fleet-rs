@@ -256,6 +256,80 @@ fn profile(id: EndpointId, url: &str) -> EndpointProfile {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_events() {
+    use crate::plugins::{install_notes, notes_patch};
+    use serde_json::json;
+
+    let mut rig = rig().await;
+    let project = rig.project;
+    let mine = Catalog::ProjectPlugins { project };
+    let source = TempDir::new().unwrap();
+    let dir = source.path().join("notes");
+    let digest = install_notes(&rig.kernel, &dir).await;
+    assert_eq!(wait_catalogs(&mut rig.all, 1).await, [Catalog::Plugins]);
+    let mut person = RequestCtx::internal();
+    person.caller = fleet_daemon::ctx::Caller::Person;
+    let patch = notes_patch(&digest, "declared");
+    let kernel = &rig.kernel;
+    let service = &kernel.deps.plugins;
+    let mut project_patch = patch.clone();
+    project_patch.enable.push("notes".into());
+    let approve = R::UpdateProjectPlugins {
+        project,
+        patch: project_patch,
+    };
+    kernel.handle(&person, approve.clone()).await.unwrap();
+    let initial = service.project_selection(project).await.unwrap();
+    kernel.handle(&person, approve).await.unwrap();
+    assert_eq!(wait_catalogs(&mut rig.all, 1).await, [mine]);
+    let req = serde_json::from_value(json!({"harness":{"kind":"fake"},"cwd":dir})).unwrap();
+    let session = kernel.sessions.create(&person, req).await.unwrap().id;
+    let mut events = kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let enable = R::UpdateSessionPlugins { session, patch };
+    kernel.handle(&person, enable.clone()).await.unwrap();
+    kernel.handle(&person, enable).await.unwrap();
+    std::fs::write(dir.join("README"), "new root").unwrap();
+    rig.handle(R::UpdatePlugin {
+        name: "notes".into(),
+    })
+    .await;
+    let stale = service.project_selection(project).await.unwrap();
+    assert_eq!(stale.generation, initial.generation + 1);
+    assert_eq!(json!(stale.selection)["extensions"][0]["stale"], true);
+    let changes = wait_catalogs(&mut rig.all, 2).await;
+    assert_eq!(changes.len(), 2);
+    assert!(changes.contains(&mine) && changes.contains(&Catalog::Plugins));
+    rig.handle(R::RemovePlugin {
+        name: "notes".into(),
+    })
+    .await;
+    assert_eq!(
+        service.project_selection(project).await.unwrap().generation,
+        stale.generation + 1
+    );
+    let mut seen = Vec::new();
+    while let Some(Some(delivery)) = events.next().now_or_never() {
+        if let Delivery::Event(event) = delivery
+            && let EventBody::SessionPlugins(info) = &*event.body
+            && info.session == session
+        {
+            seen.push((info.generation, json!(info.selection)["extensions"].clone()));
+        }
+    }
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].0, 1);
+    assert_eq!(seen[1].0, 2);
+    assert_eq!(seen[1].1[0]["stale"], true);
+    assert_eq!(seen[2], (3, json!(null)));
+    let removed = wait_catalogs(&mut rig.all, 2).await;
+    assert_eq!(removed.len(), 2);
+    assert!(removed.contains(&mine) && removed.contains(&Catalog::Plugins));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_catalog_and_project_default_changes_are_announced_once_each() {
     let mut rig = rig().await;
     let project = rig.project;
@@ -290,6 +364,7 @@ async fn plugin_catalog_and_project_default_changes_are_announced_once_each() {
 
     // A project's defaults, replaced then patched; the same again is quiet.
     let selection = PluginSelection {
+        extensions: Vec::new(),
         mcp_servers: Vec::new(),
         enabled: vec!["ud-perf".into()],
         disabled_skills: Vec::new(),

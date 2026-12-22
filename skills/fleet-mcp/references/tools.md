@@ -107,6 +107,12 @@ Check the session state and request the reopen again if needed.
 | `fleet_session_fork` | `session`* | Forks a settled (idle, parked or stopped) top-level session beside it in the same worktree with the same harness and settings. An explicit native sign-in choice takes precedence over a stored endpoint. Fleet does not add a default endpoint to a native source. Claude Code and ACP copy the recorded native point. Codex uses the current thread history without a pinned turn. Titled `<title> (fork)`; ends idle, no turn sent; the source is untouched. Returns the new session (same shape as `fleet_session`). Not idempotent: each call makes a new fork. Refused with the reason: `Unsupported` if the harness cannot fork; `Conflict` while a turn runs or waits on an approval, or for a delegate, a closed tab, a starting or failed session, or a repaired source. MCP does not offer fresh-history forks. ACP can fork only when no input is queued or running and the recorded point is still the latest native point. Otherwise it returns a retryable error with the reason. |
 | `fleet_session_stop` | `session`*, `scope`, `idempotency_key` | DESTRUCTIVE: ends the agent; only `fleet_session_resume` brings it back. Without `scope: tree`, stopping only the parent ends pending retries for its delegates. Other delegate work continues. An unconfirmed ACP close returns a refusal with retry instructions and keeps the session record |
 
+Extension consent is separate from `plugins`. `fleet_session_create` and
+`fleet_session_fork` copy current project approvals at admission. They do not
+copy the source session's own approvals. A checkout path alone gives no consent.
+An empty plugin list keeps approvals inactive. Resume uses the session snapshot.
+Only the person can change consent. No MCP tool grants it.
+
 ## Scheduled sends
 
 | Tool | Arguments | Notes |

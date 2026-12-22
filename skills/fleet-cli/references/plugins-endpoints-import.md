@@ -66,8 +66,8 @@ fleet plugin rm ud-rust                                # also removes it from ev
 
 ### Selecting plugins
 
-A selection is "enabled plugins" plus "skills switched off" plus "enabled managed MCP
-servers" (`fleet mcp-server`). It exists at two levels:
+A selection contains enabled plugins, disabled skills, managed MCP servers and
+separate extension approvals. It exists at two levels:
 
 ```bash
 fleet project plugins app                               # show the project default (for NEW sessions)
@@ -91,6 +91,28 @@ Flags (both commands): `--enable P`, `--disable P`, `--enable-skill P:S`,
 the managed MCP servers are kept. `P:S` names a skill, command or agent of plugin `P`.
 `fleet session new --mcp-server NAME` (repeatable) sets a session's MCP servers at
 creation, independently of `--plugin`.
+
+**Extension consent (person only).** Agents cannot approve, change mode or disable
+an extension. Ask the person. Installation and `--enable` do not grant consent.
+The person can use these repeatable flags on `fleet session plugins` and
+`fleet project plugins`. Do not combine them with `--none` or `--only`.
+
+- `--enable-extension ID:DIGEST:GRANTS:MODE` approves the reviewed member.
+  Read `fleet plugin skills <plugin>` first. Use the complete root SHA-256 and all
+  manifest grants, even for a restricted mode. Separate grants with `+`. Use `-` for none.
+  If grants are unknown, the person must update the plugin and review it again.
+- `--extension-mode ID:DIGEST:GRANTS:MODE` changes a current approval.
+  `declared` uses the manifest grants. `tools_only` requires `tools`.
+  `panel_only` requires `ui.session_panel`.
+- `--disable-extension ID` removes only the approval. A changed digest or grant
+  makes an approval stale. Review the current member before enabling it again.
+
+For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
+`--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
+effective plugin can use it. An approval alone does not run code.
+New project sessions, forks and delegated children copy current project approvals
+at admission. A resume uses the saved session choices. A checkout path alone
+does not give consent. JSON omits `extensions` when the selection has no approvals.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
 - Fleet stores a session change at once. A running turn continues with its current configuration.

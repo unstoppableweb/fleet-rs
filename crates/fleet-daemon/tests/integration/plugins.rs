@@ -209,6 +209,10 @@ struct RecSession {
 
 #[async_trait]
 impl HarnessSession for RecSession {
+    fn history_fork_point(&self, turn: TurnId) -> Option<String> {
+        self.inner.history_fork_point(turn)
+    }
+
     fn native_ref(&self) -> fleet_core::model::NativeRef {
         self.inner.native_ref()
     }
@@ -1353,6 +1357,192 @@ async fn a_selection_made_at_create_is_persisted_reported_and_survives_a_restart
         sel(&[CODEWORD], &["fleet-codeword:codeword-beta"])
     );
     assert_eq!(kernel.deps.plugins.list().await.unwrap().len(), 2);
+}
+
+pub(super) async fn install_notes(kernel: &Kernel, dir: &Path) -> String {
+    std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"notes"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fleet-extension.toml"),
+        "api='0.1'\ngrants=['tools','ui.session_panel']",
+    )
+    .unwrap();
+    std::fs::write(dir.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: dir.to_owned(),
+            root: None,
+        })
+        .await
+        .unwrap()
+        .0
+        .root
+}
+
+pub(super) fn notes_patch(digest: &str, mode: &str) -> PluginPatch {
+    serde_json::from_value(serde_json::json!({
+        "extensions":[{"op":"enable","id":"notes","digest":digest,
+            "grants":["tools","ui.session_panel"],"mode":mode}]
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_scope() {
+    use fleet_protocol::RequestBody as Request;
+    use serde_json::{json, to_value};
+
+    let rig = rig().await;
+    let kernel = &rig.kernel;
+    let service = &kernel.deps.plugins;
+    let digest = install_notes(kernel, &rig.cwd.join("notes")).await;
+    let mut person = RequestCtx::internal();
+    person.caller = fleet_daemon::ctx::Caller::Person;
+    git(&rig.cwd, &["init", "-q", "-b", "main"]);
+    git(&rig.cwd, &["commit", "--allow-empty", "-qm", "initial"]);
+    let source = ProjectSource::Local {
+        path: rig.cwd.clone(),
+    };
+    let project = kernel
+        .projects
+        .add(&person, None, source, None)
+        .await
+        .unwrap()
+        .id;
+    let worktree = kernel
+        .worktrees
+        .create(&person, project, None, None, None)
+        .await
+        .unwrap()
+        .worktree;
+    let mut req = rig.req("fake", None, &[]);
+    req.worktree = Some(worktree.id);
+    req.cwd = None;
+    let source = kernel.sessions.create(&person, req.clone()).await.unwrap();
+    let session = source.id;
+    let mode =
+        |selection: PluginSelection| to_value(selection).unwrap()["extensions"][0]["mode"].clone();
+    let ordinary = PluginPatch {
+        enable: vec!["notes".into()],
+        ..Default::default()
+    };
+    assert!(mode(rig.patch(session, ordinary).await.selection).is_null());
+    let enable = Request::UpdateSessionPlugins {
+        session,
+        patch: notes_patch(&digest, "tools_only"),
+    };
+    kernel.handle(&person, enable).await.unwrap();
+    let replace = |enabled_plugins| Request::SetSessionPlugins {
+        session,
+        enabled_plugins,
+        disabled_skills: vec![],
+        mcp_servers: None,
+    };
+    for names in [vec![], vec!["notes".into()]] {
+        kernel.handle(&person, replace(names)).await.unwrap();
+        assert_eq!(mode(rig.info(session).await.selection), "tools_only");
+    }
+    let project_patch = |mode| Request::UpdateProjectPlugins {
+        project,
+        patch: notes_patch(&digest, mode),
+    };
+    kernel
+        .handle(&person, project_patch("declared"))
+        .await
+        .unwrap();
+    let stored = service.project_selection(project).await.unwrap();
+    let set = |selection| Request::SetProjectPlugins {
+        project,
+        selection,
+        mcp_servers: None,
+    };
+    kernel
+        .handle(&person, set(rig.info(session).await.selection))
+        .await
+        .unwrap();
+    kernel
+        .handle(&person, set(PluginSelection::none()))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.project_selection(project).await.unwrap().selection,
+        stored.selection
+    );
+    let duplicate = json!({"op":"disable","id":"notes"});
+    let mixed = Request::UpdateSessionPlugins {
+        session,
+        patch: serde_json::from_value(json!({
+            "disable":["notes"], "extensions":[duplicate,duplicate]
+        }))
+        .unwrap(),
+    };
+    assert!(kernel.handle(&person, mixed).await.is_err());
+    assert!(rig.info(session).await.selection.is_enabled("notes"));
+    let inherited = kernel.sessions.create(&person, req.clone()).await.unwrap();
+    let initial = rig.info(inherited.id).await;
+    assert_eq!(initial.generation, 0);
+    assert_eq!(initial.selection.enabled.len(), 0);
+    assert_eq!(mode(initial.selection), "declared");
+    req.plugins = Some(vec![]);
+    let empty = kernel.sessions.create(&person, req).await.unwrap();
+    assert_eq!(mode(rig.info(empty.id).await.selection), "declared");
+    let mut cwd_only = rig.req("fake", None, &[]);
+    cwd_only.cwd = Some(worktree.path.join("nested"));
+    std::fs::create_dir(worktree.path.join("nested")).unwrap();
+    let outside = kernel.sessions.create(&person, cwd_only).await.unwrap();
+    assert_eq!(outside.checkout, Some(worktree.id));
+    assert!(outside.project_id.is_none());
+    assert!(mode(rig.info(outside.id).await.selection).is_null());
+    let (settled, release) = kernel.sessions.turn_idle_pause().arm(session);
+    rig.send(session).await.unwrap();
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
+    let (admitted, release) = kernel.sessions.fork_admitted_pause().arm(session);
+    let fork = kernel.sessions.fork(&person, session);
+    let change = async {
+        tokio::time::timeout(WAIT, admitted).await.unwrap().unwrap();
+        kernel
+            .handle(&person, project_patch("panel_only"))
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+    };
+    let (fork, ()) = tokio::join!(fork, change);
+    let fork = rig.info(fork.unwrap().id).await.selection;
+    assert!(fork.is_enabled("notes"));
+    assert_eq!(mode(fork), "panel_only");
+    kernel.sessions.park(session).await.unwrap();
+    rig.turn(session).await;
+    assert_eq!(mode(rig.info(session).await.selection), "tools_only");
+    assert_eq!(mode(rig.info(inherited.id).await.selection), "declared");
+    let stale_review = Request::UpdateProjectPlugins {
+        project,
+        patch: notes_patch(&"0".repeat(64), "tools_only"),
+    };
+    assert!(kernel.handle(&person, stale_review).await.is_err());
+    assert_eq!(
+        mode(service.project_selection(project).await.unwrap().selection),
+        "panel_only"
+    );
+    let clear = serde_json::from_value(json!({"extensions":[duplicate]})).unwrap();
+    kernel
+        .handle(
+            &person,
+            Request::UpdateProjectPlugins {
+                project,
+                patch: clear,
+            },
+        )
+        .await
+        .unwrap();
+    kernel.handle(&person, set(stored.selection)).await.unwrap();
+    assert!(mode(service.project_selection(project).await.unwrap().selection).is_null());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

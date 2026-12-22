@@ -1202,6 +1202,15 @@ impl Client {
                 ));
             }
         }
+        if let RequestBody::UpdateSessionPlugins { patch, .. }
+        | RequestBody::UpdateProjectPlugins { patch, .. } = body
+            && !patch.extensions.is_empty()
+            && !self
+                .manifest()
+                .has_feature(fleet_protocol::handshake::feature::EXTENSION_CONSENT)
+        {
+            return Err(ClientError::Unsupported { method });
+        }
         let managed = match body {
             RequestBody::CreateSession(params)
             | RequestBody::CreateSessionWithTurn(params)

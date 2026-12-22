@@ -9,8 +9,8 @@ use anyhow::{Context as _, Result, bail};
 use compact_str::CompactString;
 use fleet_client::Client;
 use fleet_core::plugins::{
-    CatalogEffect, EXTENSION_WARNING_PREFIX, MarketplacePreview, PluginEntry, PluginLayoutKind,
-    PluginPatch, PluginSelection, PluginSource, PluginUsage, SessionPluginsInfo,
+    CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MarketplacePreview, PluginEntry,
+    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage, SessionPluginsInfo,
 };
 use fleet_core::{ProjectId, SessionId};
 use serde::Serialize;
@@ -389,6 +389,9 @@ enum Change {
 
 fn change_of(toggles: PluginToggles) -> Change {
     let PluginToggles {
+        enable_extension,
+        extension_mode,
+        disable_extension,
         enable,
         disable,
         enable_mcp,
@@ -405,6 +408,16 @@ fn change_of(toggles: PluginToggles) -> Change {
         return Change::Replace(PluginSelection::of(only));
     }
     let patch = PluginPatch {
+        extensions: enable_extension
+            .into_iter()
+            .map(ExtensionChange::Enable)
+            .chain(extension_mode.into_iter().map(ExtensionChange::SetMode))
+            .chain(
+                disable_extension
+                    .into_iter()
+                    .map(|id| ExtensionChange::Disable { id: id.into() }),
+            )
+            .collect(),
         enable: enable.into_iter().map(Into::into).collect(),
         disable: disable.into_iter().map(Into::into).collect(),
         enable_mcp: enable_mcp.into_iter().map(Into::into).collect(),
@@ -547,6 +560,18 @@ fn inventory(entry: &PluginEntry) -> std::io::Result<()> {
         ]);
     }
     table.print("provides no skills, commands, agents, MCP servers or extension")?;
+    if let Some(extension) = &inv.extension {
+        if let Some(grants) = &extension.grants {
+            line(&format!(
+                "  extension review: {}:{}:{}:declared",
+                extension.id,
+                entry.root,
+                grant_list(grants)
+            ))?;
+        } else {
+            line("  grants unknown: run fleet plugin update before approval")?;
+        }
+    }
     if inv.hooks > 0 {
         line(&format!(
             "{} hook(s) (carried as files; hooks are not translated between layouts)",
@@ -560,6 +585,14 @@ fn inventory(entry: &PluginEntry) -> std::io::Result<()> {
         "switch one off for a session: fleet session plugins <id> --disable-skill {}:<name>",
         entry.name
     ))
+}
+
+fn grant_list(grants: &[String]) -> String {
+    if grants.is_empty() {
+        "-".into()
+    } else {
+        grants.join("+")
+    }
 }
 
 /// The selection as short lines: enabled plugins and managed MCP servers,
@@ -579,6 +612,22 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
             .map(ToString::to_string)
             .collect();
         lines.push(format!("skills off: {}", skills.join(", ")));
+    }
+    for approval in &selection.extensions {
+        let state = if approval.stale {
+            "stale, review again"
+        } else if !selection.is_enabled(&approval.id) {
+            "inactive, plugin off"
+        } else {
+            "approved"
+        };
+        lines.push(format!(
+            "extension ({state}): {}:{}:{}:{}",
+            approval.id,
+            approval.digest,
+            grant_list(&approval.grants),
+            approval.mode.as_str()
+        ));
     }
     let servers: Vec<String> = selection
         .mcp_servers
@@ -658,6 +707,9 @@ mod tests {
 
     fn toggles() -> PluginToggles {
         PluginToggles {
+            enable_extension: vec![],
+            extension_mode: vec![],
+            disable_extension: vec![],
             enable: vec![],
             disable: vec![],
             enable_mcp: vec![],
