@@ -364,6 +364,30 @@ fn remove_windows_scratch_tree(
     Ok(())
 }
 
+#[cfg(windows)]
+fn strip_verbatim_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let starts_ascii_ci = |needle: &[u8]| {
+        wide.len() >= needle.len()
+            && wide[..needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(&w, &b)| u8::try_from(w).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+    };
+    if starts_ascii_ci(br"\\?\UNC\") {
+        let mut out = vec![u16::from(b'\\'), u16::from(b'\\')];
+        out.extend_from_slice(&wide[8..]);
+        PathBuf::from(OsString::from_wide(&out))
+    } else if starts_ascii_ci(br"\\?\") {
+        PathBuf::from(OsString::from_wide(&wide[4..]))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 impl Scratch {
     fn create(home: &Path, #[cfg(all(test, unix))] hooks: &Cleanup) -> Option<Self> {
         #[cfg(windows)]
@@ -390,7 +414,7 @@ impl Scratch {
             w::ensure_handle_on_local_disk(&leaf_h).ok()?;
             let leaf_id = w::file_identity(&leaf_h).ok()?.stable_id().ok()?;
             let final_path = w::handle_final_path(&leaf_h).ok()?;
-            let dir = PathBuf::from(w::strip_verbatim(&final_path.to_string_lossy()));
+            let dir = strip_verbatim_path(&final_path);
             Some(Self(
                 dir,
                 WindowsScratch {
@@ -828,6 +852,25 @@ mod windows_tests {
             !target.join("acp").exists(),
             "refused junction must not write into target"
         );
+    }
+
+    #[test]
+    fn strip_verbatim_path_keeps_unpaired_utf16_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+        let raw: Vec<u16> = [
+            r"\\?\C:\u\".encode_utf16().collect::<Vec<_>>(),
+            vec![0xD800, u16::from(b'x')],
+        ]
+        .concat();
+        let got: Vec<u16> = strip_verbatim_path(&PathBuf::from(OsString::from_wide(&raw)))
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        assert_eq!(got, raw[4..]);
+        let unc = PathBuf::from(r"\\?\UNC\srv\share\a");
+        assert_eq!(strip_verbatim_path(&unc), PathBuf::from(r"\\srv\share\a"));
     }
 }
 

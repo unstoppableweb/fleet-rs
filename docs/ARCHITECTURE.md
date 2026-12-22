@@ -12978,7 +12978,8 @@ scratch directory chain across probe launch and handle-relative cleanup, and
 setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
 per-segment relative path validation for registry binary commands and package
 binary paths (rejecting Windows reserved device names and trailing dots or
-spaces), minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+spaces when building Windows host paths), minimal inheritance of essential
+Windows variables (`SYSTEMROOT`,
 `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
 `TEMP`, `TMP`, `SYSTEMDRIVE`, `HOMEDRIVE`, `HOMEPATH`, `PROGRAMFILES`,
 `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `NUMBER_OF_PROCESSORS`,
