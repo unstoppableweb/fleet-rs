@@ -13,7 +13,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fleet_client::{Client, SubscriptionItem, UpdateWorktreeGroup};
+use fleet_client::{Client, SubscriptionItem, TurnSubmission, UpdateWorktreeGroup};
 use fleet_core::event::{ApprovalRequest, Decision, TurnInput};
 use fleet_core::group::{TopBlock, label_key};
 use fleet_core::model::{HarnessRef, PermissionMode, SessionState, WorktreeState};
@@ -874,7 +874,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message to a session that is not running a turn, starting one; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. For them, wait with fleet_session_wait or interrupt with fleet_session_interrupt, then use fleet_session_send. Running and awaiting_approval in if_state require steer=true. Without steer a session with a turn running refuses the message (it is not queued): fleet_session_wait, fleet_session_steer, or fleet_session_interrupt. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
+        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -1930,10 +1930,8 @@ impl FleetMcp {
         } else {
             args.text
         };
-        let meta = meta(Some(
-            args.idempotency_key
-                .unwrap_or_else(|| fleet_core::TurnId::new().to_string()),
-        ))?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.next_turn = args.next_turn.unwrap_or(false);
         let wait = args.wait.unwrap_or(false);
         let budget = wait_budget(args.timeout_s, self.limits());
         let (client, _lease) = self.watching(wait, budget).await?;
@@ -1943,23 +1941,32 @@ impl FleetMcp {
         } else {
             None
         };
-        let body = RequestBody::SendTurn {
-            if_busy: args
-                .if_busy
-                .map_or(fleet_protocol::request::SendTurnIfBusy::Queue, Into::into),
-            options: fleet_protocol::request::SendOptions {
-                if_state: args
-                    .if_state
-                    .map(|states| states.into_iter().map(Into::into).collect()),
-                steer: args.steer.unwrap_or(false),
-            },
-            session,
-            input: TurnInput::text(text).with_attachments(attachments),
-            source_label: None,
-        };
-        let turn = match mutate(&client, meta, body).await? {
-            ResponseBody::TurnStarted { turn } => turn,
-            ResponseBody::TurnQueued {
+        let submission = client
+            .submit_turn(
+                session,
+                TurnInput::text(text).with_attachments(attachments),
+                fleet_protocol::request::SendOptions {
+                    if_state: args
+                        .if_state
+                        .map(|states| states.into_iter().map(Into::into).collect()),
+                    steer: args.steer.unwrap_or(false),
+                },
+                args.if_busy.map(Into::into).unwrap_or_default(),
+                meta,
+                None,
+            )
+            .await?;
+        let turn = match submission {
+            TurnSubmission::Started(turn) => turn,
+            TurnSubmission::Held(turn) => {
+                return to_text(&serde_json::json!({
+                    "session": session,
+                    "turn": turn,
+                    "status": "held",
+                    "message": fleet_protocol::response::HELD_TURN_MESSAGE,
+                }));
+            }
+            TurnSubmission::Queued {
                 turn,
                 queue_position,
             } => {
@@ -1971,7 +1978,6 @@ impl FleetMcp {
                     "next": "the send starts when a slot is free; do not send it again",
                 }));
             }
-            other => return Err(unexpected("send_turn", &other)),
         };
         match sub {
             Some(sub) => {

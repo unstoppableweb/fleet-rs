@@ -12,6 +12,14 @@ use fleet_protocol::request::RequestMeta;
 use fleet_protocol::{CallerKind, CallerView};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HoldPolicy {
+    #[default]
+    Never,
+    ImplicitAntigravity,
+    NextTurn,
+}
+
 /// Who is calling and with what request metadata.
 #[derive(Debug, Clone)]
 pub struct RequestCtx {
@@ -80,35 +88,52 @@ impl RequestCtx {
     }
 
     pub(crate) fn allows_hold(&self) -> bool {
-        matches!(self.caller, Caller::Person)
-            && !matches!(self.client.kind, ClientKind::McpStdio | ClientKind::McpHttp)
-            && self.held_turn_replies
-            && self.meta.hold_if_busy
+        self.held_turn_replies
             && self.meta.idempotency_key.is_none()
+            && (self.meta.next_turn
+                || self.meta.hold_if_busy
+                    && matches!(self.caller, Caller::Person)
+                    && !matches!(self.client.kind, ClientKind::McpStdio | ClientKind::McpHttp))
     }
 
-    pub(crate) fn can_hold_input(
+    pub(crate) fn hold_policy(
         &self,
         input: &fleet_core::event::TurnInput,
         options: &fleet_protocol::request::SendOptions,
         if_busy: fleet_protocol::request::SendTurnIfBusy,
-    ) -> bool {
+    ) -> crate::error::ServiceResult<HoldPolicy> {
+        use crate::error::ServiceError;
         use fleet_protocol::SessionStateKind::{Idle, Parked};
 
-        self.allows_hold()
+        let eligible = self.allows_hold()
             && self.meta.deadline_ms.is_none()
-            && if_busy.is_queue()
-            && matches!(
-                options.if_state.as_deref(),
-                None | Some([Idle, Parked] | [Parked, Idle])
-            )
             && !options.steer
             && input.attachments.is_empty()
             && !input.content.is_empty()
             && input
                 .content
                 .iter()
-                .all(|block| matches!(block, fleet_core::event::ContentBlock::Text { .. }))
+                .all(|block| matches!(block, fleet_core::event::ContentBlock::Text { .. }));
+        if self.meta.next_turn {
+            if !eligible {
+                return Err(ServiceError::invalid(
+                    "next_turn requires held replies and plain text without steer, a key or a deadline",
+                )
+                .not_sent());
+            }
+            return Ok(HoldPolicy::NextTurn);
+        }
+        if eligible
+            && if_busy.is_queue()
+            && matches!(
+                options.if_state.as_deref(),
+                None | Some([Idle, Parked] | [Parked, Idle])
+            )
+        {
+            Ok(HoldPolicy::ImplicitAntigravity)
+        } else {
+            Ok(HoldPolicy::Never)
+        }
     }
 
     /// Who a send or steer on this request comes from

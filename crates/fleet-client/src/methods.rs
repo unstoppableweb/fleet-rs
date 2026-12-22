@@ -1590,7 +1590,7 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        let hold = meta.hold_if_busy && meta.idempotency_key.is_none();
+        let hold = (meta.next_turn || meta.hold_if_busy) && meta.idempotency_key.is_none();
         if hold {
             meta.delegate_fallback_key
                 .get_or_insert_with(|| TurnId::new().to_string().into());

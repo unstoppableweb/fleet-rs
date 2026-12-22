@@ -9,7 +9,8 @@ use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
 use super::{Actor, TurnAdditions};
-use crate::ctx::OpenOrigin;
+use crate::ctx::{HoldPolicy, OpenOrigin};
+use crate::reach::SendGuard;
 use crate::sessions::settings::Applied;
 
 const BYTES: u64 = 1024 * 1024;
@@ -55,8 +56,16 @@ impl Drop for Charge {
     }
 }
 
+pub(super) struct Sender {
+    pub(super) provenance: Provenance,
+    pub(super) guard: Option<SendGuard>,
+    pub(super) interactive_person: bool,
+    pub(super) origin: OpenOrigin,
+}
+
 struct Entry {
     turn: TurnId,
+    sender: Sender,
     input: TurnInput,
     options: SendOptions,
     charge: Charge,
@@ -81,6 +90,7 @@ impl Actor {
         turn: TurnId,
         mut input: TurnInput,
         options: &SendOptions,
+        sender: Sender,
     ) -> bool {
         if let Some(settings) = self.live.handle.held_settings() {
             input.meta.set_held_settings(settings);
@@ -103,6 +113,7 @@ impl Actor {
             .entries
             .push_back(Entry {
                 turn,
+                sender,
                 input,
                 options: options.clone(),
                 charge,
@@ -135,6 +146,7 @@ impl Actor {
             return;
         };
         let turn = entry.turn;
+        let sender = entry.sender;
         queue.predecessor = turn;
         queue.completed = None;
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
@@ -144,14 +156,22 @@ impl Actor {
             .send_turn(
                 turn,
                 entry.input,
-                Provenance::Human,
+                sender.provenance,
                 Some(&entry.options),
-                (None, None, false, false, true, false, OpenOrigin::Person),
                 (
                     None,
+                    None,
+                    false,
+                    false,
+                    sender.interactive_person,
+                    false,
+                    sender.origin,
+                ),
+                (
+                    sender.guard,
                     TurnAdditions::default(),
                     CancellationToken::new(),
-                    false,
+                    HoldPolicy::Never,
                 ),
             )
             .await;

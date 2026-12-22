@@ -3068,6 +3068,30 @@ fn empty_meta_is_omitted_and_old_requests_still_parse() {
 
 #[test]
 fn meta_round_trips_and_validates() {
+    let next_turn = RequestMeta {
+        next_turn: true,
+        ..RequestMeta::default()
+    };
+    assert!(!next_turn.is_empty());
+    assert_eq!(json(&next_turn), r#"{"next_turn":true}"#);
+    round_trip(&next_turn);
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            ..RequestMeta::idempotent("key")
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            deadline_ms: Some(1000),
+            ..RequestMeta::default()
+        }
+        .validate()
+        .is_err()
+    );
     let mut req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
     round_trip(&req);
     assert_eq!(json(&req.meta), r#"{"idempotency_key":"abc"}"#);

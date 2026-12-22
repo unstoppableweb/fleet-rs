@@ -2141,7 +2141,7 @@ pub(crate) enum SessionCommand {
     /// Send a prompt to a session. A parked session is resumed by it, and so
     /// is a stopped one that can resume (it runs the prompt as its turn, with
     /// any delegate reports it missed in front). A busy session refuses the
-    /// prompt unless you use --steer or the send qualifies for holding.
+    /// prompt unless you use --steer, --next-turn or the send qualifies for holding.
     /// Without --wait, Fleet can hold a person's plain-text send to a busy
     /// top-level Antigravity session.
     /// If Fleet refuses the oldest held message, it refuses all messages held
@@ -2166,6 +2166,10 @@ pub(crate) enum SessionCommand {
         /// Steer an active turn; otherwise start a turn (opt-in).
         #[arg(long)]
         steer: bool,
+        /// Start now if idle; on a busy top-level session hold plain text for
+        /// the next turn instead of steering. A held receipt returns even with --wait.
+        #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
+        next_turn: bool,
         /// Reuse this key to retry the same queued send. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]

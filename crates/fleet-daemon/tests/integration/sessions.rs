@@ -5270,7 +5270,7 @@ async fn mcp_person_send_is_unchanged() {
     let stdio = McpOptions::stdio(paths);
     for options in [&stdio, &options] {
         assert!(
-            !options
+            options
                 .connect
                 .features
                 .iter()
@@ -5336,11 +5336,9 @@ async fn mcp_person_send_is_unchanged() {
             oracle.message.trim_end_matches('.')
         )
     );
-    let mut consenting = stdio.connect.clone();
-    consenting.features.push(HELD_TURN_REPLIES.into());
     let socket =
         fleet_daemon::server::held_input_test_socket(Arc::clone(&rig.kernel), &proof_key).unwrap();
-    let client = fleet_client::Client::handshake_over(socket, &proof_key, &consenting)
+    let client = fleet_client::Client::handshake_over(socket, &proof_key, &stdio.connect)
         .await
         .unwrap();
     let reply = client
@@ -5362,7 +5360,24 @@ async fn mcp_person_send_is_unchanged() {
         .await;
     rig.probe_turn(&probe, session).await;
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
-    hold_turn(&rig, session, TurnInput::text("go")).await;
+    let response = post(
+        &url,
+        bearer,
+        Some(mcp_session),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "fleet_session_send", "arguments": {
+            "session": session, "text": "go", "next_turn": true, "wait": true
+        }}}),
+        Some(3),
+    )
+    .await;
+    let result = &messages(&response.body)[0]["result"];
+    let receipt: serde_json::Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["status"], "held");
+    assert_eq!(receipt["session"], json!(session));
+    assert!(serde_json::from_value::<TurnId>(receipt["turn"].clone()).is_ok());
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     shutdown.cancel();
     tokio::time::timeout(WAIT, running)
         .await
@@ -5662,6 +5677,228 @@ async fn compaction_refuses_waiting_input() {
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
     hold_notice(&mut events, waiting).await;
     assert_eq!(probe.compact_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
+}
+
+async fn next_turn_rig(
+    kind: HarnessKind,
+) -> (
+    Rig,
+    Arc<Probe>,
+    SessionId,
+    TurnId,
+    tokio::sync::mpsc::UnboundedReceiver<(TurnId, TurnInput)>,
+) {
+    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let probe = Arc::new(Probe {
+        start_observer: Some(observer),
+        steer_supported: true.into(),
+        ..Probe::default()
+    });
+    let drivers = DriverRegistry::new().with(Arc::new(ProbeDriver {
+        probe: Arc::clone(&probe),
+        resume: true,
+        kind,
+    }));
+    let rig = rig_with(limits(4, 4), drivers).await;
+    let mut request = rig.req((kind == HarnessKind::Acp).then_some("synthetic-acp"), None);
+    request.harness.kind = kind;
+    request.permission_mode = Some(PermissionMode::Plan);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&hold_person(), request)
+        .await
+        .unwrap()
+        .id;
+    let mut events = rig.subscribe();
+    let mut sender = hold_person();
+    sender.client.kind = fleet_protocol::ClientKind::Cli;
+    sender.meta.next_turn = true;
+    let request = hold_request(session, TurnInput::text("active"));
+    let ResponseBody::TurnStarted { turn: active } =
+        rig.kernel.handle(&sender, request).await.unwrap()
+    else {
+        panic!("idle send must start immediately");
+    };
+    assert_eq!(starts.try_recv().unwrap().0, active);
+    hold_start_event(&probe, session, active).await;
+    assert!(matches!(
+        held_dispatch_event(&mut events, active).await,
+        EventKind::TurnStarted { .. }
+    ));
+    (rig, probe, session, active, starts)
+}
+
+#[tokio::test]
+async fn next_turn_preserves_sender_and_fifo_across_harnesses() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    for kind in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Acp] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(kind).await;
+        let mut events = rig.subscribe();
+        let send = |text| hold_request(session, TurnInput::text(text));
+        let plain = hold_send(&rig, hold_person(), send("plain"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(plain.0.code, ErrorCode::Conflict);
+        let from = SessionId::new();
+        let mut sender = hold_person();
+        sender.client.kind = fleet_protocol::ClientKind::Cli;
+        sender.meta.next_turn = true;
+        sender.caller = Caller::Session(SessionCaller {
+            session: Some(from),
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        let mut expected = Vec::new();
+        for text in ["first", "second"] {
+            let ResponseBody::TurnHeld { turn, .. } =
+                rig.kernel.handle(&sender, send(text)).await.unwrap()
+            else {
+                panic!("busy {kind:?} must hold");
+            };
+            expected.push((turn, text));
+        }
+        sender.cancel.cancel();
+        assert!(starts.try_recv().is_err());
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        for (turn, text) in expected {
+            let (actual, input) = tokio::time::timeout(WAIT, starts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(actual, turn);
+            assert_eq!(input.content, TurnInput::text(text).content);
+            assert_eq!(input.meta.source(), sender.sent_source(None).as_ref());
+            hold_start_event(&probe, session, turn).await;
+            assert!(matches!(held_dispatch_event(&mut events, turn).await,
+                EventKind::TurnStarted { provenance: Provenance::Agent { from: id }, .. } if id == from));
+            assert!(starts.try_recv().is_err());
+            hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+        }
+        assert!(probe.steers.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn next_turn_timeout_is_unknown_and_drops_the_tail() {
+    let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Codex).await;
+    let mut events = rig.subscribe();
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let mut held = Vec::new();
+    for text in ["unknown", "tail"] {
+        let request = hold_request(session, TurnInput::text(text));
+        let ResponseBody::TurnHeld { turn, .. } =
+            rig.kernel.handle(&sender, request).await.unwrap()
+        else {
+            panic!("expected a held send");
+        };
+        held.push(turn);
+    }
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+    hold_notice(&mut events, held[1]).await;
+    assert_eq!(starts.try_recv().unwrap().0, held[0]);
+    assert!(starts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn next_turn_precedes_a_racing_schedule() {
+    let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let mut request = hold_request(session, TurnInput::text("held"));
+    if let RequestBody::SendTurn { if_busy, .. } = &mut request {
+        *if_busy = fleet_protocol::request::SendTurnIfBusy::Reject;
+    }
+    let ResponseBody::TurnHeld { turn, .. } = rig.kernel.handle(&sender, request).await.unwrap()
+    else {
+        panic!("slot policy must not prevent a next-turn hold");
+    };
+    let sessions = &rig.kernel.sessions;
+    let (idle, release) = sessions.turn_idle_pause().arm(session);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    tokio::time::timeout(WAIT, idle).await.unwrap().unwrap();
+    let scheduled = TurnId::new();
+    let ctx = RequestCtx::internal();
+    let options = SendOptions::default();
+    let mut delivery = std::pin::pin!(sessions.send_turn_scheduled(
+        &ctx,
+        session,
+        TurnInput::text("due"),
+        &options,
+        Provenance::Human,
+        scheduled,
+        None,
+    ));
+    assert!(futures::poll!(&mut delivery).is_pending());
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, starts.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        turn
+    );
+    hold_start_event(&probe, session, turn).await;
+    hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+    assert_eq!(
+        tokio::time::timeout(WAIT, delivery).await.unwrap().unwrap(),
+        scheduled
+    );
+    assert_eq!(starts.try_recv().unwrap().0, scheduled);
+    hold_start_event(&probe, session, scheduled).await;
+    hold_end(&probe, session, scheduled, TurnOutcome::Completed).await;
+}
+
+#[tokio::test]
+async fn next_turn_shares_capacity_and_cancels_on_interrupt() {
+    let (rig, probe, session) = hold_session(
+        true,
+        Probe {
+            guarded_settings: true,
+            ..Probe::default()
+        },
+    )
+    .await;
+    let mut events = rig.subscribe();
+    let active = rig.send(session, "active").await.unwrap();
+    hold_start_event(&probe, session, active).await;
+    assert!(matches!(
+        held_dispatch_event(&mut events, active).await,
+        EventKind::TurnStarted { .. }
+    ));
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let send = || hold_request(session, TurnInput::text("queued"));
+    let mut steer = send();
+    if let RequestBody::SendTurn { options, .. } = &mut steer {
+        options.steer = true;
+    }
+    let error = rig.kernel.handle(&sender, steer).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    let first = hold_turn(&rig, session, TurnInput::text("legacy")).await;
+    for _ in 1..64 {
+        assert!(matches!(
+            rig.kernel.handle(&sender, send()).await.unwrap(),
+            ResponseBody::TurnHeld { .. }
+        ));
+    }
+    let error = rig.kernel.handle(&sender, send()).await.unwrap_err();
+    assert!(error.not_sent);
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(rig.kernel.sessions.park(session).await.is_err());
+    rig.kernel.sessions.interrupt(session).await.unwrap();
+    assert!(
+        hold_notice(&mut events, first)
+            .await
+            .message
+            .contains("canceled")
+    );
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
 }
 
@@ -6594,11 +6831,21 @@ async fn accepted_shutdown_interrupt_cancels_waiting_input() {
     .await;
     let mut events = rig.subscribe();
     let turn = hold_turn(&rig, session, TurnInput::text("go")).await;
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let request = hold_request(session, TurnInput::text("explicit"));
+    let ResponseBody::TurnHeld { turn: next, .. } =
+        rig.kernel.handle(&sender, request).await.unwrap()
+    else {
+        panic!("expected a held send");
+    };
     rig.kernel.shutdown().await;
-    assert_eq!(
-        hold_notice(&mut events, turn).await.message,
-        "Fleet canceled the message before the next turn started."
-    );
+    for canceled in [turn, next] {
+        assert_eq!(
+            hold_notice(&mut events, canceled).await.message,
+            "Fleet canceled the message before the next turn started."
+        );
+    }
     assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
 }

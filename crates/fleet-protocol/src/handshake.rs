@@ -332,6 +332,9 @@ pub mod feature {
     /// The peer supports held replies to `send_turn`.
     pub const HELD_TURN_REPLIES: &str = "send_turn.held_reply";
 
+    /// `send_turn` supports explicit `meta.next_turn` on every harness.
+    pub const NEXT_TURN: &str = "send_turn.next_turn";
+
     /// `send_turn` and `steer` honour `TurnInput::attachments` (and
     /// `stage_attachment` takes uploads). An older daemon ignores the field
     /// and would send the text without the files, so a client never attaches
@@ -563,6 +566,7 @@ pub mod feature {
         SEND_TURN_OPTIONS,
         QUEUED_TURN_REPLIES,
         HELD_TURN_REPLIES,
+        NEXT_TURN,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
         SESSION_SELECT,

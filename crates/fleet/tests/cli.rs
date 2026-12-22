@@ -3294,8 +3294,17 @@ async fn session_send_held_json_and_wait() {
     let turn = TurnId::new();
     let text = "Continue.";
     let busy = "session is busy";
-    for (wait, guarded) in [(false, false), (false, true), (true, false)] {
+    for (wait, guarded, next_turn) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let mut args = vec!["--json", "session", "send", &session_arg, text];
+        if next_turn {
+            args.push("--next-turn");
+        }
         if guarded {
             args.extend(["--if-state", "idle,parked"]);
         }
@@ -3337,8 +3346,9 @@ async fn session_send_held_json_and_wait() {
                     if id == session && input == TurnInput::text(text) && !options.steer
                         && if_busy.is_queue() && options.if_state == guarded.then(|| vec![Idle, Parked]))
                 );
-                assert_eq!(send.meta.hold_if_busy, !wait);
-                let reply = if wait {
+                assert_eq!(send.meta.next_turn, next_turn);
+                assert_eq!(send.meta.hold_if_busy, !wait && !next_turn);
+                let reply = if wait && !next_turn {
                     Response::err(send.id, ProtoError::conflict(busy))
                 } else {
                     Response::ok(
@@ -3356,7 +3366,7 @@ async fn session_send_held_json_and_wait() {
             },
         )
         .await;
-        if wait {
+        if wait && !next_turn {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(output.stdout, b"");
             let stderr = String::from_utf8_lossy(&output.stderr);

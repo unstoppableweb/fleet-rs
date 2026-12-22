@@ -151,7 +151,10 @@ async fn follow_submission(
             sent = &mut send, if turn.is_none() => {
                 let accepted = match sent? {
                     TurnSubmission::Started(turn) => turn,
-                    TurnSubmission::Held(_) => unreachable!(),
+                    TurnSubmission::Held(turn) => {
+                        held(session, turn, as_json)?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     TurnSubmission::Queued { turn, queue_position } => {
                         queued(session, turn, queue_position, as_json)?;
                         return Ok(ExitCode::SUCCESS);
@@ -243,6 +246,18 @@ async fn follow_submission(
         note(&format!("turn {turn} {}", render::outcome(&outcome)));
         Ok(ExitCode::FAILURE)
     }
+}
+
+pub(crate) fn held(session: SessionId, turn: TurnId, as_json: bool) -> Result<()> {
+    let message = fleet_protocol::response::HELD_TURN_MESSAGE;
+    if as_json {
+        json(
+            &serde_json::json!({"session": session, "turn": turn, "status": "held", "message": message}),
+        )?;
+    } else {
+        line(message)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn queued(

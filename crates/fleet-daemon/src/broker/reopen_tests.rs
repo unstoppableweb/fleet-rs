@@ -2208,6 +2208,163 @@ async fn mail_timer_rig() -> (
     (rig, root, attempts)
 }
 
+#[tokio::test]
+async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    use std::sync::atomic::AtomicBool;
+
+    let rig = Box::pin(Rig::new()).await;
+    let root = rig.root_with("fake:chunks=1,steer=1").await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(rig.root().await),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check = Arc::clone(&allowed);
+    let sessions = &rig.kernel.sessions;
+    let active = rig.send(root, "!wait").await;
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
+    })
+    .await;
+    let (turn, held) = sessions
+        .submit_send(
+            &sender,
+            root,
+            TurnInput::text("must not run"),
+            fleet_protocol::request::SendOptions::default(),
+            Some(Arc::new(move || {
+                let allowed = check.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(crate::ServiceError::new(
+                            fleet_protocol::ErrorCode::Unauthorized,
+                            "sender narrowed",
+                        ))
+                    }
+                })
+            })),
+            HoldPolicy::NextTurn,
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    allowed.store(false, Ordering::Release);
+    sessions
+        .steer(root, TurnInput::text("finish"))
+        .await
+        .unwrap();
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(&event.kind, EventKind::ItemUpserted { item }
+                if item.turn == Some(turn) && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent")))
+    }).await;
+    assert!(!rig.user_texts(root).await.concat().contains("must not run"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn next_turn_peer_mail_skips_steering_and_dispatches_after_completion() {
+    for with_carrier in [false, true] {
+        Box::pin(check_next_turn_mail(with_carrier)).await;
+    }
+}
+
+async fn check_next_turn_mail(with_carrier: bool) {
+    use crate::ctx::{Caller, HoldPolicy};
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let peer = rig.root().await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let (active, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        retry_dispatch(&mut attempts)
+            .await
+            .reply
+            .send(Ok(()))
+            .unwrap();
+    });
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
+    })
+    .await;
+    let receipt = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({
+                "to": root, "message": "later", "next_turn": true
+            }),
+        )
+        .await;
+    assert_eq!(receipt["delivery"], "queued");
+    assert_eq!(mail_queue(&rig, root), ["later"]);
+    assert!(attempts.try_recv().is_err());
+    let carrier = if with_carrier {
+        rig.inner().gates.skip_mail_turn_end.arm(root);
+        let mut person = RequestCtx::internal();
+        person.caller = Caller::Person;
+        let (turn, held) = rig
+            .kernel
+            .sessions
+            .submit_send(
+                &person,
+                root,
+                TurnInput::text("carrier"),
+                fleet_protocol::request::SendOptions::default(),
+                None,
+                HoldPolicy::NextTurn,
+            )
+            .await
+            .unwrap();
+        assert!(held);
+        Some(turn)
+    } else {
+        None
+    };
+    let finish = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({
+                "to": root, "message": "finish"
+            }),
+        )
+        .await;
+    assert_eq!(finish["delivery"], "steered");
+    let next = retry_dispatch(&mut attempts).await;
+    assert_ne!(next.turn, active);
+    let message = format!("[message from agent session {peer}]\nlater");
+    if let Some(turn) = carrier {
+        assert_eq!(next.turn, turn);
+        assert!(matches!(next.input.content.as_slice(),
+            [ContentBlock::Text { text }, ContentBlock::Text { text: own }]
+                if text.trim_end() == message && own == "carrier"));
+    } else {
+        assert_eq!(next.input, TurnInput::text(message));
+    }
+    next.reply.send(Ok(())).unwrap();
+    rig.kernel.shutdown().await;
+}
+
 async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let sessions = &rig.kernel.sessions;
