@@ -1416,7 +1416,7 @@ mod tests {
         )
         .unwrap();
         let srv_succ = tokio::spawn(accept_one_mock_pipe(
-            new_pipe,
+            new_pipe.clone(),
             b"tok-succ".to_vec(),
             new_inst,
             true,
@@ -1449,6 +1449,98 @@ mod tests {
             !srv_succ.await.unwrap().unwrap(),
             "restart must preserve a concurrent successor without sending Shutdown"
         );
+
+        // Case (a): Holder replaced before identity capture; later probe sees successor B,
+        // yet restart keeps Starting(None) and sends no Shutdown to B.
+        let succ_id = fleet_client::WindowsDaemonIdentity {
+            pid: cur,
+            creation_time: observed.creation_time,
+            instance_id: new_inst.0,
+        };
+        let outdated = || fleet_client::ClientError::Io {
+            context: "daemon instance lock is updating".into(),
+            source: fleet_core::win_ipc_acl::outdated_pipe_server_publishing(),
+        };
+        let probes_a = AtomicUsize::new(0);
+        let state_a = ctx_new
+            .running_state_for_restart_with_op(Duration::from_millis(80), |_| {
+                let n = probes_a.fetch_add(1, Ordering::AcqRel);
+                let err = outdated();
+                async move { (Err(err), (n > 0).then_some(succ_id)) }
+            })
+            .await
+            .unwrap();
+        assert!(probes_a.load(Ordering::Acquire) >= 2);
+        let crate::ctx::RestartRunningState::Starting(obs_a) = state_a else {
+            panic!("expected Starting(None) after unidentified first probe, got {state_a:?}");
+        };
+        assert_eq!(obs_a, None);
+        let srv_a = tokio::spawn(accept_one_mock_pipe(
+            new_pipe.clone(),
+            b"tok-succ".to_vec(),
+            new_inst,
+            true,
+        ));
+        let (stopped_a, client_a, spawned_a) = restart_from_starting(
+            Duration::from_millis(150),
+            obs_a,
+            || async {
+                Ok((
+                    ctx_new.running_client().await?.unwrap(),
+                    fleet_client::ConnectSpawnStatus::Existing,
+                ))
+            },
+            || async { anyhow::bail!("unexpected second launch") },
+        )
+        .await
+        .unwrap();
+        assert!(stopped_a.is_none() && !spawned_a);
+        drop(client_a);
+        assert!(!srv_a.await.unwrap().unwrap());
+
+        // Cases (b)-(d): Connect after unidentified starting transition, same-call replacement
+        // (first_holder Some(A) or None), and sharing violation after observing A all return
+        // Replaced with zero Shutdown sent to successor B.
+        let io32 = || fleet_client::ClientError::Io {
+            context: "read".into(),
+            source: std::io::Error::from_raw_os_error(32),
+        };
+        let cases = [
+            (Some((outdated(), None)), None),
+            (None, Some(Some(observed))),
+            (None, Some(None)),
+            (Some((io32(), Some(observed))), None),
+        ];
+        for (first_err, override_obs) in cases {
+            let srv_x = tokio::spawn(accept_one_mock_pipe(
+                new_pipe.clone(),
+                b"tok-succ".to_vec(),
+                new_inst,
+                true,
+            ));
+            let first = std::cell::RefCell::new(first_err);
+            let state_x = ctx_new
+                .running_state_for_restart_with_op(Duration::from_secs(2), |dl| {
+                    let (f, paths) = (first.borrow_mut().take(), ctx_new.paths.clone());
+                    async move {
+                        if let Some(pair) = f {
+                            return (Err(pair.0), pair.1);
+                        }
+                        let (res, obs) =
+                            fleet_client::Connector::new(paths, Ctx::connect_options())
+                                .connect_until_observing_holder(dl)
+                                .await;
+                        (res, override_obs.unwrap_or(obs))
+                    }
+                })
+                .await
+                .unwrap();
+            let crate::ctx::RestartRunningState::Replaced(c) = state_x else {
+                panic!("expected Replaced, got {state_x:?}");
+            };
+            drop(c);
+            assert!(!srv_x.await.unwrap().unwrap());
+        }
         drop((lf_new, dir_h_new));
     }
 

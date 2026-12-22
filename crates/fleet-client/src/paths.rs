@@ -242,6 +242,16 @@ impl Paths {
             Unbound,
             UnsupportedFormat,
         }
+        let lock_op: LiveLockReadOp = std::sync::Arc::new(lock_op);
+        let before = match self
+            .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&lock_op))
+            .await?
+        {
+            LiveLockHolder::Bound(holder) => holder,
+            LiveLockHolder::Unlocked | LiveLockHolder::Starting => return Ok(None),
+            LiveLockHolder::Unbound => return Err(unbound_lock_identity_error()),
+            LiveLockHolder::UnsupportedFormat => return Err(unsupported_lock_format_error()),
+        };
         let marker = self.run_dir.join("starting.json");
         let bytes = match run_runtime_op_with(&marker, deadline, marker_op).await {
             Ok(bytes) => bytes,
@@ -264,10 +274,13 @@ impl Paths {
         let Some(pid) = Self::parse_starting_marker(&bytes) else {
             return Ok(None);
         };
+        if before.pid != pid {
+            return Ok(None);
+        }
         let lock = self.run_dir.join("fleetd.lock");
         match run_runtime_op_with(&lock, deadline, move |p, a| match lock_op(p, a)? {
             LiveLockHolder::Bound(holder) => {
-                if holder.pid != pid {
+                if holder != before {
                     return Ok(StartingLockProbe::Absent);
                 }
                 a().then_some(()).ok_or_else(runtime_read_timeout)?;
@@ -295,28 +308,6 @@ impl Paths {
             }),
             Err(e) => Err(ClientError::io("read daemon lock", e)),
         }
-    }
-
-    /// Reads the verified live `Bound` daemon identity from `run/fleetd.lock`,
-    /// bounded by `deadline`.
-    #[cfg(windows)]
-    pub async fn windows_bound_identity_until(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Option<WindowsDaemonIdentity> {
-        let Ok(LiveLockHolder::Bound(holder)) = self.read_live_lock_holder_until(deadline).await
-        else {
-            return None;
-        };
-        if !verify_live_holder_process(&holder) {
-            return None;
-        }
-        let instance_id = holder.instance_id_bytes()?;
-        Some(WindowsDaemonIdentity {
-            pid: holder.pid,
-            creation_time: holder.creation_time,
-            instance_id,
-        })
     }
 
     /// Classifies the live Windows daemon lock within `deadline` without relying on

@@ -2573,7 +2573,6 @@ async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() 
 #[tokio::test]
 async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
     let cur = std::process::id();
-    let other_pid = u32::from(cur == 1) + 1;
     let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
     let marker_json = format!(r#"{{"pid":{cur},"state":"starting"}}"#);
 
@@ -2613,36 +2612,39 @@ async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
         .unwrap();
     assert_eq!(pid_after_release, None);
 
-    // Lock holder change to a different PID after marker read returns None.
-    let dm_changed = Arc::new(FakeDaemon::start_private());
-    write_test_file(
-        &dm_changed.paths.run_dir.join("starting.json"),
-        marker_json.as_bytes(),
-    );
-    let changed_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020003"));
-    let changed_holder = fleet_core::win_ipc_acl::LockHolder::new(
-        other_pid,
-        ct,
-        changed_pipe.to_string_lossy().into_owned(),
-        dm_changed.instance_id.as_bytes(),
-    );
+    // Same-PID successor (different creation_time or instance_id) across marker read returns None.
     let dl_changed = tokio::time::Instant::now() + Duration::from_secs(2);
-    let dm_chg_hook = Arc::clone(&dm_changed);
-    let pid_after_change = dm_changed
-        .paths
-        .starting_pid_until_with(
-            dl_changed,
-            move |p, a| {
-                let bytes = crate::paths::read_starting_marker_bytes_checked(p, a)?;
-                dm_chg_hook.overwrite_lock_holder(&changed_holder);
-                Ok(bytes)
-            },
-            crate::paths::read_live_lock_holder_checked,
-            |_| true,
-        )
-        .await
-        .unwrap();
-    assert_eq!(pid_after_change, None);
+    for (next_ct, mask) in [(ct.wrapping_add(1), 0xffu8), (ct, 0x5au8)] {
+        let dm = Arc::new(FakeDaemon::start_private());
+        write_test_file(
+            &dm.paths.run_dir.join("starting.json"),
+            marker_json.as_bytes(),
+        );
+        let mut next_inst = dm.instance_id.0;
+        next_inst[0] ^= mask;
+        let successor = fleet_core::win_ipc_acl::LockHolder::new(
+            cur,
+            next_ct,
+            dm.pipe.0.to_string_lossy().into_owned(),
+            &next_inst,
+        );
+        let dm_hook = Arc::clone(&dm);
+        let pid_after = dm
+            .paths
+            .starting_pid_until_with(
+                dl_changed,
+                move |p, a| {
+                    let bytes = crate::paths::read_starting_marker_bytes_checked(p, a)?;
+                    dm_hook.overwrite_lock_holder(&successor);
+                    Ok(bytes)
+                },
+                crate::paths::read_live_lock_holder_checked,
+                |_| true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pid_after, None);
+    }
 }
 
 #[cfg(windows)]

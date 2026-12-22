@@ -319,6 +319,27 @@ impl Ctx {
         budget: std::time::Duration,
     ) -> Result<RestartRunningState> {
         let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
+        self.running_state_for_restart_with_op(budget, move |dl| {
+            let conn = conn.clone();
+            async move { conn.connect_until_observing_holder(dl).await }
+        })
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn running_state_for_restart_with_op<F>(
+        &self,
+        budget: std::time::Duration,
+        mut connect_op: impl FnMut(tokio::time::Instant) -> F,
+    ) -> Result<RestartRunningState>
+    where
+        F: std::future::Future<
+                Output = (
+                    fleet_client::Result<Client>,
+                    Option<fleet_client::WindowsDaemonIdentity>,
+                ),
+            >,
+    {
         let (dl, mut delay) = (
             tokio::time::Instant::now() + budget,
             std::time::Duration::from_millis(10),
@@ -329,44 +350,39 @@ impl Ctx {
             after: budget,
         };
         let mut last_retryable: Option<ClientError> = None;
-        let mut observed: Option<fleet_client::WindowsDaemonIdentity> = None;
+        let mut observed: Option<Option<fleet_client::WindowsDaemonIdentity>> = None;
         loop {
-            match tokio::time::timeout_at(dl, conn.connect_until(dl)).await {
-                Ok(Ok(client)) => {
-                    if let Some(obs) = observed
-                        && client.windows_daemon_identity() != Some(obs)
-                    {
-                        return Ok(RestartRunningState::Replaced(client));
-                    }
-                    return Ok(RestartRunningState::Running(client));
+            match tokio::time::timeout_at(dl, connect_op(dl)).await {
+                Ok((Ok(client), first_holder)) => {
+                    let expected = observed.unwrap_or(first_holder);
+                    return Ok(match expected {
+                        Some(obs) if client.windows_daemon_identity() == Some(obs) => {
+                            RestartRunningState::Running(client)
+                        }
+                        _ => RestartRunningState::Replaced(client),
+                    });
                 }
-                Ok(Err(ClientError::NotRunning(_))) => {
+                Ok((Err(ClientError::NotRunning(_)), _)) => {
                     if tokio::time::Instant::now() >= dl {
                         return Err(timeout()).context("could not connect to the fleet daemon");
                     }
                     return Ok(RestartRunningState::NotRunning);
                 }
-                Ok(Err(error))
+                Ok((Err(error), first_holder))
                     if error.is_outdated_discovery()
                         || matches!(
                             &error,
                             ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
                         ) =>
                 {
-                    if error.is_outdated_discovery() && observed.is_none() {
-                        observed = self.paths.windows_bound_identity_until(dl).await;
+                    if observed.is_none()
+                        && (error.is_outdated_discovery() || first_holder.is_some())
+                    {
+                        observed = Some(first_holder);
                     }
                     if dl.saturating_duration_since(tokio::time::Instant::now()) <= min_attempt {
                         if error.is_outdated_discovery() {
-                            if observed.is_none() {
-                                observed =
-                                    self.paths
-                                        .windows_bound_identity_until(
-                                            Self::fallback_classify_deadline(),
-                                        )
-                                        .await;
-                            }
-                            return Ok(RestartRunningState::Starting(observed));
+                            return Ok(RestartRunningState::Starting(observed.flatten()));
                         }
                         return Err(error).context("could not connect to the fleet daemon");
                     }
@@ -375,21 +391,13 @@ impl Ctx {
                     if dl.saturating_duration_since(tokio::time::Instant::now()) <= min_attempt {
                         let err = last_retryable.take().unwrap_or_else(timeout);
                         if err.is_outdated_discovery() {
-                            if observed.is_none() {
-                                observed =
-                                    self.paths
-                                        .windows_bound_identity_until(
-                                            Self::fallback_classify_deadline(),
-                                        )
-                                        .await;
-                            }
-                            return Ok(RestartRunningState::Starting(observed));
+                            return Ok(RestartRunningState::Starting(observed.flatten()));
                         }
                         return Err(err).context("could not connect to the fleet daemon");
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
-                Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+                Ok((Err(ClientError::Timeout { .. }), _)) | Err(_) => {
                     let err = last_retryable
                         .take()
                         .filter(|e| {
@@ -401,7 +409,7 @@ impl Ctx {
                         .unwrap_or_else(timeout);
                     return Err(err).context("could not connect to the fleet daemon");
                 }
-                Ok(Err(error)) => {
+                Ok((Err(error), _)) => {
                     return Err(error).context("could not connect to the fleet daemon");
                 }
             }

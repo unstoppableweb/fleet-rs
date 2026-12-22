@@ -127,7 +127,7 @@ impl Connector {
         target: &ConnectTarget,
     ) -> Result<Client> {
         match self
-            .connect_probe_with_target_until_detailed(deadline, budget, target)
+            .connect_probe_with_target_until_detailed(deadline, budget, target, None)
             .await?
         {
             ConnectProbe::Connected(client) => Ok(client),
@@ -144,15 +144,16 @@ impl Connector {
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
         target: &ConnectTarget,
+        observed_holder: Option<&mut Option<crate::paths::WindowsDaemonIdentity>>,
     ) -> Result<ConnectProbe> {
         match self
-            .connect_once_probe_until(deadline, budget, target)
+            .connect_once_probe_until(deadline, budget, target, observed_holder)
             .await
         {
             Err(_) if budget.token_rotated && (budget.max == 0 || budget.retries < budget.max) => {
                 budget.retries += u8::from(budget.retries < budget.max);
                 let out = self
-                    .connect_once_probe_until(deadline, budget, target)
+                    .connect_once_probe_until(deadline, budget, target, None)
                     .await;
                 budget.token_rotated = false;
                 out
@@ -266,6 +267,33 @@ impl Connector {
             .await
     }
 
+    /// Connects before `deadline`, also returning the verified holder identity
+    /// observed on the first lock read when present.
+    #[cfg(windows)]
+    pub async fn connect_until_observing_holder(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> (Result<Client>, Option<crate::paths::WindowsDaemonIdentity>) {
+        let mut observed = None;
+        let res = match self
+            .connect_probe_with_target_until_detailed(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                Some(&mut observed),
+            )
+            .await
+        {
+            Ok(ConnectProbe::Connected(client)) => Ok(client),
+            Ok(ConnectProbe::MissingDiscovery) => {
+                Err(ClientError::NotRunning(self.inner.paths.socket.clone()))
+            }
+            Ok(ConnectProbe::LeftoverDiscovery(sock)) => Err(ClientError::NotRunning(sock)),
+            Err(err) => Err(err),
+        };
+        (res, observed)
+    }
+
     /// Probes daemon connectivity before `deadline`, returning `(Some(client), true)`
     /// when connected, `(None, false)` when `run/daemon.json` is absent, and
     /// `(None, true)` when `run/daemon.json` exists without a serving daemon.
@@ -279,6 +307,7 @@ impl Connector {
                 deadline,
                 &mut AuthBudget::new(0),
                 &ConnectTarget::LiveDaemon,
+                None,
             )
             .await?
         {
@@ -306,6 +335,7 @@ impl Connector {
                 &mut AuthBudget::new(0),
                 &ConnectTarget::LiveDaemon,
                 lock_op,
+                None,
             )
             .await?
         {
@@ -321,12 +351,14 @@ impl Connector {
         deadline: tokio::time::Instant,
         budget: &mut AuthBudget,
         target: &ConnectTarget,
+        observed_holder: Option<&mut Option<crate::paths::WindowsDaemonIdentity>>,
     ) -> Result<ConnectProbe> {
         self.connect_once_probe_until_with(
             deadline,
             budget,
             target,
             crate::paths::read_live_lock_holder_checked,
+            observed_holder,
         )
         .await
     }
@@ -344,12 +376,14 @@ impl Connector {
         + Send
         + Sync
         + 'static,
+        mut observed_holder: Option<&mut Option<crate::paths::WindowsDaemonIdentity>>,
     ) -> Result<ConnectProbe> {
         use crate::paths::LiveLockHolder;
         use fleet_core::win_ipc_acl as acl;
         let paths = &self.inner.paths;
         let lock_op = Arc::new(lock_op);
         let mut pending_discovery: Option<crate::paths::Discovery> = None;
+        let mut first_lock_read = true;
         loop {
             (budget.rejected, budget.token_rotated) = (false, false);
             let discovery = match pending_discovery.take() {
@@ -383,6 +417,7 @@ impl Connector {
                             return Ok(ConnectProbe::LeftoverDiscovery(sock));
                         }
                         UnlockedRecheck::Replaced(fresh) => {
+                            first_lock_read = false;
                             pending_discovery = Some(fresh);
                             continue;
                         }
@@ -438,6 +473,16 @@ impl Connector {
                 .ok_or_else(|| {
                     ClientError::ServerIdentity("invalid daemon lock instance id".into())
                 })?;
+            if first_lock_read
+                && let Some(slot) = observed_holder.as_deref_mut()
+                && slot.is_none()
+            {
+                *slot = Some(crate::paths::WindowsDaemonIdentity {
+                    pid: holder.pid,
+                    creation_time: holder.creation_time,
+                    instance_id: expected_inst.0,
+                });
+            }
             if let ConnectTarget::ExpectedPid(spid) = *target
                 && holder.pid != spid
             {
