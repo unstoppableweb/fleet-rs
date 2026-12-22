@@ -1422,8 +1422,7 @@ fn unlink_reparse_child(dir_h: &fs::File, name: &std::ffi::OsStr) -> std::io::Re
 fn discard(stage: &Path) -> Result<(), String> {
     use fleet_core::win_fs as w;
 
-    let rm_err =
-        |e: std::io::Error| format!("removing the staging folder {}: {e}", stage.display());
+    let rm_err = |e: std::io::Error| format!("removing the staging folder: {e}");
     let (parent, leaf) = w::open_parent_and_leaf_no_follow(stage).map_err(rm_err)?;
     let meta_h = match w::retry_sharing_with(
         || w::open_child_metadata_allow_reparse(parent.dir(), &leaf),
@@ -3162,5 +3161,26 @@ mod tests {
         discard(&next).unwrap();
         assert!(!next.exists(), "sealed tree must be removed cleanly");
         unseal(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discard_error_omits_absolute_staging_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_str = tmp.path().to_string_lossy().into_owned();
+        let home = tmp.path().join("home");
+        make_home(&home);
+        let stage = home.join("acp/antigravity/sel/.tmp-stage");
+        std::fs::create_dir_all(stage.join("a")).unwrap();
+
+        let held = fleet_core::win_fs::open_dir_walk_pinned_no_follow(&stage.join("a")).unwrap();
+        let err = discard(&stage).unwrap_err();
+        drop(held);
+
+        assert!(err.contains("removing the staging folder"), "{err}");
+        assert!(!err.contains(&tmp_str), "{err}");
+        assert!(!err.contains(home.to_string_lossy().as_ref()), "{err}");
+        assert!(!err.contains(stage.to_string_lossy().as_ref()), "{err}");
+        discard(&stage).unwrap();
     }
 }

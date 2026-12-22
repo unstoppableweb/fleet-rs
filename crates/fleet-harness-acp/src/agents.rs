@@ -880,12 +880,22 @@ fn path_is_inside(candidate: &Path, root: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn has_exe_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+#[cfg(windows)]
 fn validate_windows_local_drive_path(path: &Path) -> std::io::Result<u8> {
     use std::os::windows::ffi::OsStrExt as _;
     use std::path::{Component, Prefix};
 
     let invalid =
         || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid executable path");
+    if !has_exe_extension(path) {
+        return Err(invalid());
+    }
     let mut comps = path.components();
     let (drive, is_verbatim) = match comps.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -944,6 +954,9 @@ fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, ExecutableId)> 
         }
         let identity = info.stable_id()?;
         let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+        if !has_exe_extension(&final_path) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         Ok((final_path, identity))
     }
     #[cfg(not(windows))]
@@ -1241,5 +1254,46 @@ mod tests {
                 rejected.display()
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ri_requires_exe_and_launches_verified_binary_via_supervisor() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&home).unwrap();
+
+        let extless = tmp.path().join("ri");
+        let cmd_script = tmp.path().join("ri.cmd");
+        let verified_exe = tmp.path().join("ri.exe");
+        let suffixed_sibling = tmp.path().join("ri.exe.exe");
+
+        std::fs::write(&extless, b"not-exe").unwrap();
+        std::fs::write(&cmd_script, b"@echo off\r\n").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &verified_exe).unwrap();
+        std::fs::write(&suffixed_sibling, b"not-a-valid-image").unwrap();
+
+        assert_eq!(
+            executable_identity(&extless).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            executable_identity(&cmd_script).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let extless_agent = AcpAgentConfig::ri(&extless, &home);
+        assert!(extless_agent.launch_command().is_err());
+
+        let exe_agent = AcpAgentConfig::ri(&verified_exe, &home);
+        let cmd = exe_agent.launch_command().unwrap().to_path_buf();
+        let supervisor = fleet_proc::Supervisor::new();
+        let spec = fleet_proc::SpawnSpec::new(&cmd)
+            .args(["--exact", "__nonexistent_probe__"])
+            .stdin(fleet_proc::StdioMode::Null)
+            .stdout(fleet_proc::StdioMode::Piped)
+            .stderr(fleet_proc::StdioMode::Null);
+        let child = supervisor.spawn(spec).unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "verified exe exited with {status:?}");
     }
 }
