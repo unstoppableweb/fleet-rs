@@ -50,6 +50,9 @@ fleet plugin rm ud-rust                                # also removes it from ev
   before re-adding it.
 - Run `fleet plugin usage NAME` before `plugin rm` to see who is affected; live sessions
   keep their loaded copy until their next turn.
+- Removing an imported Canopy wrapper preserves its files under
+  `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Fleet skips these folders
+  during import. You may remove them by hand when you no longer need them.
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
 - `fleet plugin skills` marks a valid extension as `executable`. In JSON,

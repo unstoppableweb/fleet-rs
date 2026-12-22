@@ -897,6 +897,97 @@ async fn skills_selected_later_join_their_plugin_without_losing_the_first() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn first_wrapper_import_can_retry_after_catalog_conflict() {
+    let env = Env::new().await;
+    let plugins = &env.kernel.deps.plugins;
+    let other = "Canopy-custom-skills";
+    plugins
+        .add(PluginSource::Path {
+            path: foreign_plugin(&env.root, other),
+            root: None,
+        })
+        .await
+        .unwrap();
+    let before = env.plugins().await;
+    let ids = ["skill:custom:app/notes-helper"];
+    let first = env.apply(&ids, ImportOptions::default()).await;
+    assert_eq!(first.results[0].outcome, ImportOutcome::Failed);
+    assert!(
+        first.results[0]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("letter case")
+    );
+    assert_eq!(env.plugins().await, before);
+    let wrapper = env.paths.home.join("imports/canopy/canopy-custom-skills");
+    assert_eq!(
+        std::fs::symlink_metadata(&wrapper).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    plugins.remove(other).await.unwrap();
+    let retry = env.apply(&ids, ImportOptions::default()).await;
+    assert_eq!(retry.results[0].outcome, ImportOutcome::Imported);
+    assert!(wrapper.join("import.json").is_file());
+    assert!(env.plugins().await.contains_key("canopy-custom-skills"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrapper_removal_restores_on_failure_and_allows_reimport() {
+    let env = Env::new().await;
+    let plugins = &env.kernel.deps.plugins;
+    let name = "canopy-custom-skills";
+    let ids = ["skill:custom:app/notes-helper"];
+    let first = env.apply(&ids, ImportOptions::default()).await;
+    assert_eq!(first.results[0].outcome, ImportOutcome::Imported);
+    let staging = env.paths.home.join("imports/canopy");
+    let wrapper = staging.join(name);
+    std::fs::write(wrapper.join("sentinel"), "keep").unwrap();
+    let before = tree_snapshot(&wrapper);
+    let catalog = env.plugins().await;
+    let db = rusqlite::Connection::open(&env.paths.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE DELETE ON plugins BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+    )
+    .unwrap();
+    assert!(plugins.remove(name).await.is_err());
+    assert_eq!(env.plugins().await, catalog);
+    assert_eq!(tree_snapshot(&wrapper), before);
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+
+    plugins.remove(name).await.unwrap();
+    let retry = env.apply(&ids, ImportOptions::default()).await;
+    assert_eq!(retry.results[0].outcome, ImportOutcome::Imported);
+    assert!(!wrapper.join("sentinel").exists());
+    let retired = std::fs::read_dir(staging)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(".retired-"))
+        .unwrap();
+    assert_eq!(tree_snapshot(&retired.path()), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrapper_removal_refuses_a_different_catalog_source() {
+    let env = Env::new().await;
+    let plugins = &env.kernel.deps.plugins;
+    let name = "canopy-custom-skills";
+    let staging = env.paths.home.join("imports/canopy");
+    std::fs::create_dir_all(staging.join(name)).unwrap();
+    plugins
+        .add(PluginSource::Path {
+            path: foreign_plugin(&env.root, name),
+            root: None,
+        })
+        .await
+        .unwrap();
+    let before = (env.plugins().await, tree_snapshot(&staging));
+    assert!(plugins.remove(name).await.is_err());
+    assert_eq!((env.plugins().await, tree_snapshot(&staging)), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrapper_refuses_uncatalogued_directory() {
     let env = Env::new().await;
     let staging = env.paths.home.join("imports/canopy");

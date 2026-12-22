@@ -12,26 +12,31 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 pub(super) struct Dir {
     file: File,
     parent: Option<(Arc<Self>, String)>,
+    #[cfg(unix)]
+    home: Option<std::path::PathBuf>,
     #[cfg(windows)]
     _pins: Option<win::PinnedParent>,
 }
 
 impl Dir {
     pub(super) fn staging(home: &Path, create: bool) -> io::Result<Arc<Self>> {
+        let home = std::path::absolute(home)?;
         #[cfg(unix)]
-        let file = {
+        let (file, path) = {
             let parent = home
                 .parent()
                 .ok_or(ErrorKind::InvalidInput)?
                 .canonicalize()?;
             let path = parent.join(home.file_name().ok_or(ErrorKind::InvalidInput)?);
-            fleet_core::attachment::paths::open_directory(&path)?
+            (fleet_core::attachment::paths::open_directory(&path)?, path)
         };
         #[cfg(windows)]
-        let pins = win::open_dir_walk_pinned_no_follow(&std::path::absolute(home)?)?;
+        let pins = win::open_dir_walk_pinned_no_follow(&home)?;
         let mut dir = Arc::new(Self {
             #[cfg(unix)]
             file,
+            #[cfg(unix)]
+            home: Some(path),
             #[cfg(windows)]
             file: pins.dir().try_clone()?,
             #[cfg(windows)]
@@ -65,6 +70,8 @@ impl Dir {
         let child = Arc::new(Self {
             file,
             parent: Some((self.clone(), name.to_owned())),
+            #[cfg(unix)]
+            home: None,
             #[cfg(windows)]
             _pins: None,
         });
@@ -73,6 +80,14 @@ impl Dir {
     }
 
     pub(super) fn verify(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(path) = &self.home {
+            let named = fs::statat(fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
+            let held = fs::fstat(&self.file)?;
+            if named.st_dev != held.st_dev || named.st_ino != held.st_ino {
+                return Err(io::Error::other("import home changed"));
+            }
+        }
         if let Some((parent, name)) = &self.parent {
             #[cfg(unix)]
             {
@@ -109,6 +124,58 @@ impl Dir {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn relocate(self: Arc<Self>, target: &str) -> io::Result<Arc<Self>> {
+        self.verify()?;
+        let dir = Arc::try_unwrap(self).map_err(|_| io::Error::other("wrapper still in use"))?;
+        let (parent, name) = dir.parent.ok_or(ErrorKind::InvalidInput)?;
+        #[cfg(unix)]
+        let file = {
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            parent.publish(&name, target, true)?;
+            dir.file
+        };
+        #[cfg(windows)]
+        let file = {
+            let pin = parent.repin(&name, dir.file, win::DELETE)?;
+            win::rename_handle_to(&pin, &parent.file, target.as_ref(), false)?;
+            pin
+        };
+        let held = Arc::new(Self {
+            file,
+            parent: Some((parent.clone(), target.to_owned())),
+            #[cfg(unix)]
+            home: None,
+            #[cfg(windows)]
+            _pins: None,
+        });
+        if let Err(error) = held.verify() {
+            #[cfg(unix)]
+            parent.publish(target, &name, true)?;
+            #[cfg(windows)]
+            win::rename_handle_to(&held.file, &parent.file, name.as_ref(), false)?;
+            return Err(error);
+        }
+        Ok(held)
+    }
+
+    pub(super) fn discard(self: Arc<Self>) -> io::Result<()> {
+        self.verify()?;
+        self.walk(false, 0)?;
+        let scratch = super::scratch_name();
+        let held = self.relocate(&scratch)?;
+        held.walk(true, 0)?;
+        held.verify()?;
+        #[cfg(unix)]
+        {
+            let (parent, name) = held.parent.as_ref().ok_or(ErrorKind::InvalidInput)?;
+            parent.unlink(name, true)
+        }
+        #[cfg(windows)]
+        win::delete_handle(&held.file)
     }
 
     pub(super) fn replace_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -252,6 +319,23 @@ impl Dir {
         )
     }
 
+    fn repin(&self, name: &str, file: File, extra: u32) -> io::Result<File> {
+        let anchor = win::reopen_dir_handle_no_follow(&file, win::DIR_READ_ACCESS, win::SHARE_ALL)?;
+        drop(file);
+        let pin = win::open_child_no_follow(
+            &self.file,
+            name.as_ref(),
+            win::DIR_READ_ACCESS | extra,
+            win::SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )?;
+        if win::file_identity(&pin)?.stable_id()? != win::file_identity(&anchor)?.stable_id()? {
+            return Err(io::Error::other("staging directory changed"));
+        }
+        Ok(pin)
+    }
+
     pub(super) fn open(&self, name: &str, directory: bool, create: bool) -> io::Result<File> {
         use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
         let (kind, access) = if directory {
@@ -264,18 +348,23 @@ impl Dir {
         } else {
             (ChildKind::File, win::FILE_GENERIC_READ)
         };
-        let disposition = if create {
-            ChildDisposition::CreateNew
+        let (disposition, access) = if create {
+            (ChildDisposition::CreateNew, access | win::DELETE)
         } else {
-            ChildDisposition::OpenExisting
+            (ChildDisposition::OpenExisting, access)
         };
-        win::open_child_no_follow(
+        let file = win::open_child_no_follow(
             &self.file,
             name.as_ref(),
             access,
             win::SHARE_NO_DELETE,
             disposition,
             kind,
-        )
+        )?;
+        if directory && create {
+            self.repin(name, file, 0)
+        } else {
+            Ok(file)
+        }
     }
 }

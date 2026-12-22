@@ -223,6 +223,7 @@ enum CatalogNotice {
 
 /// The catalog and the machinery that turns selections into plugin sets.
 pub struct PluginService {
+    home: PathBuf,
     db: Store,
     store: PluginStore,
     git: GitRunner,
@@ -268,6 +269,7 @@ impl PluginService {
         .map_err(|e| ServiceError::internal(format!("plugin store task failed: {e}")))?
         .map_err(|e| ServiceError::internal(format!("opening the plugin store: {e}")))?;
         let service = Self {
+            home: paths.home.clone(),
             db,
             store,
             git,
@@ -596,7 +598,15 @@ impl PluginService {
 
     /// Removes a plugin from the catalog and scrubs it from every stored
     /// selection.
-    pub async fn remove(&self, name: &str) -> ServiceResult<CatalogChange> {
+    pub async fn remove(self: &Arc<Self>, name: &str) -> ServiceResult<CatalogChange> {
+        let service = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { service.remove_inner(&name).await })
+            .await
+            .map_err(|error| ServiceError::internal(format!("plugin removal task: {error}")))?
+    }
+
+    async fn remove_inner(&self, name: &str) -> ServiceResult<CatalogChange> {
         let _guard = self.catalog_lock.lock().await;
         let entry = self.get(name).await?;
         if entry.builtin {
@@ -604,7 +614,27 @@ impl PluginService {
                 "built-in fleet-tools ships with fleetd; disable it in the session or project selection instead",
             ));
         }
-        let change = self.publish_catalog_change(name, None, true).await?;
+        let home = self.home.clone();
+        let key = name.to_owned();
+        let (entry, retired) = tokio::task::spawn_blocking(move || {
+            let retired = crate::import::retire(&home, &key, &entry)
+                .map_err(|error| ServiceError::conflict(format!("retiring wrapper: {error}")))?;
+            Ok::<_, ServiceError>((entry, retired))
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("wrapper task: {error}")))??;
+        let change = match self.publish_catalog_change(name, None, true).await {
+            Ok(change) => change,
+            Err(mut error) => {
+                if let Some(retired) = retired
+                    && let Err(reason) = retired.restore(name).await
+                {
+                    error.message.push_str("; ");
+                    error.message.push_str(&reason);
+                }
+                return Err(error);
+            }
+        };
         if let Ok(root) = plugin_ref(&entry) {
             let store = self.store.clone();
             let owner = catalog_owner(name);

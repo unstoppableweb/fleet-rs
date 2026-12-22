@@ -407,7 +407,7 @@ impl ImportService {
         let ingested = if any_staged {
             let tree = view.staging.join(plugin).join("plugin");
             Some(
-                self.ingest_wrapper(staged.tree, (plugin, &tree), guard)
+                self.ingest_wrapper(staged.tree, (plugin, &tree), staged.created, guard)
                     .await,
             )
         } else {
@@ -435,11 +435,11 @@ impl ImportService {
         &self,
         tree: PathBuf,
         expected: (&str, &Path),
+        created: Option<wrapper::CreatedWrapper>,
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<PluginEntry, ServiceError> {
-        let (entry, change) = self
-            .deps
-            .plugins
+        let plugins = &self.deps.plugins;
+        let added = plugins
             .add_locked(
                 PluginSource::Path {
                     path: tree,
@@ -447,7 +447,31 @@ impl ImportService {
                 },
                 Some(expected),
             )
-            .await?;
+            .await;
+        let (entry, change) = match added {
+            Ok(added) => added,
+            Err(mut error) => {
+                if let Some(created) = created
+                    && plugins
+                        .get(expected.0)
+                        .await
+                        .is_err_and(|err| err.code == ErrorCode::NotFound)
+                {
+                    let rollback = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        created.rollback()
+                    })
+                    .await;
+                    if !matches!(rollback, Ok(Ok(()))) {
+                        error
+                            .message
+                            .push_str("; could not roll back the new wrapper");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        drop(created);
         drop(guard);
         self.sessions
             .plugins_catalog_changed(change.affected_sessions)

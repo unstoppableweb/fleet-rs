@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use self::plan::{Action, FleetView, Judged, Probe, ProjectIndex, judge};
+pub(crate) use self::wrapper::retire;
 use crate::ctx::RequestCtx;
 use crate::error::{ServiceError, ServiceResult};
 use crate::kernel::Deps;

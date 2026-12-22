@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dir::Dir;
+use fleet_core::plugins::{PluginEntry, PluginSource};
 use fleet_plugins::{FileMap, ReadDirOptions, read_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -38,6 +39,7 @@ const LEDGER: &str = "import.json";
 /// Directory name of the plugin tree inside its wrapper directory.
 const TREE: &str = "plugin";
 const SCRATCH: &str = ".tmp-";
+const RETIRED: &str = ".retired-";
 
 /// What `import.json` holds.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -53,6 +55,59 @@ pub(super) fn source_dir(home: &Path, source: &str) -> PathBuf {
     home.join("imports").join(source)
 }
 
+pub(super) fn owns(entry: &PluginEntry, name: &str, staging: &Path, configured: &Path) -> bool {
+    entry.name.as_str() == name
+        && matches!(&entry.source, PluginSource::Path { path, .. }
+            if path == &staging.join(name).join(TREE) || path == &configured.join(name).join(TREE))
+}
+
+#[derive(Debug)]
+pub(crate) struct Retired {
+    held: Arc<Dir>,
+    sibling: String,
+}
+
+impl Retired {
+    pub(crate) async fn restore(self, name: &str) -> Result<(), String> {
+        let target = name.to_owned();
+        let restored = tokio::task::spawn_blocking(move || self.held.relocate(&target).map(drop))
+            .await
+            .map_err(io::Error::other)
+            .flatten();
+        restored.map_err(|error| {
+            format!(
+                "could not restore `{name}`; wrapper preserved at imports/canopy/{}: {error}",
+                self.sibling
+            )
+        })
+    }
+}
+
+pub(crate) fn retire(home: &Path, name: &str, entry: &PluginEntry) -> io::Result<Option<Retired>> {
+    if name != "canopy-custom-skills"
+        && !name.starts_with("canopy-skills-")
+        && !name.starts_with("canopy-mcp-")
+    {
+        return Ok(None);
+    }
+    let Some(staging) = missing(Dir::staging(home, false))? else {
+        return Ok(None);
+    };
+    let Some(wrapper) = missing(staging.directory(name, false))? else {
+        return Ok(None);
+    };
+    let canonical = source_dir(&home.canonicalize()?, "canopy");
+    if !owns(entry, name, &canonical, &source_dir(home, "canopy")) {
+        return Err(io::Error::other(
+            "catalog source does not match the staged wrapper",
+        ));
+    }
+    wrapper.walk(false, 0)?;
+    let sibling = format!("{RETIRED}{}", uuid::Uuid::now_v7());
+    let held = wrapper.relocate(&sibling)?;
+    Ok(Some(Retired { held, sibling }))
+}
+
 /// `item id -> wrapper plugin` for every staged ledger.
 #[must_use]
 pub(super) fn read_ledgers(home: &Path) -> HashMap<String, String> {
@@ -61,7 +116,8 @@ pub(super) fn read_ledgers(home: &Path) -> HashMap<String, String> {
         return out;
     };
     for plugin in staging.names().unwrap_or_default() {
-        if let Ok(wrapper) = staging.child(&plugin, false)
+        if !plugin.starts_with(RETIRED)
+            && let Ok(wrapper) = staging.child(&plugin, false)
             && let Ok(ledger) = read_ledger(&wrapper)
         {
             for item in ledger.items {
@@ -82,6 +138,7 @@ pub(super) fn staged_plugins(source_dir: &Path) -> BTreeSet<String> {
         .filter_map(Result::ok)
         .filter(|e| e.path().join(TREE).is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.starts_with(RETIRED))
         .collect()
 }
 
@@ -103,6 +160,16 @@ pub(super) struct Staged {
     pub(super) tree: PathBuf,
     /// `Ok` when the skill is in the tree.
     pub(super) results: Vec<Result<(), String>>,
+    pub(super) created: Option<CreatedWrapper>,
+}
+
+#[derive(Debug)]
+pub(super) struct CreatedWrapper(Arc<Dir>);
+
+impl CreatedWrapper {
+    pub(super) fn rollback(self) -> io::Result<()> {
+        self.0.discard()
+    }
 }
 
 pub(super) enum Target {
@@ -127,10 +194,15 @@ pub(super) fn stage_skills(
         results.push(result.map(drop));
     }
     if inputs.peek().is_none() {
-        return Ok(Staged { tree, results });
+        return Ok(Staged {
+            tree,
+            results,
+            created: None,
+        });
     }
-    let stage = || -> io::Result<()> {
+    let stage = || -> io::Result<Option<CreatedWrapper>> {
         let staging = Dir::staging(home, true)?;
+        let new = matches!(target, Target::New);
         let wrapper = match target {
             Target::New => staging.directory(plugin, true)?,
             Target::Owned(_) => staging.child(plugin, true)?,
@@ -167,10 +239,15 @@ pub(super) fn stage_skills(
             }
         }
         write_ledger(&wrapper, &ledger)?;
-        root.verify()
+        root.verify()?;
+        Ok(new.then_some(CreatedWrapper(wrapper)))
     };
-    stage().map_err(io_text("staging the wrapper"))?;
-    Ok(Staged { tree, results })
+    let created = stage().map_err(io_text("staging the wrapper"))?;
+    Ok(Staged {
+        tree,
+        results,
+        created,
+    })
 }
 
 fn io_text(what: &'static str) -> impl FnOnce(io::Error) -> String {
@@ -299,6 +376,42 @@ mod tests {
             skill: name.to_owned(),
             dir,
         }
+    }
+
+    #[test]
+    fn wrapper_creation_and_ledger_discovery() {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        #[cfg(unix)]
+        let home = Path::new(tmp.path().file_name().unwrap());
+        #[cfg(windows)]
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let home = tmp.path();
+
+        let dir = skill_dir(home, "one", &[("SKILL.md", "sample")]);
+        let staged = stage_skills(home, "wrap", "d", &[input(dir, "one")], New).unwrap();
+        assert!(staged.results[0].is_ok());
+        assert_eq!(
+            fs::read(staged.tree.join("skills/one/SKILL.md")).unwrap(),
+            b"sample"
+        );
+        assert!(staged.tree.join(".claude-plugin/plugin.json").is_file());
+        drop(staged);
+        assert_eq!(read_ledgers(home)["skill:custom:app/one"], "wrap");
+    }
+
+    #[test]
+    fn discovery_skips_retired_wrappers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = skill_dir(home, "one", &[("SKILL.md", "sample")]);
+        stage_skills(home, "wrap", "d", &[input(dir, "one")], New).unwrap();
+        let staging = source_dir(home, "canopy");
+        assert_eq!(read_ledgers(home).len(), 1);
+        let retired = format!(".retired-{}", uuid::Uuid::now_v7());
+        fs::rename(staging.join("wrap"), staging.join(retired)).unwrap();
+        assert!(read_ledgers(home).is_empty());
     }
 
     #[test]
