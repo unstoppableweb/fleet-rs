@@ -479,6 +479,7 @@ impl Env {
     /// and MCP overrides applied independently.
     pub(super) async fn initial_plugin_selection(
         &self,
+        harness: &fleet_core::model::HarnessRef,
         project: Option<fleet_core::ProjectId>,
         plugins: Option<Vec<compact_str::CompactString>>,
         mcp_servers: Option<Vec<compact_str::CompactString>>,
@@ -504,7 +505,9 @@ impl Env {
         {
             // A default that names a plugin removed since is scrubbed at
             // removal; anything else invalid is the caller's mistake.
-            service.validate(&selection).await?;
+            service
+                .validate_for_target(&selection, Target::for_harness(harness))
+                .await?;
         }
         Ok(selection)
     }
@@ -560,7 +563,7 @@ impl Env {
         let (record, changed) = self
             .deps
             .plugins
-            .change_session_selection(id, change)
+            .change_session_selection(id, Target::for_harness(&session.harness), change)
             .await?;
         if changed {
             self.note_plugins_changed(&session, &record);
@@ -637,6 +640,11 @@ pub(super) enum Prepared {
         known: bool,
         notices: Vec<Notice>,
     },
+    /// Replacing retired plugin links requires a fresh harness and link farm.
+    RestartRequired {
+        notices: Vec<Notice>,
+        reason: &'static str,
+    },
     /// Nothing to do but report.
     Skip {
         generation: u64,
@@ -691,6 +699,7 @@ pub(super) async fn prepare(
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
     let mut plugin_failed = false;
+    let mut plugin_restart_required = false;
     let mut change = None;
     if caps.plugins {
         match service
@@ -701,13 +710,18 @@ pub(super) async fn prepare(
                 change: staged,
                 mut set,
                 warnings,
+                restart_required,
                 ..
             }) => {
                 change = Some(staged);
                 notices.extend(warning_notices(&warnings));
-                plugin_fingerprint = materialized_fingerprint(&mut set);
-                roots = set.roots;
-                mcp = set.mcp_servers;
+                if restart_required {
+                    plugin_restart_required = true;
+                } else {
+                    plugin_fingerprint = materialized_fingerprint(&mut set);
+                    roots = set.roots;
+                    mcp = set.mcp_servers;
+                }
             }
             Err(e) => {
                 notices.push(notice(
@@ -758,6 +772,11 @@ pub(super) async fn prepare(
                     known: false,
                     notices,
                 }
+            } else if plugin_restart_required {
+                Prepared::RestartRequired {
+                    notices,
+                    reason: "Restart the session to replace retired plugin links.",
+                }
             } else {
                 Prepared::Skip {
                     generation,
@@ -777,6 +796,13 @@ pub(super) async fn prepare(
         return Prepared::ManagedRestart {
             known: true,
             notices,
+        };
+    }
+    if plugin_restart_required {
+        discard_change(change).await;
+        return Prepared::RestartRequired {
+            notices,
+            reason: "Restart the session to replace retired plugin links.",
         };
     }
     if plugin_failed {

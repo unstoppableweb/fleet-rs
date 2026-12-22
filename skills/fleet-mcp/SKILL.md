@@ -303,6 +303,19 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
+  A remote `url` can also be a plain absolute path or `host:repo`. Fleet refuses
+  plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms (`~/repo`,
+  `~user/repo`). Every existing local or `file://` candidate must stay outside
+  Fleet's home and run directories, even if Git would not use it. This includes
+  `.git` entries and Git and common directories. A missing pointer target
+  counts as absent. A stored seed can still supply the mirror on retry.
+  A pointer file read error always fails the path check. Fleet ignores a
+  `commondir` parse error only outside a `.git` entry in a candidate directory
+  without a Git-like `HEAD`. If Fleet refuses a new seed, the add or import
+  item fails without a URL clone. If Fleet refuses a stored seed on retry
+  or restart, it tries to clone the URL. That clone can fail.
+  The add tool does not switch sources. A source switch requires a ready
+  project and a URL, not a plain path. New `file://` URLs get the same checks.
 - `fleet_worktree_create` - a new owned worktree (waits until ready by default).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.
@@ -381,7 +394,7 @@ Create and change things:
   When adding ri creates multiple choices, name the agent
   in the request or set `[acp].default_agent` to keep your previous default.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
-  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
+  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
@@ -883,6 +896,11 @@ Use `fleet_session_set` separately for model, effort, speed or permission change
 
 Discovery checks `~/.canopy` and `~/.unstoppable-code`, each with `-rc`, `-dev`
 and `-internal` variants, plus `$CANOPY_DATA_DIR` and explicit roots.
+On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
+`%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity).
+`fleet_import_scan` (with `root`) and `fleet_import_apply` require an absolute
+local drive path: UNC, device, and non-local drive paths are refused with
+`InvalidRequest`, and symlinked or junctioned roots fail as not a directory.
 
 1. `fleet_import_scan {}` lists Canopy data directories found on this machine (`root`,
    `label`, counts). Choose one with the user.
@@ -1035,6 +1053,7 @@ and advances the schedule. Do not schedule a replacement for an accepted send.
 whether it sent the message. Schedule a replacement only after you confirm that Fleet did
 not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
+On Windows, scheduled sends with non-empty attachments are refused with `Unsupported`.
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with
 `ResourceExhausted`.

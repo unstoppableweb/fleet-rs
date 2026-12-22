@@ -525,6 +525,11 @@ pub(super) async fn load(
                     .iter()
                     .find_map(|(p, _)| validate_profile(p).err());
                 if let Some(error) = invalid {
+                    #[cfg(windows)]
+                    super::record_rejected_env_name(
+                        startup_env_names,
+                        conn.key.as_ref().and_then(|key| key.0.strip_prefix("env:")),
+                    );
                     tracing::warn!(
                         reason = %error.message,
                         "the stored account proxy is ignored: its address fails the check `set` makes"
@@ -557,6 +562,13 @@ pub(super) async fn load(
                 }
             }
             Err(error) => {
+                #[cfg(windows)]
+                super::record_rejected_env_name(
+                    startup_env_names,
+                    row.key_ref
+                        .as_ref()
+                        .and_then(|key| key.0.strip_prefix("env:")),
+                );
                 tracing::warn!(%error, "ignoring a stored account proxy with an unusable address");
                 None
             }

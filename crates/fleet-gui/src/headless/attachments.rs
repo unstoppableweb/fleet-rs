@@ -237,14 +237,14 @@ pub fn render_attachment_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         ImageFormat::Png,
         SCREENSHOT.to_vec(),
     )));
-    app.press("cmd-v")?;
+    app.press(crate::primary_key!("v"))?;
     let (names, _) = app.composer_tray();
     if names.last().map(String::as_str) != Some("Pasted image 1.png") {
         bail!("the pasted image is missing: {names:?}");
     }
     // Text on the clipboard stays text.
     app.set_clipboard(ClipboardItem::new_string(" (since Tuesday)".into()));
-    app.press("cmd-v")?;
+    app.press(crate::primary_key!("v"))?;
     if app.composer_tray().0.len() != 3 {
         bail!("pasted text became an attachment");
     }

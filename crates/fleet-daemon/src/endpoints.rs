@@ -96,8 +96,10 @@ use fleet_gateway::{
     RouteHandle, RouteSpec,
 };
 use fleet_harness::HarnessDriver;
+#[cfg(windows)]
+use fleet_harness::endpoint::RESERVED_CODEX_ENV_NAMES;
 use fleet_harness::endpoint::{
-    GatewayEnvNames, RESERVED_CODEX_ENV_NAMES, ResolvedAuth, ResolvedEndpoint, Secret,
+    GatewayEnvNames, ResolvedAuth, ResolvedEndpoint, Secret, is_reserved_codex_env_name,
     opaque_session_id,
 };
 use fleet_harness::spi::SelectTemplateSource;
@@ -461,13 +463,44 @@ pub async fn startup_env_names(
 
 fn validate_gateway_env_name(name: Option<&str>) -> ServiceResult<()> {
     if let Some(name) = name
-        && RESERVED_CODEX_ENV_NAMES.contains(&name)
+        && is_reserved_codex_env_name(name)
     {
         return Err(ServiceError::invalid(format!(
             "{name} is reserved for Codex processes"
         )));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_essential_codex_process_env(name: &str) -> bool {
+    const ESSENTIAL: &[&str] = &[
+        "PATH",
+        fleet_core::session_credential::SESSION_HOME_ENV,
+        fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
+        fleet_harness::endpoint::CODEX_KEY_ENV,
+    ];
+    ESSENTIAL.iter().any(|essential| {
+        name.chars()
+            .flat_map(char::to_uppercase)
+            .eq(essential.chars())
+    })
+}
+
+#[cfg(windows)]
+fn record_rejected_env_name(target: &mut BTreeSet<String>, name: Option<&str>) {
+    let Some(name) = name else {
+        return;
+    };
+    let valid_name = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    if valid_name
+        && !RESERVED_CODEX_ENV_NAMES.contains(&name)
+        && !is_essential_codex_process_env(name)
+    {
+        target.insert(name.to_owned());
+    }
 }
 
 /// An endpoint ready for a driver.
@@ -875,9 +908,12 @@ impl EndpointService {
         }
         let mut config: Vec<EndpointProfile> = Vec::with_capacity(routing.endpoints.len());
         let mut skipped_config = HashMap::new();
+        let mut startup_env_names = BTreeSet::new();
         for entry in routing.endpoints {
             let profile = entry.into_profile();
             if let Err(error) = validate_gateway_env_name(gateway_credential_env(&profile)) {
+                #[cfg(windows)]
+                record_rejected_env_name(&mut startup_env_names, gateway_credential_env(&profile));
                 tracing::warn!(profile = %profile.name, reason = %error.message, "skipping a configured endpoint");
                 skipped_config.insert(profile.id, profile.name);
                 continue;
@@ -899,7 +935,6 @@ impl EndpointService {
             config.push(profile);
         }
         let mut proxies = HashMap::new();
-        let mut startup_env_names = BTreeSet::new();
         let mut skipped_proxy_names = BTreeSet::new();
         routing.account_proxies.retain(|conn| {
             let mut reserved = None;
@@ -907,7 +942,11 @@ impl EndpointService {
                 if let Ok(SecretSource::Env(name)) = SecretSource::parse_stored(key) {
                     match validate_gateway_env_name(Some(&name)) {
                         Ok(()) => { startup_env_names.insert(name); }
-                        Err(error) => reserved = Some(error),
+                        Err(error) => {
+                            #[cfg(windows)]
+                            record_rejected_env_name(&mut startup_env_names, Some(&name));
+                            reserved = Some(error);
+                        }
                     }
                 }
             }
@@ -1312,20 +1351,32 @@ impl EndpointService {
     /// Loads the environment policy, then logs shadowed profiles and missing defaults.
     async fn audit(&self) -> ServiceResult<()> {
         let mut stored = self.stored().await?;
+        #[cfg(windows)]
+        let mut rejected_env_names = BTreeSet::new();
         stored.retain(|profile| {
             if validate_profile(profile).is_err() {
+                #[cfg(windows)]
+                record_rejected_env_name(
+                    &mut rejected_env_names,
+                    gateway_credential_env(profile),
+                );
                 tracing::warn!(endpoint = %profile.id, "ignoring an invalid stored endpoint at startup");
                 return false;
             }
             true
         });
-        self.gateway_env_names.write().extend(
-            stored
-                .iter()
-                .chain(&self.config)
-                .filter_map(gateway_credential_env)
-                .map(str::to_owned),
-        );
+        {
+            let mut env_names = self.gateway_env_names.write();
+            env_names.extend(
+                stored
+                    .iter()
+                    .chain(&self.config)
+                    .filter_map(gateway_credential_env)
+                    .map(str::to_owned),
+            );
+            #[cfg(windows)]
+            env_names.extend(rejected_env_names);
+        }
         for profile in stored {
             if self.config_shadows(&profile.name) {
                 tracing::warn!(
@@ -4295,6 +4346,275 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             secrets.resolve(&unusable).await,
             Err(crate::secrets::SecretError::Invalid(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_gateway_validation_refuses_mixed_case_and_unicode_reserved_env_names() {
+        use fleet_protocol::error::ErrorCode;
+
+        let with_env = |name: &str| {
+            let mut p = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+            p.auth = EndpointAuth::Bearer {
+                secret: SecretRef(format!("env:{name}").into()),
+            };
+            p
+        };
+        let assert_reserved = |err: ServiceError, name: &str| {
+            assert_eq!(err.code, ErrorCode::InvalidRequest, "{name}: {err:?}");
+            assert!(
+                err.message.contains("reserved for Codex processes"),
+                "{name}: {}",
+                err.message
+            );
+        };
+        for unicode_folded in ["\u{017f}hell", "FLEET_SE\u{00df}ION_CREDENTIAL"] {
+            assert_reserved(
+                validate_gateway_env_name(Some(unicode_folded)).unwrap_err(),
+                unicode_folded,
+            );
+        }
+        for reserved in [
+            "Codex_Home",
+            "codex_home",
+            "path",
+            "Fleet_Session_Credential",
+            "Fleet_Endpoint_Api_Key",
+        ] {
+            assert_reserved(
+                validate_gateway_env_name(Some(reserved)).unwrap_err(),
+                reserved,
+            );
+            assert_reserved(validate_profile(&with_env(reserved)).unwrap_err(), reserved);
+            assert_reserved(
+                validate_profile_for_write(&with_env(reserved)).unwrap_err(),
+                reserved,
+            );
+        }
+        for allowed in ["CUSTOM_GATEWAY_TOKEN", "OPENAI_API_KEY"] {
+            validate_gateway_env_name(Some(allowed)).unwrap();
+            validate_profile(&with_env(allowed)).unwrap();
+            validate_profile_for_write(&with_env(allowed)).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_startup_and_writes_refuse_mixed_case_reserved_gateway_and_proxy_envs() {
+        use fleet_protocol::error::ErrorCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("fleet.db"),
+            fleet_store::StoreConfig::default(),
+        )
+        .unwrap();
+        let mut stored_reserved = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        stored_reserved.name = "stored-reserved-gw".into();
+        stored_reserved.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:codex_home".into()),
+        };
+        let stored_reserved_id = stored_reserved.id;
+        let mut stored_invalid_url = profile("ftp://invalid.example", EndpointVia::Gateway);
+        stored_invalid_url.name = "stored-invalid-url-gw".into();
+        stored_invalid_url.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:OPENAI_STORED_TOKEN_KEY".into()),
+        };
+        let stored_invalid_url_id = stored_invalid_url.id;
+        store
+            .write(WriteCmd::Batch(vec![
+                WriteCmd::UpsertEndpointProfile(stored_reserved),
+                WriteCmd::UpsertEndpointProfile(stored_invalid_url),
+                WriteCmd::PutKv {
+                    key: account_proxy::KV_CONNECTION.into(),
+                    value: serde_json::to_vec(&serde_json::json!({
+                        "url": "http://127.0.0.1:8317",
+                        "key_ref": "env:user"
+                    }))
+                    .unwrap(),
+                },
+            ]))
+            .await
+            .unwrap();
+        let secrets = Arc::new(SecretStore::with_ttl(Duration::ZERO));
+        let routing = RoutingConfig {
+            endpoints: vec![
+                EndpointConfig {
+                    name: "reserved-gw".into(),
+                    api: EndpointApi::OpenAiResponses,
+                    base_url: "http://127.0.0.1:8317".into(),
+                    auth: EndpointAuth::Bearer {
+                        secret: SecretRef("env:Codex_Home".into()),
+                    },
+                    headers: BTreeMap::new(),
+                    model_map: BTreeMap::new(),
+                    compat: EndpointCompat::default(),
+                    via: EndpointVia::Gateway,
+                },
+                EndpointConfig {
+                    name: "allowed-gw".into(),
+                    api: EndpointApi::OpenAiResponses,
+                    base_url: "http://127.0.0.1:8317".into(),
+                    auth: EndpointAuth::Bearer {
+                        secret: SecretRef("env:CUSTOM_GATEWAY_TOKEN".into()),
+                    },
+                    headers: BTreeMap::new(),
+                    model_map: BTreeMap::new(),
+                    compat: EndpointCompat::default(),
+                    via: EndpointVia::Gateway,
+                },
+            ],
+            account_proxies: vec![
+                AccountProxyConfig {
+                    name: "reserved-proxy-client".into(),
+                    url: "http://127.0.0.1:8317".into(),
+                    client_key: Some(SecretRef("env:path".into())),
+                    management_key: Some(SecretRef("env:home".into())),
+                    keep_chat_on_one_account: true,
+                    claude: false,
+                    codex: true,
+                },
+                AccountProxyConfig {
+                    name: "reserved-proxy-mgmt".into(),
+                    url: "http://127.0.0.1:8317".into(),
+                    client_key: Some(SecretRef("env:PROXY_OK".into())),
+                    management_key: Some(SecretRef("env:Fleet_Session_Credential".into())),
+                    keep_chat_on_one_account: true,
+                    claude: false,
+                    codex: true,
+                },
+                AccountProxyConfig {
+                    name: "allowed-proxy".into(),
+                    url: "http://127.0.0.1:8317".into(),
+                    client_key: Some(SecretRef("env:PROXY_CLIENT_TOKEN".into())),
+                    management_key: None,
+                    keep_chat_on_one_account: true,
+                    claude: false,
+                    codex: true,
+                },
+            ],
+            ..RoutingConfig::default()
+        };
+        let bus = crate::bus::EventBus::new(
+            fleet_protocol::event::Epoch(1),
+            crate::bus::BusConfig::default(),
+        );
+        let catalogs = CatalogEvents::new(bus, Duration::ZERO, Duration::ZERO);
+        let service = Arc::new(
+            EndpointService::new(store, secrets, routing, catalogs)
+                .await
+                .unwrap(),
+        );
+
+        let listed: Vec<_> = service
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.profile.name)
+            .collect();
+        assert!(!listed.iter().any(|name| name == "reserved-gw"));
+        assert!(listed.iter().any(|name| name == "allowed-gw"));
+        assert!(
+            !listed
+                .iter()
+                .any(|name| name.starts_with("reserved-proxy-"))
+        );
+        assert!(listed.iter().any(|name| name == "allowed-proxy-codex"));
+        let stored_reserved_err = service.get_for_use(stored_reserved_id).await.unwrap_err();
+        assert_eq!(stored_reserved_err.code, ErrorCode::InvalidRequest);
+        assert!(
+            stored_reserved_err
+                .message
+                .contains("reserved for Codex processes"),
+            "{}",
+            stored_reserved_err.message
+        );
+        let stored_url_err = service
+            .get_for_use(stored_invalid_url_id)
+            .await
+            .unwrap_err();
+        assert_eq!(stored_url_err.code, ErrorCode::InvalidRequest);
+
+        let env_names = service.gateway_env_names().read().clone();
+        for expected in [
+            "CUSTOM_GATEWAY_TOKEN",
+            "PROXY_CLIENT_TOKEN",
+            "PROXY_OK",
+            "Codex_Home",
+            "codex_home",
+            "OPENAI_STORED_TOKEN_KEY",
+            "home",
+            "user",
+        ] {
+            assert!(
+                env_names.contains(expected),
+                "{expected} must be recorded for suppression: {env_names:?}"
+            );
+        }
+        for essential in ["path", "Fleet_Session_Credential"] {
+            assert!(
+                !env_names.contains(essential),
+                "{essential} must stay excluded from suppression: {env_names:?}"
+            );
+        }
+
+        let mut bad_put = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        bad_put.name = "bad-put".into();
+        bad_put.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:Fleet_Endpoint_Api_Key".into()),
+        };
+        let put_err = service.put(bad_put).await.unwrap_err();
+        assert_eq!(put_err.code, ErrorCode::InvalidRequest);
+        assert!(
+            put_err.message.contains("reserved for Codex processes"),
+            "{}",
+            put_err.message
+        );
+        assert!(
+            !service
+                .gateway_env_names()
+                .read()
+                .contains("Fleet_Endpoint_Api_Key")
+        );
+
+        // Verify set_account_proxy also refuses a mixed-case reserved env name without enrolling it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(
+            dir2.path().join("fleet.db"),
+            fleet_store::StoreConfig::default(),
+        )
+        .unwrap();
+        let bus2 = crate::bus::EventBus::new(
+            fleet_protocol::event::Epoch(1),
+            crate::bus::BusConfig::default(),
+        );
+        let catalogs2 = CatalogEvents::new(bus2, Duration::ZERO, Duration::ZERO);
+        let service2 = EndpointService::new(
+            store2,
+            Arc::new(SecretStore::with_ttl(Duration::ZERO)),
+            RoutingConfig::default(),
+            catalogs2,
+        )
+        .await
+        .unwrap();
+        let saved = service2
+            .set_account_proxy(
+                "http://127.0.0.1:8317",
+                Some(SecretRef("env:Codex_Home".into())),
+            )
+            .await
+            .unwrap();
+        assert!(!saved.check.ok);
+        assert!(saved.proxy.is_none());
+        assert!(
+            saved
+                .check
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("reserved for Codex processes"))
+        );
+        assert!(service2.gateway_env_names().read().is_empty());
     }
 
     #[cfg(unix)]

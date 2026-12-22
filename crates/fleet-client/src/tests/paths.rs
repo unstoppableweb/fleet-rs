@@ -93,23 +93,51 @@ fn create_junction(junc: &std::path::Path, target: &std::path::Path) {
     assert_ne!(ok, 0);
 }
 
+#[cfg(windows)]
+fn open_bound_lock(
+    run_dir: &std::path::Path,
+    pid: u32,
+    ct: u64,
+    pipe: &str,
+) -> (std::fs::File, std::fs::File) {
+    use fleet_core::win_ipc_acl as acl;
+    let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(run_dir).unwrap();
+    let dl = std::time::Instant::now() + acl::SHARING_RETRY_BUDGET;
+    let f = acl::open_exclusive_lock_file_in_dir(&dir_h, std::ffi::OsStr::new("fleetd.lock"), dl)
+        .unwrap();
+    assert!(acl::try_lock_range(&f, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
+    acl::LockHolder::new(pid, ct, pipe.into(), &[0x22; 32])
+        .write_to_file(&f)
+        .unwrap();
+    assert!(acl::try_lock_range(&f, acl::LOCK_MARKER_OFFSET, 1, true).unwrap());
+    (f, dir_h)
+}
+
 #[test]
 fn oversized_startup_marker_is_ignored() {
     let home = tempfile::Builder::new().prefix("fl.").tempdir().unwrap();
     let paths = Paths::new(home.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
-    let lock_path = paths.run_dir.join("fleetd.lock");
     #[cfg(windows)]
-    let lock = fleet_core::win_ipc_acl::open_private_file(&lock_path, true).unwrap();
+    let _lock = open_bound_lock(
+        &paths.run_dir,
+        std::process::id(),
+        fleet_core::win_ipc_acl::current_process_creation_time().unwrap(),
+        r"\\.\pipe\fleetd-0000000000000002",
+    );
     #[cfg(not(windows))]
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .unwrap();
-    lock.try_lock().unwrap();
+    let _lock = {
+        let lock_path = paths.run_dir.join("fleetd.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        lock
+    };
     let marker_path = paths.run_dir.join("starting.json");
     let mut marker = format!(r#"{{"pid":{},"state":"starting"}}"#, std::process::id()).into_bytes();
     #[cfg(windows)]
@@ -163,6 +191,55 @@ fn windows_daemon_lock_and_starting_pid_contract() {
         std::fs::remove_file(&lp).unwrap_err().raw_os_error(),
         Some(32)
     );
+    // Whole-file (unsupported format) lock reports locked, but starting_pid requires a Bound holder.
+    assert!(paths.daemon_is_locked().unwrap() && paths.starting_pid().is_none());
+    drop(lock);
+
+    let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&paths.run_dir).unwrap();
+    let dl = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+    let lock = fleet_core::win_ipc_acl::open_exclusive_lock_file_in_dir(
+        &dir_h,
+        std::ffi::OsStr::new("fleetd.lock"),
+        dl,
+    )
+    .unwrap();
+    assert!(
+        fleet_core::win_ipc_acl::try_lock_range(
+            &lock,
+            fleet_core::win_ipc_acl::INSTANCE_MARKER_OFFSET,
+            1,
+            true,
+        )
+        .unwrap()
+    );
+    // Starting (byte 4097 without readiness 4096) does not report an unverified starting_pid.
+    assert!(paths.daemon_is_locked().unwrap() && paths.starting_pid().is_none());
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let bad_ct = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct.wrapping_add(1),
+        r"\\.\pipe\fleetd-0000000000000001".into(),
+        &[0x11; 32],
+    );
+    bad_ct.write_to_file(&lock).unwrap();
+    assert!(
+        fleet_core::win_ipc_acl::try_lock_range(
+            &lock,
+            fleet_core::win_ipc_acl::LOCK_MARKER_OFFSET,
+            1,
+            true,
+        )
+        .unwrap()
+    );
+    // Bound holder with wrong creation_time is rejected by starting_pid.
+    assert_eq!(paths.starting_pid(), None);
+    let good = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        r"\\.\pipe\fleetd-0000000000000001".into(),
+        &[0x11; 32],
+    );
+    good.write_to_file(&lock).unwrap();
     assert!(paths.daemon_is_locked().unwrap() && paths.starting_pid() == Some(pid));
     assert_eq!(Paths::read_starting_marker(&marker), Some(pid));
 
