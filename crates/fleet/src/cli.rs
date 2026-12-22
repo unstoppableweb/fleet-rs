@@ -11,7 +11,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use fleet_core::capabilities::SelectChoice;
 use fleet_core::limits::{LimitKey, LimitSetting};
 use fleet_core::model::{HarnessKind, InterruptionCause, OnRestart, PermissionMode};
-use fleet_core::plugins::SkillRef;
+use fleet_core::plugins::{ExtensionConsent, ExtensionMode, SkillRef};
 use fleet_core::remote::MessagingChannel;
 use fleet_core::setting_sources::SettingSources;
 use fleet_protocol::SessionStateKind;
@@ -902,10 +902,54 @@ fn parse_skill_ref(text: &str) -> Result<SkillRef, String> {
     })
 }
 
+fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
+    let mut fields = text.split(':');
+    let (Some(id), Some(digest), Some(grants), Some(mode), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err("use ID:DIGEST:GRANTS:MODE from `fleet plugin skills <plugin>`".into());
+    };
+    if id.is_empty() || digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("supply the extension ID and the full root SHA-256".into());
+    }
+    let grants = if grants == "-" {
+        Vec::new()
+    } else {
+        grants.split('+').map(str::to_owned).collect()
+    };
+    let mode = match mode {
+        "declared" => ExtensionMode::Declared,
+        "tools_only" => ExtensionMode::ToolsOnly,
+        "panel_only" => ExtensionMode::PanelOnly,
+        _ => return Err("use declared, tools_only or panel_only".into()),
+    };
+    Ok(ExtensionConsent {
+        id: id.into(),
+        digest: digest.to_ascii_lowercase(),
+        grants,
+        mode,
+        stale: false,
+    })
+}
+
 /// How to change a plugin selection (a session's or a project's default).
 /// Without any flag the selection is shown.
 #[derive(Debug, Args)]
 pub(crate) struct PluginToggles {
+    /// Person only: approve an extension. Use + between grants or - for none.
+    /// Modes: declared, tools_only, panel_only. Select the plugin separately.
+    #[arg(long, value_name = "ID:DIGEST:GRANTS:MODE", value_parser = parse_extension_review, conflicts_with_all = ["none", "only"])]
+    pub(crate) enable_extension: Vec<ExtensionConsent>,
+    /// Person only: change the mode of a current approval. Keep the full grant list.
+    #[arg(long, value_name = "ID:DIGEST:GRANTS:MODE", value_parser = parse_extension_review, conflicts_with_all = ["none", "only"])]
+    pub(crate) extension_mode: Vec<ExtensionConsent>,
+    /// Person only: remove the approval without disabling the plugin.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["none", "only"])]
+    pub(crate) disable_extension: Vec<String>,
     /// Switch a plugin on (repeatable).
     #[arg(long = "enable", value_name = "PLUGIN")]
     pub(crate) enable: Vec<String>,

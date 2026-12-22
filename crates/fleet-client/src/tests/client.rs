@@ -1757,6 +1757,42 @@ async fn project_source_is_gated_even_when_an_old_daemon_serves_update_project()
 }
 
 #[tokio::test]
+async fn consent_feature() {
+    let mut script = Script::default();
+    script
+        .manifest
+        .features
+        .retain(|feature| feature != "extensions.consent");
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let patch: fleet_core::plugins::PluginPatch = serde_json::from_value(serde_json::json!({
+        "enable":["notes"], "extensions":[{"op":"disable", "id":"notes"}]
+    }))
+    .unwrap();
+    for body in [
+        RequestBody::UpdateSessionPlugins {
+            session: SessionId::new(),
+            patch: patch.clone(),
+        },
+        RequestBody::UpdateProjectPlugins {
+            project: fleet_core::ProjectId::new(),
+            patch,
+        },
+    ] {
+        let method = body.method();
+        tokio::select! {
+            result = client.request(body) => assert!(matches!(result,
+                Err(ClientError::Unsupported { method: rejected }) if rejected == method)),
+            sent = fake.request() => panic!("sent {} without consent support", sent.body.method()),
+        }
+    }
+    let ping = tokio::spawn(async move { client.ping().await });
+    let request = fake.request().await;
+    assert_eq!(request.body, RequestBody::Ping);
+    fake.respond(request.id, ResponseBody::Pong).await;
+    ping.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn managed_mcp_values_require_selection_feature_before_sending() {
     use fleet_core::plugins::{PluginPatch, PluginSelection};
     let mut script = Script::default();

@@ -6101,6 +6101,176 @@ fn usage_says_which_projects_and_sessions_select_a_plugin() {
 }
 
 #[test]
+fn revoke_consent_after_skill_removal() {
+    let fleet = Fleet::new_as_person();
+    let repo = temp_repo();
+    let path = repo.path().to_str().unwrap();
+    fleet.ok(&["project", "add", path, "--name", "demo"]);
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
+    let scopes = [
+        ("project", "demo"),
+        ("session", session["id"].as_str().unwrap()),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"notes"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("skills/list")).unwrap();
+    std::fs::write(
+        dir.join("skills/list/SKILL.md"),
+        "---\nname: list\ndescription: List notes.\n---\nList notes.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+    std::fs::write(dir.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let plugin = fleet.json(&["plugin", "add", dir.to_str().unwrap()]);
+    let approval = format!("notes:{}:-:declared", plugin["root"].as_str().unwrap());
+    for (scope, id) in scopes {
+        fleet.ok(&[
+            scope,
+            "plugins",
+            id,
+            "--enable",
+            "notes",
+            "--disable-skill",
+            "notes:list",
+            "--enable-extension",
+            &approval,
+        ]);
+    }
+    std::fs::rename(dir.join("skills"), dir.join("retired")).unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    for (scope, id) in scopes {
+        let mixed = fleet.output(&[
+            scope,
+            "plugins",
+            id,
+            "--disable",
+            "notes",
+            "--disable-extension",
+            "notes",
+        ]);
+        assert!(!mixed.status.success());
+        let read = || {
+            let result = fleet.json(&[scope, "plugins", id]);
+            result.get("selection").cloned().unwrap_or(result)
+        };
+        let before = read();
+        assert_eq!(before["extensions"][0]["stale"], true);
+        fleet.ok(&[scope, "plugins", id, "--disable-extension", "notes"]);
+        let after = read();
+        assert!(after.get("extensions").is_none());
+        assert_eq!(after["disabled_skills"], before["disabled_skills"]);
+        assert_eq!(after["enabled"], serde_json::json!(["notes"]));
+    }
+}
+
+#[test]
+fn consent_json() {
+    let fleet = Fleet::new_as_person();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"notes"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fleet-extension.toml"),
+        "api='0.1'\ngrants=['tools']",
+    )
+    .unwrap();
+    std::fs::write(dir.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let path = dir.to_str().unwrap();
+    let plugin = fleet.json(&["plugin", "add", path]);
+    let root = plugin["root"].as_str().unwrap();
+    let review = format!("notes:{root}:tools:declared");
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
+    let id = session["id"].as_str().unwrap();
+    let change = |flag, value: &str| fleet.json(&["session", "plugins", id, flag, value]);
+    let info = change("--enable-extension", &review);
+    assert_eq!(info["session"], id);
+    assert_eq!(
+        info["selection"]["extensions"],
+        serde_json::json!([{
+            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared"
+        }])
+    );
+    assert_eq!(info["selection"]["enabled"], serde_json::json!([]));
+    let text = fleet.ok(&["session", "plugins", id]);
+    assert!(text.contains("inactive"), "{text}");
+    let enabled = change("--enable", "notes");
+    let text = fleet.ok(&["session", "plugins", id]);
+    assert!(
+        text.contains("approved") && !text.contains("inactive"),
+        "{text}"
+    );
+    assert_eq!(
+        enabled["selection"]["extensions"],
+        info["selection"]["extensions"]
+    );
+    let restricted = change(
+        "--extension-mode",
+        &format!("notes:{root}:tools:tools_only"),
+    );
+    assert_eq!(
+        restricted["selection"]["extensions"][0]["mode"],
+        "tools_only"
+    );
+    let bad = format!("notes:{root}:tools:panel_only");
+    assert!(
+        !fleet
+            .output(&["session", "plugins", id, "--extension-mode", &bad])
+            .status
+            .success()
+    );
+    let conflict = fleet.output(&[
+        "session",
+        "plugins",
+        id,
+        "--none",
+        "--disable-extension",
+        "notes",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+    std::fs::write(dir.join("README"), "changed").unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    let stale = fleet.json(&["session", "plugins", id]);
+    assert_eq!(stale["selection"]["extensions"][0]["stale"], true);
+    let disabled = change("--disable-extension", "notes");
+    assert!(disabled["selection"].get("extensions").is_none());
+    assert_eq!(
+        disabled["selection"]["enabled"],
+        serde_json::json!(["notes"])
+    );
+    let repo = temp_repo();
+    fleet.ok(&[
+        "project",
+        "add",
+        repo.path().to_str().unwrap(),
+        "--name",
+        "demo",
+    ]);
+    let member = fleet.json(&["plugin", "skills", "notes"]);
+    let digest = member["root"].as_str().unwrap();
+    let approval = format!("notes:{digest}:tools:declared");
+    let defaults = fleet.json(&[
+        "project",
+        "plugins",
+        "demo",
+        "--enable-extension",
+        &approval,
+    ]);
+    assert_eq!(defaults["extensions"][0]["digest"], digest);
+    assert_eq!(defaults["enabled"], serde_json::json!([]));
+}
+
+#[test]
 fn session_plugins_are_chosen_at_creation_toggled_and_applied_at_the_next_turn() {
     let fleet = Fleet::new();
     fleet.ok(&["plugin", "add", &plugin_fixture("plugins", "ud-perf")]);
