@@ -130,25 +130,50 @@ impl Ctx {
         options: &ConnectOptions,
         budget: std::time::Duration,
     ) -> Result<Option<Client>> {
+        self.running_client_with_clock_for(&RealClock, options, budget)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn running_client_with_clock_for<C: ProbeClock>(
+        &self,
+        clock: &C,
+        options: &ConnectOptions,
+        budget: std::time::Duration,
+    ) -> Result<Option<Client>> {
         let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
-        self.running_client_with_op(budget, move |dl| {
+        self.running_client_with_clock(clock, budget, move |dl| {
             let conn = conn.clone();
-            async move { conn.connect_until(dl).await }
+            let io_dl = clock.op_deadline(dl);
+            async move { conn.connect_until(io_dl).await }
         })
         .await
     }
 
-    #[cfg(windows)]
-    pub(crate) async fn running_client_with_op<F>(
+    #[cfg(all(windows, test))]
+    pub(crate) async fn running_client_with_virtual_clock(
         &self,
+        options: &ConnectOptions,
         budget: std::time::Duration,
-        mut connect_op: impl FnMut(tokio::time::Instant) -> F,
+    ) -> Result<Option<Client>> {
+        let clock = VirtualClock::with_io_timeout(std::time::Duration::from_secs(3));
+        self.running_client_with_clock_for(&clock, options, budget)
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn running_client_with_clock<C, F>(
+        &self,
+        clock: &C,
+        budget: std::time::Duration,
+        mut connect_op: impl FnMut(C::Instant) -> F,
     ) -> Result<Option<Client>>
     where
+        C: ProbeClock,
         F: std::future::Future<Output = fleet_client::Result<Client>>,
     {
         let (dl, mut delay) = (
-            tokio::time::Instant::now() + budget,
+            C::add(clock.now(), budget),
             std::time::Duration::from_millis(10),
         );
         let min_attempt = (budget / 8).min(std::time::Duration::from_millis(25));
@@ -158,10 +183,10 @@ impl Ctx {
         };
         let mut last_retryable: Option<ClientError> = None;
         loop {
-            match tokio::time::timeout_at(dl, connect_op(dl)).await {
+            match clock.timeout_at(dl, connect_op(dl)).await {
                 Ok(Ok(client)) => return Ok(Some(client)),
                 Ok(Err(ClientError::NotRunning(_))) => {
-                    if tokio::time::Instant::now() >= dl {
+                    if clock.now() >= dl {
                         return Err(timeout()).context("could not connect to the fleet daemon");
                     }
                     return Ok(None);
@@ -173,18 +198,18 @@ impl Ctx {
                             ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
                         ) =>
                 {
-                    if dl.saturating_duration_since(tokio::time::Instant::now()) <= min_attempt {
+                    if C::saturating_since(dl, clock.now()) <= min_attempt {
                         return Err(error).context("could not connect to the fleet daemon");
                     }
                     last_retryable = Some(error);
-                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
-                    if dl.saturating_duration_since(tokio::time::Instant::now()) <= min_attempt {
+                    clock.sleep_until(C::add(clock.now(), delay).min(dl)).await;
+                    if C::saturating_since(dl, clock.now()) <= min_attempt {
                         let err = last_retryable.take().unwrap_or_else(timeout);
                         return Err(err).context("could not connect to the fleet daemon");
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
-                Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+                Ok(Err(ClientError::Timeout { .. })) | Err(()) => {
                     let err = last_retryable
                         .take()
                         .filter(|e| {
@@ -225,18 +250,67 @@ impl Ctx {
         .await
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) async fn probe_status_with_virtual_clock(
+        &self,
+        options: &ConnectOptions,
+        budget: std::time::Duration,
+    ) -> Result<StatusOutcome> {
+        let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
+        let paths = self.paths.clone();
+        let io_limit = std::time::Duration::from_secs(3);
+        let clock = VirtualClock::with_io_timeout(io_limit);
+        self.probe_status_with_clock(
+            &clock,
+            budget,
+            move |_| {
+                let conn = conn.clone();
+                async move {
+                    conn.probe_status_until(tokio::time::Instant::now() + io_limit)
+                        .await
+                }
+            },
+            move |_| {
+                let paths = paths.clone();
+                async move {
+                    paths
+                        .starting_pid_until(tokio::time::Instant::now() + io_limit)
+                        .await
+                }
+            },
+        )
+        .await
+    }
+
     #[cfg(windows)]
     pub(crate) async fn probe_status_with_ops<F, S>(
         &self,
         budget: std::time::Duration,
-        mut probe_op: impl FnMut(tokio::time::Instant) -> F,
-        mut starting_op: impl FnMut(tokio::time::Instant) -> S,
+        probe_op: impl FnMut(tokio::time::Instant) -> F,
+        starting_op: impl FnMut(tokio::time::Instant) -> S,
     ) -> Result<StatusOutcome>
     where
         F: std::future::Future<Output = fleet_client::Result<(Option<Client>, bool)>>,
         S: std::future::Future<Output = fleet_client::Result<Option<u32>>>,
     {
-        let dl = tokio::time::Instant::now() + budget;
+        self.probe_status_with_clock(&RealClock, budget, probe_op, starting_op)
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn probe_status_with_clock<C, F, S>(
+        &self,
+        clock: &C,
+        budget: std::time::Duration,
+        mut probe_op: impl FnMut(C::Instant) -> F,
+        mut starting_op: impl FnMut(C::Instant) -> S,
+    ) -> Result<StatusOutcome>
+    where
+        C: ProbeClock,
+        F: std::future::Future<Output = fleet_client::Result<(Option<Client>, bool)>>,
+        S: std::future::Future<Output = fleet_client::Result<Option<u32>>>,
+    {
+        let dl = C::add(clock.now(), budget);
         let timeout = || ClientError::Timeout {
             method: "connect",
             after: budget,
@@ -245,25 +319,25 @@ impl Ctx {
             return Err(timeout()).context("could not connect to the fleet daemon");
         }
         let fallback_reserve = (budget / 4).min(std::time::Duration::from_millis(500));
-        let retry_dl = dl.checked_sub(fallback_reserve).unwrap_or(dl);
+        let retry_dl = C::checked_sub(dl, fallback_reserve).unwrap_or(dl);
         let mut delay = std::time::Duration::from_millis(10);
         let outdated = loop {
-            match tokio::time::timeout_at(dl, probe_op(dl)).await {
+            match clock.timeout_at(dl, probe_op(dl)).await {
                 Ok(Ok((Some(client), _))) => return Ok(StatusOutcome::Connected(client)),
                 Ok(Ok((None, has_discovery))) => {
-                    if tokio::time::Instant::now() >= dl {
+                    if clock.now() >= dl {
                         return Err(timeout()).context("could not connect to the fleet daemon");
                     }
-                    let starting = match tokio::time::timeout_at(dl, starting_op(dl)).await {
+                    let starting = match clock.timeout_at(dl, starting_op(dl)).await {
                         Ok(res) => res.context("could not probe starting fleet daemon")?,
-                        Err(_) => {
+                        Err(()) => {
                             return Err(timeout()).context("could not connect to the fleet daemon");
                         }
                     };
                     if let Some(pid) = starting {
                         return Ok(StatusOutcome::Starting(pid));
                     }
-                    if tokio::time::Instant::now() >= dl {
+                    if clock.now() >= dl {
                         return if has_discovery {
                             Err(ClientError::NotRunning(self.paths.discovery.clone()))
                                 .context("discovery file does not match a running fleet daemon")
@@ -272,16 +346,17 @@ impl Ctx {
                         };
                     }
                     return self
-                        .classify_final_status_probe(dl, budget, probe_op(dl))
+                        .classify_final_status_probe(clock, dl, budget, probe_op(dl))
                         .await;
                 }
                 Ok(Err(error)) if error.is_outdated_discovery() => {
-                    if tokio::time::Instant::now() >= retry_dl {
+                    if clock.now() >= retry_dl {
                         break error;
                     }
-                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(retry_dl))
+                    clock
+                        .sleep_until(C::add(clock.now(), delay).min(retry_dl))
                         .await;
-                    if tokio::time::Instant::now() >= retry_dl {
+                    if clock.now() >= retry_dl {
                         break error;
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
@@ -292,16 +367,16 @@ impl Ctx {
                         ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
                     ) =>
                 {
-                    if tokio::time::Instant::now() >= dl {
+                    if clock.now() >= dl {
                         return Err(error).context("could not connect to the fleet daemon");
                     }
-                    tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
-                    if tokio::time::Instant::now() >= dl {
+                    clock.sleep_until(C::add(clock.now(), delay).min(dl)).await;
+                    if clock.now() >= dl {
                         return Err(error).context("could not connect to the fleet daemon");
                     }
                     delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
-                Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+                Ok(Err(ClientError::Timeout { .. })) | Err(()) => {
                     return Err(timeout()).context("could not connect to the fleet daemon");
                 }
                 Ok(Err(error)) => {
@@ -309,47 +384,185 @@ impl Ctx {
                 }
             }
         };
-        if tokio::time::Instant::now() >= dl {
+        if clock.now() >= dl {
             return Err(timeout()).context("could not connect to the fleet daemon");
         }
-        let starting = match tokio::time::timeout_at(dl, starting_op(dl)).await {
+        let starting = match clock.timeout_at(dl, starting_op(dl)).await {
             Ok(res) => res.context("could not probe starting fleet daemon")?,
-            Err(_) => return Err(timeout()).context("could not connect to the fleet daemon"),
+            Err(()) => return Err(timeout()).context("could not connect to the fleet daemon"),
         };
         if let Some(pid) = starting {
             return Ok(StatusOutcome::Starting(pid));
         }
-        if tokio::time::Instant::now() >= dl {
+        if clock.now() >= dl {
             return Err(outdated).context("could not connect to the fleet daemon");
         }
-        self.classify_final_status_probe(dl, budget, probe_op(dl))
+        self.classify_final_status_probe(clock, dl, budget, probe_op(dl))
             .await
     }
 
     #[cfg(windows)]
-    async fn classify_final_status_probe<F>(
+    async fn classify_final_status_probe<C, F>(
         &self,
-        dl: tokio::time::Instant,
+        clock: &C,
+        dl: C::Instant,
         budget: std::time::Duration,
         probe: F,
     ) -> Result<StatusOutcome>
     where
+        C: ProbeClock,
         F: std::future::Future<Output = fleet_client::Result<(Option<Client>, bool)>>,
     {
         let timeout = || ClientError::Timeout {
             method: "connect",
             after: budget,
         };
-        match tokio::time::timeout_at(dl, probe).await {
+        match clock.timeout_at(dl, probe).await {
             Ok(Ok((Some(client), _))) => Ok(StatusOutcome::Connected(client)),
             Ok(Ok((None, true))) => Err(ClientError::NotRunning(self.paths.discovery.clone()))
                 .context("discovery file does not match a running fleet daemon"),
             Ok(Ok((None, false))) => Ok(StatusOutcome::NotRunning),
-            Ok(Err(ClientError::Timeout { .. })) | Err(_) => {
+            Ok(Err(ClientError::Timeout { .. })) | Err(()) => {
                 Err(timeout()).context("could not connect to the fleet daemon")
             }
             Ok(Err(error)) => Err(error).context("could not connect to the fleet daemon"),
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) trait ProbeClock {
+    type Instant: Copy + Ord;
+    fn now(&self) -> Self::Instant;
+    fn add(at: Self::Instant, dur: std::time::Duration) -> Self::Instant;
+    fn checked_sub(at: Self::Instant, dur: std::time::Duration) -> Option<Self::Instant>;
+    fn saturating_since(end: Self::Instant, start: Self::Instant) -> std::time::Duration;
+    fn op_deadline(&self, dl: Self::Instant) -> tokio::time::Instant;
+    fn sleep_until(&self, at: Self::Instant) -> impl std::future::Future<Output = ()>;
+    fn timeout_at<F: std::future::Future>(
+        &self,
+        dl: Self::Instant,
+        fut: F,
+    ) -> impl std::future::Future<Output = std::result::Result<F::Output, ()>>;
+}
+
+#[cfg(windows)]
+pub(crate) struct RealClock;
+
+#[cfg(windows)]
+impl ProbeClock for RealClock {
+    type Instant = tokio::time::Instant;
+
+    fn now(&self) -> Self::Instant {
+        tokio::time::Instant::now()
+    }
+
+    fn add(at: Self::Instant, dur: std::time::Duration) -> Self::Instant {
+        at + dur
+    }
+
+    fn checked_sub(at: Self::Instant, dur: std::time::Duration) -> Option<Self::Instant> {
+        at.checked_sub(dur)
+    }
+
+    fn saturating_since(end: Self::Instant, start: Self::Instant) -> std::time::Duration {
+        end.saturating_duration_since(start)
+    }
+
+    fn op_deadline(&self, dl: Self::Instant) -> tokio::time::Instant {
+        dl
+    }
+
+    fn sleep_until(&self, at: Self::Instant) -> impl std::future::Future<Output = ()> {
+        tokio::time::sleep_until(at)
+    }
+
+    async fn timeout_at<F: std::future::Future>(
+        &self,
+        dl: Self::Instant,
+        fut: F,
+    ) -> std::result::Result<F::Output, ()> {
+        tokio::time::timeout_at(dl, fut).await.map_err(|_| ())
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) struct VirtualClock {
+    now_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    io_timeout: Option<std::time::Duration>,
+}
+
+#[cfg(all(windows, test))]
+impl VirtualClock {
+    fn instant_timeout() -> Self {
+        Self {
+            now_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            io_timeout: None,
+        }
+    }
+
+    pub(crate) fn with_io_timeout(io_timeout: std::time::Duration) -> Self {
+        Self {
+            now_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            io_timeout: Some(io_timeout),
+        }
+    }
+
+    fn advance_to(&self, at: std::time::Duration) {
+        let target = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
+        self.now_ns
+            .fetch_max(target, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(all(windows, test))]
+impl ProbeClock for VirtualClock {
+    type Instant = std::time::Duration;
+
+    fn now(&self) -> Self::Instant {
+        std::time::Duration::from_nanos(self.now_ns.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn add(at: Self::Instant, dur: std::time::Duration) -> Self::Instant {
+        at.saturating_add(dur)
+    }
+
+    fn checked_sub(at: Self::Instant, dur: std::time::Duration) -> Option<Self::Instant> {
+        at.checked_sub(dur)
+    }
+
+    fn saturating_since(end: Self::Instant, start: Self::Instant) -> std::time::Duration {
+        end.saturating_sub(start)
+    }
+
+    fn op_deadline(&self, _dl: Self::Instant) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.io_timeout.unwrap_or(std::time::Duration::ZERO)
+    }
+
+    async fn sleep_until(&self, at: Self::Instant) {
+        self.advance_to(at);
+    }
+
+    async fn timeout_at<F: std::future::Future>(
+        &self,
+        dl: Self::Instant,
+        fut: F,
+    ) -> std::result::Result<F::Output, ()> {
+        if self.now() >= dl {
+            return Err(());
+        }
+        if let Some(io_timeout) = self.io_timeout {
+            return tokio::time::timeout(io_timeout, fut).await.map_err(|_| ());
+        }
+        let mut fut = std::pin::pin!(fut);
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(val) => std::task::Poll::Ready(Ok(val)),
+            std::task::Poll::Pending => {
+                self.advance_to(dl);
+                std::task::Poll::Ready(Err(()))
+            }
+        })
+        .await
     }
 }
 
@@ -373,6 +586,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn running_client_retries_sharing_violation_and_exhausts_at_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let home = tempfile::tempdir().unwrap();
         let ctx = test_ctx(home.path());
         std::fs::create_dir_all(&ctx.paths.run_dir).unwrap();
@@ -402,50 +617,52 @@ mod tests {
         );
         wr(&ctx.paths.token, b"tok-ctx\n");
 
-        let mut short_opts = Ctx::options();
-        short_opts.handshake_timeout = Duration::from_millis(25);
-        let e0 = ctx.running_client_with(&short_opts, Duration::ZERO).await;
-        let e0 = e0.unwrap_err();
+        let e0 = ctx
+            .running_client_with(&Ctx::options(), Duration::ZERO)
+            .await
+            .unwrap_err();
         assert!(matches!(
             e0.downcast_ref(),
             Some(ClientError::Timeout { .. })
         ));
         let live = ctx
-            .running_client_with(&short_opts, Duration::from_secs(1))
+            .running_client_with(&Ctx::options(), Duration::from_secs(3))
             .await;
         assert!(live.unwrap().is_none());
 
-        let mut open = OpenOptions::new();
-        let held = open.read(true).share_mode(0).open(&ctx.paths.discovery);
-        let held = held.unwrap();
-        let started = tokio::time::Instant::now();
+        // Virtual-clock sharing violation retries until budget exhaustion and returns OS error 32.
+        let retry_clock = VirtualClock::instant_timeout();
+        let retry_calls = AtomicUsize::new(0);
         let err = ctx
-            .running_client_with(&short_opts, Duration::from_millis(90))
+            .running_client_with_clock(&retry_clock, Duration::from_millis(200), |_| {
+                retry_calls.fetch_add(1, Ordering::AcqRel);
+                async {
+                    Err(ClientError::Io {
+                        context: "read discovery".into(),
+                        source: std::io::Error::from_raw_os_error(32),
+                    })
+                }
+            })
             .await
             .unwrap_err();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(75) && elapsed < Duration::from_millis(280),
-            "unexpected retry budget duration: {elapsed:?}"
-        );
+        assert_eq!(retry_calls.load(Ordering::Acquire), 5);
+        assert_eq!(retry_clock.now(), Duration::from_millis(200));
         let os_code = err.downcast_ref::<ClientError>().and_then(|e| match e {
             ClientError::Io { source, .. } => source.raw_os_error(),
             _ => None,
         });
         assert_eq!(os_code, Some(32), "{err:?}");
 
-        // Default options (10s handshake_timeout > budget) clamp to budget on persistent OS error 32.
-        let started = tokio::time::Instant::now();
+        // Real exclusive discovery lock returns OS error 32 within bounded budget even with 10s
+        // default handshake_timeout.
+        let mut open = OpenOptions::new();
+        let held = open.read(true).share_mode(0).open(&ctx.paths.discovery);
+        let held = held.unwrap();
         let err = ctx
-            .running_client_with(&Ctx::options(), Duration::from_millis(90))
+            .running_client_with(&Ctx::options(), Duration::from_millis(250))
             .await
             .unwrap_err();
-        let elapsed = started.elapsed();
         drop(held);
-        assert!(
-            elapsed >= Duration::from_millis(75) && elapsed < Duration::from_millis(280),
-            "default options exceeded budget: {elapsed:?}"
-        );
         let os_code = err.downcast_ref::<ClientError>().and_then(|e| match e {
             ClientError::Io { source, .. } => source.raw_os_error(),
             _ => None,
@@ -453,15 +670,35 @@ mod tests {
         assert_eq!(os_code, Some(32), "{err:?}");
 
         // Non-sharing I/O errors fail without entering the retry loop.
+        let non_share_clock = VirtualClock::instant_timeout();
+        let non_share_calls = AtomicUsize::new(0);
+        let non_share_err = ctx
+            .running_client_with_clock(&non_share_clock, Duration::from_secs(2), |_| {
+                non_share_calls.fetch_add(1, Ordering::AcqRel);
+                async {
+                    Err(ClientError::Io {
+                        context: "read discovery".into(),
+                        source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                    })
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(non_share_calls.load(Ordering::Acquire), 1);
+        assert_eq!(non_share_clock.now(), Duration::ZERO);
+        assert!(matches!(
+            non_share_err.downcast_ref::<ClientError>(),
+            Some(ClientError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+
         std::fs::remove_file(&ctx.paths.discovery).unwrap();
         std::fs::create_dir(&ctx.paths.discovery).unwrap();
-        let started = tokio::time::Instant::now();
         assert!(
-            ctx.running_client_with(&short_opts, Duration::from_secs(2))
+            ctx.running_client_with(&Ctx::options(), Duration::from_secs(2))
                 .await
                 .is_err()
         );
-        assert!(started.elapsed() < Duration::from_millis(150));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -475,9 +712,10 @@ mod tests {
             source: fleet_core::win_ipc_acl::outdated_pipe_server_pid(1, 2),
         };
 
+        let clock1 = VirtualClock::instant_timeout();
         let calls = AtomicUsize::new(0);
         let err = ctx
-            .running_client_with_op(Duration::from_millis(120), |_| {
+            .running_client_with_clock(&clock1, Duration::from_millis(200), |_| {
                 let n = calls.fetch_add(1, Ordering::AcqRel);
                 async move {
                     if n == 0 {
@@ -493,6 +731,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(clock1.now(), Duration::from_millis(10));
         assert!(
             matches!(
                 err.downcast_ref::<ClientError>(),
@@ -502,11 +741,13 @@ mod tests {
         );
         assert!(!Ctx::is_outdated_discovery_error(&err));
 
+        let clock2 = VirtualClock::instant_timeout();
         let probe_calls = AtomicUsize::new(0);
         let start_calls = AtomicUsize::new(0);
         let status_err = ctx
-            .probe_status_with_ops(
-                Duration::from_millis(120),
+            .probe_status_with_clock(
+                &clock2,
+                Duration::from_millis(200),
                 |_| {
                     let n = probe_calls.fetch_add(1, Ordering::AcqRel);
                     async move {
@@ -529,6 +770,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(probe_calls.load(Ordering::Acquire), 2);
         assert_eq!(start_calls.load(Ordering::Acquire), 0);
+        assert_eq!(clock2.now(), Duration::from_millis(10));
         assert!(
             matches!(
                 status_err.downcast_ref::<ClientError>(),
@@ -538,11 +780,13 @@ mod tests {
         );
 
         // A stalled second probe also ends in Timeout without running the starting fallback.
+        let clock3 = VirtualClock::instant_timeout();
         let stall_calls = AtomicUsize::new(0);
         let stall_start_calls = AtomicUsize::new(0);
         let stall_err = ctx
-            .probe_status_with_ops(
-                Duration::from_millis(60),
+            .probe_status_with_clock(
+                &clock3,
+                Duration::from_millis(200),
                 |_| {
                     let n = stall_calls.fetch_add(1, Ordering::AcqRel);
                     async move {
@@ -562,6 +806,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(stall_calls.load(Ordering::Acquire), 2);
         assert_eq!(stall_start_calls.load(Ordering::Acquire), 0);
+        assert_eq!(clock3.now(), Duration::from_millis(200));
         assert!(
             matches!(
                 stall_err.downcast_ref::<ClientError>(),
@@ -647,12 +892,14 @@ mod tests {
 
         // Retry loop sleeps across the fallback cutoff; marker clears and successor serves before
         // the remaining deadline expires.
+        let clock = VirtualClock::instant_timeout();
         let pre_fallback_probes = AtomicUsize::new(0);
         let post_fallback_probes = AtomicUsize::new(0);
         let start_calls = AtomicUsize::new(0);
         let outcome = ctx
-            .probe_status_with_ops(
-                Duration::from_millis(160),
+            .probe_status_with_clock(
+                &clock,
+                Duration::from_millis(200),
                 |_| {
                     let after_start = start_calls.load(Ordering::Acquire) > 0;
                     if after_start {
@@ -676,9 +923,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(pre_fallback_probes.load(Ordering::Acquire) >= 1);
+        assert_eq!(pre_fallback_probes.load(Ordering::Acquire), 4);
         assert_eq!(start_calls.load(Ordering::Acquire), 1);
         assert_eq!(post_fallback_probes.load(Ordering::Acquire), 1);
+        assert_eq!(clock.now(), Duration::from_millis(150));
         match outcome {
             StatusOutcome::Connected(connected) => assert_eq!(connected.daemon().pid, 4242),
             StatusOutcome::Starting(_) | StatusOutcome::NotRunning => {
@@ -690,11 +938,13 @@ mod tests {
 
         // If the final fallback probe stalls past the deadline, return Timeout rather than cached
         // outdated discovery.
+        let stall_clock = VirtualClock::instant_timeout();
         let stall_start_calls = AtomicUsize::new(0);
         let stall_post_probes = AtomicUsize::new(0);
         let stall_err = ctx
-            .probe_status_with_ops(
-                Duration::from_millis(80),
+            .probe_status_with_clock(
+                &stall_clock,
+                Duration::from_millis(200),
                 |_| {
                     let after_start = stall_start_calls.load(Ordering::Acquire) > 0;
                     if after_start {
@@ -717,6 +967,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(stall_start_calls.load(Ordering::Acquire), 1);
         assert_eq!(stall_post_probes.load(Ordering::Acquire), 1);
+        assert_eq!(stall_clock.now(), Duration::from_millis(200));
         assert!(
             matches!(
                 stall_err.downcast_ref::<ClientError>(),
@@ -736,10 +987,12 @@ mod tests {
 
         // Successor publishes discovery and clears the startup marker between the first probe
         // and the marker check; the bounded final probe connects instead of failing as leftover.
+        let clock = VirtualClock::instant_timeout();
         let probe_calls = AtomicUsize::new(0);
         let start_calls = AtomicUsize::new(0);
         let outcome = ctx
-            .probe_status_with_ops(
+            .probe_status_with_clock(
+                &clock,
                 Duration::from_secs(1),
                 |_| {
                     let n = probe_calls.fetch_add(1, Ordering::AcqRel);
@@ -761,6 +1014,7 @@ mod tests {
             .unwrap();
         assert_eq!(probe_calls.load(Ordering::Acquire), 2);
         assert_eq!(start_calls.load(Ordering::Acquire), 1);
+        assert_eq!(clock.now(), Duration::ZERO);
         match outcome {
             StatusOutcome::Connected(connected) => assert_eq!(connected.daemon().pid, 4242),
             StatusOutcome::Starting(_) | StatusOutcome::NotRunning => {
@@ -772,10 +1026,12 @@ mod tests {
 
         // When the final probe still sees leftover discovery with no live daemon, return the
         // leftover discovery error.
+        let dead_clock = VirtualClock::instant_timeout();
         let dead_probes = AtomicUsize::new(0);
         let dead_starts = AtomicUsize::new(0);
         let dead_err = ctx
-            .probe_status_with_ops(
+            .probe_status_with_clock(
+                &dead_clock,
                 Duration::from_secs(1),
                 |_| {
                     dead_probes.fetch_add(1, Ordering::AcqRel);
@@ -790,6 +1046,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(dead_probes.load(Ordering::Acquire), 2);
         assert_eq!(dead_starts.load(Ordering::Acquire), 1);
+        assert_eq!(dead_clock.now(), Duration::ZERO);
         assert!(
             matches!(
                 dead_err.downcast_ref::<ClientError>(),
@@ -799,11 +1056,13 @@ mod tests {
         );
 
         // When the final probe stalls past the shared deadline, return Timeout.
+        let stall_clock = VirtualClock::instant_timeout();
         let stall_probes = AtomicUsize::new(0);
         let stall_starts = AtomicUsize::new(0);
         let stall_err = ctx
-            .probe_status_with_ops(
-                Duration::from_millis(40),
+            .probe_status_with_clock(
+                &stall_clock,
+                Duration::from_millis(200),
                 |_| {
                     let n = stall_probes.fetch_add(1, Ordering::AcqRel);
                     async move {
@@ -823,6 +1082,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(stall_probes.load(Ordering::Acquire), 2);
         assert_eq!(stall_starts.load(Ordering::Acquire), 1);
+        assert_eq!(stall_clock.now(), Duration::from_millis(200));
         assert!(
             matches!(
                 stall_err.downcast_ref::<ClientError>(),

@@ -555,9 +555,13 @@ async fn migrate_mcp_atomic(
             .disabled_skills
             .iter()
             .any(|skill| skill.plugin == plugin);
-        if !enables_plugin && !disables_skill {
+        if !enables_plugin && !disables_skill && record.selection.consent(&plugin).is_none() {
             continue;
         }
+        record
+            .selection
+            .extensions
+            .retain(|approval| approval.id.as_str() != plugin);
         if enables_plugin {
             record
                 .selection

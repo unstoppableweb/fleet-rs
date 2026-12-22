@@ -1240,24 +1240,18 @@ impl Env {
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                 }
             });
-            if !selection.mcp_servers.is_empty()
-                || !selection.enabled.is_empty()
-                || !selection.disabled_skills.is_empty()
-            {
-                // Stored before the harness opens, which reads it back, so the
-                // open and every later change see one source of truth.
-                self.deps
-                    .plugins
-                    .put_session_selection_for_target(
-                        id,
-                        crate::plugins::Target::for_harness(&session.harness),
-                        fleet_core::plugins::SelectionRecord {
-                            selection,
-                            generation: 0,
-                        },
-                    )
-                    .await?;
-            }
+            self.deps
+                .plugins
+                .put_session_selection_for_target(
+                    id,
+                    project_id,
+                    crate::plugins::Target::for_harness(&session.harness),
+                    fleet_core::plugins::SelectionRecord {
+                        selection,
+                        generation: 0,
+                    },
+                )
+                .await?;
             let row = if let Some(admission) = lineage.and_then(|lineage| lineage.admission.clone())
             {
                 WriteCmd::BrokerDelivery(Box::new(

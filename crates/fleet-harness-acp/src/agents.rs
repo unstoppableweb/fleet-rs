@@ -349,9 +349,8 @@ pub struct AcpAgentConfig {
     /// What the person runs to sign in, added to an "authentication
     /// required" error.
     pub login_hint: Option<String>,
-    /// The agent reports usage and rate limits in its `session/prompt` error
-    /// (`agy`). Fleet reads that structured error as a usage-limit stop
-    /// (`limits::classify_error`); assistant text is never read.
+    /// Read structured `session/prompt` limit errors and, for native `agy`,
+    /// standalone individual quota notices without reported usage.
     pub limit_stops: bool,
 }
 

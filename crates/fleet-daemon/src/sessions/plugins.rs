@@ -321,7 +321,7 @@ impl Env {
     ) -> OpenPlugins {
         let service = &self.deps.plugins;
         let claude = session.harness.kind == HarnessKind::Claude;
-        let selection = service.session_selection(session.id).await;
+        let selection = service.selection_for_open(session.id).await;
         let loaded = selection.is_ok();
         let managed_env_names = (!claude || loaded).then(Vec::new);
         let record = match selection {
@@ -490,6 +490,7 @@ impl Env {
             Some(project) => service.project_selection(project).await?.selection,
             None => PluginSelection::none(),
         };
+        selection.extensions.clear();
         if let Some(enabled) = plugins {
             selection.enabled = enabled;
             selection.disabled_skills.clear();
@@ -672,7 +673,7 @@ pub(super) async fn prepare(
         let row = live.row.lock();
         (row.id, Target::for_harness(&row.harness), row.harness.kind)
     };
-    let record = match service.session_selection(id).await {
+    let record = match service.selection_for_open(id).await {
         Ok(record) => record.unwrap_or_default(),
         Err(e) => {
             let notices = vec![notice(

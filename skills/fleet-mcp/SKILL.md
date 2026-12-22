@@ -36,7 +36,10 @@ failures retain `resume_error`. Per-session `restart_resumed`, `restart_continue
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
-seconds, absent when the reset is unknown. Fleet schedules a retry shortly after the reset.
+seconds, absent when the reset is unknown. For native Antigravity stops detected from
+assistant text, the last turn's reason names that source and the provider reset time
+in UTC. This is not a retry time. It remains visible even if the retry is cancelled.
+When enabled, Fleet schedules a retry shortly after the reset.
 When the reset is unknown, it retries on a ladder: 5, 10, 20 and 40 minutes, then every 60
 minutes (each with a small per-session offset). At daemon start, fleet does not resume a
 usage-limit stop at once. The pending retry is cancelled (`superseded`) when the session moves
@@ -562,9 +565,13 @@ Destructive (confirm with the user first):
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
   and branch). The reset discards uncommitted and ignored files, except `target/` and the
-  project's kept paths. A named checkout can also be clean and idle without being recycled;
-  `force` stops its sessions and permits discarding uncommitted work. Without `worktree` it takes the most recently recycled one.
-  Requires the `worktree.reuse` daemon feature.
+  project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
+  before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. A named checkout can also be clean and idle without being
+  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).
 

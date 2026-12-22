@@ -746,6 +746,10 @@ pub(crate) fn build_drivers(
         // The driver's own default; the daemon names the sources in force on
         // every launch (`SessionSpec::setting_sources`), which wins.
         claude.setting_sources = cfg.claude.setting_sources().unwrap_or_default();
+        #[cfg(windows)]
+        {
+            claude.runtime_dir = Some(fleet_daemon::Paths::new(home).run_dir);
+        }
         warn_if_unresolvable("claude", &claude.binary, cfg.claude.binary.is_none());
         registry = registry.with(Arc::new(ClaudeDriver::new(claude, supervisor.clone())));
         names.push("claude".to_owned());
@@ -2192,5 +2196,134 @@ esac
         let error = agy_home(home.path(), false).unwrap_err().to_string();
         assert!(error.contains("writable by group or others"), "{error}");
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_build_drivers_wires_claude_runtime_dir_for_mcp_spill() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::SessionId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{CloseMode, McpServerSpec, McpTransport, SessionSpec};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("fleet-home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let marker = dir.path().join("seen-spill.txt");
+        let fixture_src = dir.path().join("claude_ok_fixture.rs");
+        let fixture_exe = dir.path().join("claude_ok_fixture.exe");
+        std::fs::write(
+            &fixture_src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+
+fn main() {
+    let marker = std::path::PathBuf::from(__MARKER__);
+    let spill = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--mcp-config=").map(std::path::PathBuf::from))
+        .expect("missing --mcp-config flag");
+    assert!(spill.is_absolute(), "spill path must be absolute");
+    assert!(spill.is_file(), "spill file must exist on disk");
+    let body = std::fs::read_to_string(&spill).expect("read spill");
+    assert!(body.contains("server_000"), "spill missing server payload");
+    std::fs::write(&marker, spill.to_string_lossy().as_bytes()).expect("write marker");
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.expect("stdin line");
+        if line.contains("\"subtype\":\"initialize\"") {
+            let key = "\"request_id\":\"";
+            let start = line.find(key).expect("request_id") + key.len();
+            let end = line[start..].find('"').expect("closing quote") + start;
+            let req_id = &line[start..end];
+            writeln!(
+                stdout,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{}}}}}}"
+            )
+            .expect("write init ok");
+            stdout.flush().expect("flush");
+        }
+    }
+}
+"#
+            .replace("__MARKER__", &format!("{marker:?}")),
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&fixture_exe)
+            .output()
+            .expect("compile claude ok fixture");
+        assert!(
+            output.status.success(),
+            "rustc fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let cfg_text = format!(
+            "[antigravity]\nenabled = false\n[codex]\nenabled = false\n[claude]\nbinary = {fixture_exe:?}\n"
+        );
+        let file_cfg = parse(&cfg_text).unwrap();
+        let supervisor = Supervisor::new();
+        let drivers = build_drivers(
+            &file_cfg,
+            &home,
+            &supervisor,
+            &fleet_proc::SweepReport::default(),
+            &DaemonConfig::default(),
+        )
+        .unwrap();
+        let claude = drivers
+            .registry
+            .get(HarnessKind::Claude)
+            .expect("claude driver registered");
+
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Claude, cwd);
+        for i in 0..220 {
+            spec.mcp_servers.push(McpServerSpec {
+                name: format!("server_{i:03}").into(),
+                transport: McpTransport::Stdio {
+                    command: "node".into(),
+                    args: vec![
+                        "--experimental-flag".into(),
+                        format!("mcp-server-script-{i:03}.mjs"),
+                    ],
+                    env: vec![("API_TOKEN".into(), format!("token-{i}"))],
+                },
+            });
+        }
+        let (sink, _events) = fleet_harness::sink::channel(16);
+        let session = claude
+            .open(spec, sink)
+            .await
+            .expect("daemon-registered Claude driver must spill oversized MCP config into run_dir");
+        let run_dir = fleet_daemon::Paths::new(&home).run_dir;
+        let seen_spill = std::path::PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        assert!(
+            seen_spill.starts_with(std::path::absolute(&run_dir).unwrap()),
+            "spill path {} must live under daemon run_dir {}",
+            seen_spill.display(),
+            run_dir.display()
+        );
+        assert!(
+            seen_spill.is_file(),
+            "spill file stays live while session runs"
+        );
+
+        let _ = session.close(CloseMode::Stop).await;
+        claude.shutdown().await;
+        assert!(
+            std::fs::read_dir(&run_dir).unwrap().next().is_none(),
+            "spill file must be removed once the session exits"
+        );
     }
 }

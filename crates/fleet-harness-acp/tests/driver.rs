@@ -8743,14 +8743,13 @@ async fn agy_a_resumed_session_is_confirmed_before_its_prompt() {
 
 // The `antigravity` preset's limit stops, against
 // `tests/fixtures/agy-1.5.13-limits.jsonl`: the open of the turn fixture,
-// then four turns. 1: agy#1684's recorded 1.5.13 wire (a `⚠` 429 chunk, then
+// then limit turns. 1: agy#1684's recorded 1.5.13 wire (a `⚠` 429 chunk, then
 // `end_turn`). 2: live P9 (research 9.2), a CLIProxyAPI-shaped 429 body in
 // the `end_turn` text. 3: a `session/prompt` error (agy changelog 1.5.9)
 // with agy#1660's text. 4: agy#1485's 404 stop. 5 and 6 (made, not
 // recorded): an ordinary answer that mentions a 429, and agy's stop line in
-// a turn that reports usage. Only the structured `session/prompt` error (3)
-// is a usage-limit stop: assistant text, however much it looks like a
-// warning (1, 2, 4, 5, 6), never is, so it never starts a continuation.
+// a turn that reports usage. The remaining turns reconstruct a standalone
+// quota message from the transcript and vary its envelope and turn shape.
 
 const AGY_LIMITS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -8780,7 +8779,7 @@ fn limit_of(events: &[EventKind]) -> Option<(String, Option<UsageLimitKind>, Opt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_limit_stops_come_only_from_the_structured_error() {
+async fn agy_limit_stops_require_a_structured_error_or_a_standalone_quota_notice() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let mut agent = AcpAgentConfig::antigravity(
         MOCK,
@@ -8794,7 +8793,9 @@ async fn agy_limit_stops_come_only_from_the_structured_error() {
     // The recorded limit turns carry no model request: the limit mechanics
     // run without the model guard (which confirms the model per prompt).
     agent.require_model = false;
-    let (driver, _sup) = driver(vec![agent]);
+    let (driver, _sup) = driver_with(vec![agent], |config| {
+        config.cancel_grace(Duration::from_millis(50))
+    });
     let (session, mut stream) = open_spec(&driver, agy_spec(PermissionMode::Ask))
         .await
         .expect("open");
@@ -8839,11 +8840,40 @@ async fn agy_limit_stops_come_only_from_the_structured_error() {
     );
     assert!(near(reset, 7029), "{reset:?}");
 
-    for _ in 0..3 {
+    for prompt in 8..=20 {
         let events = run_turn(&session, &mut stream, "hi").await;
-        assert_eq!(*outcome(&events), TurnOutcome::Completed);
-        assert_eq!(limit_of(&events), None);
+        let seconds = match prompt {
+            11 => 418_626,
+            20 => 691_200,
+            _ => {
+                assert_eq!(*outcome(&events), TurnOutcome::Completed, "prompt {prompt}");
+                assert_eq!(limit_of(&events), None, "prompt {prompt}");
+                continue;
+            }
+        };
+        assert_eq!(
+            outcome(&events).describe(),
+            "failed: Usage-limit stop detected from assistant text"
+        );
+        let (window, kind, reset) = limit_of(&events).expect("quota notice");
+        assert_eq!(window, "usage");
+        assert_eq!(kind, Some(UsageLimitKind::Account));
+        assert!(near(reset, seconds), "{reset:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, EventKind::Notice { notice } if notice.code == "rate_limited"))
+                .count(),
+            1
+        );
     }
+    phase04_leave_prompts_unanswered(&session, &mut stream, 1).await;
+    let overlapping = run_turn(&session, &mut stream, "hi").await;
+    assert_eq!(*outcome(&overlapping), TurnOutcome::Completed);
+    assert_eq!(limit_of(&overlapping), None);
+    let isolated = run_turn(&session, &mut stream, "hi").await;
+    assert!(matches!(outcome(&isolated), TurnOutcome::Failed { .. }));
+    assert!(limit_of(&isolated).is_some());
     agy_log(&log);
     driver.shutdown().await;
 }

@@ -14,10 +14,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use anyhow::Context as _;
 use anyhow::{Result, bail};
-use fleet_proc::{
-    Child, ReaperKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor, SupervisorConfig,
-};
+#[cfg(not(windows))]
+use fleet_proc::ShutdownLadder;
+use fleet_proc::{Child, ReaperKind, SpawnSpec, StdioMode, Supervisor, SupervisorConfig};
 use futures::StreamExt as _;
 use serde_json::json;
 
@@ -28,15 +30,14 @@ use super::stats::{Summary, per_sec};
 use crate::cli::ProcsArgs;
 use crate::out::note;
 
-pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
-    let mut report = Report::new(
-        "procs",
-        json!({ "long": args.long, "churn": args.churn, "concurrency": args.concurrency }),
-    );
-    // Each long-lived child costs three descriptors here.
-    let want = u64::try_from(args.long)? * 4 + 256;
-    raise_nofile(want);
-    let kinds: Vec<(&str, ReaperKind)> = match args.reaper {
+fn resolve_reapers(reaper: crate::cli::ReaperArg) -> Vec<(&'static str, ReaperKind)> {
+    #[cfg(windows)]
+    {
+        let _ = reaper;
+        vec![("windows job", ReaperKind::Auto)]
+    }
+    #[cfg(not(windows))]
+    match reaper {
         crate::cli::ReaperArg::Both => {
             let mut v = vec![("tokio", ReaperKind::Tokio)];
             if cfg!(target_os = "macos") {
@@ -53,16 +54,34 @@ pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
             },
             ReaperKind::Auto,
         )],
-    };
-    for (name, kind) in kinds {
+    }
+}
+
+#[cfg(windows)]
+const KILL_TO_REAPED_LABEL: &str = "job kill to reaped";
+#[cfg(not(windows))]
+const KILL_TO_REAPED_LABEL: &str = "SIGTERM to reaped";
+
+pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
+    let mut report = Report::new(
+        "procs",
+        json!({ "long": args.long, "churn": args.churn, "concurrency": args.concurrency }),
+    );
+    // Each long-lived child costs three descriptors here.
+    let want = u64::try_from(args.long)? * 4 + 256;
+    raise_nofile(want);
+    for (name, kind) in resolve_reapers(args.reaper) {
         report.sections.extend(one(&args, name, kind).await?);
     }
     if cfg!(target_os = "macos") {
         report.note("kqueue = EVFILT_PROC reaper (default on macOS); tokio = SIGCHLD-driven, O(children) per exit");
+    } else if cfg!(windows) {
+        report.note("windows job = Windows Job Object reaper (single backend on Windows)");
     }
     Ok(report)
 }
 
+#[cfg(unix)]
 fn raise_nofile(want: u64) {
     let mut lim = rustix::process::getrlimit(rustix::process::Resource::Nofile);
     let max = lim.maximum.unwrap_or(want);
@@ -70,8 +89,88 @@ fn raise_nofile(want: u64) {
     let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, lim);
 }
 
+#[cfg(not(unix))]
+const fn raise_nofile(_want: u64) {}
+
+#[cfg(windows)]
+fn short_lived_program() -> Result<std::path::PathBuf> {
+    fleet_core::win_fs::system_executable("sort.exe").context("resolve Windows short-lived helper")
+}
+
+#[cfg(windows)]
+fn long_lived_program() -> Result<std::path::PathBuf> {
+    fleet_core::win_fs::system_executable("findstr.exe")
+        .context("resolve Windows long-lived helper")
+}
+
+#[cfg_attr(
+    not(windows),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Windows resolves absolute helper paths fallibly"
+    )
+)]
+fn short_lived_spec() -> Result<SpawnSpec> {
+    #[cfg(windows)]
+    {
+        Ok(SpawnSpec::new(short_lived_program()?)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Null))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SpawnSpec::new("true")
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Null))
+    }
+}
+
+#[cfg_attr(
+    not(windows),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Windows resolves absolute helper paths fallibly"
+    )
+)]
+fn long_lived_spec() -> Result<SpawnSpec> {
+    #[cfg(windows)]
+    {
+        // `findstr.exe` blocks quietly reading piped stdin until stdin closes
+        // or Job Object termination runs, without creating a console.
+        Ok(SpawnSpec::new(long_lived_program()?).arg("$^"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SpawnSpec::new("sleep").arg("1000000"))
+    }
+}
+
+#[cfg(windows)]
+const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn kill_long_child(child: &Child) -> Option<Duration> {
+    let t = Instant::now();
+    #[cfg(windows)]
+    {
+        child.kill_tree().ok()?;
+        tokio::time::timeout(KILL_REAP_TIMEOUT, child.wait())
+            .await
+            .ok()?
+            .ok()?;
+    }
+    #[cfg(not(windows))]
+    {
+        child
+            .shutdown(ShutdownLadder::default().grace_stdin(Duration::ZERO))
+            .await
+            .ok()?;
+    }
+    Some(t.elapsed())
+}
+
 async fn churn(
     sup: &Supervisor,
+    spec: &SpawnSpec,
     count: usize,
     concurrency: usize,
 ) -> (Duration, Vec<Duration>, f64) {
@@ -81,15 +180,10 @@ async fn churn(
     let lat: Vec<Duration> = futures::stream::iter(0..count)
         .map(|_| {
             let sup = sup.clone();
+            let spec = spec.clone();
             async move {
                 let t = Instant::now();
-                let child = sup
-                    .spawn(
-                        SpawnSpec::new("true")
-                            .stdin(StdioMode::Null)
-                            .stdout(StdioMode::Null),
-                    )
-                    .ok()?;
+                let child = sup.spawn(spec).ok()?;
                 child.wait().await.ok()?;
                 Some(t.elapsed())
             }
@@ -105,6 +199,8 @@ async fn churn(
 
 async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Section>> {
     note(&format!("reaper: {name}"));
+    let short_spec = short_lived_spec()?;
+    let long_spec = long_lived_spec()?;
     let sup = Supervisor::with_config(SupervisorConfig {
         reaper: kind,
         ..SupervisorConfig::default()
@@ -112,7 +208,7 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
     let mut out = Vec::new();
 
     // 1. churn alone.
-    let (wall, lat, cpu) = churn(&sup, args.churn, args.concurrency).await;
+    let (wall, lat, cpu) = churn(&sup, &short_spec, args.churn, args.concurrency).await;
     let mut sec = Section::new(format!(
         "[{name}] churn: short-lived children, none else alive"
     ));
@@ -131,7 +227,7 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
     let mut spawn_lat = Vec::with_capacity(args.long);
     for _ in 0..args.long {
         let t = Instant::now();
-        match sup.spawn(SpawnSpec::new("sleep").arg("1000000")) {
+        match sup.spawn(long_spec.clone()) {
             Ok(child) => {
                 spawn_lat.push(t.elapsed());
                 longs.push(child);
@@ -150,15 +246,15 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
         )
         .latency("spawn call", &Summary::of_durations(&spawn_lat))
         .num(
-            "fds per child (stdin, stdout, stderr pipes + reaper)",
+            sample::PER_CHILD_RESOURCES_LABEL,
             fds_after.saturating_sub(fds_before) as f64 / longs.len().max(1) as f64,
-            "fds",
+            sample::RESOURCES_UNIT,
         )
         .int("supervisor live count", sup.live_count() as u64, "");
     out.push(sec);
 
     // 3. churn with them alive.
-    let (wall, lat, cpu) = churn(&sup, args.churn, args.concurrency).await;
+    let (wall, lat, cpu) = churn(&sup, &short_spec, args.churn, args.concurrency).await;
     let rate = per_sec(lat.len() as u64, wall);
     let mut sec = Section::new(format!(
         "[{name}] churn: short-lived children with {} long-lived ones alive",
@@ -183,14 +279,7 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
     let kill_lat: Vec<Duration> = futures::stream::iter(0..longs.len())
         .map(|i| {
             let longs = Arc::clone(&longs);
-            async move {
-                let t = Instant::now();
-                longs[i]
-                    .shutdown(ShutdownLadder::default().grace_stdin(Duration::ZERO))
-                    .await
-                    .ok()?;
-                Some(t.elapsed())
-            }
+            async move { kill_long_child(&longs[i]).await }
         })
         .buffer_unordered(args.concurrency.max(1) * 4)
         .filter_map(std::future::ready)
@@ -205,11 +294,92 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
             per_sec(kill_lat.len() as u64, wall),
             "children/s",
         )
-        .latency("SIGTERM to reaped", &Summary::of_durations(&kill_lat))
+        .latency(KILL_TO_REAPED_LABEL, &Summary::of_durations(&kill_lat))
         .num("cpu of this process", window.cpu_percent(), "% of one core")
         .num("wall", ms(wall), "ms")
         .int("supervisor live count after", sup.live_count() as u64, "");
     out.push(sec);
     drop(longs);
     Ok(out)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+    use std::time::Duration;
+
+    use fleet_proc::{ReaperKind, Supervisor, SupervisorConfig};
+
+    use super::{
+        KILL_TO_REAPED_LABEL, kill_long_child, long_lived_program, long_lived_spec,
+        resolve_reapers, short_lived_program, short_lived_spec,
+    };
+    use crate::cli::ReaperArg;
+
+    #[test]
+    fn windows_reaper_selection_deduplicates_to_windows_job() {
+        for arg in [ReaperArg::Both, ReaperArg::Auto, ReaperArg::Tokio] {
+            assert_eq!(
+                resolve_reapers(arg),
+                vec![("windows job", ReaperKind::Auto)]
+            );
+            assert_eq!(arg.as_str(), "windows job");
+        }
+        assert_eq!(KILL_TO_REAPED_LABEL, "job kill to reaped");
+    }
+
+    #[test]
+    fn windows_helper_specs_resolve_absolute_system_executables() {
+        let sys_dir = fleet_core::win_fs::system_directory().expect("resolve system directory");
+        let short_exe = short_lived_program().expect("resolve short-lived helper");
+        let long_exe = long_lived_program().expect("resolve long-lived helper");
+
+        assert!(short_exe.is_absolute());
+        assert_eq!(short_exe.parent(), Some(sys_dir.as_path()));
+        assert_eq!(short_exe.file_name(), Some(OsStr::new("sort.exe")));
+        assert!(short_exe.is_file());
+        assert_ne!(
+            short_exe,
+            std::env::current_exe().expect("current executable")
+        );
+
+        assert!(long_exe.is_absolute());
+        assert_eq!(long_exe.parent(), Some(sys_dir.as_path()));
+        assert_eq!(long_exe.file_name(), Some(OsStr::new("findstr.exe")));
+        assert!(long_exe.is_file());
+    }
+
+    #[tokio::test]
+    async fn windows_proc_specs_spawn_and_reap() {
+        let sup = Supervisor::with_config(SupervisorConfig::default());
+        let short = sup
+            .spawn(short_lived_spec().expect("short-lived spec"))
+            .expect("spawn short-lived");
+        let short_status = short.wait().await.expect("reap short-lived");
+        assert!(
+            short_status.success(),
+            "short-lived helper must exit 0, got {short_status}"
+        );
+
+        let mut long = sup
+            .spawn(long_lived_spec().expect("long-lived spec"))
+            .expect("spawn long-lived");
+        assert_eq!(sup.live_count(), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            long.try_status().is_none(),
+            "long-lived helper must stay alive until direct Job Object kill"
+        );
+        let took = kill_long_child(&long)
+            .await
+            .expect("direct job kill must reap long-lived helper");
+        assert!(took < Duration::from_secs(5));
+        assert!(long.try_status().is_some());
+        assert!(
+            long.take_stdin().is_some(),
+            "direct Job Object kill must bypass shutdown ladder stdin close"
+        );
+        drop(long);
+        assert_eq!(sup.live_count(), 0);
+    }
 }
