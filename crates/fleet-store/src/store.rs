@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use fleet_core::{SessionId, Timestamp, TurnId};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::checkpoint::{Checkpointer, Policy, WriteTxn};
 use crate::config::{Counters, StoreConfig, StoreStats};
@@ -38,6 +38,7 @@ struct Inner {
     tx: Option<mpsc::Sender<Msg>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     readers: Arc<ReadPool>,
+    fork_preparation: Arc<Semaphore>,
     counters: Arc<Counters>,
     gauge: Arc<LoadGauge>,
     path: PathBuf,
@@ -317,6 +318,7 @@ impl Store {
                 tx: Some(tx),
                 writer: Mutex::new(Some(handle)),
                 readers: ReadPool::new(readers),
+                fork_preparation: Arc::new(Semaphore::new(1)),
                 counters,
                 gauge,
                 path: path.to_path_buf(),
@@ -363,6 +365,7 @@ impl Store {
     /// The caller must keep source history stable through the write or fence
     /// the commit against concurrent changes to that history. A provided
     /// fence also stops the read when the fork aborts.
+    /// Preparations wait for the shared slot before taking a read connection.
     ///
     /// # Errors
     /// A read or decode failure, an unavailable turn boundary, or cancellation.
@@ -373,7 +376,13 @@ impl Store {
         through: Option<TurnId>,
         fence: Option<Arc<CommitFence>>,
     ) -> Result<WriteCmd> {
+        let slot = Arc::clone(&self.inner.fork_preparation)
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Closed)?;
         self.read(move |conn| {
+            // Keep the slot with the blocking scan if the caller stops waiting.
+            let _slot = slot;
             crate::ops::prepare_transcript_copy(conn, from, to, through, fence.as_deref())
         })
         .await
@@ -799,5 +808,95 @@ impl DatabaseLock {
             purpose.lock(&file)?;
             Ok(Self { file })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fleet_core::SessionId;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use tokio::sync::oneshot;
+    use tokio::time::{Instant, timeout};
+
+    use crate::forks::CommitFence;
+    use crate::readpool::ReadPool;
+    use crate::{Page, SessionFilter, Store, StoreConfig, sessions};
+
+    #[tokio::test]
+    async fn transcript_preparations_leave_a_reader_for_session_lists() {
+        let wait = Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let mut store = Store::open(&path, StoreConfig::default()).unwrap();
+        let paused_reader = || {
+            let mut conn = Store::open_read_only(&path).unwrap().unwrap();
+            let (entered, preparing) = oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let mut entered = Some(entered);
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "items",
+                        ..
+                    }
+                ) && let Some(entered) = entered.take()
+                {
+                    let _ = entered.send(());
+                    let _ = paused.recv();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+            (conn, preparing, resume)
+        };
+        let (first_reader, first_entered, first_resume) = paused_reader();
+        let (second_reader, _second_entered, second_resume) = paused_reader();
+        Arc::get_mut(&mut store.inner).unwrap().readers =
+            ReadPool::new(vec![second_reader, first_reader]);
+        let other_store = store.clone();
+        let list =
+            || store.read(|conn| sessions::list(conn, &SessionFilter::default(), &Page::default()));
+        let fence = Arc::new(CommitFence::new(Instant::now() + wait));
+        let mut first = Box::pin(store.prepare_transcript_copy(
+            SessionId::new(),
+            SessionId::new(),
+            None,
+            Some(Arc::clone(&fence)),
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        timeout(wait, first_entered).await.unwrap().unwrap();
+
+        let mut second = Box::pin(other_store.prepare_transcript_copy(
+            SessionId::new(),
+            SessionId::new(),
+            None,
+            None,
+        ));
+        assert!(futures::poll!(&mut second).is_pending());
+        timeout(wait, list())
+            .await
+            .expect("a queued preparation must leave a reader for the list")
+            .unwrap();
+
+        assert!(fence.abort());
+        drop(first);
+        assert!(futures::poll!(&mut second).is_pending());
+        timeout(wait, list())
+            .await
+            .expect("a cancelled preparation still in SQLite must retain the slot")
+            .unwrap();
+
+        first_resume.send(()).unwrap();
+        second_resume.send(()).unwrap();
+        timeout(wait, second)
+            .await
+            .expect("the cancelled preparation must release the slot")
+            .unwrap();
     }
 }
