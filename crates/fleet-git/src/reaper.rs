@@ -66,7 +66,30 @@ struct PinnedTrash {
 }
 
 #[cfg(windows)]
-type TrashRoot = tokio::sync::OnceCell<PinnedTrash>;
+#[derive(Debug)]
+struct TrashRoot {
+    cell: tokio::sync::OnceCell<PinnedTrash>,
+    expected_id: std::sync::OnceLock<fleet_core::win_fs::StableFileId>,
+}
+
+#[cfg(windows)]
+impl TrashRoot {
+    fn new(expected_id: Option<fleet_core::win_fs::StableFileId>) -> Self {
+        Self {
+            cell: tokio::sync::OnceCell::new(),
+            expected_id: expected_id
+                .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+        }
+    }
+
+    fn get(&self) -> Option<&PinnedTrash> {
+        self.cell.get()
+    }
+
+    fn bind_expected(&self, id: fleet_core::win_fs::StableFileId) {
+        let _ = self.expected_id.set(id);
+    }
+}
 
 #[cfg(windows)]
 type Scan = (Option<std::fs::File>, bool, VecDeque<OsString>);
@@ -153,8 +176,14 @@ impl Reaper {
                 LazyLock::new(|| Mutex::new(win_reaper::WinDirRegistry::new()));
             let trash_dir = trash_dir.into();
             let probe = win_reaper::probe_dir_identity(&trash_dir);
+            let verified = win_reaper::verified_pending_paths(&REGISTRY, &probe);
             let mut registry = REGISTRY.lock();
-            if let Some(inner) = registry.get(&probe, |inner| inner.root.get().map(|t| t.id)) {
+            if let Some(inner) = registry.get(
+                &probe,
+                &verified,
+                |inner| inner.root.get().map(|t| t.id),
+                |inner, id| inner.root.bind_expected(id),
+            ) {
                 return Self { inner };
             }
             let root = shared_root_for_probe(&probe);
@@ -176,6 +205,32 @@ impl Reaper {
             let reaper = Self::new(trash_dir, concurrency);
             registry.insert(key, Arc::downgrade(&reaper.inner));
             reaper
+        }
+    }
+
+    /// Async counterpart to [`Self::shared`] that runs directory identity
+    /// probes on a blocking thread on Windows so async callers never open
+    /// filesystem handles on a Tokio worker thread.
+    #[must_use]
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_async,
+            reason = "Windows resolves shared trash directory identity on a blocking thread"
+        )
+    )]
+    pub async fn shared_async(trash_dir: impl Into<PathBuf>, concurrency: usize) -> Self {
+        #[cfg(windows)]
+        {
+            let trash_dir = trash_dir.into();
+            let dir_for_probe = trash_dir.clone();
+            tokio::task::spawn_blocking(move || Self::shared(dir_for_probe, concurrency))
+                .await
+                .unwrap_or_else(|_| Self::new(trash_dir, concurrency))
+        }
+        #[cfg(not(windows))]
+        {
+            Self::shared(trash_dir, concurrency)
         }
     }
 
@@ -584,10 +639,10 @@ fn win_roots() -> &'static Mutex<win_reaper::WinDirRegistry<TrashRoot>> {
 fn shared_root_lexical(path: &Path) -> Arc<TrashRoot> {
     let lexical_exact = crate::win_path::path_key_exact(path);
     let mut roots = win_roots().lock();
-    if let Some(root) = roots.get_by_lexical_exact(&lexical_exact) {
+    if let Some(root) = roots.get_by_lexical_exact(&lexical_exact, |_| true) {
         return root;
     }
-    let root = Arc::new(TrashRoot::new());
+    let root = Arc::new(TrashRoot::new(None));
     roots.insert(
         win_reaper::DirIdentityProbe::lexical_only(path),
         Arc::downgrade(&root),
@@ -597,11 +652,17 @@ fn shared_root_lexical(path: &Path) -> Arc<TrashRoot> {
 
 #[cfg(windows)]
 fn shared_root_for_probe(probe: &win_reaper::DirIdentityProbe) -> Arc<TrashRoot> {
+    let verified = win_reaper::verified_pending_paths(win_roots(), probe);
     let mut roots = win_roots().lock();
-    if let Some(root) = roots.get(probe, |r| r.get().map(|t| t.id)) {
+    if let Some(root) = roots.get(
+        probe,
+        &verified,
+        |r| r.get().map(|t| t.id),
+        TrashRoot::bind_expected,
+    ) {
         return root;
     }
-    let root = Arc::new(TrashRoot::new());
+    let root = Arc::new(TrashRoot::new(probe.exact_id()));
     roots.insert(probe.clone(), Arc::downgrade(&root));
     root
 }
@@ -609,20 +670,19 @@ fn shared_root_for_probe(probe: &win_reaper::DirIdentityProbe) -> Arc<TrashRoot>
 #[cfg(windows)]
 async fn shared_root_async(path: &Path) -> io::Result<Arc<TrashRoot>> {
     let lexical_exact = crate::win_path::path_key_exact(path);
-    if let Some(root) = win_roots().lock().get_by_lexical_exact(&lexical_exact) {
+    if let Some(root) = win_roots()
+        .lock()
+        .get_by_lexical_exact(&lexical_exact, |r| r.get().is_some())
+    {
         return Ok(root);
     }
     let path_owned = path.to_owned();
-    let probe = tokio::task::spawn_blocking(move || win_reaper::probe_dir_identity(&path_owned))
-        .await
-        .map_err(io::Error::other)?;
-    let mut roots = win_roots().lock();
-    if let Some(root) = roots.get(&probe, |r| r.get().map(|t| t.id)) {
-        return Ok(root);
-    }
-    let root = Arc::new(TrashRoot::new());
-    roots.insert(probe, Arc::downgrade(&root));
-    Ok(root)
+    tokio::task::spawn_blocking(move || {
+        let probe = win_reaper::probe_dir_identity(&path_owned);
+        shared_root_for_probe(&probe)
+    })
+    .await
+    .map_err(io::Error::other)
 }
 
 #[cfg(unix)]
@@ -637,22 +697,32 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<Arc<std::fs::Fi
 
 #[cfg(windows)]
 async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<PinnedTrash> {
-    root.get_or_try_init(|| async {
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let dir = pin_root(&path)?;
-            let id = fleet_core::win_fs::file_identity(&dir)?.stable_id()?;
-            let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
-            Ok(PinnedTrash {
-                dir: Arc::new(dir),
-                id,
-                case_sensitive,
+    root.cell
+        .get_or_try_init(|| async {
+            let expected_id = root.expected_id.get().copied();
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let dir = pin_root(&path)?;
+                let id = fleet_core::win_fs::file_identity(&dir)?.stable_id()?;
+                if let Some(expected) = expected_id
+                    && id != expected
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "trash directory identity changed before pin",
+                    ));
+                }
+                let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
+                Ok(PinnedTrash {
+                    dir: Arc::new(dir),
+                    id,
+                    case_sensitive,
+                })
             })
+            .await?
         })
-        .await?
-    })
-    .await
-    .cloned()
+        .await
+        .cloned()
 }
 
 pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
@@ -947,8 +1017,6 @@ mod win_reaper {
     const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
     const FILE_BASIC_INFO_CLASS: i32 = 0;
     const FILE_STANDARD_INFO_CLASS: i32 = 1;
-    const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 14;
-    const FILE_FULL_DIRECTORY_RESTART_INFO_CLASS: i32 = 15;
     const NT_FILE_FULL_DIRECTORY_INFORMATION: u32 = 2;
     const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
     const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
@@ -969,6 +1037,7 @@ mod win_reaper {
 
     #[derive(Debug, Clone)]
     pub(super) struct DirIdentityProbe {
+        orig_path: PathBuf,
         lexical_exact: PathBuf,
         lexical_ci: PathBuf,
         exact_id: Option<StableFileId>,
@@ -979,6 +1048,7 @@ mod win_reaper {
     impl DirIdentityProbe {
         pub(super) fn lexical_only(path: &Path) -> Self {
             Self {
+                orig_path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
                 lexical_exact: crate::win_path::path_key_exact(path),
                 lexical_ci: crate::path_key(path),
                 exact_id: None,
@@ -986,14 +1056,34 @@ mod win_reaper {
                 pending_chain: Vec::new(),
             }
         }
+
+        pub(super) const fn exact_id(&self) -> Option<StableFileId> {
+            self.exact_id
+        }
     }
 
     struct WinDirEntry<T> {
+        orig_path: PathBuf,
         lexical_exact: Option<PathBuf>,
         lexical_ci: PathBuf,
         exact_id: Option<StableFileId>,
         pending: Option<PendingDirKey>,
         value: Weak<T>,
+    }
+
+    impl<T> WinDirEntry<T> {
+        fn matches_lexical(&self, probe: &DirIdentityProbe) -> bool {
+            self.lexical_exact.as_deref() == Some(probe.lexical_exact.as_path())
+                || (!probe.parent_case_sensitive && self.lexical_ci == probe.lexical_ci)
+        }
+
+        fn matches_pending(&self, probe: &DirIdentityProbe) -> bool {
+            self.exact_id.is_none()
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| probe.pending_chain.contains(p))
+        }
     }
 
     pub(super) struct WinDirRegistry<T> {
@@ -1007,18 +1097,37 @@ mod win_reaper {
             }
         }
 
-        pub(super) fn get_by_lexical_exact(&mut self, lexical_exact: &Path) -> Option<Arc<T>> {
+        pub(super) fn get_by_lexical_exact(
+            &mut self,
+            lexical_exact: &Path,
+            predicate: impl Fn(&T) -> bool,
+        ) -> Option<Arc<T>> {
             self.entries.retain(|e| e.value.strong_count() > 0);
+            self.entries.iter().find_map(|e| {
+                (e.lexical_exact.as_deref() == Some(lexical_exact))
+                    .then(|| e.value.upgrade())
+                    .flatten()
+                    .filter(|val| predicate(val))
+            })
+        }
+
+        fn pending_candidates(&self, probe: &DirIdentityProbe) -> Vec<PathBuf> {
+            if probe.exact_id.is_none() || probe.pending_chain.is_empty() {
+                return Vec::new();
+            }
             self.entries
                 .iter()
-                .find(|e| e.lexical_exact.as_deref() == Some(lexical_exact))
-                .and_then(|e| e.value.upgrade())
+                .filter(|e| e.value.strong_count() > 0 && e.matches_pending(probe))
+                .map(|e| e.orig_path.clone())
+                .collect()
         }
 
         pub(super) fn get(
             &mut self,
             probe: &DirIdentityProbe,
+            verified_pending: &[PathBuf],
             pinned_id: impl Fn(&T) -> Option<StableFileId>,
+            on_promote: impl Fn(&T, StableFileId),
         ) -> Option<Arc<T>> {
             self.entries.retain(|e| e.value.strong_count() > 0);
             for entry in &mut self.entries {
@@ -1027,58 +1136,48 @@ mod win_reaper {
                 {
                     entry.exact_id = Some(live_id);
                     entry.pending = None;
-                    if let Some(probe_id) = probe.exact_id
-                        && probe_id != live_id
-                        && (entry.lexical_exact.as_deref() == Some(probe.lexical_exact.as_path())
-                            || (!probe.parent_case_sensitive
-                                && entry.lexical_ci == probe.lexical_ci))
-                    {
-                        entry.lexical_exact = None;
-                    }
+                }
+                if let Some(probe_id) = probe.exact_id
+                    && entry.exact_id.is_some_and(|eid| eid != probe_id)
+                    && entry.matches_lexical(probe)
+                {
+                    entry.lexical_exact = None;
                 }
             }
             if let Some(id) = probe.exact_id {
-                if let Some(entry) = self.entries.iter().find(|e| e.exact_id == Some(id))
-                    && let Some(val) = entry.value.upgrade()
+                if let Some(val) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.exact_id == Some(id))
+                    .and_then(|e| e.value.upgrade())
                 {
-                    return Some(val);
-                }
-                if !probe.pending_chain.is_empty()
-                    && let Some(entry) = self.entries.iter_mut().find(|e| {
-                        e.exact_id.is_none()
-                            && e.pending
-                                .as_ref()
-                                .is_some_and(|p| probe.pending_chain.contains(p))
-                    })
-                    && let Some(val) = entry.value.upgrade()
-                {
-                    entry.exact_id = Some(id);
-                    entry.pending = None;
                     return Some(val);
                 }
                 if let Some(entry) = self.entries.iter_mut().find(|e| {
-                    e.exact_id.is_none()
-                        && e.pending.is_none()
-                        && (e.lexical_exact.as_deref() == Some(probe.lexical_exact.as_path())
-                            || (!probe.parent_case_sensitive && e.lexical_ci == probe.lexical_ci))
+                    e.matches_pending(probe) && verified_pending.iter().any(|p| p == &e.orig_path)
                 }) && let Some(val) = entry.value.upgrade()
                 {
                     entry.exact_id = Some(id);
+                    entry.pending = None;
+                    on_promote(&val, id);
+                    return Some(val);
+                }
+                if let Some(entry) = self.entries.iter_mut().find(|e| {
+                    e.exact_id.is_none() && e.pending.is_none() && e.matches_lexical(probe)
+                }) && let Some(val) = entry.value.upgrade()
+                {
+                    entry.exact_id = Some(id);
+                    on_promote(&val, id);
                     return Some(val);
                 }
                 return None;
             }
             if !probe.pending_chain.is_empty() {
-                if let Some(entry) = self.entries.iter().find(|e| {
-                    e.exact_id.is_none()
-                        && e.pending
-                            .as_ref()
-                            .is_some_and(|p| probe.pending_chain.contains(p))
-                }) && let Some(val) = entry.value.upgrade()
-                {
-                    return Some(val);
-                }
-                return None;
+                return self
+                    .entries
+                    .iter()
+                    .find(|e| e.matches_pending(probe))
+                    .and_then(|e| e.value.upgrade());
             }
             self.entries
                 .iter()
@@ -1091,16 +1190,13 @@ mod win_reaper {
         pub(super) fn insert(&mut self, probe: DirIdentityProbe, value: Weak<T>) {
             if let Some(new_id) = probe.exact_id {
                 for entry in &mut self.entries {
-                    if entry.exact_id != Some(new_id)
-                        && (entry.lexical_exact.as_deref() == Some(probe.lexical_exact.as_path())
-                            || (!probe.parent_case_sensitive
-                                && entry.lexical_ci == probe.lexical_ci))
-                    {
+                    if entry.exact_id != Some(new_id) && entry.matches_lexical(&probe) {
                         entry.lexical_exact = None;
                     }
                 }
             }
             self.entries.push(WinDirEntry {
+                orig_path: probe.orig_path,
                 lexical_exact: Some(probe.lexical_exact),
                 lexical_ci: probe.lexical_ci,
                 exact_id: probe.exact_id,
@@ -1108,6 +1204,32 @@ mod win_reaper {
                 value,
             });
         }
+    }
+
+    pub(super) fn verified_pending_paths<T>(
+        registry: &parking_lot::Mutex<WinDirRegistry<T>>,
+        probe: &DirIdentityProbe,
+    ) -> Vec<PathBuf> {
+        let Some(id) = probe.exact_id else {
+            return Vec::new();
+        };
+        let candidates = registry.lock().pending_candidates(probe);
+        candidates
+            .into_iter()
+            .filter(|p| probe_exact_dir_id(p) == Some(id))
+            .collect()
+    }
+
+    fn probe_exact_dir_id(path: &Path) -> Option<StableFileId> {
+        #[cfg(test)]
+        assert!(
+            !super::tests::ON_WORKER.get(),
+            "dir identity probe on the async worker"
+        );
+        open_dir_read_attrs(path)
+            .and_then(|f| file_identity(&f))
+            .and_then(|id| id.stable_id())
+            .ok()
     }
 
     fn open_dir_read_attrs(path: &Path) -> io::Result<File> {
@@ -1162,17 +1284,10 @@ mod win_reaper {
     }
 
     pub(super) fn probe_dir_identity(path: &Path) -> DirIdentityProbe {
-        #[cfg(test)]
-        assert!(
-            !super::tests::ON_WORKER.get(),
-            "dir identity probe on the async worker"
-        );
-        let exact_id = open_dir_read_attrs(path)
-            .and_then(|f| file_identity(&f))
-            .and_then(|id| id.stable_id())
-            .ok();
+        let exact_id = probe_exact_dir_id(path);
         let (pending_chain, parent_case_sensitive) = probe_pending_chain(path);
         DirIdentityProbe {
+            orig_path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
             lexical_exact: crate::win_path::path_key_exact(path),
             lexical_ci: crate::path_key(path),
             exact_id,
@@ -1428,39 +1543,49 @@ mod win_reaper {
         Ok(unsafe { File::from_raw_handle(raw) })
     }
 
-    fn read_dir_batch(dir: &File, restart: bool) -> io::Result<VecDeque<(OsString, u32)>> {
+    fn read_dir_entries(
+        dir: &File,
+        mut restart: bool,
+        single: bool,
+    ) -> io::Result<VecDeque<(OsString, u32)>> {
         let head = offset_of!(FileFullDirInfo, file_name);
         let entry_min = size_of::<FileFullDirInfo>();
         let align = align_of::<FileFullDirInfo>().max(8);
-        let class = if restart {
-            FILE_FULL_DIRECTORY_RESTART_INFO_CLASS
-        } else {
-            FILE_FULL_DIRECTORY_INFO_CLASS
-        };
-        let mut buf = vec![0u64; 512];
+        let mut buf = vec![0u64; if single { 128 } else { 512 }];
         loop {
             let bytes = buf.len() * size_of::<u64>();
             let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+            let mut iosb: Iosb = [0; 2];
             // SAFETY: `dir` owns a valid directory handle; `buf` is 8-byte aligned for `cap` bytes.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
+            let status = unsafe {
+                NtQueryDirectoryFile(
                     dir.as_raw_handle(),
-                    class,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &raw mut iosb,
                     buf.as_mut_ptr().cast(),
                     cap,
+                    NT_FILE_FULL_DIRECTORY_INFORMATION,
+                    u8::from(single),
+                    null_mut(),
+                    u8::from(restart),
                 )
             };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error().map(i32::cast_unsigned) {
-                    Some(2 | 18) => return Ok(VecDeque::new()),
-                    Some(122 | 234) if buf.len() < 65_536 => {
-                        buf.resize(buf.len().saturating_mul(2), 0);
-                        continue;
-                    }
-                    _ => return Err(err),
-                }
+            let code = status.cast_unsigned();
+            if matches!(code, STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE) {
+                return Ok(VecDeque::new());
             }
+            if matches!(code, STATUS_BUFFER_OVERFLOW | STATUS_INFO_LENGTH_MISMATCH)
+                && buf.len() < 65_536
+            {
+                buf.resize(buf.len().saturating_mul(2), 0);
+                continue;
+            }
+            if status < 0 {
+                return Err(ntstatus_to_io_error(status));
+            }
+            restart = false;
             let mut out = VecDeque::new();
             let mut off = 0usize;
             loop {
@@ -1498,9 +1623,6 @@ mod win_reaper {
             if !out.is_empty() {
                 return Ok(out);
             }
-            if restart {
-                return read_dir_batch(dir, false);
-            }
         }
     }
 
@@ -1508,7 +1630,7 @@ mod win_reaper {
         dir: &File,
         restart: bool,
     ) -> io::Result<VecDeque<OsString>> {
-        Ok(read_dir_batch(dir, restart)?
+        Ok(read_dir_entries(dir, restart, false)?
             .into_iter()
             .map(|(name, _)| name)
             .collect())
@@ -1559,67 +1681,10 @@ mod win_reaper {
     }
 
     fn read_dir_single(dir: &File, started: &mut bool) -> io::Result<Option<(OsString, u32)>> {
-        let head = offset_of!(FileFullDirInfo, file_name);
-        let entry_min = size_of::<FileFullDirInfo>();
-        let mut buf = vec![0u64; 128];
-        loop {
-            let restart = !*started;
-            let bytes = buf.len() * size_of::<u64>();
-            let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
-            let mut iosb: Iosb = [0; 2];
-            // SAFETY: `dir` owns a valid directory handle; `buf` is 8-byte aligned for `cap` bytes.
-            let status = unsafe {
-                NtQueryDirectoryFile(
-                    dir.as_raw_handle(),
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    &raw mut iosb,
-                    buf.as_mut_ptr().cast(),
-                    cap,
-                    NT_FILE_FULL_DIRECTORY_INFORMATION,
-                    1,
-                    null_mut(),
-                    u8::from(restart),
-                )
-            };
-            let code = status.cast_unsigned();
-            if matches!(code, STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE) {
-                *started = true;
-                return Ok(None);
-            }
-            if matches!(code, STATUS_BUFFER_OVERFLOW | STATUS_INFO_LENGTH_MISMATCH)
-                && buf.len() < 65_536
-            {
-                buf.resize(buf.len().saturating_mul(2), 0);
-                continue;
-            }
-            if status < 0 {
-                return Err(ntstatus_to_io_error(status));
-            }
-            *started = true;
-            if entry_min > bytes {
-                return Err(io::Error::other("invalid directory entry size"));
-            }
-            // SAFETY: `buf` is 8-byte aligned and holds at least `size_of::<FileFullDirInfo>()` bytes.
-            let (attrs, nlen) = unsafe {
-                let e = &*buf.as_ptr().cast::<FileFullDirInfo>();
-                (
-                    e.file_attributes,
-                    usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
-                )
-            };
-            if nlen == 0 || ((nlen | head) & 1) != 0 || head.saturating_add(nlen) > bytes {
-                return Err(io::Error::other("invalid directory entry name"));
-            }
-            // SAFETY: `head` is 2-byte aligned and `head + nlen <= bytes`.
-            let wide = unsafe {
-                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(head / 2), nlen / 2)
-            };
-            if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
-                return Ok(Some((OsString::from_wide(wide), attrs)));
-            }
-        }
+        let restart = !*started;
+        let mut entries = read_dir_entries(dir, restart, true)?;
+        *started = true;
+        Ok(entries.pop_front())
     }
 
     #[cfg(test)]
@@ -1673,7 +1738,7 @@ mod win_reaper {
         if frame.pending.is_empty() {
             let restart = !frame.started;
             frame.started = true;
-            let batch = read_dir_batch(&frame.dir, restart)?;
+            let batch = read_dir_entries(&frame.dir, restart, false)?;
             if total_pending.saturating_add(batch.len()) > pending_budget() {
                 return Err(io::Error::other(limit_err));
             }
@@ -2473,6 +2538,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut perm = std::fs::metadata(path).unwrap().permissions();
+        perm.set_readonly(readonly);
+        std::fs::set_permissions(path, perm).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn is_readonly(path: &Path) -> bool {
+        std::fs::metadata(path).unwrap().permissions().readonly()
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn windows_enqueue_and_sweep_keep_the_original_trash_handle() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2551,15 +2628,12 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         let outside_dir_file = outside.join("kept.txt");
         std::fs::write(&outside_dir_file, b"keep").unwrap();
-        let mut perm = std::fs::metadata(&outside_dir_file).unwrap().permissions();
-        perm.set_readonly(true);
-        std::fs::set_permissions(&outside_dir_file, perm).unwrap();
+        set_readonly(&outside_dir_file, true);
+        set_readonly(&outside, true);
 
         let entry = tmp.path().join("entry");
         std::fs::create_dir(&entry).unwrap();
-        let mut dir_perm = std::fs::metadata(&entry).unwrap().permissions();
-        dir_perm.set_readonly(true);
-        std::fs::set_permissions(&entry, dir_perm).unwrap();
+        set_readonly(&entry, true);
 
         WIN_SWAP.set(Some(WinSwap::DirToJunction {
             entry: entry.clone(),
@@ -2567,27 +2641,20 @@ mod tests {
         }));
         make_tree_writable(&entry).unwrap();
         assert!(WIN_SWAP.take().is_none());
-        assert!(
-            std::fs::metadata(&outside_dir_file)
-                .unwrap()
-                .permissions()
-                .readonly(),
-            "swapped junction target must remain read-only"
-        );
+        assert!(is_readonly(&outside));
+        assert!(!is_readonly(&entry.with_extension("moved")));
+        assert!(is_readonly(&outside_dir_file));
+        set_readonly(&outside, false);
 
         let seed = tmp.path().join("seed.pack");
         std::fs::write(&seed, b"seed").unwrap();
-        let mut seed_perm = std::fs::metadata(&seed).unwrap().permissions();
-        seed_perm.set_readonly(true);
-        std::fs::set_permissions(&seed, seed_perm).unwrap();
+        set_readonly(&seed, true);
 
         let tree = tmp.path().join("tree");
         std::fs::create_dir(&tree).unwrap();
         let solo = tree.join("solo.txt");
         std::fs::write(&solo, b"solo").unwrap();
-        let mut solo_perm = std::fs::metadata(&solo).unwrap().permissions();
-        solo_perm.set_readonly(true);
-        std::fs::set_permissions(&solo, solo_perm).unwrap();
+        set_readonly(&solo, true);
 
         WIN_SWAP.set(Some(WinSwap::FileToHardLink {
             entry: solo.clone(),
@@ -2595,17 +2662,8 @@ mod tests {
         }));
         make_tree_writable(&tree).unwrap();
         assert!(WIN_SWAP.take().is_none());
-        assert!(
-            std::fs::metadata(&seed).unwrap().permissions().readonly(),
-            "swapped hard-link seed target must remain read-only"
-        );
-        assert!(
-            !std::fs::metadata(solo.with_extension("moved"))
-                .unwrap()
-                .permissions()
-                .readonly(),
-            "original pinned file handle must become writable"
-        );
+        assert!(is_readonly(&seed));
+        assert!(!is_readonly(&solo.with_extension("moved")));
     }
 
     #[cfg(windows)]
@@ -2709,25 +2767,16 @@ mod tests {
 
         let before_a = Reaper::shared(&upper_spell, 2);
         let before_b = Reaper::shared(&lower_spell, 2);
-        assert!(
-            Arc::ptr_eq(&before_a.inner, &before_b.inner),
-            "missing case-variant paths under a case-insensitive dir must share one reaper"
-        );
+        assert!(Arc::ptr_eq(&before_a.inner, &before_b.inner));
 
         std::fs::create_dir(&upper_spell).unwrap();
         let after_create = Reaper::shared(&lower_spell, 2);
-        assert!(
-            Arc::ptr_eq(&before_a.inner, &after_create.inner),
-            "creating the directory must keep the shared reaper reconciled"
-        );
+        assert!(Arc::ptr_eq(&before_a.inner, &after_create.inner));
         drop((before_a, before_b, after_create));
 
         let existing_a = Reaper::shared(&upper_spell, 2);
         let existing_b = Reaper::shared(&lower_spell, 2);
-        assert!(
-            Arc::ptr_eq(&existing_a.inner, &existing_b.inner),
-            "existing case-variant spellings must share one reaper"
-        );
+        assert!(Arc::ptr_eq(&existing_a.inner, &existing_b.inner));
         drop((existing_a, existing_b));
 
         let cs_parent = tmp.path().join("cs_shared");
@@ -2739,20 +2788,14 @@ mod tests {
         let cs_upper = cs_parent.join("TRASH");
         let cs_miss_a = Reaper::shared(&cs_lower, 2);
         let cs_miss_b = Reaper::shared(&cs_upper, 2);
-        assert!(
-            !Arc::ptr_eq(&cs_miss_a.inner, &cs_miss_b.inner),
-            "missing case-only siblings under a case-sensitive dir must stay separate"
-        );
+        assert!(!Arc::ptr_eq(&cs_miss_a.inner, &cs_miss_b.inner));
         drop((cs_miss_a, cs_miss_b));
 
         std::fs::create_dir(&cs_lower).unwrap();
         std::fs::create_dir(&cs_upper).unwrap();
         let cs_live_a = Reaper::shared(&cs_lower, 2);
         let cs_live_b = Reaper::shared(&cs_upper, 2);
-        assert!(
-            !Arc::ptr_eq(&cs_live_a.inner, &cs_live_b.inner),
-            "existing case-only siblings under a case-sensitive dir must stay separate"
-        );
+        assert!(!Arc::ptr_eq(&cs_live_a.inner, &cs_live_b.inner));
     }
 
     #[cfg(windows)]
@@ -2761,43 +2804,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("mirror-file");
         std::fs::write(&file, b"keep-me").unwrap();
-        let mut perm = std::fs::metadata(&file).unwrap().permissions();
-        perm.set_readonly(true);
-        std::fs::set_permissions(&file, perm).unwrap();
+        set_readonly(&file, true);
 
-        let repair_err = make_tree_writable(&file).unwrap_err();
-        assert_eq!(repair_err.kind(), io::ErrorKind::NotADirectory);
-        assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+        assert_eq!(
+            make_tree_writable(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert!(is_readonly(&file));
 
-        let delete_err = remove_dir_all_repairing(&file).unwrap_err();
-        assert_eq!(delete_err.kind(), io::ErrorKind::NotADirectory);
+        assert_eq!(
+            remove_dir_all_repairing(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"keep-me");
-        assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+        assert!(is_readonly(&file));
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_rename_into_trash_runs_identity_probe_off_async_worker() {
+    async fn windows_async_trash_identity_probes_run_off_async_worker() {
         let tmp = tempfile::tempdir().unwrap();
         let trash = tmp.path().join("Trash");
+        let alias = tmp.path().join("trash");
         std::fs::create_dir(&trash).unwrap();
-        let src_a = tmp.path().join("src_a");
-        let src_b = tmp.path().join("src_b");
+        let (src_a, src_b) = (tmp.path().join("src_a"), tmp.path().join("src_b"));
         build_tree(&src_a);
         build_tree(&src_b);
 
         ON_WORKER.set(true);
+        let shared_a = bounded(Reaper::shared_async(&trash, 2)).await;
+        let shared_b = bounded(Reaper::shared_async(&alias, 2)).await;
         let first = bounded(rename_into_trash(&src_a, &trash.join("a"))).await;
-        let second = bounded(rename_into_trash(
-            &src_b,
-            &tmp.path().join("trash").join("b"),
-        ))
-        .await;
+        let second = bounded(rename_into_trash(&src_b, &alias.join("b"))).await;
         ON_WORKER.set(false);
+        assert!(Arc::ptr_eq(&shared_a.inner, &shared_b.inner));
         first.unwrap();
         second.unwrap();
-        assert!(trash.join("a/g").is_file());
-        assert!(trash.join("b/g").is_file());
+        assert!(trash.join("a/g").is_file() && trash.join("b/g").is_file());
     }
 
     #[cfg(windows)]
@@ -2839,13 +2882,18 @@ mod tests {
         assert!(Arc::ptr_eq(&before.inner, &after_alias.inner));
 
         let cs_parent = tmp.path().join("CsParent");
-        let cs_trash = cs_parent.join("NestedTrash");
-        let cs_before = Reaper::shared(&cs_trash, 2);
+        let cs_lower = cs_parent.join("trash");
+        let cs_upper = cs_parent.join("TRASH");
+        let cs_before = Reaper::shared(&cs_lower, 2);
         std::fs::create_dir(&cs_parent).unwrap();
         if crate::win_test_util::set_dir_case_sensitive(&cs_parent).is_ok() {
-            std::fs::create_dir(&cs_trash).unwrap();
-            let cs_after = Reaper::shared(&cs_trash, 2);
-            assert!(Arc::ptr_eq(&cs_before.inner, &cs_after.inner));
+            std::fs::create_dir(&cs_upper).unwrap();
+            let cs_upper_reaper = Reaper::shared(&cs_upper, 2);
+            assert!(!Arc::ptr_eq(&cs_before.inner, &cs_upper_reaper.inner));
+            std::fs::create_dir(&cs_lower).unwrap();
+            let cs_lower_after = Reaper::shared(&cs_lower, 2);
+            assert!(Arc::ptr_eq(&cs_before.inner, &cs_lower_after.inner));
+            assert!(!Arc::ptr_eq(&cs_lower_after.inner, &cs_upper_reaper.inner));
         }
     }
 
@@ -2885,6 +2933,27 @@ mod tests {
         bounded(r2.wait_idle()).await;
         assert!(!new_entry.exists());
         assert!(old_entry.join("g").is_file());
+
+        let pre = tmp.path().join("PreTrash");
+        let pre_moved = tmp.path().join("PreMoved");
+        std::fs::create_dir(&pre).unwrap();
+        let r_pre = Reaper::shared(&pre, 1);
+        std::fs::rename(&pre, &pre_moved).unwrap();
+        std::fs::create_dir(&pre).unwrap();
+        let pre_src = tmp.path().join("pre_src");
+        let pre_entry = pre.join("e");
+        build_tree(&pre_src);
+        bounded(rename_into_trash(&pre_src, &pre_entry))
+            .await
+            .unwrap();
+        assert!(pre_entry.join("g").is_file());
+        assert!(!bounded(r_pre.enqueue(pre_entry.clone())).await);
+        assert!(r_pre.inner.root.get().is_none());
+        let r_pre_new = Reaper::shared(&pre, 1);
+        assert!(!Arc::ptr_eq(&r_pre.inner, &r_pre_new.inner));
+        assert!(bounded(r_pre_new.enqueue(pre_entry.clone())).await);
+        bounded(r_pre_new.wait_idle()).await;
+        assert!(!pre_entry.exists());
     }
 
     #[cfg(windows)]

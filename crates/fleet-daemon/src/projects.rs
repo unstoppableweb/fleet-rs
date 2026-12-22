@@ -81,9 +81,6 @@ const FETCH_CONCURRENCY: usize = 2;
 /// `Preparing{Queued}`. A clone can hold a git slot for minutes, and the
 /// runner's slots are shared with every interactive git call.
 const PREPARE_CONCURRENCY: usize = 3;
-/// Concurrent trash deletions; the reaper is shared with the worktree
-/// service (one per trash directory), so both ask for the same number.
-const REAPER_CONCURRENCY: usize = 2;
 /// Window over which overdue first fetches are spread after a restart.
 const OVERDUE_SPREAD: Duration = Duration::from_secs(60);
 /// Slug retries when a concurrent add took the same one.
@@ -255,8 +252,7 @@ pub struct ProjectService {
 impl ProjectService {
     /// Creates the service.
     #[must_use]
-    pub(crate) fn new(deps: Deps, worktrees: Arc<WorktreeService>) -> Self {
-        let reaper = Reaper::shared(deps.paths.trash.clone(), REAPER_CONCURRENCY);
+    pub(crate) fn new(deps: Deps, worktrees: Arc<WorktreeService>, reaper: Reaper) -> Self {
         Self {
             inner: Arc::new(Inner {
                 deps,
