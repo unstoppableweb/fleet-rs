@@ -2951,6 +2951,19 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(empty.path.is_file());
     std::fs::remove_file(&empty.path)?;
+    #[cfg(unix)]
+    {
+        let target = empty.path.with_extension("target");
+        std::fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, &empty.path)?;
+        assert_eq!(
+            code(kernel.worktrees.remove(empty.id, false).await),
+            ErrorCode::Conflict
+        );
+        assert!(empty.path.is_symlink() && target.is_dir());
+        std::fs::remove_file(&empty.path)?;
+        std::fs::remove_dir(&target)?;
+    }
     std::fs::create_dir_all(&empty.path)?;
     kernel.worktrees.remove(empty.id, false).await?;
     assert!(!empty.path.exists(), "the empty directory is removed");
