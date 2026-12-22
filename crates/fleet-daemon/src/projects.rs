@@ -1688,11 +1688,15 @@ impl Inner {
             return;
         }
         let dest = trash.join(format!("{:x}-{id}.git", Timestamp::now().as_millis()));
-        match tokio::fs::rename(mirror_path, &dest).await {
+        match fleet_git::reaper::rename_into_trash(mirror_path, &dest).await {
             Ok(()) => {
-                self.reaper.enqueue(dest);
+                self.reaper.enqueue(dest).await;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && tokio::fs::symlink_metadata(mirror_path)
+                        .await
+                        .is_err_and(|check| check.kind() == std::io::ErrorKind::NotFound) => {}
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 let path = mirror_path.to_owned();
                 tokio::spawn(async move { remove_dir_blocking(&path).await });

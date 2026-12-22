@@ -149,12 +149,14 @@ mod tests {
     use super::*;
 
     fn backend(connections: usize, per: usize) -> Backend {
-        Backend::new(
-            McpOptions::stdio(Paths::new("/nonexistent")).pool(PoolOptions {
-                connections,
-                waits_per_connection: per,
-            }),
-        )
+        #[cfg(windows)]
+        let missing = std::env::temp_dir().join("fleet-mcp-nonexistent-home");
+        #[cfg(not(windows))]
+        let missing = "/nonexistent";
+        Backend::new(McpOptions::stdio(Paths::new(missing)).pool(PoolOptions {
+            connections,
+            waits_per_connection: per,
+        }))
     }
 
     #[tokio::test]
