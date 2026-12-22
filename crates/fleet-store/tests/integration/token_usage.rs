@@ -88,7 +88,7 @@ async fn migration_keeps_old_turns_unknown_and_creates_a_backup() {
             .unwrap()
     );
     assert!(
-        matches!(store.write(WriteCmd::CopyTranscript { from: session, to: child, through: Some(latest) }).await,
+        matches!(store.prepare_transcript_copy(session, child, Some(latest), None).await,
         Err(fleet_store::StoreError::Refused(reason)) if reason.contains("legacy turn"))
     );
     assert!(
@@ -97,14 +97,11 @@ async fn migration_keeps_old_turns_unknown_and_creates_a_backup() {
             .await
             .unwrap()
     );
-    store
-        .write(WriteCmd::CopyTranscript {
-            from: session,
-            to: child,
-            through: None,
-        })
+    let copy = store
+        .prepare_transcript_copy(session, child, None, None)
         .await
         .unwrap();
+    store.write(copy).await.unwrap();
     assert!(
         store
             .read(move |conn| turns::get(conn, child, turn))
@@ -223,14 +220,11 @@ async fn replacement_restart_fork_paging_and_unknown_totals() {
         (Some(12), None, 1, 1)
     );
     let fork = child.id;
-    store
-        .write(WriteCmd::CopyTranscript {
-            from: id,
-            to: fork,
-            through: Some(row.turn),
-        })
+    let copy = store
+        .prepare_transcript_copy(id, fork, Some(row.turn), None)
         .await
         .unwrap();
+    store.write(copy).await.unwrap();
     let inherited = store
         .read(move |c| turns::list_usage(c, fork, &Page::default()))
         .await

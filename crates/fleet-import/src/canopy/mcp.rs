@@ -728,6 +728,10 @@ const MIGRATION_EMBEDDED_PLACEHOLDER: &str =
     "A secret placeholder is embedded in a larger value and has no managed secret slot";
 const MIGRATION_ARGUMENT_UNAVAILABLE: &str = "The wrapper passes a credential or placeholder in a command argument; configure it in fleet as an environment value";
 
+/// Upper byte limit for reading a wrapper plugin's `import.json` staging
+/// ledger (`1 MiB`), shared across migration discovery and import planning.
+pub const MAX_WRAPPER_LEDGER_BYTES: u64 = 1024 * 1024;
+
 #[derive(Deserialize)]
 struct WrapperLedger {
     version: u32,
@@ -954,7 +958,7 @@ enum LedgerRead {
     Unreadable(std::io::ErrorKind),
 }
 
-fn read_json_file_checked(path: &Path) -> JsonFileRead {
+fn read_json_file_checked(path: &Path, limit: u64) -> JsonFileRead {
     #[cfg(windows)]
     let mut file = match super::files::open_regular_no_follow(path) {
         Ok(file) => file,
@@ -999,7 +1003,6 @@ fn read_json_file_checked(path: &Path) -> JsonFileRead {
         Ok(metadata) => metadata,
         Err(err) => return JsonFileRead::Unreadable(err.kind()),
     };
-    let limit = super::files::MAX_JSON_BYTES;
     if !metadata.is_file() || metadata.len() > limit {
         return JsonFileRead::MissingOrInvalid;
     }
@@ -1007,17 +1010,21 @@ fn read_json_file_checked(path: &Path) -> JsonFileRead {
         return JsonFileRead::MissingOrInvalid;
     };
     let mut bytes = Vec::with_capacity(capacity);
-    if let Err(err) = file.by_ref().take(limit + 1).read_to_end(&mut bytes) {
+    if let Err(err) = file
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
         return JsonFileRead::Unreadable(err.kind());
     }
-    if bytes.len() as u64 > limit {
+    if !u64::try_from(bytes.len()).is_ok_and(|n| n <= limit) {
         return JsonFileRead::MissingOrInvalid;
     }
     serde_json::from_slice(&bytes).map_or(JsonFileRead::MissingOrInvalid, JsonFileRead::Found)
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
-    match read_json_file_checked(path) {
+    match read_json_file_checked(path, super::files::MAX_JSON_BYTES) {
         JsonFileRead::Found(value) => Some(value),
         JsonFileRead::MissingOrInvalid | JsonFileRead::Symlink | JsonFileRead::Unreadable(_) => {
             None
@@ -1026,7 +1033,8 @@ fn read_json_file(path: &Path) -> Option<Value> {
 }
 
 fn read_wrapper_ledger(wrapper: &Path) -> LedgerRead {
-    let value = match read_json_file_checked(&wrapper.join("import.json")) {
+    let value = match read_json_file_checked(&wrapper.join("import.json"), MAX_WRAPPER_LEDGER_BYTES)
+    {
         JsonFileRead::Found(value) => value,
         JsonFileRead::MissingOrInvalid => return LedgerRead::MissingOrInvalid,
         JsonFileRead::Symlink => return LedgerRead::Symlink,

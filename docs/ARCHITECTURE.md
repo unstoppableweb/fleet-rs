@@ -282,9 +282,12 @@ daemon restart without a persisted counter or deleted-child records.
   The map has at most four keys and 512 value bytes.
   Create stores a nonempty map with one timed `session_labels` item in the same
   transaction. The daemon publishes the item and the session row. Empty creates
-  and retries of the same request do not add a label item. A client requires
-  `session.labels` to send a nonempty map. A client without this feature reads
-  each label item as a system message with the same ID and position.
+  and retries of the same request do not add a label item. A history-copying
+  fork inherits the source's current `labels` map on its session row. The
+  fork omits every source `session_labels` item and creates no item for the
+  inherited map. A client requires `session.labels` to send a nonempty map.
+  A client without this feature reads each label item as a system message with
+  the same ID and position.
   `last_active_at` moves with every state change and, during a running turn,
   with anything the harness reports (items, deltas, usage, notices), stamped
   at most once a second in memory only (no store write or row event; the
@@ -671,9 +674,13 @@ daemon restart without a persisted counter or deleted-child records.
     never the source's. After the native fork opens and before it is
     registered, fleet copies the source's ended turns (through the captured
     point on Claude and ACP), their items and input records, and the persisted
-    turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The source is checked after
-    admission and again after route validation. The fork takes its last turn
-    from the source after validation.
+    turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The copy
+    excludes the source creation item and all `session_labels` items. A read
+    under the source history hold finds the label item IDs among the items
+    eligible for the copy. The writer skips those IDs without decoding item
+    payloads. The source is checked after admission and again after route
+    validation. The fork takes its last turn and `labels` map from the source
+    after validation.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.
@@ -5152,15 +5159,29 @@ updates instead:
   symlinks. Files do not count toward depth. Repair adds owner permissions
   (`0o700`) on open directories. For unreadable directories Linux uses
   a pinned handle and macOS uses a no-follow name relative to the parent.
-  On Windows, moves, scans and deletion use paths. Deletion retries transient
-  sharing or lock violations (`32`/`33`). Repair keeps at most 4,096 pending
-  paths, skips symlinks and reparse points, unlinks multiply-linked
-  read-only regular files via
-  `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
-  IGNORE_READONLY_ATTRIBUTE`) so surviving hard links stay read-only, and
-  clears `readonly` on single-link files and directories before retrying.
-  On Windows, renaming a checkout into the trash directory also retries
-  transient sharing or access errors (`32`/`5`). Sessions hold a **lease** on
+  On Windows, a blocking thread opens the configured trash directory once
+  (recording whether per-directory case sensitivity is enabled), and shared
+  reaper lookups reconcile case-variant aliases by directory identity while
+  keeping case-only siblings on case-sensitive directories separate. Moves,
+  scans, repair and deletion work through that pinned handle rather than
+  re-resolving paths, and enqueue checks parent handle identity before
+  accepting a case-variant alias. Moves refuse a handle with zero links or a
+  pending delete, rename via `FileRenameInformationEx` into the pinned handle,
+  and retry transient sharing or access errors (`32`/`5`). Standalone cleanup
+  pins the parent directory and rejects a regular-file root (`NotADirectory`).
+  Deletion and repair traverse relative to open directory handles with
+  `FILE_OPEN_REPARSE_POINT` (at most 128 open directories, releasing suspended
+  sibling batches on descent during deletion and streaming single entries
+  during repair so large trees make monotonic progress within the 4,096-entry
+  pending budget), never follow symlinks or junctions, skip
+  `STATUS_DELETE_PENDING` children so later siblings are removed before
+  bounded `DirectoryNotEmpty` retries on the parent, unlink regular files and
+  reparse points through verified handles via `FileDispositionInfoEx`
+  (`DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`, with
+  `FileDispositionInfo` fallback) so surviving hard links stay read-only,
+  clear `readonly` by handle (`FileBasicInfo`) on single-link files and
+  directories during repair, and retry transient sharing or lock violations
+  (`32`/`33`). Sessions hold a **lease** on
   their worktree
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
@@ -5216,18 +5237,25 @@ updates instead:
      errors, other enumeration failures, and surviving holders also
      stop reuse and leave the old row unchanged. On Windows, the sweep detects
      active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target and walking handle-relative
-     components without following reparse points, matching 128-bit directory
-     file identity), reports each PID, executable image name, and static
-     refusal reason for unverified processes, and returns conflict without
-     terminating processes. Only processes proven to have exited, proven to
-     belong to a different user, or proven to have both executable and working
-     directory outside the checkout clear; any unreadable or unproven process
-     (access denied on process open, unavailable token or start-time identity,
-     cross-logon session, unreadable working directory, denied handle-relative
-     path traversal, or network or directory-mounted volume working directory)
-     is classified as `Unknown` and refuses reuse. An incomplete ancestor walk
-     (for example, a recycled launcher PID) also refuses reuse.
+     their validated `HarddiskVolume` target, inspecting each process's live
+     duplicated working-directory handle and 128-bit directory file identity,
+     and walking handle-relative components without following reparse points),
+     reports each PID, executable image name, and static refusal reason for
+     unverified processes, and returns conflict without terminating processes.
+     Only processes proven to have exited, proven to belong to a different
+     account, excluded by verified `(pid, start_time)` ancestor identity
+     (confirmed across a post-open snapshot when limited-open is denied) plus
+     kernel PIDs `0` and `4`, or proven across a converged process-set rescan
+     to have both executable and bound live working-directory object outside
+     the checkout (with no cross-volume directory mount) clear; any other
+     access-denied, unreadable, or unproven process (access denied on process
+     open, unavailable token or start-time identity, cross-logon session,
+     empty, drifted, or unverified live working-directory handle, denied
+     handle-relative path traversal, or network or directory-mounted volume
+     working directory) is classified as `Unknown` and refuses reuse. An
+     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
+     incomplete ancestor walk (for example, a recycled launcher PID) also
+     refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:

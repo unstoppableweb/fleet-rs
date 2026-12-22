@@ -1383,7 +1383,12 @@ impl Kernel {
             watch_source,
         };
         let saved_models = crate::model_catalog::load(&deps.store, &drivers).await;
-        let worktrees = WorktreeService::new(deps.clone());
+        let reaper = fleet_git::Reaper::shared_async(
+            deps.paths.trash.clone(),
+            crate::worktrees::REAPER_CONCURRENCY,
+        )
+        .await;
+        let worktrees = WorktreeService::with_reaper(deps.clone(), reaper.clone());
         #[cfg(feature = "test-support")]
         let start_worktrees = worktree_wait_observer.is_none();
         #[cfg(not(feature = "test-support"))]
@@ -1391,7 +1396,11 @@ impl Kernel {
         #[cfg(feature = "test-support")]
         let worktrees = worktrees.with_ready_wait_observer(worktree_wait_observer);
         let worktrees = Arc::new(worktrees);
-        let projects = Arc::new(ProjectService::new(deps.clone(), Arc::clone(&worktrees)));
+        let projects = Arc::new(ProjectService::new(
+            deps.clone(),
+            Arc::clone(&worktrees),
+            reaper,
+        ));
         let sessions = Arc::new(SessionManager::new(
             deps.clone(),
             drivers.clone(),

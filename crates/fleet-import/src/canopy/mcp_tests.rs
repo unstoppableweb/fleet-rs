@@ -982,3 +982,44 @@ fn staging_path_classifier_reports_permission_errors_and_ignores_missing() {
         S::Symlink
     );
 }
+
+#[test]
+fn migration_ledger_accepts_cap_and_rejects_oversized() {
+    let scanned = test_item(
+        json!({"id":"s", "name":"Files", "type":"command", "command":"npx"}),
+        json!({"id":"default", "name":"default"}),
+    );
+    let scan = test_scan(vec![scanned.clone()]);
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("imports/canopy");
+    let cap = usize::try_from(MAX_WRAPPER_LEDGER_BYTES).unwrap();
+
+    let exact_wrapper = stage_wrapper(
+        &staging,
+        "canopy-mcp-exact",
+        scanned.id.as_str(),
+        &json!({"mcpServers":{"files":{"command":"npx"}}}),
+    );
+    let mut exact_bytes = serde_json::to_vec(&json!({
+        "version": 1,
+        "source": "canopy",
+        "items": [scanned.id.as_str()],
+    }))
+    .unwrap();
+    exact_bytes.resize(cap, b' ');
+    fs::write(exact_wrapper.join("import.json"), &exact_bytes).unwrap();
+
+    let over_wrapper = stage_wrapper(
+        &staging,
+        "canopy-mcp-over",
+        scanned.id.as_str(),
+        &json!({"mcpServers":{"files":{"command":"npx"}}}),
+    );
+    let mut over_bytes = exact_bytes;
+    over_bytes.push(b' ');
+    fs::write(over_wrapper.join("import.json"), &over_bytes).unwrap();
+
+    let found = super::super::mcp_migrations(&scan, &staging);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id.as_str(), "mcp_migration:canopy-mcp-exact");
+}
