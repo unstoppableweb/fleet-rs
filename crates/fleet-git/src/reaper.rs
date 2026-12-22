@@ -4,7 +4,9 @@
 //! directory (O(1)). The [`Reaper`] deletes what is there with bounded
 //! concurrency, and [`Reaper::sweep_existing`] resumes after a crash.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(windows))]
+use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(windows)]
@@ -13,8 +15,10 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -120,21 +124,35 @@ impl Reaper {
     /// once every handle is dropped.
     #[must_use]
     pub fn shared(trash_dir: impl Into<PathBuf>, concurrency: usize) -> Self {
-        static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> =
-            LazyLock::new(|| Mutex::new(HashMap::new()));
-        let trash_dir = trash_dir.into();
         #[cfg(windows)]
-        let key = crate::win_path::path_key_exact(&trash_dir);
-        #[cfg(not(windows))]
-        let key = crate::path_key(&trash_dir);
-        let mut registry = REGISTRY.lock();
-        registry.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(inner) = registry.get(&key).and_then(Weak::upgrade) {
-            return Self { inner };
+        {
+            static REGISTRY: LazyLock<Mutex<win_reaper::WinDirRegistry<Inner>>> =
+                LazyLock::new(|| Mutex::new(win_reaper::WinDirRegistry::new()));
+            let trash_dir = trash_dir.into();
+            let probe = win_reaper::probe_dir_identity(&trash_dir);
+            let mut registry = REGISTRY.lock();
+            if let Some(inner) = registry.get(&probe, false) {
+                return Self { inner };
+            }
+            let reaper = Self::new(trash_dir, concurrency);
+            registry.insert(probe, Arc::downgrade(&reaper.inner));
+            reaper
         }
-        let reaper = Self::new(trash_dir, concurrency);
-        registry.insert(key, Arc::downgrade(&reaper.inner));
-        reaper
+        #[cfg(not(windows))]
+        {
+            static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> =
+                LazyLock::new(|| Mutex::new(HashMap::new()));
+            let trash_dir = trash_dir.into();
+            let key = crate::path_key(&trash_dir);
+            let mut registry = REGISTRY.lock();
+            registry.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(inner) = registry.get(&key).and_then(Weak::upgrade) {
+                return Self { inner };
+            }
+            let reaper = Self::new(trash_dir, concurrency);
+            registry.insert(key, Arc::downgrade(&reaper.inner));
+            reaper
+        }
     }
 
     /// The directory this reaper owns.
@@ -522,13 +540,10 @@ fn pin_root(path: &Path) -> io::Result<std::fs::File> {
     fleet_core::win_fs::open_dir_walk_no_follow(&path.canonicalize()?)
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn shared_root(path: &Path) -> Arc<TrashRoot> {
     static ROOTS: LazyLock<Mutex<HashMap<PathBuf, Weak<TrashRoot>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    #[cfg(windows)]
-    let key = crate::win_path::path_key_exact(path);
-    #[cfg(unix)]
     let key = path.to_owned();
     let mut roots = ROOTS.lock();
     if let Some(root) = roots.get(&key).and_then(Weak::upgrade) {
@@ -537,6 +552,20 @@ fn shared_root(path: &Path) -> Arc<TrashRoot> {
     roots.retain(|_, weak| weak.strong_count() > 0);
     let root = Arc::new(TrashRoot::new());
     roots.insert(key, Arc::downgrade(&root));
+    root
+}
+
+#[cfg(windows)]
+fn shared_root(path: &Path) -> Arc<TrashRoot> {
+    static ROOTS: LazyLock<Mutex<win_reaper::WinDirRegistry<TrashRoot>>> =
+        LazyLock::new(|| Mutex::new(win_reaper::WinDirRegistry::new()));
+    let probe = win_reaper::probe_dir_identity(path);
+    let mut roots = ROOTS.lock();
+    if let Some(root) = roots.get(&probe, true) {
+        return root;
+    }
+    let root = Arc::new(TrashRoot::new());
+    roots.insert(probe, Arc::downgrade(&root));
     root
 }
 
@@ -834,13 +863,14 @@ mod win_reaper {
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
-    use std::path::{Component, Path};
+    use std::path::{Component, Path, PathBuf};
     use std::ptr::{self, null_mut};
+    use std::sync::{Arc, Weak};
 
     use fleet_core::win_fs::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL, SYNCHRONIZE, delete_handle, file_identity,
-        open_dir_walk_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
+        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL, SYNCHRONIZE, StableFileId, delete_handle,
+        file_identity, open_dir_walk_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
     };
 
     use super::{MAX_ENTRIES, MAX_OPEN_DIRS};
@@ -861,9 +891,171 @@ mod win_reaper {
     const FILE_STANDARD_INFO_CLASS: i32 = 1;
     const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 14;
     const FILE_FULL_DIRECTORY_RESTART_INFO_CLASS: i32 = 15;
+    const NT_FILE_FULL_DIRECTORY_INFORMATION: u32 = 2;
+    const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+    const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
+    const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
+    const STATUS_DELETE_PENDING: u32 = 0xC000_0056;
+    const STATUS_DIRECTORY_NOT_EMPTY: u32 = 0xC000_0101;
+    const ERROR_DIR_NOT_EMPTY: i32 = 145;
     const DIR_WALK_ACCESS: u32 =
         FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     const DIR_DELETE_ACCESS: u32 = DIR_WALK_ACCESS | DELETE;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct PendingDirKey {
+        ancestor: StableFileId,
+        case_sensitive: bool,
+        tail: Vec<Vec<u16>>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct DirIdentityProbe {
+        lexical_exact: PathBuf,
+        lexical_ci: PathBuf,
+        exact_id: Option<StableFileId>,
+        pending: Option<PendingDirKey>,
+    }
+
+    struct WinDirEntry<T> {
+        lexical_exact: PathBuf,
+        lexical_ci: PathBuf,
+        exact_id: Option<StableFileId>,
+        pending: Option<PendingDirKey>,
+        value: Weak<T>,
+    }
+
+    pub(super) struct WinDirRegistry<T> {
+        entries: Vec<WinDirEntry<T>>,
+    }
+
+    impl<T> WinDirRegistry<T> {
+        pub(super) const fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+
+        pub(super) fn get(
+            &mut self,
+            probe: &DirIdentityProbe,
+            prefer_lexical_exact: bool,
+        ) -> Option<Arc<T>> {
+            self.entries.retain(|e| e.value.strong_count() > 0);
+            if prefer_lexical_exact
+                && let Some(entry) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.lexical_exact == probe.lexical_exact)
+                && let Some(val) = entry.value.upgrade()
+            {
+                return Some(val);
+            }
+            if let Some(id) = probe.exact_id {
+                if let Some(entry) = self.entries.iter().find(|e| e.exact_id == Some(id))
+                    && let Some(val) = entry.value.upgrade()
+                {
+                    return Some(val);
+                }
+                if let Some(pending) = &probe.pending
+                    && let Some(entry) = self
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.exact_id.is_none() && e.pending.as_ref() == Some(pending))
+                    && let Some(val) = entry.value.upgrade()
+                {
+                    entry.exact_id = Some(id);
+                    return Some(val);
+                }
+                return None;
+            }
+            if let Some(pending) = &probe.pending {
+                if let Some(entry) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.exact_id.is_none() && e.pending.as_ref() == Some(pending))
+                    && let Some(val) = entry.value.upgrade()
+                {
+                    return Some(val);
+                }
+                return None;
+            }
+            self.entries
+                .iter()
+                .find(|e| {
+                    e.exact_id.is_none() && e.pending.is_none() && e.lexical_ci == probe.lexical_ci
+                })
+                .and_then(|e| e.value.upgrade())
+        }
+
+        pub(super) fn insert(&mut self, probe: DirIdentityProbe, value: Weak<T>) {
+            self.entries.push(WinDirEntry {
+                lexical_exact: probe.lexical_exact,
+                lexical_ci: probe.lexical_ci,
+                exact_id: probe.exact_id,
+                pending: probe.pending,
+                value,
+            });
+        }
+    }
+
+    fn open_dir_read_attrs(path: &Path) -> io::Result<File> {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn probe_pending_key(path: &Path) -> Option<PendingDirKey> {
+        let abs = std::path::absolute(path).ok()?;
+        let mut tail_raw = Vec::new();
+        let mut cur = abs.as_path();
+        while let Some(name) = cur.file_name() {
+            tail_raw.push(name.to_os_string());
+            let parent = cur.parent()?;
+            if !parent.as_os_str().is_empty()
+                && let Ok(anc_file) = open_dir_read_attrs(parent)
+                && let Ok(anc_id) = file_identity(&anc_file).and_then(|id| id.stable_id())
+            {
+                let case_sensitive =
+                    crate::win_path::dir_is_case_sensitive(&anc_file).unwrap_or(false);
+                tail_raw.reverse();
+                let tail = tail_raw
+                    .into_iter()
+                    .map(|part| {
+                        if case_sensitive {
+                            part.encode_wide().collect()
+                        } else {
+                            crate::win_path::fold_ordinal_wide(&part)
+                        }
+                    })
+                    .collect();
+                return Some(PendingDirKey {
+                    ancestor: anc_id,
+                    case_sensitive,
+                    tail,
+                });
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    pub(super) fn probe_dir_identity(path: &Path) -> DirIdentityProbe {
+        let exact_id = open_dir_read_attrs(path)
+            .and_then(|f| file_identity(&f))
+            .and_then(|id| id.stable_id())
+            .ok();
+        let pending = probe_pending_key(path);
+        DirIdentityProbe {
+            lexical_exact: crate::win_path::path_key_exact(path),
+            lexical_ci: crate::path_key(path),
+            exact_id,
+            pending,
+        }
+    }
 
     #[repr(C)]
     struct UnicodeString {
@@ -941,6 +1133,19 @@ mod win_reaper {
             ea: H,
             el: u32,
         ) -> i32;
+        fn NtQueryDirectoryFile(
+            file_handle: H,
+            event: H,
+            apc_routine: H,
+            apc_context: H,
+            io_status_block: *mut Iosb,
+            file_information: H,
+            length: u32,
+            file_information_class: u32,
+            return_single_entry: u8,
+            file_name: H,
+            restart_scan: u8,
+        ) -> i32;
         fn RtlNtStatusToDosError(status: i32) -> u32;
     }
 
@@ -951,6 +1156,7 @@ mod win_reaper {
             0xC000_0022 => io::Error::from_raw_os_error(5),
             0xC000_0043 => io::Error::from_raw_os_error(32),
             0xC000_0054 | 0xC000_0055 => io::Error::from_raw_os_error(33),
+            STATUS_DELETE_PENDING => io::Error::from_raw_os_error(status),
             0xC000_0103 => io::Error::from(io::ErrorKind::NotADirectory),
             0xC000_00BA => io::Error::from(io::ErrorKind::IsADirectory),
             0xC000_0033 | 0xC000_000D => io::Error::from(io::ErrorKind::InvalidInput),
@@ -964,6 +1170,16 @@ mod win_reaper {
                 }
             }
         }
+    }
+
+    fn is_delete_pending(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(STATUS_DELETE_PENDING.cast_signed())
+    }
+
+    fn is_dir_not_empty(err: &io::Error) -> bool {
+        err.kind() == io::ErrorKind::DirectoryNotEmpty
+            || err.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY)
+            || err.raw_os_error() == Some(STATUS_DIRECTORY_NOT_EMPTY.cast_signed())
     }
 
     pub(super) fn direct_child_name(path: &Path) -> Option<OsString> {
@@ -1222,10 +1438,111 @@ mod win_reaper {
         }
     }
 
+    fn read_dir_single(dir: &File, started: &mut bool) -> io::Result<Option<(OsString, u32)>> {
+        let head = offset_of!(FileFullDirInfo, file_name);
+        let entry_min = size_of::<FileFullDirInfo>();
+        let mut buf = vec![0u64; 128];
+        loop {
+            let restart = !*started;
+            let bytes = buf.len() * size_of::<u64>();
+            let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+            let mut iosb: Iosb = [0; 2];
+            // SAFETY: `dir` owns a valid directory handle; `buf` is 8-byte aligned for `cap` bytes.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    dir.as_raw_handle(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &raw mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    cap,
+                    NT_FILE_FULL_DIRECTORY_INFORMATION,
+                    1,
+                    null_mut(),
+                    u8::from(restart),
+                )
+            };
+            let code = status.cast_unsigned();
+            if matches!(code, STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE) {
+                *started = true;
+                return Ok(None);
+            }
+            if matches!(code, STATUS_BUFFER_OVERFLOW | STATUS_INFO_LENGTH_MISMATCH)
+                && buf.len() < 65_536
+            {
+                buf.resize(buf.len().saturating_mul(2), 0);
+                continue;
+            }
+            if status < 0 {
+                return Err(ntstatus_to_io_error(status));
+            }
+            *started = true;
+            if entry_min > bytes {
+                return Err(io::Error::other("invalid directory entry size"));
+            }
+            // SAFETY: `buf` is 8-byte aligned and holds at least `size_of::<FileFullDirInfo>()` bytes.
+            let (attrs, nlen) = unsafe {
+                let e = &*buf.as_ptr().cast::<FileFullDirInfo>();
+                (
+                    e.file_attributes,
+                    usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
+                )
+            };
+            if nlen == 0 || ((nlen | head) & 1) != 0 || head.saturating_add(nlen) > bytes {
+                return Err(io::Error::other("invalid directory entry name"));
+            }
+            // SAFETY: `head` is 2-byte aligned and `head + nlen <= bytes`.
+            let wide = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(head / 2), nlen / 2)
+            };
+            if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
+                return Ok(Some((OsString::from_wide(wide), attrs)));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_legacy_delete_pending(file: &File) -> io::Result<()> {
+        let flag = 1u8;
+        // SAFETY: `file` owns a valid handle with `DELETE`; class `4` is `FILE_DISPOSITION_INFO` (1 byte).
+        let ok = unsafe {
+            SetFileInformationByHandle(file.as_raw_handle(), 4, (&raw const flag).cast(), 1)
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn unlink_dir_handle(dir: &File, retry_not_empty: bool) -> io::Result<()> {
+        let attempts = if retry_not_empty { 10 } else { 1 };
+        for attempt in 0..attempts {
+            match unlink_handle(dir) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt + 1 < attempts && is_dir_not_empty(&e) => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("directory unlink retries exhausted"))
+    }
+
     struct DirFrame {
         dir: File,
         started: bool,
+        saw_delete_pending: bool,
         pending: VecDeque<(OsString, u32)>,
+    }
+
+    fn pending_budget() -> usize {
+        #[cfg(test)]
+        if let Some(budget) = super::tests::PENDING_BUDGET.get() {
+            return budget;
+        }
+        MAX_ENTRIES
     }
 
     fn next_frame_entry(
@@ -1237,7 +1554,7 @@ mod win_reaper {
             let restart = !frame.started;
             frame.started = true;
             let batch = read_dir_batch(&frame.dir, restart)?;
-            if total_pending.saturating_add(batch.len()) > MAX_ENTRIES {
+            if total_pending.saturating_add(batch.len()) > pending_budget() {
                 return Err(io::Error::other(limit_err));
             }
             *total_pending += batch.len();
@@ -1248,6 +1565,20 @@ mod win_reaper {
             *total_pending = total_pending.saturating_sub(1);
         }
         Ok(item)
+    }
+
+    fn descend_into_dir(stack: &mut Vec<DirFrame>, total_pending: &mut usize, child: File) {
+        if let Some(parent) = stack.last_mut() {
+            *total_pending = total_pending.saturating_sub(parent.pending.len());
+            parent.pending.clear();
+            parent.started = false;
+        }
+        stack.push(DirFrame {
+            dir: child,
+            started: false,
+            saw_delete_pending: false,
+            pending: VecDeque::new(),
+        });
     }
 
     pub(super) fn delete_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
@@ -1262,8 +1593,11 @@ mod win_reaper {
             result => result?,
         };
         let id = file_identity(&entry)?;
-        if id.is_reparse_point() || !id.is_dir() {
+        if id.is_reparse_point() {
             return unlink_handle(&entry);
+        }
+        if !id.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
         let root_dir = reopen_dir_handle_no_follow(&entry, DIR_DELETE_ACCESS, SHARE_ALL)?;
         drop(entry);
@@ -1274,6 +1608,7 @@ mod win_reaper {
         let mut stack = vec![DirFrame {
             dir: root_dir,
             started: false,
+            saw_delete_pending: false,
             pending: VecDeque::new(),
         }];
         let mut total_pending = 0usize;
@@ -1287,17 +1622,25 @@ mod win_reaper {
             )?;
             let Some((child_name, attrs)) = next else {
                 if let Some(frame) = stack.pop() {
-                    #[cfg(test)]
-                    if super::tests::REMOVE_FIRST.take() {
-                        unlink_handle(&frame.dir)?;
-                    }
-                    unlink_handle(&frame.dir)?;
+                    unlink_dir_handle(&frame.dir, frame.saw_delete_pending)?;
                 }
                 continue;
             };
             let is_dir_hint = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
                 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
             if !is_dir_hint {
+                #[cfg(test)]
+                if super::tests::REMOVE_FIRST.take()
+                    && let Ok(vanished) = nt_open_child(
+                        &stack[depth - 1].dir,
+                        &child_name,
+                        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        SHARE_ALL,
+                        true,
+                    )
+                {
+                    let _ = unlink_handle(&vanished);
+                }
                 let child = match nt_open_child(
                     &stack[depth - 1].dir,
                     &child_name,
@@ -1306,6 +1649,10 @@ mod win_reaper {
                     true,
                 ) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if is_delete_pending(&e) => {
+                        stack[depth - 1].saw_delete_pending = true;
+                        continue;
+                    }
                     result => result?,
                 };
                 let cid = file_identity(&child)?;
@@ -1318,11 +1665,7 @@ mod win_reaper {
                 }
                 let sub = reopen_dir_handle_no_follow(&child, DIR_DELETE_ACCESS, SHARE_ALL)?;
                 drop(child);
-                stack.push(DirFrame {
-                    dir: sub,
-                    started: false,
-                    pending: VecDeque::new(),
-                });
+                descend_into_dir(&mut stack, &mut total_pending, sub);
                 continue;
             }
             if depth >= limit {
@@ -1334,6 +1677,10 @@ mod win_reaper {
                     true,
                 ) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if is_delete_pending(&e) => {
+                        stack[depth - 1].saw_delete_pending = true;
+                        continue;
+                    }
                     result => result?,
                 };
                 let cid = file_identity(&child)?;
@@ -1351,17 +1698,17 @@ mod win_reaper {
                 true,
             ) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if is_delete_pending(&e) => {
+                    stack[depth - 1].saw_delete_pending = true;
+                    continue;
+                }
                 result => result?,
             };
             let cid = file_identity(&child)?;
             if cid.is_reparse_point() || !cid.is_dir() {
                 unlink_handle(&child)?;
             } else {
-                stack.push(DirFrame {
-                    dir: child,
-                    started: false,
-                    pending: VecDeque::new(),
-                });
+                descend_into_dir(&mut stack, &mut total_pending, child);
             }
         }
         Ok(())
@@ -1375,7 +1722,10 @@ mod win_reaper {
             SHARE_ALL,
             case_sensitive,
         )
-        .or_else(|_| {
+        .or_else(|e| {
+            if is_delete_pending(&e) {
+                return Err(e);
+            }
             nt_open_child(
                 parent,
                 name,
@@ -1417,6 +1767,11 @@ mod win_reaper {
         }
     }
 
+    struct RepairFrame {
+        dir: File,
+        started: bool,
+    }
+
     pub(super) fn repair_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
         #[cfg(test)]
         if super::tests::FAIL_REPAIR.take() {
@@ -1437,9 +1792,7 @@ mod win_reaper {
             return Ok(());
         }
         if !id.is_dir() {
-            drop(entry);
-            repair_readonly_file(parent, name, case_sensitive);
-            return Ok(());
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
         clear_dir_readonly(&entry, id.attributes);
         let root_dir = reopen_dir_handle_no_follow(&entry, DIR_WALK_ACCESS, SHARE_ALL)?;
@@ -1448,21 +1801,15 @@ mod win_reaper {
         let limit = MAX_OPEN_DIRS;
         #[cfg(test)]
         let limit = if name == "at-limit" { 1 } else { limit };
-        let mut stack = vec![DirFrame {
+        let mut stack = vec![RepairFrame {
             dir: root_dir,
             started: false,
-            pending: VecDeque::new(),
         }];
-        let mut total_pending = 0usize;
 
         while !stack.is_empty() {
             let depth = stack.len();
-            let next = next_frame_entry(
-                &mut stack[depth - 1],
-                &mut total_pending,
-                "directory repair stack full",
-            )?;
-            let Some((child_name, attrs)) = next else {
+            let frame = &mut stack[depth - 1];
+            let Some((child_name, attrs)) = read_dir_single(&frame.dir, &mut frame.started)? else {
                 stack.pop();
                 continue;
             };
@@ -1501,10 +1848,9 @@ mod win_reaper {
                     continue;
                 }
                 clear_dir_readonly(&child, cid.attributes);
-                stack.push(DirFrame {
+                stack.push(RepairFrame {
                     dir: child,
                     started: false,
-                    pending: VecDeque::new(),
                 });
             } else {
                 // Directory listings cache attributes per link; inspect live attributes on the opened handle.
@@ -1530,10 +1876,11 @@ mod win_reaper {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e)
                     if attempt < 9
-                        && matches!(
+                        && (matches!(
                             e.raw_os_error(),
                             Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ) =>
+                        ) || is_delete_pending(&e)
+                            || is_dir_not_empty(&e)) =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
@@ -1643,6 +1990,7 @@ mod tests {
     #[cfg(windows)]
     thread_local! {
         static WIN_SWAP: std::cell::Cell<Option<WinSwap>> = const { std::cell::Cell::new(None) };
+        pub(super) static PENDING_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
     #[cfg(windows)]
@@ -1734,6 +2082,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let entry = tmp.path().join("entry");
         build_tree(&entry);
+        std::fs::write(entry.join("h"), b"z").unwrap();
         REMOVE_FIRST.set(true);
         remove_dir_all_repairing(&entry).unwrap();
         assert!(!REMOVE_FIRST.take());
@@ -2156,6 +2505,154 @@ mod tests {
         assert!(repair_err.to_string().contains("depth exceeded"));
         let delete_err = remove_dir_all_repairing(&deep_entry).unwrap_err();
         assert!(delete_err.to_string().contains("depth exceeded"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_large_nested_tree_deletes_within_pending_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("nested-budget");
+        let mut cur = entry.clone();
+        for level in 0..5 {
+            std::fs::create_dir_all(&cur).unwrap();
+            for idx in 0..9 {
+                std::fs::write(cur.join(format!("f-{level}-{idx}.txt")), b"x").unwrap();
+            }
+            cur = cur.join(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.txt"), b"y").unwrap();
+
+        PENDING_BUDGET.set(Some(25));
+        let repair_res = make_tree_writable(&entry);
+        let delete_res = remove_dir_all_repairing(&entry);
+        PENDING_BUDGET.set(None);
+        repair_res.unwrap();
+        delete_res.unwrap();
+        assert!(!entry.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_delete_pending_child_allows_sibling_removal_and_retries_parent() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("pending-child");
+        std::fs::create_dir(&entry).unwrap();
+        let pending_file = entry.join("00_pending.txt");
+        let sibling_a = entry.join("99_sibling_a.txt");
+        std::fs::write(&pending_file, b"hold").unwrap();
+        std::fs::write(&sibling_a, b"remove").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .access_mode(fleet_core::win_fs::DELETE | fleet_core::win_fs::FILE_READ_ATTRIBUTES)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .open(&pending_file)
+            .unwrap();
+        win_reaper::mark_legacy_delete_pending(&held).unwrap();
+
+        let parent = pin_root(tmp.path()).unwrap();
+        let first_err =
+            win_reaper::delete_at(&parent, std::ffi::OsStr::new("pending-child"), false)
+                .unwrap_err();
+        assert_eq!(first_err.kind(), io::ErrorKind::DirectoryNotEmpty);
+        assert!(
+            !sibling_a.exists(),
+            "later sibling must be removed while earlier child is delete-pending"
+        );
+
+        let sibling_b = entry.join("99_sibling_b.txt");
+        std::fs::write(&sibling_b, b"remove-b").unwrap();
+        let watch_b = sibling_b.clone();
+        let releaser = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while watch_b.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            drop(held);
+        });
+
+        win_reaper::delete_at(&parent, std::ffi::OsStr::new("pending-child"), false).unwrap();
+        releaser.join().unwrap();
+        assert!(!entry.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shared_reaper_reconciles_case_aliases_and_separates_case_sensitive_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let norm_parent = tmp.path().join("NormBase");
+        std::fs::create_dir(&norm_parent).unwrap();
+        let upper_spell = norm_parent.join("SharedTrash");
+        let lower_spell = tmp.path().join("normbase").join("sharedtrash");
+
+        let before_a = Reaper::shared(&upper_spell, 2);
+        let before_b = Reaper::shared(&lower_spell, 2);
+        assert!(
+            Arc::ptr_eq(&before_a.inner, &before_b.inner),
+            "missing case-variant paths under a case-insensitive dir must share one reaper"
+        );
+
+        std::fs::create_dir(&upper_spell).unwrap();
+        let after_create = Reaper::shared(&lower_spell, 2);
+        assert!(
+            Arc::ptr_eq(&before_a.inner, &after_create.inner),
+            "creating the directory must keep the shared reaper reconciled"
+        );
+        drop((before_a, before_b, after_create));
+
+        let existing_a = Reaper::shared(&upper_spell, 2);
+        let existing_b = Reaper::shared(&lower_spell, 2);
+        assert!(
+            Arc::ptr_eq(&existing_a.inner, &existing_b.inner),
+            "existing case-variant spellings must share one reaper"
+        );
+        drop((existing_a, existing_b));
+
+        let cs_parent = tmp.path().join("cs_shared");
+        std::fs::create_dir(&cs_parent).unwrap();
+        if crate::win_test_util::set_dir_case_sensitive(&cs_parent).is_err() {
+            return;
+        }
+        let cs_lower = cs_parent.join("trash");
+        let cs_upper = cs_parent.join("TRASH");
+        let cs_miss_a = Reaper::shared(&cs_lower, 2);
+        let cs_miss_b = Reaper::shared(&cs_upper, 2);
+        assert!(
+            !Arc::ptr_eq(&cs_miss_a.inner, &cs_miss_b.inner),
+            "missing case-only siblings under a case-sensitive dir must stay separate"
+        );
+        drop((cs_miss_a, cs_miss_b));
+
+        std::fs::create_dir(&cs_lower).unwrap();
+        std::fs::create_dir(&cs_upper).unwrap();
+        let cs_live_a = Reaper::shared(&cs_lower, 2);
+        let cs_live_b = Reaper::shared(&cs_upper, 2);
+        assert!(
+            !Arc::ptr_eq(&cs_live_a.inner, &cs_live_b.inner),
+            "existing case-only siblings under a case-sensitive dir must stay separate"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_standalone_cleanup_rejects_regular_file_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mirror-file");
+        std::fs::write(&file, b"keep-me").unwrap();
+        let mut perm = std::fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&file, perm).unwrap();
+
+        let repair_err = make_tree_writable(&file).unwrap_err();
+        assert_eq!(repair_err.kind(), io::ErrorKind::NotADirectory);
+        assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+
+        let delete_err = remove_dir_all_repairing(&file).unwrap_err();
+        assert_eq!(delete_err.kind(), io::ErrorKind::NotADirectory);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep-me");
+        assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
     }
 
     #[cfg(windows)]

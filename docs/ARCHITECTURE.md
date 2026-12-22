@@ -5105,21 +5105,28 @@ updates instead:
   (`0o700`) on open directories. For unreadable directories Linux uses
   a pinned handle and macOS uses a no-follow name relative to the parent.
   On Windows, a blocking thread opens the configured trash directory once
-  (recording whether per-directory case sensitivity is enabled). Moves, scans,
-  repair and deletion work through that pinned handle rather than re-resolving
-  paths, and enqueue checks parent handle identity before accepting a
-  case-variant alias. Moves refuse a handle with zero links or a pending
-  delete, rename via `FileRenameInformationEx` into the pinned handle, and
-  retry transient sharing or access errors (`32`/`5`). Standalone cleanup pins
-  the parent directory. Deletion and repair traverse relative to open
-  directory handles with `FILE_OPEN_REPARSE_POINT` (at most 128 open
-  directories and 4,096 pending entries), never follow symlinks or junctions,
-  unlink regular files and reparse points through verified handles via
-  `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
-  IGNORE_READONLY_ATTRIBUTE`, with `FileDispositionInfo` fallback) so
-  surviving hard links stay read-only, clear `readonly` by handle
-  (`FileBasicInfo`) on single-link files and directories during repair, and
-  retry transient sharing or lock violations (`32`/`33`). Sessions hold a **lease** on
+  (recording whether per-directory case sensitivity is enabled), and shared
+  reaper lookups reconcile case-variant aliases by directory identity while
+  keeping case-only siblings on case-sensitive directories separate. Moves,
+  scans, repair and deletion work through that pinned handle rather than
+  re-resolving paths, and enqueue checks parent handle identity before
+  accepting a case-variant alias. Moves refuse a handle with zero links or a
+  pending delete, rename via `FileRenameInformationEx` into the pinned handle,
+  and retry transient sharing or access errors (`32`/`5`). Standalone cleanup
+  pins the parent directory and rejects a regular-file root (`NotADirectory`).
+  Deletion and repair traverse relative to open directory handles with
+  `FILE_OPEN_REPARSE_POINT` (at most 128 open directories, releasing suspended
+  sibling batches on descent during deletion and streaming single entries
+  during repair so large trees make monotonic progress within the 4,096-entry
+  pending budget), never follow symlinks or junctions, skip
+  `STATUS_DELETE_PENDING` children so later siblings are removed before
+  bounded `DirectoryNotEmpty` retries on the parent, unlink regular files and
+  reparse points through verified handles via `FileDispositionInfoEx`
+  (`DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`, with
+  `FileDispositionInfo` fallback) so surviving hard links stay read-only,
+  clear `readonly` by handle (`FileBasicInfo`) on single-link files and
+  directories during repair, and retry transient sharing or lock violations
+  (`32`/`33`). Sessions hold a **lease** on
   their worktree
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
