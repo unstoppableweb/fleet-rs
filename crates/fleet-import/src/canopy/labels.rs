@@ -126,25 +126,84 @@ fn handle_leaf_matches(handle: &File, expected: &std::ffi::OsStr) -> bool {
 }
 
 #[cfg(windows)]
-fn workspaces_root_paths(root: &Path, ws_handle: &File) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(2);
-    let ws = root.join("workspaces");
-    if let Ok(abs) = super::files::local_drive_abs(&ws) {
-        paths.push(abs);
+struct ParsedLocalPath {
+    drive: u8,
+    parts: Vec<std::ffi::OsString>,
+}
+
+#[cfg(windows)]
+impl ParsedLocalPath {
+    fn parse(path: &Path) -> Option<Self> {
+        let abs = super::files::local_drive_abs(path).ok()?;
+        let (drive, parts) = fleet_core::win_fs::parse_local_drive_path(&abs).ok()?;
+        Some(Self { drive, parts })
     }
-    if let Ok(final_path) = fleet_core::win_fs::handle_final_path(ws_handle) {
-        paths.push(final_path);
+
+    fn strip_prefix_ci<'a>(&'a self, base: &Self) -> Option<&'a [std::ffi::OsString]> {
+        if !self.drive.eq_ignore_ascii_case(&base.drive) || self.parts.len() < base.parts.len() {
+            return None;
+        }
+        let matches = self
+            .parts
+            .iter()
+            .zip(&base.parts)
+            .all(|(a, b)| fleet_core::win_fs::path_eq_ci(Path::new(a), Path::new(b)));
+        matches.then_some(&self.parts[base.parts.len()..])
     }
-    paths
+
+    fn to_path_buf(&self) -> PathBuf {
+        let mut out = PathBuf::from(format!("{}:\\", char::from(self.drive)));
+        for part in &self.parts {
+            out.push(part);
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+struct WorkspaceRoots {
+    bases: Vec<ParsedLocalPath>,
+    fallback: PathBuf,
+}
+
+#[cfg(windows)]
+impl WorkspaceRoots {
+    fn from_handle(root: &Path, ws_handle: &File) -> Self {
+        let ws = root.join("workspaces");
+        let mut bases = Vec::with_capacity(2);
+        let mut fallback = ws.clone();
+        if let Some(parsed) = ParsedLocalPath::parse(&ws) {
+            fallback = parsed.to_path_buf();
+            bases.push(parsed);
+        }
+        if let Ok(final_path) = fleet_core::win_fs::handle_final_path(ws_handle) {
+            if let Some(parsed) = ParsedLocalPath::parse(&final_path) {
+                bases.push(parsed);
+            }
+            fallback = final_path;
+        }
+        Self { bases, fallback }
+    }
 }
 
 #[cfg(windows)]
 fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels {
+    read_from_workspaces_handle_with(root, ws_handle, |drive| {
+        fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
+    })
+}
+
+#[cfg(windows)]
+fn read_from_workspaces_handle_with(
+    root: &Path,
+    ws_handle: &File,
+    drive_available: impl Fn(u8) -> bool,
+) -> WorktreeLabels {
     let Some(index): Option<WorkspaceIndex> = read_versioned_child(ws_handle, "index.json", &[1])
     else {
         return WorktreeLabels::default();
     };
-    let ws_paths = workspaces_root_paths(root, ws_handle);
+    let ws_roots = WorkspaceRoots::from_handle(root, ws_handle);
     let mut out = WorktreeLabels::default();
     for entry in &index.workspaces {
         if !matches!(
@@ -157,12 +216,13 @@ fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels 
         let Ok(entry_handle) = super::files::open_child_dir_no_follow(ws_handle, &entry.id) else {
             continue;
         };
-        read_workspace_entry_from_handle(
+        read_workspace_entry_from_handle_with(
             root,
             ws_handle,
-            &ws_paths,
+            &ws_roots,
             entry,
             &entry_handle,
+            &drive_available,
             &mut out,
         );
     }
@@ -170,12 +230,13 @@ fn read_from_workspaces_handle(root: &Path, ws_handle: &File) -> WorktreeLabels 
 }
 
 #[cfg(windows)]
-fn read_workspace_entry_from_handle(
+fn read_workspace_entry_from_handle_with(
     root: &Path,
     ws_handle: &File,
-    ws_paths: &[PathBuf],
+    ws_roots: &WorkspaceRoots,
     entry: &super::model::IndexEntry,
     entry_handle: &File,
+    drive_available: &impl Fn(u8) -> bool,
     out: &mut WorktreeLabels,
 ) {
     if !handle_leaf_matches(entry_handle, entry.id.as_ref()) {
@@ -209,7 +270,9 @@ fn read_workspace_entry_from_handle(
             .map(Path::new)
             .filter(|p| crate::is_valid_local_root(p))
         {
-            if let Some(key) = recorded_checkout_key_windows(ws_handle, ws_paths, checkout) {
+            if let Some(key) =
+                recorded_checkout_key_windows(ws_handle, ws_roots, checkout, drive_available)
+            {
                 out.insert(key, label.clone());
             }
         }
@@ -219,39 +282,41 @@ fn read_workspace_entry_from_handle(
 #[cfg(windows)]
 fn recorded_checkout_key_windows(
     ws_handle: &File,
-    ws_paths: &[PathBuf],
+    ws_roots: &WorkspaceRoots,
     checkout: &Path,
+    drive_available: &impl Fn(u8) -> bool,
 ) -> Option<PathBuf> {
-    let abs = super::files::local_drive_abs(checkout).ok()?;
-    if let Some(rel) = ws_paths
-        .iter()
-        .find_map(|base| fleet_core::win_fs::strip_prefix_ci(&abs, base))
-    {
-        let fallback = ws_paths.last().map_or(abs.as_path(), PathBuf::as_path);
-        return resolve_under_handle_windows(ws_handle, fallback, &rel);
+    if ws_roots.bases.is_empty() {
+        return None;
     }
-    checkout_key_windows(abs)
+    let parsed = ParsedLocalPath::parse(checkout)?;
+    if let Some(rel) = ws_roots
+        .bases
+        .iter()
+        .find_map(|base| parsed.strip_prefix_ci(base))
+    {
+        return resolve_under_handle_windows(ws_handle, &ws_roots.fallback, rel);
+    }
+    if !drive_available(parsed.drive) {
+        return None;
+    }
+    checkout_key_windows(parsed.to_path_buf())
 }
 
 #[cfg(windows)]
 fn resolve_under_handle_windows(
     base_handle: &File,
     base_fallback: &Path,
-    rel: &Path,
+    rel: &[std::ffi::OsString],
 ) -> Option<PathBuf> {
-    use std::path::Component;
-
     use fleet_core::win_fs::{
         ChildDisposition, ChildKind, DIR_READ_ACCESS, SHARE_ALL, ensure_handle_on_local_disk,
         handle_final_path, open_child_no_follow,
     };
 
     let mut current: Option<File> = None;
-    let mut iter = rel.components();
-    while let Some(comp) = iter.next() {
-        let Component::Normal(segment) = comp else {
-            return None;
-        };
+    let mut iter = rel.iter();
+    while let Some(segment) = iter.next() {
         let parent = current.as_ref().unwrap_or(base_handle);
         match open_child_no_follow(
             parent,
@@ -273,10 +338,7 @@ fn resolve_under_handle_windows(
                     handle_final_path(parent).unwrap_or_else(|_| base_fallback.to_path_buf());
                 missing.push(segment);
                 for rest in iter {
-                    let Component::Normal(part) = rest else {
-                        return None;
-                    };
-                    missing.push(part);
+                    missing.push(rest);
                 }
                 return Some(missing);
             }
@@ -284,7 +346,13 @@ fn resolve_under_handle_windows(
         }
     }
     let reached = current.as_ref().unwrap_or(base_handle);
-    Some(handle_final_path(reached).unwrap_or_else(|_| base_fallback.join(rel)))
+    Some(handle_final_path(reached).unwrap_or_else(|_| {
+        let mut fallback = base_fallback.to_path_buf();
+        for segment in rel {
+            fallback.push(segment);
+        }
+        fallback
+    }))
 }
 
 #[cfg(windows)]
@@ -511,6 +579,16 @@ fn hash_child_file(dir: &File, key: &Path, name: &str, hasher: &mut DefaultHashe
 
 #[cfg(windows)]
 fn stamp_from_workspaces_handle(workspaces: &Path, ws_handle: &File) -> Option<u64> {
+    let drives_stamp = fleet_core::win_fs::local_drives_stamp()?;
+    stamp_from_workspaces_handle_with(workspaces, ws_handle, drives_stamp)
+}
+
+#[cfg(windows)]
+fn stamp_from_workspaces_handle_with(
+    workspaces: &Path,
+    ws_handle: &File,
+    drives_stamp: u64,
+) -> Option<u64> {
     use fleet_core::win_fs::{
         ChildDisposition, ChildKind, DIR_READ_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, SHARE_ALL, ensure_handle_on_local_disk, open_child_no_follow,
@@ -536,6 +614,7 @@ fn stamp_from_workspaces_handle(workspaces: &Path, ws_handle: &File) -> Option<u
     names.sort();
 
     let mut hasher = DefaultHasher::new();
+    drives_stamp.hash(&mut hasher);
     hash_child_file(
         ws_handle,
         &workspaces.join("index.json"),
@@ -729,20 +808,22 @@ mod tests {
         let entry_h = super::super::files::open_child_dir_no_follow(&ws_h, "alpha").unwrap();
         let other = ws.join("other");
         fs::rename(&alpha, &other).unwrap();
-        let ws_paths = workspaces_root_paths(&root, &ws_h);
+        let ws_roots = WorkspaceRoots::from_handle(&root, &ws_h);
 
+        let allow_local = |drive: u8| fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok();
         let mismatch_entry = super::super::model::IndexEntry {
             id: "alpha".to_owned(),
             name: "alpha".to_owned(),
             kind: WorkspaceKind::SingleRepo,
         };
         let mut skipped = WorktreeLabels::default();
-        read_workspace_entry_from_handle(
+        read_workspace_entry_from_handle_with(
             &root,
             &ws_h,
-            &ws_paths,
+            &ws_roots,
             &mismatch_entry,
             &entry_h,
+            &allow_local,
             &mut skipped,
         );
         assert!(skipped.is_empty());
@@ -753,12 +834,13 @@ mod tests {
             kind: WorkspaceKind::SingleRepo,
         };
         let mut loaded = WorktreeLabels::default();
-        read_workspace_entry_from_handle(
+        read_workspace_entry_from_handle_with(
             &root,
             &ws_h,
-            &ws_paths,
+            &ws_roots,
             &matched_entry,
             &entry_h,
+            &allow_local,
             &mut loaded,
         );
         assert_eq!(
@@ -837,5 +919,176 @@ mod tests {
         .unwrap();
         create_junction(&alpha_junc_wt.join("worktrees"), &ext_wt_root).unwrap();
         assert!(read(&root_junc_wt).is_empty());
+    }
+
+    #[test]
+    fn recorded_checkouts_with_repeated_and_mixed_separators_stay_bound_to_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let ws = root.join("workspaces");
+        let alpha = ws.join("alpha");
+        let cases = [
+            "recorded-verbatim-dup",
+            "recorded-verbatim-root-dup",
+            "recorded-nonverbatim-dup",
+            "recorded-mixed-slash",
+        ];
+        for name in cases {
+            fs::create_dir_all(alpha.join(name)).unwrap();
+        }
+
+        let root_abs = super::super::files::local_drive_abs(&root).unwrap();
+        let root_str = fleet_core::win_fs::strip_verbatim(&root_abs.to_string_lossy());
+        let (drive_colon, root_tail) = root_str.split_once('\\').unwrap();
+        let spellings = [
+            format!(r"\\?\{root_str}\\workspaces\alpha\recorded-verbatim-dup"),
+            format!(r"\\?\{drive_colon}\\{root_tail}\workspaces\alpha\recorded-verbatim-root-dup"),
+            format!(r"{root_str}\\workspaces\\alpha\\recorded-nonverbatim-dup"),
+            format!(
+                "{}/workspaces//alpha\\recorded-mixed-slash/",
+                root_str.replace('\\', "/").to_ascii_lowercase()
+            ),
+        ];
+        let checkouts_json: Vec<String> = spellings
+            .iter()
+            .map(|s| {
+                format!(
+                    r#"{{"checkoutPath":{}}}"#,
+                    serde_json::to_string(s).unwrap()
+                )
+            })
+            .collect();
+        fs::write(
+            ws.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            alpha.join("worktrees.json"),
+            format!(
+                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"Original Label","creation":{{"checkouts":[{}]}}}}]}}"#,
+                checkouts_json.join(",")
+            ),
+        )
+        .unwrap();
+
+        let root_h = super::super::files::open_dir_no_follow(&root).unwrap();
+        let ws_h = super::super::files::open_child_dir_no_follow(&root_h, "workspaces").unwrap();
+        let moved = root.join("workspaces-moved");
+        fs::rename(&ws, &moved).unwrap();
+
+        for name in cases {
+            fs::create_dir_all(ws.join("alpha").join(name)).unwrap();
+        }
+
+        let bound_labels = read_from_workspaces_handle(&root, &ws_h);
+        for (name, spelling) in cases.iter().zip(&spellings) {
+            let moved_path = moved.join("alpha").join(name);
+            let decoy_path = ws.join("alpha").join(name);
+            assert_eq!(
+                bound_labels.get(&moved_path).map(WorktreeLabel::as_str),
+                Some("Original Label"),
+                "expected handle-relative resolution for {spelling} -> {}",
+                moved_path.display()
+            );
+            assert_eq!(
+                bound_labels.get(&decoy_path),
+                None,
+                "decoy at {} must not be resolved for {spelling}",
+                decoy_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn stamp_moves_when_local_drive_availability_changes_without_json_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let ws = root.join("workspaces");
+        let alpha = ws.join("alpha");
+        let external_ok = tmp.path().join("external-drive-wt");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&external_ok).unwrap();
+
+        let ext_json = serde_json::to_string(&external_ok).unwrap();
+        fs::write(
+            ws.join("index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            alpha.join("worktrees.json"),
+            format!(
+                r#"{{"version":1,"worktrees":[{{"id":"wt1","label":"External Label","creation":{{"checkouts":[{{"checkoutPath":{ext_json}}}]}}}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let root_h = super::super::files::open_dir_no_follow(&root).unwrap();
+        let ws_h = super::super::files::open_child_dir_no_follow(&root_h, "workspaces").unwrap();
+
+        // Verify production `stamp` incorporates the live local-drives fingerprint.
+        let live_drives = fleet_core::win_fs::local_drives_stamp().unwrap();
+        assert_eq!(
+            stamp(&root),
+            stamp_from_workspaces_handle_with(&ws, &ws_h, live_drives)
+        );
+
+        // While the recorded checkout's drive is unavailable, the label map omits it.
+        let drives_before = live_drives.wrapping_add(1);
+        let stamp_before = stamp_from_workspaces_handle_with(&ws, &ws_h, drives_before).unwrap();
+        let labels_before = read_from_workspaces_handle_with(&root, &ws_h, |_| false);
+        assert_eq!(labels_before.get(&external_ok), None);
+
+        // When local drive availability changes without editing any Canopy JSON file,
+        // the stamp moves so a subsequent refresh loads the external checkout's label.
+        let stamp_after = stamp_from_workspaces_handle_with(&ws, &ws_h, live_drives).unwrap();
+        assert_ne!(stamp_after, stamp_before);
+        assert_eq!(
+            stamp_from_workspaces_handle_with(&ws, &ws_h, live_drives),
+            Some(stamp_after)
+        );
+        let labels_after = read_from_workspaces_handle_with(&root, &ws_h, |drive| {
+            fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
+        });
+        assert_eq!(
+            labels_after.get(&external_ok).map(WorktreeLabel::as_str),
+            Some("External Label")
+        );
+    }
+
+    #[test]
+    fn stamp_and_read_refuse_file_symlink_worktrees_json() {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_target = tmp.path().join("real-worktrees.json");
+        fs::write(
+            &real_target,
+            r#"{"version":1,"worktrees":[{"id":"wt1","label":"Real"}]}"#,
+        )
+        .unwrap();
+
+        let root = tmp.path().join("root-symlink-file");
+        let alpha = root.join("workspaces/alpha");
+        fs::create_dir_all(alpha.join("worktrees/wt1")).unwrap();
+        fs::write(
+            root.join("workspaces/index.json"),
+            r#"{"version":1,"workspaces":[{"id":"alpha","type":"single-repo"}]}"#,
+        )
+        .unwrap();
+
+        let link = alpha.join("worktrees.json");
+        if let Err(err) = std::os::windows::fs::symlink_file(&real_target, &link) {
+            if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
+                || err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                return;
+            }
+            panic!("file symlink creation failed unexpectedly: {err}");
+        }
+
+        assert_eq!(stamp(&root), None);
+        assert!(read(&root).is_empty());
     }
 }
