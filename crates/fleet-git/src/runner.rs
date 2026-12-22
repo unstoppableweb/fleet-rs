@@ -755,12 +755,11 @@ impl GitRunner {
         let c = &self.inner.counters;
         let cancellation_error =
             || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
-        let setup_state = Arc::new(SetupState::new());
+        let setup_state = Arc::new(SetupState::new(slot));
         let mut cancel_guard = SetupCancelGuard::new(Arc::clone(&setup_state));
         let mut spawn_handle = GroupGuard::spawn_and_attach_suspended(
             self.command(call, mutating),
             Arc::clone(&setup_state),
-            slot,
             Some(Arc::clone(&self.inner)),
         );
         let setup_timeout = sleep_until_deadline(call_deadline);
@@ -773,46 +772,45 @@ impl GitRunner {
         };
         match setup_select {
             SetupSelect::Stop(stop) => {
-                let cancelled_before_spawn = cancel_guard.cancel_before_spawn();
-                let reap_deadline = tokio::time::Instant::now() + REAP_LIMIT;
-                match tokio::time::timeout_at(reap_deadline, &mut spawn_handle).await {
-                    Ok(Ok(Ok(spawned))) => {
-                        if let Some(parts) = spawned.into_parts() {
-                            parts
-                                .group
-                                .kill_tree_until(
-                                    parts.child,
+                if cancel_guard.cancel_before_spawn() {
+                    tracing::debug!("windows git setup cancelled before spawn");
+                } else {
+                    let reap_deadline = tokio::time::Instant::now() + REAP_LIMIT;
+                    match tokio::time::timeout_at(reap_deadline, &mut spawn_handle).await {
+                        Ok(Ok(Ok(spawned))) => {
+                            if let Some(parts) = spawned.into_parts() {
+                                parts
+                                    .group
+                                    .kill_tree_until(
+                                        parts.child,
+                                        parts.slot,
+                                        reap_deadline,
+                                        reap_pending,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(Ok(Err(
+                            WinSpawnError::PostSpawn { child, .. }
+                            | WinSpawnError::CancelledPostSpawn { child },
+                        ))) => {
+                            if let Some(parts) = child.into_parts() {
+                                reap_killed_child(
+                                    *parts.child,
                                     parts.slot,
                                     reap_deadline,
                                     reap_pending,
                                 )
                                 .await;
+                            }
                         }
-                    }
-                    Ok(Ok(Err(
-                        WinSpawnError::PostSpawn { child, .. }
-                        | WinSpawnError::CancelledPostSpawn { child },
-                    ))) => {
-                        if let Some(parts) = child.into_parts() {
-                            reap_killed_child(
-                                *parts.child,
-                                parts.slot,
-                                reap_deadline,
-                                reap_pending,
-                            )
-                            .await;
-                        }
-                    }
-                    Ok(Ok(Err(WinSpawnError::Spawn(_) | WinSpawnError::CancelledBeforeSpawn))) => {}
-                    Ok(Err(_join_err)) => {
-                        if !cancelled_before_spawn {
+                        Ok(Ok(Err(
+                            WinSpawnError::Spawn(_) | WinSpawnError::CancelledBeforeSpawn,
+                        ))) => {}
+                        Ok(Err(_join_err)) => {
                             *reap_pending = true;
                         }
-                    }
-                    Err(_elapsed) => {
-                        if cancelled_before_spawn {
-                            tracing::debug!("windows git setup cancelled before spawn");
-                        } else {
+                        Err(_elapsed) => {
                             *reap_pending = true;
                             tracing::warn!(
                                 "windows git spawn stopped while active, cleaning up in background"
@@ -927,7 +925,10 @@ async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
 
 #[cfg(windows)]
 async fn is_cancelled_now(mut cancelled: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
-    std::future::poll_fn(|cx| std::task::Poll::Ready(cancelled.as_mut().poll(cx).is_ready())).await
+    tokio::task::unconstrained(std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(cancelled.as_mut().poll(cx).is_ready())
+    }))
+    .await
 }
 
 fn repo_lock_key(repo: &Path) -> PathBuf {
@@ -959,68 +960,72 @@ struct GroupGuard {
 }
 
 #[cfg(windows)]
-const SETUP_QUEUED: u8 = 0;
-#[cfg(windows)]
-const SETUP_CANCELLED_BEFORE_SPAWN: u8 = 1;
-#[cfg(windows)]
-const SETUP_SPAWNED: u8 = 2;
-#[cfg(windows)]
-const SETUP_CANCELLED_AFTER_SPAWN: u8 = 3;
+enum SetupPhase {
+    Queued(Option<tokio::sync::SemaphorePermit<'static>>),
+    CancelledBeforeSpawn,
+    Spawned,
+    CancelledAfterSpawn,
+}
 
 #[cfg(windows)]
-struct SetupState(std::sync::atomic::AtomicU8);
+struct SetupState(Mutex<SetupPhase>);
 
 #[cfg(windows)]
 impl SetupState {
-    const fn new() -> Self {
-        Self(std::sync::atomic::AtomicU8::new(SETUP_QUEUED))
+    fn new(slot: tokio::sync::SemaphorePermit<'static>) -> Self {
+        Self(Mutex::new(SetupPhase::Queued(Some(slot))))
     }
 
-    fn enter_spawn(&self) -> bool {
-        self.0
-            .compare_exchange(
-                SETUP_QUEUED,
-                SETUP_SPAWNED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    /// Transitions from queued to spawned and hands ownership of the reap
+    /// permit to the worker immediately before process creation.
+    fn take_slot_for_spawn(&self) -> Option<tokio::sync::SemaphorePermit<'static>> {
+        let mut phase = self.0.lock();
+        match &mut *phase {
+            SetupPhase::Queued(slot) => {
+                let taken = slot.take();
+                *phase = SetupPhase::Spawned;
+                taken
+            }
+            SetupPhase::CancelledBeforeSpawn
+            | SetupPhase::Spawned
+            | SetupPhase::CancelledAfterSpawn => None,
+        }
     }
 
     /// Marks setup cancelled and returns true when cancellation occurs before
-    /// process creation.
+    /// process creation, releasing the queued reap permit immediately.
     fn request_cancel(&self) -> bool {
-        match self.0.compare_exchange(
-            SETUP_QUEUED,
-            SETUP_CANCELLED_BEFORE_SPAWN,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) | Err(SETUP_CANCELLED_BEFORE_SPAWN) => true,
-            Err(SETUP_SPAWNED) => {
-                let _ = self.0.compare_exchange(
-                    SETUP_SPAWNED,
-                    SETUP_CANCELLED_AFTER_SPAWN,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                false
+        let (before_spawn, released_slot) = {
+            let mut phase = self.0.lock();
+            match &mut *phase {
+                SetupPhase::Queued(slot) => {
+                    let taken = slot.take();
+                    *phase = SetupPhase::CancelledBeforeSpawn;
+                    (true, taken)
+                }
+                SetupPhase::CancelledBeforeSpawn => (true, None),
+                SetupPhase::Spawned => {
+                    *phase = SetupPhase::CancelledAfterSpawn;
+                    (false, None)
+                }
+                SetupPhase::CancelledAfterSpawn => (false, None),
             }
-            Err(_) => false,
-        }
+        };
+        drop(released_slot);
+        before_spawn
     }
 
     fn is_cancelled(&self) -> bool {
         matches!(
-            self.0.load(Ordering::Acquire),
-            SETUP_CANCELLED_BEFORE_SPAWN | SETUP_CANCELLED_AFTER_SPAWN
+            *self.0.lock(),
+            SetupPhase::CancelledBeforeSpawn | SetupPhase::CancelledAfterSpawn
         )
     }
 
     fn was_spawn_entered(&self) -> bool {
         matches!(
-            self.0.load(Ordering::Acquire),
-            SETUP_SPAWNED | SETUP_CANCELLED_AFTER_SPAWN
+            *self.0.lock(),
+            SetupPhase::Spawned | SetupPhase::CancelledAfterSpawn
         )
     }
 }
@@ -1219,7 +1224,6 @@ impl GroupGuard {
     fn spawn_and_attach_suspended(
         cmd: Command,
         setup_state: Arc<SetupState>,
-        slot: tokio::sync::SemaphorePermit<'static>,
         inner: Option<Arc<Inner>>,
     ) -> tokio::task::JoinHandle<Result<WinSpawned, WinSpawnError>> {
         #[cfg(test)]
@@ -1230,7 +1234,6 @@ impl GroupGuard {
         Self::spawn_and_attach_with(
             cmd,
             setup_state,
-            slot,
             inner,
             rt,
             #[cfg(test)]
@@ -1252,7 +1255,6 @@ impl GroupGuard {
     fn spawn_and_attach_with(
         mut cmd: Command,
         setup_state: Arc<SetupState>,
-        slot: tokio::sync::SemaphorePermit<'static>,
         inner: Option<Arc<Inner>>,
         rt: tokio::runtime::Handle,
         #[cfg(test)] before_spawn: Option<windows_tests::BeforeSpawnHook>,
@@ -1268,10 +1270,9 @@ impl GroupGuard {
             if let Some(hook) = before_spawn {
                 hook(cmd.as_std());
             }
-            if !setup_state.enter_spawn() {
-                drop(slot);
+            let Some(slot) = setup_state.take_slot_for_spawn() else {
                 return Err(WinSpawnError::CancelledBeforeSpawn);
-            }
+            };
             let child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(source) => {
@@ -1865,14 +1866,12 @@ pub(crate) mod windows_tests {
 
         // 1. Job assignment failure terminates and reaps the suspended child
         //    on a blocking thread without handing off to resume.
-        let setup_state = Arc::new(SetupState::new());
-        let slot = REAP_SLOTS.try_acquire().unwrap();
+        let setup_state = Arc::new(SetupState::new(REAP_SLOTS.try_acquire().unwrap()));
         let err = timeout(
             Duration::from_secs(5),
             GroupGuard::spawn_and_attach_with(
                 suspended_self_command().unwrap(),
                 setup_state,
-                slot,
                 None,
                 tokio::runtime::Handle::current(),
                 None,
@@ -2070,8 +2069,7 @@ pub(crate) mod windows_tests {
             Duration::from_secs(5),
             GroupGuard::spawn_and_attach_suspended(
                 suspended_self_command().unwrap(),
-                Arc::new(SetupState::new()),
-                REAP_SLOTS.try_acquire().unwrap(),
+                Arc::new(SetupState::new(REAP_SLOTS.try_acquire().unwrap())),
                 None,
             ),
         )
@@ -2637,8 +2635,16 @@ pub(crate) mod windows_tests {
         });
         let close_rx = Arc::clone(&reply_rx);
         let before_resume_hook: BeforeResumeCheckHook = Arc::new(move || {
-            // Close the checkout reply receiver after setup handoff and before
-            // the caller-side resume check.
+            // Exhaust Tokio cooperative budget and close the reply receiver
+            // after setup handoff and before the caller-side resume check.
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                let (mut tx, rx) = tokio::sync::oneshot::channel::<()>();
+                drop(rx);
+                if tx.poll_closed(&mut cx).is_pending() {
+                    break;
+                }
+            }
             drop(close_rx.lock().take());
         });
         let resume_called = Arc::new(AtomicBool::new(false));
@@ -2757,5 +2763,71 @@ pub(crate) mod windows_tests {
             "background cleanup must terminate and reap suspended child"
         );
         assert_eq!(runner.stats().spawned_total, 1);
+    }
+
+    #[tokio::test]
+    async fn windows_queued_setup_cancel_releases_reap_slot() {
+        static ONE_QUEUED_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = GitRunner::new(RunnerConfig {
+            max_concurrency: 1,
+            isolate_config: true,
+            ..RunnerConfig::default()
+        });
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let hook: BeforeSpawnHook = Arc::new(move |_| {
+            if let Some(tx) = queued_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        let guard = runner.lock_repo(tmp.path()).await;
+        let mut reap_pending = false;
+        let err = timeout(
+            Duration::from_secs(5),
+            REAP_BUDGET.scope(
+                &ONE_QUEUED_SLOT,
+                BEFORE_SPAWN_HOOK.scope(
+                    hook,
+                    guard.run_until(
+                        GitCall::new(["--version"]).cwd(tmp.path()),
+                        async {
+                            queued_rx.await.expect("queued hook must signal");
+                            assert_eq!(ONE_QUEUED_SLOT.available_permits(), 0);
+                        },
+                        &mut reap_pending,
+                    ),
+                ),
+            ),
+        )
+        .await
+        .expect("pre-spawn cancel must return promptly")
+        .expect_err("cancelled call must return Interrupted");
+        assert!(
+            matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
+            "expected Interrupted, got {err}"
+        );
+        assert!(!reap_pending);
+        drop(guard);
+
+        // Queued worker is still blocked before spawn: reap permit must already
+        // be free so follow-up git calls succeed without WouldBlock.
+        assert_eq!(ONE_QUEUED_SLOT.available_permits(), 1);
+        let out = REAP_BUDGET
+            .scope(
+                &ONE_QUEUED_SLOT,
+                runner.run(GitCall::new(["--version"]).cwd(tmp.path())),
+            )
+            .await
+            .expect("follow-up call must acquire released reap permit");
+        assert_eq!(out.code, 0);
+        let _ = release_tx.send(());
+        assert_eq!(runner.stats().spawned_total, 1);
+        assert_eq!(ONE_QUEUED_SLOT.available_permits(), 1);
     }
 }
