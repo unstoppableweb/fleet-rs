@@ -3,32 +3,23 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::ops::ControlFlow;
 use std::path::Path;
 
 use fleet_core::SessionId;
 use fleet_core::win_fs::{self as w, ChildDisposition as Cd, ChildKind as Ck};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::STAGED;
 use super::directory::Directory;
 use crate::server::VaultSweepGuard;
 use crate::win_fs::{
-    create_private_op_record_in, create_private_stage_copy_in, flush_dir_if_supported,
-    for_each_dir_child_id, is_move_stage_name, is_op_record_name, is_reserved_prefix,
-    is_stage_copy_name, nt_file_index, open_existing_private_child_dir,
+    create_private_op_record_in, flush_dir_if_supported, for_each_dir_child_id, is_move_stage_name,
+    is_op_record_name, is_reserved_prefix, nt_file_index, open_existing_private_child_dir,
     try_recover_empty_dacl_verified, unlink_child_verified, verify_ow_locked_security,
     verify_private_handle,
 };
-
-#[cfg(test)]
-thread_local! {
-    static CORRUPT_COPY_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PAUSE_REPLACE_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PAUSE_REPLACE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 const OP_VERSION: u32 = 1;
 const CLAIM_PREFIX: &str = ".claim-";
@@ -51,7 +42,7 @@ pub struct AttachmentSweepSummary {
     pub recovered: usize,
     /// Intent records removed after confirming no stranded target remained.
     pub records_cleared: usize,
-    /// Unrecorded, unverifiable, or conflicted leftovers kept on disk.
+    /// Unrecorded, unverifiable, locked, or conflicted leftovers kept on disk.
     pub kept_leftovers: usize,
     /// Session directories skipped because `.staged.lock` was busy.
     pub skipped_sessions: usize,
@@ -110,25 +101,11 @@ struct RestoreRecord {
     dst_dir: OpDir,
     dst_name: String,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplaceRecord {
-    v: u32,
-    op: String,
-    orig_id: w::StableFileId,
-    copy_id: w::StableFileId,
-    copy_name: String,
-    target_dir: OpDir,
-    target_name: String,
-    stage_dir: OpDir,
-    stage_name: String,
-}
 #[derive(Deserialize)]
 struct OpKindPeek {
     op: String,
 }
 enum ParsedRecord {
-    Replace(ReplaceRecord),
     Dispose(DisposeRecord),
     Restore(RestoreRecord),
 }
@@ -228,9 +205,6 @@ fn write_json_in_fd<T: Serialize>(ops_fd: &File, rec: &T) -> io::Result<(String,
 pub(super) fn new_stage_name() -> String {
     format!(".fleet-move-{:032x}", rand::random::<u128>())
 }
-fn copy_stage_name(stage_name: &str) -> String {
-    format!(".fleet-stage-{}", &stage_name[".fleet-move-".len()..])
-}
 /// Returns `true` if `name` is reserved at the user-supplied attachment name boundary.
 pub(super) fn is_reserved_user_name(name: &OsStr) -> bool {
     is_reserved_prefix(name)
@@ -310,16 +284,6 @@ fn validate_restore(r: &RestoreRecord, scope: OpDir) -> bool {
         && (r.src_dir == OpDir::SessionOps) != (r.dst_dir == OpDir::SessionOps);
     head && home && stg && ends && leaf(r.src_dir, &r.src_name) && leaf(r.dst_dir, &r.dst_name)
 }
-fn validate_replace(r: &ReplaceRecord, scope: OpDir) -> bool {
-    let head = scope == OpDir::SessionOps && r.v == OP_VERSION && r.op == "replace";
-    let ids = id_ok(r.orig_id) && id_ok(r.copy_id) && r.copy_id != r.orig_id;
-    let tgt = is_stage_copy_name(OsStr::new(&r.copy_name))
-        && is_live_dir(r.target_dir)
-        && is_valid_live_leaf(&r.target_name);
-    let stg = is_move_stage_name(OsStr::new(&r.stage_name))
-        || (r.stage_dir == OpDir::SessionOps && is_claim_name(&r.stage_name));
-    head && ids && tgt && in_sess(r.stage_dir) && stg
-}
 fn fmt_sid(id: w::StableFileId) -> String {
     format!("{:016x}:{:032x}", id.0, id.1)
 }
@@ -384,131 +348,37 @@ fn fl(d: &File) -> Result<(), &'static str> {
 fn fl_err(d: Option<&File>) -> bool {
     d.is_some_and(|fd| flush_dir_if_supported(fd).is_err())
 }
-fn verify_copy_matches(src_len: u64, src_h: [u8; 32], dst_len: u64, dst_h: [u8; 32]) -> bool {
-    src_len == dst_len && src_h == dst_h
-}
-fn stream_sha256(
-    mut r: &File,
-    mut dst: Option<&mut File>,
-) -> Result<(u64, [u8; 32]), &'static str> {
-    r.seek(SeekFrom::Start(0)).map_err(|_| "recover_failed")?;
-    let (mut h, mut total, mut buf) = (Sha256::new(), 0u64, [0u8; 16_384]);
-    loop {
-        let n = r.read(&mut buf).map_err(|_| "recover_failed")?;
-        if n == 0 {
-            return Ok((total, h.finalize().into()));
-        }
-        h.update(&buf[..n]);
-        if let Some(out) = dst.as_deref_mut() {
-            out.write_all(&buf[..n]).map_err(|_| "recover_failed")?;
-        }
-        total = total.saturating_add(n as u64);
-    }
-}
-fn cleanup_stage_copy(ops_fd: &File, copy_name: &OsStr) -> Result<(), &'static str> {
-    let acc = w::DELETE | w::FILE_READ_ATTRIBUTES | w::READ_CONTROL | w::SYNCHRONIZE;
-    let prior = match open_existing(ops_fd, copy_name, acc, w::SHARE_NO_DELETE, Ck::Any) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("recover_failed"),
-    };
-    let Ok(info) = w::file_identity(&prior) else {
-        return Err("recover_failed");
-    };
-    if check_info(&info, false, None).is_some()
-        || verify_private_handle(&prior, false, true).is_err()
-    {
-        return Err("recover_failed");
-    }
-    w::delete_handle(&prior).map_err(|_| "recover_failed")?;
-    drop(prior);
-    flush_dir_if_supported(ops_fd).map_err(|_| "flush_failed")
-}
-fn copy_and_verify_ow(src: &File, sz: u64, ops: &File, copy_name: &OsStr) -> Res<File> {
-    cleanup_stage_copy(ops, copy_name)?;
-    let mut dst = create_private_stage_copy_in(ops, copy_name).map_err(|_| "recover_failed")?;
-    let res = (|| -> Res<()> {
-        let (copied, src_h) = stream_sha256(src, Some(&mut dst))?;
-        if copied != sz {
-            return Err("copy_mismatch");
-        }
-        dst.sync_all().map_err(|_| "recover_failed")?;
-        #[cfg(test)]
-        if CORRUPT_COPY_READBACK.with(|c| c.replace(false)) {
-            dst.seek(SeekFrom::Start(0)).map_err(|_| "recover_failed")?;
-            let mut b = [0u8; 1];
-            let _ = dst.read(&mut b);
-            dst.seek(SeekFrom::Start(0)).map_err(|_| "recover_failed")?;
-            dst.write_all(&[b[0] ^ 0xFF])
-                .map_err(|_| "recover_failed")?;
-            dst.sync_all().map_err(|_| "recover_failed")?;
-        }
-        let info = w::file_identity(&dst).map_err(|_| "recover_failed")?;
-        if check_info(&info, false, None).is_some() || info.size != copied {
-            return Err("copy_mismatch");
-        }
-        let (read_len, dst_h) = stream_sha256(&dst, None)?;
-        if !verify_copy_matches(sz, src_h, read_len, dst_h) {
-            return Err("copy_mismatch");
-        }
-        verify_private_handle(&dst, false, true).map_err(|_| "dacl_mismatch")
-    })();
-    if let Err(reason) = res {
-        let _ = w::delete_handle(&dst);
-        return Err(reason);
-    }
-    Ok(dst)
-}
-enum LiveIdentity {
-    Absent,
-    Matches(u64),
-}
 fn check_live_identity(
     info: &w::FileIdentity,
     exp: Sid,
     vol: u64,
-) -> Result<LiveIdentity, (&'static str, String)> {
+) -> Result<bool, (&'static str, String)> {
     if info.is_reparse_point() {
         let sid = info.stable_id().map_or_else(|_| fmt_nt(vol, 0), fmt_sid);
         return Err(("reparse_point", sid));
     }
     if info.is_dir() {
-        return Ok(LiveIdentity::Absent);
+        return Ok(false);
     }
     let Ok(actual) = info.stable_id() else {
         return Err(("identity_mismatch", fmt_nt(vol, 0)));
     };
     if actual != exp {
-        return Ok(LiveIdentity::Absent);
+        return Ok(false);
     }
     if info.links != 1 {
         return Err(("link_count", fmt_sid(exp)));
     }
-    Ok(LiveIdentity::Matches(info.size))
+    Ok(true)
 }
-type OpenTarget = (File, bool, u64);
+type OpenTarget = (File, bool);
 enum Outcome {
     Absent,
     Handled,
     Kept(&'static str, String),
-    KeptNoted,
 }
 fn is_absent(dir: &File, name: &OsStr) -> bool {
     matches!(probe_child(dir, name), Err(e) if e.kind() == io::ErrorKind::NotFound)
-}
-fn open_checked(dir: &File, name: &OsStr, (acc, sh): (u32, u32), exp: Sid, prv: bool) -> Res<File> {
-    let h = open_existing(dir, name, acc, sh, Ck::File).map_err(|_| "probe_failed")?;
-    let hi = w::file_identity(&h).map_err(|_| "identity_mismatch")?;
-    if let Some(r) = check_info(&hi, false, Some(exp)) {
-        return Err(r);
-    }
-    let ok = if prv {
-        verify_private_handle(&h, false, true)
-    } else {
-        verify_ow_locked_security(&h, w::FILE_GENERIC_READ)
-    };
-    ok.map_err(|_| "dacl_mismatch")?;
-    Ok(h)
 }
 #[derive(Clone, Copy)]
 struct SessionDirs<'a> {
@@ -530,7 +400,6 @@ struct SweepCtx<'a> {
     vol: u64,
     ops_fd: &'a File,
     counted: HashSet<(OpDir, String)>,
-    active_replace_ids: HashSet<Sid>,
     summary: &'a mut AttachmentSweepSummary,
 }
 impl SweepCtx<'_> {
@@ -543,7 +412,6 @@ impl SweepCtx<'_> {
             vol,
             ops_fd,
             counted: HashSet::new(),
-            active_replace_ids: HashSet::new(),
             summary,
         }
     }
@@ -553,27 +421,16 @@ impl SweepCtx<'_> {
             log_kept(dir.label(), reason, sid);
         }
     }
-    fn note_replace_kept(&mut self, rec: &ReplaceRecord, reason: &'static str, sid: &str) {
-        self.active_replace_ids.insert(rec.orig_id);
-        self.counted
-            .insert((OpDir::SessionOps, rec.copy_name.to_ascii_lowercase()));
-        self.note_kept(rec.stage_dir, Some(&rec.stage_name), reason, sid);
-    }
-    fn clear_record_counted(&mut self, rec_file: &File, count: bool) -> bool {
+    fn clear_record(&mut self, rec_file: &File) -> bool {
         if w::delete_handle(rec_file).is_err() {
             return false;
         }
-        if count {
-            self.summary.records_cleared += 1;
-        }
+        self.summary.records_cleared += 1;
         if let Err(err) = flush_dir_if_supported(self.ops_fd) {
             tracing::warn!(kind = ?err.kind(), "attachment intent record directory flush failed");
             return false;
         }
         true
-    }
-    fn clear_record(&mut self, rec_file: &File) -> bool {
-        self.clear_record_counted(rec_file, true)
     }
     fn collect_records(&mut self, scope: OpDir) -> io::Result<Option<Vec<(OsString, i64)>>> {
         let (mut records, mut exceeded) = (Vec::new(), false);
@@ -633,9 +490,6 @@ impl SweepCtx<'_> {
             }
             let peek = serde_json::from_slice::<OpKindPeek>(&buf).map_err(|_| "invalid_record")?;
             match peek.op.as_str() {
-                "replace" => {
-                    parse_rec(&buf, |r| validate_replace(r, scope)).map(ParsedRecord::Replace)
-                }
                 "dispose" => {
                     parse_rec(&buf, |r| validate_dispose(r, scope)).map(ParsedRecord::Dispose)
                 }
@@ -696,12 +550,12 @@ impl SweepCtx<'_> {
         } else {
             return Err(("dacl_mismatch", sid));
         };
-        Ok(Some((h, is_priv, info.size)))
+        Ok(Some((h, is_priv)))
     }
     fn dispose_target(&self, dir: &File, name: &OsStr, is_dir: bool, expected: Sid) -> Outcome {
         let dir_b = if is_dir { w::FILE_LIST_DIRECTORY } else { 0 };
         let acc = dir_b | w::DELETE | w::FILE_READ_ATTRIBUTES | w::READ_CONTROL | w::SYNCHRONIZE;
-        let (h, _, _) = match self.open_target(dir, name, is_dir, expected, acc) {
+        let (h, _) = match self.open_target(dir, name, is_dir, expected, acc) {
             Ok(Some(v)) => v,
             Ok(None) => return Outcome::Absent,
             Err((r, s)) => return Outcome::Kept(r, s),
@@ -717,163 +571,11 @@ impl SweepCtx<'_> {
         let sid = fmt_sid(expected);
         run().map_or_else(|r| Outcome::Kept(r, sid), |()| Outcome::Handled)
     }
-    fn execute_replace(
-        &mut self,
-        rec: &ReplaceRecord,
-        rec_file: &File,
-        dirs: SessionDirs<'_>,
-        count_clear: bool,
-    ) -> Outcome {
-        let sid = fmt_sid(rec.orig_id);
-        let mut run = || -> Res<()> {
-            let t_fd = dirs.get(rec.target_dir).ok_or("missing_target_dir")?;
-            let s_fd = dirs.get(rec.stage_dir).ok_or("missing_stage_dir")?;
-            let (t_n, s_n, c_n) = (
-                OsStr::new(&rec.target_name),
-                OsStr::new(&rec.stage_name),
-                OsStr::new(&rec.copy_name),
-            );
-            let open_cp = || {
-                let sp = (DEL_RD, w::SHARE_NO_DELETE);
-                open_checked(self.ops_fd, c_n, sp, rec.copy_id, true).map_err(|r| {
-                    if r == "probe_failed" {
-                        "recover_failed"
-                    } else {
-                        r
-                    }
-                })
-            };
-            let (mut published, mut orig_h) = (false, None);
-            match probe_child(t_fd, t_n) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err("probe_failed"),
-                Ok(p) => {
-                    let info = w::file_identity(&p).map_err(|_| "identity_mismatch")?;
-                    if info.is_reparse_point() {
-                        return Err("reparse_point");
-                    }
-                    if info.is_dir() {
-                        return Err("restore_conflict");
-                    }
-                    let actual = info.stable_id().map_err(|_| "identity_mismatch")?;
-                    drop(p);
-                    if actual == rec.copy_id {
-                        open_checked(t_fd, t_n, (RD, w::SHARE_ALL), rec.copy_id, true)?;
-                        published = true;
-                    } else if actual == rec.orig_id {
-                        let sp = (DEL_RD, w::SHARE_NO_DELETE);
-                        orig_h = Some(open_checked(t_fd, t_n, sp, rec.orig_id, false)?);
-                    } else {
-                        return Err("restore_conflict");
-                    }
-                }
-            }
-            if let Some(h) = orig_h {
-                drop(open_cp()?);
-                if !is_absent(s_fd, s_n) {
-                    return Err("restore_conflict");
-                }
-                w::rename_handle_to(&h, s_fd, s_n, false).map_err(|_| "restore_conflict")?;
-                drop(h);
-                fl(s_fd)?;
-                if rec.stage_dir != rec.target_dir {
-                    fl(t_fd)?;
-                }
-                #[cfg(test)]
-                if PAUSE_REPLACE_STAGE.with(|p| p.replace(false)) {
-                    return Err("replace_paused");
-                }
-            }
-            if !published {
-                let copy_h = open_cp()?;
-                w::rename_handle_to(&copy_h, t_fd, t_n, false).map_err(|_| "restore_conflict")?;
-                drop(copy_h);
-                #[cfg(test)]
-                if PAUSE_REPLACE_PUBLISH.with(|p| p.replace(false)) {
-                    return Err("replace_paused");
-                }
-            }
-            fl(t_fd)?;
-            fl(self.ops_fd)?;
-            match self.dispose_target(s_fd, s_n, false, rec.orig_id) {
-                Outcome::Handled => {}
-                Outcome::Absent => fl(s_fd)?,
-                Outcome::Kept(r, _) => return Err(r),
-                Outcome::KeptNoted => return Err("dispose_failed"),
-            }
-            if !self.clear_record_counted(rec_file, count_clear) {
-                return Err("flush_failed");
-            }
-            Ok(())
-        };
-        run().map_or_else(|r| Outcome::Kept(r, sid), |()| Outcome::Handled)
-    }
-    fn start_replace(
-        &mut self,
-        (src_h, sz, orig_id): (File, u64, Sid),
-        (target_dir, target_name): DirName,
-        (stage_dir, stage_name): DirName,
-        copy_name: String,
-        dirs: SessionDirs<'_>,
-    ) -> Outcome {
-        let sid = fmt_sid(orig_id);
-        let prep = || -> Res<(ReplaceRecord, String)> {
-            let cf = copy_and_verify_ow(&src_h, sz, self.ops_fd, OsStr::new(&copy_name))?;
-            drop(src_h);
-            let copy_id = w::file_identity(&cf)
-                .and_then(|i| i.stable_id())
-                .map_err(|_| {
-                    let _ = w::delete_handle(&cf);
-                    "recover_failed"
-                })?;
-            drop(cf);
-            fl(self.ops_fd)?;
-            let rep = ReplaceRecord {
-                v: OP_VERSION,
-                op: "replace".into(),
-                orig_id,
-                copy_id,
-                copy_name,
-                target_dir,
-                target_name,
-                stage_dir,
-                stage_name,
-            };
-            let (rn, _) = write_json_in_fd(self.ops_fd, &rep).map_err(|_| {
-                let _ = cleanup_stage_copy(self.ops_fd, OsStr::new(&rep.copy_name));
-                "recover_failed"
-            })?;
-            Ok((rep, rn))
-        };
-        let (rep, rname) = match prep() {
-            Ok(v) => v,
-            Err(r) => return Outcome::Kept(r, sid),
-        };
-        let acc = w::DELETE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
-        let Ok(rf) = open_existing(
-            self.ops_fd,
-            OsStr::new(&rname),
-            acc,
-            w::SHARE_NO_DELETE,
-            Ck::File,
-        ) else {
-            self.note_replace_kept(&rep, "recover_failed", &sid);
-            return Outcome::KeptNoted;
-        };
-        match self.execute_replace(&rep, &rf, dirs, false) {
-            Outcome::Kept(r, s) => {
-                self.note_replace_kept(&rep, r, &s);
-                Outcome::KeptNoted
-            }
-            other => other,
-        }
-    }
     fn recover_stranded(
-        &mut self,
-        (src_dir, src_fd, src_name): (OpDir, &File, &str),
+        &self,
+        (src_fd, src_name): (&File, &str),
         (home_dir, home_name): (Option<&File>, &OsStr),
         rec: &RestoreRecord,
-        dirs: SessionDirs<'_>,
     ) -> Outcome {
         if is_absent(src_fd, OsStr::new(src_name)) {
             return Outcome::Absent;
@@ -885,27 +587,22 @@ impl SweepCtx<'_> {
         if !is_absent(home_fd, home_name) {
             return Outcome::Kept("restore_conflict", sid);
         }
-        let (h, is_priv, sz) =
+        let (h, is_priv) =
             match self.open_target(src_fd, OsStr::new(src_name), false, rec.id, DEL_RD) {
                 Ok(Some(v)) => v,
                 Ok(None) => return Outcome::Absent,
                 Err((r, s)) => return Outcome::Kept(r, s),
             };
-        let copy_name = copy_stage_name(&rec.stage_name);
-        if is_priv {
-            let run = || -> Res<()> {
-                w::rename_handle_to(&h, home_fd, home_name, false)
-                    .map_err(|_| "restore_conflict")?;
-                drop(h);
-                fl(home_fd)?;
-                fl(src_fd)?;
-                cleanup_stage_copy(self.ops_fd, OsStr::new(&copy_name))
-            };
-            return run().map_or_else(|r| Outcome::Kept(r, sid), |()| Outcome::Handled);
+        if !is_priv {
+            return Outcome::Kept("ow_locked", sid);
         }
-        let tgt = (rec.home_dir, rec.home_name.clone());
-        let stg = (src_dir, src_name.to_owned());
-        self.start_replace((h, sz, rec.id), tgt, stg, copy_name, dirs)
+        let run = || -> Res<()> {
+            w::rename_handle_to(&h, home_fd, home_name, false).map_err(|_| "restore_conflict")?;
+            drop(h);
+            fl(home_fd)?;
+            fl(src_fd)
+        };
+        run().map_or_else(|r| Outcome::Kept(r, sid), |()| Outcome::Handled)
     }
     fn recover_empty_live(&self, dir_fd: &File, name: &OsStr, exp: Sid) -> Outcome {
         if try_recover_empty_dacl_verified(dir_fd, name, false, exp).is_ok() {
@@ -914,22 +611,16 @@ impl SweepCtx<'_> {
         }
         Outcome::Kept("dacl_mismatch", fmt_nt(self.vol, 0))
     }
-    fn check_live_h(&self, h: &File, exp: Sid, fb: &str) -> Result<Option<u64>, Outcome> {
+    fn check_live_h(&self, h: &File, exp: Sid, fb: &str) -> Result<bool, Outcome> {
         let Ok(info) = w::file_identity(h) else {
             return Err(Outcome::Kept("identity_mismatch", fb.to_owned()));
         };
-        match check_live_identity(&info, exp, self.vol) {
-            Ok(LiveIdentity::Absent) => Ok(None),
-            Ok(LiveIdentity::Matches(sz)) => Ok(Some(sz)),
-            Err((r, s)) => Err(Outcome::Kept(r, s)),
-        }
+        check_live_identity(&info, exp, self.vol).map_err(|(r, s)| Outcome::Kept(r, s))
     }
-    fn probe_live_ow(
-        &self,
-        dir_fd: &File,
-        name: &OsStr,
-        exp: Sid,
-    ) -> Result<Option<(File, u64)>, Outcome> {
+    fn check_live_entry(&self, dir: Option<&File>, name: &OsStr, exp: Sid) -> Outcome {
+        let Some(dir_fd) = dir else {
+            return Outcome::Absent;
+        };
         let (sid, z) = (fmt_sid(exp), fmt_nt(self.vol, 0));
         let open = |res: io::Result<File>, fb: &str| match res {
             Ok(h) => Ok(Some(h)),
@@ -939,72 +630,39 @@ impl SweepCtx<'_> {
             }
             Err(_) => Err(Outcome::Kept("probe_failed", fb.to_owned())),
         };
-        let Some(p) = open(probe_child(dir_fd, name), &z)? else {
-            return Ok(None);
+        let run = || -> Result<(), Outcome> {
+            let Some(p) = open(probe_child(dir_fd, name), &z)? else {
+                return Ok(());
+            };
+            if !self.check_live_h(&p, exp, &z)? {
+                return Ok(());
+            }
+            drop(p);
+            let Some(h_chk) = open(
+                open_existing(dir_fd, name, RD, w::SHARE_ALL, Ck::File),
+                &sid,
+            )?
+            else {
+                return Ok(());
+            };
+            if !self.check_live_h(&h_chk, exp, &sid)? {
+                return Ok(());
+            }
+            if verify_private_handle(&h_chk, false, true).is_ok() {
+                drop(h_chk);
+                return fl(dir_fd).map_err(|r| Outcome::Kept(r, sid));
+            }
+            let reason = if verify_ow_locked_security(&h_chk, w::FILE_GENERIC_READ).is_ok() {
+                "ow_locked"
+            } else {
+                "dacl_mismatch"
+            };
+            Err(Outcome::Kept(reason, sid))
         };
-        if self.check_live_h(&p, exp, &z)?.is_none() {
-            return Ok(None);
+        match run() {
+            Ok(()) => Outcome::Absent,
+            Err(out) => out,
         }
-        let Some(h_chk) = open(
-            open_existing(dir_fd, name, RD, w::SHARE_ALL, Ck::File),
-            &sid,
-        )?
-        else {
-            return Ok(None);
-        };
-        if self.check_live_h(&h_chk, exp, &sid)?.is_none() {
-            return Ok(None);
-        }
-        if verify_private_handle(&h_chk, false, true).is_ok() {
-            drop(h_chk);
-            return fl(dir_fd).map(|()| None).map_err(|r| Outcome::Kept(r, sid));
-        }
-        if verify_ow_locked_security(&h_chk, w::FILE_GENERIC_READ).is_err() {
-            return Err(Outcome::Kept("dacl_mismatch", sid));
-        }
-        drop(h_chk);
-        let h = match open_existing(dir_fd, name, DEL_RD, w::SHARE_NO_DELETE, Ck::File) {
-            Ok(h) => h,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Outcome::Kept("probe_failed", sid)),
-        };
-        let Some(size) = self.check_live_h(&h, exp, &sid)? else {
-            return Ok(None);
-        };
-        verify_ow_locked_security(&h, w::FILE_GENERIC_READ)
-            .map_err(|_| Outcome::Kept("dacl_mismatch", sid))?;
-        Ok(Some((h, size)))
-    }
-    fn unlock_live_ow(
-        &mut self,
-        (dir_op, dir, name): (OpDir, Option<&File>, &str),
-        dirs: SessionDirs<'_>,
-        rec: &RestoreRecord,
-    ) -> Outcome {
-        let Some(dir_fd) = dir else {
-            return Outcome::Absent;
-        };
-        let (h, size) = match self.probe_live_ow(dir_fd, OsStr::new(name), rec.id) {
-            Ok(Some(v)) => v,
-            Ok(None) => return Outcome::Absent,
-            Err(out) => return out,
-        };
-        let sid = fmt_sid(rec.id);
-        let Some(stage_fd) = dirs.get(rec.stage_dir) else {
-            return Outcome::Kept("missing_stage_dir", sid);
-        };
-        if !is_absent(stage_fd, OsStr::new(&rec.stage_name)) {
-            return Outcome::Kept("restore_conflict", sid);
-        }
-        let target = (dir_op, name.to_owned());
-        let stage = (rec.stage_dir, rec.stage_name.clone());
-        self.start_replace(
-            (h, size, rec.id),
-            target,
-            stage,
-            copy_stage_name(&rec.stage_name),
-            dirs,
-        )
     }
     fn scan_unrecorded(&mut self, dir: OpDir, dir_fd: &File) -> io::Result<()> {
         for_each_dir_child_id(dir_fd, |name, _, fid| {
@@ -1055,18 +713,11 @@ impl SweepCtx<'_> {
                     self.note_kept(dir, Some(name), r, &s);
                     return;
                 }
-                Outcome::Absent | Outcome::KeptNoted => {}
+                Outcome::Absent => {}
             }
         }
         let stg = (rec.stage_dir != scope).then_some(stage_fd).flatten();
         self.flush_and_clear(scope, rec.id, rec_file, &[stg, source_fd]);
-    }
-    fn reconcile_replace(&mut self, rec: &ReplaceRecord, rec_file: &File, dirs: SessionDirs<'_>) {
-        match self.execute_replace(rec, rec_file, dirs, true) {
-            Outcome::Handled => self.summary.recovered += 1,
-            Outcome::Kept(r, s) => self.note_replace_kept(rec, r, &s),
-            Outcome::Absent | Outcome::KeptNoted => {}
-        }
     }
     fn finish_restore_step(
         &mut self,
@@ -1085,14 +736,10 @@ impl SweepCtx<'_> {
                 self.note_kept(dir, name, r, &s);
                 true
             }
-            Outcome::KeptNoted => true,
             Outcome::Absent => false,
         }
     }
     fn reconcile_restore(&mut self, rec: &RestoreRecord, rec_file: &File, dirs: SessionDirs<'_>) {
-        if self.active_replace_ids.contains(&rec.id) {
-            return;
-        }
         let home = (dirs.get(rec.home_dir), OsStr::new(&rec.home_name));
         let claim = if rec.src_dir == OpDir::SessionOps {
             &rec.src_name
@@ -1104,7 +751,7 @@ impl SweepCtx<'_> {
             (OpDir::SessionOps, claim.as_str()),
         ] {
             if let Some(fd) = dirs.get(dir) {
-                let out = self.recover_stranded((dir, fd, name), home, rec, dirs);
+                let out = self.recover_stranded((fd, name), home, rec);
                 if self.finish_restore_step(out, dir, Some(name), rec_file) {
                     return;
                 }
@@ -1121,15 +768,10 @@ impl SweepCtx<'_> {
                 continue;
             }
             seen.push((dir, name));
-            let out = self.unlock_live_ow((dir, dirs.get(dir), name), dirs, rec);
-            if self.finish_restore_step(out, dir, None, rec_file) {
+            let out = self.check_live_entry(dirs.get(dir), OsStr::new(name), rec.id);
+            if self.finish_restore_step(out, dir, Some(name), rec_file) {
                 return;
             }
-        }
-        let copy_name = copy_stage_name(&rec.stage_name);
-        if let Err(r) = cleanup_stage_copy(self.ops_fd, OsStr::new(&copy_name)) {
-            self.note_kept(OpDir::SessionOps, Some(&copy_name), r, &fmt_sid(rec.id));
-            return;
         }
         let stg = (rec.stage_dir != OpDir::SessionOps)
             .then(|| dirs.get(rec.stage_dir))
@@ -1183,7 +825,7 @@ fn sweep_root_ops(
                 Ok((rf, ParsedRecord::Dispose(r))) => {
                     ctx.reconcile_dispose(OpDir::RootOps, &r, &rf, Some(&d2_fd), Some(d1_fd));
                 }
-                Ok((_, ParsedRecord::Replace(_) | ParsedRecord::Restore(_))) => {
+                Ok((_, ParsedRecord::Restore(_))) => {
                     ctx.note_kept(OpDir::RootOps, None, "invalid_record", &fmt_nt(vol, id));
                 }
                 Err((r, s)) => ctx.note_kept(OpDir::RootOps, None, r, &s),
@@ -1245,10 +887,9 @@ fn sweep_session_dir(
             }
         }
         parsed.sort_by_key(|(_, p)| match p {
-            ParsedRecord::Replace(_) => 0u8,
-            ParsedRecord::Dispose(_) => 1u8,
-            ParsedRecord::Restore(r) if r.stage_dir != OpDir::SessionOps => 2u8,
-            ParsedRecord::Restore(_) => 3u8,
+            ParsedRecord::Dispose(_) => 0u8,
+            ParsedRecord::Restore(r) if r.stage_dir != OpDir::SessionOps => 1u8,
+            ParsedRecord::Restore(_) => 2u8,
         });
         let dirs = SessionDirs {
             d3: &d3.fd,
@@ -1257,7 +898,6 @@ fn sweep_session_dir(
         };
         for (rf, rec) in parsed {
             match rec {
-                ParsedRecord::Replace(r) => ctx.reconcile_replace(&r, &rf, dirs),
                 ParsedRecord::Dispose(r) => {
                     ctx.reconcile_dispose(OpDir::SessionOps, &r, &rf, dirs.get(r.stage_dir), None);
                 }
@@ -1641,9 +1281,11 @@ mod tests {
         verify_private_handle(&d.entry(OsStr::new(n)).unwrap(), false, true).unwrap();
         assert_eq!(read_f(d, n), body);
     }
-    fn run_rb_fail(env: &Env, inner: bool) {
+    async fn run_rb_fail(inner: bool) {
+        let env = Env::new().await;
         let (d, stg, _) = env.sess3();
         let tok = create_file(&stg, "rb.txt", b"rb");
+        let orig_id = id_f(&stg, "rb.txt");
         if !inner {
             arm_move_rollback_failure();
         }
@@ -1657,42 +1299,75 @@ mod tests {
         })
         .unwrap_err();
         assert!(!is_simulated_crash(&err) && ops_count(&d) >= if inner { 2 } else { 1 });
+        let before = ops_count(&d);
         let s = env.sweep();
-        assert_eq!((s.recovered, s.kept_leftovers, ops_count(&d)), (1, 0, 0));
-        assert_eq!(read_f(&stg, "rb.txt"), b"rb");
+        assert_eq!(
+            (s.recovered, s.kept_leftovers, ops_count(&d)),
+            (0, 1, before)
+        );
+        if !inner {
+            chk(&stg, "rb.txt", orig_id, b"rb");
+        }
+        assert!(!ex(&d, "rb.txt"));
     }
     #[tokio::test]
     async fn restore_record_crash_points_m0_through_m4_for_promote_and_undo() {
-        let env = Env::new().await;
         for skip in [0usize, 1usize] {
             for pt in POINTS {
+                let env = Env::new().await;
                 let (dir, stg, _) = env.sess3();
                 let body = format!("p-{skip}-{pt:?}");
                 let tok = create_file(&stg, "up.txt", body.as_bytes());
+                let orig_id = id_f(&stg, "up.txt");
                 let mv = |e: &Claim| with_free_name("up.txt", |n| e.move_to(&dir, n.as_ref()));
                 run_crash(skip, pt, || with_rst(&stg, &dir, "up.txt", &tok, mv));
                 let s = env.sweep();
-                assert_eq!((s.kept_leftovers, ops_count(&dir)), (0, 0));
-                let pub_live = skip == 1 && matches!(pt, Cp::M3 | Cp::M4);
-                let (live, abs) = if pub_live { (&dir, &stg) } else { (&stg, &dir) };
-                let exp = usize::from(if pub_live {
-                    pt == Cp::M3
+                if matches!(pt, Cp::M0 | Cp::M4) {
+                    assert_eq!((s.kept_leftovers, ops_count(&dir)), (0, 0));
+                    let pub_live = skip == 1 && pt == Cp::M4;
+                    let (live, abs) = if pub_live { (&dir, &stg) } else { (&stg, &dir) };
+                    let exp =
+                        usize::from((skip == 0 && pt == Cp::M4) || (skip == 1 && pt == Cp::M0));
+                    assert_priv(live, "up.txt", body.as_bytes());
+                    assert_eq!(
+                        (id_f(live, "up.txt"), ex(abs, "up.txt"), s.recovered),
+                        (orig_id, false, exp)
+                    );
                 } else {
-                    skip != 0 || pt != Cp::M0
-                });
-                assert_priv(live, "up.txt", body.as_bytes());
-                assert!(!ex(abs, "up.txt") && s.recovered == exp);
+                    assert_eq!((s.recovered, s.kept_leftovers), (0, 1));
+                    assert!(ops_count(&dir) >= 1);
+                    if skip == 0 && pt == Cp::M1 {
+                        chk(&stg, "up.txt", orig_id, body.as_bytes());
+                        assert!(!ex(&dir, "up.txt"));
+                    } else if skip == 1 && pt == Cp::M3 {
+                        chk(&dir, "up.txt", orig_id, body.as_bytes());
+                        assert!(!ex(&stg, "up.txt"));
+                    } else {
+                        assert!(!ex(&stg, "up.txt") && !ex(&dir, "up.txt"));
+                    }
+                }
             }
         }
-        let (dc, sc, _) = env.sess3();
-        let tc = create_file(&sc, "rb.txt", b"move-c");
         let abort = |_: &Claim| Err::<(), _>(io::Error::other("abort"));
-        run_crash(1, Cp::M2, || with_rst(&sc, &dc, "rb.txt", &tc, abort));
-        assert_eq!(tally(env.sweep(), &dc), (0, 1, 2, 0, 0));
-        assert_eq!(read_f(&sc, "rb.txt"), b"move-c");
-        for pt in [Cp::M2, Cp::M3] {
-            let (du, su_d, _) = env.sess3();
+        let env_c = Env::new().await;
+        let (dc, sc, _) = env_c.sess3();
+        let tc = create_file(&sc, "rb.txt", b"move-c");
+        let id_c = id_f(&sc, "rb.txt");
+        run_crash(1, Cp::M0, || with_rst(&sc, &dc, "rb.txt", &tc, abort));
+        assert_eq!(tally(env_c.sweep(), &dc), (0, 1, 2, 0, 0));
+        chk(&sc, "rb.txt", id_c, b"move-c");
+        let env_c2 = Env::new().await;
+        let (dc2, sc2, _) = env_c2.sess3();
+        let tc2 = create_file(&sc2, "rb2.txt", b"move-c2");
+        run_crash(1, Cp::M2, || with_rst(&sc2, &dc2, "rb2.txt", &tc2, abort));
+        let sc2_res = env_c2.sweep();
+        assert!(sc2_res.recovered == 0 && sc2_res.kept_leftovers == 1 && ops_count(&dc2) >= 1);
+        assert!(!ex(&sc2, "rb2.txt"));
+        for pt in [Cp::M0, Cp::M2, Cp::M3] {
+            let env_u = Env::new().await;
+            let (du, su_d, _) = env_u.sess3();
             let expected = create_file(&du, "sent.txt", b"undo");
+            let id_u = id_f(&du, "sent.txt");
             arm_move_crash(1, pt);
             let step = Step::Restore {
                 dir: du.clone(),
@@ -1703,18 +1378,24 @@ mod tests {
             };
             let _ = Undo(vec![step]).apply();
             clear_move_crash();
-            let su = env.sweep();
-            assert_eq!((su.recovered, su.kept_leftovers), (1, 0));
-            let (d, n) = if pt == Cp::M2 {
-                (&du, "sent.txt")
+            let su = env_u.sweep();
+            if pt == Cp::M0 {
+                assert_eq!((su.recovered, su.kept_leftovers, ops_count(&du)), (1, 0, 0));
+                chk(&du, "sent.txt", id_u, b"undo");
+                assert!(!ex(&su_d, "orig.txt"));
             } else {
-                (&su_d, "orig.txt")
-            };
-            assert_eq!(read_f(d, n), b"undo");
+                assert!(su.recovered == 0 && su.kept_leftovers == 1 && ops_count(&du) >= 1);
+                if pt == Cp::M3 {
+                    chk(&su_d, "orig.txt", id_u, b"undo");
+                    assert!(!ex(&du, "sent.txt"));
+                } else {
+                    assert!(!ex(&du, "sent.txt") && !ex(&su_d, "orig.txt"));
+                }
+            }
         }
-        // Non-simulated post-M1 rollback failures keep op records on disk for startup recovery.
-        run_rb_fail(&env, false);
-        run_rb_fail(&env, true);
+        // Non-simulated post-M1 rollback failures keep op records on disk for startup sweep.
+        run_rb_fail(false).await;
+        run_rb_fail(true).await;
     }
     #[tokio::test]
     async fn restore_record_conflict_keeps_both_files_counted_and_logged_without_paths() {
@@ -1883,7 +1564,7 @@ mod tests {
         assert_eq!(ops_count(&sess), 0);
     }
     #[tokio::test]
-    async fn copy_replace_recovery_states_and_flush_replays() {
+    async fn private_and_empty_dacl_recovery_and_flush_replays() {
         let env = Env::new().await;
         let (d2s, stg2, d5_2) = env.sess3();
         plant_move(&d5_2, CL, b"r2-body", false);
@@ -1891,6 +1572,13 @@ mod tests {
         let _r2 = seed_r(&d5_2, id2, "r2.txt", &new_stage_name(), false);
         assert_eq!(tally(env.sweep(), &d2s), (0, 1, 1, 0, 0));
         chk(&stg2, "r2.txt", id2, b"r2-body");
+        let (d2e, stg2e, d5_2e) = env.sess3();
+        plant_move(&d5_2e, CL, b"empty-stranded", false);
+        let id2e = id_f(&d5_2e, CL);
+        test_apply_sddl(&d5_2e.path.join(CL), "D:P", false);
+        let _r2e = seed_r(&d5_2e, id2e, "empty-stranded.txt", &new_stage_name(), false);
+        assert_eq!(tally(env.sweep(), &d2e), (0, 1, 1, 0, 0));
+        chk(&stg2e, "empty-stranded.txt", id2e, b"empty-stranded");
         let (d3s, stg3, d5_3) = env.sess3();
         let id3 = mk_file(&stg3, "r3.txt", b"r3-body");
         let _r3 = seed_r(&d5_3, id3, "r3.txt", &new_stage_name(), true);
@@ -1899,14 +1587,6 @@ mod tests {
         let (d4e, stg4e, id4e, _) = ow_sddl(&env, "empty.txt", b"r4-empty", "D:P");
         assert_eq!(tally(env.sweep(), &d4e), (0, 1, 1, 0, 0));
         chk(&stg4e, "empty.txt", id4e, b"r4-empty");
-        let (d4m, stg4m, id4m, sd4m) = ow_live(&env, "bad.txt", b"original-data");
-        CORRUPT_COPY_READBACK.with(|c| c.set(true));
-        let s4m = env.sweep();
-        CORRUPT_COPY_READBACK.with(|c| c.set(false));
-        assert_eq!(tally(s4m, &d4m), (0, 0, 0, 1, 1));
-        chk_sd(&stg4m, "bad.txt", id4m, &sd4m);
-        assert_eq!(tally(env.sweep(), &d4m), (0, 1, 1, 0, 0));
-        assert_eq!(read_f(&stg4m, "bad.txt"), b"original-data");
         let (ddf, _, d5_df) = env.sess3();
         let _rdf = sess_disp(&d5_df, (1, 99), OpDir::Session, &new_stage_name());
         assert_flush_replay(&env, &ddf);
@@ -1919,6 +1599,13 @@ mod tests {
         clear_flush_dir_failure();
         assert_eq!(ops_count(&d_dc), 1);
         assert_eq!(tally(env.sweep(), &d_dc), (0, 0, 1, 0, 0));
+        let (d_unk, _, d5_u) = env.sess3();
+        let unk = ".fleet-op-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.json";
+        let mut f = create_private_op_record_in(&d5_u.fd, OsStr::new(unk)).unwrap();
+        f.write_all(br#"{"v":1,"op":"replace"}"#).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert_eq!(tally(env.sweep(), &d_unk), (0, 0, 0, 1, 1));
     }
     #[tokio::test]
     async fn inconclusive_live_probes_keep_record_without_mutation() {
@@ -1958,64 +1645,68 @@ mod tests {
         let _r_rp = seed_r(&d5_rp, jid, "junc.txt", &new_stage_name(), false);
         let rec = env.sweep().recovered;
         assert_eq!(
-            (rec, ops_count(&d_hl), ops_count(&d_acl), ops_count(&d_rp)),
-            (1, 1, 1, 1)
+            (
+                rec,
+                ops_count(&d_sh),
+                ops_count(&d_hl),
+                ops_count(&d_acl),
+                ops_count(&d_rp),
+            ),
+            (0, 1, 1, 1, 1)
         );
+        chk_sd(&stg_sh, "busy.txt", id_sh, &sd_sh);
         chk_sd(&stg_hl, "hl.txt", id_hl, &sd_hl);
         chk_sd(&stg_acl, "acl.txt", id_acl, &sd_acl);
         assert_eq!(id_of(&jpath), jid);
         fs::remove_dir(&jpath).unwrap();
     }
     #[tokio::test]
-    async fn copy_replace_step_restart_states_recover_cleanly() {
+    async fn ow_locked_entries_fail_closed_without_mutation() {
         let env = Env::new().await;
-        let (d1, stg1, d5_1) = env.sess3();
-        let id1 = mk_file(&stg1, "cw.txt", b"cw-payload");
-        lock_ow(&stg1, "cw.txt");
-        let stg_n1 = new_stage_name();
-        let cp_n1 = copy_stage_name(&stg_n1);
-        let mut prior = create_private_stage_copy_in(&d5_1.fd, OsStr::new(&cp_n1)).unwrap();
-        prior.write_all(b"part").unwrap();
-        drop(prior);
-        let _r1 = seed_r(&d5_1, id1, "cw.txt", &stg_n1, false);
-        assert_eq!(tally(env.sweep(), &d1), (0, 1, 1, 0, 0));
-        assert_priv(&stg1, "cw.txt", b"cw-payload");
-        let (d2, stg2, d5_2) = env.sess3();
-        let stg_n2 = new_stage_name();
-        plant_move(&d2, &stg_n2, b"renamed-to-stage", true);
-        let _r2 = seed_r(&d5_2, id_f(&d2, &stg_n2), "rs.txt", &stg_n2, true);
-        assert_eq!(tally(env.sweep(), &d2), (0, 1, 1, 0, 0));
-        assert!(!ex(&d2, &stg_n2) && read_f(&stg2, "rs.txt") == b"renamed-to-stage");
-        let (d3, stg3, id3, _) = ow_live(&env, "pub.txt", b"pub-before");
-        PAUSE_REPLACE_PUBLISH.with(|p| p.set(true));
-        let s3p = env.sweep();
-        let live3 = id_f(&stg3, "pub.txt");
-        assert!(s3p.kept_leftovers == 1 && ops_count(&d3) == 3 && live3 != id3);
-        assert_eq!(tally(env.sweep(), &d3), (0, 1, 2, 0, 0));
-        chk(&stg3, "pub.txt", live3, b"pub-before");
-        let (dm3, stgm3, d5_m3) = env.sess3();
-        let idm3 = mk_file(&dm3, "m3.txt", b"m3-live");
-        lock_ow(&dm3, "m3.txt");
-        let sm3 = new_stage_name();
-        let _rm3 = seed_r(&d5_m3, idm3, "m3.txt", &sm3, true);
-        PAUSE_REPLACE_STAGE.with(|p| p.set(true));
-        let r_m3 = env.sweep();
-        assert!(r_m3.kept_leftovers == 1 && ops_count(&dm3) == 3 && ex(&dm3, &sm3));
-        assert!(!ex(&dm3, "m3.txt") && !ex(&stgm3, "m3.txt"));
-        assert_eq!(tally(env.sweep(), &dm3), (0, 1, 2, 0, 0));
-        assert!(!ex(&dm3, &sm3) && !ex(&stgm3, "m3.txt"));
-        assert_priv(&dm3, "m3.txt", b"m3-live");
-        let (d4, stg4, d5_4) = env.sess3();
-        let id4 = mk_file(&stg4, "pub2.txt", b"pub-after");
-        let stg_n4 = new_stage_name();
-        plant_move(&d4, &stg_n4, b"old-ow", true);
-        let _d4 = sess_disp(&d5_4, id_f(&d4, &stg_n4), OpDir::Session, &stg_n4);
-        assert_eq!(tally(env.sweep(), &d4), (1, 0, 1, 0, 0));
-        assert!(!ex(&d4, &stg_n4) && id_f(&stg4, "pub2.txt") == id4);
-        let (d5s, stg5, d5_5) = env.sess3();
-        let id5 = mk_file(&stg5, "done.txt", b"done");
-        let _d5 = sess_disp(&d5_5, (1, 777), OpDir::Staged, &new_stage_name());
-        assert_flush_replay(&env, &d5s);
-        assert_eq!(id_f(&stg5, "done.txt"), id5);
+        // 1. Live OW-locked entry in staged/.
+        let (d_live, stg_live, id_live, sd_live) = ow_live(&env, "live-ow.txt", b"live-bytes");
+        // 2. Stranded OW-locked claim entry in .operations/.
+        let (d_cl, stg_cl, d5_cl) = env.sess3();
+        plant_move(&d5_cl, CL, b"claim-bytes", true);
+        let (id_cl, sd_cl) = (id_f(&d5_cl, CL), sd_of(&d5_cl, CL));
+        let _rc = seed_r(&d5_cl, id_cl, "claim-ow.txt", &new_stage_name(), false);
+        // 3. Stranded OW-locked move stage entry in session/.
+        let (d_mv, stg_mv, d5_mv) = env.sess3();
+        let stg_n = new_stage_name();
+        plant_move(&d_mv, &stg_n, b"stage-bytes", true);
+        let (id_mv, sd_mv) = (id_f(&d_mv, &stg_n), sd_of(&d_mv, &stg_n));
+        let _rm = seed_r(&d5_mv, id_mv, "stage-ow.txt", &stg_n, true);
+        for _ in 0..2 {
+            let logs = crate::secrets::log_capture::logs();
+            let (s, text) = (env.sweep(), logs.text());
+            assert_eq!(
+                (s.disposed, s.recovered, s.records_cleared, s.kept_leftovers),
+                (0, 0, 0, 3)
+            );
+            assert!(text.contains("ow_locked") && text.contains("stable_id="));
+            assert_path_free(
+                &text,
+                env.base.path(),
+                &["live-ow.txt", "claim-ow.txt", &stg_n],
+            );
+            chk(&stg_live, "live-ow.txt", id_live, b"live-bytes");
+            chk_sd(&stg_live, "live-ow.txt", id_live, &sd_live);
+            assert!(!ex(&d_live, "live-ow.txt") && ops_count(&d_live) == 1);
+            chk(&d5_cl, CL, id_cl, b"claim-bytes");
+            chk_sd(&d5_cl, CL, id_cl, &sd_cl);
+            assert!(!ex(&stg_cl, "claim-ow.txt") && !ex(&d_cl, "claim-ow.txt"));
+            assert_eq!(ops_count(&d_cl), 2);
+            chk(&d_mv, &stg_n, id_mv, b"stage-bytes");
+            chk_sd(&d_mv, &stg_n, id_mv, &sd_mv);
+            assert!(!ex(&stg_mv, "stage-ow.txt") && !ex(&d_mv, "stage-ow.txt"));
+            assert_eq!(ops_count(&d_mv), 1);
+            for d in [&d_live, &d_cl, &d_mv] {
+                let ops = d.existing(OsStr::new(".operations")).unwrap();
+                for e in fs::read_dir(&ops.path).unwrap() {
+                    let n = e.unwrap().file_name().to_string_lossy().into_owned();
+                    assert!(!n.starts_with(".fleet-stage-"));
+                }
+            }
+        }
     }
 }

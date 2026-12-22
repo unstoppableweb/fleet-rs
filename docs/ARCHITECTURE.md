@@ -1824,10 +1824,10 @@ daemon restart without a persisted counter or deleted-child records.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
   On Windows, attachment moves write private `.fleet-op-*.json` intent records in
   `.operations/` before renaming. At startup under `InstanceLock`, the sweep
-  reconciles recorded disposals and sole-copy move recoveries (unlocking empty
-  DACLs in place and replacing `OWNER RIGHTS` read-only files via verified copy
-  with recorded stage disposal), while keeping unrecorded, conflicted, or
-  inconclusive leftovers on disk with path-free counts and logs.
+  reconciles recorded disposals and sole-copy move recoveries (moving private
+  entries back to their recorded home and unlocking empty DACLs in place), while
+  keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
+  leftovers untouched on disk with path-free counts and logs.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks

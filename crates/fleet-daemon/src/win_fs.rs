@@ -935,25 +935,6 @@ pub(crate) fn is_move_stage_name(name: &OsStr) -> bool {
         .is_some_and(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-pub(crate) fn is_stage_copy_name(name: &OsStr) -> bool {
-    name.to_str()
-        .and_then(|s| s.strip_prefix(".fleet-stage-"))
-        .is_some_and(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// Creates a brand-new private `.fleet-stage-<32hex>` recovery copy inside `dir`.
-pub(crate) fn create_private_stage_copy_in(dir: &File, name: &OsStr) -> io::Result<File> {
-    if !is_stage_copy_name(name) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "invalid stage copy name",
-        ));
-    }
-    create_private_file_new_in_checked(dir, name, 0, false, |f| {
-        verify_private_handle(f, false, true)
-    })
-}
-
 /// Creates a brand-new private `.fleet-op-<32hex>.json` intent record inside `dir`.
 pub(crate) fn create_private_op_record_in(dir: &File, name: &OsStr) -> io::Result<File> {
     if !is_op_record_name(name) {
@@ -2495,11 +2476,7 @@ pub(crate) fn nt_file_index(file: &File) -> io::Result<i64> {
     }
 }
 
-pub(crate) fn open_child_owner_dac_no_follow(
-    parent: &File,
-    name: &OsStr,
-    is_dir: bool,
-) -> io::Result<File> {
+fn open_child_owner_dac_no_follow(parent: &File, name: &OsStr, is_dir: bool) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt as _;
     type H = *mut c_void;
     #[repr(C)]
