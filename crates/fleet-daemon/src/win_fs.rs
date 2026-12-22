@@ -577,6 +577,32 @@ thread_local! {
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
     static MOVE_CRASH_POINT: std::cell::Cell<Option<(usize, MoveCrashPoint)>> =
         const { std::cell::Cell::new(None) };
+    static FAIL_FLUSH_DIR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_flush_dir_failure(skip: usize) {
+    FAIL_FLUSH_DIR.with(|c| c.set(Some(skip)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_flush_dir_failure() {
+    FAIL_FLUSH_DIR.with(|c| c.set(None));
+}
+
+#[cfg(test)]
+fn take_flush_dir_failure() -> bool {
+    FAIL_FLUSH_DIR.with(|c| match c.get() {
+        Some(0) => {
+            c.set(None);
+            true
+        }
+        Some(skip) => {
+            c.set(Some(skip - 1));
+            false
+        }
+        None => false,
+    })
 }
 
 #[cfg(test)]
@@ -909,6 +935,25 @@ pub(crate) fn is_move_stage_name(name: &OsStr) -> bool {
         .is_some_and(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub(crate) fn is_stage_copy_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(".fleet-stage-"))
+        .is_some_and(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Creates a brand-new private `.fleet-stage-<32hex>` recovery copy inside `dir`.
+pub(crate) fn create_private_stage_copy_in(dir: &File, name: &OsStr) -> io::Result<File> {
+    if !is_stage_copy_name(name) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid stage copy name",
+        ));
+    }
+    create_private_file_new_in_checked(dir, name, 0, false, |f| {
+        verify_private_handle(f, false, true)
+    })
+}
+
 /// Creates a brand-new private `.fleet-op-<32hex>.json` intent record inside `dir`.
 pub(crate) fn create_private_op_record_in(dir: &File, name: &OsStr) -> io::Result<File> {
     if !is_op_record_name(name) {
@@ -924,6 +969,10 @@ pub(crate) fn create_private_op_record_in(dir: &File, name: &OsStr) -> io::Resul
 
 /// Flushes directory metadata where supported by the underlying Windows filesystem.
 pub(crate) fn flush_dir_if_supported(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if take_flush_dir_failure() {
+        return Err(io::Error::other("simulated flush failure"));
+    }
     let ignore = |e: &io::Error| {
         matches!(
             e.kind(),

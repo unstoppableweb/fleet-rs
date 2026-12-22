@@ -317,11 +317,23 @@ impl Directory {
         let (stage_name, move_state) = match intent {
             ClaimIntent::Unrecorded => (None, ClaimMoveState::Unrecorded),
             ClaimIntent::Dispose { ops_dir } => {
+                let source = if ops_dir == OpDir::RootOps {
+                    let src = name
+                        .to_str()
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 leaf")
+                        })?
+                        .to_owned();
+                    Some((OpDir::Root, src))
+                } else {
+                    None
+                };
                 let stage = new_stage_name();
                 let rec = OpRecordFile::write_dispose(
                     &private,
                     expected.id,
                     expected.is_dir,
+                    source,
                     (ops_dir, stage.clone()),
                     (ops_dir, key.clone()),
                 )?;
@@ -969,6 +981,7 @@ impl Claim {
                 &private,
                 expected_id,
                 false,
+                None,
                 (super::ops::OpDir::Session, stage_name.clone()),
                 (super::ops::OpDir::SessionOps, key.clone()),
             ) {
