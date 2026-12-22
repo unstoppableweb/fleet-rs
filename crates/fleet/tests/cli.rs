@@ -3733,6 +3733,7 @@ async fn run_with_scripted_daemon<T>(
         .env_remove("FLEET_SESSION_CREDENTIAL")
         .env_remove("FLEET_SESSION_HOME")
         .env("FLEET_SPAWN_TIMEOUT", "5")
+        .env_remove("FLEET_NO_START")
         .env("TOKIO_WORKER_THREADS", "2")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -4887,6 +4888,7 @@ async fn delegates_reads_the_overdue_diagnostic_from_the_daemon() {
             .args(args)
             .env("FLEET_HOME", home.path())
             .env("FLEETD_BIN", home.path().join("do-not-spawn"))
+            .env_remove("FLEET_NO_START")
             .env("TOKIO_WORKER_THREADS", "2")
             .output()
             .await

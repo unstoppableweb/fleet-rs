@@ -45,7 +45,6 @@ enum Daemon {
 fn without_session_env(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("FLEET_SESSION_CREDENTIAL")
         .env_remove("FLEET_SESSION_HOME")
-        .env_remove("FLEET_NO_START")
 }
 
 impl Fleet {
@@ -120,6 +119,7 @@ impl Fleet {
             // slow to answer under host load. Daemons inherit this from here.
             .env("FLEET_CODEX_INITIALIZE_TIMEOUT", "120")
             .env_remove("FLEET_LOG")
+            .env_remove("FLEET_NO_START")
             .stdin(Stdio::null());
         match &self.daemon {
             Daemon::Automatic { .. } => cmd.env("FLEETD_BIN", fleetd_bin()),
