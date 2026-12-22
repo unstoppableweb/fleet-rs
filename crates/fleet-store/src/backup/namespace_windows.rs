@@ -48,6 +48,28 @@ thread_local! {
     static FORCE_SYNC_DIR_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
     static FORCE_FILE_SYNC_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
     static FORCE_HIGH_FILE_ID: Cell<HighFileIdMode> = const { Cell::new(HighFileIdMode::Off) };
+    static ZERO_SLEEP_RETRY: Cell<bool> = const { Cell::new(false) };
+    static INJECT_OPEN_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_DELETE_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn take_injected_os_err(
+    slot: &'static std::thread::LocalKey<Cell<(i32, usize)>>,
+) -> io::Result<()> {
+    let code = slot.with(|c| {
+        let (code, rem) = c.get();
+        if rem > 0 {
+            c.set((code, rem - 1));
+            Some(code)
+        } else {
+            None
+        }
+    });
+    match code {
+        Some(c) => Err(io::Error::from_raw_os_error(c)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -90,15 +112,93 @@ pub(super) fn sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 const OE: ChildDisposition = ChildDisposition::OpenExisting;
+const MAX_SHARING_ATTEMPTS: usize = 16;
+
+fn is_sharing_conflict(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn retry_sharing_with<T>(
+    deadline: Instant,
+    max_attempts: usize,
+    mut pause: impl FnMut(Duration),
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let (mut attempts, mut delay_ms) = (0usize, 0u64);
+    loop {
+        attempts += 1;
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(err) if is_sharing_conflict(&err) && attempts < max_attempts => {
+                let Some(rem) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(err);
+                };
+                if delay_ms == 0 {
+                    std::thread::yield_now();
+                    delay_ms = 1;
+                } else {
+                    pause(Duration::from_millis(delay_ms).min(rem));
+                    delay_ms = (delay_ms * 2).min(25);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn retry_sharing_until<T>(deadline: Instant, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(test)]
+    let pause = |d: Duration| {
+        if !ZERO_SLEEP_RETRY.with(Cell::get) {
+            std::thread::sleep(d);
+        }
+    };
+    #[cfg(not(test))]
+    let pause = std::thread::sleep;
+    retry_sharing_with(deadline, MAX_SHARING_ATTEMPTS, pause, op)
+}
+
+fn retry_sharing_open<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_sharing_until(Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET, op)
+}
+
+fn open_file_until(
+    dir: &File,
+    name: impl AsRef<OsStr>,
+    acc: u32,
+    share: u32,
+    deadline: Instant,
+) -> io::Result<File> {
+    let leaf = name.as_ref();
+    retry_sharing_until(deadline, || {
+        #[cfg(test)]
+        take_injected_os_err(&INJECT_OPEN_ERR)?;
+        win_fs::open_child_no_follow(dir, leaf, acc, share, OE, ChildKind::File)
+    })
+}
 fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
-    win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::File)
+    open_file_until(
+        dir,
+        name,
+        acc,
+        share,
+        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
+    )
 }
 fn open_dir(dir: &File, name: impl AsRef<OsStr>, share: u32) -> io::Result<File> {
-    let acc = win_fs::DIR_READ_ACCESS;
-    win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::Directory)
+    let (leaf, acc) = (name.as_ref(), win_fs::DIR_READ_ACCESS);
+    retry_sharing_open(|| {
+        win_fs::open_child_no_follow(dir, leaf, acc, share, OE, ChildKind::Directory)
+    })
 }
 fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
-    win_fs::open_child_no_follow(dir, name.as_ref(), acc, SHARE_ALL, OE, ChildKind::Any)
+    let leaf = name.as_ref();
+    retry_sharing_open(|| {
+        win_fs::open_child_no_follow(dir, leaf, acc, SHARE_ALL, OE, ChildKind::Any)
+    })
 }
 fn create_child(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
     win_ipc_acl::create_private_child_file_in(dir, name.as_ref(), acc, share)
@@ -171,7 +271,7 @@ fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Resu
         ));
     }
     let _ = is_dir;
-    win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
+    retry_sharing_open(|| win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new))
 }
 fn read_ads_bytes(handle: &File, is_dir: bool) -> io::Result<Option<Vec<u8>>> {
     let s = match open_ads(handle, is_dir, win_fs::FILE_READ_DATA, false) {
@@ -353,7 +453,7 @@ fn stamp_file(file: &File, path: &Path, hook: Hook<'_>) -> Result<Identity> {
     Ok(id)
 }
 fn is_transient_win_io(err: &io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32))
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn step_backoff(deadline: Instant, delay_ms: &mut u64) -> bool {
@@ -553,9 +653,27 @@ fn open_verified_file(
     acc: u32,
     live: &LiveFiles,
 ) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
+    open_verified_file_until(
+        dir,
+        path,
+        name,
+        acc,
+        live,
+        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
+    )
+}
+
+fn open_verified_file_until(
+    dir: &File,
+    path: &Path,
+    name: &OsStr,
+    acc: u32,
+    live: &LiveFiles,
+    deadline: Instant,
+) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
     let ep = path.join(name);
     exclude_live_at(dir, name, live).bctx(&ep, "exclude live file")?;
-    let file = match open_file(dir, name, acc, SHARE_ALL) {
+    let file = match open_file_until(dir, name, acc, SHARE_ALL, deadline) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(error(&ep, "open managed file", e)),
@@ -1481,8 +1599,14 @@ impl Namespace {
         let (deadline, mut delay_ms) = (Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET, 0u64);
         loop {
             self.verify(live)?;
-            let Some((del_h, _, _, found)) =
-                open_verified_file(&self.directory, &self.path, OsStr::new(from), DEL_ACC, live)?
+            let Some((del_h, _, _, found)) = open_verified_file_until(
+                &self.directory,
+                &self.path,
+                OsStr::new(from),
+                DEL_ACC,
+                live,
+                deadline,
+            )?
             else {
                 return fail(&fp, "revalidate publish", "source missing");
             };
@@ -1541,7 +1665,12 @@ impl Namespace {
             return Ok(false);
         }
         self.ensure_registry_durable(l)?;
-        win_fs::delete_handle(&file).bctx(&ep, "unlink owned file")?;
+        retry_sharing_open(|| {
+            #[cfg(test)]
+            take_injected_os_err(&INJECT_DELETE_ERR)?;
+            win_fs::delete_handle(&file)
+        })
+        .bctx(&ep, "unlink owned file")?;
         drop(file);
         h(Boundary::AfterOwnedUnlink, &ep)?;
         self.sync_dir("sync owned unlink")?;
@@ -2195,5 +2324,218 @@ mod tests {
             let err = crate::migrate::run(&mut conn, &mdb, &STEPS).unwrap_err();
             assert_refs_err(err, dir.path(), &mdb);
         }
+    }
+
+    #[test]
+    fn sharing_conflict_retry_recovers_short_conflicts_and_bounds_failures() {
+        struct ErrGuard(&'static std::thread::LocalKey<Cell<(i32, usize)>>);
+        impl Drop for ErrGuard {
+            fn drop(&mut self) {
+                self.0.with(|c| c.set((0, 0)));
+            }
+        }
+        let _zs = set_flag(&ZERO_SLEEP_RETRY);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+        let (f, id) = mk(&ns, "stage", &live);
+        drop(f);
+
+        // 1. Short ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) recover on open.
+        for code in [32, 33] {
+            let _g = ErrGuard(&INJECT_OPEN_ERR);
+            INJECT_OPEN_ERR.with(|c| c.set((code, 2)));
+            assert_eq!(ns.identity(OsStr::new("stage"), &live).unwrap(), Some(id));
+            assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 0);
+        }
+
+        // 2. Persistent sharing conflict stops at bounded MAX_SHARING_ATTEMPTS cap.
+        {
+            let _g = ErrGuard(&INJECT_OPEN_ERR);
+            INJECT_OPEN_ERR.with(|c| c.set((32, MAX_SHARING_ATTEMPTS + 2)));
+            assert!(ns.identity(OsStr::new("stage"), &live).is_err());
+            assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 2);
+        }
+
+        // 3. Access-denied (5) on managed open is never retried.
+        {
+            let _g = ErrGuard(&INJECT_OPEN_ERR);
+            INJECT_OPEN_ERR.with(|c| c.set((5, 3)));
+            assert!(ns.identity(OsStr::new("stage"), &live).is_err());
+            assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 2);
+        }
+
+        // 4. Expired deadline stops after one attempt even on sharing conflict.
+        let mut calls = 0usize;
+        let expired_err = retry_sharing_with(
+            Instant::now(),
+            MAX_SHARING_ATTEMPTS,
+            |_| {},
+            || {
+                calls += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(32))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(expired_err.raw_os_error(), Some(32));
+        assert_eq!(calls, 1);
+
+        // 5. Active namespace lock contention returns WouldBlock immediately without retrying.
+        let lock_err = LockedNamespace::acquire(&ns.directory, false, &live).unwrap_err();
+        assert_eq!(lock_err.kind(), io::ErrorKind::WouldBlock);
+
+        // 6. Short sharing conflict on handle-bound unlink retries and completes cleanly.
+        {
+            let _g = ErrGuard(&INJECT_DELETE_ERR);
+            INJECT_DELETE_ERR.with(|c| c.set((32, 2)));
+            assert!(ns.unlink(OsStr::new("stage"), id, &live).unwrap());
+            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
+            assert!(!ns.path.join("stage").exists());
+        }
+    }
+
+    fn seed_reopen_db(dir: &Path) -> (PathBuf, Connection, PathBuf) {
+        let db = dir.join("fleet.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE t (v TEXT NOT NULL);
+             INSERT INTO t VALUES ('v1-row');",
+        )
+        .unwrap();
+        let mut b = Backups::open(&db, Some(&conn)).unwrap();
+        let prior = b.copy(&conn, 1).unwrap();
+        drop(b);
+        conn.execute("INSERT INTO t VALUES ('v2-row')", []).unwrap();
+        (db, conn, prior)
+    }
+
+    fn read_rows(path: &Path) -> Vec<String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(path, flags).unwrap();
+        let mut stmt = conn.prepare("SELECT v FROM t ORDER BY v").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    fn has_stage_file(ns_dir: &Path) -> bool {
+        fs::read_dir(ns_dir).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let s = name.to_string_lossy();
+            s == "stage" || s.contains(".tmp-")
+        })
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_before_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut stop = |bound, p: &Path| {
+                if bound == Boundary::BeforeNoReplaceRename
+                    && p.file_name() == Some(OsStr::new(".bak-v2"))
+                {
+                    Err(io::Error::other("stop before rename").into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut stop).is_err());
+        }
+        assert!(has_stage_file(&ns_dir) && !ns_dir.join(".bak-v2").exists());
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert!(!ns_dir.join(".bak-v2").exists() && !has_stage_file(&ns_dir));
+        let fresh = reopened.copy(&conn, 2).unwrap();
+        assert_eq!(read_rows(&fresh), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_post_rename_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut arm = |bound, p: &Path| {
+                if bound == Boundary::BeforeNoReplaceRename
+                    && p.file_name() == Some(OsStr::new(".bak-v2"))
+                {
+                    FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync backup publication")));
+                }
+                Ok(())
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut arm).is_err());
+        }
+        assert!(ns_dir.join(".bak-v2").exists());
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert!(!ns_dir.join(".bak-v2").exists() && !has_stage_file(&ns_dir));
+        let fresh = reopened.copy(&conn, 2).unwrap();
+        assert_eq!(read_rows(&fresh), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_post_complete_rename_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        let v2_bak = ns_dir.join(".bak-v2");
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut arm = |bound, _: &Path| {
+                if bound == Boundary::PublicationSynced {
+                    FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync registry publication")));
+                }
+                Ok(())
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut arm).is_err());
+        }
+        assert!(v2_bak.exists());
+
+        // Re-arm one-shot flush fault on reopen: must fail closed leaving completed snapshot intact.
+        FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync loaded registry")));
+        assert!(Backups::open(&db, Some(&conn)).is_err());
+        assert_eq!(read_rows(&v2_bak), vec!["v1-row", "v2-row"]);
+
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert_eq!(read_rows(&v2_bak), vec!["v1-row", "v2-row"]);
+        assert!(!has_stage_file(&ns_dir));
+        let next = reopened.copy(&conn, 3).unwrap();
+        assert_eq!(read_rows(&next), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_before_stage_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        let v2_bak = ns_dir.join(".bak-v2");
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut stop = |bound, _: &Path| {
+                if bound == Boundary::CompleteRegistered {
+                    Err(io::Error::other("stop before stage unlink").into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut stop).is_err());
+        }
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert_eq!(read_rows(&v2_bak), vec!["v1-row", "v2-row"]);
+        assert!(!has_stage_file(&ns_dir));
+        let next = reopened.copy(&conn, 3).unwrap();
+        assert_eq!(read_rows(&next), vec!["v1-row", "v2-row"]);
     }
 }

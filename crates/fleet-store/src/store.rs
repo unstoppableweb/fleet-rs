@@ -257,6 +257,34 @@ fn reject_database_sidecar_aliases(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    static FORCE_FOREIGN_OWNER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn verify_database_file_owner(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    let forced = FORCE_FOREIGN_OWNER.with(|slot| slot.borrow().as_deref() == Some(path));
+    #[cfg(not(test))]
+    let forced = false;
+    let res = if forced {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "owned by another principal",
+        ))
+    } else {
+        fleet_core::win_ipc_acl::verify_handle_owner_current_user(file)
+    };
+    res.map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("refusing database path {}: {err}", path.display()),
+        )
+    })
+}
+
 fn reject_database_alias(path: &Path) -> io::Result<bool> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -285,7 +313,7 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
             || {
                 win_fs::open_file_walk_no_follow(
                     path,
-                    win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                    win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
                     win_fs::SHARE_ALL,
                 )
             },
@@ -311,6 +339,7 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
         if identity.links != 1 {
             return Err(refuse("the database must have exactly one hard link"));
         }
+        verify_database_file_owner(&file, path)?;
     }
     Ok(true)
 }
@@ -1412,6 +1441,45 @@ mod win_tests {
                 "regular" => res.unwrap(),
                 "hardlink" => assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput),
                 _ => unreachable!("unknown replacement kind"),
+            }
+        }
+    }
+
+    #[test]
+    fn database_and_wal_owner_mismatch_is_refused() {
+        struct OwnerGuard;
+        impl Drop for OwnerGuard {
+            fn drop(&mut self) {
+                super::FORCE_FOREIGN_OWNER.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let set_foreign = |target: &std::path::Path| {
+            super::FORCE_FOREIGN_OWNER.with(|slot| *slot.borrow_mut() = Some(target.to_path_buf()));
+            OwnerGuard
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fleet.db");
+        let store = crate::Store::open(&db, crate::StoreConfig::default()).unwrap();
+        drop(store);
+        assert!(crate::Store::open_read_only(&db).unwrap().is_some());
+
+        let canon_db = std::fs::canonicalize(dir.path()).unwrap().join("fleet.db");
+        let canon_wal = canon_db.with_file_name("fleet.db-wal");
+        std::fs::write(&canon_wal, b"wal-data").unwrap();
+
+        for target in [&canon_db, &canon_wal] {
+            let _g = set_foreign(target);
+            for err in [
+                crate::Store::open(&db, crate::StoreConfig::default()).unwrap_err(),
+                crate::Store::open_read_only(&db).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&err, crate::StoreError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                    "expected PermissionDenied for {}: {err:?}",
+                    target.display()
+                );
+                assert!(err.to_string().contains(&target.display().to_string()));
             }
         }
     }

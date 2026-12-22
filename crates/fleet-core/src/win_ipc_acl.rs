@@ -631,6 +631,31 @@ fn verify_strict_owner(owner: Raw, usid: Raw) -> io::Result<()> {
     Ok(())
 }
 
+/// Verifies `file` is owned by the current user SID (`OWNER_SECURITY_INFORMATION` only).
+pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
+    let (_ub, usid) = current_user_sid()?;
+    let (z, mp): (Raw, M) = (ptr::null_mut(), ptr::null_mut());
+    let (mut ow, mut sd) = (z, z);
+    // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER_SECURITY_INFORMATION` = 1; `sd` is freed by `LocalMem`.
+    let st = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            1,
+            1,
+            &raw mut ow,
+            mp,
+            mp,
+            mp,
+            &raw mut sd,
+        )
+    };
+    if st != 0 || sd.is_null() {
+        return Err(os_err(st));
+    }
+    let _guard = LocalMem(sd);
+    verify_strict_owner(ow, usid)
+}
+
 fn is_system_or_admin_sid(sid: Raw) -> bool {
     // SAFETY: `sid` was validated by `IsValidSid` inside `read_allowed_ace`.
     unsafe {
@@ -3169,5 +3194,30 @@ mod tests {
             );
         }
         ensure_local_existing_dir(base).unwrap();
+    }
+
+    #[test]
+    fn verify_handle_owner_current_user_accepts_own_and_rejects_system_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own.db");
+        std::fs::write(&own, b"db").unwrap();
+        let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+        let own_h = win_fs::open_file_walk_no_follow(&own, acc, win_fs::SHARE_ALL).unwrap();
+        verify_handle_owner_current_user(&own_h).unwrap();
+
+        // Owner check ignores inherited or explicit deny ACEs on user-owned files.
+        let sid = current_user_sid_string().unwrap();
+        let deny_p = dir.path().join("deny-ace.db");
+        create_file_with_sddl(&deny_p, &format!("O:{sid}D:(D;;FW;;;BG)(A;;FA;;;{sid})"));
+        let deny_h = win_fs::open_file_walk_no_follow(&deny_p, acc, win_fs::SHARE_ALL).unwrap();
+        verify_handle_owner_current_user(&deny_h).unwrap();
+
+        // A system-owned binary is rejected with PermissionDenied.
+        let sys_p = win_fs::system_executable("kernel32.dll").unwrap();
+        let sys_h = win_fs::open_file_walk_no_follow(&sys_p, acc, win_fs::SHARE_ALL).unwrap();
+        assert_eq!(
+            verify_handle_owner_current_user(&sys_h).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
