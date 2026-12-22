@@ -750,17 +750,12 @@ async fn first_party_reply(
             _ => return Err(channel_unavailable()),
         };
         let owner = host.owner().ok_or_else(channel_unavailable)?;
-        let open = || {
-            !*lock(&host.input.closed)
-                && host.input.can_reply()
-                && host.session.with_open_input(|| {})
-                && host.expires_at_ms.is_some_and(|expiry| now_ms() < expiry)
-        };
+        let open = || host.still_authorized() && host.session.with_open_input(|| {});
         return host
             .env
             .read_slack(owner, chat, query, open)
             .await
-            .map(Reply::Value)
+            .map(|read| Reply::Prepared(crate::outbound::Prepared::slack(read)))
             .map_err(|reason| RemoteError::new(codes::CHANNEL_UNAVAILABLE, reason));
     }
     let Some(command_id @ Value::String(id)) = request.get("commandId") else {

@@ -11627,6 +11627,7 @@ Pages require `app-advisor` and that worktree. An unknown thread gives
 the last 256 accepted account, session, turn and message tuples across starts.
 Only these turns supply text. The prompt ID is the Slack message ID.
 The host checks access and the checkout again after I/O.
+At relay admission each Slack read still needs both switches and the same target.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.

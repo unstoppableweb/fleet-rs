@@ -14902,7 +14902,10 @@ mod leases {
             slack_settings(&rig.kernel, rig.worktree, true, true).await;
             let before = credentials.authority_generation();
             assert!(credentials.authority_settled(before));
+            let access = rig.kernel.remote_control().slack_reads();
+            assert!(access());
             slack_settings(&rig.kernel, target, enabled, master).await;
+            assert!(!access(), "Queued Slack {enabled} {master}");
             assert!(credentials.authority_settled(before), "Slack authority");
         }
         rig.kernel.shutdown().await;

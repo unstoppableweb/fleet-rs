@@ -79,6 +79,7 @@ struct SlackPending {
 
 #[derive(Default)]
 struct SlackState {
+    stale: Arc<AtomicBool>,
     turns: Arc<SlackTurns>,
     threads: SlackThreads,
     recent: std::collections::VecDeque<(String, serde_json::Value)>,
@@ -471,6 +472,11 @@ impl RemoteService {
                         && session.pinned.load(Ordering::Acquire)
                 })
             })
+    }
+
+    pub fn slack_reads(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let stale = self.inner.lock().slack.stale.clone();
+        Arc::new(move || !stale.load(Ordering::Acquire))
     }
 
     pub async fn read_slack(
@@ -1045,6 +1051,7 @@ impl RemoteService {
     }
 
     fn cancel_slack(inner: &mut Inner) {
+        std::mem::take(&mut inner.slack.stale).store(true, Ordering::Release);
         if let Some(pending) = &inner.slack.pending {
             pending.cancel.cancel();
         }
