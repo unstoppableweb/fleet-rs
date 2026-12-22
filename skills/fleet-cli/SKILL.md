@@ -384,7 +384,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   session-credential-only `Unauthorized` rejection fails immediately without
   retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
-  valid only while `run/fleetd.lock` is held. Only regular, non-symlink
+  valid only while `run/fleetd.lock` is held. On Windows, `fleet daemon stop`
+  connects with a 3-second budget (leaving `--timeout` for the exit wait) and
+  `fleet run tool` connects with up to `$FLEET_SPAWN_TIMEOUT` without spawning;
+  both retry outdated discovery (`run/daemon.json` pointing to an earlier pipe
+  or PID while a new holder is starting or rotating) through the full connect
+  budget and, if the daemon is still initializing at the deadline, report
+  `"fleetd is still starting..."` with a verified PID when bound. When
+  `run/daemon.json` is missing (including during a cold start before discovery
+  is written), neither retries missing discovery: `fleet daemon stop` reports
+  not running (`running: false` with `--json`) and `fleet run tool` reports
+  that the daemon is not running. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or
   corrupt progress metadata fall back to generic progress (or down status until
   the socket is ready); progress publication failures warn and do not abort
