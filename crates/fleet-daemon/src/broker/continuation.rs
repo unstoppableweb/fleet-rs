@@ -17,6 +17,21 @@ use crate::error::{ServiceError, ServiceResult};
 
 const WAKE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+/// Returns this wait and doubles the next one, up to two seconds.
+fn next_wake_wait(delay: &mut Duration) -> Duration {
+    let wait = *delay;
+    *delay = (wait * 2).min(Duration::from_secs(2));
+    wait
+}
+
+/// Logs the first failed restore, then only at each power of two.
+fn warn_wake_retry(session: SessionId, failures: &mut u32, error: &StoreError) {
+    *failures = failures.saturating_add(1);
+    if failures.is_power_of_two() {
+        tracing::warn!(%session, %error, failures, "delegate wait not restored yet; trying again");
+    }
+}
+
 /// A committed reopen Begin. Cleanup can only clear this exact marker.
 #[derive(Debug)]
 pub struct WriterReopen {
@@ -317,6 +332,7 @@ impl Inner {
         }
         let operation = Uuid::now_v7();
         let mut delay = WAKE_RETRY_DELAY;
+        let mut failures = 0;
         let (owner, revision) = 'probe: loop {
             if retry.is_closed() || self.closing() {
                 return Err(stale());
@@ -329,7 +345,8 @@ impl Inner {
             {
                 Ok(Some(current)) => current,
                 Ok(None) => return Err(stale()),
-                Err(_) => {
+                Err(error) => {
+                    warn_wake_retry(session, &mut failures, &error);
                     self.retry_wake(&mut delay, blocked.take()).await?;
                     continue;
                 }
@@ -365,11 +382,17 @@ impl Inner {
                             "receiver_busy"
                             | "reopen_in_progress"
                             | "reopen_revision_changed"
-                            | "turn_owner_mismatch" => continue 'probe,
+                            | "turn_owner_mismatch" => {
+                                self.retry_wake(&mut delay, blocked.take()).await?;
+                                continue 'probe;
+                            }
                             _ => return Err(ServiceError::conflict(reason).not_sent()),
                         },
                         Err(_) if retry.is_closed() => return Err(stale()),
-                        Err(_) => self.retry_wake(&mut delay, blocked.take()).await?,
+                        Err(error) => {
+                            warn_wake_retry(session, &mut failures, &error);
+                            self.retry_wake(&mut delay, blocked.take()).await?;
+                        }
                     }
                 }
             }
@@ -390,6 +413,8 @@ impl Inner {
             tokio::select! {
                 () = self.deps.shutdown.cancelled() => return Err(stale()),
                 notice = notice => if notice.is_none() { return Err(stale()); },
+                // A turn that ends while its session closes sends no notice.
+                () = tokio::time::sleep(next_wake_wait(&mut delay)) => {}
             }
         };
         #[cfg(all(test, feature = "test-support"))]
@@ -459,8 +484,7 @@ impl Inner {
         if let Some(blocked) = blocked {
             let _ = blocked.send(());
         }
-        let wait = *delay;
-        *delay = (wait * 2).min(Duration::from_secs(2));
+        let wait = next_wake_wait(delay);
         tokio::select! {
             () = self.deps.shutdown.cancelled() => Err(ServiceError::unavailable("the delegation broker is closing")),
             () = tokio::time::sleep(wait) => Ok(()),

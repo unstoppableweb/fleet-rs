@@ -10799,6 +10799,7 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
             Some(crate::error::UnsentCause::ParkBeforeDispatch)
         );
         assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+        wait_for_wake_restore(inner, receiver).await;
         let restored = retry_owner(&rig, receiver).await;
         assert_eq!(restored.turn, before.turn);
         assert_eq!(restored.wait, before.wait);
@@ -10809,6 +10810,14 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
     }))
     .await
     .unwrap();
+}
+
+async fn wait_for_wake_restore(inner: &Inner, receiver: SessionId) {
+    wait_for("the unused wake returns its slot", || async {
+        let state = inner.state.lock();
+        state.runs[&receiver].reservation.is_none().then_some(())
+    })
+    .await;
 }
 
 async fn delivery_input_count(inner: &Inner, receiver: SessionId) -> u32 {
@@ -10867,6 +10876,7 @@ async fn cutover_cold_person_send_restores_wait_on_owner_read_error() {
         assert_eq!(error.message, fleet_store::StoreError::Closed.to_string());
         assert!(error.not_sent);
         assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+        wait_for_wake_restore(inner, receiver).await;
         let restored = retry_owner(&rig, receiver).await;
         assert_eq!(restored.phase, OwnerPhase::Waiting);
         assert_eq!(restored.turn, before.turn);
@@ -11628,12 +11638,22 @@ async fn cutover_person_restore_outlives_the_caller() {
 
 #[tokio::test]
 async fn cutover_ordinary_wait_restores_person_wake_after_native_end() {
+    person_wake_after_native_end(false).await;
+}
+
+#[tokio::test]
+async fn cutover_refused_close_restores_person_wake_after_native_end() {
+    person_wake_after_native_end(true).await;
+}
+
+async fn person_wake_after_native_end(refuse_close: bool) {
     use fleet_protocol::request::{SendOptions, SendTurnIfBusy, SessionStateKind};
 
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
         enable_cutover(&rig).await;
         let root = rig.root().await;
+        let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
         let receiver = rig.idle_waiting_delegate(root).await;
         let inner = rig.inner();
         let before = retry_owner(&rig, receiver).await;
@@ -11665,14 +11685,19 @@ async fn cutover_ordinary_wait_restores_person_wake_after_native_end() {
         let reserved = retry_owner(&rig, receiver).await;
         assert!(reserved.slot_held);
         assert_eq!(reserved.provider_fence, Some(native.as_uuid()));
-        native_end(&rig, receiver, native).await;
-        wait_for("the original wait is available", || async {
-            inner.state.lock().runs[&receiver]
-                .reservation
-                .is_none()
-                .then_some(())
-        })
-        .await;
+        if refuse_close {
+            let (closing, refuse) = rig.probe.close_without_exit.arm(receiver);
+            *refusal.lock() = Some(receiver);
+            let (stopped, ()) = tokio::join!(rig.kernel.sessions.stop(receiver), async {
+                closing.await.unwrap();
+                native_end(&rig, receiver, native).await;
+                refuse.send(()).unwrap();
+            });
+            assert!(stopped.is_err(), "the harness refuses the close");
+        } else {
+            native_end(&rig, receiver, native).await;
+        }
+        wait_for_wake_restore(inner, receiver).await;
         let restored = retry_owner(&rig, receiver).await;
         assert_eq!(restored.turn, before.turn);
         assert_eq!(restored.wait, before.wait);
