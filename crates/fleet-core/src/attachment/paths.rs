@@ -1368,6 +1368,14 @@ fn needs_cross_authority_handle_check(real: &Path, other: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn open_cross_authority_candidate(
+    real: &Path,
+    existing: Option<&Path>,
+) -> io::Result<(fs::File, crate::win_fs::StableFileId)> {
+    open_candidate_anchor_no_follow(existing.unwrap_or(real))
+}
+
+#[cfg(windows)]
 fn windows_matches_protected_handle(
     real: &Path,
     existing: Option<&Path>,
@@ -1390,7 +1398,7 @@ fn windows_matches_protected_handle(
     let Ok(psid) = pid.stable_id() else {
         return !same_auth;
     };
-    let Ok((cf, csid)) = open_candidate_anchor_no_follow(real) else {
+    let Ok((cf, csid)) = open_cross_authority_candidate(real, existing) else {
         return true;
     };
     !handle_proven_distinct(&cf, csid, &pf, pid, psid)
@@ -1440,19 +1448,13 @@ fn open_source_for_location(path: &Path) -> io::Result<OpenedSource> {
     if !is_unnamed_source_stream(&file, &real)? {
         return Err(protected());
     }
-    let mut seen_ids = Vec::with_capacity(popped_dirs.len());
     let mut traversed_dirs = Vec::with_capacity(popped_dirs.len());
     for dir in popped_dirs {
         check_handle_identity(&dir, false)?;
-        let sid = crate::win_fs::file_identity(&dir)?.stable_id()?;
-        if seen_ids.contains(&sid) {
-            continue;
-        }
         let dir_real = crate::win_fs::handle_final_path(&dir)?;
         if !is_unnamed_source_stream(&dir, &dir_real)? {
             return Err(protected());
         }
-        seen_ids.push(sid);
         traversed_dirs.push((dir_real, dir));
     }
     let deferred = not_a_dir.then(|| io::ErrorKind::NotADirectory.into());
@@ -4799,7 +4801,73 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_cross_authority_and_regular_file_root_checks() -> io::Result<()> {
+    fn windows_regular_file_root_and_anchor_checks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        assert!(needs_cross_authority_handle_check(
+            Path::new(r"\\localhost\C$\a"),
+            Path::new(r"C:\b")
+        ));
+        assert!(needs_cross_authority_handle_check(
+            Path::new(r"D:\a"),
+            Path::new(r"C:\b")
+        ));
+        assert!(!needs_cross_authority_handle_check(
+            Path::new(r"C:\a"),
+            Path::new(r"C:\b")
+        ));
+        assert!(!needs_cross_authority_handle_check(
+            Path::new(r"C:\a"),
+            Path::new(r"\\localhost\share\b")
+        ));
+
+        let anchor = home.join("anchor.txt");
+        fs::write(&anchor, b"file")?;
+        let missing_below_file = anchor.join("missing.txt");
+        let loc = SourceLocation::resolve(&missing_below_file)?;
+        let (base, _) = loc.missing.as_ref().expect("missing below regular file");
+        assert_eq!(base, &anchor.canonicalize()?);
+        let (cf, csid) = open_cross_authority_candidate(&loc.real, Some(base))?;
+        let (af, _) = open_source_no_follow(&anchor)?;
+        assert_eq!(csid, crate::win_fs::file_identity(&af)?.stable_id()?);
+        let other = home.join("other_dir");
+        fs::create_dir(&other)?;
+        let (of, _) = open_source_no_follow(&other)?;
+        let oid = crate::win_fs::file_identity(&of)?;
+        assert!(handle_proven_distinct(
+            &cf,
+            csid,
+            &of,
+            oid,
+            oid.stable_id()?
+        ));
+
+        let cs_dir = home.join("cs");
+        fs::create_dir(&cs_dir)?;
+        crate::win_fs::tests::enable_case_sensitive_dir(&cs_dir)?;
+        let (upper, lower) = (cs_dir.join("Sub"), cs_dir.join("sub"));
+        fs::create_dir(&upper)?;
+        fs::create_dir(&lower)?;
+        fs::write(upper.join("node"), b"file")?;
+        let sib_dir = lower.join("node");
+        fs::create_dir(&sib_dir)?;
+        let sib_file = sib_dir.join("secret");
+        fs::write(&sib_file, b"ok")?;
+        check_against(
+            &sib_file,
+            &sib_file.canonicalize()?,
+            None,
+            [upper.join("node").join("secret")].into_iter(),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local administrative share and FLEET_WINDOWS_UNC_TESTS=1"]
+    fn windows_localhost_admin_share_cross_authority_checks() -> io::Result<()> {
+        if std::env::var_os("FLEET_WINDOWS_UNC_TESTS").is_none() {
+            return Ok(());
+        }
         let (dir, tgt) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let (home, real_tgt) = (dir.path().canonicalize()?, tgt.path().canonicalize()?);
         let plain_tgt = crate::win_fs::strip_verbatim(&real_tgt.to_string_lossy());
@@ -4873,21 +4941,7 @@ mod tests {
             .kind(),
             denied
         );
-        crate::win_fs::tests::enable_case_sensitive_dir(&home)?;
-        let (upper, lower) = (home.join("Sub"), home.join("sub"));
-        fs::create_dir(&upper)?;
-        fs::create_dir(&lower)?;
-        fs::write(upper.join("node"), b"file")?;
-        let sib_dir = lower.join("node");
-        fs::create_dir(&sib_dir)?;
-        let sib_file = sib_dir.join("secret");
-        fs::write(&sib_file, b"ok")?;
-        check_against(
-            &sib_file,
-            &sib_file.canonicalize()?,
-            None,
-            [upper.join("node").join("secret")].into_iter(),
-        )
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -4954,11 +5008,16 @@ mod tests {
         fs::remove_dir(&junc)?;
         let plain_long_dir = strip_verbatim_os(&long_dir.canonicalize()?);
         let plain_long_file = strip_verbatim_os(&long_canon);
-        let short_dir = distinct_short_alias(&short_path_name_w(&plain_long_dir)?, &plain_long_dir)
-            .expect("8.3 short alias for long directory");
-        let short_file =
-            distinct_short_alias(&short_path_name_w(&plain_long_file)?, &plain_long_file)
-                .expect("8.3 short alias for long file");
+        let (Some(short_dir), Some(short_file)) = (
+            distinct_short_alias(&short_path_name_w(&plain_long_dir)?, &plain_long_dir),
+            distinct_short_alias(&short_path_name_w(&plain_long_file)?, &plain_long_file),
+        ) else {
+            eprintln!(
+                "skipping 8.3 short-name source assertions: volume did not assign distinct 8.3 aliases for {}",
+                plain_long_file.display()
+            );
+            return Ok(());
+        };
         assert_eq!(fs::canonicalize(&short_file)?, long_canon);
         let loc = SourceLocation::resolve(&short_file)?;
         assert_eq!(loc.path(), long_canon.as_path());
@@ -5009,23 +5068,30 @@ mod tests {
         fs::write(&prot_file, b"secret")?;
         fs::write(&sib_file, b"ok")?;
         let plain_parent = strip_verbatim_os(&long_parent);
-        let short_parent = distinct_short_alias(&short_path_name_w(&plain_parent)?, &plain_parent)
-            .expect("8.3 short alias for protected root ancestor");
-        let short_root = short_parent.join("Sub").join("secret");
+        let Some(short_parent) =
+            distinct_short_alias(&short_path_name_w(&plain_parent)?, &plain_parent)
+        else {
+            eprintln!(
+                "skipping 8.3 short-name sibling test: volume did not assign a distinct 8.3 alias for {}",
+                plain_parent.display()
+            );
+            return Ok(());
+        };
+        let short_root = short_parent.join("Sub");
+        let short_cand = short_parent.join("sub").join("ok.txt");
+        assert!(crate::win_fs::path_starts_with_ci(&short_cand, &short_root));
         assert!(matches!(
             crate::win_fs::inspect_walk_no_follow(&short_root)?,
             crate::win_fs::WalkProbe::Entry(_)
         ));
         check_against(
-            &sib_file,
+            &short_cand,
             &sib_file.canonicalize()?,
             None,
             [short_root].into_iter(),
         )?;
         assert_eq!(
-            open_regular(&short_parent.join("sub").join("ok.txt"))
-                .unwrap_err()
-                .kind(),
+            open_regular(&short_cand).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         Ok(())
@@ -5090,27 +5156,34 @@ mod tests {
         );
 
         let plain_codex = strip_verbatim_os(&codex);
-        let short_codex = distinct_short_alias(&short_path_name_w(&plain_codex)?, &plain_codex)
-            .expect("8.3 short alias for protected directory");
-        let short_codex_leaf = short_codex.file_name().expect("short leaf");
-        let via_short_codex = plain_home
-            .join("work")
-            .join("..")
-            .join(short_codex_leaf)
-            .join("..")
-            .join("work")
-            .join("note.txt");
-        let codex_ops = PolicyOps {
-            env_var: &|name| (name == "CODEX_HOME").then(|| codex.as_os_str().to_owned()),
-            ..PolicyOps::system()
-        };
-        assert_eq!(
-            SourceLocation::resolve(&via_short_codex)?
-                .admit_attachment_in(&fleet, &home, crate::SessionId::new(), &codex_ops)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        if let Some(short_codex) =
+            distinct_short_alias(&short_path_name_w(&plain_codex)?, &plain_codex)
+        {
+            let short_codex_leaf = short_codex.file_name().expect("short leaf");
+            let via_short_codex = plain_home
+                .join("work")
+                .join("..")
+                .join(short_codex_leaf)
+                .join("..")
+                .join("work")
+                .join("note.txt");
+            let codex_ops = PolicyOps {
+                env_var: &|name| (name == "CODEX_HOME").then(|| codex.as_os_str().to_owned()),
+                ..PolicyOps::system()
+            };
+            assert_eq!(
+                SourceLocation::resolve(&via_short_codex)?
+                    .admit_attachment_in(&fleet, &home, crate::SessionId::new(), &codex_ops)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        } else {
+            eprintln!(
+                "skipping 8.3 short-name parent traversal assertion: volume did not assign a distinct 8.3 alias for {}",
+                plain_codex.display()
+            );
+        }
 
         let own_sid = crate::SessionId::new();
         let other_sid = crate::SessionId::new();

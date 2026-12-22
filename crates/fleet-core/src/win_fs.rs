@@ -957,24 +957,36 @@ pub(crate) fn open_entry_walk_pinned_no_follow(
     Ok((Some(parent), entry))
 }
 
+const MAX_SOURCE_WALK_COMPONENTS: usize = 256;
+
 /// Opens a source path without following reparse points, resolving NTFS 8.3 short aliases and
-/// non-verbatim `.`/`..` segments across verified ordinary directories and retaining handles to
-/// intermediate directories popped by `..`.
+/// non-verbatim `.`/`..` segments across verified ordinary directories and retaining unique
+/// handles to intermediate directories popped by `..`.
 pub(crate) fn open_source_walk_pinned_no_follow(
     path: &Path,
 ) -> io::Result<(Option<PinnedParent>, File, Vec<File>)> {
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
     let (root_w, tail_start, verbatim) = parse_walk_prefix(&raw)?;
+    let dot = [u16::from(b'.')];
+    let dotdot = [u16::from(b'.'), u16::from(b'.')];
+    let mut segs = Vec::new();
+    let mut non_empty = 0usize;
+    for seg in raw[tail_start..]
+        .split(|&u| is_sep(u))
+        .filter(|s| !s.is_empty())
+    {
+        non_empty += 1;
+        if non_empty > MAX_SOURCE_WALK_COMPONENTS {
+            return Err(err_k(ErrorKind::InvalidInput, "too many path components"));
+        }
+        if verbatim || seg != dot {
+            segs.push(seg);
+        }
+    }
     if verbatim {
         let (parent, entry) = open_entry_walk_pinned_no_follow(path, false)?;
         return Ok((parent, entry, Vec::new()));
     }
-    let dot = [u16::from(b'.')];
-    let dotdot = [u16::from(b'.'), u16::from(b'.')];
-    let segs: Vec<&[u16]> = raw[tail_start..]
-        .split(|&u| is_sep(u))
-        .filter(|s| !s.is_empty() && *s != dot)
-        .collect();
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     if segs.is_empty() {
         let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
@@ -984,13 +996,22 @@ pub(crate) fn open_source_walk_pinned_no_follow(
         Ok(())
     })?];
     let mut popped_dirs = Vec::new();
+    let mut popped_ids = Vec::new();
     for (i, seg) in segs.iter().enumerate() {
         let is_last = i + 1 == segs.len();
         if *seg == dotdot {
             if pinned.len() > 1
                 && let Some(popped) = pinned.pop()
             {
-                popped_dirs.push(popped);
+                let id = file_identity(&popped)?;
+                if id.is_reparse_point() {
+                    return Err(err_k(ErrorKind::PermissionDenied, "reparse point"));
+                }
+                let sid = id.stable_id()?;
+                if !popped_ids.contains(&sid) {
+                    popped_ids.push(sid);
+                    popped_dirs.push(popped);
+                }
             }
             continue;
         }
@@ -3177,5 +3198,44 @@ pub(crate) mod tests {
         assert_denied(distinct_authority_volumes(99, 42, &ur, &cr, || true));
         assert_denied(distinct_authority_volumes(99, 42, &zr, &cr, || false));
         assert!(distinct_authority_volumes(99, 42, &zr, &cr, || true).unwrap());
+    }
+
+    #[test]
+    fn source_walk_bounds_components_and_deduplicates_popped_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let locked = root.join("locked");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        let note = work.join("note.txt");
+        std::fs::write(&note, b"ok").unwrap();
+        let plain_root = PathBuf::from(strip_verbatim(&root.to_string_lossy()));
+
+        let mut repeated = plain_root.clone();
+        for _ in 0..10 {
+            repeated.push("work");
+            repeated.push("..");
+        }
+        repeated.push("work");
+        repeated.push("note.txt");
+        let (_parent, _file, popped) = open_source_walk_pinned_no_follow(&repeated).unwrap();
+        assert_eq!(popped.len(), 1);
+
+        let _del = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(0x0200_0000)
+            .open(&locked)
+            .unwrap();
+        let mut over_budget = plain_root;
+        for _ in 0..130 {
+            over_budget.push("locked");
+            over_budget.push("..");
+        }
+        over_budget.push("work");
+        over_budget.push("note.txt");
+        let err = open_source_walk_pinned_no_follow(&over_budget).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }
