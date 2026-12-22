@@ -46,9 +46,10 @@ use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
-use super::settle::{DAEMON_RESTARTED, Outcome};
+use super::settle::Outcome;
 use super::state::{
-    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
+    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, NoticeRun, Notices, Recovery,
+    State, TurnStamp,
 };
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
@@ -101,46 +102,26 @@ pub(super) enum Delivery {
     Undeliverable,
 }
 
-/// Whether the delegate was cut off by the daemon going down (it did not
-/// finish, fail or get stopped by anyone: it can simply be continued).
-fn restarted(e: &NoticeEntry) -> bool {
-    e.status == DelegationStatus::Stopped
-        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED)
-}
-
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    let mut s = if restarted(e) {
-        format!(
-            "delegate {} ({}) was interrupted before it finished: the daemon restarted",
-            e.title, e.child
-        )
-    } else {
-        let mut s = format!(
-            "delegate {} ({}) finished: {}",
-            e.title,
-            e.child,
-            e.status.as_str()
-        );
-        if let Some((reason, released)) = &e.reason {
-            let _ = write!(s, " ({reason})");
-            if *released {
-                s.push_str("; background wait timed out after 1 hour; the session continues");
-            }
+    let mut s = format!(
+        "delegate {} ({}) finished: {}",
+        e.title,
+        e.child,
+        e.status.as_str()
+    );
+    if let Some((reason, released)) = &e.reason {
+        let _ = write!(s, " ({reason})");
+        if *released {
+            s.push_str("; background wait timed out after 1 hour; the session continues");
         }
-        s
-    };
-    if e.generation > 1 {
-        let _ = write!(s, ", run {}", e.generation);
     }
-    if restarted(e) {
-        s.push_str(
-            "; its session is kept: call fleet_delegate_message to continue it, \
-             or fleet_delegate_output to see how far it got",
-        );
-    } else {
-        s.push_str("; call fleet_delegate_output for details");
+    if let NoticeRun::Generation(generation) = e.run
+        && generation > 1
+    {
+        let _ = write!(s, ", run {generation}");
     }
+    s.push_str("; call fleet_delegate_output for details");
     s
 }
 
@@ -155,23 +136,14 @@ fn remaining(kids: u32) -> String {
 
 /// The text of a notice turn for `entries`.
 pub(super) fn notice_text(entries: &[NoticeEntry]) -> String {
+    let interrupted = entries.iter().filter(|entry| entry.restart()).count();
+    if interrupted > 0 {
+        return restart_summary(entries, interrupted);
+    }
     match entries {
         [one] => line(one),
         many => {
-            let interrupted = many.iter().filter(|e| restarted(e)).count();
-            let mut s = if interrupted == many.len() {
-                format!(
-                    "The daemon restarted; {} delegates were interrupted before they finished:",
-                    many.len()
-                )
-            } else if interrupted > 0 {
-                format!(
-                    "{} delegates reported ({interrupted} interrupted because the daemon restarted):",
-                    many.len()
-                )
-            } else {
-                format!("{} delegates finished:", many.len())
-            };
+            let mut s = format!("{} delegates finished:", many.len());
             for e in many.iter().take(MAX_NOTICE_LINES) {
                 s.push_str("\n- ");
                 s.push_str(&line(e));
@@ -186,6 +158,45 @@ pub(super) fn notice_text(entries: &[NoticeEntry]) -> String {
             s
         }
     }
+}
+
+fn restart_summary(entries: &[NoticeEntry], interrupted: usize) -> String {
+    let mut text = format!("The daemon restarted; interrupted child sessions: {interrupted}");
+    let priority = entries.iter().filter(|entry| entry.restart());
+    let ordinary = entries.iter().filter(|entry| !entry.restart());
+    for entry in priority.chain(ordinary).take(MAX_NOTICE_LINES) {
+        if !entry.restart() || entry.status == DelegationStatus::Failed {
+            let _ = write!(text, "\n- {}", line(entry));
+        } else if let NoticeRun::Generation(generation) = entry.run {
+            let _ = write!(
+                text,
+                "\n- {}, run {generation}: {}",
+                entry.child,
+                entry.status.as_str()
+            );
+        } else {
+            let _ = write!(text, "\n- {}: interrupted", entry.child);
+        }
+        match entry.recovery {
+            Some(Recovery::Resumed) => text.push_str("; session resumed"),
+            Some(Recovery::Failed) => text.push_str("; resume failed"),
+            None => {}
+        }
+    }
+    if entries.len() > MAX_NOTICE_LINES {
+        let _ = write!(
+            text,
+            "\n- ... and {} more",
+            entries.len() - MAX_NOTICE_LINES
+        );
+    }
+    text.push_str("\nCheck fleet_sessions for current state.");
+    if entries.iter().any(|entry| entry.generation_key().is_some()) {
+        text.push_str(
+            " Check fleet_delegates before using fleet_delegate_message to continue a delegate.",
+        );
+    }
+    text
 }
 
 fn notice_ctx() -> RequestCtx {
@@ -775,6 +786,18 @@ impl Inner {
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
+            if row
+                .interrupted
+                .as_deref()
+                .is_some_and(|record| record.mid_turn)
+                && batch.only_restart_news()
+            {
+                batch.hold_all();
+                return Delivery::Held;
+            }
+            if matches!(row.state, SessionState::Running { .. }) && batch.has_direct() {
+                return Delivery::Later;
+            }
             if fallback_only
                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
                 && now < batch.deadline(limits.notice_quiet, limits.notice_cap)
@@ -1162,7 +1185,11 @@ impl Inner {
                 if let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
-                    self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
+                    self.record_unresolved_steer(
+                        run,
+                        stamp,
+                        entries.iter().filter_map(NoticeEntry::generation_key),
+                    );
                 }
                 Self::retire_claimed_reports(&mut st, parent, life, &entries);
                 Delivery::Fenced
@@ -2177,13 +2204,21 @@ impl TurnClaim for Claim {
         if self.life.is_none() || self.inner.delivery.get().is_none() {
             return Box::pin(std::future::ready(Ok(false)));
         }
-        let Some((owner, conditions)) = owner else {
+        let Some((owner, mut conditions)) = owner else {
             return Box::pin(std::future::ready(Err(ServiceError::conflict(
                 "turn_owner_required",
             )
             .not_sent())));
         };
         let parent = self.session;
+        conditions.restart_reports = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.run {
+                NoticeRun::Interruption(at) => Some((entry.child, at)),
+                NoticeRun::Generation(_) => None,
+            })
+            .collect();
         let acceptance = Acceptance {
             parent,
             target: InputTarget { turn, steer: None },
@@ -2287,10 +2322,11 @@ fn report_source(entries: &[NoticeEntry]) -> SentSource {
 fn report_ids(parent: SessionId, entries: &[NoticeEntry]) -> Vec<GenerationId> {
     entries
         .iter()
-        .map(|entry| GenerationId {
+        .filter_map(NoticeEntry::generation_key)
+        .map(|(child, generation)| GenerationId {
             parent,
-            child: entry.child,
-            generation: entry.generation,
+            child,
+            generation,
         })
         .collect()
 }
@@ -2308,12 +2344,14 @@ impl Drop for Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::settle::DAEMON_RESTARTED;
     use crate::broker::state::{Hold, ReportTiming};
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
         NoticeEntry {
             child: SessionId::new(),
-            generation,
+            run: NoticeRun::Generation(generation),
+            recovery: None,
             status,
             title: title.into(),
             reason: None,
@@ -2350,20 +2388,20 @@ mod tests {
         let mut e = entry("review", DelegationStatus::Stopped, 2);
         e.reason = Some((DAEMON_RESTARTED.into(), false));
         let text = notice_text(std::slice::from_ref(&e));
-        assert!(text.contains("was interrupted before it finished: the daemon restarted"));
-        assert!(text.contains(", run 2;"), "{text}");
+        assert!(text.contains("interrupted child sessions: 1"));
+        assert!(text.contains(", run 2: stopped"), "{text}");
         assert!(text.contains("fleet_delegate_message"), "{text}");
         assert!(!text.contains("finished: stopped"), "{text}");
 
         let done = entry("other", DelegationStatus::Completed, 1);
         let text = notice_text(&[e.clone(), e.clone()]);
         assert!(
-            text.starts_with("The daemon restarted; 2 delegates were interrupted"),
+            text.starts_with("The daemon restarted; interrupted child sessions: 2"),
             "{text}"
         );
         let text = notice_text(&[e, done]);
         assert!(
-            text.starts_with("2 delegates reported (1 interrupted because the daemon restarted):"),
+            text.starts_with("The daemon restarted; interrupted child sessions: 1"),
             "{text}"
         );
     }

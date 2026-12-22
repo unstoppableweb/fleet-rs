@@ -69,6 +69,17 @@ fn input_fingerprint(
     conditions: &InputConditions,
     acceptance: &Acceptance,
 ) -> Result<[u8; 32]> {
+    if !conditions.restart_reports.is_empty() {
+        return fingerprint((
+            owner,
+            conditions.waiting,
+            acceptance,
+            conditions.handoff,
+            conditions.superseding,
+            conditions.followups.as_ref(),
+            &conditions.restart_reports,
+        ));
+    }
     if !conditions.followups.is_empty() {
         return fingerprint((
             owner,
@@ -111,6 +122,7 @@ pub(super) fn accept(
                 || conditions.superseding.is_some()
                 || conditions.handoff.is_some()
                 || !conditions.followups.is_empty()
+                || !conditions.restart_reports.is_empty()
                 || !acceptance.reports.is_empty()))
     {
         return Err(refused("turn_owner_mismatch"));
@@ -201,6 +213,21 @@ pub(super) fn accept(
         }
     }
     followup::admit(conn, acceptance.parent, &conditions.followups)?;
+    for (child, at) in &conditions.restart_reports {
+        let changed = conn
+            .prepare_cached(
+                "UPDATE session_restart_reports SET accepted = 1
+             WHERE parent_id = ?1 AND child_id = ?2 AND interrupted_at = ?3 AND accepted = 0",
+            )?
+            .execute(params![
+                acceptance.parent.as_bytes(),
+                child.as_bytes(),
+                at.as_millis()
+            ])?;
+        if changed != 1 {
+            return Err(refused("restart report is not unread for this parent"));
+        }
+    }
     super::accept(conn, operation, acceptance, data, false)?;
     conn.prepare_cached(
         "INSERT INTO broker_delivery_owner_operations

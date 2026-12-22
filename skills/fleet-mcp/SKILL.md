@@ -34,6 +34,12 @@ Restart continuations wait up to 30 seconds through a definite native Busy refus
 failures retain `resume_error`. Per-session `restart_resumed`, `restart_continued`, and
 `restart_resume_failed` notices and daemon logs report the outcome and failure reason.
 
+After restart, each affected parent gets one grouped report of interrupted child
+turns and delegate runs. It can lead your continuation, arrive as a notice turn,
+or wait until your parked session reopens. A stopped run can already have a new
+generation. Check `fleet_sessions` and `fleet_delegates` before sending a follow-up;
+do not resume all children just because the previous runs were interrupted.
+
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
 seconds, absent when the reset is unknown. Fleet schedules a retry shortly after the reset.

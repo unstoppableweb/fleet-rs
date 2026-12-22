@@ -3225,6 +3225,7 @@ impl Kernel {
         let policy = self.deps.on_restart.info();
         tracing::info!(on_restart = ?policy.on_restart, stored = policy.stored, "restart recovery policy selected");
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
+            self.broker.finish_restart(None);
             return;
         }
         let kernel = Arc::clone(self);
@@ -3241,6 +3242,7 @@ impl Kernel {
                 .sessions
                 .resume_interrupted(&ctx, &kernel.broker, Vec::new(), true, true, true)
                 .await;
+            kernel.broker.finish_restart(result.as_ref().ok());
             match result {
                 Ok(outcome) => tracing::info!(
                     resumed = outcome.resumed.len(),

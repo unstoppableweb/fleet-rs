@@ -7844,6 +7844,13 @@ async fn delegation_can_be_turned_off() {
 async fn work_left_running_by_a_previous_daemon_is_settled_and_its_notice_is_held() {
     let rig = rig(limits()).await;
     let root = rig.root(FAST).await;
+    let direct = rig
+        .kernel
+        .sessions
+        .create_child(&RequestCtx::internal(), root.id, create(FAST, rig.worktree))
+        .await
+        .unwrap();
+    rig.send(direct.id, "!wait").await;
     let (out, _) = rig
         .host_call(
             root.id,
@@ -7972,12 +7979,13 @@ async fn work_left_running_by_a_previous_daemon_is_settled_and_its_notice_is_hel
         .collect();
     let last = user.last().unwrap();
     assert!(
-        last.starts_with(
-            "[delegate update]\nThe daemon restarted; 2 delegates were interrupted before they finished:"
-        ),
+        last.starts_with("[delegate update]\nThe daemon restarted; interrupted child sessions: 3"),
         "{last}"
     );
     assert!(!last.contains("finished: stopped"), "{last}");
+    for delegate in [child, second, direct.id] {
+        assert_eq!(last.matches(&delegate.to_string()).count(), 1, "{last}");
+    }
     assert!(last.contains("fleet_delegate_message"), "{last}");
     assert!(last.ends_with("welcome back"), "{last}");
     wait_for("both marked delivered", || async {
@@ -10382,7 +10390,7 @@ async fn assert_orphan_report_delivered_once(
     wait::turn_ended(&rig.kernel, review, receipt.target.turn).await;
     assert!(rig.delegation(review, track.child).await.notified);
     let transcript = rig.user_texts(review).await.join("\n");
-    let report = format!("({})", track.child);
+    let report = format!("- {}, run {}: stopped", track.child, track.generation);
     assert_eq!(transcript.matches(&report).count(), 1, "{transcript}");
 }
 

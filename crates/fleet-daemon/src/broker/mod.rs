@@ -1087,6 +1087,13 @@ impl Broker {
     pub async fn start(&self) -> ServiceResult<()> {
         if self.inner.deps.config.delegation {
             if self.inner.delivery.get().is_some() {
+                self.inner
+                    .deps
+                    .store
+                    .write(fleet_store::WriteCmd::BrokerDelivery(Box::new(
+                        fleet_store::broker_delivery::Write::CaptureRestartReports,
+                    )))
+                    .await?;
                 self.inner.restore_recovery_charges().await?;
                 self.inner.seed_cutover_wakes().await?;
             } else {
@@ -1102,6 +1109,40 @@ impl Broker {
             for parent in parents {
                 self.inner.arm_notice_locked(&mut state, parent);
             }
+        }
+    }
+
+    pub(crate) fn finish_restart(
+        &self,
+        outcome: Option<&fleet_protocol::response::InterruptedOutcome>,
+    ) {
+        let mut outcomes = std::collections::HashMap::new();
+        if let Some(outcome) = outcome {
+            outcomes.extend(
+                outcome
+                    .resumed
+                    .iter()
+                    .map(|&id| (id, state::Recovery::Resumed)),
+            );
+            outcomes.extend(
+                outcome
+                    .failed
+                    .iter()
+                    .map(|failure| (failure.session, state::Recovery::Failed)),
+            );
+        }
+        let mut state = self.inner.state.lock();
+        state.restart_finished = true;
+        let mut wakes = Vec::new();
+        for (&parent, batch) in &mut state.notices {
+            if self.inner.sessions.is_live(parent) && batch.release_restart(Some(&outcomes)) {
+                wakes.push(parent);
+            }
+        }
+        drop(state);
+        for parent in wakes {
+            self.inner.repin(parent);
+            self.inner.arm_notice(parent);
         }
     }
 

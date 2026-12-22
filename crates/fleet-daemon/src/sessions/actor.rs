@@ -4666,6 +4666,7 @@ impl Actor {
                 handoff,
                 waiting,
                 superseding,
+                restart_reports: Vec::new(),
                 followups: dispatch_fence
                     .as_ref()
                     .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups)),

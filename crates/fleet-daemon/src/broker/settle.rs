@@ -34,7 +34,7 @@ use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life,
-    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    NoticeEntry, NoticeRun, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -2133,7 +2133,7 @@ impl Inner {
         entries.iter().fold(st.kids_of(parent), |kids, entry| {
             let ends = st.runs.get(&entry.child).is_some_and(|run| {
                 run.rec.parent == parent
-                    && run.rec.generation == entry.generation
+                    && entry.run == NoticeRun::Generation(run.rec.generation)
                     && !Self::continues(run, entry.status)
             });
             kids.saturating_sub(u32::from(ends))
@@ -2190,7 +2190,8 @@ impl Inner {
             st.notices_of(parent, quiet_start).add(
                 NoticeEntry {
                     child,
-                    generation,
+                    run: NoticeRun::Generation(generation),
+                    recovery: None,
                     status,
                     title: record.description.clone(),
                     reason: record.reason.clone().map(|reason| (reason, false)),
@@ -2555,7 +2556,7 @@ impl Inner {
                 () = self.deps.shutdown.cancelled() => return Err(ServiceError::unavailable("report recovery was cancelled")),
                 page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, read) => page,
             };
-            let Ok(Ok(page)) = page else {
+            let Ok(Ok((page, direct))) = page else {
                 if delay == REPORT_READ_RETRY_MIN {
                     tracing::warn!(%parent, "retrying an unread delegation report page for a newly opened session");
                 }
@@ -2588,7 +2589,7 @@ impl Inner {
             };
             let limits = self.limits();
             let at = tokio::time::Instant::now().into_std();
-            for mut entry in page.iter().filter_map(durable_entry) {
+            for mut entry in page.iter().filter_map(durable_entry).chain(direct) {
                 entry.hold = Hold::No;
                 entry.busy_steer_at =
                     NoticeEntry::busy_deadline(at, limits.notice_quiet, limits.notice_cap);
@@ -2618,14 +2619,34 @@ impl Inner {
         &self,
         parent: SessionId,
         cursor: Option<GenerationId>,
-    ) -> Result<Vec<Generation>, fleet_store::StoreError> {
+    ) -> fleet_store::Result<(Vec<Generation>, Vec<NoticeEntry>)> {
         #[cfg(test)]
         if cursor.is_some() && self.gates.seed_tail_read_error.take(parent) {
             return Err(fleet_store::StoreError::Closed);
         }
         self.deps
             .store
-            .read(move |conn| unread(conn, parent, cursor, UNREAD_PAGE))
+            .read(move |conn| {
+                let direct = if cursor.is_none() {
+                    fleet_store::broker_delivery::unread_restart_reports(conn, parent)?
+                        .into_iter()
+                        .map(|(child, at)| NoticeEntry {
+                            child,
+                            run: NoticeRun::Interruption(at),
+                            recovery: None,
+                            status: DelegationStatus::Stopped,
+                            title: CompactString::default(),
+                            reason: None,
+                            timing: ReportTiming::Recovered(at),
+                            busy_steer_at: None,
+                            hold: Hold::ForPerson,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok((unread(conn, parent, cursor, UNREAD_PAGE)?, direct))
+            })
             .await
     }
 
@@ -2813,16 +2834,17 @@ impl Inner {
     }
 
     fn mark_released(st: &mut State, parent: SessionId, entry: &mut NoticeEntry) {
-        if entry.status == DelegationStatus::Failed
+        if let NoticeRun::Generation(generation) = entry.run
+            && entry.status == DelegationStatus::Failed
             && let Some((reason, released)) = &mut entry.reason
             && reason.as_str() == "background_wait_timeout"
         {
-            let key = (parent, entry.child, entry.generation);
+            let key = (parent, entry.child, generation);
             if let Some(index) = st.released_waits.iter().position(|id| *id == key) {
                 st.released_waits.remove(index);
                 *released = true;
             } else if let Some(run) = st.runs.get(&entry.child)
-                && (run.rec.parent, run.rec.generation) == (parent, entry.generation)
+                && (run.rec.parent, run.rec.generation) == (parent, generation)
             {
                 *released = run.expiry_active();
             }
@@ -2841,15 +2863,12 @@ impl Inner {
             if self.state.lock().notices_in(parent, life).is_none() {
                 return;
             }
-            let read = self
-                .deps
-                .store
-                .read(move |conn| unread(conn, parent, cursor, UNREAD_PAGE));
+            let read = self.read_cutover_page(parent, cursor);
             let page = tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, read) => page,
             };
-            let Ok(Ok(page)) = page else {
+            let Ok(Ok((page, direct))) = page else {
                 if delay == REPORT_READ_RETRY_MIN {
                     tracing::warn!(%parent, "retrying an unread delegation report page");
                 }
@@ -2865,7 +2884,7 @@ impl Inner {
                 return;
             }
             let now = tokio::time::Instant::now().into_std();
-            for mut entry in page.iter().filter_map(durable_entry) {
+            for mut entry in page.iter().filter_map(durable_entry).chain(direct) {
                 Self::mark_released(&mut st, parent, &mut entry);
                 entry.hold = Hold::ForPerson;
                 st.notices_of(parent, now).add_late(entry, now);
@@ -2908,10 +2927,11 @@ impl Inner {
                     limits.notice_cap,
                 )
             });
-            let news = st
-                .notices
-                .get_mut(&parent)
-                .is_some_and(|batch| batch.opened(busy_steer_at));
+            let restart = st.restart_finished && self.sessions.is_live(parent);
+            let news = st.notices.get_mut(&parent).is_some_and(|batch| {
+                let news = batch.opened(busy_steer_at);
+                (restart && batch.release_restart(None)) || news
+            });
             self.reconcile_parent_wait_locked(&mut st, parent);
             // A delegate waiting for its reports: a delivery tried during
             // the reopen found it starting and scheduled nothing, and an
@@ -2953,16 +2973,23 @@ struct Loading<'a> {
 impl Drop for Loading<'_> {
     fn drop(&mut self) {
         let mut st = self.inner.state.lock();
+        let restart = st.restart_finished
+            && !st.away.contains_key(&self.parent)
+            && self.inner.sessions.is_live(self.parent);
         let Some(batch) = st.notices_in(self.parent, self.life) else {
             return;
         };
         batch.end_load();
+        let wake = restart && batch.release_restart(None);
         if batch.is_idle() && !batch.delivering {
             st.notices.remove(&self.parent);
         }
         self.inner.interest_changed(&st, self.parent);
         self.inner
             .reconcile_parent_wait_locked(&mut st, self.parent);
+        if wake {
+            self.inner.arm_notice_locked(&mut st, self.parent);
+        }
     }
 }
 
@@ -2983,7 +3010,8 @@ fn durable_entry(generation: &Generation) -> Option<NoticeEntry> {
 fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
     NoticeEntry {
         child: rec.child,
-        generation: result.generation,
+        run: NoticeRun::Generation(result.generation),
+        recovery: None,
         status: result.status,
         title: rec.description.clone(),
         reason: result.reason.clone().map(|reason| (reason, false)),

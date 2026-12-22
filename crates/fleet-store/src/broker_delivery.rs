@@ -226,11 +226,13 @@ pub struct InputConditions {
     pub deadline: Option<Instant>,
     pub handoff: Option<HandoffInput>,
     pub followups: Arc<[Uuid]>,
+    pub restart_reports: Vec<(SessionId, Timestamp)>,
 }
 
 /// Writes performed by the store's group-committing writer.
 #[derive(Debug, Clone)]
 pub enum Write {
+    CaptureRestartReports,
     BeginImport(Uuid),
     /// Record an independently observed settlement after the legacy sender
     /// is fenced. The caller owns the fence and must never infer this from a
@@ -679,6 +681,22 @@ pub fn active(
     page(conn, parent, after, limit, false)
 }
 
+pub fn unread_restart_reports(
+    conn: &Connection,
+    parent: SessionId,
+) -> Result<Vec<(SessionId, Timestamp)>> {
+    let mut query = conn.prepare_cached(
+        "SELECT child_id, interrupted_at FROM session_restart_reports
+         WHERE parent_id = ?1 AND accepted = 0
+         AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND hidden = 0)
+         ORDER BY child_id",
+    )?;
+    let rows = query.query_map([parent.as_bytes()], |row| {
+        Ok((SessionId::from_uuid(row.get(0)?), Timestamp(row.get(1)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Lists only unaccepted reports of a visible parent after activation.
 pub fn unread(
     conn: &Connection,
@@ -904,6 +922,25 @@ impl Prepared {
             }
         };
         match command {
+            Write::CaptureRestartReports => {
+                require_active(conn)?;
+                conn.prepare_cached(
+                    "INSERT INTO session_restart_reports(parent_id, child_id, interrupted_at)
+                     SELECT child.parent_id, child.id, child.interrupted_at
+                     FROM sessions AS child INDEXED BY sessions_interrupted
+                     WHERE child.interrupted_at IS NOT NULL AND child.parent_id IS NOT NULL
+                       AND json_extract(child.data, '$.interrupted.cause') IN ('shutdown','crash')
+                       AND json_extract(child.data, '$.interrupted.mid_turn') = 1
+                       AND EXISTS (SELECT 1 FROM sessions WHERE id = child.parent_id AND hidden = 0)
+                       AND NOT EXISTS (SELECT 1 FROM delegations WHERE child_id = child.id)
+                       AND NOT EXISTS (SELECT 1 FROM broker_delivery_generations
+                           WHERE parent_id = child.parent_id AND child_id = child.id)
+                     ON CONFLICT(parent_id, child_id) DO UPDATE
+                     SET interrupted_at = excluded.interrupted_at, accepted = 0
+                     WHERE interrupted_at != excluded.interrupted_at",
+                )?
+                .execute([])?;
+            }
             Write::BeginImport(import) => {
                 conn.prepare_cached(
                     "INSERT INTO broker_delivery_activation (singleton, import_id, activated)

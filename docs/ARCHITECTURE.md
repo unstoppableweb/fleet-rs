@@ -1677,8 +1677,9 @@ daemon restart without a persisted counter or deleted-child records.
     (`prepare_turn`, once the session is known to take it), so the held
     reports lead *the person's* turn in their own block headed
     `[delegate update]`, and no turn of their own starts ahead of it.
-    Resuming a tab by itself leaves held delegate reports for the person’s
-    next turn. Held reports do not pin the tab (they survive parking and lead
+    Resuming a tab by itself leaves ordinary held reports for the person's
+    next turn. The restart summary below is the exception: an idle lead
+    otherwise never hears that its children stopped. Held reports do not pin the tab (they survive parking and lead
     the person's turn either way), so many reopened tabs with unread reports
     do not hold their harnesses. A person's turn or a restart continuation takes a
     top-level session's held reports: a peer's `fleet_send_message` to it
@@ -9952,12 +9953,26 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Daemon restarts.* A shutdown parks the delegate (resumable) and leaves its
     delegation `running`. Recovery reports an interrupted turn as `stopped`
     with reason `daemon_restarted` and `notified: false`. A crash uses the same
-    recovery. The parent's next turn is prefixed with a notice that says so
-    ("The daemon restarted; N delegates were interrupted before they
-    finished", or "N delegates reported (K interrupted because the daemon
-    restarted)" when mixed) and that the delegate's session is kept: a
-    `fleet_delegate_message` starts its next generation on the same
-    conversation. A delegate that had to be stopped at shutdown (it could not
+    recovery. The broker groups these reports with direct child sessions
+    interrupted mid-turn into one restart summary per immediate parent. A
+    personal turn or restart continuation can take the batch first. When
+    startup recovery finishes, remaining restart reports become news for
+    live parents, with available resume outcomes. Busy parents use the usual
+    notice path; batches with direct children wait for an input turn because
+    the steer journal accepts only generation IDs. A parked parent is not
+    launched for the summary. Its next eligible turn takes it, or a successful
+    idle reopen releases it. Manual policy still launches nothing at startup.
+
+    Generation reports keep their exact unread and acceptance keys. Before
+    automatic resume can clear interruptions, the store captures shutdown
+    and crash records for mid-turn children without a delegation in
+    `session_restart_reports` (schema 36). An owned input accepts each exact
+    (parent, child, interruption timestamp) together with its generation
+    reports. A rejected input consumes neither. Repeated startup does not
+    rearm an accepted record at the same timestamp. Idle parking and usage
+    limits do not generate restart reports. A new `fleet_delegate_message`
+    starts a stopped delegate's next generation on the same conversation.
+    A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown
     drains queued session hooks and commits their settlements. When recovery
     settles a retry wait, it reports `failed` with reason `daemon_restarted`.

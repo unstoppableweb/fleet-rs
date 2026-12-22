@@ -1487,6 +1487,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   outcome and emits `restart_resumed`, `restart_continued`, or `restart_resume_failed`
   notices (the failure notice carries its reason).
 
+  Fleet groups interrupted delegate runs and direct child turns into one
+  restart summary per parent. A live parent can receive it without a new
+  message from you. A parked parent gets it on its next eligible turn or
+  reopen. `manual` does not launch sessions to deliver the summary. Check
+  `fleet session interrupted list` before retrying work that may have resumed.
+
   ```bash
   fleet daemon settings show [--json]
   fleet daemon settings                   # same as: fleet daemon settings show

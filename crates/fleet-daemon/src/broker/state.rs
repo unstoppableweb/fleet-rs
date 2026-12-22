@@ -395,7 +395,7 @@ pub(crate) struct Run {
     pub(crate) background_wait: Option<BackgroundWait>,
     pub(crate) background_epoch: u64,
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
-    pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
+    pub(crate) dropped_reports: HashMap<(SessionId, u32), DroppedReport>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -761,11 +761,23 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
     }
 }
 
-/// One finished delegate a parent has not yet been told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NoticeRun {
+    Generation(u32),
+    Interruption(Timestamp),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    Resumed,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
     pub(crate) child: SessionId,
-    pub(crate) generation: u32,
+    pub(crate) run: NoticeRun,
+    pub(crate) recovery: Option<Recovery>,
     pub(crate) status: DelegationStatus,
     pub(crate) title: CompactString,
     pub(crate) reason: Option<(CompactString, bool)>,
@@ -808,8 +820,20 @@ fn after(at: Timestamp, delay: Duration) -> Timestamp {
 }
 
 impl NoticeEntry {
-    pub(super) fn key(&self) -> (SessionId, u32) {
-        (self.child, self.generation)
+    fn key(&self) -> Key {
+        (self.child, self.run)
+    }
+
+    pub(super) fn generation_key(&self) -> Option<(SessionId, u32)> {
+        match self.run {
+            NoticeRun::Generation(generation) => Some((self.child, generation)),
+            NoticeRun::Interruption(_) => None,
+        }
+    }
+
+    pub(super) fn restart(&self) -> bool {
+        matches!(self.run, NoticeRun::Interruption(_))
+            || matches!(&self.reason, Some((reason, _)) if reason == super::settle::DAEMON_RESTARTED)
     }
 
     pub(super) fn busy_deadline(at: Instant, quiet: Duration, cap: Duration) -> Option<Instant> {
@@ -841,7 +865,7 @@ pub(crate) enum Hold {
 pub(crate) struct Life(u64);
 
 /// A report's identity: the child and the run it reports on.
-type Key = (SessionId, u32);
+type Key = (SessionId, NoticeRun);
 
 /// A batch steered into a running turn, not yet echoed.
 #[derive(Debug)]
@@ -1170,6 +1194,40 @@ impl Notices {
         self.entries.iter().any(|e| e.hold == Hold::No)
     }
 
+    pub(super) fn has_direct(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.run, NoticeRun::Interruption(_)))
+    }
+
+    pub(super) fn release_restart(
+        &mut self,
+        outcomes: Option<&HashMap<SessionId, Recovery>>,
+    ) -> bool {
+        let ready = !self.loading();
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.restart() {
+                if let Some(&outcome) = outcomes.and_then(|values| values.get(&entry.child)) {
+                    entry.recovery = Some(outcome);
+                }
+                if ready && entry.hold != Hold::No {
+                    entry.hold = Hold::No;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn only_restart_news(&self) -> bool {
+        self.has_news()
+            && self
+                .entries
+                .iter()
+                .all(|entry| entry.hold != Hold::No || entry.restart())
+    }
+
     /// Holds every queued news entry for the parent's next turn from a
     /// person (it is being reopened without a turn of its own).
     pub(crate) fn hold_all(&mut self) {
@@ -1369,6 +1427,7 @@ pub(crate) struct State {
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
+    pub(super) restart_finished: bool,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
@@ -1510,10 +1569,11 @@ impl State {
         let kept: Vec<NoticeEntry> = entries
             .into_iter()
             .filter(|e| {
-                self.runs
-                    .get(&e.child)
-                    .is_some_and(|r| r.rec.generation > e.generation)
-                    || matches!(e.reason, Some((_, true)))
+                e.generation_key().is_some_and(|(child, generation)| {
+                    self.runs
+                        .get(&child)
+                        .is_some_and(|run| run.rec.generation > generation)
+                }) || matches!(e.reason, Some((_, true)))
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,
@@ -1534,7 +1594,11 @@ impl State {
         {
             self.dropped_report_revision += 1;
             let queued = batch.queued_report_timing(quiet);
-            for (&key, &timing) in &batch.reports {
+            for (&(child, run_id), &timing) in &batch.reports {
+                let NoticeRun::Generation(generation) = run_id else {
+                    continue;
+                };
+                let key = (child, generation);
                 let timing = match timing {
                     ReportTiming::Queued(_) => queued.unwrap_or(timing),
                     _ => timing,
@@ -1566,8 +1630,8 @@ impl State {
     /// A reloaded report can be accepted before its unread store row changes.
     pub(crate) fn unwatch_dropped_reports(&mut self, parent: SessionId, entries: &[NoticeEntry]) {
         if let Some(run) = self.runs.get_mut(&parent) {
-            for entry in entries {
-                run.dropped_reports.remove(&entry.key());
+            for key in entries.iter().filter_map(NoticeEntry::generation_key) {
+                run.dropped_reports.remove(&key);
             }
         }
     }
@@ -2862,7 +2926,8 @@ mod tests {
         let now = Instant::now();
         let entry = |hold| NoticeEntry {
             child: SessionId::new(),
-            generation: 1,
+            run: NoticeRun::Generation(1),
+            recovery: None,
             status: DelegationStatus::Completed,
             title: "t".into(),
             reason: None,
@@ -3032,7 +3097,8 @@ mod tests {
         let mut st = State::default();
         let entry = NoticeEntry {
             child: SessionId::new(),
-            generation: 1,
+            run: NoticeRun::Generation(1),
+            recovery: None,
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
@@ -3061,7 +3127,8 @@ mod tests {
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |child| NoticeEntry {
             child,
-            generation: 1,
+            run: NoticeRun::Generation(1),
+            recovery: None,
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
@@ -3093,7 +3160,8 @@ mod tests {
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |g| NoticeEntry {
             child: SessionId::new(),
-            generation: g,
+            run: NoticeRun::Generation(g),
+            recovery: None,
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
@@ -3127,7 +3195,8 @@ mod tests {
         let t0 = Instant::now();
         let entry = |hold| NoticeEntry {
             child: SessionId::new(),
-            generation: 1,
+            run: NoticeRun::Generation(1),
+            recovery: None,
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
@@ -3191,7 +3260,8 @@ mod tests {
         let t0 = Instant::now();
         let entry = || NoticeEntry {
             child: SessionId::new(),
-            generation: 1,
+            run: NoticeRun::Generation(1),
+            recovery: None,
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,

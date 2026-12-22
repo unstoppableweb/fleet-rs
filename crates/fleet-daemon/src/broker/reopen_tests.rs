@@ -42,7 +42,7 @@ use tempfile::TempDir;
 use super::Inner;
 use super::notice::Delivery;
 use super::settle::Outcome;
-use super::state::{Away, ReportTiming};
+use super::state::{Away, NoticeRun, ReportTiming};
 use crate::config::Limits;
 use crate::ctx::RequestCtx;
 use crate::sessions::{Reopen, ReopenId, SessionEnd};
@@ -6460,7 +6460,7 @@ async fn a_report_a_reopen_cannot_load_survives_a_stop() {
         let queued = st.notices.get(&root).is_some_and(|n| {
             n.entries()
                 .iter()
-                .any(|e| e.child == child && e.generation == 1)
+                .any(|e| e.child == child && e.run == NoticeRun::Generation(1))
         });
         let going_on = st.runs.get(&child).is_some_and(|r| r.rec.generation == 2);
         (queued && going_on).then_some(())
@@ -9063,7 +9063,7 @@ async fn cutover_delayed_settlement_stays_held_across_stop_and_reopen() {
                 let state = inner.state.lock();
                 let batch = state.notices.get(&parent).expect("a real held-only batch");
                 let [entry] = batch.entries() else { panic!("expected one held report") };
-                assert_eq!((entry.child, entry.generation, entry.hold), (child, 1, Hold::ForPerson));
+                assert_eq!((entry.child, entry.run, entry.hold), (child, NoticeRun::Generation(1), Hold::ForPerson));
                 assert!(batch.timer.is_none(), "a held-only batch must not arm a wake");
             }
             let (settling, commit) = inner.persist.before_settle.arm(child);
@@ -9088,10 +9088,10 @@ async fn cutover_delayed_settlement_stays_held_across_stop_and_reopen() {
             {
                 let state = inner.state.lock();
                 let batch = state.notices.get(&parent).expect("the held batch survives until reopen");
-                let entries: Vec<_> = batch.entries().iter().map(|entry| (entry.child, entry.generation, entry.hold)).collect();
-                let mut expected = vec![(child, 1, Hold::ForPerson)];
+                let entries: Vec<_> = batch.entries().iter().map(|entry| (entry.child, entry.run, entry.hold)).collect();
+                let mut expected = vec![(child, NoticeRun::Generation(1), Hold::ForPerson)];
                 if during_reopen {
-                    expected.push((child, 2, Hold::UntilOpen));
+                    expected.push((child, NoticeRun::Generation(2), Hold::UntilOpen));
                 }
                 assert_eq!(entries, expected);
                 assert!(batch.timer.is_none(), "no wake before the receiver reopens");
@@ -12175,7 +12175,7 @@ async fn fresh_actor_recovery_reads_all_pages(existing_batch: bool, fail_tail: b
         let entries = inner.state.lock().notices[&parent]
             .entries()
             .iter()
-            .map(super::state::NoticeEntry::key)
+            .map(|entry| entry.generation_key().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(
             entries.len(),
@@ -12381,7 +12381,8 @@ async fn cutover_reopen_scan_keeps_its_cursor_after_a_parked_wake_read_error() {
                 .and_then(|batch| {
                     (!batch.loading()
                         && batch.entries().iter().any(|entry| {
-                            entry.child == last.child && entry.generation == last.generation
+                            entry.child == last.child
+                                && entry.run == NoticeRun::Generation(last.generation)
                         }))
                     .then_some(())
                 })
@@ -15740,8 +15741,12 @@ async fn cutover_proven_steer_non_delivery_rearms_exactly_one_wake() {
                 panic!("expected a held-only batch from the previous generation")
             };
             assert_eq!(
-                (entry.child, entry.generation, entry.hold),
-                (child, 1, super::state::Hold::ForPerson)
+                (entry.child, entry.run, entry.hold),
+                (
+                    child,
+                    NoticeRun::Generation(1),
+                    super::state::Hold::ForPerson
+                )
             );
             assert!(batch.timer.is_none());
         }
@@ -17125,7 +17130,8 @@ impl Rig {
         self.inner().state.lock().notices_of(root, at).add(
             super::state::NoticeEntry {
                 child,
-                generation,
+                run: NoticeRun::Generation(generation),
+                recovery: None,
                 status: fleet_core::model::DelegationStatus::Completed,
                 title: "late".into(),
                 reason: None,

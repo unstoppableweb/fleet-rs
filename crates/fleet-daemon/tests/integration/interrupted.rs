@@ -963,6 +963,171 @@ async fn seeded(kernel: &Kernel, cwd: &Path, agent: Option<&str>) -> Session {
     kernel.sessions.get(row.id).await.unwrap()
 }
 
+async fn running_child(kernel: &Kernel, cwd: &Path, parent: SessionId) -> SessionId {
+    let ctx = RequestCtx::internal();
+    let child = kernel
+        .sessions
+        .create_child(&ctx, parent, request(cwd, None))
+        .await
+        .unwrap();
+    kernel
+        .sessions
+        .send_turn(&ctx, child.id, TurnInput::text("!wait"))
+        .await
+        .unwrap();
+    child.id
+}
+
+async fn restart_summaries(kernel: &Kernel, parent: SessionId) -> Vec<String> {
+    use fleet_core::event::{ContentBlock, ItemBody, Role};
+
+    kernel
+        .sessions
+        .open_snapshot(parent, 100, false)
+        .await
+        .unwrap();
+    kernel
+        .sessions
+        .transcript(parent, PageRequest::first(100))
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::Message {
+                role: Role::User,
+                content,
+            } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if text.contains("The daemon restarted;") => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn restart_groups_direct_children_for_their_parked_parent_only_once() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let kernel = open(home.path(), drivers()).await;
+    kernel
+        .deps
+        .on_restart
+        .set(Some(OnRestart::Manual))
+        .await
+        .unwrap();
+    let parent = seeded(&kernel, cwd.path(), None).await.id;
+    let other = seeded(&kernel, cwd.path(), None).await.id;
+    let first = running_child(&kernel, cwd.path(), parent).await;
+    let second = running_child(&kernel, cwd.path(), parent).await;
+    let third = running_child(&kernel, cwd.path(), other).await;
+    let unaffected = seeded(&kernel, cwd.path(), None).await.id;
+    kernel
+        .sessions
+        .create_child(
+            &RequestCtx::internal(),
+            unaffected,
+            request(cwd.path(), None),
+        )
+        .await
+        .unwrap();
+    kernel.shutdown().await;
+    drop(kernel);
+
+    for restart in 0..2 {
+        let kernel = open(home.path(), drivers()).await;
+        kernel.start_restart_recovery();
+        for receiver in [parent, other, unaffected] {
+            assert!(!kernel.sessions.is_live(receiver));
+            let mut sub = subscribe(&kernel);
+            if receiver == other && restart == 0 {
+                kernel
+                    .sessions
+                    .resume(&RequestCtx::internal(), receiver, StopScope::Session)
+                    .await
+                    .unwrap();
+                event(&mut sub, |body| matches!(body, EventBody::Session { event, .. }
+                    if event.session == receiver && matches!(event.kind, EventKind::TurnEnded { .. }))).await;
+                continue;
+            }
+            let turn = kernel
+                .sessions
+                .send_turn(&RequestCtx::internal(), receiver, TurnInput::text("back"))
+                .await
+                .unwrap();
+            event(&mut sub, |body| ended(body, receiver, turn)).await;
+        }
+        for child in [first, second, third] {
+            assert!(!kernel.sessions.is_live(child));
+            assert!(
+                kernel
+                    .sessions
+                    .get(child)
+                    .await
+                    .unwrap()
+                    .interrupted
+                    .is_some()
+            );
+        }
+        let reports = restart_summaries(&kernel, parent).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        for child in [first, second] {
+            assert_eq!(reports[0].matches(&child.to_string()).count(), 1);
+        }
+        assert!(!reports[0].contains(&third.to_string()));
+        let reports = restart_summaries(&kernel, other).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains(&third.to_string()));
+        assert_eq!(restart_summaries(&kernel, unaffected).await.len(), 0);
+        kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn restarted_idle_parent_receives_one_summary_without_a_person_turn() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let kernel = open(home.path(), drivers()).await;
+    let parent = seeded(&kernel, cwd.path(), None).await.id;
+    let first = running_child(&kernel, cwd.path(), parent).await;
+    let second = running_child(&kernel, cwd.path(), parent).await;
+    kernel.shutdown().await;
+    let mut continued = kernel.sessions.get(second).await.unwrap();
+    continued.interrupted.as_mut().unwrap().continued = true;
+    Store::open(Paths::new(home.path()).db, StoreConfig::default())
+        .unwrap()
+        .write(fleet_store::WriteCmd::UpsertSession(continued))
+        .await
+        .unwrap();
+    drop(kernel);
+    let kernel = open(home.path(), drivers()).await;
+    let mut sub = subscribe(&kernel);
+    kernel.start_restart_recovery();
+    kernel.start_restart_recovery();
+    event(&mut sub, |body| {
+        matches!(body, EventBody::Session { event, .. }
+        if event.session == parent && matches!(event.kind, EventKind::TurnEnded { .. }))
+    })
+    .await;
+    let reports = restart_summaries(&kernel, parent).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    for child in [first, second] {
+        assert_eq!(reports[0].matches(&child.to_string()).count(), 1);
+    }
+    assert!(
+        reports[0].contains(&format!("{first}: interrupted; resume failed")),
+        "{reports:?}"
+    );
+    assert!(
+        reports[0].contains(&format!("{second}: interrupted; session resumed")),
+        "{reports:?}"
+    );
+    kernel.shutdown().await;
+}
+
 async fn interrupted(kernel: &Kernel) -> Vec<Session> {
     kernel
         .sessions

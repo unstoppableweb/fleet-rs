@@ -4728,6 +4728,60 @@ async fn accepted_dispatch_fixture(path: &Path) -> (Store, DispatchOwner) {
     (store, dispatch)
 }
 
+#[tokio::test]
+async fn restart_reports_follow_the_exact_parent_input_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let parent = SessionId::new();
+    let child = SessionId::new();
+    let delegate = SessionId::new();
+    let conn = fixture(&path, 35, &[parent, child, delegate]);
+    conn.execute(
+        "UPDATE sessions SET parent_id = ?1, root_id = ?1, interrupted_at = 123,
+         data = '{\"interrupted\":{\"at\":123,\"cause\":\"crash\",\"mid_turn\":true}}'
+         WHERE id IN (?2, ?3)",
+        params![parent.as_bytes(), child.as_bytes(), delegate.as_bytes()],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&path);
+    cutover::activate_store(&store).await.unwrap();
+    let report = cutover_report(&store, parent, delegate).await;
+    let owner = install_input_life(&store, parent).await;
+    write(&store, Write::CaptureRestartReports).await.unwrap();
+    let pending = || store.read(move |conn| unread_restart_reports(conn, parent));
+    let direct = vec![(child, Timestamp(123))];
+    assert_eq!(pending().await.unwrap(), direct);
+    let accept = |id, at| Write::AcceptOwned {
+        operation: Uuid::now_v7(),
+        acceptance: acceptance(id),
+        owner,
+        conditions: InputConditions {
+            restart_reports: vec![(child, Timestamp(at))],
+            ..InputConditions::default()
+        },
+    };
+    refused_write(&store, accept(report, 122)).await;
+    refused_write(
+        &store,
+        accept(
+            GenerationId {
+                generation: 2,
+                ..report
+            },
+            123,
+        ),
+    )
+    .await;
+    assert_eq!(pending().await.unwrap(), direct);
+    let command = accept(report, 123);
+    write(&store, command.clone()).await.unwrap();
+    write(&store, command).await.unwrap();
+    write(&store, Write::CaptureRestartReports).await.unwrap();
+    assert_eq!(pending().await.unwrap().len(), 0);
+    close(store).await;
+}
+
 async fn install_input_life(store: &Store, session: SessionId) -> InputOwner {
     let expected = store
         .read(move |conn| owner_snapshot(conn, session))
