@@ -981,6 +981,17 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
 
 #[tokio::test]
 async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResult {
+    recover_reuse(false, true).await?;
+    recover_reuse(false, false).await
+}
+
+#[tokio::test]
+async fn restart_refuses_later_edits_with_or_without_recorded_commits() -> TestResult {
+    recover_reuse(true, true).await?;
+    recover_reuse(true, false).await
+}
+
+async fn recover_reuse(edited: bool, recorded: bool) -> TestResult {
     use std::os::unix::fs::MetadataExt as _;
 
     let tmp = tempfile::tempdir()?;
@@ -1069,8 +1080,9 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
     let branch = "restart-reuse";
     git(&project.mirror_path, &["branch", branch, &base_oid])?;
 
-    std::fs::write(old.path.join("README"), "dirty tracked README\n")?;
-    std::fs::write(old.path.join("debris.tmp"), "untracked debris\n")?;
+    if edited {
+        std::fs::write(old.path.join("README"), "later")?;
+    }
     let target = old.path.join("target/debug/x");
     let target_bytes = b"warm recovery cache".to_vec();
     std::fs::create_dir_all(target.parent().ok_or("cache file has no parent")?)?;
@@ -1100,7 +1112,7 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
         group: None,
         ..old.clone()
     };
-    let operation = Operation {
+    let mut operation = Operation {
         id: op_id,
         kind: "worktree.reuse".into(),
         idempotency_key: None,
@@ -1117,6 +1129,11 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
         created_at: now,
         updated_at: now,
     };
+    if recorded && !edited {
+        operation.data["commits"] = serde_json::json!(["0".repeat(40), base_oid]);
+    } else if recorded {
+        operation.data["commits"] = serde_json::json!([base_oid]);
+    }
     {
         let store = Store::open(&paths.db, StoreConfig::default())?;
         store
@@ -1144,7 +1161,21 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
     let recovered = loop {
         let row = kernel.worktrees.get(new.id).await?;
         match &row.state {
-            WorktreeState::Ready => break row,
+            WorktreeState::Ready if !edited => break row,
+            WorktreeState::Ready => panic!("reset an edited checkout"),
+            WorktreeState::Failed { reason } if edited => {
+                assert!(reason.contains("README") && reason.contains("force"));
+                assert_eq!(std::fs::read_to_string(old.path.join("README"))?, "later");
+                let mut req = reuse_request(project.id, Some(new.id), "retry");
+                req.force = true;
+                kernel
+                    .worktrees
+                    .reuse(&Env::ctx(), reuse_origin(), req)
+                    .await?;
+                assert_eq!(std::fs::read_to_string(old.path.join("README"))?, "base\n");
+                kernel.shutdown().await;
+                return Ok(());
+            }
             WorktreeState::Failed { reason } => {
                 return Err(format!("reuse recovery failed: {reason}").into());
             }
@@ -1165,7 +1196,6 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
         std::fs::read_to_string(recovered.path.join("README"))?,
         "base\n"
     );
-    assert!(!recovered.path.join("debris.tmp").exists());
     assert_eq!(std::fs::read(&target)?, target_bytes);
     assert_eq!(std::fs::metadata(&target)?.ino(), target_inode);
     assert!(!admin_path.join("MERGE_HEAD").exists());

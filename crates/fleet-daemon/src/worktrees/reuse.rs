@@ -42,6 +42,8 @@ struct Intent {
     path: PathBuf,
     branch: CompactString,
     base_oid: CompactString,
+    #[serde(default)]
+    commits: Vec<CompactString>,
     keep: Vec<CompactString>,
     // Retain the registered admin across a crash; discovery alone is not proof.
     admin: CompactString,
@@ -183,12 +185,12 @@ impl Inner {
     /// that is still clean. A named worktree that was never recycled is
     /// refused (its holders would be killed and its ignored files deleted on
     /// nobody's say-so), and so is a recycled one that has been edited since;
-    /// the automatic pick skips those and takes the next. A `Failed` reuse
-    /// row (a retry) and anything with `force` are taken as they are.
+    /// the automatic pick skips those and takes the next. Failed resets
+    /// may also contain files from any recorded switch target.
     async fn claim_clean(
         self: &Arc<Self>,
         req: &ReuseRequest,
-    ) -> ServiceResult<Option<(Claim, Worktree)>> {
+    ) -> ServiceResult<Option<(Claim, Worktree, Vec<CompactString>)>> {
         /// Dirty recycled checkouts the automatic pick passes over at most.
         const MAX_SKIPPED: usize = 8;
         let mut skip = HashSet::new();
@@ -198,8 +200,25 @@ impl Inner {
             else {
                 return Ok(None);
             };
-            if req.force || row.state != WorktreeState::Ready {
-                return Ok(Some((claim, row)));
+            if row.state != WorktreeState::Ready {
+                let id = OperationId::from_uuid(row.id.as_uuid());
+                let commits = self
+                    .deps
+                    .store
+                    .read(move |conn| fleet_store::operations::get(conn, id))
+                    .await?
+                    .filter(|op| op.kind == KIND && op.state == OperationState::Failed)
+                    .and_then(|op| serde_json::from_value::<Intent>(op.data).ok())
+                    .filter(|intent| {
+                        intent.new == row.id
+                            && intent.path == row.path
+                            && intent.branch == row.branch
+                    })
+                    .map_or_else(Vec::new, |intent| intent.commits);
+                return Ok(Some((claim, row, commits)));
+            }
+            if req.force {
+                return Ok(Some((claim, row, Vec::new())));
             }
             if row.recyclable_since.is_none() {
                 return Err(ServiceError::conflict(format!(
@@ -212,7 +231,7 @@ impl Inner {
                 .await
                 .map_err(map_git)?;
             if !status.is_dirty() {
-                return Ok(Some((claim, row)));
+                return Ok(Some((claim, row, status.head.into_iter().collect())));
             }
             if req.worktree.is_none() {
                 // Edited since it was recycled: leave it for a person, and
@@ -231,6 +250,19 @@ impl Inner {
                 row.slug, status.staged, status.unstaged, status.untracked, status.conflicted
             )));
         }
+    }
+
+    async fn check_retry(
+        &self,
+        row: &Worktree,
+        commits: &[CompactString],
+        keep: &[CompactString],
+    ) -> ServiceResult<()> {
+        fleet_git::status::check_reset(&self.deps.git, &row.path, commits, keep).await.map_err(|error| {
+            ServiceError::conflict(format!(
+                "cannot verify worktree {} after reuse ({error}); use --force to reset it anyway", row.slug
+            ))
+        })
     }
 
     /// Claim and lease acquisition share this write lock, including cwd leases.
@@ -371,7 +403,7 @@ impl Inner {
             .await
             .map_err(map_git)?;
         let base_oid = CompactString::from(String::from_utf8_lossy(&oid.stdout).trim());
-        let Some((mut claim, mut old)) = self.claim_clean(&req).await? else {
+        let Some((mut claim, mut old, mut commits)) = self.claim_clean(&req).await? else {
             if !req.create_if_none {
                 return Err(ServiceError::new(
                     fleet_protocol::error::ErrorCode::NotFound,
@@ -430,6 +462,21 @@ impl Inner {
                 .map(|path| CompactString::from(path.trim_end_matches('/')))
                 .filter(|path| path != "target"),
         );
+        if !req.force && old.state != WorktreeState::Ready {
+            self.check_retry(&old, &commits, &keep).await?;
+        }
+        if commits.is_empty() {
+            let head = self
+                .deps
+                .git
+                .run(GitCall::new(["rev-parse", "--verify", "HEAD^{commit}"]).cwd(&old.path))
+                .await
+                .map_err(map_git)?;
+            commits.push(head.stdout_trimmed().into());
+        }
+        if !commits.contains(&base_oid) {
+            commits.push(base_oid.clone());
+        }
         fleet_git::reuse::preflight_keep(
             &self.deps.git,
             &project.mirror_path,
@@ -475,7 +522,7 @@ impl Inner {
         origin.reused_from = Some(old.id);
         origin.reused_branch = Some(old.branch.clone());
         let mut row = Worktree {
-            id: WorktreeId::new(),
+            id: WorktreeId::from_uuid(op_id.as_uuid()),
             branch: branch.clone(),
             base_ref,
             base_branch,
@@ -495,6 +542,7 @@ impl Inner {
             path: old.path.clone(),
             branch,
             base_oid,
+            commits,
             keep,
             admin: admin.clone(),
         };
@@ -801,6 +849,8 @@ impl Inner {
                 return Err(ServiceError::conflict("reuse intent does not keep target"));
             }
             self.prove_reuse_ownership(project, &row, &intent.admin)
+                .await?;
+            self.check_retry(&row, &intent.commits, &intent.keep)
                 .await?;
             let reference = format!("refs/heads/{}", intent.branch);
             let oid = self

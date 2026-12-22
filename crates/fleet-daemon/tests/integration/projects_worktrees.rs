@@ -1415,6 +1415,104 @@ async fn fail_worktree_removal(env: &Env, wt: &Worktree) -> TestResult {
 }
 
 #[tokio::test]
+async fn reuse_after_failed_removal_requires_clean_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let old = env.create_wt(project.id).await?.worktree;
+    std::fs::write(old.path.join("README"), "later")?;
+    git(&old.path, &["commit", "-am", "prior content"])?;
+    let wt = reuse_named(&env, &old, true).await?;
+    fail_worktree_removal(&env, &wt).await?;
+    std::fs::write(wt.path.join("README"), "later")?;
+    let err = reuse_named(&env, &wt, false).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read_to_string(wt.path.join("README"))?, "later");
+    git(&wt.path, &["restore", "README"])?;
+    reuse_named(&env, &wt, false).await?;
+    Ok(())
+}
+
+async fn reuse_named(env: &Env, wt: &Worktree, force: bool) -> Result<Worktree, ServiceError> {
+    let req = fleet_daemon::worktrees::ReuseRequest {
+        project: wt.project_id,
+        worktree: Some(wt.id),
+        base_ref: None,
+        branch: None,
+        label: None,
+        create_if_none: false,
+        force,
+    };
+    let origin = wt
+        .created_by
+        .clone()
+        .ok_or_else(|| ServiceError::internal("missing origin"))?;
+    let service = &env.kernel.worktrees;
+    let entry = service.reuse(&Env::ctx(None), origin, req).await?;
+    Ok(entry.worktree)
+}
+
+async fn failed_reuse() -> TestResult<(Env, Worktree)> {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let old = env.create_wt(project.id).await?.worktree;
+    std::fs::write(old.path.join("README"), "old branch")?;
+    std::fs::write(old.path.join("f1.txt"), "old branch")?;
+    git(&old.path, &["commit", "-am", "old tip"])?;
+    let relative = git(&old.path, &["rev-parse", "--git-path", "index.lock"])?;
+    let lock = old.path.join(relative);
+    std::fs::write(&lock, "")?;
+    assert!(reuse_named(&env, &old, true).await.is_err());
+    std::fs::remove_file(lock)?;
+    let service = &env.kernel.worktrees;
+    let mut rows = service.list(None, PageRequest::default()).await?;
+    let failed = rows.items.pop().ok_or("failed swap")?.worktree;
+    assert_ne!(failed.id, old.id);
+    assert!(matches!(failed.state, WorktreeState::Failed { .. }));
+    Ok((env, failed))
+}
+
+#[tokio::test]
+async fn reuse_retry_keeps_later_edit_until_forced() -> TestResult {
+    let (env, wt) = failed_reuse().await?;
+    let edit = wt.path.join("later.txt");
+    std::fs::write(&edit, "later")?;
+    let err = reuse_named(&env, &wt, false).await.unwrap_err();
+    assert!(err.message.contains("later.txt") && err.message.contains("force"));
+    assert_eq!(std::fs::read_to_string(&edit)?, "later");
+    reuse_named(&env, &wt, true).await?;
+    assert!(!edit.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_retry_checks_index_and_accepts_partial_switch() -> TestResult {
+    let (env, wt) = failed_reuse().await?;
+    let readme = wt.path.join("README");
+    std::fs::write(&readme, "staged")?;
+    git(&wt.path, &["add", "README"])?;
+    std::fs::write(&readme, "hello\n")?;
+    std::fs::remove_file(wt.path.join("f0.txt"))?;
+    let err = reuse_named(&env, &wt, false).await.unwrap_err();
+    assert!(err.message.contains("README"));
+    assert_eq!(git(&wt.path, &["show", ":README"])?, "staged");
+    git(&wt.path, &["restore", "--staged", "README"])?;
+    reuse_named(&env, &wt, false).await?;
+    assert!(wt.path.join("f0.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_retry_keeps_untracked_target() -> TestResult {
+    let (env, wt) = failed_reuse().await?;
+    let cache = wt.path.join("target");
+    std::fs::create_dir_all(&cache)?;
+    std::fs::write(cache.join("warm"), "keep")?;
+    reuse_named(&env, &wt, false).await?;
+    assert_eq!(std::fs::read_to_string(cache.join("warm"))?, "keep");
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_dirty_failed_worktree_needs_force() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -1477,6 +1575,11 @@ async fn remove_refuses_dirty_archived_worktree() -> TestResult {
         ErrorCode::Conflict
     );
     assert_eq!(std::fs::read_to_string(precious)?, "work in progress");
+    let err = kernel.projects.remove(project.id).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains(wt.slug.as_str()) && err.message.contains("fleet wt rm"));
+    std::fs::rename(&wt.path, wt.path.with_extension("saved"))?;
+    kernel.projects.remove(project.id).await?;
     Ok(())
 }
 

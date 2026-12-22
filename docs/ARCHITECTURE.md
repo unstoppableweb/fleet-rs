@@ -215,7 +215,8 @@ daemon restart without a persisted counter or deleted-child records.
     interrupted-create recovery clear the failed row's membership. A failed
     removal keeps membership because the checkout still exists. A worktree
     that leaves does not rejoin later. `Archived` is a legacy state that the
-    daemon no longer writes; project removal deletes old archived rows and
+    daemon no longer writes; project removal requires confirmed absence of
+    each archived checkout before it deletes the archived rows and
     their project's groups. Turning `retain` off on an empty group deletes it.
     An empty group made by
     `update_worktree_group` lives until a member leaves it or `retain` is
@@ -5276,7 +5277,7 @@ updates instead:
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
-     `{old, new, path, branch, base_oid, keep}`), deletes the old row and
+     `{old, new, path, branch, base_oid, keep, admin, commits}`), deletes the old row and
      inserts the new one. The new row has the same project, slug, path and
      rank, a new id, branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
@@ -5303,7 +5304,12 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`.
+  `Failed`. The new row shares its operation's UUID for indexed lookup
+  after failure. Recovery and unforced retries check fresh Git status:
+  changed paths on disk and in the index must be absent or match the same
+  path at the original HEAD or a recorded reset base. Each retry adds its
+  base. Without a failed reset record with commits, retries require a clean
+  checkout, including after a successful reuse followed by a failed removal.
 
   **What survives the reset:** only `target/` by default, so a reused
   checkout equals a fresh one plus its build caches. Ignored scratch

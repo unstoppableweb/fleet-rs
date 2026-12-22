@@ -827,6 +827,8 @@ fleet project set app --source https://github.com/me/app.git  # keep worktrees, 
 fleet project rm app
 ```
 
+- `project rm` also checks archived worktrees. Remove any remaining checkout
+  with `fleet wt rm` first.
 - `project add` resolves an existing path and sends it as a local source.
   For a remote source, use a URL with `://` or `user@host:path`. To specify
   a missing local origin, use an absolute `file://` URL and a seed.
@@ -1082,6 +1084,9 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   changes. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
+- A failed reuse can be retried by name. Without `--force`, changed files
+  and staged versions must match a recorded commit or be missing. Without
+  that record, the checkout must be clean. Restart checks again even after force.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped
   (TERM, then KILL) before the reset: a shell `cd`'d there, a dev server, or an older `fleetd`
   from `target/`. On Windows, reuse detects active or unverifiable same-user checkout holders,

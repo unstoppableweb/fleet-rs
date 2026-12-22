@@ -1728,7 +1728,7 @@ impl Inner {
                     )?;
                     for w in page.rows {
                         if matches!(w.state, WorktreeState::Archived) {
-                            archived.push(w.id);
+                            archived.push((w.id, w.slug, w.path));
                         } else {
                             blocking += 1;
                         }
@@ -1751,7 +1751,18 @@ impl Inner {
         if !person {
             cmds.push(WriteCmd::RequireNoProjectApprovals(id));
         }
-        cmds.extend(archived.into_iter().map(WriteCmd::DeleteWorktree));
+        for (worktree, slug, path) in archived {
+            let blocks = match tokio::fs::metadata(path).await {
+                Ok(meta) => meta.is_dir(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
+            if blocks {
+                return Err(ServiceError::conflict(format!(
+                    "archived worktree {slug} exists or cannot be checked; remove it first with fleet wt rm {worktree}"
+                )));
+            }
+            cmds.push(WriteCmd::DeleteWorktree(worktree));
+        }
         cmds.push(WriteCmd::DeleteProject(id));
         cmds.push(WriteCmd::DeleteKv(fetch_key(id)));
         cmds.push(WriteCmd::DeleteKv(crate::worktrees::status_snapshot_key(
