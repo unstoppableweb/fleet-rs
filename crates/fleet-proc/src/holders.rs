@@ -122,9 +122,12 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
 /// file identity without terminating processes, returning
 /// [`ProcError::HoldersDetected`] with each process ID, executable image name,
 /// and static refusal reason when unverified (Fleet-owned children inside Job
-/// Objects are stopped through their Job Object). Any unreadable or unproven
-/// process, network or directory-mounted volume path, or failed enumeration or
-/// ancestor verification refuses reuse.
+/// Objects are stopped through their Job Object). Reuse clears only when every
+/// process on the host is proven exited, another user account, a verified
+/// `(pid, start_time)` ancestor (plus kernel PIDs `0` and `4`), or outside the
+/// checkout across a converged rescan; any other access-denied, unreadable, or
+/// unproven process, network or directory-mounted volume path, or failed
+/// enumeration or ancestor verification refuses reuse.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn sweep(path: &Path) -> crate::Result<()> {
     let path = path.to_path_buf();
@@ -1065,8 +1068,11 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
     #[cfg(target_pointer_width = "64")]
+    const SPI_FIXED_STRUCT_SIZE: usize = 0x100;
+    #[cfg(target_pointer_width = "64")]
+    const STI_STRUCT_SIZE: usize = 0x50;
+    #[cfg(target_pointer_width = "64")]
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32.cast_signed();
-    const WTS_USER_NAME_CLASS: u32 = 5;
     #[cfg(target_pointer_width = "64")]
     const VOLUME_NAME_DOS: u32 = 0x0;
     #[cfg(target_pointer_width = "64")]
@@ -1234,7 +1240,11 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<SystemProcessInformationHeader>() == 0x68);
     #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<SystemProcessInformationHeader>() <= SPI_FIXED_STRUCT_SIZE);
+    #[cfg(target_pointer_width = "64")]
     const _: () = assert!(align_of::<SystemProcessInformationHeader>() == 8);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(offset_of!(SystemProcessInformationHeader, number_of_threads) == 0x04);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(offset_of!(SystemProcessInformationHeader, create_time) == 0x20);
     #[cfg(target_pointer_width = "64")]
@@ -1308,27 +1318,12 @@ mod platform {
             overlapped: *mut c_void,
         ) -> i32;
 
-        fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
-
         fn GetVolumePathNamesForVolumeNameW(
             volume_name: *const u16,
             volume_path_names: *mut u16,
             buffer_length: u32,
             return_length: *mut u32,
         ) -> i32;
-    }
-
-    #[link(name = "wtsapi32")]
-    unsafe extern "system" {
-        fn WTSQuerySessionInformationW(
-            server: HANDLE,
-            session_id: u32,
-            info_class: u32,
-            buffer: *mut *mut u16,
-            bytes_returned: *mut u32,
-        ) -> i32;
-
-        fn WTSFreeMemory(memory: *mut c_void);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1374,29 +1369,6 @@ mod platform {
         image: Option<String>,
         session_id: Option<u32>,
         create_time: Option<u64>,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct DeniedOpenFacts {
-        current_session_id: Option<u32>,
-        target_session_id: Option<u32>,
-        target_session_has_logged_on_user: Option<bool>,
-    }
-
-    /// Returns `true` only when non-wall-clock session facts prove a process
-    /// whose limited-query open returned `ERROR_ACCESS_DENIED` cannot belong
-    /// to the caller's interactive logon session.
-    fn is_excluded_denied_process(facts: DeniedOpenFacts) -> bool {
-        let Some(cur_session) = facts.current_session_id else {
-            return false;
-        };
-        let Some(target_session) = facts.target_session_id else {
-            return false;
-        };
-        if cur_session != 0 && target_session == 0 {
-            return true;
-        }
-        target_session != cur_session && facts.target_session_has_logged_on_user == Some(false)
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2817,46 +2789,6 @@ mod platform {
         (!name.is_empty()).then(|| name.into_owned())
     }
 
-    fn process_session_id(pid: u32) -> Option<u32> {
-        let mut session_id: u32 = 0;
-        // SAFETY: `session_id` is a valid writable `u32` stack local.
-        let ok = unsafe { ProcessIdToSessionId(pid, &raw mut session_id) };
-        (ok != 0).then_some(session_id)
-    }
-
-    fn session_has_logged_on_user(session_id: u32) -> Option<bool> {
-        let mut raw_buf: *mut u16 = ptr::null_mut();
-        let mut bytes_returned: u32 = 0;
-        // SAFETY: Null server handle targets the local host; `raw_buf` receives a
-        // WTS-allocated UTF-16 string freed with `WTSFreeMemory`.
-        let ok = unsafe {
-            WTSQuerySessionInformationW(
-                ptr::null_mut(),
-                session_id,
-                WTS_USER_NAME_CLASS,
-                &raw mut raw_buf,
-                &raw mut bytes_returned,
-            )
-        };
-        if ok == 0 || raw_buf.is_null() {
-            return None;
-        }
-        let units = usize::try_from(bytes_returned).ok().map(|b| b / 2);
-        let has_user = units.map(|len| {
-            if len == 0 {
-                return false;
-            }
-            // SAFETY: `WTSQuerySessionInformationW` returned `bytes_returned` bytes of UTF-16.
-            let slice = unsafe { std::slice::from_raw_parts(raw_buf, len) };
-            slice.first().is_some_and(|&first| first != 0)
-        });
-        // SAFETY: `raw_buf` was allocated by `WTSQuerySessionInformationW`.
-        unsafe {
-            WTSFreeMemory(raw_buf.cast());
-        }
-        has_user
-    }
-
     #[cfg(target_pointer_width = "64")]
     fn snapshot_processes() -> Result<Vec<SnapshotProcess>> {
         let mut cap_bytes = INITIAL_SPI_BUFFER_BYTES;
@@ -2917,9 +2849,8 @@ mod platform {
             context: "querying Windows process snapshot",
             source: io::Error::other(msg),
         };
-        let header_size = size_of::<SystemProcessInformationHeader>();
         let byte_len = buf.len().saturating_mul(size_of::<u64>());
-        if valid_len < header_size || valid_len > byte_len {
+        if valid_len < SPI_FIXED_STRUCT_SIZE || valid_len > byte_len {
             return Err(spi_err("invalid process snapshot length"));
         }
         let buf_start = buf.as_ptr() as usize;
@@ -2931,16 +2862,28 @@ mod platform {
         let mut offset = 0usize;
         loop {
             if offset
-                .checked_add(header_size)
+                .checked_add(SPI_FIXED_STRUCT_SIZE)
                 .is_none_or(|end| end > valid_len)
             {
                 return Err(spi_err("truncated Windows process snapshot"));
             }
-            // SAFETY: `offset + header_size <= valid_len <= buf.len() * 8`.
+            // SAFETY: `offset + SPI_FIXED_STRUCT_SIZE <= valid_len <= buf.len() * 8` and
+            // `size_of::<SystemProcessInformationHeader>() <= SPI_FIXED_STRUCT_SIZE`.
             let header = unsafe {
                 let ptr = buf.as_ptr().cast::<u8>().add(offset);
                 ptr::read_unaligned(ptr.cast::<SystemProcessInformationHeader>())
             };
+            let record_min = usize::try_from(header.number_of_threads)
+                .ok()
+                .and_then(|n| n.checked_mul(STI_STRUCT_SIZE))
+                .and_then(|bytes| SPI_FIXED_STRUCT_SIZE.checked_add(bytes))
+                .ok_or_else(|| spi_err("truncated Windows process snapshot"))?;
+            if offset
+                .checked_add(record_min)
+                .is_none_or(|end| end > valid_len)
+            {
+                return Err(spi_err("truncated Windows process snapshot"));
+            }
             if let Ok(pid) = u32::try_from(header.unique_process_id)
                 && seen.insert(pid)
             {
@@ -2983,7 +2926,7 @@ mod platform {
             }
             let next = usize::try_from(header.next_entry_offset)
                 .ok()
-                .filter(|&step| step >= header_size)
+                .filter(|&step| step >= record_min)
                 .and_then(|step| offset.checked_add(step))
                 .ok_or_else(|| spi_err("truncated Windows process snapshot"))?;
             offset = next;
@@ -3051,7 +2994,7 @@ mod platform {
                 processes.push(SnapshotProcess {
                     pid: entry.th32ProcessID,
                     image: snapshot_image_name(&entry),
-                    session_id: process_session_id(entry.th32ProcessID),
+                    session_id: None,
                     create_time: None,
                 });
             }
@@ -3683,8 +3626,6 @@ mod platform {
     trait ProcessScanOps {
         type Handle;
 
-        fn current_session_id(&self) -> Option<u32>;
-        fn session_has_logged_on_user(&self, session_id: u32) -> Option<bool>;
         fn snapshot(&self) -> Result<Vec<SnapshotProcess>>;
         fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>>;
         fn liveness(&self, handle: &Self::Handle) -> ProcessLiveness;
@@ -3705,14 +3646,6 @@ mod platform {
 
     impl ProcessScanOps for WinProcessOps {
         type Handle = (OwnedHandle, bool);
-
-        fn current_session_id(&self) -> Option<u32> {
-            process_session_id(std::process::id())
-        }
-
-        fn session_has_logged_on_user(&self, session_id: u32) -> Option<bool> {
-            session_has_logged_on_user(session_id)
-        }
 
         fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
             snapshot_processes()
@@ -3784,7 +3717,6 @@ mod platform {
         create_time: u64,
         session_id: u32,
         image: Option<String>,
-        needs_session_recheck: bool,
     }
 
     fn snapshot_identity_set(snapshot: &[SnapshotProcess]) -> SnapshotIdSet {
@@ -3824,8 +3756,6 @@ mod platform {
         current_identity: &TokenIdentity,
         ops: &O,
     ) -> Result<PassResult> {
-        let current_session_id = ops.current_session_id();
-        let mut session_user_cache: HashMap<u32, Option<bool>> = HashMap::new();
         let processes = ops.snapshot()?;
         validate_snapshot_with(&processes, excluded.self_id(), ops)?;
         let start_set = snapshot_identity_set(&processes);
@@ -3855,44 +3785,16 @@ mod platform {
                 LimitedOpen::Opened(handle) => handle,
                 LimitedOpen::Exited => continue,
                 LimitedOpen::AccessDenied => {
-                    let Some(pre_ct) = proc_entry.create_time.filter(|&t| t > 0) else {
-                        holders.push(HolderProcess {
-                            pid,
-                            image: snapshot_image,
-                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
-                        });
-                        continue;
-                    };
-                    let Some(pre_sess) = proc_entry.session_id else {
-                        holders.push(HolderProcess {
-                            pid,
-                            image: snapshot_image,
-                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
-                        });
-                        continue;
-                    };
-                    let is_ancestor = excluded.contains_identity(pid, pre_ct);
-                    let other_non_zero =
-                        current_session_id.is_some_and(|cur| pre_sess != 0 && pre_sess != cur);
-                    let target_session_has_logged_on_user = if !is_ancestor && other_non_zero {
-                        *session_user_cache
-                            .entry(pre_sess)
-                            .or_insert_with(|| ops.session_has_logged_on_user(pre_sess))
-                    } else {
-                        None
-                    };
-                    let facts = DeniedOpenFacts {
-                        current_session_id,
-                        target_session_id: Some(pre_sess),
-                        target_session_has_logged_on_user,
-                    };
-                    if is_ancestor || is_excluded_denied_process(facts) {
+                    if let (Some(pre_ct), Some(pre_sess)) = (
+                        proc_entry.create_time.filter(|&t| t > 0),
+                        proc_entry.session_id,
+                    ) && excluded.contains_identity(pid, pre_ct)
+                    {
                         pending_denied.push(PendingDenied {
                             pid,
                             create_time: pre_ct,
                             session_id: pre_sess,
                             image: snapshot_image,
-                            needs_session_recheck: !is_ancestor && other_non_zero,
                         });
                     } else {
                         holders.push(HolderProcess {
@@ -3983,7 +3885,9 @@ mod platform {
             }
         }
 
-        let post_set = if holders.is_empty() && !pending_denied.is_empty() {
+        let post_set = if pending_denied.is_empty() {
+            None
+        } else {
             let post_snapshot = ops.snapshot()?;
             validate_snapshot_with(&post_snapshot, excluded.self_id(), ops)?;
             let post_ids = snapshot_identity_set(&post_snapshot);
@@ -3994,9 +3898,7 @@ mod platform {
             for cand in pending_denied {
                 let bound = post_map.get(&cand.pid).copied()
                     == Some((Some(cand.create_time), Some(cand.session_id)));
-                let session_ok = !cand.needs_session_recheck
-                    || ops.session_has_logged_on_user(cand.session_id) == Some(false);
-                if !bound || !session_ok {
+                if !bound {
                     holders.push(HolderProcess {
                         pid: cand.pid,
                         image: cand.image,
@@ -4005,8 +3907,6 @@ mod platform {
                 }
             }
             Some(post_ids)
-        } else {
-            None
         };
 
         Ok(PassResult {
@@ -5114,10 +5014,6 @@ mod platform {
         struct MockProcessOps {
             entries: Vec<MockProcessEntry>,
             fs: MockFsOps,
-            current_session_id: Option<u32>,
-            session_users: HashMap<u32, Option<bool>>,
-            session_user_queues:
-                std::cell::RefCell<HashMap<u32, std::collections::VecDeque<Option<bool>>>>,
             snapshot_queue: std::cell::RefCell<std::collections::VecDeque<Vec<SnapshotProcess>>>,
             include_self: bool,
             liveness_calls: std::cell::RefCell<HashMap<u32, usize>>,
@@ -5128,9 +5024,6 @@ mod platform {
                 Self {
                     entries,
                     fs,
-                    current_session_id: Some(2),
-                    session_users: HashMap::new(),
-                    session_user_queues: std::cell::RefCell::new(HashMap::new()),
                     snapshot_queue: std::cell::RefCell::new(std::collections::VecDeque::new()),
                     include_self: true,
                     liveness_calls: std::cell::RefCell::new(HashMap::new()),
@@ -5160,19 +5053,6 @@ mod platform {
 
         impl ProcessScanOps for MockProcessOps {
             type Handle = u32;
-
-            fn current_session_id(&self) -> Option<u32> {
-                self.current_session_id
-            }
-
-            fn session_has_logged_on_user(&self, session_id: u32) -> Option<bool> {
-                if let Some(q) = self.session_user_queues.borrow_mut().get_mut(&session_id)
-                    && let Some(next) = q.pop_front()
-                {
-                    return next;
-                }
-                self.session_users.get(&session_id).copied().flatten()
-            }
 
             fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
                 if let Some(next) = self.snapshot_queue.borrow_mut().pop_front() {
@@ -5747,28 +5627,6 @@ mod platform {
             assert!(matches!(err, ProcError::HoldersDetected { holders } if holders == expected));
         }
 
-        fn run_denied_open_case(
-            pid: u32,
-            name: &str,
-            cur_sess: Option<u32>,
-            tgt_sess: Option<u32>,
-            tgt_ctime: Option<u64>,
-            sess_user: Option<bool>,
-        ) -> Result<()> {
-            let (fs, wt_id) = mock_fs_with_checkout();
-            let current = mock_current_identity();
-            let mut entry = MockProcessEntry::base(pid, name);
-            entry.open = MockOpenBehavior::AccessDenied;
-            entry.session_id = tgt_sess;
-            entry.snapshot_create_time = tgt_ctime;
-            let mut ops = MockProcessOps::with_fs(vec![entry], fs);
-            ops.current_session_id = cur_sess;
-            if let Some(ts) = tgt_sess {
-                ops.session_users.insert(ts, sess_user);
-            }
-            sweep_mock(wt_id, &mock_excluded(&[]), &current, &ops)
-        }
-
         fn assert_access_denied_refusal(res: Result<()>, pid: u32, name: &str) {
             match res.expect_err("expected access-denied refusal") {
                 ProcError::HoldersDetected { holders } => assert_eq!(
@@ -5780,55 +5638,6 @@ mod platform {
                     }]
                 ),
                 other => panic!("expected HoldersDetected, got {other:?}"),
-            }
-        }
-
-        #[test]
-        fn denied_open_session_zero_isolation_excludes_only_for_interactive_caller() {
-            run_denied_open_case(6601, "service.exe", Some(2), Some(0), Some(2_000), None)
-                .expect("Session 0 target must clear for interactive caller");
-            assert_access_denied_refusal(
-                run_denied_open_case(6602, "service.exe", Some(0), Some(0), Some(2_000), None),
-                6602,
-                "service.exe",
-            );
-            assert_access_denied_refusal(
-                run_denied_open_case(6603, "same.exe", Some(2), Some(2), Some(1), None),
-                6603,
-                "same.exe",
-            );
-        }
-
-        #[test]
-        fn denied_open_unauthenticated_other_session_excludes_only_when_empty() {
-            run_denied_open_case(6701, "dwm.exe", Some(2), Some(1), Some(2_000), Some(false))
-                .expect("unauthenticated other session must clear");
-            assert_access_denied_refusal(
-                run_denied_open_case(6702, "other.exe", Some(2), Some(1), Some(2_000), Some(true)),
-                6702,
-                "other.exe",
-            );
-            assert!(!is_excluded_denied_process(DeniedOpenFacts {
-                current_session_id: Some(2),
-                target_session_id: Some(2),
-                target_session_has_logged_on_user: Some(false),
-            }));
-        }
-
-        #[test]
-        fn denied_open_unreadable_os_facts_stay_unknown() {
-            for (pid, name, cur_sess, tgt_sess, tgt_ctime, sess_user) in [
-                (6901, "csrss.exe", None, Some(0), Some(500), Some(false)),
-                (6902, "lsass.exe", Some(2), None, Some(500), Some(false)),
-                (6903, "winlogon.exe", Some(2), Some(0), None, None),
-                (6904, "dwm.exe", Some(2), Some(0), Some(0), None),
-                (6905, "services.exe", Some(2), Some(1), Some(500), None),
-            ] {
-                assert_access_denied_refusal(
-                    run_denied_open_case(pid, name, cur_sess, tgt_sess, tgt_ctime, sess_user),
-                    pid,
-                    name,
-                );
             }
         }
 
@@ -5850,74 +5659,108 @@ mod platform {
         }
 
         #[test]
-        fn denied_open_pid_reuse_detected_by_post_snapshot_binding() {
-            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+        fn denied_open_excludes_only_bound_ancestors_and_kernel_pids() {
+            let cur = mock_current_identity();
+            let no_anc = mock_excluded(&[]);
+            // Session 0, other-session, and same-session non-ancestor denied opens all stay Unknown.
+            for (pid, name, sess, ct) in [
+                (6601, "service.exe", Some(0), Some(2_000)),
+                (6701, "dwm.exe", Some(1), Some(2_000)),
+                (6603, "same.exe", Some(2), Some(1)),
+                (6901, "csrss.exe", None, Some(500)),
+                (6902, "lsass.exe", Some(0), None),
+            ] {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                let mut e = MockProcessEntry::base(pid, name);
+                e.open = MockOpenBehavior::AccessDenied;
+                e.session_id = sess;
+                e.snapshot_create_time = ct;
+                let ops = MockProcessOps::with_fs(vec![e], fs);
+                assert_access_denied_refusal(sweep_mock(wt_id, &no_anc, &cur, &ops), pid, name);
+            }
+
+            // Kernel PIDs 0 and 4 in Session 0 plus a bound denied ancestor clear.
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let excl = mock_excluded(&[(7004, 100)]);
+            let ops = MockProcessOps::with_fs(
+                vec![
+                    mock_denied_entry(0, "System Idle Process", 0, 0),
+                    mock_denied_entry(SYSTEM_PID, "System", 0, 10),
+                    mock_denied_entry(7004, "parent.exe", 2, 100),
+                ],
+                fs,
+            );
+            sweep_mock(wt_id, &excl, &cur, &ops)
+                .expect("kernel PIDs 0/4 and bound denied ancestor clear");
+        }
+
+        #[test]
+        fn denied_ancestor_pid_reuse_and_combined_holder_both_reported() {
+            let cur = mock_current_identity();
+            // Reused or vanished denied ancestor PID stays Unknown.
             for (pid, post) in [
                 (
                     7001,
                     vec![
                         mock_self_snapshot_entry(),
-                        mock_snap(7001, "svc.exe", 2, 200),
+                        mock_snap(7001, "anc.exe", 2, 200),
                     ],
                 ),
                 (7002, vec![mock_self_snapshot_entry()]),
             ] {
                 let (fs, wt_id) = mock_fs_with_checkout();
+                let excl = mock_excluded(&[(pid, 100)]);
                 let ops =
-                    MockProcessOps::with_fs(vec![mock_denied_entry(pid, "svc.exe", 0, 100)], fs);
+                    MockProcessOps::with_fs(vec![mock_denied_entry(pid, "anc.exe", 2, 100)], fs);
                 ops.snapshot_queue.borrow_mut().extend([
                     vec![
                         mock_self_snapshot_entry(),
-                        mock_snap(pid, "svc.exe", 0, 100),
+                        mock_snap(pid, "anc.exe", 2, 100),
                     ],
                     post,
                 ]);
-                assert_access_denied_refusal(sweep_mock(wt_id, &excl, &cur, &ops), pid, "svc.exe");
+                assert_access_denied_refusal(sweep_mock(wt_id, &excl, &cur, &ops), pid, "anc.exe");
             }
-            let (fs, wt_id) = mock_fs_with_checkout();
-            let ops =
-                MockProcessOps::with_fs(vec![mock_denied_entry(7003, "lock.exe", 1, 100)], fs);
-            ops.session_user_queues
-                .borrow_mut()
-                .insert(1, [Some(false), Some(true)].into_iter().collect());
-            assert_access_denied_refusal(sweep_mock(wt_id, &excl, &cur, &ops), 7003, "lock.exe");
-            run_denied_open_case(7004, "svc.exe", Some(2), Some(0), Some(100), None)
-                .expect("stable bound Session 0 PID must clear");
-        }
 
-        #[test]
-        fn live_session_zero_system_processes_excluded_and_multi_session_mock() {
-            let checkout = tempfile::tempdir().expect("idle checkout tempdir");
-            let checkout_id = checkout_file_id(checkout.path()).expect("checkout id");
-            let excluded = excluded_processes().expect("excluded processes");
-            let current = current_token_identity().expect("current token identity");
-            let snapshot = snapshot_processes().expect("live process snapshot");
-            if process_session_id(std::process::id()).is_some_and(|s| s != 0) {
-                let s0: HashSet<u32> = snapshot
-                    .iter()
-                    .filter(|p| p.session_id == Some(0))
-                    .map(|p| p.pid)
-                    .collect();
-                assert!(!s0.is_empty());
-                let holders = scan_holders(checkout_id, &excluded, &current).expect("scan");
-                assert!(holders.iter().all(|h| !s0.contains(&h.pid)), "{holders:?}");
-            }
+            // Pending denied ancestor still confirms and reports alongside an active holder.
             let (fs, wt_id) = mock_fs_with_checkout();
-            let mut ops = MockProcessOps::with_fs(
-                vec![
-                    mock_denied_entry(7010, "s0.exe", 0, 100),
-                    mock_denied_entry(7011, "s1.exe", 1, 100),
-                    mock_denied_entry(7013, "s3.exe", 3, 100),
-                ],
+            let excl = mock_excluded(&[(7021, 60)]);
+            let mut holder = MockProcessEntry::base(7020, "holder.exe");
+            holder.image_path = Some(PathBuf::from(r"C:\wt\holder.exe"));
+            let ops = MockProcessOps::with_fs(
+                vec![holder, mock_denied_entry(7021, "anc.exe", 2, 60)],
                 fs,
             );
-            ops.session_users
-                .extend([(1, Some(false)), (3, Some(true))]);
-            assert_access_denied_refusal(
-                sweep_mock(wt_id, &mock_excluded(&[]), &current, &ops),
-                7013,
-                "s3.exe",
-            );
+            ops.snapshot_queue.borrow_mut().extend([
+                vec![
+                    mock_self_snapshot_entry(),
+                    mock_snap(7020, "holder.exe", 2, 2_000),
+                    mock_snap(7021, "anc.exe", 2, 60),
+                ],
+                vec![
+                    mock_self_snapshot_entry(),
+                    mock_snap(7020, "holder.exe", 2, 2_000),
+                    mock_snap(7021, "anc.exe", 2, 99),
+                ],
+            ]);
+            match sweep_mock(wt_id, &excl, &cur, &ops).unwrap_err() {
+                ProcError::HoldersDetected { holders } => assert_eq!(
+                    holders,
+                    vec![
+                        HolderProcess {
+                            pid: 7020,
+                            image: Some("holder.exe".to_owned()),
+                            reason: None,
+                        },
+                        HolderProcess {
+                            pid: 7021,
+                            image: Some("anc.exe".to_owned()),
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        },
+                    ]
+                ),
+                other => panic!("expected HoldersDetected with both entries, got {other:?}"),
+            }
         }
 
         #[test]
@@ -5938,14 +5781,30 @@ mod platform {
             }
             #[cfg(target_pointer_width = "64")]
             {
-                assert!(parse_spi_snapshot(&[0u64; 4], 16).is_err());
-                let mut buf = [0u64; 16];
-                buf[0] = 0xFFFF_u64;
+                // Buffer shorter than full 0x100 SYSTEM_PROCESS_INFORMATION fails closed.
+                assert!(parse_spi_snapshot(&[0u64; 16], 16).is_err());
+                let mut buf = [0u64; 64];
+                buf[10] = 42; // unique_process_id at 0x50
+                buf[4] = 99; // create_time at 0x20
                 assert!(
                     parse_spi_snapshot(&buf, size_of::<SystemProcessInformationHeader>()).is_err()
                 );
-                buf[0] = 8u64;
-                assert!(parse_spi_snapshot(&buf, 128).is_err());
+                // Final record missing thread array (1 thread needs 0x150, only 0x100 available).
+                buf[0] = 1u64 << 32;
+                assert!(parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE).is_err());
+                // Thread count overflow / exceeds buffer length.
+                buf[0] = u64::from(u32::MAX) << 32;
+                assert!(parse_spi_snapshot(&buf, buf.len() * 8).is_err());
+                // Non-final next_entry_offset smaller than record_min (0x100 < 0x150).
+                buf[0] = (1u64 << 32) | u64::try_from(SPI_FIXED_STRUCT_SIZE).unwrap();
+                assert!(parse_spi_snapshot(&buf, buf.len() * 8).is_err());
+                // Valid final record covering 0x100 + 1 * 0x50 succeeds.
+                buf[0] = 1u64 << 32;
+                let parsed = parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE + STI_STRUCT_SIZE)
+                    .expect("complete single SPI record parses");
+                assert_eq!(parsed.len(), 1);
+                assert_eq!(parsed[0].pid, 42);
+                assert_eq!(parsed[0].create_time, Some(99));
             }
         }
 
@@ -6003,20 +5862,21 @@ mod platform {
 
             // Pass 2 post_snapshot observes a new process -> requires pass 3 stability.
             let (fs2, wt_id2) = mock_fs_with_checkout();
+            let excl_anc = mock_excluded(&[(7202, 100)]);
             let ops2 = MockProcessOps::with_fs(
                 vec![
-                    mock_denied_entry(7202, "s0.exe", 0, 100),
+                    mock_denied_entry(7202, "anc.exe", 2, 100),
                     MockProcessEntry::base(7203, "out.exe"),
                 ],
                 fs2,
             );
             let s_base = vec![
                 mock_self_snapshot_entry(),
-                mock_snap(7202, "s0.exe", 0, 100),
+                mock_snap(7202, "anc.exe", 2, 100),
             ];
             let s_out = vec![
                 mock_self_snapshot_entry(),
-                mock_snap(7202, "s0.exe", 0, 100),
+                mock_snap(7202, "anc.exe", 2, 100),
                 mock_snap(7203, "out.exe", 2, 2000),
             ];
             ops2.snapshot_queue.borrow_mut().extend([
@@ -6027,7 +5887,7 @@ mod platform {
                 s_out.clone(),
                 s_out,
             ]);
-            sweep_mock(wt_id2, &excl, &cur, &ops2).expect("converges on pass 3");
+            sweep_mock(wt_id2, &excl_anc, &cur, &ops2).expect("converges on pass 3");
             assert!(ops2.snapshot_queue.borrow().is_empty());
 
             // Continuous churn across MAX_SCAN_PASSES refuses with ProcError::Io.
