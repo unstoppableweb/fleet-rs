@@ -40,11 +40,11 @@ fn is_reserved_var_exact(name: &str) -> bool {
         )
 }
 
-/// Names owned by the build environment, not available as gateway secrets.
+/// Names owned by the build environment, not available as gateway credentials.
 pub fn reserved_var(name: &str) -> bool {
     #[cfg(windows)]
     {
-        let upper: String = name.chars().flat_map(char::to_uppercase).collect();
+        let upper = name.to_ascii_uppercase();
         is_reserved_var_exact(&upper)
     }
     #[cfg(not(windows))]
@@ -89,18 +89,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_reserved_build_vars_fold_case_and_unicode() {
+    fn windows_reserved_build_vars_use_ascii_case_matching() {
         for reserved in [
             "Ferric_Home",
             "fleet_build_slot_x",
             "path",
             "ferric_real_cargo",
             "Cargo_Build_Jobs",
-            "FLEET_BUILD_\u{017f}LOT_1",
         ] {
             assert!(reserved_var(reserved), "{reserved}");
         }
-        for allowed in ["CUSTOM_GATEWAY_TOKEN", "FERRIC_EXTRA", "PATH_CUSTOM"] {
+        for allowed in [
+            "CUSTOM_GATEWAY_TOKEN",
+            "FERRIC_EXTRA",
+            "PATH_CUSTOM",
+            "FLEET_BUILD_\u{017f}LOT_1",
+            "FERRIC_\u{212a}ACHE",
+            "FERRIC_\u{00df}PACE_FLOORS",
+        ] {
             assert!(!reserved_var(allowed), "{allowed}");
         }
     }

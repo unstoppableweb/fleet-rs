@@ -894,9 +894,14 @@ are refused without changing the selection. Requires daemon feature `session.end
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex
 process names: `FLEET_SESSION_HOME`, `FLEET_SESSION_CREDENTIAL`,
 `FLEET_ENDPOINT_API_KEY`, `PATH`, `HOME`, `CODEX_HOME`, `USER`, `SHELL`, `TMPDIR`,
-or `LANG`. A switch to a profile with one of these references is refused and
-leaves the current selection unchanged. The endpoint test also refuses direct
-profiles with these references.
+or `LANG`. On Windows, matching ignores ASCII letter case and also reserves
+`FLEET_SESSION_ID`, `LOGNAME`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `SYSTEMROOT`,
+`WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
+`HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`,
+`PROGRAMFILES`, `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `OS`,
+`NUMBER_OF_PROCESSORS`, and `PROCESSOR_ARCHITECTURE`. A switch to a profile with
+one of these references is refused and leaves the current selection unchanged. The
+endpoint test also refuses direct profiles with these references.
 The returned session and session queries expose `endpoint` as a profile id or `null`.
 Endpoint lists report an Antigravity default in `default_for_agents`, not
 as a default for all ACP agents. Antigravity's Gemini endpoint sessions use a separate home. Start a new session
