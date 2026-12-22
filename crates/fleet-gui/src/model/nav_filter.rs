@@ -80,6 +80,10 @@ pub struct NavSets<'a> {
 }
 
 impl NavFilter {
+    pub(super) fn includes_needs_you(&self) -> bool {
+        self.states.contains(&StateKind::AwaitingApproval)
+    }
+
     /// The values as sets (see [`NavSets`]).
     #[must_use]
     pub fn sets(&self) -> NavSets<'_> {
@@ -136,6 +140,7 @@ impl NavFilter {
 /// The filter's derived state, rebuilt by [`Model::flatten`].
 #[derive(Debug, Default)]
 pub(super) struct NavState {
+    pub(super) closed_other_attention: std::collections::BTreeSet<fleet_core::SessionId>,
     pub(super) filter: NavFilter,
     /// Set during a filtered flatten: every container counts as open.
     pub(super) walk_all: bool,
@@ -157,6 +162,16 @@ pub(super) struct NavState {
     pub(super) hold: Option<NodeKey>,
     /// The pinned copy that was selected when filtering began.
     pub(super) pinned_from: Option<super::PinnedKey>,
+}
+
+impl NavState {
+    pub(super) fn track_closed_other(&mut self, row: &SessionRow) {
+        if row.hidden && row.project.is_none() && row.needs_you() {
+            self.closed_other_attention.insert(row.id);
+        } else {
+            self.closed_other_attention.remove(&row.id);
+        }
+    }
 }
 
 /// The query as matched: lowercase, without whitespace.
@@ -424,6 +439,7 @@ impl Model {
                 .collect(),
             states: STATUS_FILTERS.iter().map(|&k| (k, 0)).collect(),
             pull_request: [(true, 0), (false, 0)],
+            other_attention: self.nav.closed_other_attention.len(),
             ..NavOptions::default()
         };
         for &(_, p) in &self.project_order {

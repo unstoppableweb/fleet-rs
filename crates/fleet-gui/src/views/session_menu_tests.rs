@@ -660,6 +660,116 @@ fn a_daemon_without_fork_shows_no_fork_row(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(feature = "headless")]
+#[gpui::test]
+fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
+    use fleet_core::event::Decision;
+    use fleet_core::{RequestId, TurnId, plan::PendingPlan};
+
+    let mut gui = Gui::boot(cx);
+    let id = gui.session;
+    let item = sample::proposed_plan("# Keep this plan");
+    let plan = PendingPlan {
+        request: RequestId::new(),
+        turn: TurnId::new(),
+        item: item.id,
+        implementing: None,
+        claim: None,
+    };
+    let mut row = DemoWorld::new(80).sessions()[0].clone();
+    row.id = id;
+    row.root = id;
+    row.parent = None;
+    row.state = SessionState::Stopped;
+    row.pending_plan = Some(plan);
+    gui.state.update(cx, |state, cx| {
+        let old = state.model.session(id).unwrap();
+        row.project_id = old.project;
+        row.worktree_id = old.worktree;
+        state.model.apply_all([EventBody::SessionUpserted(row)]);
+        let transcript = sample::model_in(id, SessionState::Stopped, vec![item], None);
+        state.session = Some(SessionSlot::with_model(transcript));
+        cx.notify();
+    });
+    gui.settle(cx);
+    gui.open_menu(cx);
+    let fallback = |gui: &Gui, cx: &mut TestAppContext| {
+        gui.probe(cx)
+            .rows
+            .iter()
+            .position(|row| row.label == "Dismiss plan")
+    };
+    let index = fallback(&gui, cx).expect("missing plan text needs a menu action");
+    gui.sent(cx);
+    gui.click_row(cx, u8::try_from(index).unwrap(), 1);
+    assert!(gui.overlay_open(cx));
+    assert_eq!(gui.sent(cx), [] as [Action; 0]);
+    gui.keys(cx, "enter");
+    let expected = Action::RespondApproval {
+        session: id,
+        request: plan.request,
+        decision: Decision::Cancelled,
+    };
+    assert_eq!(gui.sent(cx).as_slice(), std::slice::from_ref(&expected));
+    let other = PendingPlan {
+        request: RequestId::new(),
+        ..plan
+    };
+    gui.state.update(cx, |state, cx| {
+        let slot = state.session.as_mut().unwrap();
+        slot.answer_failed(plan.request);
+        slot.apply(TranscriptUpdate::Approvals(vec![
+            plan.request("# Keep this plan"),
+            other.request("# Another"),
+        ]));
+        cx.notify();
+    });
+    gui.settle(cx);
+    gui.open_menu(cx);
+    assert_eq!(fallback(&gui, cx), None);
+    gui.keys(cx, "escape");
+    let window = gui.window;
+    let dismiss = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |ws, _, cx| ws.answer_plan("dismiss-plan", cx))
+            .unwrap()
+    };
+    gui.sent(cx);
+    assert!(dismiss(cx));
+    gui.settle(cx);
+    assert!(gui.overlay_open(cx));
+    gui.set_state(cx, SessionState::Idle);
+    assert!(!gui.overlay_open(cx));
+    assert_eq!(gui.sent(cx), [] as [Action; 0]);
+    for state in [
+        SessionState::Idle,
+        SessionState::Parked,
+        SessionState::Running { turn: plan.turn },
+    ] {
+        gui.set_state(cx, state);
+        assert!(!dismiss(cx));
+    }
+    gui.set_state(cx, SessionState::Stopped);
+    assert!(dismiss(cx));
+    gui.settle(cx);
+    gui.keys(cx, "enter");
+    assert_eq!(gui.sent(cx), [expected]);
+    gui.state.update(cx, |state, _| {
+        let slot = state.session.as_mut().unwrap();
+        assert_eq!(slot.approvals().len(), 2);
+        slot.apply(TranscriptUpdate::Items(vec![sample::event(
+            id,
+            1,
+            EventKind::ApprovalResolved {
+                request: plan.request,
+                decision: Decision::Cancelled,
+            },
+        )]));
+        assert_eq!(slot.approvals(), &[other.request("# Another")]);
+        assert!(slot.model().unwrap().index_of(plan.item).is_some());
+    });
+}
+
 // -- Remove ---------------------------------------------------------------------
 
 impl Gui {

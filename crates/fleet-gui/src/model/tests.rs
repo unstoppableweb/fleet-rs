@@ -1296,6 +1296,62 @@ fn an_idle_session_with_background_work_is_waiting_not_idle() {
 }
 
 #[test]
+fn needs_you_reveals_a_closed_tab_until_its_plan_is_dismissed() {
+    use crate::ui::GlyphState;
+
+    let project = project("plans");
+    let tree = worktree(&project);
+    let mut tab = session(Some(&project), Some(&tree), SessionState::Stopped);
+    tab.hidden = true;
+    tab.pending_plan = Some(fleet_core::plan::PendingPlan {
+        request: fleet_core::RequestId::new(),
+        turn: TurnId::new(),
+        item: fleet_core::ItemId::new(),
+        implementing: None,
+        claim: None,
+    });
+    let mut other = unassigned_session("/srv/other", SessionState::Stopped);
+    other.hidden = true;
+    other.pending_plan = tab.pending_plan;
+    let mut model = Model::default();
+    model.apply_all([
+        EventBody::ProjectUpserted(project.clone()),
+        EventBody::WorktreeUpserted(tree.clone()),
+        EventBody::SessionUpserted(tab.clone()),
+        EventBody::SessionUpserted(other.clone()),
+    ]);
+    let id = tab.id;
+    let shown = |model: &Model| {
+        model
+            .rows()
+            .iter()
+            .any(|row| row.key == NodeKey::Session(id))
+    };
+    let glyph = |model: &Model| GlyphState::for_session(model, model.session(id).unwrap());
+    assert!(!shown(&model));
+    model.update_nav_filter(|filter| filter.states.push(super::StateKind::AwaitingApproval));
+    assert_eq!(model.project_counts(project.id).attention, 1);
+    assert_eq!(glyph(&model), GlyphState::NeedsYou);
+    assert!(shown(&model));
+    assert_eq!(model.nav_options().other_attention, 1);
+    assert!(
+        model
+            .rows()
+            .iter()
+            .any(|row| row.key == NodeKey::Session(other.id))
+    );
+    assert_eq!(model.tabs(tree.id).count(), 0);
+    model.select_key(NodeKey::Session(id));
+    assert_eq!(model.selection(), Some(NodeKey::Session(id)));
+    tab.pending_plan = None;
+    model.apply_all([EventBody::SessionUpserted(tab)]);
+    assert_eq!(model.project_counts(project.id).attention, 0);
+    assert_ne!(glyph(&model), GlyphState::NeedsYou);
+    assert!(!shown(&model));
+    assert_eq!(model.totals().attention, 1);
+}
+
+#[test]
 fn needs_you_counts_projects_and_reveals_the_blocked_delegate() {
     let first = project("first");
     let second = project("second");

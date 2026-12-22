@@ -420,6 +420,21 @@ impl SessionView {
     /// headless harness). `false` when no plan is waiting.
     #[cfg(feature = "headless")]
     pub fn answer_plan(&mut self, option: &str, cx: &mut Context<'_, Self>) -> bool {
+        if option == "dismiss-plan" {
+            let state = self.state.read(cx);
+            let Some(slot) = state.session.as_ref() else {
+                return false;
+            };
+            let Some(request) = card_requests(slot.approvals()).next() else {
+                return false;
+            };
+            let Some(plan) = self.card_dismissal(slot.id(), request.id, cx) else {
+                return false;
+            };
+            self.state
+                .update(cx, |state, cx| state.request_plan_dismissal(plan, cx));
+            return true;
+        }
         let found = self.state.read(cx).session.as_ref().and_then(|slot| {
             let request = slot
                 .approvals()
@@ -1300,6 +1315,18 @@ impl SessionView {
         }
     }
 
+    fn card_dismissal(
+        &self,
+        session: SessionId,
+        request: RequestId,
+        cx: &gpui::App,
+    ) -> Option<crate::state::PlanDismissal> {
+        self.state
+            .read(cx)
+            .plan_dismissal(session)
+            .filter(|plan| plan.listed && plan.request == request)
+    }
+
     /// The plan card: what the agent proposes, as markdown that scrolls in
     /// place, a field for what to change, and the offered options
     /// (implementing is the one `Primary`; keeping planning is not a
@@ -1389,6 +1416,19 @@ impl SessionView {
                 },
                 cx.listener(move |this, _, _, cx| {
                     this.reveal_item(item, cx);
+                }),
+            );
+        }
+        if let Some(plan) = self.card_dismissal(session, id, cx) {
+            card = card.choice(
+                ApprovalChoice {
+                    id: "dismiss-plan".into(),
+                    label: "Dismiss plan".into(),
+                    variant: ButtonVariant::Ghost,
+                },
+                cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.request_plan_dismissal(plan, cx));
                 }),
             );
         }

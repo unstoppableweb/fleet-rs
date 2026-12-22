@@ -64,7 +64,8 @@ session has, `Count::new(n)`, nothing when it has none.
 The sidebar uses the orange capsule on a project or worktree row to say "this
 many sessions below are waiting on you": blocked on an approval or a question,
 or holding a proposed plan to review. It appears only when the number is
-above zero.
+above zero. The Needs you filter also shows a closed session if it still
+needs an answer. This does not reopen its tab.
 
 ## Dot
 

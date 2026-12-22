@@ -57,7 +57,7 @@ fn menu_height(rows: &[Entry], divider: f32) -> f32 {
         .windows(2)
         .filter(|w| w[0].action.group() != w[1].action.group())
         .count();
-    #[expect(clippy::cast_precision_loss, reason = "at most seven rows")]
+    #[expect(clippy::cast_precision_loss, reason = "at most eight rows")]
     let (rows, groups) = (rows.len() as f32, groups as f32);
     2. * MENU_PADDING + MENU_ROW_HEIGHT * rows + divider * groups
 }
@@ -73,6 +73,7 @@ pub(crate) enum MenuAction {
     Park,
     /// Bring a stopped session back (Park's place while it is stopped).
     Resume,
+    DismissPlan(crate::state::PlanDismissal),
     /// Start a new session on a fork of this one's conversation.
     Fork,
     /// Stop the session only.
@@ -91,6 +92,7 @@ impl MenuAction {
             Self::EditPlugins => "Edit plugins",
             Self::Park => "Park",
             Self::Resume => "Resume",
+            Self::DismissPlan(_) => "Dismiss plan",
             Self::Fork => "Fork",
             Self::Stop => "Stop",
             Self::StopTree => "Stop tree",
@@ -105,6 +107,7 @@ impl MenuAction {
             Self::EditPlugins => IconName::Puzzle,
             Self::Park => IconName::Pause,
             Self::Resume => IconName::Play,
+            Self::DismissPlan(_) => IconName::X,
             Self::Fork => IconName::RepoForked,
             Self::Stop => IconName::Square,
             Self::StopTree => IconName::Network,
@@ -121,7 +124,7 @@ impl MenuAction {
     const fn group(self) -> u8 {
         match self {
             Self::EditLabel | Self::EditPlugins => 0,
-            Self::Park | Self::Resume | Self::Fork => 1,
+            Self::Park | Self::Resume | Self::Fork | Self::DismissPlan(_) => 1,
             Self::Stop | Self::StopTree | Self::Remove => 2,
         }
     }
@@ -132,6 +135,10 @@ impl MenuAction {
     pub(crate) const fn explanation(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::EditLabel | Self::EditPlugins => None,
+            Self::DismissPlan(_) => Some((
+                "Plan unavailable",
+                "Dismiss the unanswered plan without starting the agent.",
+            )),
             Self::Park => Some((
                 "Free this agent's process",
                 "Shuts down the agent's process to free a live slot and its memory. The \
@@ -416,7 +423,18 @@ impl SessionMenu {
         s.model.session(id).map_or_else(SmallVec::new, |row| {
             let harness_forks = s.harnesses.entry(&row.harness).map(|e| e.caps.fork);
             let fork = fork_offer(row, s.can_fork(), harness_forks);
-            entries(&row.state, s.model.has_delegates(id), fork)
+            let mut rows = entries(&row.state, s.model.has_delegates(id), fork);
+            if let Some(plan) = s.plan_dismissal(id).filter(|plan| !plan.listed) {
+                rows.insert(
+                    3,
+                    Entry {
+                        action: MenuAction::DismissPlan(plan),
+                        enabled: true,
+                        why_not: None,
+                    },
+                );
+            }
+            rows
         })
     }
 
@@ -486,7 +504,9 @@ impl SessionMenu {
         // was before the menu opened, as the header buttons did.
         let after = match action {
             MenuAction::EditLabel => FocusAfter::Leave,
-            MenuAction::EditPlugins | MenuAction::Remove => FocusAfter::HandOff,
+            MenuAction::EditPlugins | MenuAction::Remove | MenuAction::DismissPlan(_) => {
+                FocusAfter::HandOff
+            }
             _ => FocusAfter::Restore,
         };
         self.close(after, cx);
@@ -501,6 +521,7 @@ impl SessionMenu {
             }
             MenuAction::Park => s.act(Action::Park(id), cx),
             MenuAction::Resume => s.act(Action::Resume(id), cx),
+            MenuAction::DismissPlan(plan) => s.request_plan_dismissal(plan, cx),
             // The new session is selected, its composer focused, when the
             // daemon answers (`Update::SelectSession`).
             MenuAction::Fork => s.act(Action::Fork(id), cx),
@@ -728,6 +749,7 @@ mod tests {
             native_key: 0,
             has_history: true,
             awaits_plan: false,
+            unanswered_plan: None,
             last_turn_failed: false,
             last_turn_sign_in: None,
             interrupted: None,
