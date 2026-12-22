@@ -1,5 +1,9 @@
 //! Handle-based Windows filesystem identity, no-reparse traversal, atomic handle
 //! rename/delete, path utilities, and process/pipe helpers.
+//!
+//! In bounded Windows probe lanes, every Windows path is normalized explicitly
+//! before the last deadline or stop check, and no later `OpenOptions::open`,
+//! `std::path::absolute`, or `canonicalize` call normalizes again.
 #![expect(
     unsafe_code,
     reason = "isolated Win32/NT FFI for handle-relative opens, 128-bit file IDs, and handle rename/delete"
@@ -1587,17 +1591,18 @@ pub(crate) fn handle_final_path_checked(file: &File, chk: Step<'_>) -> io::Resul
 }
 fn prepare_open_follow_path(path: &Path) -> io::Result<PathBuf> {
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let already_prefixed =
-        raw.len() >= 4 && (eq_ascii_w(&raw[..4], br"\\?\") || eq_ascii_w(&raw[..4], br"\\.\"));
-    if already_prefixed {
+    let already_verbatim = raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\");
+    if already_verbatim {
         return Ok(path.to_path_buf());
     }
     let abs = std::path::absolute(path)?;
     let abs_w: Vec<u16> = abs.as_os_str().encode_wide().collect();
-    let out = if abs_w.len() >= 4
-        && (eq_ascii_w(&abs_w[..4], br"\\?\") || eq_ascii_w(&abs_w[..4], br"\\.\"))
-    {
+    let out = if abs_w.len() >= 4 && eq_ascii_w(&abs_w[..4], br"\\?\") {
         abs
+    } else if abs_w.len() >= 4 && eq_ascii_w(&abs_w[..4], br"\\.\") {
+        let mut v: Vec<u16> = br"\\?\".iter().map(|&b| u16::from(b)).collect();
+        v.extend_from_slice(&abs_w[4..]);
+        PathBuf::from(OsString::from_wide(&v))
     } else if abs_w.len() >= 2 && abs_w[0] == u16::from(b'\\') && abs_w[1] == u16::from(b'\\') {
         let mut v: Vec<u16> = br"\\?\UNC\".iter().map(|&b| u16::from(b)).collect();
         v.extend_from_slice(&abs_w[2..]);

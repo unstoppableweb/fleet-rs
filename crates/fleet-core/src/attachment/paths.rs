@@ -1,4 +1,8 @@
 //! Filesystem boundaries for local attachments and references.
+//!
+//! In bounded Windows probe lanes, every Windows path is normalized explicitly
+//! before the last deadline or stop check, and no later `OpenOptions::open`,
+//! `std::path::absolute`, or `canonicalize` call normalizes again.
 
 use std::fs;
 use std::io;
@@ -100,6 +104,7 @@ fn prefix_drive_letter(path: &Path) -> Option<u8> {
 thread_local! {
     static DRIVE_CLASSIFY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HANDLE_DUP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BIND_HOME_ABS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CURRENT_PROBE_LANE: std::cell::Cell<Option<ProbeLane>> =
         const { std::cell::Cell::new(None) };
     static ON_LANE_NORM: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
@@ -3743,7 +3748,16 @@ fn resolve_bind_home(home: &Path) -> io::Result<PathBuf> {
         {
             return Err(invalid_copy());
         }
-        std::path::absolute(home).map_err(map_copy_open_err)?
+        #[cfg(test)]
+        BIND_HOME_ABS_COUNT.with(|c| c.set(c.get() + 1));
+        let abs = std::path::absolute(home).map_err(map_copy_open_err)?;
+        #[cfg(test)]
+        ON_LANE_NORM.with(|slot| {
+            if let Some(cb) = slot.borrow_mut().as_mut() {
+                cb();
+            }
+        });
+        abs
     } else {
         home.to_path_buf()
     };
@@ -3757,15 +3771,17 @@ fn bind_expected_parent_id_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
-    let home_lane = classify_no_follow_lane_budget(home, budget)?;
+    budget.check()?;
+    let norm_home = resolve_bind_home(home)?;
+    budget.check()?;
+    let home_lane = classify_no_follow_lane_budget(&norm_home, budget)?;
     let path_lane = classify_no_follow_lane_budget(path, budget)?;
     let lane = combine_no_follow_lane(home_lane, path_lane);
-    let owned_home = home.to_path_buf();
     let owned_session = session_name.to_owned();
     let owned_path = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
-        bind_expected_parent_id_checked(&owned_home, &owned_session, &owned_path, &chk)
+        bind_expected_parent_id_checked(&norm_home, &owned_session, &owned_path, &chk)
     })
 }
 
@@ -3793,6 +3809,7 @@ fn bind_expected_parent_id_checked(
             map_copy_open_err(err)
         }
     };
+    chk()?;
     let norm_home = resolve_bind_home(home)?;
     chk()?;
     let pinned_home =
@@ -7816,12 +7833,11 @@ mod tests {
         fs::create_dir_all(&session_dir)?;
         let stored_copy = session_dir.join("copy.txt");
         fs::write(&stored_copy, b"ok")?;
-        let bind_clock_calls = std::sync::atomic::AtomicUsize::new(0);
         let bind_clock = || {
-            if bind_clock_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
-                now_base
-            } else {
+            if DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get) >= 1 {
                 now_base + Duration::from_secs(5)
+            } else {
+                now_base
             }
         };
         let bind_budget = ProbeBudget {
@@ -8042,6 +8058,51 @@ mod tests {
         drop(lane_norm_guard);
         assert_timeout(rel_err);
         assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+
+        // Expiry during long DOS device path normalization stops before CreateFileW.
+        let long_device = PathBuf::from(format!(
+            r"\\.\{}",
+            crate::win_fs::strip_verbatim(&long_file_verbatim.to_string_lossy())
+        ));
+        assert!(long_device.to_string_lossy().len() > 265);
+        assert!(long_device.to_string_lossy().starts_with(r"\\.\"));
+        crate::win_fs::reset_native_open_count();
+        let dev_canon = crate::win_fs::canonicalize_checked(&long_device, &|| Ok(()))?;
+        assert_eq!(dev_canon, long_file_verbatim);
+        assert_eq!(crate::win_fs::native_open_count(), 1);
+
+        let dev_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dev_cancel_hook = Arc::clone(&dev_cancelled);
+        let dev_norm_guard = crate::win_fs::set_follow_path_norm_hook(move || {
+            dev_cancel_hook.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let dev_chk = || probe_step_check(&dev_cancelled, long_deadline);
+        crate::win_fs::reset_native_open_count();
+        let dev_err = crate::win_fs::canonicalize_checked(&long_device, &dev_chk).unwrap_err();
+        drop(dev_norm_guard);
+        assert_timeout(dev_err);
+        assert_eq!(crate::win_fs::native_open_count(), 0);
+
+        // Cancel/deadline before relative-home resolution in bind_expected_parent_id_checked skips std::path::absolute.
+        BIND_HOME_ABS_COUNT.with(|c| c.set(0));
+        let _ = bind_expected_parent_id_checked(
+            Path::new("rel_fleet_home"),
+            &sid.to_string(),
+            &stored_copy,
+            &|| Ok(()),
+        );
+        assert_eq!(BIND_HOME_ABS_COUNT.with(std::cell::Cell::get), 1);
+
+        BIND_HOME_ABS_COUNT.with(|c| c.set(0));
+        let bind_chk_err = bind_expected_parent_id_checked(
+            Path::new("rel_fleet_home"),
+            &sid.to_string(),
+            &stored_copy,
+            &|| Err(probe_timed_out()),
+        )
+        .unwrap_err();
+        assert_timeout(bind_chk_err);
+        assert_eq!(BIND_HOME_ABS_COUNT.with(std::cell::Cell::get), 0);
         Ok(())
     }
 
