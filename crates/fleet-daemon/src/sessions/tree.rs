@@ -41,13 +41,8 @@ pub(super) struct TreeStop {
 }
 
 impl TreeStop {
-    fn new(tree: SessionId, root: SessionId, nodes: &[TreeNode]) -> Self {
-        Self {
-            tree,
-            ids: std::iter::once(root)
-                .chain(nodes.iter().map(|node| node.id))
-                .collect(),
-        }
+    fn new(tree: SessionId, ids: Vec<SessionId>) -> Self {
+        Self { tree, ids }
     }
 
     pub(super) fn announce(&self, env: &Env) {
@@ -58,6 +53,27 @@ impl TreeStop {
 }
 
 impl Env {
+    async fn admitted_tree_ids(
+        &self,
+        root: SessionId,
+        nodes: &[TreeNode],
+        admission: Option<(&crate::reach::Reach, &crate::ctx::Caller)>,
+    ) -> Vec<SessionId> {
+        let mut ids = Vec::with_capacity(nodes.len() + 1);
+        ids.push(root);
+        for node in nodes {
+            if let Some((reach, caller)) = admission
+                && self
+                    .check_session_admission(node.id, reach, caller)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
+            ids.push(node.id);
+        }
+        ids
+    }
     /// Descendants of `root`; `NotFound` if `root` does not exist.
     pub(super) async fn subtree(&self, root: SessionId) -> ServiceResult<Vec<TreeNode>> {
         let found = self
@@ -98,7 +114,8 @@ impl Env {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
-        let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
+        let ids = self.admitted_tree_ids(root, &nodes, admission).await;
+        let stopping = Arc::new(TreeStop::new(tree, ids));
         let root_outcome = self
             .close_session(
                 root,
@@ -148,7 +165,8 @@ impl Env {
                     return Err(error);
                 }
             };
-            TreeStop::new(tree, root, &nodes).announce(self);
+            let ids = self.admitted_tree_ids(root, &nodes, admission).await;
+            TreeStop::new(tree, ids).announce(self);
         }
         match failures.into_iter().next() {
             None => Ok(stopped),
@@ -302,21 +320,35 @@ mod tests {
         assert_eq!(late.await.unwrap_err().code, ErrorCode::Conflict);
         assert!(!k.attachments.session_dir(c0).join("staged").exists());
 
-        // 2. Cold descendant above caller reach stays unchanged with staged upload intact.
+        // 2. Cold descendant above caller reach keeps state, staged upload, and queued work intact.
         let (r1, c1) = put_pair(&k, plan, parked.clone(), full).await;
         let (r1_up, c1_up) = (stage(&k, r1, "r1.txt").await, stage(&k, c1, "c1.txt").await);
+        k.broker.queue_wake_for_test(r1, c1);
+        let q_tok = tokio_util::sync::CancellationToken::new();
+        k.sessions.env.queued_opens.lock().insert(c1, q_tok.clone());
         let caller = crate::ctx::Caller::Unverified {
             conflicting_session_evidence: false,
         };
         let adm = Some((k.reach.as_ref(), &caller));
-        let err = k
-            .sessions
-            .close_from_request(&ctx, r1, StopScope::Tree, CloseMode::Stop, adm)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unauthorized);
+        let close = |id, scope| {
+            k.sessions
+                .close_from_request(&ctx, id, scope, CloseMode::Stop, adm)
+        };
+        assert_eq!(
+            close(r1, StopScope::Tree).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
         assert_eq!(k.sessions.get(c1).await.unwrap().state, parked);
         assert!(!r1_up.exists() && c1_up.exists());
+        assert!(k.broker.has_queued_wake_for_test(r1, c1) && !q_tok.is_cancelled());
+        let claim = k.sessions.env.claim(c1).unwrap();
+        assert_eq!(
+            close(c1, StopScope::Session).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        assert!(!q_tok.is_cancelled());
+        drop(claim);
+        k.sessions.env.queued_opens.lock().remove(&c1);
 
         // 3. Tree stop skips already-Stopped descendant; explicit root stop cleans it.
         let (r2, c2) = put_pair(&k, plan, stopped.clone(), plan).await;

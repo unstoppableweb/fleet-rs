@@ -3087,7 +3087,6 @@ fn main() {
         let store = Attachments::new(&Paths::new(base.path()));
         (base, store)
     }
-
     fn arm_pause(
         slot: &StagePauseSlot,
     ) -> (
@@ -3099,7 +3098,6 @@ fn main() {
         *slot.lock() = Some((tx, w));
         (rx, rel)
     }
-
     async fn wait_until(mut cond: impl FnMut() -> bool) {
         let dl = tokio::time::Instant::now() + Duration::from_secs(5);
         while !cond() {
@@ -3107,28 +3105,22 @@ fn main() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
-
     async fn wait_idle(store: &Attachments) {
         wait_until(|| store.active_cleanup_count() == 0).await;
     }
-
     async fn stage_bytes(s: &Attachments, id: SessionId, name: &str, data: &[u8]) -> PathBuf {
         s.stage_local(id, name.into(), data.to_vec())
             .await
             .unwrap()
             .path
     }
-
     async fn new_staged(s: &Attachments, name: &str, data: &[u8]) -> (SessionId, PathBuf) {
         let id = SessionId::new();
         (id, stage_bytes(s, id, name, data).await)
     }
-
     fn counts(store: &Attachments) -> (usize, usize, usize) {
-        let n = store
-            .staging
-            .config
-            .read()
+        let cfg = store.staging.config.read();
+        let n = cfg
             .detached_spawns
             .load(std::sync::atomic::Ordering::Acquire);
         (
@@ -3137,14 +3129,12 @@ fn main() {
             store.staging.session_count(),
         )
     }
-
     fn stop_attempts(store: &Attachments) -> usize {
         store
             .access_probes
             .stop_attempts
             .load(std::sync::atomic::Ordering::SeqCst)
     }
-
     #[tokio::test]
     async fn stop_cleanup_and_detached_retry_keep_post_stop_uploads() {
         let (_base, store) = test_store();
@@ -3167,15 +3157,12 @@ fn main() {
         assert!(!old2.exists() && fs::read(&fresh2).unwrap() == b"new" && d2.is_dir());
         assert!(store.active_cleanup_count() == 0 && store.staging.session_count() == 0);
     }
-
     #[tokio::test]
     async fn pre_stop_in_flight_upload_never_strands_after_stop() {
         use fleet_protocol::error::ErrorCode;
         let (_base, store) = test_store();
-        let (s1, (rx1, rel1)) = (
-            SessionId::new(),
-            arm_pause(&store.access_probes.stage_pre_lock_pause),
-        );
+        let s1 = SessionId::new();
+        let (rx1, rel1) = arm_pause(&store.access_probes.stage_pre_lock_pause);
         let st1 = store.clone();
         let t1 =
             tokio::spawn(async move { st1.stage_local(s1, "a.txt".into(), b"a".to_vec()).await });
@@ -3184,10 +3171,8 @@ fn main() {
         rel1.send(()).unwrap();
         assert_eq!(t1.await.unwrap().unwrap_err().code, ErrorCode::Conflict);
         assert!(!store.session_dir(s1).join(STAGED).exists());
-        let (s2, (rx2, rel2)) = (
-            SessionId::new(),
-            arm_pause(&store.access_probes.stage_post_write_pause),
-        );
+        let s2 = SessionId::new();
+        let (rx2, rel2) = arm_pause(&store.access_probes.stage_post_write_pause);
         let st2 = store.clone();
         let t2 =
             tokio::spawn(async move { st2.stage_local(s2, "b.txt".into(), b"b".to_vec()).await });
@@ -3355,18 +3340,11 @@ fn main() {
     async fn detached_retries_respect_cleanup_slot_cap_and_hold_zero_idle_handles() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let (_base, store) = test_store();
-        let (cur, max_seen, started) = (
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let cur = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
         let inline_phase = Arc::new(AtomicBool::new(true));
-        let (c_h, m_h, s_h, ip_h) = (
-            cur.clone(),
-            max_seen.clone(),
-            started.clone(),
-            inline_phase.clone(),
-        );
+        let (c_h, m_h, s_h, ip_h) = (cur, max_seen.clone(), started.clone(), inline_phase.clone());
         {
             let mut cfg = store.staging.config.write();
             cfg.inline_budget = Duration::ZERO;
@@ -3398,7 +3376,7 @@ fn main() {
         assert!(
             sessions
                 .iter()
-                .all(|&sid| !store.session_dir(sid).join(STAGED).exists())
+                .all(|&s| !store.session_dir(s).join(STAGED).exists())
         );
         assert_eq!(store.staging.session_count(), 0);
     }
@@ -3503,5 +3481,33 @@ fn main() {
         drop(locks);
         wait_idle(&store).await;
         assert!(files.iter().all(|p| !p.exists()) && store.staging.session_count() == 0);
+    }
+
+    #[test]
+    fn detached_spawn_on_shutting_down_runtime_does_not_deadlock() {
+        let (_base, store) = test_store();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let s = SessionId::new();
+        let ticket = rt.block_on(async {
+            stage_bytes(&store, s, "shut.txt", b"s").await;
+            store.stop_ticket(s)
+        });
+        rt.shutdown_timeout(Duration::from_millis(50));
+        let ((tx, rx), st_check) = (std::sync::mpsc::channel(), store.clone());
+        std::thread::spawn(move || {
+            drop(ticket);
+            let _ = tx.send((
+                st_check.active_cleanup_count(),
+                st_check.staging.session_count(),
+            ));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("no deadlock"),
+            (0, 0)
+        );
     }
 }

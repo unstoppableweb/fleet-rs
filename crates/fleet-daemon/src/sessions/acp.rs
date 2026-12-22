@@ -30,8 +30,6 @@ pub(super) static ACP_RETRY_INTENT_COMMITTED: std::sync::LazyLock<super::env::Te
 
 pub(super) struct Journal {
     store: Store,
-    attachments: crate::attachments::Attachments,
-    stop_ticket: Arc<Mutex<Option<crate::attachments::DaemonCleanupTicket>>>,
     unsent: Arc<Mutex<HashMap<NativeKey, OperationId>>>,
     recovery: Arc<RecoveryAttempts>,
     draft: Option<Session>,
@@ -227,8 +225,6 @@ impl Journal {
     pub(super) fn new(env: &Env, draft: Option<Session>) -> Self {
         Self {
             store: env.store().clone(),
-            attachments: env.attachments.clone(),
-            stop_ticket: Arc::default(),
             unsent: Arc::clone(&env.acp_unsent),
             recovery: Arc::clone(&env.acp_attempts),
             draft,
@@ -807,9 +803,6 @@ impl AcpJournal for Journal {
             .write(live_close_cutoff(command, success, commit_before))
             .await
             .map_err(unavailable)?;
-        if success && let Some(row) = &self.draft {
-            *self.stop_ticket.lock() = Some(self.attachments.stop_ticket(row.id));
-        }
         Ok(())
     }
 }
@@ -897,10 +890,7 @@ impl Env {
                     "could not verify this ACP fence for retry",
                 )
             })?;
-            self.retry_acp_close(None, key, record)
-                .await
-                .map(drop)
-                .map_err(|error| {
+            self.retry_acp_close(None, key, record).await.map_err(|error| {
                 tracing::warn!(diagnostic = ?error.code, "ACP fence retry setup or close failed");
                 ServiceError::new(error.code, "could not retry the ACP close; check the ACP fence before retrying")
             })
@@ -996,24 +986,12 @@ impl Env {
         .map_err(|_| ServiceError::unavailable("ACP binding repair timed out"))?
     }
 
-    #[cfg(test)]
     pub(super) async fn retry_cold_acp_close(
         &self,
         session: Session,
         key: NativeKey,
         record: OperationRecord,
     ) -> ServiceResult<()> {
-        self.retry_acp_close(Some(session), key, record)
-            .await
-            .map(drop)
-    }
-
-    pub(super) async fn retry_cold_acp_close_cutoff(
-        &self,
-        session: Session,
-        key: NativeKey,
-        record: OperationRecord,
-    ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
         self.retry_acp_close(Some(session), key, record).await
     }
 
@@ -1022,7 +1000,7 @@ impl Env {
         mut row: Option<Session>,
         key: NativeKey,
         record: OperationRecord,
-    ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
+    ) -> ServiceResult<()> {
         self.check_open()?;
         let session = record.operation.session;
         let parent = row.as_ref().and_then(|row| row.parent);
@@ -1048,7 +1026,6 @@ impl Env {
             retry_session: Some(session),
             ..journal
         };
-        let stop_ticket = Arc::clone(&journal.stop_ticket);
         spec.acp_journal = Some(Arc::new(journal));
         let route = async {
             let Some(prepared) = super::endpoint::prepare(
@@ -1086,7 +1063,6 @@ impl Env {
         driver
             .retry_acp_close(spec, key, record.operation.attempt)
             .await?;
-        let ticket = stop_ticket.lock().take();
         if has_row {
             let committed = tokio::time::timeout(Duration::from_secs(5), self.load(session))
                 .await
@@ -1094,7 +1070,7 @@ impl Env {
             self.bus()
                 .publish(fleet_protocol::event::EventBody::SessionUpserted(committed));
         }
-        Ok(ticket)
+        Ok(())
     }
 
     pub(super) fn start_acp_recovery(self: &Arc<Self>) {
@@ -1415,7 +1391,7 @@ impl Env {
             .await?;
         if record.operation.kind == OperationKind::Close {
             if identity == IdentityLookup::Missing {
-                let _ = self.retry_acp_close(None, key, record).await?;
+                self.retry_acp_close(None, key, record).await?;
             }
         } else if identity != IdentityLookup::Ambiguous {
             Journal::new(self, None)

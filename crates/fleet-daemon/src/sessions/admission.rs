@@ -316,6 +316,10 @@ impl Env {
         }
     }
 
+    pub(super) fn has_queued_open(&self, id: fleet_core::SessionId) -> bool {
+        self.queued_opens.lock().contains_key(&id)
+    }
+
     /// Cancels the queued reopen of `id`, if one waits (see
     /// [`Env::admit_reopen`]). Whether there was one.
     pub(super) fn cancel_queued_open(&self, id: fleet_core::SessionId) -> bool {

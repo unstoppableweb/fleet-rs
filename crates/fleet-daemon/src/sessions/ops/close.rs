@@ -136,8 +136,16 @@ impl Env {
                 // refuses.
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
-                Some(Slot::Opening(_))
-                    if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
+                Some(Slot::Opening(_)) if mode == CloseMode::Stop => {
+                    if self.has_queued_open(id) {
+                        if let Some((reach, caller)) = admission {
+                            self.check_session_admission(id, reach, caller).await?;
+                        }
+                        let _ = self.cancel_queued_open(id);
+                    } else if !ancestor {
+                        return Err(ServiceError::conflict(format!("session {id} is starting")));
+                    }
+                }
                 Some(Slot::Opening(_)) if !ancestor => {
                     return Err(ServiceError::conflict(format!("session {id} is starting")));
                 }
@@ -212,12 +220,13 @@ impl Env {
                     })??
             {
                 let env = Arc::clone(self);
-                return tokio::spawn(async move {
+                tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close_cutoff(session, key, record).await
+                    env.retry_cold_acp_close(session, key, record).await
                 })
                 .await
-                .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
+                .map_err(|_| ServiceError::internal("ACP close recovery task failed"))??;
+                return Ok(None);
             }
         }
         if mode == CloseMode::Stop {

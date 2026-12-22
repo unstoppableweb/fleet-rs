@@ -30,7 +30,6 @@ const INLINE_BACKOFF_MS: &[u64] = &[5, 10, 25];
 const DETACHED_BACKOFF_MS: &[u64] = &[25, 50, 100, 250, 500, 1000, 2000];
 const RESTORE_LOCK_BUDGET: Duration = Duration::from_millis(250);
 const RESTORE_BACKOFF_MS: &[u64] = &[1, 2, 4, 8, 16];
-
 #[cfg(test)]
 pub(super) type StopAttemptHook =
     Arc<dyn Fn(SessionId, u64) -> Option<io::Result<()>> + Send + Sync>;
@@ -93,7 +92,6 @@ pub(super) struct OrphanTarget {
     pub(super) expected_dir_id: StagedEntryId,
     pub(super) keep: Arc<dyn Fn(SessionId) -> bool + Send + Sync>,
 }
-
 #[derive(Default)]
 enum RetryOwner {
     #[default]
@@ -291,16 +289,33 @@ impl Drop for CleanupGuard {
             cancel.store(true, Ordering::Release);
         }
         let staging = Arc::clone(&self.store.staging);
-        let mut st = staging.inner.lock();
-        if self.detached {
-            self.finish_detached_locked(&mut st);
-        } else if st
-            .sessions
-            .get(&self.session)
-            .is_some_and(|s| matches!(s.retry, RetryOwner::Inline(_)))
-        {
-            staging.promote_to_detached_locked(&mut st, &self.store, self.session, false);
-        }
+        staging.lock_and_spawn(|st| {
+            if self.detached {
+                self.finish_detached_locked(st);
+                None
+            } else if st
+                .sessions
+                .get(&self.session)
+                .is_some_and(|s| matches!(s.retry, RetryOwner::Inline(_)))
+            {
+                staging.promote_to_detached_locked(st, &self.store, self.session, false)
+            } else {
+                None
+            }
+        });
+    }
+}
+struct DetachedSpawn(
+    tokio::runtime::Handle,
+    Attachments,
+    SessionId,
+    Option<u64>,
+    Arc<Notify>,
+    CleanupGuard,
+);
+fn launch_detached(spawn: Option<DetachedSpawn>) {
+    if let Some(DetachedSpawn(handle, store, id, target, wake, guard)) = spawn {
+        handle.spawn(async move { run_detached_retry(store, id, target, wake, guard).await });
     }
 }
 enum EntryOutcome {
@@ -355,7 +370,6 @@ fn mark_cutoff_complete(s: &mut SessionStaging, completed: u64) {
     }
     s.cleanup_done.notify_waiters();
 }
-
 impl StagingCoordinator {
     pub(super) fn new() -> Self {
         let cleanup_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CLEANUP_WORKERS));
@@ -385,6 +399,10 @@ impl StagingCoordinator {
     #[cfg(test)]
     pub(super) fn session_count(&self) -> usize {
         self.inner.lock().sessions.len()
+    }
+    fn lock_and_spawn(&self, f: impl FnOnce(&mut StagingState) -> Option<DetachedSpawn>) {
+        let spawn = f(&mut self.inner.lock());
+        launch_detached(spawn);
     }
     fn with_prune(&self, id: SessionId, f: impl FnOnce(&mut SessionStaging)) {
         let mut st = self.inner.lock();
@@ -452,7 +470,6 @@ impl StagingCoordinator {
             .and_then(|s| s.stop_cutoff)
             .is_some_and(|c| epoch <= c)
     }
-
     #[cfg(any(unix, test))]
     fn assert_shared(lock: &StagedLockGuard) {
         debug_assert!(
@@ -460,7 +477,6 @@ impl StagingCoordinator {
             "staging entry insert requires shared staging lock"
         );
     }
-
     #[cfg(any(unix, test))]
     pub(super) fn commit_or_abort_upload(
         &self,
@@ -478,7 +494,6 @@ impl StagingCoordinator {
         e.entries.insert(eid, epoch);
         true
     }
-
     #[cfg(any(unix, test))]
     pub(super) fn record_and_arm_stop_retry(
         &self,
@@ -489,15 +504,15 @@ impl StagingCoordinator {
         shared_lock: &StagedLockGuard,
     ) {
         Self::assert_shared(shared_lock);
-        let mut st = self.inner.lock();
-        st.sessions
-            .entry(id)
-            .or_default()
-            .entries
-            .insert(eid, epoch);
-        self.arm_or_wake_stop_locked(&mut st, store, id);
+        self.lock_and_spawn(|st| {
+            st.sessions
+                .entry(id)
+                .or_default()
+                .entries
+                .insert(eid, epoch);
+            self.arm_or_wake_stop_locked(st, store, id)
+        });
     }
-
     pub(super) fn is_entry_eligible(
         &self,
         id: SessionId,
@@ -513,7 +528,6 @@ impl StagingCoordinator {
             .get(&id)
             .is_some_and(|s| s.entries.get(&eid).is_none_or(|&ep| ep <= cutoff))
     }
-
     fn begin_scan(
         self: &Arc<Self>,
         id: SessionId,
@@ -533,29 +547,27 @@ impl StagingCoordinator {
             task,
         }
     }
-
     pub(super) fn enqueue_detached_stop(
         &self,
         store: &Attachments,
         id: SessionId,
         target_epoch: u64,
     ) {
-        let mut st = self.inner.lock();
-        let e = st.sessions.entry(id).or_default();
-        e.stop_cutoff = Some(e.stop_cutoff.map_or(target_epoch, |p| p.max(target_epoch)));
-        if e.completed_cutoff >= target_epoch && matches!(e.retry, RetryOwner::Idle) {
-            prune_if_idle(&mut st, id);
-            return;
-        }
-        self.arm_or_wake_stop_locked(&mut st, store, id);
+        self.lock_and_spawn(|st| {
+            let e = st.sessions.entry(id).or_default();
+            e.stop_cutoff = Some(e.stop_cutoff.map_or(target_epoch, |p| p.max(target_epoch)));
+            if e.completed_cutoff >= target_epoch && matches!(e.retry, RetryOwner::Idle) {
+                prune_if_idle(st, id);
+                return None;
+            }
+            self.arm_or_wake_stop_locked(st, store, id)
+        });
     }
-
     pub(super) fn remove_entry(&self, id: SessionId, eid: StagedEntryId) {
         if let Some(s) = self.inner.lock().sessions.get_mut(&id) {
             s.entries.remove(&eid);
         }
     }
-
     pub(super) fn begin_restore_lease(
         self: &Arc<Self>,
         id: SessionId,
@@ -575,7 +587,6 @@ impl StagingCoordinator {
             },
         )
     }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "internal rollback helper carries entry token, identity, and restore lease"
@@ -636,7 +647,7 @@ impl StagingCoordinator {
         let res = dir
             .child(super::STAGED)
             .and_then(|staged| dir.with_claim(now, expected, dir, |e| e.move_to(&staged, was)));
-        {
+        let spawn = {
             let mut st = self.inner.lock();
             let mut arm_stop = false;
             if let Some(s) = st.sessions.get_mut(&sid) {
@@ -649,74 +660,84 @@ impl StagingCoordinator {
                 }
             }
             if arm_stop {
-                self.arm_or_wake_stop_locked(&mut st, store, sid);
+                self.arm_or_wake_stop_locked(&mut st, store, sid)
             } else {
                 prune_if_idle(&mut st, sid);
+                None
             }
-        }
+        };
         drop(shared);
+        launch_detached(spawn);
         res
     }
-
     pub(super) fn enqueue_orphan(&self, store: &Attachments, id: SessionId, target: OrphanTarget) {
-        let mut st = self.inner.lock();
-        st.capture_runtime();
-        let e = st.sessions.entry(id).or_default();
-        e.pending_orphan = Some(target);
-        match &e.retry {
-            RetryOwner::Idle => self.promote_to_detached_locked(&mut st, store, id, true),
-            RetryOwner::Inline(_) => {}
-            RetryOwner::Detached { wake, .. } => wake.notify_one(),
-        }
+        self.lock_and_spawn(|st| {
+            st.capture_runtime();
+            let e = st.sessions.entry(id).or_default();
+            e.pending_orphan = Some(target);
+            match &e.retry {
+                RetryOwner::Idle => self.promote_to_detached_locked(st, store, id, true),
+                RetryOwner::Inline(_) => None,
+                RetryOwner::Detached { wake, .. } => {
+                    wake.notify_one();
+                    None
+                }
+            }
+        });
     }
-
-    fn arm_or_wake_stop_locked(&self, st: &mut StagingState, store: &Attachments, id: SessionId) {
-        let Some(e) = st.sessions.get_mut(&id) else {
-            return;
-        };
-        let Some(c) = e.stop_cutoff else { return };
+    #[must_use]
+    fn arm_or_wake_stop_locked(
+        &self,
+        st: &mut StagingState,
+        store: &Attachments,
+        id: SessionId,
+    ) -> Option<DetachedSpawn> {
+        let e = st.sessions.get_mut(&id)?;
+        let c = e.stop_cutoff?;
         match &mut e.retry {
             RetryOwner::Idle => self.promote_to_detached_locked(st, store, id, false),
-            RetryOwner::Inline(target) => *target = (*target).max(c),
+            RetryOwner::Inline(target) => {
+                *target = (*target).max(c);
+                None
+            }
             RetryOwner::Detached {
                 target_cutoff,
                 wake,
             } => {
                 *target_cutoff = Some(target_cutoff.map_or(c, |p| p.max(c)));
                 wake.notify_one();
+                None
             }
         }
     }
-
+    #[must_use]
     fn promote_to_detached_locked(
         &self,
         st: &mut StagingState,
         store: &Attachments,
         id: SessionId,
         orphan_only: bool,
-    ) {
-        let Some(e) = st.sessions.get_mut(&id) else {
-            return;
-        };
+    ) -> Option<DetachedSpawn> {
+        let e = st.sessions.get_mut(&id)?;
         let target = (!orphan_only)
             .then(|| e.stop_cutoff.filter(|&c| c > e.completed_cutoff))
             .flatten();
         if target.is_none() && e.pending_orphan.is_none() {
             finish_idle_locked(st, id);
-            return;
+            return None;
         }
         let at_cap = st.detached_count >= self.budgets().2;
         let handle = tokio::runtime::Handle::try_current()
             .ok()
             .or_else(|| st.runtime.clone());
-        if self.shutdown.is_cancelled() || at_cap || handle.is_none() {
+        let Some(handle) = handle.filter(|_| !self.shutdown.is_cancelled() && !at_cap) else {
             if at_cap && !self.shutdown.is_cancelled() {
                 tracing::warn!(session = %id, kind = ?io::ErrorKind::WouldBlock, "detached attachment cleanup limit reached");
             }
             e.pending_orphan = None;
             finish_idle_locked(st, id);
-            return;
-        }
+            return None;
+        };
         let wake = Arc::new(Notify::new());
         st.detached_count += 1;
         let task = CleanupTaskGuard::acquire(&self.active_cleanup_tasks);
@@ -729,13 +750,16 @@ impl StagingCoordinator {
             target_cutoff: target,
             wake: Arc::clone(&wake),
         };
-        let dguard = CleanupGuard::new(store.clone(), id, true, task);
-        let st_task = store.clone();
-        if let Some(h) = handle {
-            h.spawn(async move { run_detached_retry(st_task, id, target, wake, dguard).await });
-        }
+        let guard = CleanupGuard::new(store.clone(), id, true, task);
+        Some(DetachedSpawn(
+            handle,
+            store.clone(),
+            id,
+            target,
+            wake,
+            guard,
+        ))
     }
-
     pub(super) async fn discard_staged_batch(
         &self,
         store: &Attachments,
@@ -757,7 +781,6 @@ impl StagingCoordinator {
             }
         }
     }
-
     pub(super) async fn discard_staged_up_to(
         &self,
         store: &Attachments,
@@ -810,7 +833,6 @@ impl StagingCoordinator {
             }
         }
     }
-
     async fn wait_for_existing(
         &self,
         id: SessionId,
@@ -836,7 +858,6 @@ impl StagingCoordinator {
             }
         }
     }
-
     async fn run_inline_cleanup(
         &self,
         store: &Attachments,
@@ -848,12 +869,10 @@ impl StagingCoordinator {
     ) {
         let mut guard = CleanupGuard::new(store.clone(), id, false, task);
         let (mut target, mut idx) = (initial, 0usize);
-
         loop {
             let lock_notified = lock_released.notified();
             tokio::pin!(lock_notified);
             lock_notified.as_mut().enable();
-
             let cancel = Arc::new(AtomicBool::new(false));
             guard.inline_cancel = Some(Arc::clone(&cancel));
             let mut scan = store
@@ -874,28 +893,31 @@ impl StagingCoordinator {
                 )
             });
             (guard.task, guard.inline_cancel) = (returned, None);
-
             match res {
                 Ok(()) => {
-                    let mut st = self.inner.lock();
-                    let Some(s) = st.sessions.get_mut(&id) else {
-                        break;
+                    let spawn = {
+                        let mut st = self.inner.lock();
+                        let Some(s) = st.sessions.get_mut(&id) else {
+                            break;
+                        };
+                        mark_cutoff_complete(s, target);
+                        let more = s.stop_cutoff.filter(|&c| c > s.completed_cutoff);
+                        if let Some(next) = more
+                            && Instant::now() < deadline
+                            && !self.shutdown.is_cancelled()
+                        {
+                            s.retry = RetryOwner::Inline(next);
+                            (target, idx) = (next, 0);
+                            continue;
+                        }
+                        if more.is_some() || s.pending_orphan.is_some() {
+                            self.promote_to_detached_locked(&mut st, store, id, false)
+                        } else {
+                            finish_idle_locked(&mut st, id);
+                            None
+                        }
                     };
-                    mark_cutoff_complete(s, target);
-                    let more = s.stop_cutoff.filter(|&c| c > s.completed_cutoff);
-                    if let Some(next) = more
-                        && Instant::now() < deadline
-                        && !self.shutdown.is_cancelled()
-                    {
-                        s.retry = RetryOwner::Inline(next);
-                        (target, idx) = (next, 0);
-                        continue;
-                    }
-                    if more.is_some() || s.pending_orphan.is_some() {
-                        self.promote_to_detached_locked(&mut st, store, id, false);
-                    } else {
-                        finish_idle_locked(&mut st, id);
-                    }
+                    launch_detached(spawn);
                     break;
                 }
                 Err(err) if is_contention(&err) => {
@@ -911,8 +933,9 @@ impl StagingCoordinator {
                         }
                     }
                     if self.shutdown.is_cancelled() || Instant::now() >= deadline {
-                        let mut st = self.inner.lock();
-                        self.promote_to_detached_locked(&mut st, store, id, false);
+                        self.lock_and_spawn(|st| {
+                            self.promote_to_detached_locked(st, store, id, false)
+                        });
                         break;
                     }
                     if let Some(s) = self.inner.lock().sessions.get_mut(&id) {
@@ -924,16 +947,18 @@ impl StagingCoordinator {
                 }
                 Err(err) => {
                     tracing::warn!(session = %id, kind = ?err.kind(), "could not remove staged attachments");
-                    let mut st = self.inner.lock();
-                    if st
-                        .sessions
-                        .get(&id)
-                        .is_some_and(|s| s.pending_orphan.is_some())
-                    {
-                        self.promote_to_detached_locked(&mut st, store, id, true);
-                    } else {
-                        finish_idle_locked(&mut st, id);
-                    }
+                    self.lock_and_spawn(|st| {
+                        if st
+                            .sessions
+                            .get(&id)
+                            .is_some_and(|s| s.pending_orphan.is_some())
+                        {
+                            self.promote_to_detached_locked(st, store, id, true)
+                        } else {
+                            finish_idle_locked(st, id);
+                            None
+                        }
+                    });
                     break;
                 }
             }
@@ -941,7 +966,6 @@ impl StagingCoordinator {
         guard.armed = false;
     }
 }
-
 fn run_stop_attempt(
     store: &Attachments,
     id: SessionId,
@@ -976,7 +1000,6 @@ fn run_stop_attempt(
         other => other,
     }
 }
-
 fn run_orphan_attempt(store: &Attachments, id: SessionId, orphan: &OrphanTarget) -> OrphanAttempt {
     let Some(_res) = store.creates.try_lock(id.to_string()) else {
         return OrphanAttempt::Stop;
@@ -1034,7 +1057,6 @@ async fn acquire_detached_slot(
         acquired = acquire => acquired.ok(),
     }
 }
-
 async fn run_detached_retry(
     store: Attachments,
     id: SessionId,
@@ -1045,7 +1067,6 @@ async fn run_detached_retry(
     let budget = store.staging.budgets().1;
     let (mut deadline, mut highest, mut reset, mut idx) =
         (Instant::now() + budget, initial_cutoff, false, 0usize);
-
     loop {
         let (work, lock_released) = {
             let mut st = store.staging.inner.lock();
@@ -1079,7 +1100,6 @@ async fn run_detached_retry(
             };
             (work, Arc::clone(&s.lock_released))
         };
-
         let shutting_down = store.staging.shutdown.is_cancelled();
         let Some(permit) = acquire_detached_slot(&store.staging, id, deadline, shutting_down).await
         else {
@@ -1089,7 +1109,6 @@ async fn run_detached_retry(
         tokio::pin!(lock_notified, wake_notified);
         lock_notified.as_mut().enable();
         wake_notified.as_mut().enable();
-
         let retry = match work {
             DetachedWork::Orphan(orphan) => {
                 let (eid, st_try) = (orphan.expected_dir_id, store.clone());
@@ -1111,7 +1130,6 @@ async fn run_detached_retry(
                 apply_detached_stop(&store.staging, id, target, res)
             }
         };
-
         if !retry {
             continue;
         }
@@ -1134,7 +1152,6 @@ async fn run_detached_retry(
         }
     }
 }
-
 fn apply_orphan_outcome(
     staging: &StagingCoordinator,
     id: SessionId,
