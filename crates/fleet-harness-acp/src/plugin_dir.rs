@@ -981,6 +981,12 @@ fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
     ok.is_ok() && seen_files == files.len() && seen_folders == folders.len()
 }
 
+struct StagingDir {
+    path: PathBuf,
+    #[cfg(windows)]
+    id: fleet_core::win_fs::StableFileId,
+}
+
 /// Builds `files` in a new private staging folder in `base`, seals it, and
 /// publishes it as `dir` by one rename that never replaces anything.
 /// Returns the folder identity, or `None` when `dir` appeared meanwhile.
@@ -991,28 +997,28 @@ fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>,
     let stage = create_staging_dir(base)?;
     // Everything that can fail runs before the rename, so a refused folder
     // is never published.
-    let prepared = prepare_stage(&stage)
+    let prepared = prepare_stage(&stage.path)
         .and_then(|()| {
-            write_tree(&stage, files)
-                .and_then(|()| seal(&stage, files))
-                .inspect(|()| tests::after_seal(&stage))
+            write_tree(&stage.path, files)
+                .and_then(|()| seal(&stage.path, files))
+                .inspect(|()| tests::after_seal(&stage.path))
                 .map_err(|e| format!("building {}: {e}", dir.display()))
         })
-        .and_then(|()| identity(&stage))
-        .and_then(|id| refuse_write_acl_tree(&stage).map(|()| id));
+        .and_then(|()| identity(&stage.path))
+        .and_then(|id| refuse_write_acl_tree(&stage.path).map(|()| id));
     let id = match prepared {
         Ok(id) => id,
-        Err(e) => return Err(with_cleanup(e, discard(&stage))),
+        Err(e) => return Err(with_cleanup(e, discard_stage(&stage))),
     };
-    match publish_rename(&stage, dir) {
+    match publish_rename(&stage.path, dir) {
         Ok(true) => {}
         Ok(false) => {
-            if let Err(cleanup) = discard(&stage) {
+            if let Err(cleanup) = discard_stage(&stage) {
                 tracing::warn!(error = %cleanup, "plugin folder staging was not removed");
             }
             return Ok(None);
         }
-        Err(reason) => return Err(with_cleanup(reason, discard(&stage))),
+        Err(reason) => return Err(with_cleanup(reason, discard_stage(&stage))),
     }
     tests::after_rename(dir);
     #[cfg(unix)]
@@ -1027,17 +1033,17 @@ fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>,
 }
 
 #[cfg(unix)]
-fn create_staging_dir(base: &Path) -> Result<PathBuf, String> {
+fn create_staging_dir(base: &Path) -> Result<StagingDir, String> {
     let stage = base.join(format!(".tmp-{}", unique()));
     fs::DirBuilder::new()
         .mode(PRIVATE_DIR)
         .create(&stage)
         .map_err(|e| format!("creating {}: {e}", stage.display()))?;
-    Ok(stage)
+    Ok(StagingDir { path: stage })
 }
 
 #[cfg(windows)]
-fn create_staging_dir(base: &Path) -> Result<PathBuf, String> {
+fn create_staging_dir(base: &Path) -> Result<StagingDir, String> {
     use fleet_core::{win_fs as w, win_ipc_acl as acl};
 
     let base_h =
@@ -1046,19 +1052,26 @@ fn create_staging_dir(base: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("reading {}: {e}", base.display()))?;
     let stage_name = format!(".tmp-{}", unique());
     let stage = base.join(&stage_name);
-    match w::open_child_metadata_allow_reparse(&base_h, std::ffi::OsStr::new(&stage_name)) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Ok(_) => {
-            return Err(format!(
-                "creating {}: staging folder exists",
-                stage.display()
-            ));
-        }
-        Err(e) => return Err(format!("creating {}: {e}", stage.display())),
-    }
-    drop(base_h);
-    acl::ensure_private_dir(&stage).map_err(|e| format!("creating {}: {e}", stage.display()))?;
-    Ok(stage)
+    tests::before_create_stage(&stage);
+    let stage_h = acl::create_private_child_dir_new(&base_h, std::ffi::OsStr::new(&stage_name))
+        .map_err(|e| format!("creating {}: {e}", stage.display()))?;
+    let id = w::file_identity(&stage_h)
+        .and_then(|info| info.stable_id())
+        .map_err(|e| {
+            let err = w::delete_handle_on_error(&stage_h, e);
+            format!("creating {}: {err}", stage.display())
+        })?;
+    Ok(StagingDir { path: stage, id })
+}
+
+#[cfg(unix)]
+fn discard_stage(stage: &StagingDir) -> Result<(), String> {
+    discard(&stage.path)
+}
+
+#[cfg(windows)]
+fn discard_stage(stage: &StagingDir) -> Result<(), String> {
+    discard_checked(&stage.path, Some(stage.id))
 }
 
 #[cfg(unix)]
@@ -1227,6 +1240,7 @@ fn seal_file(path: &Path) -> std::io::Result<()> {
         w::ChildDisposition::OpenExisting,
         w::ChildKind::File,
     )?;
+    acl::verify_seal_target_handle(&handle, false)?;
     let mut perms = handle.metadata()?.permissions();
     perms.set_readonly(true);
     handle.set_permissions(perms)?;
@@ -1246,6 +1260,7 @@ fn seal_dir(dir: &Path) -> std::io::Result<()> {
         w::ChildDisposition::OpenExisting,
         w::ChildKind::Directory,
     )?;
+    acl::verify_seal_target_handle(&handle, true)?;
     let mut perms = handle.metadata()?.permissions();
     perms.set_readonly(true);
     handle.set_permissions(perms)?;
@@ -1306,6 +1321,7 @@ fn clear_readonly_handle(handle: &fs::File) -> std::io::Result<()> {
 fn open_unsealed_dir_for_discard(
     parent: &fs::File,
     leaf: &std::ffi::OsStr,
+    expected_id: Option<fleet_core::win_fs::StableFileId>,
 ) -> std::io::Result<fs::File> {
     use fleet_core::{win_fs as w, win_ipc_acl as acl};
 
@@ -1324,6 +1340,14 @@ fn open_unsealed_dir_for_discard(
         },
         |_| {},
     )?;
+    if let Some(expected) = expected_id
+        && w::file_identity(&handle)?.stable_id()? != expected
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "staging folder identity changed",
+        ));
+    }
     match w::retry_sharing_with(
         || w::reopen_dir_handle_no_follow(&handle, probe_acc, w::SHARE_ALL),
         |_| {},
@@ -1418,8 +1442,16 @@ fn unlink_reparse_child(dir_h: &fs::File, name: &std::ffi::OsStr) -> std::io::Re
     w::retry_sharing_with(|| w::delete_handle(&link_h), |_| {})
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn discard(stage: &Path) -> Result<(), String> {
+    discard_checked(stage, None)
+}
+
+#[cfg(windows)]
+fn discard_checked(
+    stage: &Path,
+    expected_id: Option<fleet_core::win_fs::StableFileId>,
+) -> Result<(), String> {
     use fleet_core::win_fs as w;
 
     let rm_err = |e: std::io::Error| format!("removing the staging folder: {e}");
@@ -1434,6 +1466,12 @@ fn discard(stage: &Path) -> Result<(), String> {
     };
     let root_info = w::file_identity(&meta_h).map_err(rm_err)?;
     drop(meta_h);
+    if let Some(expected) = expected_id {
+        let actual = root_info.stable_id().map_err(rm_err)?;
+        if root_info.is_reparse_point() || !root_info.is_dir() || actual != expected {
+            return Err("removing the staging folder: staging folder identity changed".to_owned());
+        }
+    }
     if root_info.is_reparse_point() {
         return unlink_reparse_child(parent.dir(), &leaf).map_err(rm_err);
     }
@@ -1442,7 +1480,7 @@ fn discard(stage: &Path) -> Result<(), String> {
         clear_readonly_handle(&file_h).map_err(rm_err)?;
         return w::retry_sharing_with(|| w::delete_handle(&file_h), |_| {}).map_err(rm_err);
     }
-    let root_h = open_unsealed_dir_for_discard(parent.dir(), &leaf).map_err(rm_err)?;
+    let root_h = open_unsealed_dir_for_discard(parent.dir(), &leaf, expected_id).map_err(rm_err)?;
     drop(parent);
     let mut stack = vec![(root_h, false)];
     while let Some((dir_h, expanded)) = stack.pop() {
@@ -1462,7 +1500,7 @@ fn discard(stage: &Path) -> Result<(), String> {
             if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 unlink_reparse_child(&dir_h, &name).map_err(rm_err)?;
             } else if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                let child = open_unsealed_dir_for_discard(&dir_h, &name).map_err(rm_err)?;
+                let child = open_unsealed_dir_for_discard(&dir_h, &name, None).map_err(rm_err)?;
                 subdirs.push((child, false));
             } else {
                 let file_h = open_unsealed_file_for_discard(&dir_h, &name).map_err(rm_err)?;
@@ -1504,6 +1542,8 @@ mod tests {
     pub(super) fn after_rename(_: &std::path::Path) {}
     #[cfg(windows)]
     pub(super) fn before_create_level(_: &std::path::Path) {}
+    #[cfg(windows)]
+    pub(super) fn before_create_stage(_: &std::path::Path) {}
 }
 
 #[cfg(test)]
@@ -1549,6 +1589,21 @@ mod tests {
         BEFORE_CREATE_LEVEL.with(|hook| {
             if let Some(hook) = hook.borrow().as_ref() {
                 hook(dir);
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        static BEFORE_CREATE_STAGE: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(windows)]
+    pub(super) fn before_create_stage(stage: &Path) {
+        BEFORE_CREATE_STAGE.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(stage);
             }
         });
     }
@@ -3182,5 +3237,80 @@ mod tests {
         assert!(!err.contains(home.to_string_lossy().as_ref()), "{err}");
         assert!(!err.contains(stage.to_string_lossy().as_ref()), "{err}");
         discard(&stage).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staging_create_refuses_concurrent_dir_and_binds_cleanup_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        make_home(&base);
+
+        // Concurrent private directory at the staging path is never adopted.
+        let created = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&created);
+        BEFORE_CREATE_STAGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |stage: &Path| {
+                fleet_core::win_ipc_acl::ensure_private_dir(stage).unwrap();
+                std::fs::write(stage.join("keep.txt"), "existing").unwrap();
+                *slot.lock().unwrap() = Some(stage.to_path_buf());
+            }));
+        });
+        let res = create_staging_dir(&base);
+        BEFORE_CREATE_STAGE.with(|hook| *hook.borrow_mut() = None);
+        assert!(res.is_err(), "pre-existing staging path must be refused");
+        let existing_stage = created.lock().unwrap().take().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(existing_stage.join("keep.txt")).unwrap(),
+            "existing"
+        );
+        discard(&existing_stage).unwrap();
+
+        // Cleanup bound to a staging directory's StableFileId refuses a swapped directory.
+        let stage = create_staging_dir(&base).unwrap();
+        let moved = tmp.path().join("moved-stage");
+        std::fs::rename(&stage.path, &moved).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&stage.path).unwrap();
+        std::fs::write(stage.path.join("sentinel.txt"), "keep").unwrap();
+
+        let err = discard_stage(&stage).unwrap_err();
+        assert!(err.contains("identity changed"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(stage.path.join("sentinel.txt")).unwrap(),
+            "keep"
+        );
+        discard(&stage.path).unwrap();
+        discard(&moved).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_seal_file_rejects_multi_link_without_setting_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("stage");
+        make_home(&stage);
+        let staged_file = stage.join("item.txt");
+        let mut f = fleet_core::win_ipc_acl::create_private_file_new(&staged_file).unwrap();
+        f.write_all(b"content").unwrap();
+        drop(f);
+
+        let external = tmp.path().join("outside.txt");
+        std::fs::hard_link(&staged_file, &external).unwrap();
+        assert!(
+            !std::fs::metadata(&external)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        let err = seal_file(&staged_file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(
+            !std::fs::metadata(&external)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "surviving hard link must not become read-only"
+        );
     }
 }

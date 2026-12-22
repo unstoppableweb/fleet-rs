@@ -849,7 +849,7 @@ fn build_acp(
     }
     if let Some(binary) = ri.as_ref().filter(|_| !custom_ids.contains("ri")) {
         let mut agent = AcpAgentConfig::ri(binary, home);
-        if binary.is_absolute() && !is_executable(binary) {
+        if agent.unavailable_reason.is_none() && binary.is_absolute() && !is_executable(binary) {
             agent.unavailable_reason = Some("Set [ri].binary to an executable file".into());
         }
         agents.push(agent);

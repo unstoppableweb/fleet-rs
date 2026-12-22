@@ -636,10 +636,20 @@ impl AcpAgentConfig {
             });
         agent.ri_fleet_home = Some(fleet_home.to_path_buf());
         if agent.command.is_absolute() {
-            agent.ri_executable = executable_identity(&agent.command).ok();
+            match executable_identity(&agent.command) {
+                Ok(id) => agent.ri_executable = Some(id),
+                #[cfg(windows)]
+                Err(_) => {
+                    agent.unavailable_reason =
+                        Some("Set [ri].binary to a local .exe executable file".into());
+                }
+                #[cfg(not(windows))]
+                Err(_) => {}
+            }
+        } else {
+            agent.unavailable_reason =
+                Some("ri executable not found; install ri and restart fleetd".into());
         }
-        agent.unavailable_reason = (!agent.command.is_absolute())
-            .then(|| "ri executable not found; install ri and restart fleetd".into());
         agent
     }
 
@@ -678,7 +688,7 @@ impl AcpAgentConfig {
             let acp_dir = checked_home.join("acp");
             let ri_dir = acp_dir.join("ri");
             let state = ri_dir.join(HEXLOWER.encode(&digest));
-            if path_is_inside(&state, &workspace) {
+            if path_is_inside(&state, &checked_home, &workspace) {
                 return Err(HarnessError::Unsupported("ri state inside workspace"));
             }
             let paths = [workspace.to_str(), state.to_str()];
@@ -870,12 +880,47 @@ fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
 }
 
 #[cfg(windows)]
-fn path_is_inside(candidate: &Path, root: &Path) -> bool {
-    fleet_core::win_fs::path_starts_with_ci(candidate, root)
+fn dir_stable_id(path: &Path) -> std::io::Result<fleet_core::win_fs::StableFileId> {
+    use fleet_core::win_fs as w;
+    let handle = w::open_dir_walk_no_follow(path)?;
+    w::file_identity(&handle)?.stable_id()
+}
+
+#[cfg(windows)]
+fn path_is_inside(candidate: &Path, existing_base: &Path, root: &Path) -> bool {
+    if !fleet_core::win_fs::path_starts_with_ci(candidate, root) {
+        return false;
+    }
+    let root_depth = root.components().count();
+    let base_depth = existing_base.components().count();
+    let cand_depth = candidate.components().count();
+    if root_depth == 0 || root_depth > cand_depth {
+        return true;
+    }
+    let ancestor_at =
+        |path: &Path, depth: usize| -> PathBuf { path.components().take(depth).collect() };
+    let cmp_depth = root_depth.min(base_depth);
+    let Ok(root_anc_id) = dir_stable_id(&ancestor_at(root, cmp_depth)) else {
+        return true;
+    };
+    let Ok(base_anc_id) = dir_stable_id(&ancestor_at(existing_base, cmp_depth)) else {
+        return true;
+    };
+    if root_anc_id != base_anc_id {
+        return false;
+    }
+    if root_depth > base_depth
+        && let Ok(root_id) = dir_stable_id(root)
+        && let Ok(cand_anc_id) = dir_stable_id(&ancestor_at(candidate, root_depth))
+        && root_id != cand_anc_id
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(not(windows))]
-fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+fn path_is_inside(candidate: &Path, _existing_base: &Path, root: &Path) -> bool {
     candidate.starts_with(root)
 }
 
@@ -1282,9 +1327,28 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
         let extless_agent = AcpAgentConfig::ri(&extless, &home);
+        assert!(
+            extless_agent.unavailable_reason.is_some(),
+            "extensionless binary must report unavailable"
+        );
         assert!(extless_agent.launch_command().is_err());
+        let cmd_agent = AcpAgentConfig::ri(&cmd_script, &home);
+        assert!(
+            cmd_agent.unavailable_reason.is_some(),
+            "batch script must report unavailable"
+        );
+        let unc_agent = AcpAgentConfig::ri(Path::new(r"\\server\share\ri.exe"), &home);
+        assert!(
+            unc_agent.unavailable_reason.is_some(),
+            "UNC binary must report unavailable"
+        );
 
         let exe_agent = AcpAgentConfig::ri(&verified_exe, &home);
+        assert!(
+            exe_agent.unavailable_reason.is_none(),
+            "local .exe must be available: {:?}",
+            exe_agent.unavailable_reason
+        );
         let cmd = exe_agent.launch_command().unwrap().to_path_buf();
         let supervisor = fleet_proc::Supervisor::new();
         let spec = fleet_proc::SpawnSpec::new(&cmd)
@@ -1295,5 +1359,40 @@ mod tests {
         let child = supervisor.spawn(spec).unwrap();
         let status = child.wait().await.unwrap();
         assert!(status.success(), "verified exe exited with {status:?}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ri_launch_allows_distinct_case_sensitive_sibling_home() {
+        use std::os::windows::process::CommandExt as _;
+
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let cs_root = tmp.path().join("cs");
+        std::fs::create_dir(&cs_root).unwrap();
+        let ok = std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&cs_root)
+            .arg("enable")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipping NTFS per-directory case-sensitivity check");
+            return;
+        }
+
+        let workspace = cs_root.join("Repo");
+        let sibling_home = cs_root.join("repo");
+        std::fs::create_dir(&workspace).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&sibling_home).unwrap();
+
+        let agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &sibling_home);
+        let mut cwd = workspace.clone();
+        let launched = agent.ri_launch(&mut cwd).await.unwrap().unwrap();
+        assert!(launched.args.iter().any(|arg| arg == "--state-dir"));
+        assert!(sibling_home.join("acp").join("ri").is_dir());
     }
 }
