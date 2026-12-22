@@ -206,6 +206,16 @@ fn ntstatus_to_io_error(status: i32) -> io::Error {
 }
 
 fn enumerate_process_threads(process_handle: *mut c_void) -> io::Result<Vec<OwnedHandle>> {
+    #[cfg(test)]
+    if tests::FAIL_THREAD_ENUM
+        .try_with(|flag| flag.swap(false, std::sync::atomic::Ordering::AcqRel))
+        .unwrap_or(false)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "injected thread enumeration error",
+        ));
+    }
     if process_handle.is_null() || process_handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -263,13 +273,24 @@ fn validate_resume_counts(started: usize, still_suspended: bool) -> io::Result<(
 
 /// Resumes the suspended primary thread of `process_handle` using per-process
 /// handle enumeration and verifies that its suspend count drops to zero.
+#[cfg(test)]
 pub(crate) fn resume_suspended_process(process_handle: *mut c_void) -> io::Result<()> {
+    resume_suspended_process_tracking(process_handle, &mut false)
+}
+
+/// Resumes the suspended primary thread of `process_handle`, setting
+/// `resumed_any_thread` only after the first `ResumeThread` call is made.
+pub(crate) fn resume_suspended_process_tracking(
+    process_handle: *mut c_void,
+    resumed_any_thread: &mut bool,
+) -> io::Result<()> {
     let threads = enumerate_process_threads(process_handle)?;
     let mut started = 0usize;
     let mut still_suspended = false;
     for thread in &threads {
         // SAFETY: `thread` is a valid thread handle with `THREAD_SUSPEND_RESUME`.
         let prev = unsafe { ResumeThread(thread.as_raw_handle()) };
+        *resumed_any_thread = true;
         if prev == u32::MAX {
             return Err(io::Error::last_os_error());
         }
@@ -350,10 +371,16 @@ pub(crate) mod tests {
     use std::io::{BufRead as _, Write as _};
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use super::*;
+
+    tokio::task_local! {
+        pub(crate) static FAIL_THREAD_ENUM: Arc<AtomicBool>;
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const HELPER_ENV: &str = "FLEET_GIT_WIN_JOB_HELPER";

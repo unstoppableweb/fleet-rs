@@ -5009,12 +5009,12 @@ updates instead:
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
   budget, and the CLI waits for it. Cancellation kills git and waits at most
-  500 ms for exit before rollback. When git may have started (including when
-  Windows caller-side resume is attempted or fails indeterminately) and exit
+  500 ms for exit before rollback. When git may have started (on Windows, once
+  the first `ResumeThread` call is made) and exit
   cannot be confirmed within 500 ms, rollback reports incomplete rollback
   and leaves the checkout path, registration, and branch intact so cleanup
-  cannot race git. When git never started (including on Windows when a
-  suspended child is never resumed before cancellation or timeout),
+  cannot race git. On Windows, when a suspended child never reaches
+  `ResumeThread` before cancellation, timeout, or a thread-enumeration error,
   background cleanup holds any reap slot until child exit while rollback
   deletes only the created branch and leaves the target path and any
   registration untouched. Otherwise,

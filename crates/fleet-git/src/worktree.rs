@@ -200,10 +200,10 @@ async fn checkout(
                     io::ErrorKind::WouldBlock.into(),
                 ));
             }
-            if run_cleanup.may_have_started
-                && may_leave_checkout(&error)
-                && !has_deliberate_lock(mirror, path).await?
-            {
+            let may_remove_path = may_leave_checkout(&error);
+            #[cfg(windows)]
+            let may_remove_path = may_remove_path && run_cleanup.may_have_started;
+            if may_remove_path && !has_deliberate_lock(mirror, path).await? {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
                     .await
@@ -780,6 +780,7 @@ mod tests {
         use crate::runner::windows_tests::{
             AFTER_ATTACH_HOOK, AfterAttachHook, BEFORE_SPAWN_HOOK, BeforeSpawnHook, REAP_BUDGET,
         };
+        use crate::win_job::tests::{FAIL_THREAD_ENUM, open_sync_handle, wait_handle_dead};
 
         async fn init_bare_mirror(runner: &GitRunner, mirror: &Path) {
             runner
@@ -830,8 +831,7 @@ mod tests {
             );
         }
 
-        #[tokio::test]
-        async fn windows_queued_setup_cancel_rolls_back_branch() {
+        async fn setup_mirror() -> (tempfile::TempDir, PathBuf, PathBuf, GitRunner) {
             let tmp = tempfile::tempdir().unwrap();
             let (mirror, wt_path) = (tmp.path().join("mirror.git"), tmp.path().join("wt"));
             let runner = GitRunner::new(RunnerConfig {
@@ -840,6 +840,12 @@ mod tests {
                 ..RunnerConfig::default()
             });
             init_bare_mirror(&runner, &mirror).await;
+            (tmp, mirror, wt_path, runner)
+        }
+
+        #[tokio::test]
+        async fn windows_queued_setup_cancel_rolls_back_branch() {
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
 
             let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
             let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
@@ -912,14 +918,7 @@ mod tests {
         #[tokio::test]
         async fn windows_unresumed_setup_cancel_rolls_back_branch() {
             static TWO_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-            let tmp = tempfile::tempdir().unwrap();
-            let (mirror, wt_path) = (tmp.path().join("mirror.git"), tmp.path().join("wt"));
-            let runner = GitRunner::new(RunnerConfig {
-                max_concurrency: 2,
-                isolate_config: true,
-                ..RunnerConfig::default()
-            });
-            init_bare_mirror(&runner, &mirror).await;
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
 
             let pause_attach = Arc::new(AtomicBool::new(false));
             let armed = Arc::new(AtomicBool::new(true));
@@ -972,9 +971,8 @@ mod tests {
                 })
                 .await
                 .expect("timed out waiting for suspended worktree add");
-                let handle = crate::win_job::tests::open_sync_handle(pid)
-                    .expect("suspended git child must exist");
-                assert!(!crate::win_job::tests::wait_handle_dead(&handle, 0));
+                let handle = open_sync_handle(pid).expect("suspended git child must exist");
+                assert!(!wait_handle_dead(&handle, 0));
                 assert!(branch_ref.exists());
                 // Create a directory with content at the target path after the
                 // initial absence check while the git child is still suspended.
@@ -999,15 +997,102 @@ mod tests {
             );
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
             assert_eq!(TWO_SLOTS.available_permits(), 1);
-            assert!(!crate::win_job::tests::wait_handle_dead(&child_handle, 0));
+            assert!(!wait_handle_dead(&child_handle, 0));
 
             let _ = release_tx.send(());
             let permits = tokio::time::timeout(Duration::from_secs(5), TWO_SLOTS.acquire_many(2))
                 .await
                 .expect("background cleanup must release reap slot after child exit")
                 .unwrap();
-            assert!(crate::win_job::tests::wait_handle_dead(&child_handle, 0));
+            assert!(wait_handle_dead(&child_handle, 0));
             drop(permits);
+        }
+
+        #[tokio::test]
+        async fn windows_thread_enum_failure_rolls_back_branch_only() {
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+            let fail_enum = Arc::new(AtomicBool::new(false));
+            let capture_pid = Arc::new(AtomicBool::new(false));
+            let child_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
+                Arc::new(Mutex::new(None));
+            let sentinel = wt_path.join("keep.txt");
+            let before_hook: BeforeSpawnHook = {
+                let armed = Arc::new(AtomicBool::new(true));
+                let fail_enum = Arc::clone(&fail_enum);
+                let capture_pid = Arc::clone(&capture_pid);
+                let wt_path = wt_path.clone();
+                let sentinel = sentinel.clone();
+                Arc::new(move |cmd| {
+                    if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                        std::fs::create_dir_all(&wt_path).unwrap();
+                        std::fs::write(&sentinel, b"external content").unwrap();
+                        capture_pid.store(true, Ordering::Release);
+                        fail_enum.store(true, Ordering::Release);
+                    }
+                })
+            };
+            let attach_hook: AfterAttachHook = {
+                let child_handle = Arc::clone(&child_handle);
+                Arc::new(move |pid| {
+                    if capture_pid.swap(false, Ordering::AcqRel) {
+                        let handle = open_sync_handle(pid.expect("spawned git child pid"))
+                            .expect("suspended git child must exist");
+                        *child_handle.lock() = Some(handle);
+                    }
+                })
+            };
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("enum-fail");
+            let (mut reply, _receiver) = tokio::sync::oneshot::channel();
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                FAIL_THREAD_ENUM.scope(
+                    fail_enum,
+                    BEFORE_SPAWN_HOOK.scope(
+                        before_hook,
+                        AFTER_ATTACH_HOOK.scope(
+                            attach_hook,
+                            checkout(
+                                &guard,
+                                &mirror,
+                                &wt_path,
+                                "enum-fail",
+                                Some("HEAD"),
+                                Priority::Interactive,
+                                &mut reply,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .await
+            .expect("thread enum error checkout timed out")
+            .expect_err("thread enum error must return Err");
+            drop(guard);
+
+            assert!(
+                matches!(error, GitError::Spawn { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+                "expected Spawn PermissionDenied, got {error}"
+            );
+            assert!(
+                !error.to_string().contains("rollback incomplete"),
+                "prompt reap on thread enum error must allow branch rollback: {error}"
+            );
+            assert!(!branch_ref.exists());
+            assert!(
+                wt_path.is_dir(),
+                "thread enum error rollback must leave external directory intact"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
+            let handle = child_handle
+                .lock()
+                .take()
+                .expect("attach hook must record child handle");
+            assert!(
+                wait_handle_dead(&handle, 0),
+                "suspended child must already be dead after prompt reap"
+            );
         }
     }
 

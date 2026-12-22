@@ -328,8 +328,8 @@ pub(crate) struct RunCleanup {
     /// Set when exit of a git process that may have started is unconfirmed
     /// after the bounded reap wait.
     pub(crate) reap_pending: bool,
-    /// Set once git could have started (after spawn on Unix, or when
-    /// caller-side resume is attempted on Windows).
+    /// Set on Windows once the first `ResumeThread` call is made for the child.
+    #[cfg(windows)]
     pub(crate) may_have_started: bool,
 }
 
@@ -342,13 +342,11 @@ impl RepoGuard {
     /// rollback under the same repository lock. When exit is unconfirmed
     /// after termination, a background task waits without the lock and
     /// retains the reap slot. The caller must skip rollback when
-    /// `cleanup.reap_pending` is set, and must remove the target path or
-    /// registration only when `cleanup.may_have_started` is set. On Windows,
-    /// a suspended child that is never resumed leaves `reap_pending` clear
-    /// and `may_have_started` false so rollback deletes only the created
-    /// branch while leaving the target path untouched; once caller-side
-    /// resume is attempted, unconfirmed exit sets `reap_pending` so rollback
-    /// skips path removal and branch deletion.
+    /// `cleanup.reap_pending` is set. On Windows, `cleanup.may_have_started`
+    /// becomes true only after the first `ResumeThread` call is made; when a
+    /// suspended child stops before any `ResumeThread` call, `reap_pending`
+    /// stays clear and `may_have_started` stays false so rollback deletes
+    /// only the created branch while leaving the target path untouched.
     pub(crate) async fn run_until(
         &self,
         call: GitCall,
@@ -595,7 +593,10 @@ impl GitRunner {
         cancelled: impl Future<Output = ()>,
         cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
-        cleanup.may_have_started = false;
+        #[cfg(windows)]
+        {
+            cleanup.may_have_started = false;
+        }
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
         let timeout = call.timeout.unwrap_or(cfg.default_timeout);
@@ -647,10 +648,7 @@ impl GitRunner {
         #[cfg(windows)]
         let mut child = spawned.child;
         #[cfg(not(windows))]
-        {
-            cleanup.may_have_started = true;
-            c.spawned.fetch_add(1, Ordering::Relaxed);
-        }
+        c.spawned.fetch_add(1, Ordering::Relaxed);
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);
@@ -681,17 +679,18 @@ impl GitRunner {
             return Err(GitError::Timeout { argv, timeout });
         }
         #[cfg(windows)]
-        {
-            cleanup.may_have_started = true;
-            if let Err(source) = group.resume_child(&child) {
-                group
-                    .kill_tree(child, slot, &mut cleanup.reap_pending)
-                    .await;
-                return Err(GitError::Spawn {
-                    argv: Self::argv(call),
-                    source,
-                });
-            }
+        if let Err(source) = group.resume_child(&child, &mut cleanup.may_have_started) {
+            let mut setup_reap_pending = false;
+            let reap_flag = if cleanup.may_have_started {
+                &mut cleanup.reap_pending
+            } else {
+                &mut setup_reap_pending
+            };
+            group.kill_tree(child, slot, reap_flag).await;
+            return Err(GitError::Spawn {
+                argv: Self::argv(call),
+                source,
+            });
         }
 
         let stdout_limit = call
@@ -1349,12 +1348,14 @@ impl GroupGuard {
     }
 
     #[cfg(windows)]
-    fn resume_child(&self, child: &Child) -> std::io::Result<()> {
+    fn resume_child(&self, child: &Child, resumed_any_thread: &mut bool) -> std::io::Result<()> {
         #[cfg(test)]
         if let Ok(hook) = windows_tests::RESUME_HOOK.try_with(Arc::clone) {
-            return self.resume_child_with(child, move |handle| hook(handle));
+            return self.resume_child_with(child, move |handle| hook(handle, resumed_any_thread));
         }
-        self.resume_child_with(child, crate::win_job::resume_suspended_process)
+        self.resume_child_with(child, |handle| {
+            crate::win_job::resume_suspended_process_tracking(handle, resumed_any_thread)
+        })
     }
 
     #[cfg(windows)]
@@ -1804,6 +1805,7 @@ mod common_tests {
 #[cfg(all(test, windows))]
 pub(crate) mod windows_tests {
     use super::*;
+    use crate::win_job::tests::{open_sync_handle, wait_handle_dead};
     use std::io::ErrorKind;
     use std::os::windows::process::CommandExt as _;
     use std::sync::Arc;
@@ -1814,7 +1816,7 @@ pub(crate) mod windows_tests {
     pub(crate) type AfterAttachHook = Arc<dyn Fn(Option<u32>) + Send + Sync>;
     pub(super) type BeforeResumeCheckHook = Arc<dyn Fn() + Send + Sync>;
     pub(super) type ResumeHook =
-        Arc<dyn Fn(*mut std::ffi::c_void) -> std::io::Result<()> + Send + Sync>;
+        Arc<dyn Fn(*mut std::ffi::c_void, &mut bool) -> std::io::Result<()> + Send + Sync>;
 
     tokio::task_local! {
         pub(crate) static BEFORE_SPAWN_HOOK: BeforeSpawnHook;
@@ -1829,6 +1831,42 @@ pub(crate) mod windows_tests {
     const HELPER_MODE_ENV: &str = "FLEET_GIT_RUNNER_HELPER_MODE";
     const HELPER_PID_FILE_ENV: &str = "FLEET_GIT_RUNNER_PID_FILE";
     const HELPER_RELEASE_FILE_ENV: &str = "FLEET_GIT_RUNNER_RELEASE_FILE";
+
+    fn win_runner(max_concurrency: usize) -> GitRunner {
+        GitRunner::new(RunnerConfig {
+            max_concurrency,
+            isolate_config: true,
+            ..RunnerConfig::default()
+        })
+    }
+
+    fn config_marker_call(marker: &Path, cwd: &Path) -> GitCall {
+        GitCall::new(["config", "--file"])
+            .arg(marker)
+            .arg("fleet.started")
+            .arg("true")
+            .cwd(cwd)
+    }
+
+    fn pause_attach_hook() -> (
+        AfterAttachHook,
+        tokio::sync::oneshot::Receiver<u32>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let pid_tx = Arc::new(Mutex::new(Some(pid_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let hook: AfterAttachHook = Arc::new(move |pid| {
+            if let (Some(tx), Some(pid)) = (pid_tx.lock().take(), pid) {
+                let _ = tx.send(pid);
+            }
+            if let Some(rx) = release_rx.lock().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        (hook, pid_rx, release_tx)
+    }
 
     fn suspended_self_command() -> std::io::Result<Command> {
         let mut cmd = Command::new(std::env::current_exe()?);
@@ -1944,26 +1982,22 @@ pub(crate) mod windows_tests {
         //    the suspended child before returning the error.
         let tmp = tempfile::tempdir().unwrap();
         let resume_marker = tmp.path().join("resumed.cfg");
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 1,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        let runner = win_runner(1);
         let captured_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
             Arc::new(Mutex::new(None));
         let attach_captured = Arc::clone(&captured_handle);
         let attach_hook: AfterAttachHook = Arc::new(move |pid| {
             let pid = pid.expect("spawned git child must have pid");
-            let handle = crate::win_job::tests::open_sync_handle(pid)
-                .expect("suspended git child must exist after attach");
+            let handle =
+                open_sync_handle(pid).expect("suspended git child must exist after attach");
             assert!(
-                !crate::win_job::tests::wait_handle_dead(&handle, 0),
+                !wait_handle_dead(&handle, 0),
                 "child must remain suspended before caller resume"
             );
             *attach_captured.lock() = Some(handle);
         });
         let resume_captured = Arc::clone(&captured_handle);
-        let resume_hook: ResumeHook = Arc::new(move |_| {
+        let resume_hook: ResumeHook = Arc::new(move |_, _| {
             assert_eq!(
                 std::thread::current().id(),
                 worker_tid,
@@ -1974,19 +2008,12 @@ pub(crate) mod windows_tests {
                 .as_ref()
                 .expect("attach hook must capture child handle before resume");
             assert!(
-                !crate::win_job::tests::wait_handle_dead(handle, 0),
+                !wait_handle_dead(handle, 0),
                 "child must still be suspended when resume fails"
             );
             Err(std::io::Error::other("resume failed"))
         });
-        let call = GitCall::new([
-            "config",
-            "--file",
-            resume_marker.to_str().unwrap(),
-            "fleet.started",
-            "true",
-        ])
-        .cwd(tmp.path());
+        let call = config_marker_call(&resume_marker, tmp.path());
         let err = timeout(
             Duration::from_secs(10),
             REAP_BUDGET.scope(
@@ -2009,7 +2036,7 @@ pub(crate) mod windows_tests {
             .take()
             .expect("attach hook must record child handle");
         assert!(
-            crate::win_job::tests::wait_handle_dead(&child_handle, 0),
+            wait_handle_dead(&child_handle, 0),
             "suspended child handle must already be signaled when GitRunner returns resume error"
         );
         assert!(
@@ -2024,62 +2051,36 @@ pub(crate) mod windows_tests {
     #[tokio::test]
     async fn cancellation_before_handoff_never_resumes_windows_git_child() {
         let tmp = tempfile::tempdir().unwrap();
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 2,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        let runner = win_runner(2);
 
         // 1. Dropping a runner future during blocking spawn/attach cancels the
         //    suspended child without resuming Git to create files.
         let drop_dir = tmp.path().join("drop-mirror");
         std::fs::create_dir_all(&drop_dir).unwrap();
         let drop_marker = drop_dir.join("resumed.cfg");
-        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-        let hook: AfterAttachHook = Arc::new(move |pid| {
-            let _ = pid_tx.send(pid.expect("spawned git child must have a pid"));
-            if let Some(rx) = release_rx.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let (hook, mut pid_rx, release_tx) = pause_attach_hook();
         let child_handle = {
-            let call = GitCall::new([
-                "config",
-                "--file",
-                drop_marker.to_str().unwrap(),
-                "fleet.ran",
-                "true",
-            ])
-            .cwd(&drop_dir);
+            let call = config_marker_call(&drop_marker, &drop_dir);
             let run_fut = AFTER_ATTACH_HOOK.scope(hook, runner.run(call));
             tokio::pin!(run_fut);
             let pid = timeout(Duration::from_secs(10), async {
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = &mut run_fut => panic!("drop-before-handoff call finished early: {res:?}"),
-                        () = tokio::task::yield_now() => {
-                            if let Ok(pid) = pid_rx.try_recv() {
-                                break pid;
-                            }
-                        }
-                    }
+                tokio::select! {
+                    biased;
+                    res = &mut run_fut => panic!("drop-before-handoff call finished early: {res:?}"),
+                    pid = &mut pid_rx => pid.expect("attach hook must report child pid"),
                 }
             })
             .await
             .expect("timed out waiting for suspended git child attach");
-            let handle = crate::win_job::tests::open_sync_handle(pid)
-                .expect("suspended git child must exist before drop");
+            let handle = open_sync_handle(pid).expect("suspended git child must exist before drop");
             assert!(
-                !crate::win_job::tests::wait_handle_dead(&handle, 0),
+                !wait_handle_dead(&handle, 0),
                 "suspended git child exited before future drop"
             );
             handle
         };
         assert!(
-            !crate::win_job::tests::wait_handle_dead(&child_handle, 250),
+            !wait_handle_dead(&child_handle, 250),
             "git child ran or exited while setup was paused before handoff"
         );
         assert!(
@@ -2088,7 +2089,7 @@ pub(crate) mod windows_tests {
         );
         let _ = release_tx.send(());
         assert!(
-            crate::win_job::tests::wait_handle_dead(&child_handle, 5_000),
+            wait_handle_dead(&child_handle, 5_000),
             "suspended git child survived dropped setup future"
         );
         assert!(
@@ -2120,9 +2121,11 @@ pub(crate) mod windows_tests {
         } = unresumed
             .into_parts()
             .expect("spawn_and_attach_suspended parts");
+        let mut resumed_any = false;
         unresumed_group
-            .resume_child(&unresumed_child)
+            .resume_child(&unresumed_child, &mut resumed_any)
             .expect("spawn_and_attach_suspended must return child still suspended");
+        assert!(resumed_any);
         let unresumed_status = timeout(Duration::from_secs(5), unresumed_child.wait())
             .await
             .expect("resumed self child timed out")
@@ -2136,29 +2139,11 @@ pub(crate) mod windows_tests {
         let cancel_dir = tmp.path().join("cancel-mirror");
         std::fs::create_dir_all(&cancel_dir).unwrap();
         let cancel_marker = cancel_dir.join("resumed.cfg");
-        let (pid_tx2, pid_rx2) = tokio::sync::oneshot::channel();
-        let pid_tx2 = Arc::new(Mutex::new(Some(pid_tx2)));
-        let (release_tx2, release_rx2) = std::sync::mpsc::channel();
-        let release_rx2 = Arc::new(Mutex::new(Some(release_rx2)));
-        let hook2: AfterAttachHook = Arc::new(move |pid| {
-            if let Some(tx) = pid_tx2.lock().take() {
-                let _ = tx.send(pid.expect("spawned git child must have a pid"));
-            }
-            if let Some(rx) = release_rx2.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let (hook2, pid_rx2, release_tx2) = pause_attach_hook();
         let guard = runner.lock_repo(&cancel_dir).await;
         let mut cleanup = RunCleanup::default();
         let mut cancel_child_handle = None;
-        let call2 = GitCall::new([
-            "config",
-            "--file",
-            cancel_marker.to_str().unwrap(),
-            "fleet.ran",
-            "true",
-        ])
-        .cwd(&cancel_dir);
+        let call2 = config_marker_call(&cancel_marker, &cancel_dir);
         let cancel_err = timeout(
             Duration::from_secs(10),
             AFTER_ATTACH_HOOK.scope(
@@ -2167,10 +2152,10 @@ pub(crate) mod windows_tests {
                     call2,
                     async {
                         let pid = pid_rx2.await.expect("attach hook must report child pid");
-                        let handle = crate::win_job::tests::open_sync_handle(pid)
+                        let handle = open_sync_handle(pid)
                             .expect("suspended git child must exist before cancel");
                         assert!(
-                            !crate::win_job::tests::wait_handle_dead(&handle, 0),
+                            !wait_handle_dead(&handle, 0),
                             "suspended git child exited before cancel"
                         );
                         cancel_child_handle = Some(handle);
@@ -2197,7 +2182,7 @@ pub(crate) mod windows_tests {
         assert!(!cleanup.may_have_started);
         drop(guard);
         assert!(
-            crate::win_job::tests::wait_handle_dead(
+            wait_handle_dead(
                 cancel_child_handle
                     .as_ref()
                     .expect("captured cancelled child handle"),
@@ -2253,11 +2238,7 @@ pub(crate) mod windows_tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 2,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        let runner = win_runner(2);
 
         // 1. Timeout terminates the git invocation and its live descendant,
         //    and clears in_flight within bounded time.
@@ -2277,10 +2258,10 @@ pub(crate) mod windows_tests {
         .await
         .expect("timeout readiness waiter panicked")
         .expect("timed out waiting for timeout grandchild pid file");
-        let timeout_grandchild = crate::win_job::tests::open_sync_handle(pid)
-            .expect("timeout grandchild must be alive before timeout");
+        let timeout_grandchild =
+            open_sync_handle(pid).expect("timeout grandchild must be alive before timeout");
         assert!(
-            !crate::win_job::tests::wait_handle_dead(&timeout_grandchild, 0),
+            !wait_handle_dead(&timeout_grandchild, 0),
             "timeout grandchild exited before timeout"
         );
         tokio::time::advance(Duration::from_secs(30)).await;
@@ -2297,7 +2278,7 @@ pub(crate) mod windows_tests {
             (1, 1, 0)
         );
         assert!(
-            crate::win_job::tests::wait_handle_dead(&timeout_grandchild, 5_000),
+            wait_handle_dead(&timeout_grandchild, 5_000),
             "timed-out grandchild pid {pid} survived job termination"
         );
 
@@ -2314,10 +2295,10 @@ pub(crate) mod windows_tests {
                     let pid = wait_for_pid_file(&cancel_pid, Duration::from_secs(10))
                         .await
                         .expect("timed out waiting for cancel grandchild pid file");
-                    let handle = crate::win_job::tests::open_sync_handle(pid)
+                    let handle = open_sync_handle(pid)
                         .expect("cancel grandchild must be alive before cancellation");
                     assert!(
-                        !crate::win_job::tests::wait_handle_dead(&handle, 0),
+                        !wait_handle_dead(&handle, 0),
                         "cancel grandchild exited before cancellation"
                     );
                     grandchild_handle = Some(handle);
@@ -2340,7 +2321,7 @@ pub(crate) mod windows_tests {
         drop(guard);
         assert_eq!(runner.stats().in_flight, 0);
         assert!(
-            crate::win_job::tests::wait_handle_dead(
+            wait_handle_dead(
                 grandchild_handle
                     .as_ref()
                     .expect("captured grandchild handle"),
@@ -2363,9 +2344,9 @@ pub(crate) mod windows_tests {
                             if let Ok(text) = std::fs::read_to_string(&drop_pid)
                                 && let Ok(pid) = text.trim().parse::<u32>()
                             {
-                                let handle = crate::win_job::tests::open_sync_handle(pid)
+                                let handle = open_sync_handle(pid)
                                     .expect("dropped-future grandchild must be alive before drop");
-                                assert!(!crate::win_job::tests::wait_handle_dead(&handle, 0));
+                                assert!(!wait_handle_dead(&handle, 0));
                                 break handle;
                             }
                         }
@@ -2377,7 +2358,7 @@ pub(crate) mod windows_tests {
         };
         assert_eq!(runner.stats().in_flight, 0);
         assert!(
-            crate::win_job::tests::wait_handle_dead(&dropped_grandchild, 5_000),
+            wait_handle_dead(&dropped_grandchild, 5_000),
             "grandchild survived dropped call future"
         );
 
@@ -2393,12 +2374,9 @@ pub(crate) mod windows_tests {
         let pid = wait_for_pid_file(&normal_pid, Duration::from_secs(10))
             .await
             .expect("timed out waiting for normal-exit grandchild pid file");
-        let normal_grandchild = crate::win_job::tests::open_sync_handle(pid)
-            .expect("normal-exit grandchild must be alive before release");
-        assert!(!crate::win_job::tests::wait_handle_dead(
-            &normal_grandchild,
-            0
-        ));
+        let normal_grandchild =
+            open_sync_handle(pid).expect("normal-exit grandchild must be alive before release");
+        assert!(!wait_handle_dead(&normal_grandchild, 0));
         std::fs::write(&release_file, b"go").unwrap();
         let output = timeout(Duration::from_secs(10), normal_task)
             .await
@@ -2408,7 +2386,7 @@ pub(crate) mod windows_tests {
         assert_eq!(output.code, 0);
         assert_eq!(runner.stats().in_flight, 0);
         assert!(
-            crate::win_job::tests::wait_handle_dead(&normal_grandchild, 5_000),
+            wait_handle_dead(&normal_grandchild, 5_000),
             "surviving helper grandchild must end when KILL_ON_JOB_CLOSE job closes at normal exit"
         );
     }
@@ -2416,27 +2394,12 @@ pub(crate) mod windows_tests {
     #[tokio::test]
     async fn windows_setup_and_execution_share_one_call_deadline() {
         let tmp = tempfile::tempdir().unwrap();
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 2,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        let runner = win_runner(2);
 
         // 1. Setup latency consumes part of the single call deadline; execution
         //    gets only the remaining budget rather than a fresh timeout.
         let shared_pid = tmp.path().join("shared-deadline.pid");
-        let (attached_tx, attached_rx) = tokio::sync::oneshot::channel();
-        let attached_tx = Arc::new(Mutex::new(Some(attached_tx)));
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-        let setup_hook: AfterAttachHook = Arc::new(move |pid| {
-            if let Some(tx) = attached_tx.lock().take() {
-                let _ = tx.send(pid.expect("spawned git child must have pid"));
-            }
-            if let Some(rx) = release_rx.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let (setup_hook, attached_rx, release_tx) = pause_attach_hook();
 
         tokio::time::pause();
         let call = git_alias_call("wait", &shared_pid, None)
@@ -2460,9 +2423,9 @@ pub(crate) mod windows_tests {
         .await
         .expect("grandchild pid waiter panicked")
         .expect("timed out waiting for grandchild pid file");
-        let grandchild = crate::win_job::tests::open_sync_handle(grandchild_pid)
-            .expect("grandchild must be alive before deadline");
-        assert!(!crate::win_job::tests::wait_handle_dead(&grandchild, 0));
+        let grandchild =
+            open_sync_handle(grandchild_pid).expect("grandchild must be alive before deadline");
+        assert!(!wait_handle_dead(&grandchild, 0));
 
         // Advance only the remaining 5 s; a fresh 20 s execution timeout would
         // still have 15 s left and exceed the 3 s wait below.
@@ -2475,7 +2438,7 @@ pub(crate) mod windows_tests {
             .expect_err("shared-deadline call must return Timeout");
         assert!(err.is_timeout(), "expected Timeout, got {err}");
         assert!(
-            crate::win_job::tests::wait_handle_dead(&grandchild, 5_000),
+            wait_handle_dead(&grandchild, 5_000),
             "grandchild survived shared-deadline timeout"
         );
         let stats = runner.stats();
@@ -2489,29 +2452,10 @@ pub(crate) mod windows_tests {
         let setup_dir = tmp.path().join("setup-timeout");
         std::fs::create_dir_all(&setup_dir).unwrap();
         let marker = setup_dir.join("never-created.cfg");
-        let (pid_tx2, pid_rx2) = tokio::sync::oneshot::channel();
-        let pid_tx2 = Arc::new(Mutex::new(Some(pid_tx2)));
-        let (release_tx2, release_rx2) = std::sync::mpsc::channel();
-        let release_rx2 = Arc::new(Mutex::new(Some(release_rx2)));
-        let hook2: AfterAttachHook = Arc::new(move |pid| {
-            if let Some(tx) = pid_tx2.lock().take() {
-                let _ = tx.send(pid.expect("spawned git child must have pid"));
-            }
-            if let Some(rx) = release_rx2.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let (hook2, pid_rx2, release_tx2) = pause_attach_hook();
 
         tokio::time::pause();
-        let setup_call = GitCall::new([
-            "config",
-            "--file",
-            marker.to_str().unwrap(),
-            "fleet.started",
-            "true",
-        ])
-        .cwd(&setup_dir)
-        .timeout(Duration::from_secs(10));
+        let setup_call = config_marker_call(&marker, &setup_dir).timeout(Duration::from_secs(10));
         let setup_task = tokio::spawn({
             let runner = runner.clone();
             async move { AFTER_ATTACH_HOOK.scope(hook2, runner.run(setup_call)).await }
@@ -2519,9 +2463,9 @@ pub(crate) mod windows_tests {
         let pid2 = pid_rx2
             .await
             .expect("setup timeout hook must report child pid");
-        let child_handle2 = crate::win_job::tests::open_sync_handle(pid2)
-            .expect("suspended child must exist during setup");
-        assert!(!crate::win_job::tests::wait_handle_dead(&child_handle2, 0));
+        let child_handle2 =
+            open_sync_handle(pid2).expect("suspended child must exist during setup");
+        assert!(!wait_handle_dead(&child_handle2, 0));
         tokio::time::advance(Duration::from_secs(10)).await;
         tokio::task::yield_now().await;
         let _ = release_tx2.send(());
@@ -2533,7 +2477,7 @@ pub(crate) mod windows_tests {
             .expect_err("setup timeout call must return Timeout");
         assert!(err2.is_timeout(), "expected Timeout, got {err2}");
         assert!(
-            crate::win_job::tests::wait_handle_dead(&child_handle2, 0),
+            wait_handle_dead(&child_handle2, 0),
             "suspended child must already be dead after setup timeout"
         );
         assert!(
@@ -2556,51 +2500,25 @@ pub(crate) mod windows_tests {
         static ONE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("dropped-slot.cfg");
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 2,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
-
-        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-        let hook: AfterAttachHook = Arc::new(move |pid| {
-            let _ = pid_tx.send(pid.expect("spawned git child must have pid"));
-            if let Some(rx) = release_rx.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let runner = win_runner(2);
+        let (hook, mut pid_rx, release_tx) = pause_attach_hook();
 
         let child_handle = {
-            let call = GitCall::new([
-                "config",
-                "--file",
-                marker.to_str().unwrap(),
-                "fleet.started",
-                "true",
-            ])
-            .cwd(tmp.path());
+            let call = config_marker_call(&marker, tmp.path());
             let fut = REAP_BUDGET.scope(&ONE_SLOT, AFTER_ATTACH_HOOK.scope(hook, runner.run(call)));
             tokio::pin!(fut);
             let pid = timeout(Duration::from_secs(10), async {
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = &mut fut => panic!("setup future finished before drop: {res:?}"),
-                        () = tokio::task::yield_now() => {
-                            if let Ok(pid) = pid_rx.try_recv() {
-                                break pid;
-                            }
-                        }
-                    }
+                tokio::select! {
+                    biased;
+                    res = &mut fut => panic!("setup future finished before drop: {res:?}"),
+                    pid = &mut pid_rx => pid.expect("attach hook must report child pid"),
                 }
             })
             .await
             .expect("timed out waiting for suspended child attach");
-            let handle = crate::win_job::tests::open_sync_handle(pid)
-                .expect("suspended child must exist before future drop");
-            assert!(!crate::win_job::tests::wait_handle_dead(&handle, 0));
+            let handle =
+                open_sync_handle(pid).expect("suspended child must exist before future drop");
+            assert!(!wait_handle_dead(&handle, 0));
             assert_eq!(ONE_SLOT.available_permits(), 0);
             handle
         };
@@ -2622,7 +2540,7 @@ pub(crate) mod windows_tests {
             "expected WouldBlock while reap slot is held, got {denied:?}"
         );
         assert!(
-            !crate::win_job::tests::wait_handle_dead(&child_handle, 100),
+            !wait_handle_dead(&child_handle, 100),
             "suspended child exited before setup worker release"
         );
 
@@ -2632,7 +2550,7 @@ pub(crate) mod windows_tests {
             .expect("reap slot must be released after child reap")
             .unwrap();
         assert!(
-            crate::win_job::tests::wait_handle_dead(&child_handle, 0),
+            wait_handle_dead(&child_handle, 0),
             "suspended child must already be dead when reap slot is released"
         );
         assert!(
@@ -2653,11 +2571,7 @@ pub(crate) mod windows_tests {
     async fn windows_cancel_at_resume_decision_skips_resume() {
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("cancel-at-resume.cfg");
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 1,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        let runner = win_runner(1);
         let guard = runner.lock_repo(tmp.path()).await;
         let (mut reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
         let reply_rx = Arc::new(Mutex::new(Some(reply_rx)));
@@ -2665,9 +2579,8 @@ pub(crate) mod windows_tests {
             Arc::new(Mutex::new(None));
         let attach_handle = Arc::clone(&child_handle);
         let attach_hook: AfterAttachHook = Arc::new(move |pid| {
-            let handle =
-                crate::win_job::tests::open_sync_handle(pid.expect("spawned git child pid"))
-                    .expect("suspended git child must exist after attach");
+            let handle = open_sync_handle(pid.expect("spawned git child pid"))
+                .expect("suspended git child must exist after attach");
             *attach_handle.lock() = Some(handle);
         });
         let close_rx = Arc::clone(&reply_rx);
@@ -2686,18 +2599,11 @@ pub(crate) mod windows_tests {
         });
         let resume_called = Arc::new(AtomicBool::new(false));
         let resume_called_flag = Arc::clone(&resume_called);
-        let resume_hook: ResumeHook = Arc::new(move |handle| {
+        let resume_hook: ResumeHook = Arc::new(move |handle, resumed| {
             resume_called_flag.store(true, Ordering::Release);
-            crate::win_job::resume_suspended_process(handle)
+            crate::win_job::resume_suspended_process_tracking(handle, resumed)
         });
-        let call = GitCall::new([
-            "config",
-            "--file",
-            marker.to_str().unwrap(),
-            "fleet.started",
-            "true",
-        ])
-        .cwd(tmp.path());
+        let call = config_marker_call(&marker, tmp.path());
         let mut cleanup = RunCleanup::default();
         let err = timeout(
             Duration::from_secs(10),
@@ -2733,7 +2639,7 @@ pub(crate) mod windows_tests {
             .take()
             .expect("attach hook must record child handle");
         assert!(
-            crate::win_job::tests::wait_handle_dead(&handle, 0),
+            wait_handle_dead(&handle, 0),
             "cancelled suspended child must already be dead on return"
         );
         assert!(!marker.exists(), "cancelled child must not write files");
@@ -2745,23 +2651,8 @@ pub(crate) mod windows_tests {
     async fn windows_background_setup_cleanup_counts_spawned_child() {
         static ONE_BG_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let tmp = tempfile::tempdir().unwrap();
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 1,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
-        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
-        let pid_tx = Arc::new(Mutex::new(Some(pid_tx)));
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-        let hook: AfterAttachHook = Arc::new(move |pid| {
-            if let Some(tx) = pid_tx.lock().take() {
-                let _ = tx.send(pid.expect("spawned git child pid"));
-            }
-            if let Some(rx) = release_rx.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let runner = win_runner(1);
+        let (hook, pid_rx, release_tx) = pause_attach_hook();
         let guard = runner.lock_repo(tmp.path()).await;
         let mut cleanup = RunCleanup::default();
         let mut child_handle = None;
@@ -2775,10 +2666,8 @@ pub(crate) mod windows_tests {
                         GitCall::new(["--version"]).cwd(tmp.path()),
                         async {
                             let pid = pid_rx.await.expect("attach hook must report pid");
-                            child_handle = Some(
-                                crate::win_job::tests::open_sync_handle(pid)
-                                    .expect("suspended child must exist"),
-                            );
+                            child_handle =
+                                Some(open_sync_handle(pid).expect("suspended child must exist"));
                         },
                         &mut cleanup,
                     ),
@@ -2814,7 +2703,7 @@ pub(crate) mod windows_tests {
             .unwrap();
         let handle = child_handle.expect("captured child handle");
         assert!(
-            crate::win_job::tests::wait_handle_dead(&handle, 0),
+            wait_handle_dead(&handle, 0),
             "background cleanup must terminate and reap suspended child before releasing slot"
         );
         drop(permit);
@@ -2825,11 +2714,7 @@ pub(crate) mod windows_tests {
     async fn windows_queued_setup_cancel_releases_reap_slot() {
         static ONE_QUEUED_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let tmp = tempfile::tempdir().unwrap();
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 1,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        let runner = win_runner(1);
         let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
         let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
         let (release_tx, release_rx) = std::sync::mpsc::channel();
