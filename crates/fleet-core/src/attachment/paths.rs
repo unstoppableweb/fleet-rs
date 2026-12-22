@@ -7071,6 +7071,7 @@ mod tests {
         slash_os.push("/");
         let link_slash = PathBuf::from(slash_os);
         assert_eq!(link_slash, link);
+        #[cfg(target_os = "linux")]
         assert_eq!(
             fs::canonicalize(&link_slash).unwrap_err().kind(),
             io::ErrorKind::NotADirectory
@@ -7081,10 +7082,24 @@ mod tests {
             &secret,
             &secret,
             None,
-            [link_slash, link].into_iter(),
+            [link_slash.clone(), link.clone()].into_iter(),
             &PolicyOps::system(),
         )
         .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), protected().to_string());
+        let ops = PolicyOps {
+            env_var: &|_| None,
+            canonicalize: &|p| {
+                if p.as_os_str().as_encoded_bytes().ends_with(b"/") {
+                    Err(io::ErrorKind::NotADirectory.into())
+                } else {
+                    fs::canonicalize(p)
+                }
+            },
+        };
+        let it = [link_slash, link].into_iter();
+        let err = check_against_with_ops(&secret, &secret, None, it, &ops).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(err.to_string(), protected().to_string());
         Ok(())
