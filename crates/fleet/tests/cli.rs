@@ -6034,6 +6034,75 @@ fn usage_says_which_projects_and_sessions_select_a_plugin() {
 }
 
 #[test]
+fn revoke_consent_after_skill_removal() {
+    let fleet = Fleet::new_as_person();
+    let repo = temp_repo();
+    let path = repo.path().to_str().unwrap();
+    fleet.ok(&["project", "add", path, "--name", "demo"]);
+    let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
+    let scopes = [
+        ("project", "demo"),
+        ("session", session["id"].as_str().unwrap()),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"notes"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("skills/list")).unwrap();
+    std::fs::write(
+        dir.join("skills/list/SKILL.md"),
+        "---\nname: list\ndescription: List notes.\n---\nList notes.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+    std::fs::write(dir.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let plugin = fleet.json(&["plugin", "add", dir.to_str().unwrap()]);
+    let approval = format!("notes:{}:-:declared", plugin["root"].as_str().unwrap());
+    for (scope, id) in scopes {
+        fleet.ok(&[
+            scope,
+            "plugins",
+            id,
+            "--enable",
+            "notes",
+            "--disable-skill",
+            "notes:list",
+            "--enable-extension",
+            &approval,
+        ]);
+    }
+    std::fs::rename(dir.join("skills"), dir.join("retired")).unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    for (scope, id) in scopes {
+        let mixed = fleet.output(&[
+            scope,
+            "plugins",
+            id,
+            "--disable",
+            "notes",
+            "--disable-extension",
+            "notes",
+        ]);
+        assert!(!mixed.status.success());
+        let read = || {
+            let result = fleet.json(&[scope, "plugins", id]);
+            result.get("selection").cloned().unwrap_or(result)
+        };
+        let before = read();
+        assert_eq!(before["extensions"][0]["stale"], true);
+        fleet.ok(&[scope, "plugins", id, "--disable-extension", "notes"]);
+        let after = read();
+        assert!(after.get("extensions").is_none());
+        assert_eq!(after["disabled_skills"], before["disabled_skills"]);
+        assert_eq!(after["enabled"], serde_json::json!(["notes"]));
+    }
+}
+
+#[test]
 fn consent_json() {
     let fleet = Fleet::new_as_person();
     let tmp = tempfile::tempdir().unwrap();

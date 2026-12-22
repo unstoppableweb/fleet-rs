@@ -224,6 +224,8 @@ pub(super) async fn open_session(
         && p.driver.uses_acp_journal())
     .then(|| Arc::new(parking_lot::Mutex::new(None)));
     let id = p.session.id;
+    let provisional =
+        (direct.is_some() || launch.is_some()).then(|| Arc::clone(&p.env.deps.plugins));
     let store =
         (existing.is_some() || launch.is_some() || direct.is_some()).then(|| p.env.store().clone());
     let result = Box::pin(open_session_inner(p, launch_guard, direct.clone())).await;
@@ -241,6 +243,12 @@ pub(super) async fn open_session(
         } else {
             Ok(())
         };
+        if result.is_err()
+            && let Some(plugins) = provisional
+            && let Err(error) = plugins.discard_unregistered_selection(id).await
+        {
+            tracing::warn!(%id, %error, "discarding the provisional ACP selection failed");
+        }
         if let Err(error) = released {
             tracing::warn!(%error, "releasing the ACP open reservation failed");
             result?;

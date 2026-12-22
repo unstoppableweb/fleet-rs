@@ -647,12 +647,7 @@ impl PluginSelection {
         self.normalize();
     }
 
-    /// Checks the size bounds and name syntax (not catalog membership).
-    ///
-    /// # Errors
-    ///
-    /// A message naming the offending entry.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate_extensions(&self) -> Result<(), String> {
         if self.extensions.len() > MAX_ENABLED_PLUGINS {
             return Err(format!(
                 "a selection holds at most {MAX_ENABLED_PLUGINS} extension approvals"
@@ -665,6 +660,16 @@ impl PluginSelection {
         {
             return Err("duplicate extension approval".into());
         }
+        Ok(())
+    }
+
+    /// Checks the size bounds and name syntax (not catalog membership).
+    ///
+    /// # Errors
+    ///
+    /// A message naming the offending entry.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_extensions()?;
         if self.mcp_servers.len() > MAX_ENABLED_MCP_SERVERS {
             return Err(format!(
                 "a selection enables at most {MAX_ENABLED_MCP_SERVERS} MCP servers"

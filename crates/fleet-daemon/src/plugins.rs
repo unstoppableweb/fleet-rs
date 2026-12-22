@@ -1240,6 +1240,13 @@ impl PluginService {
         &self,
         session: SessionId,
     ) -> ServiceResult<Option<SelectionRecord>> {
+        let stored = self.session_selection(session).await?;
+        if stored
+            .as_ref()
+            .is_none_or(|record| record.selection.extensions.is_empty())
+        {
+            return Ok(stored);
+        }
         let _guard = self.selection_lock.lock().await;
         self.checked_selection_locked(SelectionScope::Session(session))
             .await
@@ -1274,6 +1281,26 @@ impl PluginService {
             .await?)
     }
 
+    pub(crate) async fn discard_unregistered_selection(
+        &self,
+        session: SessionId,
+    ) -> ServiceResult<()> {
+        self.db.flush().await?;
+        let _guard = self.selection_lock.lock().await;
+        if self
+            .db
+            .read(move |conn| fleet_store::sessions::get(conn, session))
+            .await?
+            .is_none()
+        {
+            let scope = SelectionScope::Session(session);
+            self.db
+                .write(WriteCmd::DeletePluginSelection(scope))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Stores ordinary choices without replacing a person's approvals.
     pub async fn put_session_selection(
         &self,
@@ -1300,6 +1327,15 @@ impl PluginService {
         target: Target,
         mut record: SelectionRecord,
     ) -> ServiceResult<()> {
+        if record.selection == PluginSelection::none() {
+            let Some(project) = project else {
+                return Ok(());
+            };
+            let defaults = self.project_selection(project).await?;
+            if defaults.selection.extensions.is_empty() {
+                return Ok(());
+            }
+        }
         let _guard = self.selection_lock.lock().await;
         record.selection.extensions = match project {
             Some(project) => {
@@ -1348,6 +1384,7 @@ impl PluginService {
         &self,
         current: &PluginSelection,
         mut change: SelectionChange,
+        target: Option<Target>,
     ) -> ServiceResult<PluginSelection> {
         if let SelectionChange::Patch(patch) = &mut change {
             self.validate_mcp_patch(patch).await?;
@@ -1356,7 +1393,18 @@ impl PluginService {
                     .await?;
             }
         }
-        Ok(change.apply(current))
+        let next = change.apply(current);
+        if next.enabled == current.enabled
+            && next.disabled_skills == current.disabled_skills
+            && next.mcp_servers == current.mcp_servers
+        {
+            next.validate_extensions().map_err(ServiceError::invalid)?;
+        } else if let Some(target) = target {
+            self.validate_for_target(&next, target).await?;
+        } else {
+            self.validate(&next).await?;
+        }
+        Ok(next)
     }
 
     async fn check_extension_changes(
@@ -1436,11 +1484,12 @@ impl PluginService {
     ) -> ServiceResult<SelectionRecord> {
         let _guard = self.selection_lock.lock().await;
         let current = self.project_selection(project).await?;
-        let next = self.checked_change(&current.selection, change).await?;
+        let next = self
+            .checked_change(&current.selection, change, None)
+            .await?;
         if next == current.selection {
             return Ok(current);
         }
-        self.validate(&next).await?;
         let record = SelectionRecord {
             selection: next,
             generation: current.generation + 1,
@@ -1465,11 +1514,12 @@ impl PluginService {
     ) -> ServiceResult<(SelectionRecord, bool)> {
         let _guard = self.selection_lock.lock().await;
         let current = self.session_selection(session).await?.unwrap_or_default();
-        let next = self.checked_change(&current.selection, change).await?;
+        let next = self
+            .checked_change(&current.selection, change, Some(target))
+            .await?;
         if next == current.selection {
             return Ok((current, false));
         }
-        self.validate_for_target(&next, target).await?;
         let record = SelectionRecord {
             selection: next,
             generation: current.generation + 1,
@@ -2727,6 +2777,43 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_open_does_not_wait_for_selection_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drivers =
+            crate::DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::default()));
+        let kernel = crate::test_support::open(
+            Paths::new(tmp.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            drivers,
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let service = &kernel.deps.plugins;
+        let lock = service.selection_lock();
+        let held = lock.lock().await;
+        let ctx = crate::ctx::RequestCtx::internal();
+        let args = serde_json::json!({"harness":{"kind":"fake"}, "cwd":tmp.path()});
+        let request = serde_json::from_value(args).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = kernel.sessions.create(&ctx, request).await.unwrap();
+            let stored = service.selection_for_open(session.id).await.unwrap();
+            assert!(stored.is_none());
+            let project = Some(ProjectId::new());
+            let target = Target::for_kind(HarnessKind::Fake);
+            let empty = SelectionRecord::default();
+            service
+                .put_session_selection_for_target(SessionId::new(), project, target, empty)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        drop(held);
+        kernel.shutdown().await;
+    }
 
     mod extension {
         use super::*;
