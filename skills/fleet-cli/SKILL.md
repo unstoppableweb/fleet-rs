@@ -2297,9 +2297,12 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
   heavy load. Do not run them as part of ordinary agent work. When a benchmark stops
   its daemon, it does not signal the processes that daemon left behind: it prints how
   many of the groups in the daemon's child registry still run (`not signalled`).
-  The fake harness's `proc=1` child is `cat`, which exits when its daemon's stdin
-  pipe closes. `fleet bench` runs on Unix only and returns an unsupported-platform
-  error on other platforms.
+  The fake harness's `proc=1` child is `cat` on Unix (`findstr.exe` on Windows),
+  which exits when its daemon's stdin pipe closes. On Windows, `fleet bench`
+  reports process handles rather than Unix file descriptors, stops its daemon
+  over the `Shutdown` RPC, and runs `fleet bench procs` once under the
+  `windows job` backend regardless of `--reaper`. `fleet bench` runs on Unix
+  and Windows and returns an unsupported-platform error on other platforms.
 
 ## Practising safely (no tokens, no network)
 
