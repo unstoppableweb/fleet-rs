@@ -2686,6 +2686,30 @@ pub(crate) fn checkout_key(path: &Path) -> CheckoutKey {
 }
 
 #[cfg(windows)]
+pub(crate) fn resolve_local_checkout(
+    path: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+) -> std::io::Result<(PathBuf, CheckoutKey)> {
+    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
+    let mut id_out = None;
+    let canon = canonicalize_local_windows_sync(
+        path,
+        fleet_core::win_fs::resolve_local_reparse_handle_with,
+        |file| {
+            let id = handle_dir_id(&file)?;
+            if !matches!(id.0, WindowsAuthority::Local) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            id_out = Some(id);
+            fleet_core::win_fs::handle_final_path(&file)
+        },
+        |d| cache.check(d),
+    )?;
+    let id = id_out.ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id))))
+}
+
+#[cfg(windows)]
 struct DriveCache<F> {
     check_fn: F,
     seen: [Option<bool>; 26],
@@ -3880,6 +3904,9 @@ mod tests {
             h.store(true, std::sync::atomic::Ordering::Release);
             Err(std::io::Error::other("unexpected"))
         }
+        fn first_rejected_drive_with(mut is_local_drive: impl FnMut(u8) -> bool) -> Option<u8> {
+            (b'A'..=b'Z').rev().find(|&d| !is_local_drive(d))
+        }
         async fn assert_stored_rejected<F, Fut>(
             seed_path: &Path,
             source_path: &Path,
@@ -4087,6 +4114,9 @@ mod tests {
             .await;
         }
 
+        assert_eq!(first_rejected_drive_with(|d| d == b'Z'), Some(b'Y'));
+        assert_eq!(first_rejected_drive_with(|_| true), None);
+
         // Production stored_git_path refuses real NTFS UNC and non-local drive junctions before canonicalize.
         let tmp = tempfile::tempdir().unwrap();
         let root_canon = canonicalize_path(tmp.path()).await.unwrap();
@@ -4098,14 +4128,22 @@ mod tests {
             r"\\192.0.2.1\share\repo",
         )
         .unwrap();
-        let stored_rem_junc = root.join("stored_rem_junc");
-        crate::win_fs::tests::create_raw_ntfs_junction(
-            &stored_rem_junc,
-            r"\??\Z:\repo",
-            r"Z:\repo",
-        )
-        .unwrap();
-        for stored_junc in [&stored_rem_junc, &stored_unc_junc] {
+        let mut stored_juncs = Vec::new();
+        if let Some(drive) = first_rejected_drive_with(is_local_windows_drive) {
+            let letter = char::from(drive);
+            let stored_rem_junc = root.join("stored_rem_junc");
+            crate::win_fs::tests::create_raw_ntfs_junction(
+                &stored_rem_junc,
+                &format!(r"\??\{letter}:\repo"),
+                &format!(r"{letter}:\repo"),
+            )
+            .unwrap();
+            stored_juncs.push(stored_rem_junc);
+        } else {
+            eprintln!("skipping non-local drive junction check: all A-Z drives are local");
+        }
+        stored_juncs.push(stored_unc_junc);
+        for stored_junc in &stored_juncs {
             assert_eq!(
                 stored_git_path(stored_junc).await.unwrap_err().kind(),
                 std::io::ErrorKind::InvalidInput

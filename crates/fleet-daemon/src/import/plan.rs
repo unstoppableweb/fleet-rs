@@ -61,15 +61,54 @@ pub(super) struct Probe {
     pub(super) checkout_key: Option<CheckoutKey>,
     /// `remote.origin.url`, credentials removed.
     pub(super) origin: Option<String>,
+    /// Why the checkout path cannot be used on this host.
+    pub(super) unavailable: Option<String>,
+}
+
+#[cfg(windows)]
+async fn probe_windows_start(
+    repo: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+    read_origin: impl FnOnce(&Path) -> attach::OriginRead + Send + 'static,
+) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
+    let owned = repo.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || {
+        let (canon, key) = crate::projects::resolve_local_checkout(&owned, override_drive)?;
+        let read = read_origin(&canon);
+        Ok::<_, std::io::Error>((canon, key, read))
+    })
+    .await;
+    match res {
+        Ok(Ok(ok)) => Ok(ok),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Some(
+            "The checkout path must stay on a non-removable local drive".to_owned(),
+        )),
+        Ok(Err(e)) => Err(Some(format!("Cannot inspect checkout path: {e}"))),
+        Err(_) => Err(Some("Cannot inspect checkout path".to_owned())),
+    }
 }
 
 /// Reads a checkout without changing it: its canonical path and `origin`.
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
+    #[cfg(windows)]
+    let (canonical, checkout_key, read) =
+        match probe_windows_start(repo, None, attach::read_origin_url).await {
+            Ok((c, k, r)) => (Some(c), Some(k), r),
+            Err(unavailable) => {
+                return Probe {
+                    unavailable,
+                    ..Probe::default()
+                };
+            }
+        };
+    #[cfg(not(windows))]
     let canonical = tokio::fs::canonicalize(repo).await.ok();
     let target = canonical.as_deref().unwrap_or(repo);
     // The config file answers almost always, at the cost of a few small reads;
     // `git config` (35-60 ms a process, per project) only for what it cannot
     // read with certainty.
+    #[cfg(not(windows))]
     let (read, checkout_key) = {
         let target = target.to_owned();
         let key_path = canonical.clone();
@@ -95,6 +134,7 @@ pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
         canonical,
         checkout_key,
         origin,
+        unavailable: None,
     }
 }
 
@@ -250,6 +290,9 @@ fn judge_project<'a>(
     probe: Option<&Probe>,
 ) -> Judged<'a> {
     let probe = probe.cloned().unwrap_or_default();
+    if let Some(reason) = &probe.unavailable {
+        return Judged::settled(item, ImportState::Unavailable, reason.clone());
+    }
     if let Some(repo) = probe.canonical.as_ref().or(intent.repo.as_ref())
         && repo.starts_with(&view.home)
     {
@@ -984,6 +1027,54 @@ mod tests {
         let nu_idx = ProjectIndex::build(&[nu_proj]);
         assert_eq!(nu_idx.find(Some(&p_hi), None), Some(0));
         assert_eq!(nu_idx.find(Some(&p_other), None), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_probe_rejects_disallowed_reparse_and_non_local_drive_before_git() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let vol_junc = tmp.path().join("vol_junc");
+        let vol = r"\??\Volume{00000000-0000-0000-0000-000000000000}\repo";
+        crate::win_fs::tests::create_raw_ntfs_junction(&vol_junc, vol, vol).unwrap();
+        let v = view(&[]);
+        for (path, drive_fn) in [
+            (&vol_junc, None),
+            (&repo, Some((|_| false) as fn(u8) -> bool)),
+        ] {
+            let hit = Arc::new(AtomicBool::new(false));
+            let h = Arc::clone(&hit);
+            let unavailable = probe_windows_start(path, drive_fn, move |_| {
+                h.store(true, Ordering::Release);
+                attach::OriginRead::NoOrigin
+            })
+            .await
+            .unwrap_err();
+            assert!(unavailable.is_some() && !hit.load(Ordering::Acquire));
+            let res = Probe {
+                unavailable,
+                ..Probe::default()
+            };
+            let mut item = mcp_item("project:x", "x");
+            item.kind = fleet_core::import::ImportItemKind::Project;
+            item.intent = Intent::Project(ProjectIntent {
+                name: "x".to_owned(),
+                repo: Some(path.clone()),
+                managed_by_source: false,
+                remote_hint: None,
+                worktrees: Vec::new(),
+            });
+            let items = [item];
+            let judged = judge(&v, &items, &HashMap::from([(0, res)]));
+            assert_eq!(judged[0].state, ImportState::Unavailable);
+            assert!(matches!(judged[0].action, Action::None));
+        }
     }
 
     #[test]
