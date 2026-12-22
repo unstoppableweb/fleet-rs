@@ -141,6 +141,19 @@ impl HostEnv for Env {
             expires_at: Timestamp::now(),
         }))
     }
+    async fn read_slack(
+        &self,
+        _owner: &str,
+        _chat: &str,
+        _query: fleet_core::remote::SlackRead<'_>,
+        _open: impl Fn() -> bool + Send + Sync,
+    ) -> Result<fleet_remote::env::SlackReply, &'static str> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let _guard = Pending(&self.pending);
+        let mut hold = self.slack_hold.subscribe();
+        let _ = hold.wait_for(|held| !*held).await;
+        Ok((Value::Null, Arc::new(|| true)))
+    }
     async fn deliver_slack(
         &self,
         _owner: &str,
@@ -1455,6 +1468,19 @@ async fn pending_slack_calls_leave_controller_answers_free() {
     let reply = answer.expect("Slack blocked controller");
     let install = reply.get("installId").and_then(Value::as_str);
     assert_eq!(install, Some("stable-test-install"));
+    env.slack_hold.send_replace(true);
+    let page = json!({"channel":"chat:get-transcript-page","args":[{"projectId":"app-advisor",
+        "worktreeId":WorktreeId::new(),"chatId":"thread"}]});
+    let pages =
+        futures::future::join_all((0..5).map(|_| ask(&rpc, "ipc.invoke", page.clone().into())));
+    let mut pages = std::pin::pin!(pages);
+    assert!(futures::poll!(&mut pages).is_pending());
+    let count = || env.pending.load(Ordering::SeqCst);
+    wait(|| count() >= 4).await;
+    let fifth = tokio::time::timeout(Duration::from_millis(250), wait(|| count() == 5));
+    assert!(fifth.await.is_err(), "Fifth page");
+    env.slack_hold.send_replace(false);
+    assert!(pages.await.iter().all(Result::is_ok), "Page answers");
     finish(host, root).await;
 }
 

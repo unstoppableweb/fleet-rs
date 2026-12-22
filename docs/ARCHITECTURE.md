@@ -11613,7 +11613,8 @@ worker. Both require a registered Git admin directory. Enqueue holds the matchin
 daemon authority and both input locks through the queue write. A later external move is visible only after
 an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
-Pairing and first-party calls take an answer slot only when the reply is ready.
+Pairing and first-party sends take a slot when the reply is ready. Slack pages
+take one of four slots before the read. A blocking worker prices the reply.
 One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
 Retries of accepted commands do not consume another attempt. Replies carry
@@ -11628,6 +11629,7 @@ the last 256 accepted account, session, turn and message tuples across starts.
 Only these turns supply text. The prompt ID is the Slack message ID.
 The host checks access and the checkout again after I/O.
 At relay admission each Slack read still needs both switches and the same target.
+Closing a tab cancels its pending reads. Reopening it permits new reads.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.

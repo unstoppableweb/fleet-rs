@@ -1006,6 +1006,10 @@ impl SessionManager {
             .map(|(turn, _, _)| turn)
     }
 
+    pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
+        self.env.tab_closed(id, false)
+    }
+
     pub(crate) async fn slack_status(
         &self,
         row: &Session,

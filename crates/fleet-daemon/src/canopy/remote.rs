@@ -56,6 +56,7 @@ type SlackReply = Result<serde_json::Value, &'static str>;
 type SlackThreads = HashMap<String, HashMap<String, fleet_core::SessionId>>;
 type SlackTurns = std::collections::VecDeque<(String, SessionId, TurnId, String)>;
 type Wire = fleet_relay::codec::Value;
+type ReadAccess = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -474,7 +475,7 @@ impl RemoteService {
             })
     }
 
-    pub fn slack_reads(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    pub fn slack_reads(&self) -> ReadAccess {
         let stale = self.inner.lock().slack.stale.clone();
         Arc::new(move || !stale.load(Ordering::Acquire))
     }
@@ -486,7 +487,7 @@ impl RemoteService {
         query: SlackRead<'_>,
         open: impl Fn() -> bool + Send + Sync,
         project: fn(fleet_protocol::Page<(String, Item)>) -> Option<Wire>,
-    ) -> Result<Wire, &'static str> {
+    ) -> Result<(Wire, ReadAccess), &'static str> {
         use fleet_core::event::{ItemBody::Message, Role::User};
         use fleet_protocol::{Page, PageRequest, transcript_before};
         use fleet_store::turns;
@@ -509,17 +510,25 @@ impl RemoteService {
             let id = chats.and_then(|map| map.get(&format!("{tree}:{chat}")).copied());
             Ok((account.clone(), tree, id))
         };
+        let enabled = self.slack_reads();
         let (key, links) = {
             let inner = self.inner.lock();
             (scope(&inner)?, inner.slack.turns.clone())
         };
         let missing = || match query {
-            SlackRead::Status(_) => Ok(Wire::object([("state", Wire::from("not_found"))])),
+            SlackRead::Status(_) => Ok((
+                Wire::object([("state", Wire::from("not_found"))]),
+                enabled.clone(),
+            )),
             SlackRead::Page(..) => Err(DENY),
         };
         let (account, tree, session) = &key;
         let Some(id) = *session else { return missing() };
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(DENY)?;
+        let closed = sessions.tab_closed(id);
+        if closed.load(Ordering::Acquire) {
+            return Err(DENY);
+        }
         let trees = sessions.worktrees();
         let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
         let Some(row) = get().await? else {
@@ -543,7 +552,7 @@ impl RemoteService {
                     }
                     reply.into()
                 } else {
-                    missing()?
+                    missing()?.0
                 }
             }
             SlackRead::Page(_, before) => {
@@ -595,10 +604,11 @@ impl RemoteService {
         trees.with_verified_checkout(*tree, &checkout, &mut || {
             current = scope(&self.inner.lock());
         });
-        if current? != key {
+        if current? != key || closed.load(Ordering::Acquire) {
             return Err(DENY);
         }
-        Ok(reply)
+        let access = move || enabled() && !closed.load(Ordering::Acquire);
+        Ok((reply, Arc::new(access)))
     }
 
     #[cfg(feature = "test-support")]

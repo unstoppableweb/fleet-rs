@@ -98,11 +98,9 @@ impl HostEnv for DaemonHostEnv {
         open: impl Fn() -> bool + Send + Sync,
     ) -> Result<fleet_remote::env::SlackReply, &'static str> {
         let source = Some((self.run, owner.to_owned()));
-        let access = self.service.slack_reads();
         self.service
             .read_slack(source, chat, query, open, fleet_remote::env::slack_page)
             .await
-            .map(|value| (value, access))
     }
 
     async fn deliver_slack(

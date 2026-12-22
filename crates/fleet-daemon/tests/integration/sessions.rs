@@ -14840,7 +14840,7 @@ mod leases {
         let status = Status("msg");
         let read = async |chat: &str, query| {
             let result = remote.read_slack(None, chat, query, || true, slack_page);
-            result.await.map(|reply| reply.to_json())
+            result.await.map(|(reply, _)| reply.to_json())
         };
         let missing = Ok(json!({"state":"not_found"}));
         assert_eq!(read(raw, status).await, missing, "Direct session");
@@ -14871,6 +14871,27 @@ mod leases {
         assert_eq!(read("thread", status).await.unwrap(), done);
         let failure = read("thread", Status("next")).await.unwrap();
         assert_eq!(failure["state"], "failed");
+        remote.advance_slack_time();
+        let next = remote.deliver_slack("three", "other", "msg", "hi", || true);
+        slack_idle(kernel, &next.await.unwrap(), None).await;
+        let other = remote.read_slack(None, "other", page, || true, slack_page);
+        let (_, visible) = other.await.unwrap();
+        let prepare = || remote.read_slack(None, "thread", page, || true, slack_page);
+        let (_, access) = prepare().await.unwrap();
+        assert!(access());
+        let mut pending = std::pin::pin!(prepare());
+        assert!(futures::poll!(&mut pending).is_pending());
+        let tab = |hidden| kernel.sessions.update(id, None, Some(hidden), None);
+        let mut close = std::pin::pin!(tab(true));
+        assert!(futures::poll!(&mut close).is_pending());
+        assert!(!access(), "Page at tab close");
+        assert!(visible(), "Other tab");
+        assert!(prepare().await.is_err(), "Page during close");
+        close.await.unwrap();
+        tab(false).await.unwrap();
+        assert!(pending.await.is_err(), "Page across close");
+        let fresh = prepare().await.is_ok_and(|(_, open)| open());
+        assert!(!access() && fresh, "Page on reopen");
         for (enabled, master) in [(false, true), (true, false)] {
             slack_settings(kernel, rig.worktree, enabled, master).await;
             for query in [status, page] {
@@ -15266,7 +15287,7 @@ mod leases {
         assert!(index.observe_checkout(rig.worktree, || {}).await);
         let status = fleet_core::remote::SlackRead::Status("m");
         let check = restored.read_slack(None, &thread, status, || true, |_| None);
-        assert_eq!(check.await.unwrap().to_json()["state"], "completed");
+        assert_eq!(check.await.unwrap().0.to_json()["state"], "completed");
         restored.advance_slack_time();
         let again = restored.deliver_slack("again", &thread, "m", "hi", || true);
         let resumed = again.await.unwrap();
