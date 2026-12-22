@@ -152,6 +152,7 @@ impl Directory {
         Ok(root)
     }
 
+    #[cfg(any(unix, test))]
     pub(super) fn with_claim<T>(
         &self,
         name: &OsStr,
@@ -163,6 +164,7 @@ impl Directory {
         self.claim_in(name, expected, private, action)
     }
 
+    #[cfg(unix)]
     pub(super) fn claim_in<T>(
         &self,
         name: &OsStr,
@@ -170,37 +172,19 @@ impl Directory {
         private: Self,
         action: impl FnOnce(&Claim) -> io::Result<T>,
     ) -> io::Result<T> {
-        #[cfg(unix)]
         let opened = rustix::fs::fstat(expected.as_file())?;
         private.require_private()?;
         let key = format!(".claim-{}", uuid::Uuid::now_v7());
-        let claim = Claim {
-            private,
-            key,
-            #[cfg(windows)]
-            expected_id: expected.id,
-            #[cfg(windows)]
-            is_dir: expected.is_dir,
-        };
+        let claim = Claim { private, key };
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.claim_hook {
             hook(&self.path.join(name), false);
         }
-        #[cfg(unix)]
         self.move_to(name, &claim.private, claim.key.as_ref())?;
-        #[cfg(windows)]
-        self.move_child_verified(
-            name,
-            expected.is_dir,
-            expected.id,
-            &claim.private,
-            claim.key.as_ref(),
-        )?;
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.claim_hook {
             hook(&self.path.join(name), true);
         }
-        #[cfg(unix)]
         let ok = match FileType::from_raw_mode(opened.st_mode) {
             FileType::Directory => claim.open_dir().map(|dir| dir.fd),
             FileType::RegularFile => claim.open_file().map(Arc::new),
@@ -214,12 +198,6 @@ impl Directory {
                         || entry.st_nlink == 1)
             })
         });
-        #[cfg(windows)]
-        let ok = if expected.is_dir {
-            claim.open_dir().is_ok()
-        } else {
-            claim.open_file().is_ok()
-        };
         let result = if ok {
             action(&claim)
         } else {
@@ -230,6 +208,235 @@ impl Directory {
                 .move_to(self, name)
                 .map_err(|_| busy("attachment entry retained after a conflict"))?;
         }
+        result
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ClaimIntent {
+    Unrecorded,
+    Dispose {
+        ops_dir: super::ops::OpDir,
+    },
+    Restore {
+        home_dir: super::ops::OpDir,
+        dst_dir: super::ops::OpDir,
+    },
+}
+
+#[cfg(windows)]
+enum ClaimMoveState {
+    Unrecorded,
+    CreatedDispose {
+        stage_name: String,
+        record: Option<super::ops::OpRecordFile>,
+    },
+    ClaimDispose {
+        record: Option<super::ops::OpRecordFile>,
+    },
+    Restore {
+        home_dir: super::ops::OpDir,
+        home_name: String,
+        dst_dir: super::ops::OpDir,
+        move_a_record: Option<super::ops::OpRecordFile>,
+    },
+}
+
+#[cfg(windows)]
+impl Directory {
+    pub(super) fn from_open_handle(fd: File) -> Self {
+        Self::from_open(PathBuf::new(), fd)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_claim_dispose<T>(
+        &self,
+        name: &OsStr,
+        expected: &EntryToken,
+        session: &Self,
+        action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let private = session.child(".operations")?;
+        self.claim_in_dispose(name, expected, private, action)
+    }
+
+    pub(super) fn claim_in_dispose<T>(
+        &self,
+        name: &OsStr,
+        expected: &EntryToken,
+        private: Self,
+        action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let intent = ClaimIntent::Dispose {
+            ops_dir: super::ops::OpDir::SessionOps,
+        };
+        self.claim_in_with_intent(name, expected, private, intent, action)
+    }
+
+    pub(super) fn with_claim_restore<T>(
+        &self,
+        name: &OsStr,
+        expected: &EntryToken,
+        session: &Self,
+        home_dir: super::ops::OpDir,
+        dst_dir: super::ops::OpDir,
+        action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let private = session.child(".operations")?;
+        self.claim_in_with_intent(
+            name,
+            expected,
+            private,
+            ClaimIntent::Restore { home_dir, dst_dir },
+            action,
+        )
+    }
+
+    pub(super) fn claim_in<T>(
+        &self,
+        name: &OsStr,
+        expected: &EntryToken,
+        private: Self,
+        action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.claim_in_with_intent(name, expected, private, ClaimIntent::Unrecorded, action)
+    }
+
+    pub(super) fn claim_in_with_intent<T>(
+        &self,
+        name: &OsStr,
+        expected: &EntryToken,
+        private: Self,
+        intent: ClaimIntent,
+        action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        use super::ops::{OpDir, OpRecordFile, new_stage_name};
+        private.require_private()?;
+        let key = format!(".claim-{}", uuid::Uuid::now_v7());
+        let (stage_name, move_state) = match intent {
+            ClaimIntent::Unrecorded => (None, ClaimMoveState::Unrecorded),
+            ClaimIntent::Dispose { ops_dir } => {
+                let stage = new_stage_name();
+                let rec = OpRecordFile::write_dispose(
+                    &private,
+                    expected.id,
+                    expected.is_dir,
+                    (ops_dir, stage.clone()),
+                    (ops_dir, key.clone()),
+                )?;
+                (
+                    Some(stage),
+                    ClaimMoveState::ClaimDispose { record: Some(rec) },
+                )
+            }
+            ClaimIntent::Restore { home_dir, dst_dir } => {
+                if expected.is_dir {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "restore requires file",
+                    ));
+                }
+                let home_name = name
+                    .to_str()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 leaf"))?
+                    .to_owned();
+                let stage = new_stage_name();
+                let rec = OpRecordFile::write_restore(
+                    &private,
+                    expected.id,
+                    (home_dir, home_name.clone()),
+                    (home_dir, home_name.clone()),
+                    (OpDir::SessionOps, stage.clone()),
+                    (OpDir::SessionOps, key.clone()),
+                )?;
+                (
+                    Some(stage),
+                    ClaimMoveState::Restore {
+                        home_dir,
+                        home_name,
+                        dst_dir,
+                        move_a_record: Some(rec),
+                    },
+                )
+            }
+        };
+        let claim = Claim {
+            private,
+            key,
+            expected_id: expected.id,
+            is_dir: expected.is_dir,
+            move_state: std::cell::RefCell::new(move_state),
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.claim_hook {
+            hook(&self.path.join(name), false);
+        }
+        let move_res = match &stage_name {
+            Some(stage) => self.move_child_verified_staged(
+                name,
+                expected.is_dir,
+                expected.id,
+                &claim.private,
+                claim.key.as_ref(),
+                OsStr::new(stage),
+            ),
+            None => self.move_child_verified(
+                name,
+                expected.is_dir,
+                expected.id,
+                &claim.private,
+                claim.key.as_ref(),
+            ),
+        };
+        if let Err(err) = move_res {
+            #[cfg(test)]
+            if crate::win_fs::is_simulated_crash(&err) {
+                return Err(err);
+            }
+            let intact = err.kind() == io::ErrorKind::AlreadyExists
+                || if expected.is_dir {
+                    self.existing(name)
+                        .is_ok_and(|d| file_ino(&d.fd).ok() == Some(expected.id))
+                } else {
+                    self.open_verified_entry(name)
+                        .is_ok_and(|f| file_ino(&f).ok() == Some(expected.id))
+                };
+            if intact {
+                claim.clear_pending_record();
+            }
+            return Err(err);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.claim_hook {
+            hook(&self.path.join(name), true);
+        }
+        let ok = if expected.is_dir {
+            claim.open_dir().is_ok()
+        } else {
+            claim.open_file().is_ok()
+        };
+        let result = if ok {
+            action(&claim)
+        } else {
+            Err(busy("attachment entry changed"))
+        };
+        if let Err(ref err) = result {
+            #[cfg(test)]
+            if crate::win_fs::is_simulated_crash(err) {
+                return result;
+            }
+            let _ = err;
+            let rb = claim.rollback_to(self, name);
+            #[cfg(test)]
+            if let Err(ref rbe) = rb
+                && crate::win_fs::is_simulated_crash(rbe)
+            {
+                return Err(rb.unwrap_err());
+            }
+            rb.map_err(|_| busy("attachment entry retained after a conflict"))?;
+        }
+        claim.clear_pending_record();
         result
     }
 }
@@ -468,7 +675,7 @@ impl Directory {
     }
 
     pub(super) fn entry(&self, name: &OsStr) -> io::Result<File> {
-        if name.eq_ignore_ascii_case(STAGED_LOCK) {
+        if super::ops::is_reserved_user_name(name) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         self.open_verified_entry(name)
@@ -484,7 +691,15 @@ impl Directory {
         Ok(file)
     }
 
+    #[cfg(test)]
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
+        if super::ops::is_reserved_user_name(OsStr::new(name)) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        crate::win_fs::create_private_file_new_in(&self.fd, OsStr::new(name))
+    }
+
+    fn create_claim(&self, name: &str) -> io::Result<File> {
         if name.eq_ignore_ascii_case(STAGED_LOCK) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -507,6 +722,29 @@ impl Directory {
         } else {
             crate::win_fs::move_private_file_into(&self.fd, name, Some(expected), &to.fd, new_name)
         }
+    }
+
+    fn move_child_verified_staged(
+        &self,
+        name: &OsStr,
+        is_dir: bool,
+        expected: EntryId,
+        to: &Self,
+        new_name: &OsStr,
+        stage_name: &OsStr,
+    ) -> io::Result<()> {
+        if new_name.eq_ignore_ascii_case(STAGED_LOCK) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        crate::win_fs::move_private_child_into_staged(
+            &self.fd,
+            name,
+            is_dir,
+            Some(expected),
+            &to.fd,
+            new_name,
+            stage_name,
+        )
     }
 
     fn require_private(&self) -> io::Result<()> {
@@ -709,6 +947,8 @@ pub(super) struct Claim {
     expected_id: EntryId,
     #[cfg(windows)]
     is_dir: bool,
+    #[cfg(windows)]
+    move_state: std::cell::RefCell<ClaimMoveState>,
 }
 
 #[cfg(any(unix, windows))]
@@ -717,9 +957,35 @@ impl Claim {
         let private = session.child(".operations")?;
         private.require_private()?;
         let key = format!(".claim-{}", uuid::Uuid::now_v7());
+        #[cfg(unix)]
         let file = private.create(&key)?;
         #[cfg(windows)]
-        let expected_id = w::file_identity(&file)?.stable_id()?;
+        let file = private.create_claim(&key)?;
+        #[cfg(windows)]
+        let (expected_id, move_state) = {
+            let expected_id = w::file_identity(&file)?.stable_id()?;
+            let stage_name = super::ops::new_stage_name();
+            let rec_file = match super::ops::OpRecordFile::write_dispose(
+                &private,
+                expected_id,
+                false,
+                (super::ops::OpDir::Session, stage_name.clone()),
+                (super::ops::OpDir::SessionOps, key.clone()),
+            ) {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = w::delete_handle(&file);
+                    return Err(err);
+                }
+            };
+            (
+                expected_id,
+                std::cell::RefCell::new(ClaimMoveState::CreatedDispose {
+                    stage_name,
+                    record: Some(rec_file),
+                }),
+            )
+        };
         Ok((
             Self {
                 private,
@@ -728,6 +994,8 @@ impl Claim {
                 expected_id,
                 #[cfg(windows)]
                 is_dir: false,
+                #[cfg(windows)]
+                move_state,
             },
             file,
         ))
@@ -735,6 +1003,19 @@ impl Claim {
 
     pub(super) fn into_workspace(self) -> Directory {
         self.private
+    }
+
+    #[cfg(windows)]
+    fn clear_pending_record(&self) {
+        let rec = match &mut *self.move_state.borrow_mut() {
+            ClaimMoveState::Unrecorded => None,
+            ClaimMoveState::CreatedDispose { record, .. }
+            | ClaimMoveState::ClaimDispose { record } => record.take(),
+            ClaimMoveState::Restore { move_a_record, .. } => move_a_record.take(),
+        };
+        if let Some(rec) = rec {
+            rec.remove_best_effort();
+        }
     }
 
     #[cfg(windows)]
@@ -754,7 +1035,7 @@ impl Claim {
         }
         #[cfg(windows)]
         {
-            let file = self.private.entry(self.key.as_ref())?;
+            let file = self.private.open_verified_entry(self.key.as_ref())?;
             self.check_claimed(&file, false)?;
             Ok(file)
         }
@@ -773,10 +1054,120 @@ impl Claim {
         }
     }
 
+    #[cfg(windows)]
+    fn rollback_to(&self, to: &Directory, name: &OsStr) -> io::Result<()> {
+        let restore_meta = match &*self.move_state.borrow() {
+            ClaimMoveState::Restore {
+                home_dir,
+                home_name,
+                ..
+            } => Some((*home_dir, home_name.clone())),
+            _ => None,
+        };
+        if let Some((home_dir, home_name)) = restore_meta {
+            let stage_c = super::ops::new_stage_name();
+            let rec_c_file = super::ops::OpRecordFile::write_restore(
+                &self.private,
+                self.expected_id,
+                (home_dir, home_name.clone()),
+                (super::ops::OpDir::SessionOps, self.key.clone()),
+                (home_dir, stage_c.clone()),
+                (home_dir, home_name),
+            )?;
+            self.private.move_child_verified_staged(
+                self.key.as_ref(),
+                false,
+                self.expected_id,
+                to,
+                name,
+                OsStr::new(&stage_c),
+            )?;
+            rec_c_file.remove_best_effort();
+            return Ok(());
+        }
+        self.private.move_child_verified(
+            self.key.as_ref(),
+            self.is_dir,
+            self.expected_id,
+            to,
+            name,
+        )?;
+        let _ = crate::win_fs::flush_dir_if_supported(&self.private.fd);
+        Ok(())
+    }
+
     pub(super) fn move_to(&self, to: &Directory, name: &OsStr) -> io::Result<()> {
         let key = self.key.as_ref();
         #[cfg(windows)]
         {
+            if super::ops::is_reserved_user_name(name) {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let created_stage = match &*self.move_state.borrow() {
+                ClaimMoveState::CreatedDispose { stage_name, .. } => Some(stage_name.clone()),
+                _ => None,
+            };
+            if let Some(stage) = created_stage {
+                self.private.move_child_verified_staged(
+                    key,
+                    self.is_dir,
+                    self.expected_id,
+                    to,
+                    name,
+                    OsStr::new(&stage),
+                )?;
+                self.clear_pending_record();
+                return Ok(());
+            }
+            let restore_meta = match &*self.move_state.borrow() {
+                ClaimMoveState::Restore {
+                    home_dir,
+                    home_name,
+                    dst_dir,
+                    ..
+                } => Some((*home_dir, home_name.clone(), *dst_dir)),
+                _ => None,
+            };
+            if let Some((home_dir, home_name, dst_dir)) = restore_meta {
+                let dst_name = name
+                    .to_str()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 leaf"))?
+                    .to_owned();
+                let stage_b = super::ops::new_stage_name();
+                let rec_b_file = super::ops::OpRecordFile::write_restore(
+                    &self.private,
+                    self.expected_id,
+                    (home_dir, home_name),
+                    (super::ops::OpDir::SessionOps, self.key.clone()),
+                    (dst_dir, stage_b.clone()),
+                    (dst_dir, dst_name),
+                )?;
+                let res = self.private.move_child_verified_staged(
+                    key,
+                    false,
+                    self.expected_id,
+                    to,
+                    name,
+                    OsStr::new(&stage_b),
+                );
+                match res {
+                    Ok(()) => {
+                        rec_b_file.remove_best_effort();
+                        self.clear_pending_record();
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        #[cfg(test)]
+                        if crate::win_fs::is_simulated_crash(&err) {
+                            return Err(err);
+                        }
+                        if err.kind() == io::ErrorKind::AlreadyExists || self.open_file().is_ok() {
+                            rec_b_file.remove_best_effort();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             self.private
                 .move_child_verified(key, self.is_dir, self.expected_id, to, name)
         }
@@ -795,7 +1186,10 @@ impl Claim {
                 key,
                 self.is_dir,
                 self.expected_id,
-            )
+            )?;
+            let _ = crate::win_fs::flush_dir_if_supported(&self.private.fd);
+            self.clear_pending_record();
+            Ok(())
         }
         #[cfg(unix)]
         {
@@ -819,19 +1213,29 @@ impl Claim {
         if let Some(hook) = self.private.claim_hook {
             hook(&self.private.path.join(&self.key), true);
         }
-        self.private
-            .claim_in(self.key.as_ref(), expected, private, |isolated| {
-                #[cfg(unix)]
-                {
+        #[cfg(unix)]
+        {
+            self.private
+                .claim_in(self.key.as_ref(), expected, private, |isolated| {
                     Ok(unlinkat(
                         &*isolated.private.fd,
                         isolated.key.as_str(),
                         flags,
                     )?)
-                }
-                #[cfg(windows)]
-                isolated.discard()
-            })
+                })
+        }
+        #[cfg(windows)]
+        {
+            self.private.claim_in_with_intent(
+                self.key.as_ref(),
+                expected,
+                private,
+                ClaimIntent::Dispose {
+                    ops_dir: super::ops::OpDir::RootOps,
+                },
+                Claim::discard,
+            )
+        }
     }
 }
 
