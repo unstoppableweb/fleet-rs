@@ -1635,6 +1635,38 @@ async fn remove_refuses_ready_worktree_without_git_metadata() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_keeps_files_that_appear_after_the_empty_check() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    std::fs::remove_dir_all(&wt.path)?;
+    std::fs::create_dir(&wt.path)?;
+
+    let order = env.kernel.worktrees.hold_order(project.id).await;
+    let kernel = Arc::clone(&env.kernel);
+    let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
+    eventually("the empty directory is removed", || async {
+        !wt.path.exists()
+    })
+    .await?;
+    let precious = wt.path.join("precious.txt");
+    std::fs::create_dir(&wt.path)?;
+    std::fs::write(&precious, "written during the removal")?;
+    drop(order);
+
+    removal.await??;
+    assert_eq!(
+        code(env.kernel.worktrees.get(wt.id).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        std::fs::read_to_string(precious)?,
+        "written during the removal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -3088,6 +3120,19 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(empty.path.is_file());
     std::fs::remove_file(&empty.path)?;
+    #[cfg(unix)]
+    {
+        let target = empty.path.with_extension("target");
+        std::fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, &empty.path)?;
+        assert_eq!(
+            code(kernel.worktrees.remove(empty.id, false).await),
+            ErrorCode::Conflict
+        );
+        assert!(empty.path.is_symlink() && target.is_dir());
+        std::fs::remove_file(&empty.path)?;
+        std::fs::remove_dir(&target)?;
+    }
     std::fs::create_dir_all(&empty.path)?;
     kernel.worktrees.remove(empty.id, false).await?;
     assert!(!empty.path.exists(), "the empty directory is removed");

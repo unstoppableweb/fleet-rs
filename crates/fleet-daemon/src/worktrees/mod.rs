@@ -776,6 +776,13 @@ impl WorktreeService {
         self.inner.state.write().set_admin(id, name.map(Into::into));
     }
 
+    /// Holds the project's order lock: a removal stops between its check and
+    /// its teardown.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_order(&self, project: ProjectId) -> impl Send + use<> {
+        self.inner.order_lock(project).await
+    }
+
     #[cfg(feature = "test-support")]
     pub fn index_held(&self) -> bool {
         self.inner.state.try_write().is_none()

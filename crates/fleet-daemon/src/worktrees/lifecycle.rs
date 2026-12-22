@@ -764,9 +764,7 @@ impl Inner {
         // that is about to be trashed.
         let (_busy, _draining, row) = self.claim(id, force)?;
         let project = self.project(row.project_id).await?;
-        if !force {
-            self.refuse_if_dirty(&row, Some(&project)).await?;
-        }
+        let gone = !force && self.refuse_if_dirty(&row, Some(&project)).await?;
         let order = self.order_lock(row.project_id).await;
         // A metadata write may have held the order lock when claim copied
         // the row. Preserve its publication before rewriting the whole row.
@@ -797,20 +795,22 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing).await
+        self.finish_removal(&project, &removing, gone).await
     }
 
     /// Check fresh Git status. When it fails, a removal can go on only if the
     /// checkout directory is missing, or empty: then it is removed here.
+    /// Returns whether the checkout is gone, so that teardown leaves alone
+    /// whatever appears at its path later.
     pub(super) async fn refuse_if_dirty(
         &self,
         row: &Worktree,
         removal: Option<&Project>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<bool> {
         if let Some(project) = removal
             && !self.owns_dir(project, row).await
         {
-            return Ok(());
+            return Ok(false);
         }
         match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
             Ok(st) if st.is_dirty() => Err(ServiceError::conflict(format!(
@@ -818,14 +818,14 @@ impl Inner {
                  {} conflicted); use force to remove it anyway",
                 row.slug, st.staged, st.unstaged, st.untracked, st.conflicted
             ))),
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(false),
             // A checkout that is already gone has nothing to lose.
-            Err(_) if !tokio::fs::try_exists(&row.path).await.unwrap_or(true) => Ok(()),
+            Err(_) if !tokio::fs::try_exists(&row.path).await.unwrap_or(true) => Ok(true),
             Err(e) if removal.is_some() => {
                 // Not recursive: it fails if the directory has any entry, so a
                 // file written at the last moment stays on disk.
                 if tokio::fs::remove_dir(&row.path).await.is_ok() {
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(ServiceError::conflict(format!(
                     "could not read git status for worktree {} at {} ({e}). Use --force to remove it anyway",
@@ -840,11 +840,13 @@ impl Inner {
     /// Trash the checkout, reap it in the background, drop the row. The
     /// row is deleted rather than archived: the table stays proportional to
     /// live worktrees (the branch and its commits remain in the mirror).
-    /// Replayable after a crash at any point.
+    /// Replayable after a crash at any point. With `gone`, the check already
+    /// found or made the path free: files there now are new and stay.
     pub(super) async fn finish_removal(
         self: &Arc<Self>,
         project: &Project,
         row: &Worktree,
+        gone: bool,
     ) -> ServiceResult<()> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -858,7 +860,9 @@ impl Inner {
         // Only the directory fleet allocated for this row is ever moved to
         // the trash; a row whose path points anywhere else (a hand-edited or
         // corrupt store) just loses its row.
-        let trashed = if self.owns_dir(project, row).await {
+        let trashed = if gone {
+            Ok(None)
+        } else if self.owns_dir(project, row).await {
             worktree::trash_checkout(&row.path, &self.deps.paths.trash).await
         } else {
             tracing::warn!(
@@ -1096,10 +1100,13 @@ impl Inner {
             }
             WorktreeState::Removing { .. } => {
                 // Files may have changed after the removal was recorded.
-                if let Err(e) = self.refuse_if_dirty(&row, Some(project)).await {
-                    self.mark_failed(&row, e.message).await;
-                } else if let Err(e) = self.finish_removal(project, &row).await {
-                    tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
+                match self.refuse_if_dirty(&row, Some(project)).await {
+                    Err(e) => self.mark_failed(&row, e.message).await,
+                    Ok(gone) => {
+                        if let Err(e) = self.finish_removal(project, &row, gone).await {
+                            tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
+                        }
+                    }
                 }
             }
             WorktreeState::Ready | WorktreeState::Archived | WorktreeState::Failed { .. } => {}

@@ -240,6 +240,21 @@ fn removal_offers_optional_force_when_status_is_unknown_or_worktree_failed(
                 );
             });
         }
+        if !optional_force {
+            // The daemon refuses on its fresh check; the row stays the same.
+            gui.click(cx, "remove-worktree");
+            gui.click(cx, "force-remove");
+            gui.click(cx, "confirm-remove");
+            gui.state.read_with(cx, |state, _| {
+                assert_eq!(
+                    state.sent.last(),
+                    Some(&crate::bridge::Action::RemoveWorktree {
+                        worktree,
+                        force: true
+                    })
+                );
+            });
+        }
     }
 }
 
