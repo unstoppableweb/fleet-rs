@@ -2201,17 +2201,19 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_reserved_device_names_advance_to_suffix() {
+    fn windows_reserved_device_names_use_prefix_and_advance_on_collision() {
         let base = tempfile::tempdir().unwrap();
         let dir = Directory::session(base.path(), SessionId::new()).unwrap();
-        for (input, expected) in [
-            ("con.txt", "con-2.txt"),
-            ("nul", "nul-2"),
-            ("aux.md", "aux-2.md"),
-            ("com1.txt", "com1-2.txt"),
+        for (input, first, second) in [
+            ("con.txt", "file-con.txt", "file-con-2.txt"),
+            ("nul", "file-nul", "file-nul-2"),
+            ("aux.md", "file-aux.md", "file-aux-2.md"),
+            ("com1.txt", "file-com1.txt", "file-com1-2.txt"),
         ] {
             let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
-            assert_eq!(leaf, OsStr::new(expected));
+            assert_eq!(leaf, OsStr::new(first));
+            let (next, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(next, OsStr::new(second));
         }
     }
 }
