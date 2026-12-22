@@ -825,7 +825,15 @@ fleet project rm app
   A missing pointer target counts as absent. A seed can still supply the mirror.
   A pointer file read error always fails the path check. Fleet ignores a
   `commondir` parse error only outside a `.git` entry in a candidate directory
-  without a Git-like `HEAD`.
+  without a Git-like `HEAD`. On Windows, local project paths, `--seed-from`
+  paths, and local `file://` URLs (`file:///X:/...` or `file://localhost/X:/...`,
+  without percent encoding) require non-removable local drives (`DRIVE_FIXED` or
+  `DRIVE_RAMDISK`) before and after canonicalization, and remote URLs refuse
+  plain drive, UNC, device, and `file:` (without `//`) paths. Before
+  canonicalization on Windows, Fleet walks components without following reparse
+  points and accepts only symlink and mount-point targets that stay on
+  non-removable local drives; UNC, device, volume-GUID, removable, remote, and
+  unknown name-surrogate reparse targets are refused.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it
@@ -850,7 +858,7 @@ fleet project rm app
   old source. Worktree branches, sessions and settings stay; the old local path stays
   as `local_repo` for scanning/attaching. All owned worktrees immediately use the URL
   for `git push` and `gh`; attached checkouts keep their own git configuration.
-  Repeating the URL is a no-op. SSH aliases (`host:repo.git`) and `git@host:repo.git`
+  Repeating the URL validates the source before returning. SSH aliases (`host:repo.git`) and `git@host:repo.git`
   work. Credentials, query parameters and fragments are refused in URLs; use git's
   credential helper or an SSH agent (SSH usernames are allowed).
   Remote-helper `transport::address` wrappers are refused; use the direct URL.

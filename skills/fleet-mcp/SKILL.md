@@ -306,12 +306,21 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
-  A remote `url` can also be a plain absolute path or `host:repo`. Fleet refuses
-  plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms (`~/repo`,
-  `~user/repo`). Every existing local or `file://` candidate must stay outside
-  Fleet's home and run directories, even if Git would not use it. This includes
-  `.git` entries and Git and common directories. A missing pointer target
-  counts as absent. A stored seed can still supply the mirror on retry.
+  On Linux and macOS, a remote `url` can also be a plain absolute path or
+  `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
+  local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows
+  refuses plain drive, UNC, device, and `file:` (without `//`) values in `url`.
+  Fleet refuses plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms
+  (`~/repo`, `~user/repo`). Every existing local or `file://` candidate must
+  stay outside Fleet's home and run directories, even if Git would not use it.
+  This includes `.git` entries and Git and common directories. On Windows, local
+  paths, seeds, and local `file://` targets require non-removable local drives
+  (`DRIVE_FIXED` or `DRIVE_RAMDISK`) before and after canonicalization; Fleet
+  walks components without following reparse points before canonicalizing and
+  accepts only symlink and mount-point targets that stay on non-removable local
+  drives (UNC, device, volume-GUID, removable, remote, and unknown
+  name-surrogate targets are refused). A missing pointer target counts as
+  absent. A stored seed can still supply the mirror on retry.
   A pointer file read error always fails the path check. Fleet ignores a
   `commondir` parse error only outside a `.git` entry in a candidate directory
   without a Git-like `HEAD`. If Fleet refuses a new seed, the add or import

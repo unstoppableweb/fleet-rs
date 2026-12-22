@@ -2916,7 +2916,7 @@ pub(crate) fn test_sd_snapshot(file: &File) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
 
@@ -6179,5 +6179,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sd_snapshot(&moved_h), nc_before);
+    }
+
+    pub(crate) fn create_raw_ntfs_junction(
+        junction: &Path,
+        sub: &str,
+        print: &str,
+    ) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        std::fs::create_dir(junction)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut rb = Vec::with_capacity(8 + usize::from(dlen));
+        rb.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            rb.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            rb.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw = encode_wide_nul(junction.as_os_str()).unwrap();
+        let (mut ret, rl, z) = (0u32, u32::try_from(rb.len()).unwrap(), null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16 (`BACKUP_SEMANTICS | OPEN_REPARSE_POINT`) and
+        // `rb` holds a valid `REPARSE_DATA_BUFFER` for `FSCTL_SET_REPARSE_POINT`.
+        unsafe {
+            let r = wfs::CreateFileW(
+                jw.as_ptr(),
+                wfs::FILE_WRITE_ATTRIBUTES,
+                SHARE_ALL,
+                null_mut(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            if r == wf::INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let h = File::from_raw_handle(r.cast());
+            let ok = DeviceIoControl(
+                h.as_raw_handle().cast(),
+                0x0009_00A4,
+                rb.as_ptr().cast(),
+                rl,
+                z,
+                0,
+                &raw mut ret,
+                null_mut(),
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }
