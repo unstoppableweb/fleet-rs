@@ -126,6 +126,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `--fresh-history`. Only the local person can run
   `fleet session fork <ses> --fresh-history`: it starts a new native
   conversation and copies no history. It does not bypass other blockers.
+  `fleet session fork <ses>` inherits the source's current `labels` map and
+  omits the source's `session_labels` items from the copied transcript.
 - Harnesses: `claude`, `codex`, `acp` (with `--agent <id>`; `--agent antigravity` is the
   Antigravity CLI, `agy acp`. The daemon registers the preset by default without selecting it.
   The old `default_agent = "antigravity"` key cannot select the

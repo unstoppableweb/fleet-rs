@@ -282,9 +282,12 @@ daemon restart without a persisted counter or deleted-child records.
   The map has at most four keys and 512 value bytes.
   Create stores a nonempty map with one timed `session_labels` item in the same
   transaction. The daemon publishes the item and the session row. Empty creates
-  and retries of the same request do not add a label item. A client requires
-  `session.labels` to send a nonempty map. A client without this feature reads
-  each label item as a system message with the same ID and position.
+  and retries of the same request do not add a label item. A history-copying
+  fork inherits the source's current `labels` map on its session row. The
+  fork omits every source `session_labels` item and creates no item for the
+  inherited map. A client requires `session.labels` to send a nonempty map.
+  A client without this feature reads each label item as a system message with
+  the same ID and position.
   `last_active_at` moves with every state change and, during a running turn,
   with anything the harness reports (items, deltas, usage, notices), stamped
   at most once a second in memory only (no store write or row event; the
@@ -671,9 +674,13 @@ daemon restart without a persisted counter or deleted-child records.
     never the source's. After the native fork opens and before it is
     registered, fleet copies the source's ended turns (through the captured
     point on Claude and ACP), their items and input records, and the persisted
-    turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The source is checked after
-    admission and again after route validation. The fork takes its last turn
-    from the source after validation.
+    turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The copy
+    excludes the source creation item and all `session_labels` items. A read
+    under the source history hold finds the label item IDs among the items
+    eligible for the copy. The writer skips those IDs without decoding item
+    payloads. The source is checked after admission and again after route
+    validation. The fork takes its last turn and `labels` map from the source
+    after validation.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.

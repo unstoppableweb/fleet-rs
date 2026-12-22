@@ -1064,6 +1064,152 @@ async fn session_paging_clamps_limit() {
 }
 
 #[tokio::test]
+async fn fork_copy_skips_prepared_label_ids_and_ignores_payloads_past_the_boundary() {
+    use fleet_core::event::ItemBody;
+    use rusqlite::params;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let (from, to) = (SessionId::new(), SessionId::new());
+    let turn = TurnRecord {
+        session: from,
+        turn: TurnId::new(),
+        started_at: Timestamp(1),
+        ended_at: Some(Timestamp(2)),
+        outcome: Some(TurnOutcome::Completed),
+        token_usage: None,
+        native_end: None,
+    };
+    let mut message = message_item("keep the conversation");
+    message.turn = Some(turn.turn);
+    let mut label = message_item("");
+    label.body = ItemBody::SessionLabels {
+        at: Timestamp(3),
+        labels: serde_json::from_value(serde_json::json!({"phase": "build"})).unwrap(),
+    };
+    let later = TurnRecord {
+        turn: TurnId::new(),
+        ..turn.clone()
+    };
+    let mut outside = message_item("outside the captured turn");
+    outside.turn = Some(later.turn);
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::UpsertTurn(turn.clone()),
+            WriteCmd::UpsertItem {
+                session: from,
+                item: message.clone(),
+            },
+            WriteCmd::UpsertItem {
+                session: from,
+                item: label.clone(),
+            },
+            WriteCmd::UpsertTurn(later),
+            WriteCmd::UpsertItem {
+                session: from,
+                item: outside.clone(),
+            },
+        ]))
+        .await
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(db_path(&dir)).unwrap();
+    let poison = |item: &Item| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE items SET data = X'02' WHERE session_id = ?1 AND item_id = ?2",
+                params![from.as_bytes(), item.id.as_bytes()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    poison(&outside);
+    let copy = store
+        .prepare_transcript_copy(from, to, Some(turn.turn), None)
+        .await
+        .unwrap();
+    // The writer skips the label by ID and copies the message as opaque bytes.
+    poison(&label);
+    poison(&message);
+    let outcome = store.write(copy).await.unwrap();
+
+    assert_eq!(outcome.rows, 2, "one ended turn and one opaque item");
+    let copied: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM items WHERE session_id = ?1 AND item_id = ?2",
+            params![to.as_bytes(), message.id.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copied, [0x02]);
+}
+
+#[tokio::test]
+async fn fork_copy_preserves_oversized_messages_and_omits_labels() {
+    use fleet_core::event::{ContentBlock, ItemBody, Role};
+    use fleet_store::codec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let mut source = session();
+    source.labels = serde_json::from_value(serde_json::json!({"phase": "build"})).unwrap();
+    let from = source.id;
+    let to = SessionId::new();
+    let turn = TurnId::new();
+    let message = Item {
+        turn: Some(turn),
+        body: ItemBody::Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "x".repeat(64 << 20),
+            }],
+        },
+        ..message_item("")
+    };
+    let message_id = message.id;
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::create_session(source),
+            WriteCmd::UpsertTurn(TurnRecord {
+                session: from,
+                turn,
+                started_at: Timestamp(1),
+                ended_at: Some(Timestamp(2)),
+                outcome: Some(TurnOutcome::Completed),
+                token_usage: None,
+                native_end: None,
+            }),
+            WriteCmd::UpsertItem {
+                session: from,
+                item: message,
+            },
+        ]))
+        .await
+        .unwrap();
+
+    let raw_message = |session: SessionId| {
+        store.read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT data FROM items WHERE session_id = ?1 AND item_id = ?2",
+                [session.as_bytes(), message_id.as_bytes()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?)
+        })
+    };
+    let original = raw_message(from).await.unwrap();
+    assert_eq!(original[0], codec::TAG_ZSTD);
+    assert!(codec::decoded_len(&original).unwrap() > (64 << 20));
+
+    let copy = store
+        .prepare_transcript_copy(from, to, Some(turn), None)
+        .await
+        .unwrap();
+    assert_eq!(store.write(copy).await.unwrap().rows, 2, "turn and message");
+    assert_eq!(raw_message(to).await.unwrap(), original);
+}
+
+#[tokio::test]
 async fn copy_transcript_gives_the_target_the_source_history_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
@@ -1138,14 +1284,11 @@ async fn copy_transcript_gives_the_target_the_source_history_in_order() {
         ]))
         .await
         .unwrap();
-    store
-        .write(WriteCmd::CopyTranscript {
-            from,
-            to,
-            through: Some(turn.turn),
-        })
+    let copy = store
+        .prepare_transcript_copy(from, to, Some(turn.turn), None)
         .await
         .unwrap();
+    store.write(copy).await.unwrap();
     // The target's next item numbers above the copied ones.
     let later = message_item("three");
     store
@@ -1186,14 +1329,11 @@ async fn copy_transcript_gives_the_target_the_source_history_in_order() {
         })
         .await
         .unwrap();
-    store
-        .write(WriteCmd::CopyTranscript {
-            from,
-            to: prefaced,
-            through: Some(turn.turn),
-        })
+    let copy = store
+        .prepare_transcript_copy(from, prefaced, Some(turn.turn), None)
         .await
         .unwrap();
+    store.write(copy).await.unwrap();
     let prefaced = store
         .read(move |c| items::page(c, prefaced, &Page::default()))
         .await
