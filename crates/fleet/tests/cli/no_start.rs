@@ -42,7 +42,6 @@ fn flag_refuses_to_start_daemon() {
     let id = fleet_core::SessionId::new().to_string();
     let out = fleet
         .cmd(&["session", "show", &id, "--no-start"])
-        .env_remove("FLEET_NO_START")
         .output()
         .unwrap();
     assert_no_daemon(&fleet);
@@ -84,11 +83,7 @@ fn json_error_and_default_autostart() {
         json!({"code": "daemon_not_running", "message": MESSAGE})
     );
 
-    let out = fleet
-        .cmd(&["--json", "session", "ls"])
-        .env_remove("FLEET_NO_START")
-        .output()
-        .unwrap();
+    let out = fleet.cmd(&["--json", "session", "ls"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(fleet.daemon_pid().is_some());
     assert_eq!(fleet.json(&["--no-start", "session", "ls"]), json!([]));

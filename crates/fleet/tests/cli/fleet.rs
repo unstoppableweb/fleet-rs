@@ -45,6 +45,7 @@ enum Daemon {
 fn without_session_env(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("FLEET_SESSION_CREDENTIAL")
         .env_remove("FLEET_SESSION_HOME")
+        .env_remove("FLEET_NO_START")
 }
 
 impl Fleet {

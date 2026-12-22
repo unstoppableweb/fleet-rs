@@ -542,7 +542,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
 - Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
-  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`);
+  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
+  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`;
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
   an active turn (`details.feature` says which; see "Conditional sends and steering").
@@ -554,6 +555,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   and stdout stays empty. Other failures keep their usual text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
+  With `--no-start` and no fleetd, `fleet run tool` and `fleet run mcp` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
   Request errors, including `Unauthorized`, use stderr even with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent

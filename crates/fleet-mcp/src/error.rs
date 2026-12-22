@@ -122,8 +122,8 @@ fn client_message(error: &ClientError) -> String {
             )
         }
         ClientError::Disconnected(_) => format!(
-            "{error}. The connection to fleetd was lost; call the tool again (it reconnects, \
-             and starts the daemon if needed). A mutation may have been applied: check state first or reuse the idempotency_key."
+            "{error}. The connection to fleetd was lost; call the tool again (it reconnects, and \
+             starts the daemon unless startup is disabled; then start fleetd first). A mutation may have been applied: check state first or reuse the idempotency_key."
         ),
         ClientError::Timeout { .. } => format!(
             "{error}. The operation may still complete on the daemon; check state before retrying."
