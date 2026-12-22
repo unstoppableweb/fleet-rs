@@ -676,7 +676,9 @@ impl Attachments {
             let read_failure = |error: std::io::Error| {
                 if let Some(reason) = filesystem_refusal(&error) {
                     reason
-                } else if error.kind() == io::ErrorKind::ResourceBusy {
+                } else if error.kind() == io::ErrorKind::ResourceBusy
+                    || (cfg!(windows) && error.raw_os_error() == Some(32))
+                {
                     ServiceError::conflict(error.to_string())
                 } else if error.kind() == io::ErrorKind::PermissionDenied {
                     ServiceError::invalid(
@@ -2327,18 +2329,66 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_reserved_device_names_advance_to_suffix() {
+    fn windows_reserved_device_names_use_prefix_and_advance_on_collision() {
         let base = tempfile::tempdir().unwrap();
         let dir = Directory::session(base.path(), SessionId::new()).unwrap();
-        for (input, expected) in [
-            ("con.txt", "con-2.txt"),
-            ("nul", "nul-2"),
-            ("aux.md", "aux-2.md"),
-            ("com1.txt", "com1-2.txt"),
+        for (input, first, second) in [
+            ("con.txt", "file-con.txt", "file-con-2.txt"),
+            ("nul", "file-nul", "file-nul-2"),
+            ("aux.md", "file-aux.md", "file-aux-2.md"),
+            ("com1.txt", "file-com1.txt", "file-com1-2.txt"),
         ] {
             let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
-            assert_eq!(leaf, OsStr::new(expected));
+            assert_eq!(leaf, OsStr::new(first));
+            let (next, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(next, OsStr::new(second));
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_resolve_local_maps_sharing_violation_to_conflict() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let staged = store
+            .stage_local(session, "note.txt".into(), b"hello".to_vec())
+            .await
+            .unwrap();
+        let _promoted = store
+            .resolve_local(
+                session,
+                TurnInput::text("a").with_attachments(vec![AttachmentRequest::new(&staged.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let stored_path = store.session_dir(session).join("note.txt");
+        let _reattached = store
+            .resolve_local(
+                session,
+                TurnInput::text("b").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let _del = fs::OpenOptions::new()
+            .access_mode(fleet_core::win_fs::DELETE)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .open(&stored_path)
+            .unwrap();
+        let err = store
+            .resolve_local(
+                session,
+                TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict, "{err:?}");
     }
 
     #[cfg(windows)]

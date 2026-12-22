@@ -849,7 +849,7 @@ impl Inner {
         };
         match trashed {
             Ok(Some(entry)) => {
-                self.reaper.enqueue(entry);
+                self.reaper.enqueue(entry).await;
             }
             Ok(None) => {}
             Err(GitError::InvalidInput(_)) => {
@@ -859,7 +859,7 @@ impl Inner {
                 // blocked forever).
                 match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
                     Ok(Some(entry)) => {
-                        self.reaper.enqueue(entry);
+                        self.reaper.enqueue(entry).await;
                     }
                     Ok(None) => {}
                     Err(e) => {

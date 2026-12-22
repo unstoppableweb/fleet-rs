@@ -330,7 +330,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Every command starts the daemon if it is not running, except
-  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when down) and `fleet daemon stop`.
+  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
   `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
@@ -356,10 +356,12 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   the PID (exit `0`) when a supported lock holder has a verified
   `run/starting.json` marker; without a verified marker it reports not running
   (exit `3`) when discovery is missing and exits `1` when discovery is
-  outdated. Malformed `run/daemon.json` exits `1` with a protocol error even
-  when a matching startup marker exists, and an unsupported lock format,
-  unmatched discovery identity, or fallback lock/marker probe timeout or
-  sharing conflict also exits `1`.
+  outdated. When `run/daemon.json` is left behind with no live daemon or
+  verified startup marker, `fleet daemon status` exits `1` rather than `3`.
+  Malformed `run/daemon.json` exits `1` with a protocol error even when a
+  matching startup marker exists, and an unsupported lock format, unmatched
+  discovery identity, or fallback lock/marker probe timeout or sharing conflict
+  also exits `1`.
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
   initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
@@ -516,7 +518,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
 - Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
-  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon;
+  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
   an active turn (`details.feature` says which; see "Conditional sends and steering").
@@ -552,7 +554,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 | Goal | Command |
 |---|---|
-| Is the daemon up? | `fleet daemon status` (exit 3 when down), `fleet status` |
+| Is the daemon up? | `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows with leftover `run/daemon.json` and no live daemon or verified startup marker), `fleet status` |
 | Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` (on Windows with an unsupported lock format, stop it with its matching `fleet` binary or end the `fleetd` process before starting the new version) |
 | GitHub PR polling status | `fleet status` (daemon-wide auth, tracked branches and quota; without a token, run `gh auth login`) |
 | Agent limits (depth, concurrency, ...) | `fleet daemon limits`; `fleet daemon limits set --max-tree-concurrency 32` |
@@ -2045,7 +2047,9 @@ for the scopes the server advertises.
 Run `fleet mcp-server login` only when the person asked for it (see Ground rules).
 For an OAuth server, `fleet mcp-server login <name>` prints the authorization
 URL, opens it with the system browser, and waits for either the loopback
-callback or a callback URL pasted on stdin. Use `--no-browser` for a headless
+callback or a callback URL pasted on stdin. On Windows, Fleet tries to open
+the authorization URL in the system browser and prints the URL if that fails.
+Use `--no-browser` for a headless
 flow: open the printed URL elsewhere, then paste the callback URL and press
 Enter. `--json` prints a JSON line with the authorization URL before waiting,
 then a tagged JSON result line. An invalid pasted callback (`InvalidRequest`)
@@ -2174,7 +2178,9 @@ that signed-out reason.
 
 Use `fleet canopy login --no-browser` on a headless host. Open the printed
 authorization URL on another device, approve the Fleet app, then paste the
-callback URL into the waiting CLI and press Enter. Ctrl-C cancels the attempt,
+callback URL into the waiting CLI and press Enter. On Windows, `fleet canopy
+login` tries to open the authorization URL in the system browser and prints
+the URL if that fails. Ctrl-C cancels the attempt,
 even while a pasted callback is being exchanged. Ctrl-C then reports what fleetd
 settled on: `cancelled`, or `signed_in` (with any cleanup) if the sign-in had
 already committed.
@@ -2273,6 +2279,9 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
 
 - `fleet serve mcp` serves fleet's tools over stdio. The host starts it.
   `fleet serve mcp --http` serves loopback HTTP and prints the URL and bearer-token file path.
+  With `--token-file`, Unix writes the file with mode `0600` and replaces an existing file on
+  startup; Windows restricts the file to the current user and refuses to replace an existing
+  file on startup (remove any leftover file before restarting with the same path).
   Run `fleet serve mcp --help` for registration examples. See the `fleet-mcp` skill for tool details.
 - `fleet bench sessions`, `fleet bench subscribers`, `fleet bench delegation`,
   `fleet bench worktrees`, `fleet bench idle` and `fleet bench procs` are maintainer

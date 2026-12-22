@@ -2038,7 +2038,10 @@ async fn windows_startup_lock_waiting_unsupported_format_diagnostic_and_pipe_rot
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
     assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
     write_test_file(&dm3.paths.discovery, b"{bad");
-    assert!(is_unsup(&dm3.connector().connect().await.unwrap_err()));
+    assert!(matches!(
+        dm3.connector().connect().await.unwrap_err(),
+        ClientError::Protocol(_)
+    ));
     std::fs::remove_file(&dm3.paths.discovery).unwrap();
     let (cn3, sp3, mut ch3, mut bd3) = (
         dm3.connector(),
@@ -2297,5 +2300,526 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
             )
             .await
             .unwrap()
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_lock_payload_error_33_and_permission_denied_keep_error_contract() {
+    use crate::paths::read_live_lock_holder_with_reader as read_r;
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dm = FakeDaemon::start_private();
+    let lp = dm.paths.run_dir.join("fleetd.lock");
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        dm.pipe.0.to_string_lossy().into_owned(),
+        dm.instance_id.as_bytes(),
+    );
+
+    // Payload read returning OS error 33 propagates as error 33, not Unbound.
+    let err33 = read_r(
+        &lp,
+        &|| true,
+        |_, _| Err(Error::from_raw_os_error(33)),
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(err33.raw_os_error(), Some(33));
+
+    // Lock-holder probe normalizes payload OS error 33 to Timeout.
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    let normalized = dm
+        .paths
+        .read_live_lock_holder_until_with(dl, |p, a| {
+            read_r(p, a, |_, _| Err(Error::from_raw_os_error(33)), || {})
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            normalized,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "{normalized:?}"
+    );
+
+    // Fallback lock probe keeps Timeout for payload error 33 and never returns NotRunning.
+    let fb33 = crate::client::check_unsupported_lock_or_with(
+        &dm.paths,
+        dl,
+        ClientError::NotRunning(dm.paths.socket.clone()),
+        |p, a| read_r(p, a, |_, _| Err(Error::from_raw_os_error(33)), || {}),
+    )
+    .await;
+    assert!(
+        matches!(
+            fb33,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "{fb33:?}"
+    );
+
+    // Non-private lock file PermissionDenied propagates from fallback probe instead of NotRunning.
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_paths = Paths::new(tmp.path());
+    std::fs::create_dir_all(&bad_paths.run_dir).unwrap();
+    std::fs::write(bad_paths.run_dir.join("fleetd.lock"), b"").unwrap();
+    let perm_err = crate::client::check_unsupported_lock_or(
+        &bad_paths,
+        dl,
+        ClientError::NotRunning(bad_paths.socket.clone()),
+    )
+    .await;
+    assert!(
+        matches!(
+            perm_err,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{perm_err:?}"
+    );
+    let conn = crate::Connector::new(bad_paths.clone(), ConnectOptions::default());
+    let conn_perm = conn.connect().await.unwrap_err();
+    assert!(
+        matches!(
+            conn_perm,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{conn_perm:?}"
+    );
+
+    // Pipe-mismatch lock re-probe normalizes contention (32, 33, WouldBlock) to Timeout
+    // and keeps PermissionDenied intact.
+    let lock_share = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(bad_paths.run_dir.join("fleetd.lock"))
+        .unwrap();
+    let pm_share = crate::client::pipe_mismatch_error(
+        &bad_paths,
+        tokio::time::Instant::now() + Duration::from_millis(80),
+        &holder,
+        "mismatch",
+        false,
+    )
+    .await;
+    drop(lock_share);
+    assert!(
+        matches!(
+            pm_share,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "{pm_share:?}"
+    );
+
+    for err_kind in [
+        Error::from_raw_os_error(33),
+        Error::from(ErrorKind::WouldBlock),
+    ] {
+        let raw = err_kind.raw_os_error();
+        let kind = err_kind.kind();
+        let pm = crate::client::pipe_mismatch_error_with(
+            &dm.paths,
+            dl,
+            &holder,
+            "mismatch",
+            false,
+            move |_, _| Err(raw.map_or_else(|| Error::from(kind), Error::from_raw_os_error)),
+        )
+        .await;
+        assert!(
+            matches!(
+                pm,
+                ClientError::Timeout {
+                    method: "connect",
+                    ..
+                }
+            ),
+            "{pm:?}"
+        );
+    }
+
+    let pm_perm = crate::client::pipe_mismatch_error_with(
+        &dm.paths,
+        dl,
+        &holder,
+        "mismatch",
+        false,
+        |_, _| Err(Error::from(ErrorKind::PermissionDenied)),
+    )
+    .await;
+    assert!(
+        matches!(
+            pm_perm,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{pm_perm:?}"
+    );
+
+    // Non-private starting.json propagates PermissionDenied instead of Ok(false).
+    let marker = dm.paths.run_dir.join("starting.json");
+    std::fs::write(&marker, format!(r#"{{"pid":{pid},"state":"starting"}}"#)).unwrap();
+    let marker_perm = dm
+        .paths
+        .starting_marker_matches_holder_until(&holder, dl)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            marker_perm,
+            ClientError::Io { ref source, .. } if source.kind() == ErrorKind::PermissionDenied
+        ),
+        "{marker_perm:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_async_starting_marker_enforces_4kib_read_bound() {
+    use crate::paths::{
+        MAX_STARTING_MARKER_BYTES, read_bounded_limit, read_starting_marker_bytes_checked,
+    };
+    use std::io::ErrorKind;
+
+    struct CountRd {
+        reads: usize,
+        bytes_read: usize,
+        remaining: usize,
+    }
+    impl std::io::Read for CountRd {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            self.reads += 1;
+            self.bytes_read += n;
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    // Stream growing past 4 KiB stops at 4097 bytes (4 KiB + 1) in a single read.
+    let mut rd = CountRd {
+        reads: 0,
+        bytes_read: 0,
+        remaining: 65_537,
+    };
+    let err = read_bounded_limit(16, MAX_STARTING_MARKER_BYTES, &mut rd, &|| true).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(rd.reads, 1);
+    assert_eq!(rd.bytes_read, 4097);
+
+    // Declared length > 4 KiB rejects before issuing any read.
+    let mut rd0 = CountRd {
+        reads: 0,
+        bytes_read: 0,
+        remaining: 5_000,
+    };
+    let err0 = read_bounded_limit(4097, MAX_STARTING_MARKER_BYTES, &mut rd0, &|| true).unwrap_err();
+    assert_eq!(err0.kind(), ErrorKind::InvalidData);
+    assert_eq!(rd0.reads, 0);
+
+    // Real 5 KiB private marker is rejected at read time (not after 64 KiB read).
+    let dm = FakeDaemon::start_private();
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        dm.pipe.0.to_string_lossy().into_owned(),
+        dm.instance_id.as_bytes(),
+    );
+    let marker = dm.paths.run_dir.join("starting.json");
+    let mut oversized = format!(r#"{{"pid":{pid},"state":"starting"}}"#).into_bytes();
+    oversized.resize(5 * 1024, b' ');
+    write_test_file(&marker, &oversized);
+    assert_eq!(
+        read_starting_marker_bytes_checked(&marker, &|| true)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    assert!(
+        !dm.paths
+            .starting_marker_matches_holder_until(&holder, dl)
+            .await
+            .unwrap()
+    );
+    assert_eq!(dm.paths.starting_pid_until(dl).await.unwrap(), None);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_status_probe_rechecks_discovery_after_unlocked_lock() {
+    use crate::paths::read_live_lock_holder_checked;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+    let discovery = crate::Discovery {
+        pid: std::process::id(),
+        started_at: fleet_core::Timestamp::now(),
+        version: "0.1.0".into(),
+        protocol: fleet_protocol::ProtocolRange::CURRENT,
+        socket: std::path::PathBuf::from(format!(
+            r"\\.\pipe\fleetd-{:016x}",
+            std::process::id() ^ 0x4242
+        )),
+        mcp_http: None,
+    };
+    let disc_bytes = serde_json::to_vec(&discovery).unwrap();
+    write_test_file(&paths.discovery, &disc_bytes);
+    let conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+
+    // Clean shutdown removes discovery before releasing the lock.
+    let removed = Arc::new(AtomicBool::new(false));
+    let disc_path = paths.discovery.clone();
+    let removed_in_lock = Arc::clone(&removed);
+    let (client, has_discovery) = conn
+        .probe_status_until_with_lock(dl, move |p, a| {
+            if !removed_in_lock.swap(true, Ordering::AcqRel) {
+                std::fs::remove_file(&disc_path).unwrap();
+            }
+            read_live_lock_holder_checked(p, a)
+        })
+        .await
+        .unwrap();
+    assert!(removed.load(Ordering::Acquire));
+    assert!(client.is_none());
+    assert!(!has_discovery);
+
+    // Discovery still present after an unlocked lock probe stays classified as leftover.
+    write_test_file(&paths.discovery, &disc_bytes);
+    let (leftover_client, leftover_has_discovery) = conn
+        .probe_status_until_with_lock(dl, read_live_lock_holder_checked)
+        .await
+        .unwrap();
+    assert!(leftover_client.is_none());
+    assert!(leftover_has_discovery);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_starting_pid_until_rejects_verification_past_deadline() {
+    use crate::paths::LiveLockHolder;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let pid = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let holder = fleet_core::win_ipc_acl::LockHolder::new(
+        pid,
+        ct,
+        format!(r"\\.\pipe\fleetd-{pid:016x}"),
+        &[7u8; 32],
+    );
+    let marker_bytes = format!(r#"{{"pid":{pid},"state":"starting"}}"#).into_bytes();
+
+    // Verification that completes past the shared deadline returns Timeout, not Ok(Some(pid)).
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let marker_slow = marker_bytes.clone();
+    let holder_slow = holder.clone();
+    let dl = tokio::time::Instant::now() + Duration::from_millis(40);
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout_at(
+        dl,
+        paths.starting_pid_until_with(
+            dl,
+            move |_, _| Ok(marker_slow.clone()),
+            move |_, _| Ok(LiveLockHolder::Bound(holder_slow.clone())),
+            move |_| {
+                let _ = entered_tx.send(());
+                let rx = release_rx.lock().unwrap();
+                let _ = rx.recv_timeout(Duration::from_millis(200));
+                let _ = done_tx.send(());
+                true
+            },
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+    let _ = done_rx.recv_timeout(Duration::from_secs(1));
+    assert!(entered_rx.try_recv().is_ok());
+    assert!(
+        elapsed < Duration::from_millis(160),
+        "slow verification overran deadline: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            res,
+            Err(_)
+                | Ok(Err(ClientError::Timeout {
+                    method: "connect",
+                    ..
+                }))
+        ),
+        "late verification must time out: {res:?}"
+    );
+
+    // Verification that finishes within the deadline returns Ok(Some(pid)).
+    let marker_ok = marker_bytes.clone();
+    let holder_ok = holder.clone();
+    let ok_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    assert_eq!(
+        paths
+            .starting_pid_until_with(
+                ok_dl,
+                move |_, _| Ok(marker_ok.clone()),
+                move |_, _| Ok(LiveLockHolder::Bound(holder_ok.clone())),
+                |_| true,
+            )
+            .await
+            .unwrap(),
+        Some(pid)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
+    use crate::paths::{LiveLockHolder, read_live_lock_holder_checked};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Replacement daemon publishes a distinct discovery record between an unlocked lock
+    // observation and the discovery reread; probe retries within the same deadline and connects.
+    let dm = Arc::new(FakeDaemon::start_private());
+    let replacement_bytes = std::fs::read(&dm.paths.discovery).unwrap();
+    let initial_pid = u32::from(std::process::id() == 1) + 1;
+    write_discovery_atomic(
+        &dm.paths.discovery,
+        initial_pid,
+        PathBuf::from(r"\\.\pipe\fleetd-000000000000beef"),
+    );
+    let conn = dm.connector();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_lock = Arc::clone(&calls);
+    let disc_path = dm.paths.discovery.clone();
+    let dm_srv = Arc::clone(&dm);
+    let srv = tokio::spawn(async move { dm_srv.accept().await });
+    let (connected, has_discovery) = conn
+        .probe_status_until_with_lock(dl, move |p, a| {
+            if calls_in_lock.fetch_add(1, Ordering::AcqRel) == 0 {
+                write_test_file(&disc_path, &replacement_bytes);
+                return Ok(LiveLockHolder::Unlocked);
+            }
+            read_live_lock_holder_checked(p, a)
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert!(has_discovery);
+    assert_eq!(connected.unwrap().daemon().pid, std::process::id());
+    let _server = srv.await.unwrap();
+
+    // An identical discovery record on reread classifies as leftover without retrying.
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+    write_discovery_atomic(
+        &paths.discovery,
+        initial_pid,
+        PathBuf::from(r"\\.\pipe\fleetd-000000000000cafe"),
+    );
+    let tmp_conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let same_calls = Arc::new(AtomicUsize::new(0));
+    let same_calls_in_lock = Arc::clone(&same_calls);
+    let (same_client, same_has_discovery) = tmp_conn
+        .probe_status_until_with_lock(dl, move |_, _| {
+            same_calls_in_lock.fetch_add(1, Ordering::AcqRel);
+            Ok(LiveLockHolder::Unlocked)
+        })
+        .await
+        .unwrap();
+    assert_eq!(same_calls.load(Ordering::Acquire), 1);
+    assert!(same_client.is_none());
+    assert!(same_has_discovery);
+
+    // An already-expired deadline stops before probing.
+    let expired_calls = Arc::new(AtomicUsize::new(0));
+    let expired_calls_in_lock = Arc::clone(&expired_calls);
+    let expired_res = tmp_conn
+        .probe_status_until_with_lock(tokio::time::Instant::now(), move |_, _| {
+            expired_calls_in_lock.fetch_add(1, Ordering::AcqRel);
+            Ok(LiveLockHolder::Unlocked)
+        })
+        .await;
+    assert_eq!(expired_calls.load(Ordering::Acquire), 0);
+    assert!(
+        matches!(
+            expired_res,
+            Err(ClientError::Timeout {
+                method: "connect",
+                ..
+            })
+        ),
+        "expected Timeout on expired deadline, got {expired_res:?}"
+    );
+
+    // Repeating discovery changes stop when the shared deadline expires.
+    let churn_calls = Arc::new(AtomicUsize::new(0));
+    let churn_calls_in_lock = Arc::clone(&churn_calls);
+    let churn_stopped = Arc::new(std::sync::Mutex::new(false));
+    let churn_stopped_in_lock = Arc::clone(&churn_stopped);
+    let churn_disc = paths.discovery.clone();
+    let short_dl = tokio::time::Instant::now() + Duration::from_millis(50);
+    let started = tokio::time::Instant::now();
+    let churn_res = tmp_conn
+        .probe_status_until_with_lock(short_dl, move |_, active| {
+            let stopped = churn_stopped_in_lock.lock().unwrap();
+            if *stopped || !active() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            let n = churn_calls_in_lock.fetch_add(1, Ordering::AcqRel);
+            let next_pid = u32::try_from(10_000 + n).unwrap();
+            write_discovery_atomic(
+                &churn_disc,
+                next_pid,
+                PathBuf::from(format!(r"\\.\pipe\fleetd-{next_pid:016x}")),
+            );
+            Ok(LiveLockHolder::Unlocked)
+        })
+        .await;
+    let elapsed = started.elapsed();
+    *churn_stopped.lock().unwrap() = true;
+    assert!(churn_calls.load(Ordering::Acquire) >= 1);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "discovery replacement retry exceeded deadline: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            churn_res,
+            Ok((None, true))
+                | Err(ClientError::Timeout {
+                    method: "connect",
+                    ..
+                })
+        ),
+        "expected deadline stop or leftover classification, got {churn_res:?}"
     );
 }
