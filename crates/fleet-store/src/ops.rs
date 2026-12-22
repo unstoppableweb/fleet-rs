@@ -28,6 +28,7 @@ use crate::acp_lifecycle::{
 };
 use crate::broker_delivery::DeliveryTransaction;
 use crate::error::{Result, StoreError};
+use crate::forks::CommitFence;
 use crate::types::{Operation, SelectionScope, SessionStateTag, TurnRecord, worktree_state_tag};
 
 /// The scope of a failed write. A later failure can only widen it.
@@ -1894,7 +1895,9 @@ pub(crate) fn prepare_transcript_copy(
     from: SessionId,
     to: SessionId,
     through: Option<TurnId>,
+    fence: Option<&CommitFence>,
 ) -> Result<WriteCmd> {
+    check_transcript_copy_abort(fence)?;
     let from = *from.as_bytes();
     let through = through.map(|turn| *turn.as_bytes());
     let snapshot = conn.unchecked_transaction()?;
@@ -1902,7 +1905,8 @@ pub(crate) fn prepare_transcript_copy(
         .as_ref()
         .map(|through| transcript_copy_boundary(&snapshot, &from, through))
         .transpose()?;
-    let label_ids = transcript_copy_label_ids(&snapshot, &from, boundary)?;
+    let label_ids = transcript_copy_label_ids(&snapshot, &from, boundary, fence)?;
+    check_transcript_copy_abort(fence)?;
     snapshot.commit()?;
     Ok(WriteCmd::CopyTranscript(TranscriptCopy {
         from,
@@ -1936,17 +1940,21 @@ fn transcript_copy_label_ids(
     conn: &Connection,
     from: &IdBytes,
     boundary: Option<i64>,
+    fence: Option<&CommitFence>,
 ) -> Result<Vec<String>> {
-    // Plain MessagePack includes the variant name. Compressed rows need
-    // decoding, as do plain matches where a message may contain the name.
+    // Yield each source row so the abort check also runs between rows with
+    // no candidate payload. The outer CASE keeps payload reads in scope.
+    // Plain MessagePack includes the variant name. Compressed rows and
+    // plain matches need decoding to confirm the kind.
     let mut stmt = conn.prepare_cached(
-        "SELECT hex(item_id), data FROM items WHERE session_id = ?1 AND item_id != ?1 \
-         AND (turn_id IS NULL \
-             OR (?2 IS NULL AND turn_id NOT IN \
-                 (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NULL)) \
-             OR (?2 IS NOT NULL AND turn_id IN \
-                 (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NOT NULL AND transcript_seq <= ?2))) \
-         AND (substr(data, 1, 1) = ?3 OR instr(data, ?4) > 0)",
+        "SELECT i.item_id, CASE WHEN i.item_id != ?1 AND (i.turn_id IS NULL \
+             OR (?2 IS NULL AND NOT EXISTS (SELECT 1 FROM turns t \
+                 WHERE t.session_id = ?1 AND t.turn_id = i.turn_id AND t.ended_at IS NULL)) \
+             OR (?2 IS NOT NULL AND EXISTS (SELECT 1 FROM turns t \
+                 WHERE t.session_id = ?1 AND t.turn_id = i.turn_id \
+                 AND t.ended_at IS NOT NULL AND t.transcript_seq <= ?2))) \
+         THEN CASE WHEN substr(i.data, 1, 1) = ?3 OR instr(i.data, ?4) > 0 THEN i.data END END \
+         FROM items i WHERE i.session_id = ?1",
     )?;
     let mut rows = stmt.query(params![
         from,
@@ -1955,19 +1963,32 @@ fn transcript_copy_label_ids(
         &b"session_labels"[..]
     ])?;
     let mut ids = Vec::new();
-    while let Some(row) = rows.next()? {
-        let data = row
+    loop {
+        check_transcript_copy_abort(fence)?;
+        let Some(row) = rows.next()? else { break };
+        let Some(data) = row
             .get_ref(1)?
-            .as_blob()
-            .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+            .as_blob_or_null()
+            .map_err(|error| StoreError::Corrupt(error.to_string()))?
+        else {
+            continue;
+        };
+        check_transcript_copy_abort(fence)?;
         if matches!(
             crate::codec::decode_item(data)?.body,
             fleet_core::event::ItemBody::SessionLabels { .. }
         ) {
-            ids.push(row.get(0)?);
+            ids.push(row.get::<_, Uuid>(0)?.simple().to_string());
         }
     }
     Ok(ids)
+}
+
+fn check_transcript_copy_abort(fence: Option<&CommitFence>) -> Result<()> {
+    if fence.is_some_and(CommitFence::aborted) {
+        return Err(StoreError::Refused("fork copy was cancelled".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn delete_session_rows(

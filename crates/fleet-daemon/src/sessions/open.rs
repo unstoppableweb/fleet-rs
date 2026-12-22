@@ -1109,8 +1109,14 @@ async fn open_session_inner(
             let through = fork.boundary.as_ref().map(|(turn, _)| *turn);
             let transcript = env
                 .store()
-                .prepare_transcript_copy(attempt.source, session.id, through)
-                .await?;
+                .prepare_transcript_copy(
+                    attempt.source,
+                    session.id,
+                    through,
+                    Some(Arc::clone(&attempt.fence)),
+                )
+                .await
+                .map_err(|error| super::fork::fork_store_error(attempt.source, error))?;
             let mut copy = Vec::with_capacity(5);
             if let Some((through, native_id)) = fork.boundary {
                 copy.push(WriteCmd::CheckForkSource {

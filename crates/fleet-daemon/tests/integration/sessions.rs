@@ -12712,6 +12712,7 @@ async fn model_guard_gate_fork_restart_discards_an_unpublished_copy_and_known_na
             source,
             child,
             Some(original.last_turn.as_ref().unwrap().turn),
+            None,
         )
         .await
         .unwrap();

@@ -892,7 +892,7 @@ async fn walk_merges_send_records_and_forks_copy_inherited_ones() {
         .unwrap();
     assert!(recorded(sid, later_echo).await);
     let copy = store
-        .prepare_transcript_copy(sid, fork.id, Some(ended))
+        .prepare_transcript_copy(sid, fork.id, Some(ended), None)
         .await
         .unwrap();
     store

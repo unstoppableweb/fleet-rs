@@ -361,18 +361,22 @@ impl Store {
     /// Reads the copy boundary and label item IDs before the writer is queued.
     /// `through` is inclusive. `None` includes the current ended turns.
     /// The caller must keep source history stable through the write or fence
-    /// the commit against concurrent changes to that history.
+    /// the commit against concurrent changes to that history. A provided
+    /// fence also stops the read when the fork aborts.
     ///
     /// # Errors
-    /// A read or decode failure, or an unavailable turn boundary.
+    /// A read or decode failure, an unavailable turn boundary, or cancellation.
     pub async fn prepare_transcript_copy(
         &self,
         from: SessionId,
         to: SessionId,
         through: Option<TurnId>,
+        fence: Option<Arc<CommitFence>>,
     ) -> Result<WriteCmd> {
-        self.read(move |conn| crate::ops::prepare_transcript_copy(conn, from, to, through))
-            .await
+        self.read(move |conn| {
+            crate::ops::prepare_transcript_copy(conn, from, to, through, fence.as_deref())
+        })
+        .await
     }
 
     /// Applies a private fork copy in isolation and claims its commit immediately

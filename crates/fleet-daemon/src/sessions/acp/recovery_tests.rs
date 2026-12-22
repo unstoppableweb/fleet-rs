@@ -200,7 +200,7 @@ async fn checked_fork(
                 target: target.clone(),
             },
             env.store()
-                .prepare_transcript_copy(source, child, None)
+                .prepare_transcript_copy(source, child, None, None)
                 .await
                 .unwrap(),
             WriteCmd::RecordAcpForkCommit {

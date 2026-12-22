@@ -88,7 +88,7 @@ async fn migration_keeps_old_turns_unknown_and_creates_a_backup() {
             .unwrap()
     );
     assert!(
-        matches!(store.prepare_transcript_copy(session, child, Some(latest)).await,
+        matches!(store.prepare_transcript_copy(session, child, Some(latest), None).await,
         Err(fleet_store::StoreError::Refused(reason)) if reason.contains("legacy turn"))
     );
     assert!(
@@ -98,7 +98,7 @@ async fn migration_keeps_old_turns_unknown_and_creates_a_backup() {
             .unwrap()
     );
     let copy = store
-        .prepare_transcript_copy(session, child, None)
+        .prepare_transcript_copy(session, child, None, None)
         .await
         .unwrap();
     store.write(copy).await.unwrap();
@@ -221,7 +221,7 @@ async fn replacement_restart_fork_paging_and_unknown_totals() {
     );
     let fork = child.id;
     let copy = store
-        .prepare_transcript_copy(id, fork, Some(row.turn))
+        .prepare_transcript_copy(id, fork, Some(row.turn), None)
         .await
         .unwrap();
     store.write(copy).await.unwrap();

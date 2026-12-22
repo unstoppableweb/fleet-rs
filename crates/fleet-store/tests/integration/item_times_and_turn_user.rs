@@ -417,7 +417,7 @@ async fn a_fork_copies_the_names_of_its_turns() {
         .await
         .unwrap();
     let copy = store
-        .prepare_transcript_copy(sid, child.id, None)
+        .prepare_transcript_copy(sid, child.id, None, None)
         .await
         .unwrap();
     store.write(copy).await.unwrap();

@@ -1126,7 +1126,7 @@ async fn fork_copy_skips_prepared_label_ids_and_ignores_payloads_past_the_bounda
     };
     poison(&outside);
     let copy = store
-        .prepare_transcript_copy(from, to, Some(turn.turn))
+        .prepare_transcript_copy(from, to, Some(turn.turn), None)
         .await
         .unwrap();
     // The writer skips the label by ID and copies the message as opaque bytes.
@@ -1221,7 +1221,7 @@ async fn copy_transcript_gives_the_target_the_source_history_in_order() {
         .await
         .unwrap();
     let copy = store
-        .prepare_transcript_copy(from, to, Some(turn.turn))
+        .prepare_transcript_copy(from, to, Some(turn.turn), None)
         .await
         .unwrap();
     store.write(copy).await.unwrap();
@@ -1266,7 +1266,7 @@ async fn copy_transcript_gives_the_target_the_source_history_in_order() {
         .await
         .unwrap();
     let copy = store
-        .prepare_transcript_copy(from, prefaced, Some(turn.turn))
+        .prepare_transcript_copy(from, prefaced, Some(turn.turn), None)
         .await
         .unwrap();
     store.write(copy).await.unwrap();

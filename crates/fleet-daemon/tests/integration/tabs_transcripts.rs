@@ -1647,6 +1647,51 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_reports_a_legacy_itemless_turn_as_conflict() {
+    let rig = rig().await;
+    let source = rig
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            request("fake:chunks=2,interval_ms=0", Some(rig.worktree), None),
+        )
+        .await
+        .unwrap();
+    let mut sub = subscribe(&rig.kernel);
+    let turn = rig
+        .send(source.id, "record a native fork point")
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let Some(Delivery::Event(entry)) = sub.next().await else {
+                panic!("expected the committed idle row");
+            };
+            if matches!(entry.body.as_ref(), EventBody::SessionUpserted(row)
+                if row.id == source.id && row.state == SessionState::Idle
+                    && row.last_turn.as_ref().is_some_and(|last| last.turn == turn))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    rig.kernel.sessions.park(source.id).await.unwrap();
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.execute(
+        "INSERT INTO turns (session_id, turn_id, started_at, ended_at) VALUES (?1, ?2, 1, 2)",
+        rusqlite::params![source.id.as_bytes(), TurnId::new().as_bytes()],
+    )
+    .unwrap();
+
+    let error = rig.fork(source.id).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+    assert!(error.message.contains("legacy turn"), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_inherits_labels_without_their_transcript_items() {
     let rig = rig().await;
     let mut req = request("fake:chunks=2,interval_ms=0", Some(rig.worktree), None);
