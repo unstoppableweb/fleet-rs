@@ -1077,6 +1077,98 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_probe_rejects_disallowed_gitdir_and_commondir_before_git() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let unc = r"\\192.0.2.1\share\repo\.git";
+
+        // Checkout with `.git` file pointing `gitdir:` to UNC.
+        let bad_gitdir = tmp.path().join("bad_gitdir");
+        std::fs::create_dir_all(&bad_gitdir).unwrap();
+        std::fs::write(bad_gitdir.join(".git"), format!("gitdir: {unc}\n")).unwrap();
+
+        // Checkout with `.git` file pointing to local admin dir whose `commondir` points to UNC.
+        let bad_common = tmp.path().join("bad_common");
+        let bad_admin = tmp.path().join("bad_admin");
+        std::fs::create_dir_all(&bad_common).unwrap();
+        std::fs::create_dir_all(&bad_admin).unwrap();
+        std::fs::write(bad_common.join(".git"), "gitdir: ../bad_admin\n").unwrap();
+        std::fs::write(bad_admin.join("commondir"), format!("{unc}\n")).unwrap();
+
+        // Checkout with `.git` file pointing `gitdir:` to a junction redirecting to UNC.
+        let junc_unc = tmp.path().join("junc_unc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &junc_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let bad_junc_gitdir = tmp.path().join("bad_junc_gitdir");
+        std::fs::create_dir_all(&bad_junc_gitdir).unwrap();
+        std::fs::write(bad_junc_gitdir.join(".git"), "gitdir: ../junc_unc\n").unwrap();
+
+        let v = view(&[]);
+        for path in [&bad_gitdir, &bad_common, &bad_junc_gitdir] {
+            let hit = Arc::new(AtomicBool::new(false));
+            let h = Arc::clone(&hit);
+            let unavailable = probe_windows_start(path, None, move |_| {
+                h.store(true, Ordering::Release);
+                attach::OriginRead::NoOrigin
+            })
+            .await
+            .unwrap_err();
+            assert!(unavailable.is_some() && !hit.load(Ordering::Acquire));
+            let res = Probe {
+                unavailable,
+                ..Probe::default()
+            };
+            let mut item = mcp_item("project:git", "git");
+            item.kind = fleet_core::import::ImportItemKind::Project;
+            item.intent = Intent::Project(ProjectIntent {
+                name: "git".to_owned(),
+                repo: Some(path.clone()),
+                managed_by_source: false,
+                remote_hint: None,
+                worktrees: Vec::new(),
+            });
+            let items = [item];
+            let judged = judge(&v, &items, &HashMap::from([(0, res)]));
+            assert_eq!(judged[0].state, ImportState::Unavailable);
+            assert!(matches!(judged[0].action, Action::None));
+        }
+
+        // Valid relative linked worktree (`gitdir` + `commondir`) passes probe precheck cleanly.
+        let ok_repo = tmp.path().join("ok_repo");
+        let ok_admin = ok_repo.join(".git").join("worktrees").join("wt1");
+        let ok_wt = tmp.path().join("ok_wt");
+        std::fs::create_dir_all(&ok_admin).unwrap();
+        std::fs::create_dir_all(&ok_wt).unwrap();
+        std::fs::write(
+            ok_wt.join(".git"),
+            "gitdir: ../ok_repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(ok_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            ok_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
+        )
+        .unwrap();
+        let (_, _, read) = probe_windows_start(&ok_wt, None, attach::read_origin_url)
+            .await
+            .unwrap();
+        assert_eq!(
+            read,
+            attach::OriginRead::Url("https://example.invalid/o/r.git".to_owned())
+        );
+    }
+
     #[test]
     fn two_servers_with_one_name_get_distinct_stable_managed_names() {
         let items = [
