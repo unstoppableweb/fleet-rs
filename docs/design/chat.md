@@ -410,10 +410,11 @@ harness wrote it.
   the card ahead of a waiting plan, and a blocking question's card hides it
   until answered.
 - **Needs you.** A session with a plan nobody answered shows the `NeedsYou`
-  glyph on its sidebar row and tab and counts as "awaiting" in the status
-  bar, also while idle, parked or stopped, and its header says
-  "Parked · plan to review". A parked session's card is still there (the
-  daemon lists the plan); answering it brings the session back.
+  glyph on its sidebar row and tab. It counts toward "Needs you" on project
+  and worktree pages and "needs you" in the status bar while idle, parked
+  or stopped. A parked session's header says "Parked · plan to review".
+  The daemon still lists its plan, so the card stays visible. Answering
+  the plan brings the session back.
 - **The composer stays usable** for a Codex proposal: the turn is over, and a
   message the person sends keeps planning (the daemon settles the plan). For
   Claude the turn waits, so the composer is disabled as for any approval.

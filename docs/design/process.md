@@ -120,7 +120,7 @@ takes the keyboard, and the close button dismisses. The plan card has its own ex
 (a Codex proposal on an idle session with the composer usable and the plan in the
 transcript only, the transcript scrolled to it by Show plan, the field filled for keep
 planning, the "Proposed plan" row once answered, Claude's `ExitPlanMode` with its plan on the
-card, a parked session that keeps a plan with its `NeedsYou` glyph and "awaiting" count, a
+card, a parked session that keeps a plan with its `NeedsYou` glyph and "needs you" count, a
 plan whose row is not loaded shown on the card) and
 checks that implement and keep planning (with the field's text) send the offered options,
 that Show plan stops the tail-follow at the plan with its row clear of the pinned user
