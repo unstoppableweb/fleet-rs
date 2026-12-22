@@ -3658,6 +3658,14 @@ pub(crate) mod tests {
         );
 
         let root = tempfile::tempdir().unwrap();
+        let canon_root = std::fs::canonicalize(root.path()).unwrap();
+        let in_drive = split_local_drive_steps(root.path()).unwrap().0;
+        let canon_drive = split_local_drive_steps(&canon_root).unwrap().0;
+        let rejected_drive = (b'A'..=b'Z')
+            .rev()
+            .find(|&d| !d.eq_ignore_ascii_case(&in_drive) && !d.eq_ignore_ascii_case(&canon_drive))
+            .unwrap();
+        let rem_letter = char::from(rejected_drive);
         let target = root.path().join("real");
         std::fs::create_dir_all(target.join("sub")).unwrap();
         let ok_junc = root.path().join("ok_junc");
@@ -3670,11 +3678,17 @@ pub(crate) mod tests {
         )
         .unwrap();
         let rem_junc = root.path().join("rem_junc");
-        create_raw_junction(&rem_junc, r"\??\Z:\repo", r"Z:\repo").unwrap();
+        create_raw_junction(
+            &rem_junc,
+            &format!(r"\??\{rem_letter}:\repo"),
+            &format!(r"{rem_letter}:\repo"),
+        )
+        .unwrap();
         let plain_file = root.path().join("repo.bundle");
         std::fs::write(&plain_file, b"bundle").unwrap();
 
-        let mut allow_fixed = |d: u8| !d.eq_ignore_ascii_case(&b'Z');
+        let mut allow_fixed = |d: u8| !d.eq_ignore_ascii_case(&rejected_drive);
+        assert!(allow_fixed(in_drive) && allow_fixed(canon_drive) && !allow_fixed(rejected_drive));
         verify_local_reparse_chain_with(&ok_junc.join("sub"), &mut allow_fixed).unwrap();
         assert_eq!(
             verify_local_reparse_chain_with(&ok_junc.join("missing"), &mut allow_fixed)
@@ -3729,7 +3743,6 @@ pub(crate) mod tests {
         );
 
         // NT-verbatim reparse targets preserve trailing dots without Win32 segment trimming.
-        let canon_root = std::fs::canonicalize(root.path()).unwrap();
         let plain_root = strip_verbatim(&canon_root.to_string_lossy());
         std::fs::create_dir_all(root.path().join("junc")).unwrap();
         let junc_dot = PathBuf::from(format!(r"{}\junc.", canon_root.display()));
