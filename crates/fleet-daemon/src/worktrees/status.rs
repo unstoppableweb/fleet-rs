@@ -1630,7 +1630,7 @@ impl Inner {
         let current = tokio::task::spawn_blocking(move || {
             let mut cache = cache.lock();
             probes.iter().flatten().any(|(reference, recorded)| {
-                attach::read_local_ref_oid(&common, reference, &mut cache) != *recorded
+                local_ref_probe_changed(&common, reference, recorded.as_ref(), &mut cache)
             })
         })
         .await;
@@ -2162,6 +2162,19 @@ pub(super) async fn status_consumer(
     }
 }
 
+fn local_ref_probe_changed(
+    common: &Path,
+    reference: &str,
+    recorded: Option<&CompactString>,
+    cache: &mut attach::PackedRefsCache,
+) -> bool {
+    match attach::read_local_ref_state(common, reference, cache) {
+        attach::LocalRefState::Present(oid) => recorded != Some(&oid),
+        attach::LocalRefState::Absent => recorded.is_some(),
+        attach::LocalRefState::Unknown => true,
+    }
+}
+
 /// Reacts to project lifecycle events: a removed project's watcher goes away.
 pub(super) async fn project_events(inner: Arc<Inner>, mut sub: Subscription) {
     loop {
@@ -2339,6 +2352,58 @@ mod tracking_tests {
             "tracked choices must not evict the project default"
         );
         assert_eq!(choices.iter().filter(|choice| **choice == main).count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unknown_packed_refs_triggers_refresh_when_recorded_absent() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let common = tmp.path().join("common");
+        std::fs::create_dir_all(&common)?;
+        let packed = common.join("packed-refs");
+        let mut cache = attach::PackedRefsCache::default();
+        let oid = CompactString::from("e".repeat(40));
+
+        // Absent packed-refs does not trigger refresh when recorded oid is None.
+        assert!(!local_ref_probe_changed(
+            &common,
+            "refs/heads/main",
+            None,
+            &mut cache
+        ));
+        assert!(local_ref_probe_changed(
+            &common,
+            "refs/heads/main",
+            Some(&oid),
+            &mut cache
+        ));
+
+        // Verified regular packed-refs matches recorded oid without refresh.
+        std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
+        assert!(!local_ref_probe_changed(
+            &common,
+            "refs/heads/main",
+            Some(&oid),
+            &mut cache
+        ));
+        assert!(local_ref_probe_changed(
+            &common,
+            "refs/heads/main",
+            None,
+            &mut cache
+        ));
+
+        // Unverifiable packed-refs (directory) returns Unknown and triggers
+        // refresh even when recorded oid is None.
+        std::fs::remove_file(&packed)?;
+        std::fs::create_dir(&packed)?;
+        assert!(local_ref_probe_changed(
+            &common,
+            "refs/heads/main",
+            None,
+            &mut cache
+        ));
+        Ok(())
     }
 
     #[test]
