@@ -105,8 +105,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
   `interrupted`, `completed`; absent before any turn ended), `fleet session list` a LAST
   TURN column (`failed`, `interrupted`, `limit`, `completed`, `-`), and `--json` carries
-  `last_turn` (`{turn, ended_at, outcome}`). A definite Codex start refusal is also
-  a visible outcome. It does not change the native fork point. A local stop or crash
+  `last_turn` (`{turn, ended_at, outcome}`). For native Antigravity usage-limit
+  stops inferred from assistant text, both commands show that source and the
+  provider reset time in UTC. This is not a retry time. Use `fleet scheduled list`
+  to check for a pending retry. A definite Codex start refusal is also a visible
+  outcome. It does not change the native fork point. A local stop or crash
   does not replace the outcome. The transcript has a line where it happened
   (below). Read these before re-sending a prompt to a session that "ignores" you.
   `fleet session show <ses>` prints `dispatch blocked` with the reason and
@@ -381,7 +384,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   session-credential-only `Unauthorized` rejection fails immediately without
   retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
-  valid only while `run/fleetd.lock` is held. Only regular, non-symlink
+  valid only while `run/fleetd.lock` is held. On Windows, `fleet daemon stop`
+  connects with a 3-second budget (leaving `--timeout` for the exit wait) and
+  `fleet run tool` connects with up to `$FLEET_SPAWN_TIMEOUT` without spawning;
+  both retry outdated discovery (`run/daemon.json` pointing to an earlier pipe
+  or PID while a new holder is starting or rotating) through the full connect
+  budget and, if the daemon is still initializing at the deadline, report
+  `"fleetd is still starting..."` with a verified PID when bound. When
+  `run/daemon.json` is missing (including during a cold start before discovery
+  is written), neither retries missing discovery: `fleet daemon stop` reports
+  not running (`running: false` with `--json`) and `fleet run tool` reports
+  that the daemon is not running. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or
   corrupt progress metadata fall back to generic progress (or down status until
   the socket is ready); progress publication failures warn and do not abort
