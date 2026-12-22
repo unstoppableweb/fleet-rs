@@ -94,15 +94,15 @@ pub(crate) fn retire(home: &Path, name: &str, entry: &PluginEntry) -> io::Result
     {
         return Ok(None);
     }
-    let anchor = open_dir_no_follow(home)?;
-    let resolved = verified_dir_path(home, &anchor).ok_or(ErrorKind::InvalidData)?;
-    let Some(wrapper) = open_existing_wrapper_no_follow(&resolved, "canopy", name)? else {
+    let resolved = home.canonicalize()?;
+    let Some(staging) = missing(Dir::staging(&resolved, false))? else {
+        return Ok(None);
+    };
+    let Some(wrapper) = lookup_wrapper(&staging, name, true)? else {
         return Ok(None);
     };
     let configured = source_dir(home, "canopy");
-    let imports = open_child_dir_no_follow(&anchor, IMPORTS)?;
-    let source = open_child_dir_no_follow(&imports, "canopy")?;
-    let canonical = verified_dir_path(&source_dir(&resolved, "canopy"), &source)
+    let canonical = verified_dir_path(&source_dir(&resolved, "canopy"), &staging.file)
         .ok_or(ErrorKind::InvalidData)?;
     if !owns(entry, name, &canonical, &configured) {
         return Err(io::Error::other(
@@ -527,16 +527,37 @@ fn open_existing_wrapper_no_follow(
             "invalid staging path component",
         ));
     }
-    #[cfg(windows)]
-    drop(open_dir_no_follow(home)?);
     let Some(staging) = missing(Dir::staging(home, false))? else {
         return Ok(None);
     };
-    let wrapper = missing(staging.directory(plugin, false))?;
-    if let Some(dir) = &wrapper {
+    lookup_wrapper(&staging, plugin, true)
+}
+
+fn lookup_wrapper(staging: &Arc<Dir>, name: &str, exact: bool) -> io::Result<Option<Arc<Dir>>> {
+    let wrapper = missing(staging.directory(name, false))?;
+    if exact && let Some(dir) = &wrapper {
+        let names = list_child_dir_names(&staging.file)?;
+        if !names.iter().any(|(entry, _)| entry == name) {
+            return Err(io::Error::other("wrapper name differs on disk"));
+        }
         let _ = missing(dir.child(TREE, false))?;
     }
     Ok(wrapper)
+}
+
+pub(super) fn occupied(home: &Path, items: &[super::SourceItem]) -> HashSet<String> {
+    let mut names: HashSet<_> = items.iter().filter_map(super::exec::skill_plugin).collect();
+    if names.is_empty() {
+        return HashSet::new();
+    }
+    match missing(Dir::staging(home, false)) {
+        Ok(Some(staging)) => {
+            names.retain(|name| !matches!(lookup_wrapper(&staging, name, false), Ok(None)));
+        }
+        Ok(None) => return HashSet::new(),
+        Err(_) => {}
+    }
+    names.into_iter().map(str::to_owned).collect()
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -582,7 +603,6 @@ fn validate_existing_wrapper_no_follow(
 /// Ownership and rejected-ledger state read from `<home>/imports/<source>`.
 #[derive(Debug, Default)]
 pub(super) struct LedgerIndex {
-    pub(super) occupied: HashSet<String>,
     /// `item id -> wrapper plugin` from every valid, bounded staging ledger.
     pub(super) items: HashMap<String, String>,
     /// Wrapper directories whose directory or `import.json` ledger was rejected
@@ -684,7 +704,6 @@ fn read_ledger_index_in_open_dir(source_dir: &fs::File, source: &str) -> LedgerI
                 continue;
             }
         };
-        out.occupied.insert(plugin.clone());
         match read_ledger_in_open_dir(&wrapper) {
             Ok(bytes) => insert_parsed_ledger(&mut out, plugin, &bytes, source),
             Err(LedgerReadError::NotFound) => {}
@@ -825,7 +844,6 @@ fn read_ledger_index(source_dir: &Path, source: &str) -> LedgerIndex {
                 continue;
             }
         }
-        out.occupied.insert(plugin.clone());
         match read_ledger_bytes(&path) {
             Ok(bytes) => insert_parsed_ledger(&mut out, plugin, &bytes, source),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1091,24 +1109,29 @@ fn stage_skills_with_limits(
                 }
             }
         } else if let Target::Owned(seed) = target {
-            write_tree(&wrapper, TREE, &seed, None)?;
+            write_tree(&wrapper, TREE, &seed, None)??;
         }
         let root = wrapper.child(TREE, true)?;
         let destination = root.child("skills", true)?;
         root.child(".claude-plugin", true)?
             .replace_file("plugin.json", manifest_json(plugin, description).as_bytes())?;
         for (skill, files) in inputs {
-            match files {
+            let outcome = match files {
                 Ok(files) => {
                     let old = missing(destination.child(&skill.skill, false))?;
-                    write_tree(&destination, &skill.skill, &files, old)?;
-                    ledger.items.insert(skill.item.clone());
-                    results.push(Ok(()));
+                    write_tree(&destination, &skill.skill, &files, old)?
+                        .map_err(io_text("copying the skill"))
                 }
-                Err(error) => results.push(Err(error)),
+                Err(message) => Err(message),
+            };
+            if outcome.is_ok() {
+                ledger.items.insert(skill.item.clone());
             }
+            results.push(outcome);
         }
-        write_ledger(&wrapper, &ledger)?;
+        if results.iter().any(Result::is_ok) {
+            write_ledger(&wrapper, &ledger)?;
+        }
         root.verify()
     };
     if let Err(error) = stage() {
@@ -1120,6 +1143,9 @@ fn stage_skills_with_limits(
             message.push_str(&reason);
         }
         return Err(message);
+    }
+    if let Some(empty) = created.take_if(|_| results.iter().all(Result::is_err)) {
+        empty.rollback(plugin)?;
     }
     Ok(Staged {
         tree,
@@ -1165,19 +1191,25 @@ fn write_tree(
     name: &str,
     files: &FileMap,
     previous: Option<Arc<Dir>>,
-) -> io::Result<()> {
+) -> io::Result<io::Result<()>> {
     let scratch = scratch_name();
     let fresh = parent.directory(&scratch, true)?;
-    let built = (|| {
-        for (rel, bytes) in files {
-            let mut dir = fresh.clone();
-            for part in rel.parent_str().split_terminator('/') {
-                dir = dir.child(part, true)?;
-            }
-            dir.open(rel.file_name(), false, true)?.write_all(bytes)?;
+    let copied = files.iter().try_for_each(|(rel, bytes)| {
+        let mut dir = fresh.clone();
+        for part in rel.parent_str().split_terminator('/') {
+            dir = dir.child(part, true)?;
         }
-        fresh.verify()?;
+        dir.open(rel.file_name(), false, true)?.write_all(bytes)
+    });
+    fresh.verify()?;
+    if let Err(error) = copied {
+        fresh.walk(true, 0)?;
         drop(fresh);
+        parent.unlink(&scratch, true)?;
+        return Ok(Err(error));
+    }
+    drop(fresh);
+    let built = (|| {
         if let Some(old) = previous {
             old.walk(true, 0)?;
             drop(old);
@@ -1189,7 +1221,7 @@ fn write_tree(
         parent.child(&scratch, false)?.walk(true, 0)?;
         parent.unlink(&scratch, true)?;
     }
-    built
+    built.map(Ok)
 }
 
 fn empty_ledger(source: &str) -> Ledger {
@@ -1342,6 +1374,16 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn failed_directory_open_frees_the_name() {
+        let tmp = staging_home();
+        let staging = Dir::staging(tmp.path(), true).unwrap();
+        let err = staging.directory("fail-open", true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::IsADirectory);
+        fs::create_dir(source_dir(tmp.path(), "canopy").join("fail-open")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn staging_refuses_redirected_resolved_parent() {
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().join("parent");
@@ -1437,6 +1479,11 @@ pub(super) mod tests {
                 input(empty, "empty"),
                 input(missing, "missing"),
                 input(good, "good"),
+                #[cfg(unix)]
+                input(
+                    skill_dir(tmp.path(), "bad", &[("SKILL.md", "ok"), ("fail-open", "")]),
+                    "bad",
+                ),
             ],
             New,
         )
@@ -1449,7 +1496,11 @@ pub(super) mod tests {
         );
         assert!(staged.results[1].is_err());
         assert!(staged.results[2].is_ok());
+        #[cfg(unix)]
+        assert!(staged.results[3].is_err());
+        assert_eq!(staged_skill_names(&staged.tree).len(), 1);
         let ledgers = read_ledgers(&sources);
+        assert_eq!(ledgers.len(), 1);
         assert!(
             ledgers.contains_key("skill:custom:app/good")
                 && !ledgers.contains_key("skill:custom:app/empty")
@@ -1590,13 +1641,15 @@ pub(super) mod tests {
         assert!(!ledgers.contains_key("skill:custom:app/over"));
     }
 
-    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    pub(in crate::import) fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let entry = entry.unwrap();
                 let path = entry.path();
                 let rel = path.strip_prefix(root).unwrap().to_owned();
-                if entry.file_type().unwrap().is_dir() {
+                if let Ok(target) = fs::read_link(&path) {
+                    out.insert(rel, Some(target.as_os_str().as_encoded_bytes().to_vec()));
+                } else if entry.file_type().unwrap().is_dir() {
                     out.insert(rel, None);
                     visit(root, &path, out);
                 } else {

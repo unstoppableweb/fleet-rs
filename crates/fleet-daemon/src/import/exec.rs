@@ -378,16 +378,14 @@ impl ImportService {
             Err(error) if error.code == ErrorCode::NotFound => None,
             Err(error) => return refuse(error.message),
         };
-        let home = self.deps.paths.home.clone();
-        let expected_home = run.home.clone();
-        let source = run.source;
-        let name = plugin.to_owned();
-        let description = first.plugin_description.clone();
+        let (home, source, name, description) = (
+            run.home.clone(),
+            run.source,
+            plugin.to_owned(),
+            first.plugin_description.clone(),
+        );
         let store = plugins.store().clone();
         let staged = tokio::task::spawn_blocking(move || {
-            if home.canonicalize().map_err(|err| err.to_string())? != expected_home {
-                return Err("The import home changed".to_owned());
-            }
             let target = match entry {
                 None => Target::New,
                 Some(entry) => {
@@ -396,14 +394,8 @@ impl ImportService {
                     Target::Owned(store.read_root(&reference).map_err(|err| err.to_string())?)
                 }
             };
-            let staged = wrapper::stage_skills(
-                &expected_home,
-                source,
-                &name,
-                &description,
-                &inputs,
-                target,
-            )?;
+            let staged =
+                wrapper::stage_skills(&home, source, &name, &description, &inputs, target)?;
             Ok::<_, String>((staged, guard))
         })
         .await;

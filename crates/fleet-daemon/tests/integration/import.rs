@@ -911,14 +911,9 @@ async fn first_wrapper_import_can_retry_after_catalog_conflict() {
     let before = env.plugins().await;
     let ids = ["skill:custom:app/notes-helper"];
     let first = env.apply(&ids, ImportOptions::default()).await;
-    assert_eq!(first.results[0].outcome, ImportOutcome::Failed);
-    assert!(
-        first.results[0]
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("letter case")
-    );
+    let result = &first.results[0];
+    assert_eq!(result.outcome, ImportOutcome::Failed);
+    assert!(result.message.as_deref().unwrap().contains("letter case"));
     assert_eq!(env.plugins().await, before);
     let wrapper = env.paths.home.join("imports/canopy/canopy-custom-skills");
     assert_eq!(
@@ -1004,11 +999,9 @@ async fn wrapper_refuses_uncatalogued_directory() {
             )
             .unwrap();
         }
-        let before = (
-            env.plugins().await,
-            tree_snapshot(&staging),
-            tree_snapshot(&env.canopy()),
-        );
+        let catalog = env.plugins().await;
+        let snapshot = || (tree_snapshot(&staging), tree_snapshot(&env.canopy()));
+        let before = snapshot();
         let plan = env.scan().await;
         let skill = item(&plan, ids[0]);
         assert_eq!(skill.state, ImportState::Conflict);
@@ -1023,14 +1016,8 @@ async fn wrapper_refuses_uncatalogued_directory() {
             assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
             assert_eq!(report.results[0].message, skill.reason);
         }
-        assert_eq!(
-            (
-                env.plugins().await,
-                tree_snapshot(&staging),
-                tree_snapshot(&env.canopy())
-            ),
-            before
-        );
+        assert_eq!(env.plugins().await, catalog);
+        assert_eq!(snapshot(), before);
     }
 }
 

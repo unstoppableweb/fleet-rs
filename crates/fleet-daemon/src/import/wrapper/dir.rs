@@ -10,7 +10,7 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 
 #[derive(Debug)]
 pub(super) struct Dir {
-    file: File,
+    pub(super) file: File,
     parent: Option<(Arc<Self>, String)>,
     #[cfg(unix)]
     home: Option<std::path::PathBuf>,
@@ -25,7 +25,9 @@ impl Dir {
         let file = fleet_core::attachment::paths::open_directory(&home)?;
         #[cfg(windows)]
         let pins = win::open_dir_walk_pinned_no_follow(&home)?;
-        let mut dir = Arc::new(Self {
+        #[cfg(windows)]
+        win::ensure_handle_on_local_disk(pins.dir())?;
+        let dir = Arc::new(Self {
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -36,10 +38,7 @@ impl Dir {
             _pins: Some(pins),
             parent: None,
         });
-        for name in ["imports", "canopy"] {
-            dir = dir.child(name, create)?;
-        }
-        Ok(dir)
+        dir.child("imports", create)?.child("canopy", create)
     }
 
     pub(super) fn child(self: &Arc<Self>, name: &str, create: bool) -> io::Result<Arc<Self>> {
@@ -264,7 +263,17 @@ impl Dir {
                 }
                 OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY
             };
-        Ok(fs::openat(&self.file, name, flags, Mode::RUSR | Mode::WUSR)?.into())
+        #[cfg(test)]
+        let flags = if create && name == "fail-open" {
+            OFlags::WRONLY | OFlags::NOFOLLOW
+        } else {
+            flags
+        };
+        let opened = fs::openat(&self.file, name, flags, Mode::RUSR | Mode::WUSR);
+        if directory && create && opened.is_err() {
+            let _ = fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR);
+        }
+        Ok(opened?.into())
     }
 }
 
