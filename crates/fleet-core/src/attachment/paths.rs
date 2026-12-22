@@ -194,6 +194,8 @@ pub struct SourceLocation<'a> {
     handle: Option<fs::File>,
     #[cfg(windows)]
     deferred_error: Option<io::Error>,
+    #[cfg(windows)]
+    traversed_dirs: Vec<(PathBuf, fs::File)>,
 }
 
 /// Rejects relative paths and, on Windows, UNC, device, non-disk verbatim, and non-local drives.
@@ -240,12 +242,13 @@ impl<'a> SourceLocation<'a> {
     pub fn resolve(path: &'a Path) -> io::Result<Self> {
         reject_unc_or_device(path)?;
         #[cfg(windows)]
-        let (mut handle, mut deferred_error) = (None, None);
+        let (mut handle, mut deferred_error, mut traversed_dirs) = (None, None, Vec::new());
         #[cfg(windows)]
-        let resolved = open_source_for_location(path).map(|(file, real, deferred)| {
-            handle = Some(file);
-            deferred_error = deferred;
-            real
+        let resolved = open_source_for_location(path).map(|opened| {
+            handle = Some(opened.file);
+            deferred_error = opened.deferred;
+            traversed_dirs = opened.traversed_dirs;
+            opened.real
         });
         #[cfg(not(windows))]
         let resolved = path.canonicalize();
@@ -266,6 +269,8 @@ impl<'a> SourceLocation<'a> {
             handle,
             #[cfg(windows)]
             deferred_error,
+            #[cfg(windows)]
+            traversed_dirs,
         })
     }
 
@@ -447,15 +452,16 @@ fn source_policy_with(
     let env_var = ops.env_var;
     let real = &location.real;
     let fleet_home = fleet_home.canonicalize().map_err(|_| protected())?;
-    let own = checkout.is_some_and(|root| {
+    let own_checkout = checkout.filter(|root| {
         root.strip_prefix(fleet_home.join("worktrees"))
             .is_ok_and(|suffix| suffix.components().count() == 2)
-            && real.starts_with(root)
-    }) || session.is_some_and(|id| {
-        let dir = fleet_home.join("attachments").join(id.to_string());
-        real.parent()
-            .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
     });
+    let own = own_checkout.is_some_and(|root| real.starts_with(root))
+        || session.is_some_and(|id| {
+            let dir = fleet_home.join("attachments").join(id.to_string());
+            real.parent()
+                .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
+        });
     let default_home = home.join(".fleet");
     let inside_default = own
         && default_home
@@ -491,7 +497,7 @@ fn source_policy_with(
             .collect::<Vec<_>>()
     });
     #[cfg(windows)]
-    let extra_roots: Vec<PathBuf> = {
+    let (extra_roots, alt_default_fleet): (Vec<PathBuf>, Option<PathBuf>) = {
         let appdata_for = |base: &Path| {
             let roaming = base.join("AppData").join("Roaming");
             let local = base.join("AppData").join("Local");
@@ -524,36 +530,43 @@ fn source_policy_with(
                     local.join("agy"),
                 ]
             });
-        let alt_home = configured_with(env_var, "HOME")
-            .filter(|path| path.is_absolute() && !crate::session_credential::same_dir(path, home))
-            .into_iter()
-            .flat_map(|alt| {
-                let inside_alt = own
-                    && alt
-                        .join(".fleet")
+        let alt_dir = configured_with(env_var, "HOME")
+            .filter(|path| path.is_absolute() && !crate::session_credential::same_dir(path, home));
+        let alt_default_fleet =
+            alt_dir
+                .as_ref()
+                .map(|alt| alt.join(".fleet"))
+                .filter(|alt_fleet| {
+                    own && alt_fleet
                         .canonicalize()
-                        .is_ok_and(|default| fleet_home.starts_with(default));
-                let base = alt.clone();
-                let protected = PROTECTED_HOME_PATHS
-                    .iter()
-                    .copied()
-                    .filter(move |name| !(inside_alt && *name == ".fleet"))
-                    .map(move |name| base.join(name));
-                let appdata = appdata_for(&alt);
-                let cfg = CONFIG_STORES
-                    .iter()
-                    .map(move |name| alt.join(".config").join(name));
-                protected.chain(cfg).chain(appdata)
-            });
-        appdata_for(home)
-            .into_iter()
-            .chain(env_roaming)
-            .chain(env_local)
-            .chain(alt_home)
-            .collect()
+                        .is_ok_and(|default| fleet_home.starts_with(default))
+                });
+        let inside_alt = alt_default_fleet.is_some();
+        let alt_home = alt_dir.into_iter().flat_map(|alt| {
+            let base = alt.clone();
+            let protected = PROTECTED_HOME_PATHS
+                .iter()
+                .copied()
+                .filter(move |name| !(inside_alt && *name == ".fleet"))
+                .map(move |name| base.join(name));
+            let appdata = appdata_for(&alt);
+            let cfg = CONFIG_STORES
+                .iter()
+                .map(move |name| alt.join(".config").join(name));
+            protected.chain(cfg).chain(appdata)
+        });
+        (
+            appdata_for(home)
+                .into_iter()
+                .chain(env_roaming)
+                .chain(env_local)
+                .chain(alt_home)
+                .collect(),
+            alt_default_fleet,
+        )
     };
     let roots = (!own)
-        .then_some(fleet_home)
+        .then(|| fleet_home.clone())
         .into_iter()
         .chain(
             PROTECTED_HOME_PATHS
@@ -575,6 +588,43 @@ fn source_policy_with(
         PathBuf::from("/Library/Keychains"),
         PathBuf::from("/System/Library/Keychains"),
     ]);
+    #[cfg(windows)]
+    if !location.traversed_dirs.is_empty() {
+        let roots: Vec<PathBuf> = roots.collect();
+        check_against_with_ops(
+            location.original,
+            real,
+            location.missing.as_ref().map(|(base, _)| base.as_path()),
+            location.handle.as_ref(),
+            roots.iter().cloned(),
+            ops,
+        )?;
+        for (dir_real, dir_handle) in &location.traversed_dirs {
+            let own_dir = own
+                && (own_checkout.is_some_and(|root| dir_real.starts_with(root))
+                    || session.is_some_and(|id| {
+                        let dir = fleet_home.join("attachments").join(id.to_string());
+                        dir_real == &dir || dir_real == &dir.join("staged")
+                    }));
+            let extra_fleet = (own && !own_dir)
+                .then(|| {
+                    std::iter::once(fleet_home.clone())
+                        .chain(inside_default.then(|| default_home.clone()))
+                        .chain(alt_default_fleet.clone())
+                })
+                .into_iter()
+                .flatten();
+            check_against_with_ops(
+                dir_real,
+                dir_real,
+                None,
+                Some(dir_handle),
+                roots.iter().cloned().chain(extra_fleet),
+                ops,
+            )?;
+        }
+        return Ok(());
+    }
     check_against_with_ops(
         location.original,
         real,
@@ -1364,26 +1414,54 @@ fn has_trailing_sep(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn open_source_no_follow(path: &Path) -> io::Result<(fs::File, PathBuf)> {
-    let (file, real, deferred) = open_source_for_location(path)?;
-    if let Some(error) = deferred {
-        return Err(error);
-    }
-    Ok((file, real))
+struct OpenedSource {
+    file: fs::File,
+    real: PathBuf,
+    deferred: Option<io::Error>,
+    traversed_dirs: Vec<(PathBuf, fs::File)>,
 }
 
 #[cfg(windows)]
-fn open_source_for_location(path: &Path) -> io::Result<(fs::File, PathBuf, Option<io::Error>)> {
+fn open_source_no_follow(path: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let opened = open_source_for_location(path)?;
+    if let Some(error) = opened.deferred {
+        return Err(error);
+    }
+    Ok((opened.file, opened.real))
+}
+
+#[cfg(windows)]
+fn open_source_for_location(path: &Path) -> io::Result<OpenedSource> {
     let trailing_sep = has_trailing_sep(path);
-    let (_parent, file) = crate::win_fs::open_source_walk_pinned_no_follow(path)?;
+    let (_parent, file, popped_dirs) = crate::win_fs::open_source_walk_pinned_no_follow(path)?;
     check_handle_identity(&file, false)?;
     let not_a_dir = trailing_sep && !crate::win_fs::file_identity(&file)?.is_dir();
     let real = crate::win_fs::handle_final_path(&file)?;
     if !is_unnamed_source_stream(&file, &real)? {
         return Err(protected());
     }
+    let mut seen_ids = Vec::with_capacity(popped_dirs.len());
+    let mut traversed_dirs = Vec::with_capacity(popped_dirs.len());
+    for dir in popped_dirs {
+        check_handle_identity(&dir, false)?;
+        let sid = crate::win_fs::file_identity(&dir)?.stable_id()?;
+        if seen_ids.contains(&sid) {
+            continue;
+        }
+        let dir_real = crate::win_fs::handle_final_path(&dir)?;
+        if !is_unnamed_source_stream(&dir, &dir_real)? {
+            return Err(protected());
+        }
+        seen_ids.push(sid);
+        traversed_dirs.push((dir_real, dir));
+    }
     let deferred = not_a_dir.then(|| io::ErrorKind::NotADirectory.into());
-    Ok((file, real, deferred))
+    Ok(OpenedSource {
+        file,
+        real,
+        deferred,
+        traversed_dirs,
+    })
 }
 
 #[cfg(windows)]
@@ -4725,12 +4803,49 @@ mod tests {
         let (dir, tgt) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let (home, real_tgt) = (dir.path().canonicalize()?, tgt.path().canonicalize()?);
         let plain_tgt = crate::win_fs::strip_verbatim(&real_tgt.to_string_lossy());
+        let plain_home = crate::win_fs::strip_verbatim(&home.to_string_lossy());
         let unc = PathBuf::from(format!(
             r"\\localhost\{}$\{}",
             plain_tgt.chars().next().unwrap(),
             &plain_tgt[3..]
         ));
+        let unc_home = PathBuf::from(format!(
+            r"\\localhost\{}$\{}",
+            plain_home.chars().next().unwrap(),
+            &plain_home[3..]
+        ));
         let denied = io::ErrorKind::PermissionDenied;
+        let (unc_file, _) = open_source_no_follow(&unc)?;
+        let (unc_home_file, _) = open_source_no_follow(&unc_home)?;
+        let (tgt_file, _) = open_source_no_follow(&real_tgt)?;
+        assert!(needs_cross_authority_handle_check(&unc, &real_tgt));
+        assert!(!crate::win_fs::is_proven_outside_dir_handle(
+            &unc_file, &tgt_file
+        )?);
+        assert_eq!(
+            crate::win_fs::is_proven_outside_dir_handle(&unc_home_file, &tgt_file)
+                .unwrap_err()
+                .kind(),
+            denied
+        );
+        assert!(windows_matches_protected_handle(&unc, None, &real_tgt));
+        let distinct_id_ops = PolicyOps {
+            lookup_entry: &|_| Ok((true, (0, u128::MAX))),
+            ..PolicyOps::system()
+        };
+        assert_eq!(
+            check_against_with_ops(
+                &unc,
+                &unc,
+                None,
+                Some(&unc_file),
+                [real_tgt.clone()].into_iter(),
+                &distinct_id_ops,
+            )
+            .unwrap_err()
+            .kind(),
+            denied
+        );
         assert_eq!(
             check_against(&unc, &unc, None, [real_tgt.clone()].into_iter())
                 .unwrap_err()
@@ -4738,6 +4853,15 @@ mod tests {
             denied
         );
         let missing_unc = unc.join("absent-store").join("key.txt");
+        assert!(needs_cross_authority_handle_check(
+            &missing_unc,
+            &real_tgt.join("absent-store")
+        ));
+        assert!(windows_matches_protected_handle(
+            &missing_unc,
+            Some(&unc),
+            &real_tgt
+        ));
         assert_eq!(
             check_against(
                 &missing_unc,
@@ -4828,40 +4952,227 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         fs::remove_dir(&junc)?;
-        let short_dir = plain_home.join("LONGDI~1");
-        let short_file = short_dir.join("LONGFI~1.TXT");
-        if fs::canonicalize(&short_file).is_ok_and(|c| c == long_canon) {
-            let loc = SourceLocation::resolve(&short_file)?;
-            assert_eq!(loc.path(), long_canon.as_path());
-            let mut f = loc
-                .admit_reference(&fleet, None)?
-                .expect("existing short-name reference")
-                .open_regular()?;
-            let mut text = String::new();
-            f.read_to_string(&mut text)?;
-            assert_eq!(text, "short-ok");
-            assert_eq!(
-                open_regular(&short_file).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
-            let missing_short_path = short_dir.join("missing.txt");
-            let missing_short = SourceLocation::resolve(&missing_short_path)?;
-            assert_eq!(
-                missing_short.path(),
-                long_dir.canonicalize()?.join("missing.txt").as_path()
-            );
-            let prot_ssh = long_dir.join(".ssh");
-            fs::create_dir(&prot_ssh)?;
-            let prot_key = prot_ssh.join("id_ed25519");
-            fs::write(&prot_key, b"secret")?;
-            let short_key = short_dir.join(".ssh").join("id_ed25519");
-            assert_eq!(
-                check_in_home(&short_key, &fleet, &long_dir, None)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::PermissionDenied
-            );
-        }
+        let plain_long_dir = strip_verbatim_os(&long_dir.canonicalize()?);
+        let plain_long_file = strip_verbatim_os(&long_canon);
+        let short_dir = distinct_short_alias(&short_path_name_w(&plain_long_dir)?, &plain_long_dir)
+            .expect("8.3 short alias for long directory");
+        let short_file =
+            distinct_short_alias(&short_path_name_w(&plain_long_file)?, &plain_long_file)
+                .expect("8.3 short alias for long file");
+        assert_eq!(fs::canonicalize(&short_file)?, long_canon);
+        let loc = SourceLocation::resolve(&short_file)?;
+        assert_eq!(loc.path(), long_canon.as_path());
+        let mut f = loc
+            .admit_reference(&fleet, None)?
+            .expect("existing short-name reference")
+            .open_regular()?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)?;
+        assert_eq!(text, "short-ok");
+        assert_eq!(
+            open_regular(&short_file).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let missing_short_path = short_dir.join("missing.txt");
+        let missing_short = SourceLocation::resolve(&missing_short_path)?;
+        assert_eq!(
+            missing_short.path(),
+            long_dir.canonicalize()?.join("missing.txt").as_path()
+        );
+        let prot_ssh = long_dir.join(".ssh");
+        fs::create_dir(&prot_ssh)?;
+        let prot_key = prot_ssh.join("id_ed25519");
+        fs::write(&prot_key, b"secret")?;
+        let short_key = short_dir.join(".ssh").join("id_ed25519");
+        assert_eq!(
+            check_in_home(&short_key, &fleet, &long_dir, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_name_protected_root_allows_case_sensitive_sibling() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let long_parent = base.join("long_protected_parent");
+        fs::create_dir(&long_parent)?;
+        crate::win_fs::tests::enable_case_sensitive_dir(&long_parent)?;
+        let (upper, lower) = (long_parent.join("Sub"), long_parent.join("sub"));
+        fs::create_dir(&upper)?;
+        fs::create_dir(&lower)?;
+        let prot_file = upper.join("secret");
+        let sib_file = lower.join("ok.txt");
+        fs::write(&prot_file, b"secret")?;
+        fs::write(&sib_file, b"ok")?;
+        let plain_parent = strip_verbatim_os(&long_parent);
+        let short_parent = distinct_short_alias(&short_path_name_w(&plain_parent)?, &plain_parent)
+            .expect("8.3 short alias for protected root ancestor");
+        let short_root = short_parent.join("Sub").join("secret");
+        assert!(matches!(
+            crate::win_fs::inspect_walk_no_follow(&short_root)?,
+            crate::win_fs::WalkProbe::Entry(_)
+        ));
+        check_against(
+            &sib_file,
+            &sib_file.canonicalize()?,
+            None,
+            [short_root].into_iter(),
+        )?;
+        assert_eq!(
+            open_regular(&short_parent.join("sub").join("ok.txt"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_traversal_refuses_protected_intermediate_dirs() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let fleet = home.join("fleet");
+        let ssh = home.join(".ssh");
+        let ssh_sub = ssh.join("sub");
+        let work = home.join("work");
+        let codex = home.join("long_codex_config_store");
+        fs::create_dir_all(&fleet)?;
+        fs::create_dir_all(&ssh_sub)?;
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&codex)?;
+        let note = work.join("note.txt");
+        fs::write(&note, b"ok")?;
+        let plain_home = strip_verbatim_os(&home);
+
+        let ordinary = plain_home
+            .join("work")
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        assert_eq!(
+            check_in_home(&ordinary, &fleet, &home, None)?,
+            note.canonicalize()?
+        );
+
+        let via_ssh = plain_home
+            .join("work")
+            .join("..")
+            .join(".ssh")
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        assert_eq!(
+            check_in_home(&via_ssh, &fleet, &home, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let via_ssh_sub = plain_home
+            .join("work")
+            .join("..")
+            .join(".ssh")
+            .join("sub")
+            .join("..")
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        assert_eq!(
+            check_in_home(&via_ssh_sub, &fleet, &home, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let plain_codex = strip_verbatim_os(&codex);
+        let short_codex = distinct_short_alias(&short_path_name_w(&plain_codex)?, &plain_codex)
+            .expect("8.3 short alias for protected directory");
+        let short_codex_leaf = short_codex.file_name().expect("short leaf");
+        let via_short_codex = plain_home
+            .join("work")
+            .join("..")
+            .join(short_codex_leaf)
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        let codex_ops = PolicyOps {
+            env_var: &|name| (name == "CODEX_HOME").then(|| codex.as_os_str().to_owned()),
+            ..PolicyOps::system()
+        };
+        assert_eq!(
+            SourceLocation::resolve(&via_short_codex)?
+                .admit_attachment_in(&fleet, &home, crate::SessionId::new(), &codex_ops)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let own_sid = crate::SessionId::new();
+        let other_sid = crate::SessionId::new();
+        let own_dir = fleet.join("attachments").join(own_sid.to_string());
+        let own_staged = own_dir.join("staged");
+        let other_dir = fleet.join("attachments").join(other_sid.to_string());
+        fs::create_dir_all(&own_staged)?;
+        fs::create_dir_all(&other_dir)?;
+        let own_note = own_dir.join("note.txt");
+        fs::write(&own_note, b"own")?;
+        let plain_att = strip_verbatim_os(&fleet.join("attachments"));
+        let via_other_sid = plain_att
+            .join(other_sid.to_string())
+            .join("..")
+            .join(own_sid.to_string())
+            .join("note.txt");
+        assert_eq!(
+            SourceLocation::resolve(&via_other_sid)?
+                .admit_attachment_in(&fleet, &home, own_sid, &PolicyOps::system())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let via_own_staged = plain_att
+            .join(own_sid.to_string())
+            .join("staged")
+            .join("..")
+            .join("note.txt");
+        assert_eq!(
+            SourceLocation::resolve(&via_own_staged)?
+                .admit_attachment_in(&fleet, &home, own_sid, &PolicyOps::system())?
+                .path(),
+            own_note.canonicalize()?.as_path()
+        );
+
+        let alt = home.join("alt_home");
+        let alt_fleet = alt.join(".fleet");
+        let prof_a = alt_fleet.join("profile-a");
+        let prof_b = alt_fleet.join("profile-b");
+        let prof_a_dir = prof_a.join("attachments").join(own_sid.to_string());
+        fs::create_dir_all(&prof_a_dir)?;
+        fs::create_dir_all(&prof_b)?;
+        let prof_a_note = prof_a_dir.join("note.txt");
+        fs::write(&prof_a_note, b"alt-own")?;
+        let via_prof_b = strip_verbatim_os(&alt_fleet)
+            .join("profile-b")
+            .join("..")
+            .join("profile-a")
+            .join("attachments")
+            .join(own_sid.to_string())
+            .join("note.txt");
+        let alt_ops = PolicyOps {
+            env_var: &|name| (name == "HOME").then(|| alt.as_os_str().to_owned()),
+            ..PolicyOps::system()
+        };
+        assert_eq!(
+            SourceLocation::resolve(&via_prof_b)?
+                .admit_attachment_in(&prof_a, &home, own_sid, &alt_ops)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         Ok(())
     }
 }

@@ -898,7 +898,6 @@ pub(crate) fn inspect_walk_no_follow(path: &Path) -> io::Result<WalkProbe> {
             });
         }
         if i == last {
-            check_component_long_name(&child, comp, true)?;
             return Ok(WalkProbe::Entry(child));
         }
         let sid = id.stable_id()?;
@@ -911,7 +910,6 @@ pub(crate) fn inspect_walk_no_follow(path: &Path) -> io::Result<WalkProbe> {
         }
         let dir =
             open_child_no_follow(parent, comp, mid, SHARE_NO_DELETE, oe, ChildKind::Directory)?;
-        check_component_long_name(&dir, comp, true)?;
         if file_identity(&dir)?.stable_id()? != sid {
             return Err(err_k(ErrorKind::PermissionDenied, "directory changed"));
         }
@@ -960,14 +958,16 @@ pub(crate) fn open_entry_walk_pinned_no_follow(
 }
 
 /// Opens a source path without following reparse points, resolving NTFS 8.3 short aliases and
-/// non-verbatim `.`/`..` segments across verified ordinary directories.
+/// non-verbatim `.`/`..` segments across verified ordinary directories and retaining handles to
+/// intermediate directories popped by `..`.
 pub(crate) fn open_source_walk_pinned_no_follow(
     path: &Path,
-) -> io::Result<(Option<PinnedParent>, File)> {
+) -> io::Result<(Option<PinnedParent>, File, Vec<File>)> {
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
     let (root_w, tail_start, verbatim) = parse_walk_prefix(&raw)?;
     if verbatim {
-        return open_entry_walk_pinned_no_follow(path, false);
+        let (parent, entry) = open_entry_walk_pinned_no_follow(path, false)?;
+        return Ok((parent, entry, Vec::new()));
     }
     let dot = [u16::from(b'.')];
     let dotdot = [u16::from(b'.'), u16::from(b'.')];
@@ -978,16 +978,19 @@ pub(crate) fn open_source_walk_pinned_no_follow(
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     if segs.is_empty() {
         let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
-        return Ok((None, root));
+        return Ok((None, root, Vec::new()));
     }
     let mut pinned = vec![open_root_no_follow(&root_w, mid, SHARE_NO_DELETE, &|| {
         Ok(())
     })?];
+    let mut popped_dirs = Vec::new();
     for (i, seg) in segs.iter().enumerate() {
         let is_last = i + 1 == segs.len();
         if *seg == dotdot {
-            if pinned.len() > 1 {
-                pinned.pop();
+            if pinned.len() > 1
+                && let Some(popped) = pinned.pop()
+            {
+                popped_dirs.push(popped);
             }
             continue;
         }
@@ -1003,7 +1006,7 @@ pub(crate) fn open_source_walk_pinned_no_follow(
                 ChildDisposition::OpenExisting,
                 ChildKind::Any,
             )?;
-            return Ok((Some(PinnedParent { ancestors: pinned }), entry));
+            return Ok((Some(PinnedParent { ancestors: pinned }), entry, popped_dirs));
         }
         let next = open_child_no_follow(
             cur,
@@ -1017,7 +1020,7 @@ pub(crate) fn open_source_walk_pinned_no_follow(
     }
     let dir = pinned.pop().ok_or_else(|| io::Error::other("no root"))?;
     let parent = (!pinned.is_empty()).then_some(PinnedParent { ancestors: pinned });
-    Ok((parent, dir))
+    Ok((parent, dir, popped_dirs))
 }
 
 /// Walks every parent component without following reparse points, returning `(parent, leaf)`.
