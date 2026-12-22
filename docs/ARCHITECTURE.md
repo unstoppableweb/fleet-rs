@@ -12950,6 +12950,10 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
+In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
+explicitly before the last deadline or stop check, and no later
+`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
+again.
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
