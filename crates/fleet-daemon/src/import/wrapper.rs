@@ -20,11 +20,15 @@
 //! without trusting names: an item is *already imported* when a ledger lists it
 //! and the catalog still has the plugin.
 
+mod dir;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io;
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use dir::Dir;
 use fleet_plugins::{FileMap, ReadDirOptions, read_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -33,7 +37,6 @@ use serde_json::json;
 const LEDGER: &str = "import.json";
 /// Directory name of the plugin tree inside its wrapper directory.
 const TREE: &str = "plugin";
-/// Prefix of scratch directories, removed on the next staging.
 const SCRATCH: &str = ".tmp-";
 
 /// What `import.json` holds.
@@ -50,21 +53,17 @@ pub(super) fn source_dir(home: &Path, source: &str) -> PathBuf {
     home.join("imports").join(source)
 }
 
-/// `item id -> wrapper plugin` for every ledger under `source_dir`.
+/// `item id -> wrapper plugin` for every staged ledger.
 #[must_use]
-pub(super) fn read_ledgers(source_dir: &Path) -> HashMap<String, String> {
+pub(super) fn read_ledgers(home: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Ok(entries) = fs::read_dir(source_dir) else {
+    let Ok(staging) = Dir::staging(home, false) else {
         return out;
     };
-    for entry in entries.filter_map(Result::ok) {
-        let Some(plugin) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(entry.path().join(LEDGER)) else {
-            continue;
-        };
-        if let Ok(ledger) = serde_json::from_str::<Ledger>(&text) {
+    for plugin in staging.names().unwrap_or_default() {
+        if let Ok(wrapper) = staging.child(&plugin, false)
+            && let Ok(ledger) = read_ledger(&wrapper)
+        {
             for item in ledger.items {
                 out.insert(item, plugin.clone());
             }
@@ -106,37 +105,71 @@ pub(super) struct Staged {
     pub(super) results: Vec<Result<(), String>>,
 }
 
-/// Puts `skills` into the wrapper plugin `plugin`, creating it if need be and
-/// keeping the skills that are already there. A skill that cannot be read
-/// (a symbolic link, a file over the size cap) fails alone. `seed` is the
-/// catalog's copy of the plugin, used only when the tree is gone.
+pub(super) enum Target {
+    New,
+    Owned(FileMap),
+}
+
 pub(super) fn stage_skills(
-    source_dir: &Path,
+    home: &Path,
     plugin: &str,
     description: &str,
     skills: &[SkillInput],
-    seed: Option<FileMap>,
+    target: Target,
 ) -> Result<Staged, String> {
-    let wrapper = source_dir.join(plugin);
-    let tree = wrapper.join(TREE);
-    fs::create_dir_all(&wrapper).map_err(io_text("creating the wrapper directory"))?;
-    sweep_scratch(&wrapper);
-    if !tree.is_dir()
-        && let Some(files) = seed
-    {
-        write_tree(&wrapper, &tree, &files).map_err(io_text("restoring the plugin"))?;
-    }
-    write_manifest(&tree, plugin, description).map_err(io_text("writing the manifest"))?;
+    let tree = source_dir(home, "canopy").join(plugin).join(TREE);
     let mut results = Vec::with_capacity(skills.len());
-    let mut ledger = read_ledger(&wrapper);
-    for skill in skills {
-        let outcome = copy_skill(&wrapper, &tree, skill);
-        if outcome.is_ok() {
-            ledger.items.insert(skill.item.clone());
-        }
-        results.push(outcome);
+    let mut inputs = skills
+        .iter()
+        .map(|skill| (skill, read_skill(skill)))
+        .peekable();
+    while let Some((_, result)) = inputs.next_if(|(_, result)| result.is_err()) {
+        results.push(result.map(drop));
     }
-    write_ledger(&wrapper, &ledger).map_err(io_text("writing the ledger"))?;
+    if inputs.peek().is_none() {
+        return Ok(Staged { tree, results });
+    }
+    let stage = || -> io::Result<()> {
+        let staging = Dir::staging(home, true)?;
+        let wrapper = match target {
+            Target::New => staging.directory(plugin, true)?,
+            Target::Owned(_) => staging.child(plugin, true)?,
+        };
+        wrapper.walk(false, 0)?;
+        let mut ledger = read_ledger(&wrapper)?;
+        if let Some(root) = missing(wrapper.child(TREE, false))? {
+            if let Some(manifest) = missing(root.child(".claude-plugin", false))?
+                && missing(manifest.is_dir("plugin.json"))? == Some(true)
+            {
+                return Err(ErrorKind::IsADirectory.into());
+            }
+            if let Some(dest) = missing(root.child("skills", false))? {
+                for skill in skills {
+                    let _ = missing(dest.child(&skill.skill, false))?;
+                }
+            }
+        } else if let Target::Owned(seed) = target {
+            write_tree(&wrapper, TREE, &seed, None)?;
+        }
+        let root = wrapper.child(TREE, true)?;
+        let destination = root.child("skills", true)?;
+        root.child(".claude-plugin", true)?
+            .replace_file("plugin.json", manifest_json(plugin, description).as_bytes())?;
+        for (skill, files) in inputs {
+            match files {
+                Ok(files) => {
+                    let old = missing(destination.child(&skill.skill, false))?;
+                    write_tree(&destination, &skill.skill, &files, old)?;
+                    ledger.items.insert(skill.item.clone());
+                    results.push(Ok(()));
+                }
+                Err(error) => results.push(Err(error)),
+            }
+        }
+        write_ledger(&wrapper, &ledger)?;
+        root.verify()
+    };
+    stage().map_err(io_text("staging the wrapper"))?;
     Ok(Staged { tree, results })
 }
 
@@ -154,14 +187,7 @@ fn manifest_json(plugin: &str, description: &str) -> String {
     text
 }
 
-fn write_manifest(tree: &Path, plugin: &str, description: &str) -> io::Result<()> {
-    let dir = tree.join(".claude-plugin");
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join("plugin.json"), manifest_json(plugin, description))
-}
-
-/// Copies one skill directory into `tree/skills/<skill>`, replacing it.
-fn copy_skill(wrapper: &Path, tree: &Path, skill: &SkillInput) -> Result<(), String> {
+fn read_skill(skill: &SkillInput) -> Result<FileMap, String> {
     // The folder itself must not be a link either (links inside it are
     // refused by the reader), or the copy would follow it out of the source.
     if fs::symlink_metadata(&skill.dir).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -172,90 +198,75 @@ fn copy_skill(wrapper: &Path, tree: &Path, skill: &SkillInput) -> Result<(), Str
     if !files.keys().any(|p| p.as_str() == "SKILL.md") {
         return Err("the folder has no SKILL.md".to_owned());
     }
-    let scratch = wrapper.join(format!("{SCRATCH}{}", uuid::Uuid::now_v7()));
-    let result = (|| {
-        for (rel, bytes) in &files {
-            let target = scratch.join(rel.as_str());
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target, bytes)?;
-        }
-        let dest = tree.join("skills").join(&skill.skill);
-        fs::create_dir_all(tree.join("skills"))?;
-        remove_if_present(&dest)?;
-        fs::rename(&scratch, &dest)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&scratch);
-    }
-    result.map_err(io_text("copying the skill"))
+    Ok(files)
 }
 
-/// Writes `files` as the tree at `tree`, replacing what is there, through a
-/// scratch directory beside it.
-fn write_tree(wrapper: &Path, tree: &Path, files: &FileMap) -> io::Result<()> {
-    let scratch = wrapper.join(format!("{SCRATCH}{}", uuid::Uuid::now_v7()));
+fn missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+fn scratch_name() -> String {
+    format!("{SCRATCH}{}", uuid::Uuid::now_v7())
+}
+
+fn write_tree(
+    parent: &Arc<Dir>,
+    name: &str,
+    files: &FileMap,
+    previous: Option<Arc<Dir>>,
+) -> io::Result<()> {
+    let scratch = scratch_name();
+    let fresh = parent.directory(&scratch, true)?;
     let built = (|| {
-        fs::create_dir_all(&scratch)?;
         for (rel, bytes) in files {
-            let target = scratch.join(rel.as_str());
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+            let mut dir = fresh.clone();
+            for part in rel.parent_str().split_terminator('/') {
+                dir = dir.child(part, true)?;
             }
-            fs::write(&target, bytes)?;
+            dir.open(rel.file_name(), false, true)?.write_all(bytes)?;
         }
-        remove_if_present(tree)?;
-        fs::rename(&scratch, tree)
+        fresh.verify()?;
+        drop(fresh);
+        if let Some(old) = previous {
+            old.walk(true, 0)?;
+            drop(old);
+            parent.unlink(name, true)?;
+        }
+        parent.publish(&scratch, name, true)
     })();
     if built.is_err() {
-        let _ = fs::remove_dir_all(&scratch);
+        parent.child(&scratch, false)?.walk(true, 0)?;
+        parent.unlink(&scratch, true)?;
     }
     built
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// Removes scratch directories a crashed staging left behind.
-fn sweep_scratch(wrapper: &Path) {
-    for entry in fs::read_dir(wrapper)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-    {
-        if entry.file_name().to_string_lossy().starts_with(SCRATCH) {
-            let _ = fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path()));
+fn read_ledger(wrapper: &Dir) -> io::Result<Ledger> {
+    let mut ledger: Ledger = match missing(wrapper.open(LEDGER, false, false))? {
+        Some(file) => {
+            serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::other)?
         }
-    }
-}
-
-fn read_ledger(wrapper: &Path) -> Ledger {
-    let mut ledger: Ledger = fs::read_to_string(wrapper.join(LEDGER))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+        None => Ledger::default(),
+    };
     ledger.version = 1;
     "canopy".clone_into(&mut ledger.source);
-    ledger
+    Ok(ledger)
 }
 
-fn write_ledger(wrapper: &Path, ledger: &Ledger) -> io::Result<()> {
+fn write_ledger(wrapper: &Dir, ledger: &Ledger) -> io::Result<()> {
     let mut text = serde_json::to_string_pretty(ledger).map_err(io::Error::other)?;
     text.push('\n');
-    let scratch = wrapper.join(format!("{SCRATCH}ledger"));
-    fs::write(&scratch, text)?;
-    fs::rename(&scratch, wrapper.join(LEDGER))
+    wrapper.replace_file(LEDGER, text.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::Target::{New, Owned};
     use super::*;
 
     /// Skill directory names under a staged tree.
@@ -301,10 +312,17 @@ mod tests {
         );
         let b = skill_dir(tmp.path(), "b", &[("SKILL.md", "---\nname: b\n---\n")]);
 
-        let first = stage_skills(&sources, "wrap", "d", &[input(a.clone(), "a")], None).unwrap();
+        let first = stage_skills(tmp.path(), "wrap", "d", &[input(a.clone(), "a")], New).unwrap();
         assert!(first.results[0].is_ok());
-        let second =
-            stage_skills(&sources, "wrap", "d", &[input(b, "b"), input(a, "a")], None).unwrap();
+        let owned = Owned(FileMap::new());
+        let second = stage_skills(
+            tmp.path(),
+            "wrap",
+            "d",
+            &[input(b, "b"), input(a, "a")],
+            owned,
+        )
+        .unwrap();
         assert!(second.results.iter().all(Result::is_ok));
         assert_eq!(
             staged_skill_names(&second.tree).keys().collect::<Vec<_>>(),
@@ -312,7 +330,7 @@ mod tests {
             "the earlier skill is kept"
         );
         assert!(second.tree.join("skills/a/refs/x.md").is_file());
-        let ledgers = read_ledgers(&sources);
+        let ledgers = read_ledgers(tmp.path());
         assert_eq!(ledgers["skill:custom:app/a"], "wrap");
         assert_eq!(ledgers["skill:custom:app/b"], "wrap");
         assert_eq!(
@@ -331,12 +349,11 @@ mod tests {
     #[test]
     fn a_bad_skill_fails_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let sources = source_dir(tmp.path(), "canopy");
         let good = skill_dir(tmp.path(), "good", &[("SKILL.md", "ok")]);
         let empty = skill_dir(tmp.path(), "empty", &[("notes.md", "no skill file")]);
         let missing = tmp.path().join("src/missing");
         let staged = stage_skills(
-            &sources,
+            tmp.path(),
             "wrap",
             "d",
             &[
@@ -344,7 +361,7 @@ mod tests {
                 input(missing, "missing"),
                 input(good, "good"),
             ],
-            None,
+            New,
         )
         .unwrap();
         assert!(
@@ -355,7 +372,7 @@ mod tests {
         );
         assert!(staged.results[1].is_err());
         assert!(staged.results[2].is_ok());
-        let ledgers = read_ledgers(&sources);
+        let ledgers = read_ledgers(tmp.path());
         assert!(
             ledgers.contains_key("skill:custom:app/good")
                 && !ledgers.contains_key("skill:custom:app/empty")
@@ -368,14 +385,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = skill_dir(tmp.path(), "linked", &[("SKILL.md", "ok")]);
         std::os::unix::fs::symlink("/etc/hosts", dir.join("hosts")).unwrap();
-        let staged = stage_skills(
-            &source_dir(tmp.path(), "canopy"),
-            "wrap",
-            "d",
-            &[input(dir, "linked")],
-            None,
-        )
-        .unwrap();
+        let staged = stage_skills(tmp.path(), "wrap", "d", &[input(dir, "linked")], New).unwrap();
         assert!(staged.results[0].is_err());
     }
 
@@ -386,14 +396,7 @@ mod tests {
         let real = skill_dir(tmp.path(), "real", &[("SKILL.md", "ok")]);
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let staged = stage_skills(
-            &source_dir(tmp.path(), "canopy"),
-            "wrap",
-            "d",
-            &[input(link, "link")],
-            None,
-        )
-        .unwrap();
+        let staged = stage_skills(tmp.path(), "wrap", "d", &[input(link, "link")], New).unwrap();
         assert!(
             staged.results[0]
                 .as_ref()
@@ -405,14 +408,14 @@ mod tests {
     #[test]
     fn a_lost_tree_is_restored_from_the_catalog_copy() {
         let tmp = tempfile::tempdir().unwrap();
-        let sources = source_dir(tmp.path(), "canopy");
         let mut seed = FileMap::new();
         seed.insert(
             fleet_plugins::RelPath::new("skills/kept/SKILL.md").unwrap(),
             "kept".into(),
         );
         let dir = skill_dir(tmp.path(), "new", &[("SKILL.md", "new")]);
-        let staged = stage_skills(&sources, "wrap", "d", &[input(dir, "new")], Some(seed)).unwrap();
+        let staged =
+            stage_skills(tmp.path(), "wrap", "d", &[input(dir, "new")], Owned(seed)).unwrap();
         assert_eq!(
             staged_skill_names(&staged.tree).keys().collect::<Vec<_>>(),
             ["kept", "new"]

@@ -268,7 +268,7 @@ impl ImportService {
                 .collect();
             for (n, result) in indices
                 .into_iter()
-                .zip(self.add_skills(&run, &plugin, &group).await)
+                .zip(self.add_skills(&view, &plugin, &group).await)
             {
                 results[n] = Some(result);
             }
@@ -448,14 +448,15 @@ impl ImportService {
             .map(|entry| (entry.config.name.to_string(), entry))
             .collect();
         let configured_staging = self.staging_dir(kind);
-        let staging = tokio::fs::canonicalize(&configured_staging)
+        let home = &self.deps.paths.home;
+        let canonical_home = tokio::fs::canonicalize(home)
             .await
-            .unwrap_or_else(|_| configured_staging.clone());
-        let dir = staging.clone();
+            .unwrap_or_else(|_| home.clone());
+        let staging = wrapper::source_dir(&canonical_home, kind.as_str());
+        let dir = home.clone();
         let ledgers = tokio::task::spawn_blocking(move || wrapper::read_ledgers(&dir))
             .await
             .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
-        let home = &self.deps.paths.home;
         #[cfg(windows)]
         let (projects, index) = if include_checkouts {
             tokio::task::spawn_blocking(move || {
@@ -478,9 +479,7 @@ impl ImportService {
             staging,
             configured_staging,
             ledgers,
-            home: tokio::fs::canonicalize(home)
-                .await
-                .unwrap_or_else(|_| home.clone()),
+            home: canonical_home,
             seeding: Self::seeding_supported(),
         })
     }
@@ -614,6 +613,65 @@ mod tests {
                 notes: Vec::new(),
             }),
         });
+    }
+
+    #[tokio::test]
+    async fn wrapper_refuses_skills_junction() {
+        use std::fs;
+
+        fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (fs::FileType, Vec<u8>)> {
+            let mut out = BTreeMap::new();
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let bytes = if let Ok(target) = fs::read_link(&path) {
+                    target.as_os_str().as_encoded_bytes().to_vec()
+                } else if path.is_dir() {
+                    out.extend(snapshot(&path));
+                    Vec::new()
+                } else {
+                    fs::read(&path).unwrap()
+                };
+                out.insert(path, (entry.file_type().unwrap(), bytes));
+            }
+            out
+        }
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let (kernel, lock) = open_test_kernel(base.path()).await.unwrap();
+        let root = base.path().join("canopy");
+        for name in ["first", "second"] {
+            let dir = root.join("skills/custom%3Aapp").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        }
+        fs::write(root.join("projects.json"), "[]").unwrap();
+        let ctx = RequestCtx::internal();
+        let apply = |name: &str| {
+            kernel.imports.apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &root,
+                vec![ImportItemId::new(format!("skill:custom:app/{name}"))],
+                ImportOptions::default(),
+            )
+        };
+        let first = apply("first").await.unwrap();
+        assert_eq!(first.results[0].outcome, ImportOutcome::Imported);
+        let staging = base.path().join("imports/canopy");
+        let skills = staging.join("canopy-custom-skills/plugin/skills");
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), "keep").unwrap();
+        crate::win_fs::create_test_junction(&skills.join("first/linked"), &outside);
+        let before = (snapshot(&staging), snapshot(&outside));
+        let catalog = kernel.deps.plugins.list().await.unwrap();
+        let second = apply("second").await.unwrap();
+        assert_eq!((snapshot(&staging), snapshot(&outside)), before);
+        assert_eq!(kernel.deps.plugins.list().await.unwrap(), catalog);
+        assert_eq!(second.results[0].outcome, ImportOutcome::Failed);
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 
     #[tokio::test]

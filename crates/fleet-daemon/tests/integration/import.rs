@@ -897,6 +897,54 @@ async fn skills_selected_later_join_their_plugin_without_losing_the_first() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wrapper_refuses_uncatalogued_directory() {
+    let env = Env::new().await;
+    let staging = env.paths.home.join("imports/canopy");
+    let wrapper = staging.join("canopy-custom-skills");
+    std::fs::create_dir_all(wrapper.join(".tmp-keep")).unwrap();
+    std::fs::write(wrapper.join("sentinel"), "keep").unwrap();
+    std::fs::write(
+        wrapper.join("import.json"),
+        r#"{"version":1,"source":"canopy","items":[]}"#,
+    )
+    .unwrap();
+    assert_wrapper_refusal(&env, &staging, &env.canopy()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrapper_refuses_linked_skills() {
+    let env = Env::new().await;
+    let first = env
+        .apply(&["skill:custom:app/notes-helper"], ImportOptions::default())
+        .await;
+    assert_eq!(first.results[0].outcome, ImportOutcome::Imported);
+    let staging = env.paths.home.join("imports/canopy");
+    let tree = staging.join("canopy-custom-skills/plugin");
+    let outside = env.root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), "keep").unwrap();
+    let link = tree.join("skills/notes-helper/linked");
+    std::os::unix::fs::symlink(&outside, link).unwrap();
+    assert_wrapper_refusal(&env, &staging, &outside).await;
+    std::fs::rename(tree.join("skills"), env.root.join("previous")).unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("skills")).unwrap();
+    assert_wrapper_refusal(&env, &staging, &outside).await;
+}
+
+async fn assert_wrapper_refusal(env: &Env, staging: &Path, outside: &Path) {
+    let catalog = env.plugins().await;
+    let before = tree_snapshot(staging);
+    let external = tree_snapshot(outside);
+    let report = env
+        .apply(&["skill:custom:app/quick-fix"], ImportOptions::default())
+        .await;
+    assert_eq!(tree_snapshot(outside), external);
+    assert_eq!(tree_snapshot(staging), before);
+    assert_eq!(env.plugins().await, catalog);
+    assert_eq!(report.results[0].outcome, ImportOutcome::Failed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn foreign_plugin_name_does_not_conflict_with_managed_mcp_server_name() {
     let env = Env::new().await;
     for name in ["canopy-custom-skills", "search"] {

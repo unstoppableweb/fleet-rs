@@ -46,7 +46,8 @@ pub(super) struct FleetView {
 
 impl FleetView {
     pub(super) fn is_owned(&self, entry: &PluginEntry, name: &str) -> bool {
-        matches!(&entry.source, PluginSource::Path { path, .. }
+        entry.name.as_str() == name
+            && matches!(&entry.source, PluginSource::Path { path, .. }
             if path == &self.staging.join(name).join("plugin")
                 || path == &self.configured_staging.join(name).join("plugin"))
     }

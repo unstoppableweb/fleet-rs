@@ -230,7 +230,7 @@ pub struct PluginService {
     build_id: Arc<str>,
     memo: Mutex<HashMap<String, Arc<EffectivePlugin>>>,
     /// Serializes catalog changes (held across clones: take it first).
-    catalog_lock: AsyncMutex<()>,
+    catalog_lock: Arc<AsyncMutex<()>>,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
     sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
@@ -274,7 +274,7 @@ impl PluginService {
             cfg,
             build_id: build_id.into(),
             memo: Mutex::new(HashMap::new()),
-            catalog_lock: AsyncMutex::new(()),
+            catalog_lock: Arc::new(AsyncMutex::new(())),
             selection_lock: Arc::new(AsyncMutex::new(())),
             sessions: OnceLock::new(),
             catalogs,
@@ -333,8 +333,8 @@ impl PluginService {
     /// Catalog lock for the atomic importer migration. Catalog mutations take
     /// this before the shared selection lock, so a migration holds the same
     /// order while it rechecks ownership and commits the replacement.
-    pub(crate) async fn lock_for_mcp_migration(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.catalog_lock.lock().await
+    pub(crate) async fn lock_for_import(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.catalog_lock.clone().lock_owned().await
     }
 
     /// Finishes the non-transactional side effects after a migration batch
@@ -435,13 +435,29 @@ impl PluginService {
     /// replacing an entry of the same name.
     pub async fn add(
         self: &Arc<Self>,
-        mut source: PluginSource,
+        source: PluginSource,
     ) -> ServiceResult<(PluginEntry, CatalogChange)> {
         let _guard = self.catalog_lock.lock().await;
+        self.add_locked(source, None).await
+    }
+
+    pub(crate) async fn add_locked(
+        &self,
+        mut source: PluginSource,
+        expected: Option<(&str, &Path)>,
+    ) -> ServiceResult<(PluginEntry, CatalogChange)> {
         if let PluginSource::Path { path, root } = &mut source {
             root.get_or_insert_with(|| path.clone());
         }
         let entry = self.ingest_source(source, false).await?;
+        if let Some((name, tree)) = expected
+            && (entry.name.as_str() != name
+                || !matches!(&entry.source, PluginSource::Path { path, .. } if path == tree))
+        {
+            return Err(ServiceError::invalid(
+                "the staged plugin changed during import",
+            ));
+        }
         self.ensure_catalog_names_available(std::slice::from_ref(&entry))
             .await?;
         let change = self.record(&entry).await?;

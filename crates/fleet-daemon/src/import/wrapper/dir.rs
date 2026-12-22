@@ -1,0 +1,281 @@
+use std::fs::File;
+use std::io::{self, ErrorKind, Write as _};
+use std::path::Path;
+use std::sync::Arc;
+
+#[cfg(windows)]
+use fleet_core::win_fs::{self as win, ChildDisposition, ChildKind};
+#[cfg(unix)]
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+
+#[derive(Debug)]
+pub(super) struct Dir {
+    file: File,
+    parent: Option<(Arc<Self>, String)>,
+    #[cfg(windows)]
+    _pins: Option<win::PinnedParent>,
+}
+
+impl Dir {
+    pub(super) fn staging(home: &Path, create: bool) -> io::Result<Arc<Self>> {
+        #[cfg(unix)]
+        let file = {
+            let parent = home
+                .parent()
+                .ok_or(ErrorKind::InvalidInput)?
+                .canonicalize()?;
+            let path = parent.join(home.file_name().ok_or(ErrorKind::InvalidInput)?);
+            fleet_core::attachment::paths::open_directory(&path)?
+        };
+        #[cfg(windows)]
+        let pins = win::open_dir_walk_pinned_no_follow(&std::path::absolute(home)?)?;
+        let mut dir = Arc::new(Self {
+            #[cfg(unix)]
+            file,
+            #[cfg(windows)]
+            file: pins.dir().try_clone()?,
+            #[cfg(windows)]
+            _pins: Some(pins),
+            parent: None,
+        });
+        for name in ["imports", "canopy"] {
+            dir = dir.child(name, create)?;
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn child(self: &Arc<Self>, name: &str, create: bool) -> io::Result<Arc<Self>> {
+        match self.directory(name, false) {
+            Err(error) if create && error.kind() == ErrorKind::NotFound => {
+                self.directory(name, true)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn directory(
+        self: &Arc<Self>,
+        name: &str,
+        exclusive: bool,
+    ) -> io::Result<Arc<Self>> {
+        if Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let file = self.open(name, true, exclusive)?;
+        let child = Arc::new(Self {
+            file,
+            parent: Some((self.clone(), name.to_owned())),
+            #[cfg(windows)]
+            _pins: None,
+        });
+        child.verify()?;
+        Ok(child)
+    }
+
+    pub(super) fn verify(&self) -> io::Result<()> {
+        if let Some((parent, name)) = &self.parent {
+            #[cfg(unix)]
+            {
+                let named = fs::statat(&parent.file, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+                let held = fs::fstat(&self.file)?;
+                if named.st_dev != held.st_dev
+                    || named.st_ino != held.st_ino
+                    || held.st_dev != fs::fstat(&parent.file)?.st_dev
+                {
+                    return Err(io::Error::other("staging directory changed"));
+                }
+            }
+            #[cfg(windows)]
+            crate::win_fs::check_existing_leaf(
+                name.as_ref(),
+                &crate::win_fs::long_leaf_name_from_handle(&self.file)?,
+            )?;
+            parent.verify()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn walk(self: &Arc<Self>, remove: bool, depth: usize) -> io::Result<()> {
+        if depth > 512 {
+            return Err(io::Error::other("staged directory too deep"));
+        }
+        for name in self.names()? {
+            let directory = self.is_dir(&name)?;
+            if directory {
+                self.child(&name, false)?.walk(remove, depth + 1)?;
+            }
+            if remove {
+                self.unlink(&name, directory)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let scratch = super::scratch_name();
+        let mut file = self.open(&scratch, false, true)?;
+        let written = file.write_all(bytes);
+        drop(file);
+        let result = written.and_then(|()| self.publish(&scratch, name, false));
+        if result.is_err() {
+            self.unlink(&scratch, false)?;
+        }
+        result
+    }
+
+    pub(super) fn publish(&self, scratch: &str, name: &str, directory: bool) -> io::Result<()> {
+        self.verify()?;
+        if self.is_dir(scratch)? != directory {
+            return Err(io::Error::other("staging entry changed"));
+        }
+        #[cfg(unix)]
+        {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if directory {
+                let dir = &self.file;
+                let flags = fs::RenameFlags::NOREPLACE;
+                return Ok(fs::renameat_with(dir, scratch, dir, name, flags)?);
+            }
+            Ok(fs::renameat(&self.file, scratch, &self.file, name)?)
+        }
+        #[cfg(windows)]
+        win::rename_handle_to(
+            &self.movable(scratch, directory)?,
+            &self.file,
+            name.as_ref(),
+            !directory,
+        )
+    }
+
+    pub(super) fn unlink(&self, name: &str, directory: bool) -> io::Result<()> {
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            let flags = if directory {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            Ok(fs::unlinkat(&self.file, name, flags)?)
+        }
+        #[cfg(windows)]
+        win::delete_handle(&self.movable(name, directory)?)
+    }
+}
+
+#[cfg(unix)]
+impl Dir {
+    pub(super) fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::Dir::read_from(&self.file)? {
+            let entry = entry?;
+            let name = entry.file_name().to_str().map_err(io::Error::other)?;
+            if !matches!(name, "." | "..") {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    pub(super) fn is_dir(&self, name: &str) -> io::Result<bool> {
+        let stat = fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => Ok(true),
+            FileType::RegularFile if stat.st_nlink == 1 => Ok(false),
+            _ => Err(io::Error::other("expected a plain staging entry")),
+        }
+    }
+
+    pub(super) fn open(&self, name: &str, directory: bool, create: bool) -> io::Result<File> {
+        if create {
+            self.verify()?;
+        }
+        let flags = OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | if directory {
+                if create {
+                    fs::mkdirat(&self.file, name, Mode::RWXU)?;
+                }
+                OFlags::RDONLY | OFlags::DIRECTORY
+            } else if create {
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL
+            } else {
+                if self.is_dir(name)? {
+                    return Err(ErrorKind::IsADirectory.into());
+                }
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY
+            };
+        Ok(fs::openat(&self.file, name, flags, Mode::RUSR | Mode::WUSR)?.into())
+    }
+}
+
+#[cfg(windows)]
+impl Dir {
+    pub(super) fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        win::visit_dir_entries(&self.file, |name, _| {
+            names.push(
+                name.into_string()
+                    .map_err(|_| io::Error::from(ErrorKind::InvalidData)),
+            );
+            true
+        })?;
+        names.into_iter().collect()
+    }
+
+    pub(super) fn is_dir(&self, name: &str) -> io::Result<bool> {
+        let file = self.existing(name, ChildKind::Any, 0)?;
+        let id = win::file_identity(&file)?;
+        if !id.is_dir() && id.links != 1 {
+            return Err(io::Error::other("expected a plain staging file"));
+        }
+        Ok(id.is_dir())
+    }
+
+    fn movable(&self, name: &str, directory: bool) -> io::Result<File> {
+        let kind = if directory {
+            ChildKind::Directory
+        } else {
+            ChildKind::File
+        };
+        self.existing(name, kind, win::DELETE)
+    }
+
+    fn existing(&self, name: &str, kind: ChildKind, access: u32) -> io::Result<File> {
+        win::open_child_no_follow(
+            &self.file,
+            name.as_ref(),
+            access | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE,
+            win::SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            kind,
+        )
+    }
+
+    pub(super) fn open(&self, name: &str, directory: bool, create: bool) -> io::Result<File> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+        let (kind, access) = if directory {
+            (ChildKind::Directory, win::DIR_READ_ACCESS)
+        } else if create {
+            (
+                ChildKind::File,
+                FILE_GENERIC_WRITE | win::FILE_READ_ATTRIBUTES,
+            )
+        } else {
+            (ChildKind::File, win::FILE_GENERIC_READ)
+        };
+        let disposition = if create {
+            ChildDisposition::CreateNew
+        } else {
+            ChildDisposition::OpenExisting
+        };
+        win::open_child_no_follow(
+            &self.file,
+            name.as_ref(),
+            access,
+            win::SHARE_NO_DELETE,
+            disposition,
+            kind,
+        )
+    }
+}
