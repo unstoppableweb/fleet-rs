@@ -678,14 +678,9 @@ impl InstanceLock {
         #[cfg(unix)]
         files::ensure_run_dir(&paths.run_dir)?;
         #[cfg(windows)]
-        let lock_deadline = std::time::Instant::now() + files::LOCK_RETRY_BUDGET;
-        #[cfg(windows)]
-        let file = files::acquire_instance_lock_file(
-            &run_dir_h,
-            &paths.run_dir,
-            tokio::time::Instant::from_std(lock_deadline),
-        )
-        .await?;
+        let file =
+            files::acquire_instance_lock_file(&run_dir_h, &paths.run_dir, files::LOCK_RETRY_BUDGET)
+                .await?;
         #[cfg(unix)]
         let file = FileLock::adopt(files::acquire_lock(&paths.run_dir, &paths.socket).await?);
         #[cfg(unix)]
@@ -762,7 +757,7 @@ impl InstanceLock {
                         &run_dir_h,
                         pf,
                         fleet_core::win_fs::SHARE_READ,
-                        lock_deadline,
+                        std::time::Instant::now() + files::LOCK_RETRY_BUDGET,
                     )
                     .map_err(|e| ServerError::io("pin named pipe name", &pipe_file, e))?;
                     let pin_id = fleet_core::win_fs::file_identity(&pipe_name_file)
@@ -789,20 +784,11 @@ impl InstanceLock {
                         pinned_pipe.to_string_lossy().into_owned(),
                         instance_id.as_bytes(),
                     );
-                    {
-                        let _write_guard =
-                            files::lock_holder_write_guard(&run_dir, &file, lock_deadline)?;
+                    files::lock_and_publish_holder(&run_dir, &file, files::LOCK_RETRY_BUDGET, || {
                         holder
                             .write_to_file(&file)
-                            .map_err(|e| ServerError::io("write lock holder", &run_dir, e))?;
-                        if let Err(err) =
-                            files::lock_marker_exclusive_blocking(&run_dir, &file, lock_deadline)
-                        {
-                            let _ = file.set_len(0);
-                            let _ = std::io::Write::flush(&mut &file);
-                            return Err(err);
-                        }
-                    }
+                            .map_err(|e| ServerError::io("write lock holder", &run_dir, e))
+                    })?;
                     Ok((pipe_name_file, pinned_pipe, instance_id, creation_time))
                 })();
                 let (pipe_name_file, pinned_pipe, instance_id, creation_time) = match publish_res {
@@ -1043,9 +1029,9 @@ fn rotate_pipe_name_blocking(
     #[cfg(test)] on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
 ) -> Result<PendingPipeRotation> {
     use fleet_core::win_ipc_acl as acl;
-    let deadline = std::time::Instant::now() + files::LOCK_RETRY_BUDGET;
     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
-    let write_guard = files::lock_holder_write_guard(run_dir, &lock.file, deadline)?;
+    let write_guard =
+        files::lock_holder_write_guard(run_dir, &lock.file, files::LOCK_RETRY_BUDGET)?;
     acl::unlock_range(&lock.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN)
         .map_err(|err| ServerError::io("unlock lock marker", run_dir, err))?;
     lock.pipe_name_file = None;
@@ -1060,7 +1046,7 @@ fn rotate_pipe_name_blocking(
             lock.run_dir(),
             pf,
             fleet_core::win_fs::SHARE_READ,
-            deadline,
+            std::time::Instant::now() + files::LOCK_RETRY_BUDGET,
         )
         .map_err(|err| ServerError::io("pin named pipe name", pipe_name, err))?;
         let pin_id = fleet_core::win_fs::file_identity(&pin)
@@ -1087,7 +1073,7 @@ fn rotate_pipe_name_blocking(
         holder
             .write_to_file(&lock.file)
             .map_err(|err| ServerError::io("write lock holder", run_dir, err))?;
-        files::lock_marker_exclusive_blocking(run_dir, &lock.file, deadline)?;
+        files::lock_marker_exclusive_blocking(run_dir, &lock.file, files::LOCK_RETRY_BUDGET)?;
         Ok((pin, pinned_pipe))
     })();
     match publish {

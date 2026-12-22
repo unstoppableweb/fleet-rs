@@ -545,36 +545,52 @@ impl HarnessDriver for FakeDriver {
                 ..fresh()
             },
         };
-        let child =
-            match (&self.supervisor, config.proc) {
-                (Some(supervisor), true) => {
-                    let policy = spec.env.iter().fold(
-                        EnvPolicy::safe_defaults(),
-                        |policy, (name, value)| match value {
-                            Some(value) => policy.set(name, value),
-                            None => policy.remove(name),
-                        },
-                    );
-                    spec.ensure_can_open()?;
-                    #[cfg(target_os = "macos")]
-                    let program = fake_cat(&spec.env)?;
-                    #[cfg(not(target_os = "macos"))]
-                    let program = "cat";
-                    Some(
-                        supervisor
-                            .spawn(
-                                SpawnSpec::new(program)
-                                    .env(policy)
-                                    .label(format!("fake-{}", spec.session)),
-                            )
-                            .map_err(|e| HarnessError::Launch {
-                                program: "cat".into(),
-                                message: e.to_string(),
-                            })?,
-                    )
-                }
-                _ => None,
-            };
+        let child = match (&self.supervisor, config.proc) {
+            (Some(supervisor), true) => {
+                #[cfg(windows)]
+                let base = EnvPolicy::allowlist(
+                    fleet_proc::SAFE_ENV_ALLOWLIST
+                        .iter()
+                        .copied()
+                        .chain(["SYSTEMROOT", "WINDIR"]),
+                );
+                #[cfg(not(windows))]
+                let base = EnvPolicy::safe_defaults();
+                let policy = spec
+                    .env
+                    .iter()
+                    .fold(base, |policy, (name, value)| match value {
+                        Some(value) => policy.set(name, value),
+                        None => policy.remove(name),
+                    });
+                spec.ensure_can_open()?;
+                #[cfg(target_os = "macos")]
+                let (spawn_spec, program_name) = (
+                    SpawnSpec::new(fake_cat(&spec.env)?)
+                        .env(policy)
+                        .label(format!("fake-{}", spec.session)),
+                    "cat",
+                );
+                #[cfg(windows)]
+                let (spawn_spec, program_name) = windows_fake_child_spec(spec.session, policy)?;
+                #[cfg(not(any(target_os = "macos", windows)))]
+                let (spawn_spec, program_name) = (
+                    SpawnSpec::new("cat")
+                        .env(policy)
+                        .label(format!("fake-{}", spec.session)),
+                    "cat",
+                );
+                Some(
+                    supervisor
+                        .spawn(spawn_spec)
+                        .map_err(|e| HarnessError::Launch {
+                            program: program_name.into(),
+                            message: e.to_string(),
+                        })?,
+                )
+            }
+            _ => None,
+        };
         if config.commands {
             let syntax = if config.dollar {
                 CommandSyntax::Dollar
@@ -628,6 +644,27 @@ impl HarnessDriver for FakeDriver {
             enqueue,
         }))
     }
+}
+
+#[cfg(windows)]
+fn windows_fake_child_spec(
+    session: SessionId,
+    policy: EnvPolicy,
+) -> Result<(SpawnSpec, &'static str), HarnessError> {
+    let findstr =
+        fleet_core::win_fs::system_executable("findstr.exe").map_err(|e| HarnessError::Launch {
+            program: "findstr.exe".into(),
+            message: e.to_string(),
+        })?;
+    // `findstr.exe $^` waits quietly on piped stdin without spawning a
+    // console and exits as soon as stdin closes.
+    Ok((
+        SpawnSpec::new(findstr)
+            .arg("$^")
+            .env(policy)
+            .label(format!("fake-{session}")),
+        "findstr.exe",
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -2496,17 +2533,17 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn open_proc(agent: &str, sup: &Supervisor) -> (Arc<dyn HarnessSession>, EventStream) {
         let (sink, stream) = channel(256);
-        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Fake, "/tmp".into());
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Fake, std::env::temp_dir());
         spec.harness.agent = Some(agent.into());
         let driver = FakeDriver::default().with_supervisor(sup.clone());
         let session = driver.open(spec, sink).await.unwrap();
         (session, stream)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn proc_sessions_hold_a_supervised_child_until_closed() {
         let sup = Supervisor::new();
@@ -2530,6 +2567,33 @@ mod tests {
             }
         }
         assert_eq!(sup.live_count(), 0, "the child is gone after close");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_proc_child_exits_when_stdin_closes() {
+        let sup = Supervisor::new();
+        let policy = EnvPolicy::allowlist(
+            fleet_proc::SAFE_ENV_ALLOWLIST
+                .iter()
+                .copied()
+                .chain(["SYSTEMROOT", "WINDIR"]),
+        )
+        .remove("PATH");
+        let (spawn_spec, program) = windows_fake_child_spec(SessionId::new(), policy).unwrap();
+        assert_eq!(program, "findstr.exe");
+        let mut child = sup.spawn(spawn_spec).unwrap();
+        assert_eq!(sup.live_count(), 1);
+        let stdin = child.take_stdin().expect("piped stdin");
+        assert_eq!(sup.live_count(), 1);
+        drop(stdin);
+        let exit = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child exits promptly after stdin closes")
+            .expect("reap child");
+        let _ = exit;
+        drop(child);
+        assert_eq!(sup.live_count(), 0);
     }
 
     #[cfg(unix)]

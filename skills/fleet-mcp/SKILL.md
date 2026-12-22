@@ -403,7 +403,7 @@ Create and change things:
   When adding ri creates multiple choices, name the agent
   in the request or set `[acp].default_agent` to keep your previous default.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
-  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
+  The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
@@ -571,9 +571,13 @@ Destructive (confirm with the user first):
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
   and branch). The reset discards uncommitted and ignored files, except `target/` and the
-  project's kept paths. A named checkout can also be clean and idle without being recycled;
-  `force` stops its sessions and permits discarding uncommitted work. Without `worktree` it takes the most recently recycled one.
-  Requires the `worktree.reuse` daemon feature.
+  project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
+  before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. A named checkout can also be clean and idle without being
+  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).
 
@@ -1062,6 +1066,7 @@ and advances the schedule. Do not schedule a replacement for an accepted send.
 whether it sent the message. Schedule a replacement only after you confirm that Fleet did
 not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
+On Windows, scheduled sends with non-empty attachments are refused with `Unsupported`.
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with
 `ResourceExhausted`.

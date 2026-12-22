@@ -1822,6 +1822,11 @@ daemon restart without a persisted counter or deleted-child records.
   folder before the store lookup and keeps that reservation through cleanup.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
+  On Windows, callers drop bound file handles before rollback; a rollback conflict
+  or interrupted claim leaves `.claim-*` entries in `.operations/`. While the
+  startup sweep tries to keep a nonempty `.operations` claim directory, it may
+  move that directory during cleanup, and automatic move recovery is not
+  performed.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -4314,7 +4319,8 @@ that harness is gone or at its usage limit and costs no model call.
   a protected owner-only DACL on `$FLEET_HOME/secrets` without tightening an
   existing directory; if `$FLEET_HOME/secrets` fails that check, inspect and fix
   its ACL or back up existing entries before moving aside an empty unprotected
-  directory. Attachment workspaces use the private move helpers on Windows.
+  directory. Attachment workspaces use the private move helpers and a
+  per-session `.staged.lock` file on Windows.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -5099,12 +5105,27 @@ updates instead:
   `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
   mirror; `create` flushes a pending prune only when it reuses a chosen slug or
   branch) → one shared background reaper per trash directory deletes with
-  bounded concurrency using `remove_dir_all_repairing` (also used for failed
+  bounded concurrency (the same cleanup logic applies to failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
-  every platform). When a delete is refused, `remove_dir_all_repairing` widens
-  owner directory permissions (`0o700`) inside the tree on Unix; on Windows it
-  retries transient sharing or lock violations (`32`/`33`), skips symlinks and
-  reparse points, unlinks multiply-linked read-only regular files via
+  every platform). Each reaper tracks at most 4,096 queued and active entries
+  in total. When capacity returns, one background sweep resumes from its
+  directory iterator. New overflow during a sweep requests one more pass.
+  A failed resume restarts the scan after a delay that doubles from 100 ms
+  to 30 s. The reaper stays busy until the scan succeeds. A move reports
+  “already gone” only if a no-follow lookup confirms the source is absent. After
+  a permission error, cleanup tries one repair and always retries deletion,
+  even if repair fails or reaches its limit. The delete result is final.
+  On Unix, a blocking thread opens the configured trash directory once.
+  Moves, scans and cleanup share the handle even if the path changes.
+  Moves refuse a handle with zero links. Standalone cleanup pins the parent.
+  Repair and deletion descend at most 1,024 directories without following
+  symlinks. Files do not count toward depth. Repair adds owner permissions
+  (`0o700`) on open directories. For unreadable directories Linux uses
+  a pinned handle and macOS uses a no-follow name relative to the parent.
+  On Windows, moves, scans and deletion use paths. Deletion retries transient
+  sharing or lock violations (`32`/`33`). Repair keeps at most 4,096 pending
+  paths, skips symlinks and reparse points, unlinks multiply-linked
+  read-only regular files via
   `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
   IGNORE_READONLY_ATTRIBUTE`) so surviving hard links stay read-only, and
   clears `readonly` on single-link files and directories before retrying.
@@ -5163,7 +5184,20 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged.
+     stop reuse and leave the old row unchanged. On Windows, the sweep detects
+     active or unverifiable checkout holders (resolving local disk roots to
+     their validated `HarddiskVolume` target and walking handle-relative
+     components without following reparse points, matching 128-bit directory
+     file identity), reports each PID, executable image name, and static
+     refusal reason for unverified processes, and returns conflict without
+     terminating processes. Only processes proven to have exited, proven to
+     belong to a different user, or proven to have both executable and working
+     directory outside the checkout clear; any unreadable or unproven process
+     (access denied on process open, unavailable token or start-time identity,
+     cross-logon session, unreadable working directory, denied handle-relative
+     path traversal, or network or directory-mounted volume working directory)
+     is classified as `Unknown` and refuses reuse. An incomplete ancestor walk
+     (for example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -12779,10 +12813,12 @@ uses local named pipes with owner-only protected DACLs, mutual `TokenUser`
 SID checks, file-based startup and instance locks, and fail-closed caller
 classification. Windows `FileVault` and daemon runtime file writes use
 `StagedPrivateFile` and handle-relative no-reparse checks. `fleet-daemon`
-implements the Windows NTFS attachment directory workspace and cleanup sweeps,
-while public upload staging and attachment delivery remain unsupported on
-Windows until `fleet-core` Windows delivery preparation lands. `fleet-git` and
-`fleet-github` run on Windows: `GitRunner` spawns `git.exe` suspended
+implements the Windows NTFS attachment directory workspace,
+`discard_staged_uploads`, local file references, and cleanup sweeps, while
+public upload staging, attachment delivery, and scheduled attachments remain
+unsupported on Windows until `fleet-core` Windows delivery preparation lands.
+`fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
+suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
 each invocation to an anonymous `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object
 before resuming its primary thread (terminating surviving helpers when the job

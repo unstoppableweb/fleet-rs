@@ -137,7 +137,7 @@ pub fn run_focus_check() -> Result<()> {
 
     // Enter on the selected row of a focused sidebar does the same. Arrow
     // keys only move the selection and keep the keyboard in the tree.
-    app.press("cmd-1")?;
+    app.press(crate::primary_key!("1"))?;
     app.with_state(|state, cx| {
         state.model.select_key(NodeKey::Session(third));
         cx.notify();

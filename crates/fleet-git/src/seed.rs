@@ -349,10 +349,10 @@ pub async fn seed_mirror(
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                tracing::warn!(mirror = %mirror.display(), error = %e, "failed to clean up partial mirror");
+                tracing::warn!(kind = ?e.kind(), "failed to clean up partial mirror");
             }
             Err(e) => {
-                tracing::warn!(mirror = %mirror.display(), error = %e, "partial mirror cleanup task failed");
+                tracing::warn!(panic = e.is_panic(), "partial mirror cleanup task failed");
             }
         }
     }
