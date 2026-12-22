@@ -12704,6 +12704,17 @@ async fn model_guard_gate_fork_restart_discards_an_unpublished_copy_and_known_na
         id: Some("synthetic-unpublished-child".into()),
         ..NativeRef::default()
     };
+    let copy = rig
+        .kernel
+        .deps
+        .store
+        .prepare_transcript_copy(
+            source,
+            child,
+            Some(original.last_turn.as_ref().unwrap().turn),
+        )
+        .await
+        .unwrap();
     rig.kernel
         .deps
         .store
@@ -12714,11 +12725,7 @@ async fn model_guard_gate_fork_restart_discards_an_unpublished_copy_and_known_na
                 endpoint: original.endpoint,
             },
             WriteCmd::RecordForkNative(child, native.clone()),
-            WriteCmd::CopyTranscript {
-                from: source,
-                to: child,
-                through: Some(original.last_turn.as_ref().unwrap().turn),
-            },
+            copy,
             WriteCmd::RecordForkCommit(child),
         ]))
         .await

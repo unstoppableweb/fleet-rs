@@ -1107,6 +1107,10 @@ async fn open_session_inner(
             };
             super::fork::record_native_fork(&env, attempt.child, copied.native.clone()).await?;
             let through = fork.boundary.as_ref().map(|(turn, _)| *turn);
+            let transcript = env
+                .store()
+                .prepare_transcript_copy(attempt.source, session.id, through)
+                .await?;
             let mut copy = Vec::with_capacity(5);
             if let Some((through, native_id)) = fork.boundary {
                 copy.push(WriteCmd::CheckForkSource {
@@ -1120,11 +1124,7 @@ async fn open_session_inner(
                     session: session.id,
                     item: fleet_core::event::Item::session_created(session.id, session.created_at),
                 },
-                WriteCmd::CopyTranscript {
-                    from: attempt.source,
-                    to: session.id,
-                    through,
-                },
+                transcript,
             ]);
             let source = attempt.source;
             if env

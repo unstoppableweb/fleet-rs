@@ -432,14 +432,7 @@ pub enum WriteCmd {
     /// Copied positions follow any destination preamble. The copy omits the
     /// source creation entry and all label history. Existing ids in the
     /// destination keep their rows.
-    CopyTranscript {
-        /// The session copied.
-        from: SessionId,
-        /// The session receiving the copy.
-        to: SessionId,
-        /// Inclusive upper bound on the ended turns; `None` copies the current transcript.
-        through: Option<TurnId>,
-    },
+    CopyTranscript(TranscriptCopy),
     /// Records that the session has published events up to `seq` (never
     /// lowers the stored value), so a later actor numbers its events above
     /// it whatever the wall clock says. A no-op for an unknown session.
@@ -722,6 +715,16 @@ pub struct WriteOutcome {
 
 type IdBytes = [u8; 16];
 
+/// A transcript copy prepared by [`crate::Store::prepare_transcript_copy`].
+#[derive(Debug, Clone)]
+pub struct TranscriptCopy {
+    from: IdBytes,
+    to: IdBytes,
+    through: Option<IdBytes>,
+    boundary: Option<i64>,
+    label_ids: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedWorktreeGroup {
     id: String,
@@ -933,11 +936,7 @@ pub(crate) enum Op {
         through: IdBytes,
         native_id: String,
     },
-    CopyTranscript {
-        from: IdBytes,
-        to: IdBytes,
-        through: Option<IdBytes>,
-    },
+    CopyTranscript(TranscriptCopy),
     SetSessionEventSeq {
         session: IdBytes,
         seq: i64,
@@ -1602,11 +1601,7 @@ impl WriteCmd {
                 through: *through.as_bytes(),
                 native_id,
             },
-            Self::CopyTranscript { from, to, through } => Op::CopyTranscript {
-                from: *from.as_bytes(),
-                to: *to.as_bytes(),
-                through: through.map(|turn| *turn.as_bytes()),
-            },
+            Self::CopyTranscript(copy) => Op::CopyTranscript(copy),
             Self::SetSessionEventSeq { session, seq } => Op::SetSessionEventSeq {
                 session: *session.as_bytes(),
                 seq: i64::try_from(seq).unwrap_or(i64::MAX),
@@ -1894,19 +1889,72 @@ impl ItemSeqs {
     }
 }
 
-fn label_item_positions(conn: &Connection, session: &IdBytes) -> Result<Vec<i64>> {
+pub(crate) fn prepare_transcript_copy(
+    conn: &Connection,
+    from: SessionId,
+    to: SessionId,
+    through: Option<TurnId>,
+) -> Result<WriteCmd> {
+    let from = *from.as_bytes();
+    let through = through.map(|turn| *turn.as_bytes());
+    let snapshot = conn.unchecked_transaction()?;
+    let boundary = through
+        .as_ref()
+        .map(|through| transcript_copy_boundary(&snapshot, &from, through))
+        .transpose()?;
+    let label_ids = transcript_copy_label_ids(&snapshot, &from, boundary)?;
+    snapshot.commit()?;
+    Ok(WriteCmd::CopyTranscript(TranscriptCopy {
+        from,
+        to: *to.as_bytes(),
+        through,
+        boundary,
+        label_ids: serde_json::to_string(&label_ids)?,
+    }))
+}
+
+fn transcript_copy_boundary(conn: &Connection, from: &IdBytes, through: &IdBytes) -> Result<i64> {
+    let (boundary, legacy_end): (Option<i64>, bool) = conn
+        .prepare_cached(
+            "SELECT (SELECT transcript_seq FROM turns \
+             WHERE session_id = ?1 AND turn_id = ?2 AND ended_at IS NOT NULL), \
+             EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
+             AND transcript_seq IS NULL AND ended_at IS NOT NULL)",
+        )?
+        .query_row(params![from, through], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if legacy_end {
+        return Err(StoreError::Refused(
+            "the source has a legacy turn with no recorded item sequence".into(),
+        ));
+    }
+    boundary.ok_or_else(|| {
+        StoreError::Refused("the source has no recorded item-sequence boundary".into())
+    })
+}
+
+fn transcript_copy_label_ids(
+    conn: &Connection,
+    from: &IdBytes,
+    boundary: Option<i64>,
+) -> Result<Vec<String>> {
     // Plain MessagePack includes the variant name. Compressed rows need
     // decoding, as do plain matches where a message may contain the name.
     let mut stmt = conn.prepare_cached(
-        "SELECT seq, data FROM items WHERE session_id = ?1 \
-         AND (substr(data, 1, 1) = ?2 OR instr(data, ?3) > 0)",
+        "SELECT hex(item_id), data FROM items WHERE session_id = ?1 AND item_id != ?1 \
+         AND (turn_id IS NULL \
+             OR (?2 IS NULL AND turn_id NOT IN \
+                 (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NULL)) \
+             OR (?2 IS NOT NULL AND turn_id IN \
+                 (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NOT NULL AND transcript_seq <= ?2))) \
+         AND (substr(data, 1, 1) = ?3 OR instr(data, ?4) > 0)",
     )?;
     let mut rows = stmt.query(params![
-        session,
+        from,
+        boundary,
         &[crate::codec::TAG_ZSTD][..],
         &b"session_labels"[..]
     ])?;
-    let mut positions = Vec::new();
+    let mut ids = Vec::new();
     while let Some(row) = rows.next()? {
         let data = row
             .get_ref(1)?
@@ -1916,10 +1964,10 @@ fn label_item_positions(conn: &Connection, session: &IdBytes) -> Result<Vec<i64>
             crate::codec::decode_item(data)?.body,
             fleet_core::event::ItemBody::SessionLabels { .. }
         ) {
-            positions.push(row.get(0)?);
+            ids.push(row.get(0)?);
         }
     }
-    Ok(positions)
+    Ok(ids)
 }
 
 pub(crate) fn delete_session_rows(
@@ -2706,28 +2754,7 @@ impl Op {
                 }
                 0
             }
-            Self::CopyTranscript { from, to, through } => {
-                let boundary = if let Some(through) = through {
-                    let (boundary, legacy_end): (Option<i64>, bool) = conn
-                    .prepare_cached(
-                        "SELECT (SELECT transcript_seq FROM turns \
-                         WHERE session_id = ?1 AND turn_id = ?2 AND ended_at IS NOT NULL), \
-                         EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
-                         AND transcript_seq IS NULL AND ended_at IS NOT NULL)",
-                    )?
-                    .query_row(params![from, through], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                    if legacy_end {
-                        return Err(StoreError::Refused(
-                            "the source has a legacy turn with no recorded item sequence".into(),
-                        ));
-                    }
-                    Some(boundary.ok_or_else(|| StoreError::Refused(
-                        "the source has no recorded item-sequence boundary".into(),
-                    ))?)
-                } else {
-                    None
-                };
-                let label_positions = serde_json::to_string(&label_item_positions(conn, from)?)?;
+            Self::CopyTranscript(TranscriptCopy { from, to, through, boundary, label_ids }) => {
                 // The next new item of `to` numbers above the copied ones.
                 let offset = seqs.last(conn, to)?;
                 seqs.forget(to);
@@ -2743,13 +2770,13 @@ impl Op {
                         "INSERT OR IGNORE INTO items (session_id, item_id, seq, turn_id, data, updated_at, blob, created_at) \
                          SELECT ?2, item_id, seq + ?3, turn_id, data, updated_at, blob, created_at FROM items \
                          WHERE session_id = ?1 AND item_id != ?1 \
-                         AND seq NOT IN (SELECT value FROM json_each(?5)) AND (turn_id IS NULL \
+                         AND item_id NOT IN (SELECT unhex(value) FROM json_each(?5)) AND (turn_id IS NULL \
                          OR (?4 IS NULL AND turn_id NOT IN \
                              (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NULL)) \
                          OR (?4 IS NOT NULL AND turn_id IN \
                              (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NOT NULL AND transcript_seq <= ?4)))",
                     )?
-                    .execute(params![from, to, offset, boundary, label_positions])?;
+                    .execute(params![from, to, offset, boundary, label_ids])?;
                 let reserved = conn.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM session_forks WHERE child = ?1)",
                 )?.query_row(params![to], |row| row.get::<_, bool>(0))?;
@@ -3142,7 +3169,7 @@ impl Op {
                 }
                 | Self::PublishAcpFork { .. }
                 | Self::PublishFork(..)
-                | Self::CopyTranscript { .. }
+                | Self::CopyTranscript(_)
                 | Self::DeleteProject(_)
                 | Self::SetProjectRanks(_)
                 | Self::SetWorktreeRanks(_)

@@ -665,9 +665,12 @@ daemon restart without a persisted counter or deleted-child records.
     registered, fleet copies the source's ended turns (through the captured
     point on Claude and ACP), their items and input records, and the persisted
     turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The copy
-    excludes the source creation item and all `session_labels` items. The
-    source is checked after admission and again after route validation. The
-    fork takes its last turn and `labels` map from the source after validation.
+    excludes the source creation item and all `session_labels` items. A read
+    under the source history hold finds the label item IDs among the items
+    eligible for the copy. The writer skips those IDs without decoding item
+    payloads. The source is checked after admission and again after route
+    validation. The fork takes its last turn and `labels` map from the source
+    after validation.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.

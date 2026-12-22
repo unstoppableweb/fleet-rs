@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use fleet_core::Timestamp;
+use fleet_core::{SessionId, Timestamp, TurnId};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
@@ -356,6 +356,23 @@ impl Store {
             check: Box::new(check),
         })))
         .await
+    }
+
+    /// Reads the copy boundary and label item IDs before the writer is queued.
+    /// `through` is inclusive. `None` includes the current ended turns.
+    /// The caller must keep source history stable through the write or fence
+    /// the commit against concurrent changes to that history.
+    ///
+    /// # Errors
+    /// A read or decode failure, or an unavailable turn boundary.
+    pub async fn prepare_transcript_copy(
+        &self,
+        from: SessionId,
+        to: SessionId,
+        through: Option<TurnId>,
+    ) -> Result<WriteCmd> {
+        self.read(move |conn| crate::ops::prepare_transcript_copy(conn, from, to, through))
+            .await
     }
 
     /// Applies a private fork copy in isolation and claims its commit immediately
