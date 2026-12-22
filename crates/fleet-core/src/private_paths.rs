@@ -8,6 +8,7 @@ use std::sync::RwLock;
 static FLEET_HOME: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 /// Registers the fleet home whose paths [`hide`] replaces with `$FLEET_HOME`.
+#[cfg(not(windows))]
 pub fn set_fleet_home(home: &Path) {
     let mut forms = vec![home.to_string_lossy().into_owned()];
     if let Ok(resolved) = std::fs::canonicalize(home) {
@@ -18,8 +19,38 @@ pub fn set_fleet_home(home: &Path) {
     }
 }
 
+/// Registers the fleet home whose paths [`hide`] replaces with `$FLEET_HOME`.
+#[cfg(windows)]
+pub fn set_fleet_home(home: &Path) {
+    use crate::win_fs as w;
+
+    let mut forms = vec![home.to_string_lossy().into_owned()];
+    if let Some(drive) = windows_local_drive_letter(home) {
+        if let Ok(abs) = std::path::absolute(home)
+            && windows_local_drive_letter(&abs).is_some()
+        {
+            forms.push(abs.to_string_lossy().into_owned());
+        }
+        if let Some(final_path) = w::ensure_local_drive_letter(drive)
+            .ok()
+            .and_then(|()| w::open_dir_walk_no_follow(home).ok())
+            .filter(|handle| w::ensure_handle_on_local_disk(handle).is_ok())
+            .and_then(|handle| w::handle_final_path(&handle).ok())
+            && windows_local_drive_letter(&final_path).is_some()
+        {
+            let raw = final_path.to_string_lossy().into_owned();
+            forms.push(w::strip_verbatim(&raw));
+            forms.push(raw);
+        }
+    }
+    if let Ok(mut homes) = FLEET_HOME.write() {
+        *homes = forms;
+    }
+}
+
 /// `text` with the registered fleet home shown as `$FLEET_HOME` and the
 /// user's home (`HOME`) as `~`.
+#[cfg(not(windows))]
 #[must_use]
 pub fn hide(text: &str) -> String {
     let homes = FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default();
@@ -27,7 +58,26 @@ pub fn hide(text: &str) -> String {
     hide_with(text, &homes, user.as_deref())
 }
 
+/// `text` with the registered fleet home shown as `$FLEET_HOME` and the
+/// user's home (`USERPROFILE` / `HOME`) as `~`.
+#[cfg(windows)]
+#[must_use]
+pub fn hide(text: &str) -> String {
+    let homes = FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default();
+    let mut users = Vec::new();
+    for var in ["USERPROFILE", "HOME"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+            && !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&val))
+        {
+            users.push(val);
+        }
+    }
+    hide_with_users(text, &homes, &users)
+}
+
 /// [`hide`] with explicit homes.
+#[cfg(not(windows))]
 #[must_use]
 pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) -> String {
     let mut homes: Vec<&str> = fleet_homes
@@ -47,6 +97,162 @@ pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) ->
     {
         out = replace_bounded(&out, user, "~");
     }
+    out
+}
+
+/// [`hide`] with explicit homes.
+#[cfg(windows)]
+#[must_use]
+pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) -> String {
+    let users: Vec<String> = user_home.into_iter().map(str::to_owned).collect();
+    hide_with_users(text, fleet_homes, &users)
+}
+
+#[cfg(windows)]
+fn hide_with_users(text: &str, fleet_homes: &[String], user_homes: &[String]) -> String {
+    let mut out = text.to_owned();
+    let mut posix_homes: Vec<&str> = fleet_homes
+        .iter()
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| h.starts_with('/') && h.len() > 1)
+        .collect();
+    posix_homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    for home in posix_homes {
+        out = out.replace(home, "$FLEET_HOME");
+    }
+    for variant in collect_windows_variants(fleet_homes) {
+        out = replace_windows_bounded(&out, &variant, "$FLEET_HOME");
+    }
+
+    let mut posix_users: Vec<&str> = user_homes
+        .iter()
+        .map(|u| u.trim_end_matches('/'))
+        .filter(|u| u.starts_with('/') && u.len() > 1)
+        .collect();
+    posix_users.sort_by_key(|u| std::cmp::Reverse(u.len()));
+    for user in posix_users {
+        out = replace_bounded(&out, user, "~");
+    }
+    for variant in collect_windows_variants(user_homes) {
+        out = replace_windows_bounded(&out, &variant, "~");
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_local_drive_letter(path: &Path) -> Option<u8> {
+    let raw = path.to_str().filter(|s| !s.contains('\0'))?;
+    let body = match raw.strip_prefix(r"\\?\") {
+        Some(rest) if rest.contains('/') => return None,
+        Some(rest) => rest,
+        None => raw,
+    };
+    crate::file_uri::is_windows_drive_path(body).then(|| body.as_bytes()[0])
+}
+
+#[cfg(windows)]
+fn valid_unc_body(body: &str) -> bool {
+    let mut parts = body.split(['\\', '/']);
+    let Some(server) = parts.next() else {
+        return false;
+    };
+    let Some(share) = parts.next() else {
+        return false;
+    };
+    !server.is_empty() && !share.is_empty()
+}
+
+#[cfg(windows)]
+fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
+    let mut variants = Vec::new();
+    for raw in inputs {
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let mut base_forms = Vec::new();
+        if trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\unc\"))
+        {
+            let rest = &trimmed[8..];
+            if !valid_unc_body(rest) {
+                continue;
+            }
+            let norm = rest.replace('/', "\\");
+            base_forms.push(format!(r"\\?\UNC\{norm}"));
+            base_forms.push(format!(r"\\{norm}"));
+        } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            if !crate::file_uri::is_windows_drive_path(rest) || rest.len() <= 3 {
+                continue;
+            }
+            let norm = rest.replace('/', "\\");
+            base_forms.push(format!(r"\\?\{norm}"));
+            base_forms.push(norm);
+        } else if let Some(rest) = trimmed
+            .strip_prefix(r"\\")
+            .or_else(|| trimmed.strip_prefix("//"))
+        {
+            if rest.starts_with("?\\") || rest.starts_with(".\\") || !valid_unc_body(rest) {
+                continue;
+            }
+            let norm = rest.replace('/', "\\");
+            base_forms.push(format!(r"\\?\UNC\{norm}"));
+            base_forms.push(format!(r"\\{norm}"));
+        } else if crate::file_uri::is_windows_drive_path(trimmed) && trimmed.len() > 3 {
+            let norm = trimmed.replace('/', "\\");
+            base_forms.push(format!(r"\\?\{norm}"));
+            base_forms.push(norm);
+        } else {
+            continue;
+        }
+        for form in base_forms {
+            let escaped = form.replace('\\', r"\\");
+            variants.push(escaped);
+            variants.push(form);
+        }
+    }
+    variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    variants.dedup();
+    variants
+}
+
+#[cfg(windows)]
+fn replace_windows_bounded(text: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let norm = |s: &str| s.to_ascii_lowercase().replace('/', "\\");
+    let (norm_text, norm_needle) = (norm(text), norm(needle));
+    let (mut out, mut start) = (String::with_capacity(text.len()), 0);
+    while let Some(rel) = norm_text[start..].find(&norm_needle) {
+        let idx = start + rel;
+        let end = idx + norm_needle.len();
+        let lead_ok = text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\' && c != '/');
+        let trail_ok = text[end..].chars().next().is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\\' | '/' | ':' | '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';'
+                )
+        });
+        if lead_ok && trail_ok {
+            out.push_str(&text[start..idx]);
+            out.push_str(with);
+            start = end;
+        } else {
+            let next = text[idx..]
+                .chars()
+                .next()
+                .map_or(text.len(), |c| idx + c.len_utf8());
+            out.push_str(&text[start..next]);
+            start = next;
+        }
+    }
+    out.push_str(&text[start..]);
     out
 }
 
@@ -100,6 +306,59 @@ mod tests {
         assert_eq!(
             hide_with("/u/me+work/bin/agy", &[], Some("/u/me")),
             "/u/me+work/bin/agy"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_homes_and_unc_paths_are_hidden() {
+        let fleet = vec![r"C:\Users\Alice\.fleet".to_owned()];
+        let user = Some(r"C:\Users\Alice");
+        assert_eq!(
+            hide_with(
+                r"spawn C:\Users\Alice\.fleet\bin\ri.exe and c:/users/alice/.fleet/acp in \\?\C:\Users\Alice\repo",
+                &fleet,
+                user,
+            ),
+            r"spawn $FLEET_HOME\bin\ri.exe and $FLEET_HOME/acp in ~\repo"
+        );
+        // Doubled-backslash Debug/JSON forms and surrounding delimiters.
+        assert_eq!(
+            hide_with(
+                r#"{"bin":"C:\\Users\\Alice\\.fleet\\ri.exe","env":"RI_HOME=C:\Users\Alice\.fleet","tag":<C:\Users\Alice>}"#,
+                &fleet,
+                user,
+            ),
+            r#"{"bin":"$FLEET_HOME\\ri.exe","env":"RI_HOME=$FLEET_HOME","tag":<~>}"#
+        );
+        // Prefix boundary: longer sibling names stay intact.
+        assert_eq!(
+            hide_with(
+                r"C:\Users\Alice2\file and fooC:\Users\Alice\.fleet",
+                &fleet,
+                user,
+            ),
+            r"C:\Users\Alice2\file and fooC:\Users\Alice\.fleet"
+        );
+        // UNC and verbatim UNC need both non-empty server and share.
+        let unc = vec![
+            r"\\filesrv\team\.fleet".to_owned(),
+            r"\\bareonly".to_owned(),
+            r"\\?\UNC\bareonly".to_owned(),
+        ];
+        assert_eq!(
+            hide_with(
+                r"err \\filesrv\team\.fleet\a and \\?\UNC\FILESRV\TEAM\.fleet\b and \\bareonly\x",
+                &unc,
+                None,
+            ),
+            r"err $FLEET_HOME\a and $FLEET_HOME\b and \\bareonly\x"
+        );
+        // Multiple Windows user home spellings (USERPROFILE + distinct HOME).
+        let users = vec![r"C:\Users\Alice".to_owned(), r"D:\Home\Alice".to_owned()];
+        assert_eq!(
+            hide_with_users(r"a C:\Users\Alice\x b D:\Home\Alice\y", &[], &users),
+            r"a ~\x b ~\y"
         );
     }
 }

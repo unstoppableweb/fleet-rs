@@ -998,6 +998,12 @@ impl PinnedParent {
     pub fn dir(&self) -> &File {
         &self.ancestors[self.ancestors.len() - 1]
     }
+
+    /// Returns all pinned ancestor directory handles from root to leaf.
+    #[must_use]
+    pub fn ancestors(&self) -> &[File] {
+        &self.ancestors
+    }
 }
 
 impl AsRef<File> for PinnedParent {

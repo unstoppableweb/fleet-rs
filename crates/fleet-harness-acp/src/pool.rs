@@ -2099,4 +2099,35 @@ mod tests {
         assert_eq!(supervisor.spawned_total(), 0);
         pool.shutdown().await;
     }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_ri_launch_error_redacts_fleet_home() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let home = dir.path().join("secret-fleet-home");
+        let bin_dir = home.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let ri_exe = bin_dir.join("ri.exe");
+        std::fs::write(&ri_exe, b"not-a-valid-win32-image").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor);
+        let ri = Arc::new(AcpAgentConfig::ri(&ri_exe, &home));
+        let err = pool.acquire(test_placement(&ri, None)).await.err();
+        let Some(HarnessError::Launch { program, message }) = err else {
+            panic!("expected Launch error, got {err:?}");
+        };
+        let home_str = home.to_string_lossy().into_owned();
+        assert!(
+            program.contains("$FLEET_HOME")
+                && !program.contains(&home_str)
+                && !program.contains("secret-fleet-home"),
+            "program must mask fleet home: {program}"
+        );
+        assert!(
+            !message.contains(&home_str) && !message.contains("secret-fleet-home"),
+            "launch diagnostic must mask fleet home: {message}"
+        );
+        pool.shutdown().await;
+    }
 }

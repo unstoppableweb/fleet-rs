@@ -550,9 +550,25 @@ impl Connection {
         };
         let mut child = gateway_env
             .spawn_session(&supervisor, spec, &agent.env, &env)
-            .map_err(|e| HarnessError::Launch {
-                program: agent.command.display().to_string(),
-                message: e.to_string(),
+            .map_err(|e| {
+                let program = agent.command.display().to_string();
+                let message = e.to_string();
+                #[cfg(windows)]
+                let (program, message) = {
+                    let redact = |text: String| {
+                        let masked = match agent.ri_fleet_home.as_deref() {
+                            Some(home) => {
+                                let via_home = crate::plugin_dir::hide_home(&text, home);
+                                let raw = home.to_string_lossy().into_owned();
+                                fleet_core::private_paths::hide_with(&via_home, &[raw], None)
+                            }
+                            None => text,
+                        };
+                        fleet_core::private_paths::hide(&masked)
+                    };
+                    (redact(program), redact(message))
+                };
+                HarnessError::Launch { program, message }
             })?;
         #[cfg(windows)]
         drop(launch);
