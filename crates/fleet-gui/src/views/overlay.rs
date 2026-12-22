@@ -948,8 +948,8 @@ impl Render for ProjectsMenu {
 
 // -- remove worktree ----------------------------------------------------------
 
-/// The remove-worktree confirmation, with a force option when needed or when
-/// the checkout's status is uncertain.
+/// The remove-worktree confirmation, with a force option when needed, when
+/// the checkout's status is uncertain, or after a removal without force.
 pub(super) struct ConfirmRemoveWorktree {
     state: Entity<AppState>,
     worktree: WorktreeId,
@@ -996,6 +996,7 @@ impl Render for ConfirmRemoveWorktree {
                     }),
                     s.model.worktree_counts(id).live,
                     node.status.is_none()
+                        || s.removal_tried(id)
                         || matches!(node.worktree.state, WorktreeState::Failed { .. }),
                 ),
                 None => (id.to_string(), String::new(), false, 0, false),
@@ -1034,7 +1035,7 @@ impl Render for ConfirmRemoveWorktree {
             } else {
                 (
                     "Remove without a check",
-                    "If Fleet cannot check this worktree, changes that are not committed are lost."
+                    "Changes that are not committed are lost, and running sessions are stopped."
                         .to_owned(),
                 )
             };
