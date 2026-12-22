@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_core::remote::{
     LeaseEnd, MessagingChannel, MintFailure, PairingOutcome, PairingRequest, RemoteErrorReason,
-    RemoteKind, RemoteState,
+    RemoteKind, RemoteState, valid_slack_id,
 };
 use fleet_relay::{
     DeviceInfo, DeviceKind, Platform,
@@ -738,7 +738,7 @@ async fn first_party_reply(
             request
                 .get(key)
                 .and_then(Value::as_str)
-                .filter(|text| (1..=256).contains(&text.encode_utf16().take(257).count()))
+                .filter(|text| valid_slack_id(text))
                 .ok_or_else(channel_unavailable)
         };
         let owner = host.owner().ok_or_else(channel_unavailable)?;

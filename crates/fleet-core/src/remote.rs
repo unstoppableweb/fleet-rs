@@ -30,6 +30,11 @@ impl MessagingChannel {
     }
 }
 
+/// Checks the byte length of a Slack thread or user message ID.
+pub fn valid_slack_id(id: &str) -> bool {
+    (1..=1024).contains(&id.len())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelSettings {

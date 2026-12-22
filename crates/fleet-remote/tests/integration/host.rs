@@ -1116,6 +1116,9 @@ async fn first_party_sessions_scope_messaging_calls() {
     let child = Controller::new(&env.stub, DeviceKind::Hosted)
         .await
         .unwrap();
+    let limit = "🦀".repeat(256);
+    let too_long = format!("{limit}x");
+    let mut refused = Vec::new();
     for (name, subject) in [
         ("slack", Some("Slack mentions")),
         ("telegram", Some("Telegram messages")),
@@ -1139,30 +1142,44 @@ async fn first_party_sessions_scope_messaging_calls() {
                 .await
                 .unwrap(),
         );
-        let limit = "🦀".repeat(128);
         for alias in [
             "app-advisor:slack-turn-status",
             "app-advisor:messaging-turn-status",
         ] {
-            let status = json!({"channel":alias,"args":[{"chatId":limit,"userMessageId":limit}]});
-            let result = ask(&rpc, "ipc.invoke", status.clone().into()).await;
+            let request = |fields| json!({"channel":alias,"args":[fields]});
+            let status = json!({"chatId":"c","userMessageId":"m"});
+            let result = ask(&rpc, "ipc.invoke", request(status.clone()).into()).await;
             if name != "slack" {
                 assert!(result.is_err(), "Status client {name}");
                 error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
                 continue;
             }
-            let reply = result.unwrap_or_else(|error| panic!("Status at 256 units: {error:?}"));
+            let reply = result.unwrap();
             assert_eq!(reply.to_json(), json!({"state":"not_found"}));
-            for (key, value) in [
-                ("extra", json!(true)),
-                ("chatId", json!(format!("{limit}x"))),
-                ("userMessageId", json!(format!("{limit}x"))),
+            for fields in [
+                json!({"chatId":"c","userMessageId":"m","extra":true}),
+                json!({"chatId":too_long,"userMessageId":"m"}),
+                json!({"chatId":"c","userMessageId":too_long}),
+                json!({"chatId":"","userMessageId":"m"}),
+                json!({"chatId":"c","userMessageId":""}),
+                json!({"wrongKey":"c","userMessageId":"m"}),
+                json!({"chatId":"c","wrongKey":"m"}),
             ] {
-                let mut invalid = status.clone();
-                invalid["args"][0][key] = value;
-                let result = ask(&rpc, "ipc.invoke", invalid.into()).await;
-                assert!(result.is_err(), "Status field {key}");
+                let result = ask(&rpc, "ipc.invoke", request(fields).into()).await;
                 error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+            }
+            for key in ["chatId", "userMessageId"] {
+                let mut fields = status.clone();
+                fields[key] = json!(limit);
+                match ask(&rpc, "ipc.invoke", request(fields).into()).await {
+                    Ok(reply) => assert_eq!(reply.to_json(), json!({"state":"not_found"})),
+                    Err(error) => {
+                        error_code(Err(error), rpc::codes::CHANNEL_UNAVAILABLE);
+                        refused.push(format!(
+                            "Status read refused {key} at 1024 bytes on {alias}"
+                        ));
+                    }
+                }
             }
         }
         let command_id = "é".repeat(256);
@@ -1234,6 +1251,7 @@ async fn first_party_sessions_scope_messaging_calls() {
     );
     assert_eq!(env.daemon_calls.load(Ordering::SeqCst), 0);
     finish(host, root).await;
+    assert!(refused.is_empty(), "\n{}", refused.join("\n"));
 }
 
 #[tokio::test]
