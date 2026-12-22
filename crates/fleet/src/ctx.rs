@@ -260,14 +260,20 @@ impl Ctx {
                             return Err(timeout()).context("could not connect to the fleet daemon");
                         }
                     };
-                    return match starting {
-                        Some(pid) => Ok(StatusOutcome::Starting(pid)),
-                        None if has_discovery => {
+                    if let Some(pid) = starting {
+                        return Ok(StatusOutcome::Starting(pid));
+                    }
+                    if tokio::time::Instant::now() >= dl {
+                        return if has_discovery {
                             Err(ClientError::NotRunning(self.paths.discovery.clone()))
                                 .context("discovery file does not match a running fleet daemon")
-                        }
-                        None => Ok(StatusOutcome::NotRunning),
-                    };
+                        } else {
+                            Ok(StatusOutcome::NotRunning)
+                        };
+                    }
+                    return self
+                        .classify_final_status_probe(dl, budget, probe_op(dl))
+                        .await;
                 }
                 Ok(Err(error)) if error.is_outdated_discovery() => {
                     if tokio::time::Instant::now() >= retry_dl {
@@ -316,7 +322,25 @@ impl Ctx {
         if tokio::time::Instant::now() >= dl {
             return Err(outdated).context("could not connect to the fleet daemon");
         }
-        match tokio::time::timeout_at(dl, probe_op(dl)).await {
+        self.classify_final_status_probe(dl, budget, probe_op(dl))
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn classify_final_status_probe<F>(
+        &self,
+        dl: tokio::time::Instant,
+        budget: std::time::Duration,
+        probe: F,
+    ) -> Result<StatusOutcome>
+    where
+        F: std::future::Future<Output = fleet_client::Result<(Option<Client>, bool)>>,
+    {
+        let timeout = || ClientError::Timeout {
+            method: "connect",
+            after: budget,
+        };
+        match tokio::time::timeout_at(dl, probe).await {
             Ok(Ok((Some(client), _))) => Ok(StatusOutcome::Connected(client)),
             Ok(Ok((None, true))) => Err(ClientError::NotRunning(self.paths.discovery.clone()))
                 .context("discovery file does not match a running fleet daemon"),
@@ -693,6 +717,112 @@ mod tests {
             .unwrap_err();
         assert_eq!(stall_start_calls.load(Ordering::Acquire), 1);
         assert_eq!(stall_post_probes.load(Ordering::Acquire), 1);
+        assert!(
+            matches!(
+                stall_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{stall_err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_status_probes_once_more_when_marker_is_absent_after_leftover() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(home.path());
+        let (client, daemon) = test_connected_client(4242).await.unwrap();
+
+        // Successor publishes discovery and clears the startup marker between the first probe
+        // and the marker check; the bounded final probe connects instead of failing as leftover.
+        let probe_calls = AtomicUsize::new(0);
+        let start_calls = AtomicUsize::new(0);
+        let outcome = ctx
+            .probe_status_with_ops(
+                Duration::from_secs(1),
+                |_| {
+                    let n = probe_calls.fetch_add(1, Ordering::AcqRel);
+                    let ready = client.clone();
+                    async move {
+                        if n == 0 {
+                            Ok((None, true))
+                        } else {
+                            Ok((Some(ready), true))
+                        }
+                    }
+                },
+                |_| {
+                    start_calls.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_calls.load(Ordering::Acquire), 2);
+        assert_eq!(start_calls.load(Ordering::Acquire), 1);
+        match outcome {
+            StatusOutcome::Connected(connected) => assert_eq!(connected.daemon().pid, 4242),
+            StatusOutcome::Starting(_) | StatusOutcome::NotRunning => {
+                panic!("expected Connected outcome from final probe")
+            }
+        }
+        drop(client);
+        let _ = daemon.await;
+
+        // When the final probe still sees leftover discovery with no live daemon, return the
+        // leftover discovery error.
+        let dead_probes = AtomicUsize::new(0);
+        let dead_starts = AtomicUsize::new(0);
+        let dead_err = ctx
+            .probe_status_with_ops(
+                Duration::from_secs(1),
+                |_| {
+                    dead_probes.fetch_add(1, Ordering::AcqRel);
+                    async { Ok((None, true)) }
+                },
+                |_| {
+                    dead_starts.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dead_probes.load(Ordering::Acquire), 2);
+        assert_eq!(dead_starts.load(Ordering::Acquire), 1);
+        assert!(
+            matches!(
+                dead_err.downcast_ref::<ClientError>(),
+                Some(ClientError::NotRunning(path)) if *path == ctx.paths.discovery
+            ),
+            "{dead_err:?}"
+        );
+
+        // When the final probe stalls past the shared deadline, return Timeout.
+        let stall_probes = AtomicUsize::new(0);
+        let stall_starts = AtomicUsize::new(0);
+        let stall_err = ctx
+            .probe_status_with_ops(
+                Duration::from_millis(40),
+                |_| {
+                    let n = stall_probes.fetch_add(1, Ordering::AcqRel);
+                    async move {
+                        if n == 0 {
+                            Ok((None, true))
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                },
+                |_| {
+                    stall_starts.fetch_add(1, Ordering::AcqRel);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stall_probes.load(Ordering::Acquire), 2);
+        assert_eq!(stall_starts.load(Ordering::Acquire), 1);
         assert!(
             matches!(
                 stall_err.downcast_ref::<ClientError>(),
