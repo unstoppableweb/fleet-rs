@@ -127,6 +127,14 @@ impl Reaper {
     /// Anything else is refused: the reaper only ever deletes inside its own
     /// trash. Returns whether the entry was newly queued. If the reaper
     /// is full, a background sweep resumes when capacity returns.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "Unix awaits open_trash; non-Unix targets share the async signature"
+        )
+    )]
     pub async fn enqueue(&self, entry: PathBuf) -> bool {
         #[cfg(windows)]
         let inside_trash = entry.file_name().is_some()

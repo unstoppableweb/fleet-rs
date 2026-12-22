@@ -6,7 +6,8 @@
 //!
 //! Exit codes: 0 success (including a queued send receipt); 1 failure
 //! (including a started `--wait` turn that did not complete); 2 usage error;
-//! 3 `fleet daemon status` with no daemon;
+//! 3 `fleet daemon status` with no daemon (on Windows, leftover
+//! `run/daemon.json` without a live daemon or verified startup marker exits 1);
 //! 4 conditional state mismatch; 5 unsupported conditional-send option or steering operation.
 
 const BUILD_ID: &str = env!("FLEET_BUILD_ID_RESOLVED");

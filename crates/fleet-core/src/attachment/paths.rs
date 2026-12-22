@@ -926,7 +926,8 @@ impl AdmittedSource {
         self.path
     }
 
-    /// Verifies that an opened handle matches the admitted Windows file identity.
+    /// Verifies that an opened handle matches the admitted file identity on Windows.
+    /// On non-Windows platforms this checks only that the admitted path is absolute.
     ///
     /// # Errors
     /// Returns an error if the handle no longer matches the admitted file identity.
@@ -997,6 +998,8 @@ pub struct SourceLocation<'a> {
     deferred_error: Option<io::Error>,
     #[cfg(windows)]
     deadline: std::time::Instant,
+    #[cfg(windows)]
+    traversed_dirs: Vec<(PathBuf, fs::File)>,
 }
 
 /// Rejects relative paths and, on Windows, UNC, device, non-disk verbatim, and non-local drives.
@@ -1069,13 +1072,13 @@ impl<'a> SourceLocation<'a> {
     fn resolve_with_budget(path: &'a Path, budget: &ProbeBudget<'_>) -> io::Result<Self> {
         reject_unc_or_device(path)?;
         budget.check()?;
-        let (mut handle, mut deferred_error) = (None, None);
-        let resolved =
-            open_source_for_location_bounded(path, budget).map(|(file, real, deferred)| {
-                handle = Some(file);
-                deferred_error = deferred;
-                real
-            });
+        let (mut handle, mut deferred_error, mut traversed_dirs) = (None, None, Vec::new());
+        let resolved = open_source_for_location_bounded(path, budget).map(|opened| {
+            handle = Some(opened.file);
+            deferred_error = opened.deferred;
+            traversed_dirs = opened.traversed_dirs;
+            opened.real
+        });
         let (real, missing) = match resolved {
             Ok(real) => (real, None),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(probe_timed_out()),
@@ -1099,6 +1102,7 @@ impl<'a> SourceLocation<'a> {
             handle,
             deferred_error,
             deadline: budget.deadline,
+            traversed_dirs,
         })
     }
 
@@ -1438,15 +1442,16 @@ fn source_policy_with_impl(
     };
     #[cfg(not(windows))]
     let fleet_home = fleet_home.canonicalize().map_err(|_| protected())?;
-    let own = checkout.is_some_and(|root| {
+    let own_checkout = checkout.filter(|root| {
         root.strip_prefix(fleet_home.join("worktrees"))
             .is_ok_and(|suffix| suffix.components().count() == 2)
-            && real.starts_with(root)
-    }) || session.is_some_and(|id| {
-        let dir = fleet_home.join("attachments").join(id.to_string());
-        real.parent()
-            .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
     });
+    let own = own_checkout.is_some_and(|root| real.starts_with(root))
+        || session.is_some_and(|id| {
+            let dir = fleet_home.join("attachments").join(id.to_string());
+            real.parent()
+                .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
+        });
     let default_home = home.join(".fleet");
     #[cfg(windows)]
     let inside_default = if own {
@@ -1493,7 +1498,7 @@ fn source_policy_with_impl(
             .collect::<Vec<_>>()
     });
     #[cfg(windows)]
-    let extra_roots: Vec<PathBuf> = {
+    let (extra_roots, alt_default_fleet): (Vec<PathBuf>, Option<PathBuf>) = {
         let appdata_for = |base: &Path| {
             let roaming = base.join("AppData").join("Roaming");
             let local = base.join("AppData").join("Local");
@@ -1527,11 +1532,13 @@ fn source_policy_with_impl(
                 ]
             });
         let mut alt_home = Vec::new();
+        let mut alt_default_fleet = None;
         if let Some(alt) = configured_with(env_var, "HOME").filter(|path| path.is_absolute())
             && !bounded_same_dir(&alt, home, remote_lane, budget)?
         {
+            let alt_fleet = alt.join(".fleet");
             let inside_alt = if own {
-                match bounded_canonicalize_path(&alt.join(".fleet"), remote_lane, budget) {
+                match bounded_canonicalize_path(&alt_fleet, remote_lane, budget) {
                     Ok(default) => fleet_home.starts_with(default),
                     Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                         return Err(probe_timed_out());
@@ -1541,6 +1548,9 @@ fn source_policy_with_impl(
             } else {
                 false
             };
+            if inside_alt {
+                alt_default_fleet = Some(alt_fleet);
+            }
             alt_home.extend(
                 PROTECTED_HOME_PATHS
                     .iter()
@@ -1555,15 +1565,18 @@ fn source_policy_with_impl(
             );
             alt_home.extend(appdata_for(&alt));
         }
-        appdata_for(home)
-            .into_iter()
-            .chain(env_roaming)
-            .chain(env_local)
-            .chain(alt_home)
-            .collect()
+        (
+            appdata_for(home)
+                .into_iter()
+                .chain(env_roaming)
+                .chain(env_local)
+                .chain(alt_home)
+                .collect(),
+            alt_default_fleet,
+        )
     };
     let roots = (!own)
-        .then_some(fleet_home)
+        .then(|| fleet_home.clone())
         .into_iter()
         .chain(
             PROTECTED_HOME_PATHS
@@ -1587,6 +1600,44 @@ fn source_policy_with_impl(
     ]);
     #[cfg(windows)]
     {
+        if !location.traversed_dirs.is_empty() {
+            let roots: Vec<PathBuf> = roots.collect();
+            check_against_with_ops_and_budget(
+                location.original,
+                real,
+                location.missing.as_ref().map(|(base, _)| base.as_path()),
+                location.handle.as_ref(),
+                roots.iter().cloned(),
+                ops,
+                budget,
+            )?;
+            for (dir_real, dir_handle) in &location.traversed_dirs {
+                let own_dir = own
+                    && (own_checkout.is_some_and(|root| dir_real.starts_with(root))
+                        || session.is_some_and(|id| {
+                            let dir = fleet_home.join("attachments").join(id.to_string());
+                            dir_real == &dir || dir_real == &dir.join("staged")
+                        }));
+                let extra_fleet = (own && !own_dir)
+                    .then(|| {
+                        std::iter::once(fleet_home.clone())
+                            .chain(inside_default.then(|| default_home.clone()))
+                            .chain(alt_default_fleet.clone())
+                    })
+                    .into_iter()
+                    .flatten();
+                check_against_with_ops_and_budget(
+                    dir_real,
+                    dir_real,
+                    None,
+                    Some(dir_handle),
+                    roots.iter().cloned().chain(extra_fleet),
+                    ops,
+                    budget,
+                )?;
+            }
+            return Ok(());
+        }
         check_against_with_ops_and_budget(
             location.original,
             real,
@@ -1740,7 +1791,7 @@ fn missing_location_windows_checked(
     chk: crate::win_fs::Step<'_>,
 ) -> io::Result<(PathBuf, PathBuf)> {
     let path = normalize_ordinary_curdir(path)?;
-    match crate::win_fs::walk_existing_prefix_pinned_no_follow_checked(&path, chk) {
+    match crate::win_fs::walk_existing_prefix_pinned_no_follow_short_checked(&path, chk) {
         Ok((pinned, tail)) => {
             let parent = pinned.last().ok_or_else(protected)?;
             let first = tail.first().ok_or_else(protected)?;
@@ -1764,14 +1815,8 @@ fn missing_location_windows_checked(
         Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
             for ancestor in path.ancestors().skip(1) {
                 chk()?;
-                match crate::win_fs::open_file_walk_no_follow_checked(
-                    ancestor,
-                    crate::win_fs::FILE_READ_ATTRIBUTES,
-                    crate::win_fs::SHARE_ALL,
-                    chk,
-                ) {
-                    Ok(file) => {
-                        check_handle_identity_checked(&file, false, chk)?;
+                match open_source_no_follow_checked(ancestor, chk) {
+                    Ok((file, base)) => {
                         chk()?;
                         if !file.metadata()?.is_file() {
                             return Err(protected());
@@ -1784,7 +1829,6 @@ fn missing_location_windows_checked(
                         {
                             return Err(protected());
                         }
-                        let base = crate::win_fs::handle_final_path_checked(&file, chk)?;
                         let name = base.join(suffix);
                         return Ok((base, name));
                     }
@@ -1884,10 +1928,12 @@ fn handle_proven_distinct_checked(
     if csid == rsid {
         return Ok(false);
     }
-    if !rid.is_dir() {
-        return Ok(true);
-    }
-    match crate::win_fs::is_proven_outside_dir_handle_checked(cf, rf, chk) {
+    let res = if rid.is_dir() {
+        crate::win_fs::is_proven_outside_dir_handle_checked(cf, rf, chk)
+    } else {
+        crate::win_fs::is_proven_distinct_file_handle_checked(cf, rf, chk)
+    };
+    match res {
         Ok(outside) => Ok(outside),
         Err(err) if is_timed_out(&err) => Err(probe_timed_out()),
         Err(_) => Ok(false),
@@ -1973,6 +2019,14 @@ fn resolve_blocking_regular_file_ancestor_checked(
         }
     }
     AbsentRootCheck::Indeterminate
+}
+
+#[cfg(all(test, windows))]
+fn resolve_plainly_absent_root(root: &Path) -> Option<PathBuf> {
+    match resolve_plainly_absent_root_checked(root, &|| Ok(())) {
+        AbsentRootCheck::ConfirmedAbsent(path) => Some(path),
+        AbsentRootCheck::Indeterminate | AbsentRootCheck::TimedOut => None,
+    }
 }
 
 #[cfg(windows)]
@@ -2113,11 +2167,26 @@ fn protected_root_allows_sibling_exception_checked(
         };
         handle_proven_distinct_checked(&cf, csid, &df, did, dsid, chk)
     };
+    let check_handle = |rf: &fs::File| -> io::Result<bool> {
+        let rid = match crate::win_fs::file_identity_checked(rf, chk) {
+            Ok(id) => id,
+            Err(err) if is_timed_out(&err) => return Err(probe_timed_out()),
+            Err(_) => return Ok(false),
+        };
+        let Ok(rsid) = rid.stable_id() else {
+            return Ok(false);
+        };
+        handle_proven_distinct_checked(&cf, csid, rf, rid, rsid, chk)
+    };
     let Ok(norm_root) = normalize_ordinary_curdir(root) else {
         return Ok(false);
     };
-    match crate::win_fs::open_entry_walk_pinned_no_follow_checked(&norm_root, true, chk) {
-        Ok((_pin, rf)) => {
+    match crate::win_fs::inspect_walk_no_follow_checked(&norm_root, chk) {
+        Ok(
+            crate::win_fs::WalkProbe::Entry(rf)
+            | crate::win_fs::WalkProbe::BlockedByRegularFile(rf),
+        ) => check_handle(&rf),
+        Ok(crate::win_fs::WalkProbe::ReparseEntry(rf)) => {
             let rid = match crate::win_fs::file_identity_checked(&rf, chk) {
                 Ok(id) => id,
                 Err(err) if is_timed_out(&err) => return Err(probe_timed_out()),
@@ -2126,22 +2195,15 @@ fn protected_root_allows_sibling_exception_checked(
             let Ok(rsid) = rid.stable_id() else {
                 return Ok(false);
             };
-            if rid.is_reparse_point() {
-                return if csid == rsid {
-                    Ok(false)
-                } else {
-                    check_resolved()
-                };
+            if csid == rsid {
+                Ok(false)
+            } else {
+                check_resolved()
             }
-            handle_proven_distinct_checked(&cf, csid, &rf, rid, rsid, chk)
         }
+        Ok(crate::win_fs::WalkProbe::IntermediateReparse) => check_resolved(),
+        Ok(crate::win_fs::WalkProbe::AbsentOrdinary) => Ok(true),
         Err(err) if is_timed_out(&err) => Err(probe_timed_out()),
-        Err(err) if absent(&err) => match resolve_plainly_absent_root_checked(&norm_root, chk) {
-            AbsentRootCheck::ConfirmedAbsent(_) => Ok(true),
-            AbsentRootCheck::Indeterminate => Ok(false),
-            AbsentRootCheck::TimedOut => Err(probe_timed_out()),
-        },
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => check_resolved(),
         Err(_) => Ok(false),
     }
 }
@@ -2651,10 +2713,29 @@ fn check_against_with_ops_impl(
                 {
                     let missing_root = run_ops_plainly_absent(ops, &root, remote_lane, budget)?
                         .ok_or_else(protected)?;
-                    if existing.is_some()
-                        && path_within_windows_bounded(real, &missing_root, remote_lane, budget)?
-                    {
-                        return Err(protected());
+                    if existing.is_some() {
+                        if needs_cross_authority_handle_check(real, &missing_root) {
+                            let missing_base =
+                                match missing_location_windows_bounded(&missing_root, budget) {
+                                    Ok((base, _)) => base,
+                                    Err(err) if is_timed_out(&err) => {
+                                        return Err(probe_timed_out());
+                                    }
+                                    Err(_) => missing_root.clone(),
+                                };
+                            if windows_matches_protected_handle_bounded(
+                                real,
+                                existing,
+                                &missing_base,
+                                remote_lane,
+                                budget,
+                            )? {
+                                return Err(protected());
+                            }
+                        }
+                        if path_within_windows_bounded(real, &missing_root, remote_lane, budget)? {
+                            return Err(protected());
+                        }
                     }
                 }
                 #[cfg(not(windows))]
@@ -2667,7 +2748,15 @@ fn check_against_with_ops_impl(
         };
         #[cfg(windows)]
         let inside = path_within_windows_bounded(real, &protected_root, remote_lane, budget)?
-            || windows_matches_protected_root(&mut candidate_state, &protected_root, ops, budget)?;
+            || windows_matches_protected_root(&mut candidate_state, &protected_root, ops, budget)?
+            || (needs_cross_authority_handle_check(real, &protected_root)
+                && windows_matches_protected_handle_bounded(
+                    real,
+                    existing,
+                    &protected_root,
+                    remote_lane,
+                    budget,
+                )?);
         #[cfg(not(windows))]
         let inside = path_within(real, &protected_root);
         #[cfg(unix)]
@@ -2785,6 +2874,81 @@ fn windows_matches_protected_root(
 }
 
 #[cfg(windows)]
+fn needs_cross_authority_handle_check(real: &Path, other: &Path) -> bool {
+    !crate::win_fs::same_authority(real, other)
+        && (!crate::win_fs::is_local_drive_path(real) || crate::win_fs::is_local_drive_path(other))
+}
+
+#[cfg(windows)]
+fn open_cross_authority_candidate_checked(
+    real: &Path,
+    existing: Option<&Path>,
+    chk: crate::win_fs::Step<'_>,
+) -> io::Result<(fs::File, crate::win_fs::StableFileId)> {
+    open_candidate_anchor_no_follow_checked(existing.unwrap_or(real), chk)
+}
+
+#[cfg(windows)]
+fn windows_matches_protected_handle_bounded(
+    real: &Path,
+    existing: Option<&Path>,
+    protected_root: &Path,
+    remote_lane: ProbeLane,
+    budget: &ProbeBudget<'_>,
+) -> io::Result<bool> {
+    let real_owned = real.to_path_buf();
+    let existing_owned = existing.map(Path::to_path_buf);
+    let root_owned = protected_root.to_path_buf();
+    budget.run_cancellable_in(remote_lane, move |cancelled, deadline| {
+        let chk = || probe_step_check(cancelled, deadline);
+        windows_matches_protected_handle_checked(
+            &real_owned,
+            existing_owned.as_deref(),
+            &root_owned,
+            &chk,
+        )
+    })
+}
+
+#[cfg(windows)]
+fn windows_matches_protected_handle_checked(
+    real: &Path,
+    existing: Option<&Path>,
+    protected_root: &Path,
+    chk: crate::win_fs::Step<'_>,
+) -> io::Result<bool> {
+    let same_auth = crate::win_fs::same_authority(real, protected_root);
+    if same_auth && existing.is_some() {
+        return Ok(false);
+    }
+    let (_p, pf) =
+        match crate::win_fs::open_entry_walk_pinned_no_follow_checked(protected_root, false, chk) {
+            Ok(pair) => pair,
+            Err(err) if is_timed_out(&err) => return Err(probe_timed_out()),
+            Err(_) => return Ok(!same_auth),
+        };
+    let pid = match crate::win_fs::file_identity_checked(&pf, chk) {
+        Ok(id) => id,
+        Err(err) if is_timed_out(&err) => return Err(probe_timed_out()),
+        Err(_) => return Ok(!same_auth),
+    };
+    if same_auth && pid.is_dir() {
+        return Ok(false);
+    }
+    let Ok(psid) = pid.stable_id() else {
+        return Ok(!same_auth);
+    };
+    let (cf, csid) = match open_cross_authority_candidate_checked(real, existing, chk) {
+        Ok(anchor) => anchor,
+        Err(err) if is_timed_out(&err) => return Err(probe_timed_out()),
+        Err(_) => return Ok(true),
+    };
+    Ok(!handle_proven_distinct_checked(
+        &cf, csid, &pf, pid, psid, chk,
+    )?)
+}
+
+#[cfg(windows)]
 fn is_unnamed_source_stream_checked(
     handle: &fs::File,
     final_path: &Path,
@@ -2807,22 +2971,30 @@ fn has_trailing_sep(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+struct OpenedSource {
+    file: fs::File,
+    real: PathBuf,
+    deferred: Option<io::Error>,
+    traversed_dirs: Vec<(PathBuf, fs::File)>,
+}
+
+#[cfg(windows)]
 fn open_source_no_follow_checked(
     path: &Path,
     chk: crate::win_fs::Step<'_>,
 ) -> io::Result<(fs::File, PathBuf)> {
-    let (file, real, deferred) = open_source_for_location_checked(path, chk)?;
-    if let Some(error) = deferred {
+    let opened = open_source_for_location_checked(path, chk)?;
+    if let Some(error) = opened.deferred {
         return Err(error);
     }
-    Ok((file, real))
+    Ok((opened.file, opened.real))
 }
 
 #[cfg(windows)]
 fn open_source_for_location_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
-) -> io::Result<(fs::File, PathBuf, Option<io::Error>)> {
+) -> io::Result<OpenedSource> {
     let lane = classify_no_follow_lane(path);
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -2835,20 +3007,32 @@ fn open_source_for_location_bounded(
 fn open_source_for_location_checked(
     path: &Path,
     chk: crate::win_fs::Step<'_>,
-) -> io::Result<(fs::File, PathBuf, Option<io::Error>)> {
+) -> io::Result<OpenedSource> {
     let trailing_sep = has_trailing_sep(path);
-    let norm = normalize_ordinary_curdir(path)?;
-    let dir_spelling = trailing_sep || crate::win_fs::is_directory_spelling(&norm)?;
-    let (_parent, file) =
-        crate::win_fs::open_entry_walk_pinned_no_follow_checked(&norm, false, chk)?;
+    let (_parent, file, popped_dirs) =
+        crate::win_fs::open_source_walk_pinned_no_follow_checked(path, chk)?;
     check_handle_identity_checked(&file, false, chk)?;
-    let not_a_dir = dir_spelling && !crate::win_fs::file_identity_checked(&file, chk)?.is_dir();
+    let not_a_dir = trailing_sep && !crate::win_fs::file_identity_checked(&file, chk)?.is_dir();
     let real = crate::win_fs::handle_final_path_checked(&file, chk)?;
     if !is_unnamed_source_stream_checked(&file, &real, chk)? {
         return Err(protected());
     }
+    let mut traversed_dirs = Vec::with_capacity(popped_dirs.len());
+    for dir in popped_dirs {
+        check_handle_identity_checked(&dir, false, chk)?;
+        let dir_real = crate::win_fs::handle_final_path_checked(&dir, chk)?;
+        if !is_unnamed_source_stream_checked(&dir, &dir_real, chk)? {
+            return Err(protected());
+        }
+        traversed_dirs.push((dir_real, dir));
+    }
     let deferred = not_a_dir.then(|| io::ErrorKind::NotADirectory.into());
-    Ok((file, real, deferred))
+    Ok(OpenedSource {
+        file,
+        real,
+        deferred,
+        traversed_dirs,
+    })
 }
 
 #[cfg(windows)]
@@ -3014,6 +3198,25 @@ impl PreparedAttachment {
             bind_expected_parent_id_bounded(home, &session_name, path, &budget)?
         };
         let file = file.into();
+        #[cfg(windows)]
+        let file = match Arc::try_unwrap(file) {
+            Ok(owned) => {
+                let lane = classify_no_follow_lane(path);
+                let reopened = budget.run_cancellable_in(lane, move |cancelled, deadline| {
+                    let chk = || probe_step_check(cancelled, deadline);
+                    if crate::win_fs::file_identity_checked(&owned, &chk)
+                        .map_err(map_copy_open_err)?
+                        .is_dir()
+                    {
+                        return Err(invalid_copy());
+                    }
+                    crate::win_fs::reopen_read_handle_checked(&owned, &chk)
+                        .map_err(map_copy_open_err)
+                })?;
+                Arc::new(reopened)
+            }
+            Err(shared) => shared,
+        };
         #[cfg(target_os = "linux")]
         check_filesystem(&file)?;
         #[cfg(windows)]
@@ -3060,7 +3263,7 @@ impl PreparedAttachment {
         self.session == session && self.path == path
     }
 
-    /// Checks the name against the pinned descriptor without opening the file again.
+    /// Checks the named entry against the pinned descriptor without reading file bytes.
     ///
     /// # Errors
     /// A missing, replaced, linked, or non-regular file is not a delivery.
@@ -3123,7 +3326,7 @@ impl PreparedAttachment {
         if parent_id != self.parent_id {
             return Err(invalid_copy());
         }
-        let access = crate::win_fs::FILE_LIST_DIRECTORY
+        let access = crate::win_fs::FILE_READ_DATA
             | crate::win_fs::FILE_READ_ATTRIBUTES
             | crate::win_fs::SYNCHRONIZE;
         let entry_file = crate::win_fs::open_rel_checked(
@@ -4640,12 +4843,29 @@ mod tests {
                 &f_dang,
                 &f_dang.canonicalize()?,
                 None,
-                [dangling_root].into_iter()
+                [dangling_root.clone()].into_iter()
             )
             .unwrap_err()
             .kind(),
             denied
         );
+        let f_dang_nested = sib_dang.join("nested").join("ok.txt");
+        fs::create_dir(sib_dang.join("nested"))?;
+        fs::write(&f_dang_nested, b"ok")?;
+        assert_eq!(
+            check_against(
+                &f_dang_nested,
+                &f_dang_nested.canonicalize()?,
+                None,
+                [dangling_root.join("nested")].into_iter()
+            )
+            .unwrap_err()
+            .kind(),
+            denied
+        );
+        assert!(resolve_plainly_absent_root(&dangling_root).is_none());
+        assert!(resolve_plainly_absent_root(&dangling_root.join("nested")).is_none());
+        assert!(resolve_plainly_absent_root(&upper.join("Absent")).is_some());
         check_against(
             &f_valid,
             &f_valid.canonicalize()?,
@@ -4721,15 +4941,33 @@ mod tests {
         let admitted_ref = SourceLocation::resolve(&file)?
             .admit_reference(&fleet, None)?
             .expect("existing reference");
-        fs::remove_file(&file)?;
+        let aside = root.join("swap-aside.txt");
+        fs::rename(&file, &aside)?;
         fs::write(&file, b"replaced")?;
-        assert!(admitted_att.open_regular().is_err());
-        assert!(admitted_ref.open_regular().is_err());
+        assert_eq!(fs::read(&file)?, b"replaced");
+        let att_err = admitted_att.open_regular().unwrap_err();
+        let ref_err = admitted_ref.open_regular().unwrap_err();
+        assert_eq!(att_err.kind(), io::ErrorKind::Other);
+        assert_eq!(ref_err.kind(), io::ErrorKind::Other);
+        assert!(att_err.to_string().contains("changed before it was opened"));
+        assert!(ref_err.to_string().contains("changed before it was opened"));
+        let aside2 = root.join("swap-aside-2.txt");
+        let mut replaced = false;
         let swapped = open_attachment_inner(&file, &fleet, || {
-            fs::remove_file(&file)?;
-            fs::write(&file, b"swapped2")
+            fs::rename(&file, &aside2)?;
+            fs::write(&file, b"swapped2")?;
+            assert_eq!(fs::read(&file)?, b"swapped2");
+            replaced = true;
+            Ok(())
         });
-        assert!(swapped.is_err());
+        assert!(replaced);
+        let swap_err = swapped.unwrap_err();
+        assert_eq!(swap_err.kind(), io::ErrorKind::Other);
+        assert!(
+            swap_err
+                .to_string()
+                .contains("changed before it was opened")
+        );
         Ok(())
     }
 
@@ -4745,11 +4983,20 @@ mod tests {
         fs::write(&stored, b"hello")?;
         let copy = PreparedAttachment::bind(&home, sid, &stored, fs::File::open(&stored)?)?;
         let parked = sdir.join("parked.txt");
-        let rename_res = copy.prefix_windows_with_hook(5, |p| fs::rename(p, &parked));
-        assert!(rename_res.is_err());
+        let (size, bytes) = copy.prefix_windows_with_hook(5, |p| {
+            assert_eq!(fs::rename(p, &parked).unwrap_err().raw_os_error(), Some(32));
+            Ok(())
+        })?;
+        assert_eq!((size, bytes), (5, b"hello".to_vec()));
         let parked_dir = home.join("attachments").join("parked-dir");
-        let dir_rename_res = copy.prefix_windows_with_hook(5, |_| fs::rename(&sdir, &parked_dir));
-        assert!(dir_rename_res.is_err());
+        let (size, bytes) = copy.prefix_windows_with_hook(5, |_| {
+            assert_eq!(
+                fs::rename(&sdir, &parked_dir).unwrap_err().raw_os_error(),
+                Some(32)
+            );
+            Ok(())
+        })?;
+        assert_eq!((size, bytes), (5, b"hello".to_vec()));
         let extra = sdir.join("extra.txt");
         let link_err = copy
             .prefix_windows_with_hook(5, |p| fs::hard_link(p, &extra))
@@ -7261,6 +7508,69 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_regular_file_root_and_anchor_checks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        assert!(needs_cross_authority_handle_check(
+            Path::new(r"\\localhost\C$\a"),
+            Path::new(r"C:\b")
+        ));
+        assert!(needs_cross_authority_handle_check(
+            Path::new(r"D:\a"),
+            Path::new(r"C:\b")
+        ));
+        assert!(!needs_cross_authority_handle_check(
+            Path::new(r"C:\a"),
+            Path::new(r"C:\b")
+        ));
+        assert!(!needs_cross_authority_handle_check(
+            Path::new(r"C:\a"),
+            Path::new(r"\\localhost\share\b")
+        ));
+
+        let anchor = home.join("anchor.txt");
+        fs::write(&anchor, b"file")?;
+        let missing_below_file = anchor.join("missing.txt");
+        let loc = SourceLocation::resolve(&missing_below_file)?;
+        let (base, _) = loc.missing.as_ref().expect("missing below regular file");
+        assert_eq!(base, &anchor.canonicalize()?);
+        let (cf, csid) = open_cross_authority_candidate_checked(&loc.real, Some(base), &|| Ok(()))?;
+        let (af, _) = open_source_no_follow_checked(&anchor, &|| Ok(()))?;
+        assert_eq!(csid, crate::win_fs::file_identity(&af)?.stable_id()?);
+        let other = home.join("other_dir");
+        fs::create_dir(&other)?;
+        let (of, _) = open_source_no_follow_checked(&other, &|| Ok(()))?;
+        let oid = crate::win_fs::file_identity(&of)?;
+        assert!(handle_proven_distinct_checked(
+            &cf,
+            csid,
+            &of,
+            oid,
+            oid.stable_id()?,
+            &|| Ok(()),
+        )?);
+
+        let cs_dir = home.join("cs");
+        fs::create_dir(&cs_dir)?;
+        crate::win_fs::tests::enable_case_sensitive_dir(&cs_dir)?;
+        let (upper, lower) = (cs_dir.join("Sub"), cs_dir.join("sub"));
+        fs::create_dir(&upper)?;
+        fs::create_dir(&lower)?;
+        fs::write(upper.join("node"), b"file")?;
+        let sib_dir = lower.join("node");
+        fs::create_dir(&sib_dir)?;
+        let sib_file = sib_dir.join("secret");
+        fs::write(&sib_file, b"ok")?;
+        check_against(
+            &sib_file,
+            &sib_file.canonicalize()?,
+            None,
+            [upper.join("node").join("secret")].into_iter(),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_cancelled_path_walk_stops_remaining_component_opens() -> io::Result<()> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
@@ -7347,6 +7657,95 @@ mod tests {
         let same_dir_err =
             bounded_same_dir(&deep_dir, &deep_dir, ProbeLane::Local, &expired_budget).unwrap_err();
         assert_eq!(same_dir_err.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local administrative share and FLEET_WINDOWS_UNC_TESTS=1"]
+    fn windows_localhost_admin_share_cross_authority_checks() -> io::Result<()> {
+        if std::env::var_os("FLEET_WINDOWS_UNC_TESTS").is_none() {
+            return Ok(());
+        }
+        let (dir, tgt) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (home, real_tgt) = (dir.path().canonicalize()?, tgt.path().canonicalize()?);
+        let plain_tgt = crate::win_fs::strip_verbatim(&real_tgt.to_string_lossy());
+        let plain_home = crate::win_fs::strip_verbatim(&home.to_string_lossy());
+        let unc = PathBuf::from(format!(
+            r"\\localhost\{}$\{}",
+            plain_tgt.chars().next().unwrap(),
+            &plain_tgt[3..]
+        ));
+        let unc_home = PathBuf::from(format!(
+            r"\\localhost\{}$\{}",
+            plain_home.chars().next().unwrap(),
+            &plain_home[3..]
+        ));
+        let denied = io::ErrorKind::PermissionDenied;
+        let (unc_file, _) = open_source_no_follow_checked(&unc, &|| Ok(()))?;
+        let (unc_home_file, _) = open_source_no_follow_checked(&unc_home, &|| Ok(()))?;
+        let (tgt_file, _) = open_source_no_follow_checked(&real_tgt, &|| Ok(()))?;
+        assert!(needs_cross_authority_handle_check(&unc, &real_tgt));
+        assert!(!crate::win_fs::is_proven_outside_dir_handle(
+            &unc_file, &tgt_file
+        )?);
+        assert_eq!(
+            crate::win_fs::is_proven_outside_dir_handle(&unc_home_file, &tgt_file)
+                .unwrap_err()
+                .kind(),
+            denied
+        );
+        assert!(windows_matches_protected_handle_checked(
+            &unc,
+            None,
+            &real_tgt,
+            &|| Ok(()),
+        )?);
+        let distinct_id_ops = PolicyOps {
+            lookup_entry: &|_| Ok((true, (0, u128::MAX))),
+            ..PolicyOps::system()
+        };
+        assert_eq!(
+            check_against_with_ops(
+                &unc,
+                &unc,
+                None,
+                Some(&unc_file),
+                [real_tgt.clone()].into_iter(),
+                &distinct_id_ops,
+            )
+            .unwrap_err()
+            .kind(),
+            denied
+        );
+        assert_eq!(
+            check_against(&unc, &unc, None, [real_tgt.clone()].into_iter())
+                .unwrap_err()
+                .kind(),
+            denied
+        );
+        let missing_unc = unc.join("absent-store").join("key.txt");
+        assert!(needs_cross_authority_handle_check(
+            &missing_unc,
+            &real_tgt.join("absent-store")
+        ));
+        assert!(windows_matches_protected_handle_checked(
+            &missing_unc,
+            Some(&unc),
+            &real_tgt,
+            &|| Ok(()),
+        )?);
+        assert_eq!(
+            check_against(
+                &missing_unc,
+                &missing_unc,
+                Some(&unc),
+                [real_tgt.join("absent-store")].into_iter()
+            )
+            .unwrap_err()
+            .kind(),
+            denied
+        );
         Ok(())
     }
 
@@ -7466,6 +7865,311 @@ mod tests {
         let missing_non_timeout =
             missing_location_windows_checked(&missing_cand, &non_timeout_err).unwrap_err();
         assert_eq!(missing_non_timeout.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_delete_access_handle_binds_and_reads_cleanly() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let sid = crate::SessionId::new();
+        let sdir = home.join("attachments").join(sid.to_string());
+        fs::create_dir_all(&sdir)?;
+        let stored = sdir.join("del-bind.txt");
+        fs::write(&stored, b"hello")?;
+        let del_reader = fs::OpenOptions::new()
+            .access_mode(crate::win_fs::FILE_GENERIC_READ | crate::win_fs::DELETE)
+            .share_mode(crate::win_fs::SHARE_ALL)
+            .open(&stored)?;
+        let copy = PreparedAttachment::bind(&home, sid, &stored, del_reader)?;
+        assert_eq!(copy.verified_size()?, 5);
+        assert_eq!(copy.prefix(5)?, (5, b"hello".to_vec()));
+        let _ext_del = fs::OpenOptions::new()
+            .access_mode(crate::win_fs::DELETE)
+            .share_mode(crate::win_fs::SHARE_ALL)
+            .open(&stored)?;
+        let err =
+            PreparedAttachment::bind(&home, sid, &stored, fs::File::open(&stored)?).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32), "{err:?}");
+        assert_ne!(err.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_name_and_ordinary_parent_dir_resolve_to_long_path() -> io::Result<()> {
+        use std::io::Read as _;
+        let (dir, out) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (home, target) = (dir.path().canonicalize()?, out.path().canonicalize()?);
+        let long_dir = home.join("longdirectoryname");
+        fs::create_dir(&long_dir)?;
+        let long_file = long_dir.join("longfilename_example.txt");
+        fs::write(&long_file, b"short-ok")?;
+        let long_canon = long_file.canonicalize()?;
+        let fleet = home.join("fleet");
+        fs::create_dir(&fleet)?;
+        let plain_home = PathBuf::from(crate::win_fs::strip_verbatim(&home.to_string_lossy()));
+        let dotdot = plain_home
+            .join("longdirectoryname")
+            .join("..")
+            .join("longdirectoryname")
+            .join("longfilename_example.txt");
+        let loc_dd = SourceLocation::resolve(&dotdot)?;
+        assert_eq!(loc_dd.path(), long_canon.as_path());
+        let junc = home.join("junc");
+        crate::win_fs::tests::create_ntfs_junction(&junc, &target)?;
+        let junc_dotdot = plain_home
+            .join("junc")
+            .join("..")
+            .join("longdirectoryname")
+            .join("longfilename_example.txt");
+        assert_eq!(
+            SourceLocation::resolve(&junc_dotdot).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir(&junc)?;
+        let plain_long_dir = strip_verbatim_os(&long_dir.canonicalize()?);
+        let plain_long_file = strip_verbatim_os(&long_canon);
+        let (Some(short_dir), Some(short_file)) = (
+            distinct_short_alias(&short_path_name_w(&plain_long_dir)?, &plain_long_dir),
+            distinct_short_alias(&short_path_name_w(&plain_long_file)?, &plain_long_file),
+        ) else {
+            eprintln!(
+                "skipping 8.3 short-name source assertions: volume did not assign distinct 8.3 aliases for {}",
+                plain_long_file.display()
+            );
+            return Ok(());
+        };
+        assert_eq!(fs::canonicalize(&short_file)?, long_canon);
+        let loc = SourceLocation::resolve(&short_file)?;
+        assert_eq!(loc.path(), long_canon.as_path());
+        let mut f = loc
+            .admit_reference(&fleet, None)?
+            .expect("existing short-name reference")
+            .open_regular()?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)?;
+        assert_eq!(text, "short-ok");
+        assert_eq!(
+            open_regular(&short_file).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let missing_short_path = short_dir.join("missing.txt");
+        let missing_short = SourceLocation::resolve(&missing_short_path)?;
+        assert_eq!(
+            missing_short.path(),
+            long_dir.canonicalize()?.join("missing.txt").as_path()
+        );
+        let prot_ssh = long_dir.join(".ssh");
+        fs::create_dir(&prot_ssh)?;
+        let prot_key = prot_ssh.join("id_ed25519");
+        fs::write(&prot_key, b"secret")?;
+        let short_key = short_dir.join(".ssh").join("id_ed25519");
+        assert_eq!(
+            check_in_home(&short_key, &fleet, &long_dir, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_name_protected_root_allows_case_sensitive_sibling() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let long_parent = base.join("long_protected_parent");
+        fs::create_dir(&long_parent)?;
+        crate::win_fs::tests::enable_case_sensitive_dir(&long_parent)?;
+        let (upper, lower) = (long_parent.join("Sub"), long_parent.join("sub"));
+        fs::create_dir(&upper)?;
+        fs::create_dir(&lower)?;
+        let prot_file = upper.join("secret");
+        let sib_file = lower.join("ok.txt");
+        fs::write(&prot_file, b"secret")?;
+        fs::write(&sib_file, b"ok")?;
+        let plain_parent = strip_verbatim_os(&long_parent);
+        let Some(short_parent) =
+            distinct_short_alias(&short_path_name_w(&plain_parent)?, &plain_parent)
+        else {
+            eprintln!(
+                "skipping 8.3 short-name sibling test: volume did not assign a distinct 8.3 alias for {}",
+                plain_parent.display()
+            );
+            return Ok(());
+        };
+        let short_root = short_parent.join("Sub");
+        let short_cand = short_parent.join("sub").join("ok.txt");
+        assert!(crate::win_fs::path_starts_with_ci(&short_cand, &short_root));
+        assert!(matches!(
+            crate::win_fs::inspect_walk_no_follow(&short_root)?,
+            crate::win_fs::WalkProbe::Entry(_)
+        ));
+        check_against(
+            &short_cand,
+            &sib_file.canonicalize()?,
+            None,
+            [short_root].into_iter(),
+        )?;
+        assert_eq!(
+            open_regular(&short_cand).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_traversal_refuses_protected_intermediate_dirs() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let fleet = home.join("fleet");
+        let ssh = home.join(".ssh");
+        let ssh_sub = ssh.join("sub");
+        let work = home.join("work");
+        let codex = home.join("long_codex_config_store");
+        fs::create_dir_all(&fleet)?;
+        fs::create_dir_all(&ssh_sub)?;
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&codex)?;
+        let note = work.join("note.txt");
+        fs::write(&note, b"ok")?;
+        let plain_home = strip_verbatim_os(&home);
+
+        let ordinary = plain_home
+            .join("work")
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        assert_eq!(
+            check_in_home(&ordinary, &fleet, &home, None)?,
+            note.canonicalize()?
+        );
+
+        let via_ssh = plain_home
+            .join("work")
+            .join("..")
+            .join(".ssh")
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        assert_eq!(
+            check_in_home(&via_ssh, &fleet, &home, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let via_ssh_sub = plain_home
+            .join("work")
+            .join("..")
+            .join(".ssh")
+            .join("sub")
+            .join("..")
+            .join("..")
+            .join("work")
+            .join("note.txt");
+        assert_eq!(
+            check_in_home(&via_ssh_sub, &fleet, &home, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let plain_codex = strip_verbatim_os(&codex);
+        if let Some(short_codex) =
+            distinct_short_alias(&short_path_name_w(&plain_codex)?, &plain_codex)
+        {
+            let short_codex_leaf = short_codex.file_name().expect("short leaf");
+            let via_short_codex = plain_home
+                .join("work")
+                .join("..")
+                .join(short_codex_leaf)
+                .join("..")
+                .join("work")
+                .join("note.txt");
+            let codex_ops = PolicyOps {
+                env_var: &|name| (name == "CODEX_HOME").then(|| codex.as_os_str().to_owned()),
+                ..PolicyOps::system()
+            };
+            assert_eq!(
+                SourceLocation::resolve(&via_short_codex)?
+                    .admit_attachment_in(&fleet, &home, crate::SessionId::new(), &codex_ops)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        } else {
+            eprintln!(
+                "skipping 8.3 short-name parent traversal assertion: volume did not assign a distinct 8.3 alias for {}",
+                plain_codex.display()
+            );
+        }
+
+        let own_sid = crate::SessionId::new();
+        let other_sid = crate::SessionId::new();
+        let own_dir = fleet.join("attachments").join(own_sid.to_string());
+        let own_staged = own_dir.join("staged");
+        let other_dir = fleet.join("attachments").join(other_sid.to_string());
+        fs::create_dir_all(&own_staged)?;
+        fs::create_dir_all(&other_dir)?;
+        let own_note = own_dir.join("note.txt");
+        fs::write(&own_note, b"own")?;
+        let plain_att = strip_verbatim_os(&fleet.join("attachments"));
+        let via_other_sid = plain_att
+            .join(other_sid.to_string())
+            .join("..")
+            .join(own_sid.to_string())
+            .join("note.txt");
+        assert_eq!(
+            SourceLocation::resolve(&via_other_sid)?
+                .admit_attachment_in(&fleet, &home, own_sid, &PolicyOps::system())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let via_own_staged = plain_att
+            .join(own_sid.to_string())
+            .join("staged")
+            .join("..")
+            .join("note.txt");
+        assert_eq!(
+            SourceLocation::resolve(&via_own_staged)?
+                .admit_attachment_in(&fleet, &home, own_sid, &PolicyOps::system())?
+                .path(),
+            own_note.canonicalize()?.as_path()
+        );
+
+        let alt = home.join("alt_home");
+        let alt_fleet = alt.join(".fleet");
+        let prof_a = alt_fleet.join("profile-a");
+        let prof_b = alt_fleet.join("profile-b");
+        let prof_a_dir = prof_a.join("attachments").join(own_sid.to_string());
+        fs::create_dir_all(&prof_a_dir)?;
+        fs::create_dir_all(&prof_b)?;
+        let prof_a_note = prof_a_dir.join("note.txt");
+        fs::write(&prof_a_note, b"alt-own")?;
+        let via_prof_b = strip_verbatim_os(&alt_fleet)
+            .join("profile-b")
+            .join("..")
+            .join("profile-a")
+            .join("attachments")
+            .join(own_sid.to_string())
+            .join("note.txt");
+        let alt_ops = PolicyOps {
+            env_var: &|name| (name == "HOME").then(|| alt.as_os_str().to_owned()),
+            ..PolicyOps::system()
+        };
+        assert_eq!(
+            SourceLocation::resolve(&via_prof_b)?
+                .admit_attachment_in(&prof_a, &home, own_sid, &alt_ops)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         Ok(())
     }
 }
