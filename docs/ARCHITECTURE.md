@@ -5009,13 +5009,19 @@ updates instead:
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
   budget, and the CLI waits for it. Cancellation kills git and waits at most
-  500 ms for exit before rollback. If the runner cannot confirm that git
-  exited, it reports incomplete rollback and leaves the checkout,
-  registration, and branch intact so cleanup cannot race git. Otherwise,
+  500 ms for exit before rollback. When git may have started (including when
+  Windows caller-side resume is attempted or fails indeterminately) and exit
+  cannot be confirmed within 500 ms, rollback reports incomplete rollback
+  and leaves the checkout path, registration, and branch intact so cleanup
+  cannot race git. When git never started (including on Windows when a
+  suspended child is never resumed before cancellation or timeout),
+  background cleanup holds any reap slot until child exit while rollback
+  deletes only the created branch and leaves the target path and any
+  registration untouched. Otherwise,
   a task retains the mirror lock through rollback even if its caller drops
   the reply. Before removing a checkout or
   registration, rollback checks for a deliberate lock. Cancellation before
-  git starts must preserve an older protected registration.
+  git starts keeps any older protected registration intact.
   Failed/timed-out/cancelled checkouts remove their
   partial directory with `remove_dir_all_repairing` (on every platform), remove
   that registration's initialization lock, prune with `--expire=now`, and

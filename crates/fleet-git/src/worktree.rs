@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use crate::error::GitError;
 use crate::parse::{WorktreeEntry, parse_worktree_list, path_from_bytes};
 use crate::reaper::remove_dir_all_repairing;
-use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
+use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 
 // ---------------------------------------------------------------------------
 // add
@@ -129,7 +129,7 @@ async fn checkout(
             .map_err(|e| classify_add_error(e, branch, path))?;
     }
     let mut created = None;
-    let mut reap_pending = false;
+    let mut run_cleanup = RunCleanup::default();
     let result = async {
         if base.is_some() {
             // Fetch can advance the base without this lock, but never
@@ -154,7 +154,7 @@ async fn checkout(
                 .timeout(guard.long_timeout())
         };
         let mut result = guard
-            .run_until(call(), reply.closed(), &mut reap_pending)
+            .run_until(call(), reply.closed(), &mut run_cleanup)
             .await
             .map_err(|e| classify_add_error(e, branch, path));
         // Look for stale metadata only after a collision: a fresh checkout
@@ -181,7 +181,7 @@ async fn checkout(
             match retry {
                 Ok(true) => {
                     result = guard
-                        .run_until(call(), reply.closed(), &mut reap_pending)
+                        .run_until(call(), reply.closed(), &mut run_cleanup)
                         .await
                         .map_err(|e| classify_add_error(e, branch, path));
                 }
@@ -194,13 +194,16 @@ async fn checkout(
     .await;
     if let Err(error) = result {
         let cleanup = async {
-            if reap_pending {
+            if run_cleanup.reap_pending {
                 return Err(GitError::io(
                     "cannot confirm git exit",
                     io::ErrorKind::WouldBlock.into(),
                 ));
             }
-            if may_leave_checkout(&error) && !has_deliberate_lock(mirror, path).await? {
+            if run_cleanup.may_have_started
+                && may_leave_checkout(&error)
+                && !has_deliberate_lock(mirror, path).await?
+            {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
                     .await
@@ -943,6 +946,7 @@ mod tests {
 
             let guard = runner.lock_repo(&mirror).await;
             let branch_ref = mirror.join("refs").join("heads").join("unresumed-cancel");
+            let sentinel = wt_path.join("keep.txt");
             let (error, child_handle) = {
                 let (mut reply, receiver) = tokio::sync::oneshot::channel();
                 let add = checkout(
@@ -972,6 +976,10 @@ mod tests {
                     .expect("suspended git child must exist");
                 assert!(!crate::win_job::tests::wait_handle_dead(&handle, 0));
                 assert!(branch_ref.exists());
+                // Create a directory with content at the target path after the
+                // initial absence check while the git child is still suspended.
+                std::fs::create_dir_all(&wt_path).unwrap();
+                std::fs::write(&sentinel, b"external content").unwrap();
                 drop(receiver);
                 // Keep the suspended child blocked past the 500 ms cleanup window:
                 // background cleanup holds one reap slot while rollback deletes the branch.
@@ -985,7 +993,11 @@ mod tests {
 
             assert_interrupted_rollback(&error);
             assert!(!branch_ref.exists());
-            assert!(!wt_path.exists());
+            assert!(
+                wt_path.is_dir(),
+                "unresumed rollback must leave external directory intact"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
             assert_eq!(TWO_SLOTS.available_permits(), 1);
             assert!(!crate::win_job::tests::wait_handle_dead(&child_handle, 0));
 

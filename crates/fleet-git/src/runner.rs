@@ -322,24 +322,40 @@ pub struct RepoGuard {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// Rollback state reported by [`RepoGuard::run_until`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RunCleanup {
+    /// Set when exit of a git process that may have started is unconfirmed
+    /// after the bounded reap wait.
+    pub(crate) reap_pending: bool,
+    /// Set once git could have started (after spawn on Unix, or when
+    /// caller-side resume is attempted on Windows).
+    pub(crate) may_have_started: bool,
+}
+
 impl RepoGuard {
     pub(crate) fn long_timeout(&self) -> Duration {
         self.runner.config().long_timeout
     }
 
-    /// Cancellation kills git and waits up to 500 ms for the reap before
-    /// rollback under the same repository lock. If the reap stalls after
-    /// SIGKILL, a background task waits without the lock. The caller must
-    /// skip rollback when `reap_pending` is set.
+    /// Cancellation terminates git and waits up to 500 ms for exit before
+    /// rollback under the same repository lock. When exit is unconfirmed
+    /// after termination, a background task waits without the lock and
+    /// retains the reap slot. The caller must skip rollback when
+    /// `cleanup.reap_pending` is set, and must remove the target path or
+    /// registration only when `cleanup.may_have_started` is set. On Windows,
+    /// a suspended child that is never resumed leaves `reap_pending` clear
+    /// and `may_have_started` false so rollback deletes only the created
+    /// branch while leaving the target path untouched; once caller-side
+    /// resume is attempted, unconfirmed exit sets `reap_pending` so rollback
+    /// skips path removal and branch deletion.
     pub(crate) async fn run_until(
         &self,
         call: GitCall,
         cancelled: impl Future<Output = ()>,
-        reap_pending: &mut bool,
+        cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
-        self.runner
-            .exec_until(call, true, cancelled, reap_pending)
-            .await
+        self.runner.exec_until(call, true, cancelled, cleanup).await
     }
 
     /// Runs a mutating call while holding the repository lock.
@@ -447,8 +463,13 @@ impl GitRunner {
     }
 
     async fn exec(&self, call: GitCall, mutating: bool) -> Result<GitOutput, GitError> {
-        self.exec_until(call, mutating, std::future::pending(), &mut false)
-            .await
+        self.exec_until(
+            call,
+            mutating,
+            std::future::pending(),
+            &mut RunCleanup::default(),
+        )
+        .await
     }
 
     async fn exec_until(
@@ -456,11 +477,11 @@ impl GitRunner {
         call: GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
-        reap_pending: &mut bool,
+        cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
         // Process execution is cold; keep its buffers/select state out of
         // every caller's future (notably daemon initialization).
-        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, reap_pending)).await;
+        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, cleanup)).await;
         if result.is_err() {
             self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -572,8 +593,9 @@ impl GitRunner {
         call: &GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
-        reap_pending: &mut bool,
+        cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
+        cleanup.may_have_started = false;
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
         let timeout = call.timeout.unwrap_or(cfg.default_timeout);
@@ -625,7 +647,10 @@ impl GitRunner {
         #[cfg(windows)]
         let mut child = spawned.child;
         #[cfg(not(windows))]
-        c.spawned.fetch_add(1, Ordering::Relaxed);
+        {
+            cleanup.may_have_started = true;
+            c.spawned.fetch_add(1, Ordering::Relaxed);
+        }
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);
@@ -656,12 +681,17 @@ impl GitRunner {
             return Err(GitError::Timeout { argv, timeout });
         }
         #[cfg(windows)]
-        if let Err(source) = group.resume_child(&child) {
-            group.kill_tree(child, slot, reap_pending).await;
-            return Err(GitError::Spawn {
-                argv: Self::argv(call),
-                source,
-            });
+        {
+            cleanup.may_have_started = true;
+            if let Err(source) = group.resume_child(&child) {
+                group
+                    .kill_tree(child, slot, &mut cleanup.reap_pending)
+                    .await;
+                return Err(GitError::Spawn {
+                    argv: Self::argv(call),
+                    source,
+                });
+            }
         }
 
         let stdout_limit = call
@@ -671,7 +701,7 @@ impl GitRunner {
         let driven = tokio::select! {
             biased;
             () = &mut cancelled => {
-                group.kill_tree(child, slot, reap_pending).await;
+                group.kill_tree(child, slot, &mut cleanup.reap_pending).await;
                 return Err(cancellation_error());
             }
             driven = await_until_deadline(
@@ -688,7 +718,9 @@ impl GitRunner {
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
-                group.kill_tree(child, slot, reap_pending).await;
+                group
+                    .kill_tree(child, slot, &mut cleanup.reap_pending)
+                    .await;
                 c.timed_out.fetch_add(1, Ordering::Relaxed);
                 let argv = Self::argv(call);
                 tracing::warn!(?timeout, "git call timed out; killed");
@@ -699,7 +731,9 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
-                group.kill_tree(child, slot, reap_pending).await;
+                group
+                    .kill_tree(child, slot, &mut cleanup.reap_pending)
+                    .await;
                 return Err(GitError::Pipe {
                     argv: Self::argv(call),
                     source,
@@ -707,7 +741,9 @@ impl GitRunner {
             }
         };
         let Some(status) = driven.status else {
-            group.kill_tree(child, slot, reap_pending).await;
+            group
+                .kill_tree(child, slot, &mut cleanup.reap_pending)
+                .await;
             return Ok(GitOutput {
                 code: 0,
                 stdout: driven.stdout,
@@ -1662,7 +1698,10 @@ pub(crate) mod tests {
         };
         let result = timeout(
             Duration::from_secs(5),
-            STALL_REAP.scope((), guard.run_until(call, cancel, &mut false)),
+            STALL_REAP.scope(
+                (),
+                guard.run_until(call, cancel, &mut RunCleanup::default()),
+            ),
         )
         .await
         .expect("cleanup must not wait indefinitely");
@@ -2110,7 +2149,7 @@ pub(crate) mod windows_tests {
             }
         });
         let guard = runner.lock_repo(&cancel_dir).await;
-        let mut reap_pending = false;
+        let mut cleanup = RunCleanup::default();
         let mut cancel_child_handle = None;
         let call2 = GitCall::new([
             "config",
@@ -2140,7 +2179,7 @@ pub(crate) mod windows_tests {
                             let _ = release_tx2.send(());
                         });
                     },
-                    &mut reap_pending,
+                    &mut cleanup,
                 ),
             ),
         )
@@ -2152,9 +2191,10 @@ pub(crate) mod windows_tests {
             "expected Interrupted, got {cancel_err}"
         );
         assert!(
-            !reap_pending,
+            !cleanup.reap_pending,
             "cancelled suspended git child must reap before return"
         );
+        assert!(!cleanup.may_have_started);
         drop(guard);
         assert!(
             crate::win_job::tests::wait_handle_dead(
@@ -2264,7 +2304,7 @@ pub(crate) mod windows_tests {
         // 2. Cancellation via RepoGuard::run_until terminates child and grandchild.
         let cancel_pid = tmp.path().join("cancel.pid");
         let guard = runner.lock_repo(tmp.path()).await;
-        let mut reap_pending = false;
+        let mut cleanup = RunCleanup::default();
         let mut grandchild_handle = None;
         let cancel_err = timeout(
             Duration::from_secs(15),
@@ -2282,7 +2322,7 @@ pub(crate) mod windows_tests {
                     );
                     grandchild_handle = Some(handle);
                 },
-                &mut reap_pending,
+                &mut cleanup,
             ),
         )
         .await
@@ -2293,9 +2333,10 @@ pub(crate) mod windows_tests {
             "expected Interrupted, got {cancel_err}"
         );
         assert!(
-            !reap_pending,
+            !cleanup.reap_pending,
             "cancelled Windows git child must reap promptly"
         );
+        assert!(cleanup.may_have_started);
         drop(guard);
         assert_eq!(runner.stats().in_flight, 0);
         assert!(
@@ -2657,7 +2698,7 @@ pub(crate) mod windows_tests {
             "true",
         ])
         .cwd(tmp.path());
-        let mut reap_pending = false;
+        let mut cleanup = RunCleanup::default();
         let err = timeout(
             Duration::from_secs(10),
             AFTER_ATTACH_HOOK.scope(
@@ -2666,7 +2707,7 @@ pub(crate) mod windows_tests {
                     before_resume_hook,
                     RESUME_HOOK.scope(
                         resume_hook,
-                        guard.run_until(call, reply_tx.closed(), &mut reap_pending),
+                        guard.run_until(call, reply_tx.closed(), &mut cleanup),
                     ),
                 ),
             ),
@@ -2678,7 +2719,11 @@ pub(crate) mod windows_tests {
             matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
             "expected Interrupted, got {err}"
         );
-        assert!(!reap_pending, "suspended child must reap within limit");
+        assert!(
+            !cleanup.reap_pending,
+            "suspended child must reap within limit"
+        );
+        assert!(!cleanup.may_have_started);
         assert!(
             !resume_called.load(Ordering::Acquire),
             "caller must not resume child after reply closes"
@@ -2718,7 +2763,7 @@ pub(crate) mod windows_tests {
             }
         });
         let guard = runner.lock_repo(tmp.path()).await;
-        let mut reap_pending = false;
+        let mut cleanup = RunCleanup::default();
         let mut child_handle = None;
         let err = timeout(
             Duration::from_secs(10),
@@ -2735,7 +2780,7 @@ pub(crate) mod windows_tests {
                                     .expect("suspended child must exist"),
                             );
                         },
-                        &mut reap_pending,
+                        &mut cleanup,
                     ),
                 ),
             ),
@@ -2748,9 +2793,10 @@ pub(crate) mod windows_tests {
             "expected Interrupted, got {err}"
         );
         assert!(
-            !reap_pending,
+            !cleanup.reap_pending,
             "unresumed suspended child must not block caller rollback"
         );
+        assert!(!cleanup.may_have_started);
         assert_eq!(
             ONE_BG_SLOT.available_permits(),
             0,
@@ -2797,7 +2843,7 @@ pub(crate) mod windows_tests {
             }
         });
         let guard = runner.lock_repo(tmp.path()).await;
-        let mut reap_pending = false;
+        let mut cleanup = RunCleanup::default();
         let err = timeout(
             Duration::from_secs(5),
             REAP_BUDGET.scope(
@@ -2810,7 +2856,7 @@ pub(crate) mod windows_tests {
                             queued_rx.await.expect("queued hook must signal");
                             assert_eq!(ONE_QUEUED_SLOT.available_permits(), 0);
                         },
-                        &mut reap_pending,
+                        &mut cleanup,
                     ),
                 ),
             ),
@@ -2822,7 +2868,8 @@ pub(crate) mod windows_tests {
             matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
             "expected Interrupted, got {err}"
         );
-        assert!(!reap_pending);
+        assert!(!cleanup.reap_pending);
+        assert!(!cleanup.may_have_started);
         drop(guard);
 
         // Queued worker is still blocked before spawn: reap permit must already
