@@ -10887,7 +10887,10 @@ values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 `panel_only` requires `ui.session_panel`. Disable needs only the ID. A mixed
 patch changes all choices together or none. Empty lists have no wire cost.
 Clients ignore new fields and treat unknown modes as inactive. Requests
-reject unknown modes and restrictions. Only a person can remove a project
+reject unknown modes and restrictions. A new restriction on an approval must
+be a new mode, never only a new field: an older daemon then reads the
+approval as `Unknown` and permits nothing, instead of ignoring the field and
+treating the approval as its wider mode. Only a person can remove a project
 with approvals. The store checks this in the transaction that removes it.
 
 Ordinary choices never grant or remove consent. Only an effective plugin can
