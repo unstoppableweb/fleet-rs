@@ -37,7 +37,6 @@ enum TrackingTarget {
 struct Loaded {
     project: Project,
     admins: HashMap<PathBuf, CompactString>,
-    admin_error: Option<String>,
     stale: Vec<Worktree>,
     has_owned: bool,
 }
@@ -138,7 +137,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             continue;
         }
         let has_owned = rows.iter().any(|row| row.origin == WorktreeOrigin::Owned);
-        let mut admin_error = None;
         // Registered checkouts straight from `<mirror>/worktrees/*/gitdir`:
         // one readdir, no git process. Only owned worktrees live there.
         let admins: HashMap<PathBuf, CompactString> = if rows
@@ -149,7 +147,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
-                    admin_error = Some(format!("cannot list worktree admin directories: {e}"));
                     HashMap::new()
                 }
             }
@@ -265,7 +262,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         loaded.push(Loaded {
             project,
             admins,
-            admin_error,
             stale,
             has_owned,
         });
@@ -316,7 +312,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
             let admin = l.admins.get(&row.path).cloned();
-            let admin = l.admin_error.clone().map_or(Ok(admin), Err);
             inner.recover_row(&l.project, row.id, admin).await;
         }
     }
