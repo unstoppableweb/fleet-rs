@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant as WallInstant};
 
 use compact_str::CompactString;
 use fleet_core::OperationId;
 use fleet_core::capabilities::SelectValueInfo;
 use fleet_harness::spi::{SelectTemplate, SelectTemplateSource};
-use fleet_proc::{Child, EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, EnvPolicy, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
@@ -25,6 +27,7 @@ const WORKERS: usize = 2;
 const QUEUE: usize = 32;
 pub(crate) const MAX_CHOICES: usize = 1024;
 const HELPERS: usize = 8;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const LADDER: ShutdownLadder = ShutdownLadder {
     grace_stdin: Duration::ZERO,
     grace_term: Duration::from_millis(100),
@@ -270,6 +273,34 @@ struct Helper {
     _lifetime: TaskTrackerToken,
 }
 
+fn wait_for_reap(reaped: impl Future<Output = Option<ExitKind>>, deadline: WallInstant) -> bool {
+    struct ReapWake(SyncSender<()>);
+
+    impl Wake for ReapWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let (wake, notified) = sync_channel(1);
+    let waker = Waker::from(Arc::new(ReapWake(wake)));
+    let mut context = Context::from_waker(&waker);
+    let mut reaped = std::pin::pin!(reaped);
+    loop {
+        if let Poll::Ready(status) = reaped.as_mut().poll(&mut context) {
+            return status.is_some();
+        }
+        let remaining = deadline.saturating_duration_since(WallInstant::now());
+        if remaining.is_zero() || notified.recv_timeout(remaining).is_err() {
+            return false;
+        }
+    }
+}
+
 async fn probe(
     agent: Arc<AcpAgentConfig>,
     spawn: impl FnOnce(SpawnSpec) -> Option<Child> + Send + 'static,
@@ -277,7 +308,12 @@ async fn probe(
     cleanup: Arc<Cleanup>,
     helper: Arc<Helper>,
 ) -> Option<Vec<SelectTemplate>> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let probe_reap_deadline = WallInstant::now()
+        + PROBE_TIMEOUT
+        + LADDER.grace_stdin
+        + LADDER.grace_term
+        + LADDER.grace_kill;
     let cancel = stop.clone();
     if !cleanup.agents.lock().insert(agent.id.clone()) {
         return None;
@@ -318,11 +354,14 @@ async fn probe(
         let child = spawn(spec)?;
         quarantine.unreaped = true;
         let reaped = child.reap_notification();
-        if let Err(child) = ready.send(child) {
+        let reap_deadline = if let Err(child) = ready.send(child) {
             drop(child);
-        }
-        // The worker runtime can stop before the supervisor delivers the reap.
-        quarantine.unreaped = futures::executor::block_on(reaped).is_none();
+            WallInstant::now() + LADDER.grace_kill
+        } else {
+            // A successful handoff still needs time to run the probe and shutdown ladder.
+            probe_reap_deadline
+        };
+        quarantine.unreaped = !wait_for_reap(reaped, reap_deadline);
         Some(())
     };
     let thread = std::thread::Builder::new().name("acp-catalog".into());
@@ -453,6 +492,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
 #[cfg(unix)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
     use std::sync::mpsc;
     use tokio::time::advance;
 
@@ -806,6 +846,15 @@ mod tests {
 
     #[test]
     fn late_handoff_releases_quarantine_after_reap() {
+        late_handoff(true);
+    }
+
+    #[test]
+    fn late_handoff_times_out_without_reap() {
+        late_handoff(false);
+    }
+
+    fn late_handoff(confirm_reap: bool) {
         let (_home, agent, catalog) = fixture();
         let reaper = paused_runtime();
         let handle = reaper.handle().clone();
@@ -814,7 +863,7 @@ mod tests {
         let workers = paused_runtime();
         let mut reap_notification = None;
         workers.block_on(async {
-            let (ready, mut started) = oneshot::channel();
+            let (ready, started) = oneshot::channel();
             catalog.warm_with(&agent, Arc::default(), move |spec| {
                 let _entered = handle.enter();
                 let child = supervisor.spawn(spec).unwrap();
@@ -823,17 +872,10 @@ mod tests {
                 Some(child)
             });
             // Keep the clock paused until the spawn hook reaches the gate.
-            let reaped = loop {
-                match started.try_recv() {
-                    Ok(reaped) => break reaped,
-                    Err(oneshot::error::TryRecvError::Empty) => tokio::task::yield_now().await,
-                    Err(error) => panic!("spawn hook lost its reap observer: {error}"),
-                }
-            };
+            until(|| !started.is_empty(), "spawn hook did not reach its gate").await;
+            let reaped = started.await.expect("spawn hook lost its reap observer");
             advance(Duration::from_millis(3_001)).await;
-            while !catalog.tasks.is_empty() {
-                tokio::task::yield_now().await;
-            }
+            until(|| catalog.tasks.is_empty(), "setup held a catalog worker").await;
             assert_eq!(catalog.slots.available_permits(), WORKERS);
             reap_notification = Some(reaped);
         });
@@ -845,15 +887,43 @@ mod tests {
             catalog.warm(&agent, Arc::default());
             assert_eq!(catalog.tasks.len(), 0, "restarted before confirmed reap");
         });
-        let reaped = reap_notification.expect("spawn hook did not publish reap observer");
-        reaper.block_on(reaped).expect("reap not confirmed");
+        if confirm_reap {
+            let reaped = reap_notification.expect("spawn hook did not publish reap observer");
+            let mut reaped = std::pin::pin!(reaped);
+            reaper.block_on(until(
+                || match reaped.as_mut().now_or_never() {
+                    Some(status) => {
+                        assert!(status.is_some(), "supervisor lost reap proof");
+                        true
+                    }
+                    None => false,
+                },
+                "supervisor did not deliver reap proof",
+            ));
+        }
         resume.send(()).unwrap();
         workers.block_on(async {
-            while catalog.task_count() != 0 {
-                tokio::task::yield_now().await;
-            }
+            until(
+                || catalog.task_count() == 0,
+                "late handoff helper did not drain",
+            )
+            .await;
+            assert_eq!(catalog.helpers.available_permits(), HELPERS);
             catalog.warm(&agent, Arc::default());
-            assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
+            if confirm_reap {
+                assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
+            } else {
+                assert_eq!(
+                    catalog.supervisor.live_count(),
+                    1,
+                    "reaper unexpectedly ran"
+                );
+                assert!(
+                    catalog.cleanup.agents.lock().contains(&agent.id),
+                    "reap timeout cleared quarantine"
+                );
+                assert_eq!(catalog.tasks.len(), 0, "retry admitted without reap proof");
+            }
         });
     }
 }
