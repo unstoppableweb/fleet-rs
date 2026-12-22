@@ -5263,7 +5263,8 @@ updates instead:
      lock, and run a locked post-reset holder sweep before dropping the lock
      and marking the row `Ready` (the irreducible OS boundary is an external
      same-user process that enters after the pre-reset sweep starts `git` and
-     exits before the post-reset sweep finishes). Quit any in-progress
+     exits before the post-reset sweep finishes, or enters after the final
+     working-directory probe and remains through `Ready`). Quit any in-progress
      operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch --discard-changes`,

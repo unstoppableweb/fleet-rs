@@ -663,21 +663,24 @@ impl Inner {
         }
         #[cfg(not(windows))]
         {
-            let result = async {
-                self.prove_reuse_ownership(project, &row, &intent.admin)
-                    .await?;
-                fleet_git::reuse::reset(
-                    &self.deps.git,
-                    &project.mirror_path,
-                    &row.path,
-                    &row.branch,
-                    &intent.keep,
-                )
-                .await
-                .map_err(map_git)
-            }
-            .await;
-            self.finish_reset_reuse(project, row, op, result).await
+            Box::pin(async {
+                let result = async {
+                    self.prove_reuse_ownership(project, &row, &intent.admin)
+                        .await?;
+                    fleet_git::reuse::reset(
+                        &self.deps.git,
+                        &project.mirror_path,
+                        &row.path,
+                        &row.branch,
+                        &intent.keep,
+                    )
+                    .await
+                    .map_err(map_git)
+                }
+                .await;
+                self.finish_reset_reuse(project, row, op, result).await
+            })
+            .await
         }
     }
 
@@ -1237,25 +1240,53 @@ mod tests {
         })
     }
 
-    fn assert_failed_not_ready(s: &ReuseSetup) -> TestResult {
-        assert_eq!(s.op.state, OperationState::Failed);
-        let st = s
-            .kernel
-            .worktrees
-            .inner
-            .state
-            .read()
-            .get(s.row.id)
-            .ok_or("missing worktree row")?
-            .row
-            .state
-            .clone();
-        assert!(
-            matches!(st, WorktreeState::Failed { .. }),
-            "expected Failed, got {st:?}"
-        );
-        assert!(s.row.path.is_dir(), "checkout directory stays intact");
-        Ok(())
+    impl ReuseSetup {
+        async fn run_reset<Pre, PreFut, Post, PostFut>(
+            &mut self,
+            pre: Pre,
+            post: Post,
+        ) -> ServiceResult<WorktreeEntry>
+        where
+            Pre: FnOnce(PathBuf) -> PreFut,
+            PreFut: std::future::Future<Output = fleet_proc::Result<()>>,
+            Post: FnOnce(PathBuf) -> PostFut,
+            PostFut: std::future::Future<Output = fleet_proc::Result<()>>,
+        {
+            self.kernel
+                .worktrees
+                .inner
+                .reset_reuse_with_sweeps(
+                    &self.project,
+                    self.row.clone(),
+                    &self.intent,
+                    &mut self.op,
+                    pre,
+                    post,
+                )
+                .await
+        }
+
+        fn assert_failed_not_ready(&self) -> TestResult {
+            assert_eq!(self.op.state, OperationState::Failed);
+            let inner = &self.kernel.worktrees.inner;
+            let st = inner
+                .state
+                .read()
+                .get(self.row.id)
+                .ok_or("missing row")?
+                .row
+                .state
+                .clone();
+            assert!(matches!(st, WorktreeState::Failed { .. }), "got {st:?}");
+            assert!(self.row.path.is_dir(), "checkout stays intact");
+            Ok(())
+        }
+    }
+
+    async fn mirror_lock_held(git: &fleet_git::GitRunner, mirror: &Path, ms: u64) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(ms), git.lock_repo(mirror))
+            .await
+            .is_err()
     }
 
     #[tokio::test]
@@ -1277,48 +1308,33 @@ mod tests {
             .share_mode(0)
             .open(s0.row.path.join("tracked.txt"))?;
         let res0 = s0
-            .kernel
-            .worktrees
-            .inner
-            .reset_reuse_with_sweeps(
-                &s0.project,
-                s0.row.clone(),
-                &s0.intent,
-                &mut s0.op,
-                |_| async { Ok(()) },
-                |_| async { Ok(()) },
-            )
+            .run_reset(|_| async { Ok(()) }, |_| async { Ok(()) })
             .await;
         drop(held);
         let Err(err0) = res0 else {
             return Err("open tracked file must fail reset_reuse closed".into());
         };
-        assert!(
-            !err0.message.contains("checkout ownership proof failed"),
-            "unexpected: {}",
-            err0.message
-        );
-        assert!(
-            !err0.message.contains("checkout holders:"),
-            "unexpected: {}",
-            err0.message
-        );
-        assert_failed_not_ready(&s0)?;
+        assert!(!err0.message.contains("checkout ownership proof failed"));
+        assert!(!err0.message.contains("checkout holders:"));
+        s0.assert_failed_not_ready()?;
 
-        // 2. Locked pre-reset holder stops reset before git switch runs.
+        // 2. Pre-reset holder runs under the held mirror lock and stops reset before git switch.
         let mut s1 = setup_owned_reuse_checkout().await?;
         let post_called = Arc::new(AtomicBool::new(false));
         let post_flag = Arc::clone(&post_called);
+        let (git1, mirror1) = (
+            s1.kernel.worktrees.inner.deps.git.clone(),
+            s1.project.mirror_path.clone(),
+        );
         let Err(err1) = s1
-            .kernel
-            .worktrees
-            .inner
-            .reset_reuse_with_sweeps(
-                &s1.project,
-                s1.row.clone(),
-                &s1.intent,
-                &mut s1.op,
-                move |_| async move { holder(4242, "tool.exe") },
+            .run_reset(
+                {
+                    let (g, m) = (git1.clone(), mirror1.clone());
+                    move |_| async move {
+                        assert!(mirror_lock_held(&g, &m, 25).await);
+                        holder(4242, "tool.exe")
+                    }
+                },
                 move |_| async move {
                     post_flag.store(true, Ordering::Release);
                     Ok(())
@@ -1328,46 +1344,40 @@ mod tests {
         else {
             return Err("pre-reset holder must fail reset_reuse".into());
         };
-        assert!(
-            err1.message.contains("checkout holders:"),
-            "got: {}",
-            err1.message
-        );
+        assert!(!mirror_lock_held(&git1, &mirror1, 200).await);
+        assert!(err1.message.contains("checkout holders:"));
         assert!(!post_called.load(Ordering::Acquire));
         assert_eq!(
             std::fs::read_to_string(s1.row.path.join("tracked.txt"))?.trim(),
             "old"
         );
-        assert_failed_not_ready(&s1)?;
+        s1.assert_failed_not_ready()?;
 
-        // 3. Locked post-reset holder catches entry during reset and blocks WorktreeState::Ready.
+        // 3. Post-reset holder runs under the held mirror lock and blocks WorktreeState::Ready.
         let mut s2 = setup_owned_reuse_checkout().await?;
+        let (git2, mirror2) = (
+            s2.kernel.worktrees.inner.deps.git.clone(),
+            s2.project.mirror_path.clone(),
+        );
         let Err(err2) = s2
-            .kernel
-            .worktrees
-            .inner
-            .reset_reuse_with_sweeps(
-                &s2.project,
-                s2.row.clone(),
-                &s2.intent,
-                &mut s2.op,
-                |_| async { Ok(()) },
-                move |_| async move { holder(5151, "late.exe") },
-            )
+            .run_reset(|_| async { Ok(()) }, {
+                let (g, m) = (git2.clone(), mirror2.clone());
+                move |_| async move {
+                    assert!(mirror_lock_held(&g, &m, 25).await);
+                    holder(5151, "late.exe")
+                }
+            })
             .await
         else {
             return Err("post-reset holder must fail reset_reuse".into());
         };
-        assert!(
-            err2.message.contains("checkout holders:"),
-            "got: {}",
-            err2.message
-        );
+        assert!(!mirror_lock_held(&git2, &mirror2, 200).await);
+        assert!(err2.message.contains("checkout holders:"));
         assert_eq!(
             std::fs::read_to_string(s2.row.path.join("tracked.txt"))?.trim(),
             "new"
         );
-        assert_failed_not_ready(&s2)?;
+        s2.assert_failed_not_ready()?;
         Ok(())
     }
 }

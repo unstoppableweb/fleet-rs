@@ -2553,7 +2553,7 @@ mod platform {
                 source: io::Error::other("checkout directory identity changed during sweep"),
             });
         }
-        Ok(())
+        deadline.check("checkout root verification")
     }
 
     pub(super) fn verify_pinned_checkout_root(
@@ -4284,6 +4284,7 @@ mod platform {
             if pass >= 2 && start_matches_prev && post == result.start_set {
                 deadline.check("checkout root verification")?;
                 verify_root()?;
+                deadline.check("checkout root verification")?;
                 return Ok(());
             }
             prev_set = Some(post);
@@ -4709,7 +4710,7 @@ mod platform {
         }
 
         impl WalkOps for MockFsOps {
-            type Handle = String;
+            type Handle = (String, FileId);
 
             fn drive_type(&self, drive: u8) -> u32 {
                 self.drive_types.get(&drive).copied().unwrap_or(0)
@@ -4733,15 +4734,16 @@ mod platform {
                 self.root_opens.set(self.root_opens.get() + 1);
                 let key = Self::root_key(root);
                 self.opened_roots.borrow_mut().push(key.clone());
-                if self.nodes.contains_key(&key) {
-                    Ok(key)
-                } else {
-                    Err(ERROR_INVALID_PARAMETER)
-                }
+                self.nodes
+                    .get(&key)
+                    .map(|node| (key, node.id))
+                    .ok_or(ERROR_INVALID_PARAMETER)
             }
 
             fn is_local_disk_volume(&self, handle: &Self::Handle) -> bool {
-                self.nodes.get(handle).is_some_and(|node| node.local_volume)
+                self.nodes
+                    .get(&handle.0)
+                    .is_some_and(|node| node.local_volume)
             }
 
             fn open_relative(
@@ -4763,7 +4765,7 @@ mod platform {
                 let name_str = OsString::from_wide(name)
                     .to_string_lossy()
                     .to_ascii_uppercase();
-                let key = format!("{parent}\\{name_str}");
+                let key = format!("{}\\{name_str}", parent.0);
                 let Some(node) = self.nodes.get(&key) else {
                     return Err(STATUS_OBJECT_NAME_NOT_FOUND);
                 };
@@ -4773,11 +4775,11 @@ mod platform {
                 if let Some(err) = node.open_err {
                     return Err(err);
                 }
-                Ok(key)
+                Ok((key, node.id))
             }
 
             fn attr_tag(&self, handle: &Self::Handle) -> std::result::Result<HandleAttrTag, u32> {
-                let Some(node) = self.nodes.get(handle) else {
+                let Some(node) = self.nodes.get(&handle.0) else {
                     return Err(ERROR_INVALID_DATA);
                 };
                 Ok(HandleAttrTag {
@@ -4787,10 +4789,7 @@ mod platform {
             }
 
             fn file_id(&self, handle: &Self::Handle) -> std::result::Result<FileId, u32> {
-                self.nodes
-                    .get(handle)
-                    .map(|node| node.id)
-                    .ok_or(ERROR_INVALID_DATA)
+                Ok(handle.1)
             }
 
             fn read_reparse_target(
@@ -4799,7 +4798,7 @@ mod platform {
                 expected_tag: u32,
             ) -> Option<ReparseTarget> {
                 self.reparse_reads.set(self.reparse_reads.get() + 1);
-                let node = self.nodes.get(handle)?;
+                let node = self.nodes.get(&handle.0)?;
                 (node.reparse_tag == expected_tag)
                     .then(|| node.reparse_target.clone())
                     .flatten()
@@ -7223,19 +7222,33 @@ mod platform {
             };
             let dl_v = SweepDeadline::new(base + Duration::from_secs(10), &now_v, &not_c);
             let stable: SnapshotIdSet = [(MOCK_SELF_ID.0, Some(MOCK_SELF_ID.1))].into();
-            let err = sweep_converged_checked(
-                &dl_v,
-                || {
-                    Ok(PassResult {
-                        holders: Vec::new(),
-                        start_set: stable.clone(),
-                        post_set: Some(stable.clone()),
-                    })
-                },
-                || panic!("verify_root must not run after deadline expiry"),
-            )
+            let make_stable = || {
+                Ok(PassResult {
+                    holders: Vec::new(),
+                    start_set: stable.clone(),
+                    post_set: Some(stable.clone()),
+                })
+            };
+            let err = sweep_converged_checked(&dl_v, make_stable, || {
+                panic!("verify_root must not run after deadline expiry")
+            })
             .unwrap_err();
             assert!(is_timeout(err));
+            let expired = Cell::new(false);
+            let now_post = || {
+                if expired.get() {
+                    base + Duration::from_secs(11)
+                } else {
+                    base
+                }
+            };
+            let dl_post = SweepDeadline::new(base + Duration::from_secs(10), &now_post, &not_c);
+            let post_err = sweep_converged_checked(&dl_post, make_stable, || {
+                expired.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(is_timeout(post_err));
         }
 
         #[test]
