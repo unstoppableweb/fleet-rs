@@ -20,7 +20,7 @@ strings from earlier results. Paths must be absolute. Argument values for enums:
 | Tool | Arguments | Notes |
 |---|---|---|
 | `fleet_projects` | `limit`, `cursor` | `{items:[{id, slug, name, path, default_branch}], next_cursor}` |
-| `fleet_project_add` | exactly one of `path` / `url`; `name`, `default_branch`, `idempotency_key` | Mirrors the repository; the original checkout is never modified. Returns the project. Does not scan for existing worktrees. There is no background or seed option here (CLI only) |
+| `fleet_project_add` | exactly one of `path` / `url`; `name`, `default_branch`, `idempotency_key` | Mirrors the repository; the original checkout is never modified. On Windows, pass a local checkout in `path` or an unencoded `file:///X:/...` or `file://localhost/X:/...` URL in `url` (plain paths, UNC, device paths, and `file:` without `//` are refused in `url`); local paths and `file://` targets require non-removable local drives (`DRIVE_FIXED`/`DRIVE_RAMDISK`) with symlink and mount-point reparse targets staying on those drives. Returns the project. Does not scan for existing worktrees. There is no background or seed option here (CLI only) |
 
 ## Worktrees
 

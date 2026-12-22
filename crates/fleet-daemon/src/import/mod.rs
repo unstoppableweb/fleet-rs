@@ -48,7 +48,7 @@ use self::plan::{Action, FleetView, Judged, Probe, ProjectIndex, judge};
 use crate::ctx::RequestCtx;
 use crate::error::{ServiceError, ServiceResult};
 use crate::kernel::Deps;
-use crate::projects::{ProjectService, require_absolute};
+use crate::projects::{CheckoutKey, ProjectService, checkout_key, require_absolute};
 use crate::sessions::SessionManager;
 use crate::worktrees::WorktreeService;
 
@@ -160,8 +160,10 @@ impl ImportService {
         // Always afresh: this is what the user is about to choose from, and
         // it is what the applies that follow reuse.
         let scan = self.read_source(kind, root, false).await?;
-        let view = self.view(kind).await?;
         let probes = self.probe_projects(&scan.items, None).await;
+        let view = self
+            .view(kind, needs_checkout_index(&probes), checkout_key)
+            .await?;
         let judged = judge(&view, &scan.items, &probes);
         let mut items: Vec<ImportItem> = judged.iter().map(Judged::to_item).collect();
         let truncated = items.len().saturating_sub(MAX_PLAN_ITEMS);
@@ -185,6 +187,19 @@ impl ImportService {
         ids: Vec<ImportItemId>,
         options: ImportOptions,
     ) -> ServiceResult<ImportReport> {
+        self.apply_with_key_fn(ctx, kind, root, ids, options, checkout_key)
+            .await
+    }
+
+    async fn apply_with_key_fn(
+        &self,
+        ctx: &RequestCtx,
+        kind: ImportSourceKind,
+        root: &Path,
+        ids: Vec<ImportItemId>,
+        options: ImportOptions,
+        key_fn: fn(&Path) -> CheckoutKey,
+    ) -> ServiceResult<ImportReport> {
         if ids.len() > MAX_IMPORT_ITEMS {
             return Err(ServiceError::invalid(format!(
                 "at most {MAX_IMPORT_ITEMS} items per request ({} sent)",
@@ -203,7 +218,6 @@ impl ImportService {
             Some(self.apply_lock.lock().await)
         };
         let scan = self.read_source(kind, root, true).await?;
-        let view = self.view(kind).await?;
         let wanted: HashSet<&str> = ids.iter().map(ImportItemId::as_str).collect();
         let wanted_at: HashSet<usize> = scan
             .items
@@ -213,6 +227,8 @@ impl ImportService {
             .map(|(index, _)| index)
             .collect();
         let probes = self.probe_projects(&scan.items, Some(&wanted_at)).await;
+        let include_checkouts = needs_checkout_index(&probes);
+        let view = self.view(kind, include_checkouts, key_fn).await?;
         let judged = judge(&view, &scan.items, &probes);
         let by_id: HashMap<&str, &Judged<'_>> =
             judged.iter().map(|j| (j.item.id.as_str(), j)).collect();
@@ -386,7 +402,12 @@ impl ImportService {
     }
 
     /// What fleet has now.
-    async fn view(&self, kind: ImportSourceKind) -> ServiceResult<FleetView> {
+    async fn view(
+        &self,
+        kind: ImportSourceKind,
+        include_checkouts: bool,
+        key_fn: fn(&Path) -> CheckoutKey,
+    ) -> ServiceResult<FleetView> {
         let projects = self
             .deps
             .store
@@ -436,14 +457,19 @@ impl ImportService {
             .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
         let home = &self.deps.paths.home;
         #[cfg(windows)]
-        let (projects, index) = tokio::task::spawn_blocking(move || {
-            let index = ProjectIndex::build(&projects);
+        let (projects, index) = if include_checkouts {
+            tokio::task::spawn_blocking(move || {
+                let index = ProjectIndex::build_with(&projects, true, key_fn);
+                (projects, index)
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("project index task failed: {e}")))?
+        } else {
+            let index = ProjectIndex::build_with(&projects, false, key_fn);
             (projects, index)
-        })
-        .await
-        .map_err(|e| ServiceError::internal(format!("project index task failed: {e}")))?;
+        };
         #[cfg(not(windows))]
-        let index = ProjectIndex::build(&projects);
+        let index = ProjectIndex::build_with(&projects, include_checkouts, key_fn);
         Ok(FleetView {
             index,
             projects,
@@ -519,6 +545,10 @@ fn skipped_unknown(id: &ImportItemId, why: &str) -> fleet_core::import::ImportIt
     }
 }
 
+fn needs_checkout_index(probes: &HashMap<usize, Probe>) -> bool {
+    probes.values().any(|p| p.canonical.is_some())
+}
+
 /// First eight hex digits of the SHA-256 of `text`.
 pub(crate) fn short_hash(text: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..4])
@@ -526,8 +556,16 @@ pub(crate) fn short_hash(text: &str) -> String {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use compact_str::CompactString;
     use fleet_core::import::{ImportCounts, ImportInstall};
+    use fleet_core::mcp_servers::McpAuth;
+    use fleet_core::model::{Project, ProjectSource, ProjectState, WorktreeReuse};
+    use fleet_core::{ProjectId, Slug, Timestamp};
+    use fleet_import::{McpIntent, McpSpec, ProjectIntent};
     use fleet_proc::Supervisor;
+    use fleet_store::WriteCmd;
 
     use super::*;
     use crate::DriverRegistry;
@@ -536,45 +574,55 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::secrets::sealed::VaultKeys;
 
-    #[tokio::test]
-    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
-        let base = crate::test_tempdir::tempdir().unwrap();
-        let paths = Paths::new(base.path());
-        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+    async fn open_test_kernel(
+        base: &Path,
+    ) -> Result<(Arc<Kernel>, crate::server::InstanceLock), Box<dyn std::error::Error>> {
+        let paths = Paths::new(base);
+        let lock = crate::server::InstanceLock::acquire(&paths).await?;
+        let cfg = DaemonConfig {
+            vault_keys: VaultKeys::Ephemeral,
+            ..DaemonConfig::default()
+        };
         let kernel = Kernel::open_after_sweep(
             paths,
-            DaemonConfig {
-                vault_keys: VaultKeys::Ephemeral,
-                ..DaemonConfig::default()
-            },
+            cfg,
             DriverRegistry::new(),
             Supervisor::new(),
             RoutingConfig::default(),
             &fleet_proc::SweepReport::default(),
             &lock,
         )
-        .await
-        .unwrap();
+        .await?;
+        Ok((kernel, lock))
+    }
 
-        let unc = PathBuf::from(r"\\192.0.2.1\share\canopy");
-        let cached = Arc::new(SourceScan {
-            install: ImportInstall {
-                source: ImportSourceKind::Canopy,
-                root: unc.clone(),
-                label: "Cached".to_owned(),
-                counts: ImportCounts::default(),
-                notes: Vec::new(),
-            },
-            items: Vec::new(),
-            notes: Vec::new(),
-        });
+    fn cache_scan(kernel: &Kernel, root: &Path, stamp: u64, items: Vec<SourceItem>) {
         *kernel.imports.scans.lock() = Some(CachedScan {
             kind: ImportSourceKind::Canopy,
-            root: unc.clone(),
-            stamp: 42,
+            root: root.to_path_buf(),
+            stamp,
             used: Instant::now(),
-            scan: cached,
+            scan: Arc::new(SourceScan {
+                install: ImportInstall {
+                    source: ImportSourceKind::Canopy,
+                    root: root.to_path_buf(),
+                    label: "Cached".to_owned(),
+                    counts: ImportCounts::default(),
+                    notes: Vec::new(),
+                },
+                items,
+                notes: Vec::new(),
+            }),
         });
+    }
+
+    #[tokio::test]
+    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let (kernel, lock) = open_test_kernel(base.path()).await.unwrap();
+
+        let unc = PathBuf::from(r"\\192.0.2.1\share\canopy");
+        cache_scan(&kernel, &unc, 42, Vec::new());
 
         let err = kernel
             .imports
@@ -586,6 +634,126 @@ mod tests {
             err.message.contains("local drive path"),
             "unexpected error: {err}"
         );
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[tokio::test]
+    async fn windows_apply_skips_checkout_index_for_mcp_and_deduplicates_paths() {
+        static KEY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_checkout_key(path: &Path) -> CheckoutKey {
+            KEY_CALLS.fetch_add(1, Ordering::Relaxed);
+            checkout_key(path)
+        }
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let repo_root = crate::test_tempdir::tempdir().unwrap();
+        let (kernel, lock) = open_test_kernel(base.path()).await.unwrap();
+
+        let repo = repo_root.path().join("demo-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        let stored = Project {
+            rank: None,
+            id: ProjectId::new(),
+            slug: Slug::parse("demo").unwrap(),
+            name: CompactString::from("demo"),
+            source: ProjectSource::Local {
+                path: repo_canon.clone(),
+            },
+            mirror_path: base.path().join("repos").join("demo.git"),
+            default_branch: CompactString::from("main"),
+            local_repo: Some(repo_canon),
+            state: ProjectState::Ready,
+            created_at: Timestamp::now(),
+            reuse: WorktreeReuse::default(),
+        };
+        kernel
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(stored))
+            .await
+            .unwrap();
+
+        let canopy_root = repo_root.path().join("canopy");
+        std::fs::create_dir_all(&canopy_root).unwrap();
+        let stamp = fleet_import::source_for(ImportSourceKind::Canopy)
+            .unwrap()
+            .stamp(&canopy_root)
+            .unwrap();
+        let (mcp_id, proj_id) = (
+            ImportItemId::new("mcp:demo"),
+            ImportItemId::new("project:demo"),
+        );
+        let item = |id, kind, intent| SourceItem {
+            id,
+            kind,
+            name: "demo".to_owned(),
+            group: None,
+            facts: Vec::new(),
+            notes: Vec::new(),
+            selected: true,
+            unavailable: None,
+            intent,
+        };
+        cache_scan(
+            &kernel,
+            &canopy_root,
+            stamp,
+            vec![
+                item(
+                    mcp_id.clone(),
+                    ImportItemKind::McpServer,
+                    Intent::McpServer(McpIntent {
+                        name: "demo".to_owned(),
+                        description: String::new(),
+                        spec: McpSpec::Http {
+                            url: "https://mcp.example.invalid".to_owned(),
+                            headers: BTreeMap::new(),
+                        },
+                        auth: McpAuth::None,
+                    }),
+                ),
+                item(
+                    proj_id.clone(),
+                    ImportItemKind::Project,
+                    Intent::Project(ProjectIntent {
+                        name: "demo".to_owned(),
+                        repo: Some(repo),
+                        remote_hint: None,
+                        managed_by_source: false,
+                        worktrees: Vec::new(),
+                    }),
+                ),
+            ],
+        );
+
+        let opts = ImportOptions {
+            dry_run: true,
+            attach_worktrees: false,
+        };
+        let ctx = RequestCtx::internal();
+        for (id, want_calls, want_outcome) in [
+            (mcp_id, 0, ImportOutcome::WouldImport),
+            (proj_id, 1, ImportOutcome::AlreadyImported),
+        ] {
+            KEY_CALLS.store(0, Ordering::Relaxed);
+            let report = kernel
+                .imports
+                .apply_with_key_fn(
+                    &ctx,
+                    ImportSourceKind::Canopy,
+                    &canopy_root,
+                    vec![id],
+                    opts,
+                    counting_checkout_key,
+                )
+                .await
+                .unwrap();
+            assert_eq!(KEY_CALLS.load(Ordering::Relaxed), want_calls);
+            assert_eq!(report.results[0].outcome, want_outcome);
+        }
+
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
     }

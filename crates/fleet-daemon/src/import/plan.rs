@@ -417,15 +417,28 @@ pub(super) struct ProjectIndex {
 }
 
 impl ProjectIndex {
+    #[cfg(test)]
     pub(super) fn build(projects: &[Project]) -> Self {
+        Self::build_with(projects, true, checkout_key)
+    }
+
+    pub(super) fn build_with<'a>(
+        projects: &'a [Project],
+        include_checkouts: bool,
+        mut key_fn: impl FnMut(&Path) -> CheckoutKey,
+    ) -> Self {
         let mut index = Self::default();
+        let mut seen: HashMap<&'a Path, CheckoutKey> = HashMap::new();
+        let mut resolve = |path: &'a Path| seen.entry(path).or_insert_with(|| key_fn(path)).clone();
         for (at, project) in projects.iter().enumerate() {
-            if let Some(repo) = &project.local_repo {
-                index.by_checkout.entry(checkout_key(repo)).or_insert(at);
+            if include_checkouts && let Some(repo) = &project.local_repo {
+                index.by_checkout.entry(resolve(repo)).or_insert(at);
             }
             match &project.source {
                 ProjectSource::Local { path } => {
-                    index.by_checkout.entry(checkout_key(path)).or_insert(at);
+                    if include_checkouts {
+                        index.by_checkout.entry(resolve(path)).or_insert(at);
+                    }
                 }
                 ProjectSource::Remote { url } => {
                     index
@@ -868,6 +881,44 @@ mod tests {
         );
         assert_eq!(at(Some("/work/other"), Some("https://h.test/o/none")), None);
         assert_eq!(at(None, None), None);
+    }
+
+    #[test]
+    fn project_index_skips_checkouts_when_unneeded_and_deduplicates_paths() {
+        let remote = |url: &str| ProjectSource::Remote { url: url.into() };
+        let local = |p: &str| ProjectSource::Local { path: p.into() };
+        let projects = vec![
+            project(local("/work/shared"), Some("/work/shared")),
+            project(remote("https://h.test/o/repo.git"), Some("/work/shared")),
+            project(local("/work/other"), Some("/work/other")),
+        ];
+        let mut calls = 0usize;
+        let remotes_only = ProjectIndex::build_with(&projects, false, |p| {
+            calls += 1;
+            checkout_key(p)
+        });
+        assert_eq!(calls, 0);
+        let norm = attach::normalize_url("https://h.test/o/repo");
+        assert_eq!(remotes_only.find_key(None, None, Some(&norm)), Some(1));
+        assert_eq!(
+            remotes_only.find_key(None, Some(Path::new("/work/shared")), None),
+            None
+        );
+
+        let mut seen_paths = Vec::new();
+        let full = ProjectIndex::build_with(&projects, true, |p| {
+            seen_paths.push(p.to_path_buf());
+            checkout_key(p)
+        });
+        assert_eq!(seen_paths.len(), 2);
+        assert_eq!(
+            full.find_key(None, Some(Path::new("/work/shared")), None),
+            Some(0)
+        );
+        assert_eq!(
+            full.find_key(None, Some(Path::new("/work/other")), None),
+            Some(2)
+        );
     }
 
     #[cfg(windows)]

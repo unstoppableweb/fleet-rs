@@ -2510,37 +2510,42 @@ fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
     ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)
 }
 
-#[cfg(all(windows, test))]
-async fn stored_git_path_with<CFut, GFut>(
+#[cfg(windows)]
+async fn stored_git_path_with<T, P, C, D, I>(
     path: &Path,
-    canon_fn: impl FnOnce(PathBuf) -> CFut,
-    is_local_drive: impl Fn(u8) -> bool,
-    git_fn: impl FnOnce(PathBuf) -> GFut,
+    precheck_fn: P,
+    canon_fn: C,
+    is_local_drive: D,
+    id_fn: I,
 ) -> std::io::Result<PathBuf>
 where
-    CFut: std::future::Future<Output = std::io::Result<PathBuf>>,
-    GFut: std::future::Future<Output = std::io::Result<PathBuf>>,
+    P: FnOnce(&Path, &mut dyn FnMut(u8) -> bool) -> std::io::Result<T> + Send + 'static,
+    C: FnOnce(T) -> std::io::Result<PathBuf> + Send + 'static,
+    D: FnMut(u8) -> bool + Send + 'static,
+    I: FnMut(&Path) -> std::io::Result<WindowsDirId> + Send + 'static,
 {
-    let canon = canonicalize_path_with(path, canon_fn, &is_local_drive).await?;
-    git_fn(canon).await
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut cache = DriveCache::new(is_local_drive);
+        let canon =
+            canonicalize_local_windows_sync(&owned, precheck_fn, canon_fn, |d| cache.check(d))?;
+        ordinary_git_path_with(&canon, |d| cache.check(d), id_fn)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
-        let owned = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let mut cache = DriveCache::new(is_local_windows_drive);
-            let canon = canonicalize_local_windows_sync(
-                &owned,
-                fleet_core::win_fs::resolve_local_reparse_handle_with,
-                |file| fleet_core::win_fs::handle_final_path(&file),
-                |d| cache.check(d),
-            )?;
-            ordinary_git_path_with(&canon, |d| cache.check(d), path_stable_id)
-        })
+        stored_git_path_with(
+            path,
+            fleet_core::win_fs::resolve_local_reparse_handle_with,
+            |file| fleet_core::win_fs::handle_final_path(&file),
+            is_local_windows_drive,
+            path_stable_id,
+        )
         .await
-        .map_err(std::io::Error::other)?
     }
     #[cfg(not(windows))]
     {
@@ -3871,6 +3876,51 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_post_canonicalize_and_stored_paths_require_local_drives() {
+        fn fail_called<T>(h: &Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<T> {
+            h.store(true, std::sync::atomic::Ordering::Release);
+            Err(std::io::Error::other("unexpected"))
+        }
+        async fn assert_stored_rejected<F, Fut>(
+            seed_path: &Path,
+            source_path: &Path,
+            common: &Path,
+            called: &Arc<std::sync::atomic::AtomicBool>,
+            resolve: F,
+            label: &str,
+        ) where
+            F: FnMut(PathBuf) -> Fut + Clone,
+            Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+        {
+            let (h1, h2) = (Arc::clone(called), Arc::clone(called));
+            let seed_res = Inner::try_seed_with(
+                "https://example.invalid/r.git",
+                seed_path,
+                resolve.clone(),
+                move |_| async move {
+                    h1.store(true, std::sync::atomic::Ordering::Release);
+                    Err(SeedError::Unusable("unexpected".into()))
+                },
+                || async {},
+            )
+            .await;
+            let same = Inner::same_stored_local_source_with(
+                source_path,
+                common,
+                resolve,
+                move |_| async move {
+                    h2.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(common.to_path_buf())
+                },
+            )
+            .await;
+            assert!(
+                matches!(seed_res, SeedTry::Fallback(_))
+                    && !same
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "{label}"
+            );
+        }
+
         let dirs = [Path::new(r"C:\FleetHome"), Path::new(r"C:\FleetHome\Run")];
         let remote = ProjectSource::Remote {
             url: "https://example.invalid/r.git".into(),
@@ -3979,47 +4029,28 @@ mod tests {
                 created_at: Timestamp::now(),
                 reuse: WorktreeReuse::default(),
             };
-            let resolve = {
-                let hit = Arc::clone(&called);
-                move |path: PathBuf| {
-                    let h1 = Arc::clone(&hit);
-                    let h2 = Arc::clone(&hit);
+            let hit = Arc::clone(&called);
+            assert_stored_rejected(
+                seed_of(&proj).unwrap(),
+                p,
+                common,
+                &called,
+                move |path| {
+                    let (h1, h2, h3) = (Arc::clone(&hit), Arc::clone(&hit), Arc::clone(&hit));
                     async move {
                         stored_git_path_with(
                             &path,
-                            move |_| mark_unexpected(&h1),
+                            move |_, _| fail_called::<()>(&h1),
+                            move |()| fail_called(&h2),
                             mock_local_drive,
-                            move |_| mark_unexpected(&h2),
+                            move |_| fail_called(&h3),
                         )
                         .await
                     }
-                }
-            };
-            let hit = Arc::clone(&called);
-            let seed_res = Inner::try_seed_with(
-                "https://example.invalid/r.git",
-                seed_of(&proj).unwrap(),
-                resolve.clone(),
-                move |_| async move {
-                    hit.store(true, std::sync::atomic::Ordering::Release);
-                    Err(SeedError::Unusable("unexpected".into()))
                 },
-                || async {},
+                stored,
             )
             .await;
-            let hit = Arc::clone(&called);
-            let same =
-                Inner::same_stored_local_source_with(p, common, resolve, move |_| async move {
-                    hit.store(true, std::sync::atomic::Ordering::Release);
-                    Ok(common.to_path_buf())
-                })
-                .await;
-            assert!(
-                matches!(seed_res, SeedTry::Fallback(_))
-                    && !same
-                    && !called.load(std::sync::atomic::Ordering::Acquire),
-                "{stored}"
-            );
         }
 
         let unc_id =
@@ -4032,48 +4063,62 @@ mod tests {
 
         for redirected in [r"\\?\UNC\evil.example\share\repo", r"\\?\Z:\repo"] {
             let dst = PathBuf::from(redirected);
-            let resolve = {
-                let dst = dst.clone();
-                let hit = Arc::clone(&called);
-                move |path: PathBuf| {
-                    let dst = dst.clone();
-                    let hit = Arc::clone(&hit);
+            let hit = Arc::clone(&called);
+            assert_stored_rejected(
+                &link,
+                &link,
+                common,
+                &called,
+                move |path| {
+                    let (dst, h) = (dst.clone(), Arc::clone(&hit));
                     async move {
                         stored_git_path_with(
                             &path,
-                            move |_| async move { Ok(dst) },
+                            |_, _| Ok(()),
+                            move |()| Ok(dst),
                             mock_local_drive,
-                            move |_| mark_unexpected(&hit),
+                            move |_| fail_called(&h),
                         )
                         .await
                     }
-                }
-            };
-            let hit = Arc::clone(&called);
-            let seed_res = Inner::try_seed_with(
-                "https://example.invalid/r.git",
-                &link,
-                resolve.clone(),
-                move |_| async move {
-                    hit.store(true, std::sync::atomic::Ordering::Release);
-                    Err(SeedError::Unusable("unexpected".into()))
                 },
-                || async {},
+                redirected,
             )
             .await;
-            let hit = Arc::clone(&called);
-            let same =
-                Inner::same_stored_local_source_with(&link, common, resolve, move |_| async move {
-                    hit.store(true, std::sync::atomic::Ordering::Release);
-                    Ok(common.to_path_buf())
-                })
-                .await;
-            assert!(
-                matches!(seed_res, SeedTry::Fallback(_))
-                    && !same
-                    && !called.load(std::sync::atomic::Ordering::Acquire),
-                "stored path accepted {redirected}"
+        }
+
+        // Production stored_git_path refuses real NTFS UNC and non-local drive junctions before canonicalize.
+        let tmp = tempfile::tempdir().unwrap();
+        let root_canon = canonicalize_path(tmp.path()).await.unwrap();
+        let root = git_path_for(&root_canon).await.unwrap();
+        let stored_unc_junc = root.join("stored_unc_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &stored_unc_junc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let stored_rem_junc = root.join("stored_rem_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &stored_rem_junc,
+            r"\??\Z:\repo",
+            r"Z:\repo",
+        )
+        .unwrap();
+        for stored_junc in [&stored_rem_junc, &stored_unc_junc] {
+            assert_eq!(
+                stored_git_path(stored_junc).await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
             );
+            assert_stored_rejected(
+                stored_junc,
+                stored_junc,
+                common,
+                &called,
+                |p| async move { stored_git_path(&p).await },
+                "production stored_git_path",
+            )
+            .await;
         }
     }
 
@@ -4117,43 +4162,72 @@ mod tests {
         .unwrap();
         let _cleanup_spdir_space_unc = RemoveVerbatimDir(spdir_space_unc);
 
-        let root_slash = root.to_string_lossy().replace('\\', "/");
+        let resolver = |entered: &Arc<std::sync::atomic::AtomicUsize>,
+                        called: &Arc<std::sync::atomic::AtomicBool>| {
+            let (ent, hit) = (Arc::clone(entered), Arc::clone(called));
+            move |p: PathBuf| {
+                let (e, h) = (Arc::clone(&ent), Arc::clone(&hit));
+                async move {
+                    e.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    tokio::task::spawn_blocking(move || {
+                        canonicalize_local_windows_sync(
+                            &p,
+                            fleet_core::win_fs::resolve_local_reparse_handle_with,
+                            |_| {
+                                h.store(true, std::sync::atomic::Ordering::Release);
+                                Err(std::io::Error::other("unexpected canonicalize"))
+                            },
+                            mock_local_drive,
+                        )
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        };
+
         let unc_slash = unc_junc.to_string_lossy().replace('\\', "/");
         let rem_slash = rem_junc.to_string_lossy().replace('\\', "/");
         for url in [
             format!("file:///{unc_slash}"),
             format!("file:///{unc_slash}/sub"),
-            format!("file:///{unc_slash}./sub"),
-            format!("file:///{root_slash}/spdir /unc_junc"),
             format!("file:///{rem_slash}"),
             format!("file:///{rem_slash}/sub"),
         ] {
+            let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let res = Inner::validate_source_url_against_with(&url, dirs, {
-                let hit = Arc::clone(&called);
-                move |p| {
-                    let h = Arc::clone(&hit);
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            canonicalize_local_windows_sync(
-                                &p,
-                                fleet_core::win_fs::resolve_local_reparse_handle_with,
-                                |_| {
-                                    h.store(true, std::sync::atomic::Ordering::Release);
-                                    Err(std::io::Error::other("unexpected canonicalize"))
-                                },
-                                mock_local_drive,
-                            )
-                        })
-                        .await
-                        .unwrap()
-                    }
-                }
-            })
+            let res =
+                Inner::validate_source_url_against_with(&url, dirs, resolver(&entered, &called))
+                    .await;
+            assert!(
+                res.is_err()
+                    && entered.load(std::sync::atomic::Ordering::Acquire) > 0
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "reparse precheck failed for {url}"
+            );
+        }
+
+        // Local-path entry point exercises Win32 interior trailing dot and space normalization.
+        for local_path in [
+            PathBuf::from(format!(r"{}.\sub", unc_junc.display())),
+            PathBuf::from(format!(r"{}\spdir \unc_junc", root.display())),
+        ] {
+            let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let res = prepare_checked(
+                ProjectSource::Local {
+                    path: local_path.clone(),
+                },
+                dirs,
+                resolver(&entered, &called),
+            )
             .await;
             assert!(
-                res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire),
-                "reparse precheck failed to stop before canonicalize for {url}"
+                res.is_err()
+                    && entered.load(std::sync::atomic::Ordering::Acquire) > 0
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "local reparse precheck failed for {}",
+                local_path.display()
             );
         }
     }
