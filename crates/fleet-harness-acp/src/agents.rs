@@ -275,6 +275,8 @@ pub struct AcpAgentConfig {
     pub(crate) routed: Option<Arc<Self>>,
     pub(crate) ri_fleet_home: Option<PathBuf>,
     ri_executable: Option<(PathBuf, ExecutableId)>,
+    #[cfg(all(windows, test))]
+    pub(crate) launch_check_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,
@@ -395,6 +397,8 @@ impl AcpAgentConfig {
             routed: None,
             ri_fleet_home: None,
             ri_executable: None,
+            #[cfg(all(windows, test))]
+            launch_check_gate: None,
             max_sessions_per_process: DEFAULT_MAX_SESSIONS_PER_PROCESS,
             peer_request_window_configured: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -656,6 +660,10 @@ impl AcpAgentConfig {
     pub(crate) fn launch_command(&self) -> Result<&Path, HarnessError> {
         if self.ri_fleet_home.is_none() {
             return Ok(&self.command);
+        }
+        #[cfg(all(windows, test))]
+        if let Some(gate) = &self.launch_check_gate {
+            gate();
         }
         let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
         let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
