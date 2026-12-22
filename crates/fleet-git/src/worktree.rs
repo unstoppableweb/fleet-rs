@@ -765,152 +765,238 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_queued_setup_cancel_rolls_back_branch() {
+    mod windows_rollback_tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
 
         use parking_lot::Mutex;
 
+        use super::*;
         use crate::runner::RunnerConfig;
-        use crate::runner::windows_tests::{BEFORE_SPAWN_HOOK, BeforeSpawnHook};
+        use crate::runner::windows_tests::{
+            AFTER_ATTACH_HOOK, AfterAttachHook, BEFORE_SPAWN_HOOK, BeforeSpawnHook, REAP_BUDGET,
+        };
 
-        let tmp = tempfile::tempdir().unwrap();
-        let mirror = tmp.path().join("mirror.git");
-        let wt_path = tmp.path().join("wt");
-        let runner = GitRunner::new(RunnerConfig {
-            max_concurrency: 2,
-            isolate_config: true,
-            ..RunnerConfig::default()
-        });
+        async fn init_bare_mirror(runner: &GitRunner, mirror: &Path) {
+            runner
+                .run(GitCall::new(["init", "--bare", "--initial-branch=main"]).arg(mirror))
+                .await
+                .unwrap();
+            let tree = runner
+                .run(GitCall::new(["mktree"]).git_dir(mirror).stdin(Vec::new()))
+                .await
+                .unwrap()
+                .stdout_trimmed();
+            let commit = runner
+                .run(
+                    GitCall::new(["commit-tree", &tree, "-m", "init"])
+                        .git_dir(mirror)
+                        .env("GIT_AUTHOR_NAME", "test")
+                        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                        .env("GIT_COMMITTER_NAME", "test")
+                        .env("GIT_COMMITTER_EMAIL", "test@example.com"),
+                )
+                .await
+                .unwrap()
+                .stdout_trimmed();
+            runner
+                .run(GitCall::new(["update-ref", "refs/heads/main", &commit]).git_dir(mirror))
+                .await
+                .unwrap();
+        }
 
-        runner
-            .run(GitCall::new(["init", "--bare", "--initial-branch=main"]).arg(&mirror))
-            .await
-            .unwrap();
-        let tree = runner
-            .run(GitCall::new(["mktree"]).git_dir(&mirror).stdin(Vec::new()))
-            .await
-            .unwrap()
-            .stdout_trimmed();
-        let commit = runner
-            .run(
-                GitCall::new(["commit-tree", &tree, "-m", "init"])
-                    .git_dir(&mirror)
-                    .env("GIT_AUTHOR_NAME", "test")
-                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                    .env("GIT_COMMITTER_NAME", "test")
-                    .env("GIT_COMMITTER_EMAIL", "test@example.com"),
-            )
-            .await
-            .unwrap()
-            .stdout_trimmed();
-        runner
-            .run(GitCall::new(["update-ref", "refs/heads/main", &commit]).git_dir(&mirror))
-            .await
-            .unwrap();
-
-        let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
-        let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-        let armed = Arc::new(AtomicBool::new(true));
-        let hook: BeforeSpawnHook = Arc::new(move |cmd| {
+        fn is_worktree_add_cmd(cmd: &std::process::Command) -> bool {
             let mut has_worktree = false;
             let mut has_add = false;
             for arg in cmd.get_args() {
-                if arg == "worktree" {
-                    has_worktree = true;
-                } else if arg == "add" {
-                    has_add = true;
-                }
+                has_worktree |= arg == "worktree";
+                has_add |= arg == "add";
             }
-            if has_worktree && has_add && armed.swap(false, Ordering::AcqRel) {
-                if let Some(tx) = queued_tx.lock().take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = release_rx.lock().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(10));
-                }
-            }
-        });
+            has_worktree && has_add
+        }
 
-        let guard = runner.lock_repo(&mirror).await;
-        let branch_ref = mirror.join("refs").join("heads").join("queued-cancel");
-        let error = {
-            let (mut reply, receiver) = tokio::sync::oneshot::channel();
-            let add = checkout(
-                &guard,
-                &mirror,
-                &wt_path,
-                "queued-cancel",
-                Some("HEAD"),
-                Priority::Interactive,
-                &mut reply,
+        fn assert_interrupted_rollback(error: &GitError) {
+            assert!(
+                matches!(error, GitError::Io { source, .. } if source.kind() == io::ErrorKind::Interrupted),
+                "expected Interrupted without rollback error, got {error}"
             );
-            let pending = BEFORE_SPAWN_HOOK.scope(hook, add);
-            tokio::pin!(pending);
+            assert!(
+                !error.to_string().contains("rollback incomplete"),
+                "setup cancellation must allow branch rollback: {error}"
+            );
+        }
 
-            tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::select! {
-                    biased;
-                    res = &mut pending => panic!("checkout finished before queued hook: {res:?}"),
-                    signal = &mut queued_rx => {
-                        signal.expect("queued hook must signal before spawn");
+        #[tokio::test]
+        async fn windows_queued_setup_cancel_rolls_back_branch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mirror, wt_path) = (tmp.path().join("mirror.git"), tmp.path().join("wt"));
+            let runner = GitRunner::new(RunnerConfig {
+                max_concurrency: 2,
+                isolate_config: true,
+                ..RunnerConfig::default()
+            });
+            init_bare_mirror(&runner, &mirror).await;
+
+            let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let armed = Arc::new(AtomicBool::new(true));
+            let hook: BeforeSpawnHook = Arc::new(move |cmd| {
+                if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = queued_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
                     }
                 }
-            })
-            .await
-            .expect("timed out waiting for queued worktree add setup");
+            });
 
-            assert!(
-                branch_ref.exists(),
-                "new branch must exist before checkout cancellation"
-            );
-            drop(receiver);
-
-            // Keep the queued worker blocked past the 500 ms cleanup deadline so
-            // cancellation must rely on pre-spawn state to allow branch rollback.
-            tokio::time::timeout(Duration::from_secs(10), pending)
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("queued-cancel");
+            let error = {
+                let (mut reply, receiver) = tokio::sync::oneshot::channel();
+                let add = checkout(
+                    &guard,
+                    &mirror,
+                    &wt_path,
+                    "queued-cancel",
+                    Some("HEAD"),
+                    Priority::Interactive,
+                    &mut reply,
+                );
+                let pending = BEFORE_SPAWN_HOOK.scope(hook, add);
+                tokio::pin!(pending);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut pending => panic!("checkout finished early: {res:?}"),
+                        signal = &mut queued_rx => signal.expect("queued hook must signal"),
+                    }
+                })
                 .await
-                .expect("cancelled checkout did not complete rollback")
-                .expect_err("cancelled checkout must return Err")
-        };
-        assert!(
-            matches!(error, GitError::Io { ref source, .. } if source.kind() == io::ErrorKind::Interrupted),
-            "expected Interrupted without rollback error, got {error}"
-        );
-        assert!(
-            !error.to_string().contains("rollback incomplete"),
-            "pre-spawn cancellation must allow branch rollback: {error}"
-        );
-        drop(guard);
+                .expect("timed out waiting for queued worktree add");
+                assert!(branch_ref.exists());
+                drop(receiver);
+                tokio::time::timeout(Duration::from_secs(10), pending)
+                    .await
+                    .expect("cancelled checkout did not finish rollback")
+                    .expect_err("cancelled checkout must return Err")
+            };
+            drop(guard);
+            assert_interrupted_rollback(&error);
+            assert!(!branch_ref.exists());
+            assert!(!wt_path.exists());
+            let _ = release_tx.send(());
+            let verify = runner
+                .run(
+                    GitCall::new([
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        "refs/heads/queued-cancel",
+                    ])
+                    .git_dir(&mirror)
+                    .check(false),
+                )
+                .await
+                .unwrap();
+            assert_ne!(verify.code, 0);
+        }
 
-        assert!(
-            !branch_ref.exists(),
-            "branch rollback must delete queued-cancel branch"
-        );
-        assert!(!wt_path.exists(), "queued worktree add must never spawn");
-        let _ = release_tx.send(());
+        #[tokio::test]
+        async fn windows_unresumed_setup_cancel_rolls_back_branch() {
+            static TWO_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let tmp = tempfile::tempdir().unwrap();
+            let (mirror, wt_path) = (tmp.path().join("mirror.git"), tmp.path().join("wt"));
+            let runner = GitRunner::new(RunnerConfig {
+                max_concurrency: 2,
+                isolate_config: true,
+                ..RunnerConfig::default()
+            });
+            init_bare_mirror(&runner, &mirror).await;
 
-        let verify = runner
-            .run(
-                GitCall::new([
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    "refs/heads/queued-cancel",
-                ])
-                .git_dir(&mirror)
-                .check(false),
-            )
-            .await
-            .unwrap();
-        assert_ne!(
-            verify.code, 0,
-            "rolled-back branch must not remain in mirror"
-        );
+            let pause_attach = Arc::new(AtomicBool::new(false));
+            let armed = Arc::new(AtomicBool::new(true));
+            let pause_for_spawn = Arc::clone(&pause_attach);
+            let before_hook: BeforeSpawnHook = Arc::new(move |cmd| {
+                if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                    pause_for_spawn.store(true, Ordering::Release);
+                }
+            });
+            let (pid_tx, mut pid_rx) = tokio::sync::oneshot::channel();
+            let pid_tx = Arc::new(Mutex::new(Some(pid_tx)));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let attach_hook: AfterAttachHook = Arc::new(move |pid| {
+                if pause_attach.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = pid_tx.lock().take() {
+                        let _ = tx.send(pid.expect("spawned git child pid"));
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            });
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("unresumed-cancel");
+            let (error, child_handle) = {
+                let (mut reply, receiver) = tokio::sync::oneshot::channel();
+                let add = checkout(
+                    &guard,
+                    &mirror,
+                    &wt_path,
+                    "unresumed-cancel",
+                    Some("HEAD"),
+                    Priority::Interactive,
+                    &mut reply,
+                );
+                let pending = REAP_BUDGET.scope(
+                    &TWO_SLOTS,
+                    BEFORE_SPAWN_HOOK.scope(before_hook, AFTER_ATTACH_HOOK.scope(attach_hook, add)),
+                );
+                tokio::pin!(pending);
+                let pid = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut pending => panic!("checkout finished early: {res:?}"),
+                        pid = &mut pid_rx => pid.expect("attach hook must report pid"),
+                    }
+                })
+                .await
+                .expect("timed out waiting for suspended worktree add");
+                let handle = crate::win_job::tests::open_sync_handle(pid)
+                    .expect("suspended git child must exist");
+                assert!(!crate::win_job::tests::wait_handle_dead(&handle, 0));
+                assert!(branch_ref.exists());
+                drop(receiver);
+                // Keep the suspended child blocked past the 500 ms cleanup window:
+                // background cleanup holds one reap slot while rollback deletes the branch.
+                let err = tokio::time::timeout(Duration::from_secs(10), pending)
+                    .await
+                    .expect("cancelled checkout did not finish rollback")
+                    .expect_err("cancelled checkout must return Err");
+                (err, handle)
+            };
+            drop(guard);
+
+            assert_interrupted_rollback(&error);
+            assert!(!branch_ref.exists());
+            assert!(!wt_path.exists());
+            assert_eq!(TWO_SLOTS.available_permits(), 1);
+            assert!(!crate::win_job::tests::wait_handle_dead(&child_handle, 0));
+
+            let _ = release_tx.send(());
+            let permits = tokio::time::timeout(Duration::from_secs(5), TWO_SLOTS.acquire_many(2))
+                .await
+                .expect("background cleanup must release reap slot after child exit")
+                .unwrap();
+            assert!(crate::win_job::tests::wait_handle_dead(&child_handle, 0));
+            drop(permits);
+        }
     }
 
     #[test]
