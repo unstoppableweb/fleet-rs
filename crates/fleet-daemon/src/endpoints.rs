@@ -1048,15 +1048,21 @@ impl EndpointService {
         routing.account_proxies.retain(|conn| {
             let mut reserved = None;
             let chat_name = format!("{}-chat", conn.name);
-            let provides = account_proxy::Provides {
+            let chat_available = !config.iter().any(|profile| profile.name == chat_name)
+                && !skipped_config.contains_key(&config_profile_id(&chat_name));
+            let skipped_provides = account_proxy::Provides {
                 claude: conn.claude || routing.claude_account_proxy.as_ref() == Some(&conn.name),
                 codex: conn.codex || routing.codex_account_proxy.as_ref() == Some(&conn.name),
-                chat: !config.iter().any(|profile| profile.name == chat_name)
-                    && !skipped_config.contains_key(&config_profile_id(&chat_name)),
+                chat: chat_available,
                 gemini: routing.antigravity_account_proxy.as_ref() == Some(&conn.name),
             };
             #[cfg(windows)]
-            let proxy_source = RejectedSource::ConfigProxy(provides);
+            let proxy_source = RejectedSource::ConfigProxy(account_proxy::Provides {
+                claude: conn.claude,
+                codex: conn.codex,
+                chat: chat_available,
+                gemini: skipped_provides.gemini,
+            });
             for key in conn.keys() {
                 if let Ok(SecretSource::Env(name)) = SecretSource::parse_stored(key) {
                     match validate_gateway_env_name(Some(&name)) {
@@ -1073,10 +1079,10 @@ impl EndpointService {
                 tracing::warn!(connection = %conn.name, reason = %error.message, "skipping a configured account proxy");
                 skipped_proxy_names.insert(conn.name.clone());
                 for (enabled, suffix) in [
-                    (provides.claude, "claude"),
-                    (provides.codex, "codex"),
-                    (provides.chat, "chat"),
-                    (provides.gemini, "gemini"),
+                    (skipped_provides.claude, "claude"),
+                    (skipped_provides.codex, "codex"),
+                    (skipped_provides.chat, "chat"),
+                    (skipped_provides.gemini, "gemini"),
                 ] {
                     if enabled {
                         let name = CompactString::from(format!("{}-{suffix}", conn.name));
@@ -5299,7 +5305,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                 compat: EndpointCompat::default(),
                 via: EndpointVia::Gateway,
             }],
-            account_proxies: vec![proxy],
+            account_proxies: vec![proxy.clone()],
             ..RoutingConfig::default()
         })
         .await;
@@ -5309,6 +5315,43 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                 .read()
                 .contains("Codex_Home"),
             "skipped -chat endpoint must shadow derived -chat consistently"
+        );
+
+        // Default Codex proxy reference alone does not add Codex_Home when codex is false and -chat is shadowed,
+        // while skipped-route diagnostics still report p-codex as skipped.
+        let (_dir_default, default_ref) = open_service(RoutingConfig {
+            endpoints: vec![EndpointConfig {
+                name: "p-chat".into(),
+                api: EndpointApi::OpenAiChat,
+                base_url: "http://127.0.0.1:8317".into(),
+                auth: EndpointAuth::None,
+                headers: BTreeMap::new(),
+                model_map: BTreeMap::new(),
+                compat: EndpointCompat::default(),
+                via: EndpointVia::Direct,
+            }],
+            account_proxies: vec![proxy],
+            codex_account_proxy: Some("p".into()),
+            ..RoutingConfig::default()
+        })
+        .await;
+        for kind in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Acp] {
+            assert!(
+                !default_ref
+                    .gateway_env_names_for(kind)
+                    .read()
+                    .contains("Codex_Home"),
+                "default Codex proxy ref must not add Codex_Home to {kind:?} when codex is false and -chat is shadowed"
+            );
+        }
+        let skipped_err = default_ref
+            .get_for_use(config_profile_id("p-codex"))
+            .await
+            .unwrap_err();
+        assert!(
+            skipped_err.message.contains("was skipped"),
+            "skipped-route diagnostic must still report p-codex: {}",
+            skipped_err.message
         );
     }
 
@@ -5828,7 +5871,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         ));
         let clean_claude = Arc::new(ClaudeDriver::new(
             ClaudeConfig {
-                binary: helper_exe,
+                binary: helper_exe.clone(),
                 ..ClaudeConfig::default()
             },
             clean_sup.clone(),
@@ -5895,6 +5938,96 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         assert_eq!(
             clean_claude_seen.get("HOME").map(String::as_str),
             Some(r"C:\ambient\home")
+        );
+
+        // Phase C: default Codex proxy reference with codex=false and shadowed -chat keeps CODEX_HOME
+        // on a native Codex launch routed through another endpoint while reporting p-codex as skipped.
+        let ref_home = tempfile::tempdir().unwrap();
+        let ref_paths = crate::Paths::new(ref_home.path());
+        let ref_sup = fleet_proc::Supervisor::new();
+        let ref_codex = Arc::new(CodexDriver::with_supervisor(
+            CodexConfig {
+                binary: helper_exe,
+                ..CodexConfig::default()
+            },
+            ref_sup.clone(),
+        ));
+        let ref_routing = RoutingConfig {
+            endpoints: vec![
+                EndpointConfig {
+                    name: "p-chat".into(),
+                    api: EndpointApi::OpenAiChat,
+                    base_url: "http://127.0.0.1:8317".into(),
+                    auth: EndpointAuth::None,
+                    headers: BTreeMap::new(),
+                    model_map: BTreeMap::new(),
+                    compat: EndpointCompat::default(),
+                    via: EndpointVia::Direct,
+                },
+                EndpointConfig {
+                    name: "alt-codex".into(),
+                    api: EndpointApi::OpenAiResponses,
+                    base_url: "http://127.0.0.1:8317".into(),
+                    auth: EndpointAuth::None,
+                    headers: BTreeMap::new(),
+                    model_map: BTreeMap::new(),
+                    compat: EndpointCompat::default(),
+                    via: EndpointVia::Direct,
+                },
+            ],
+            account_proxies: vec![AccountProxyConfig {
+                name: "p".into(),
+                url: "http://127.0.0.1:8317".into(),
+                client_key: Some(SecretRef("env:Codex_Home".into())),
+                management_key: None,
+                keep_chat_on_one_account: true,
+                claude: true,
+                codex: false,
+            }],
+            codex_account_proxy: Some("p".into()),
+            ..RoutingConfig::default()
+        };
+        let ref_kernel = crate::Kernel::open_with(
+            ref_paths,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new().with(ref_codex.clone()),
+            ref_sup,
+            ref_routing,
+        )
+        .await
+        .unwrap();
+        let ref_skipped_err = ref_kernel
+            .deps
+            .endpoints
+            .get_for_use(config_profile_id("p-codex"))
+            .await
+            .unwrap_err();
+        assert!(ref_skipped_err.message.contains("was skipped"));
+
+        let ref_codex_dump = ref_home.path().join("ref-codex.env");
+        let mut ref_codex_spec =
+            SessionSpec::new(SessionId::new(), HarnessKind::Codex, ref_home.path().into());
+        ref_codex_spec.endpoint = Some(ResolvedEndpoint {
+            name: "alt-codex".into(),
+            api: EndpointApi::OpenAiResponses,
+            base_url: "http://127.0.0.1:8317".into(),
+            auth: ResolvedAuth::None,
+            headers: BTreeMap::new(),
+            compat: EndpointCompat::default(),
+            model_override: None,
+        });
+        ref_codex_spec.env.push((
+            CHILD_DUMP_PATH.to_owned(),
+            Some(ref_codex_dump.to_string_lossy().into_owned()),
+        ));
+        let (sink6, _stream6) = fleet_harness::sink::channel(1);
+        let _ = ref_codex.open(ref_codex_spec, sink6).await;
+
+        let ref_codex_seen = wait_and_parse(ref_codex_dump).await;
+        ref_kernel.shutdown().await;
+        assert_eq!(
+            ref_codex_seen.get("CODEX_HOME").map(String::as_str),
+            Some(r"C:\ambient\codex-home")
         );
     }
 
