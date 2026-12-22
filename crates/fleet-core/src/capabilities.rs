@@ -97,6 +97,10 @@ pub enum UsageReporting {
 }
 
 /// One harness-specific launch choice: ACP select or a native subagent override.
+///
+/// The session row flattens this slot, and flattening slows each encode and
+/// decode. Add the next optional launch choice as a variant here; never add a
+/// second flattened field to the row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum HarnessSelection {
     #[serde(rename = "select")]
