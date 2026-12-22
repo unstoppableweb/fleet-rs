@@ -95,9 +95,28 @@ pub(crate) fn hide_home(error: &str, home: &Path) -> String {
     fleet_core::private_paths::hide_with(error, &forms, None)
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static HOME_FORMS_THREAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn home_forms_thread_calls() -> usize {
+    HOME_FORMS_THREAD_CALLS.with(std::cell::Cell::get)
+}
+
 #[cfg(windows)]
-pub(crate) fn hide_home(error: &str, home: &Path) -> String {
+pub(crate) fn retry_sharing<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let deadline = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+    fleet_core::win_fs::retry_sharing_until(deadline, op, |_| {})
+}
+
+#[cfg(windows)]
+pub(crate) fn home_redaction_forms(home: &Path) -> Vec<String> {
     use fleet_core::win_fs as w;
+
+    #[cfg(test)]
+    HOME_FORMS_THREAD_CALLS.with(|c| c.set(c.get() + 1));
 
     // Always include the supplied home spelling lexically so non-local paths
     // (such as UNC shares) are masked without touching the network or filesystem.
@@ -130,9 +149,19 @@ pub(crate) fn hide_home(error: &str, home: &Path) -> String {
         .collect();
     forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     forms.dedup();
-    forms.into_iter().fold(error.to_owned(), |acc, form| {
-        replace_ascii_ci_bounded(&acc, &form, "$FLEET_HOME")
+    forms
+}
+
+#[cfg(windows)]
+pub(crate) fn hide_home_forms(error: &str, forms: &[String]) -> String {
+    forms.iter().fold(error.to_owned(), |acc, form| {
+        replace_ascii_ci_bounded(&acc, form, "$FLEET_HOME")
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn hide_home(error: &str, home: &Path) -> String {
+    hide_home_forms(error, &home_redaction_forms(home))
 }
 
 #[cfg(windows)]
@@ -687,7 +716,7 @@ fn validate_file_map(files: &FileMap) -> Result<(), String> {
 #[cfg(windows)]
 fn open_sealed_dir(dir: &Path) -> std::io::Result<fs::File> {
     use fleet_core::{win_fs as w, win_ipc_acl as acl};
-    let handle = w::open_dir_walk_no_follow(dir)?;
+    let handle = retry_sharing(|| w::open_dir_walk_no_follow(dir))?;
     w::ensure_handle_on_local_disk(&handle)?;
     acl::verify_sealed_dir_handle(&handle)?;
     Ok(handle)
@@ -3478,5 +3507,31 @@ mod tests {
                 .readonly(),
             "surviving hard link must not become read-only"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_retries_sharing_violation_on_candidate() {
+        let (tmp, hash) = (tempfile::tempdir().unwrap(), "0123456789abcdef");
+        let base = tmp.path().join("base");
+        make_home(&base);
+        let mut files = FileMap::new();
+        fleet_plugins::FileMapExt::insert_text(&mut files, ".agents/skills/a/SKILL.md", "hi")
+            .unwrap();
+        let target = base.join(hash);
+        let stage = create_staging_dir(&base).unwrap();
+        write_and_seal_stage(&stage, &files).unwrap();
+        let expected_id = identity_from_handle(&stage.stage_h, &stage.path).unwrap();
+        assert!(publish_rename_stage(&stage, &base, &target).unwrap());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(stage);
+        });
+        let (reused_dir, reused_id) = publish(&base, hash, &files).unwrap();
+        releaser.join().unwrap();
+        assert_eq!((reused_dir, reused_id), (target.clone(), expected_id));
+        assert_eq!(names(&base), vec![hash]);
+        unseal(&target);
+        discard(&target).unwrap();
     }
 }

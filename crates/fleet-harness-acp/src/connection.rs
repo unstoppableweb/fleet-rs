@@ -556,13 +556,16 @@ impl Connection {
                 #[cfg(windows)]
                 let (program, message) = {
                     let redact = |text: String| {
-                        let masked = match agent.ri_fleet_home.as_deref() {
-                            Some(home) => {
-                                let via_home = crate::plugin_dir::hide_home(&text, home);
-                                let raw = home.to_string_lossy().into_owned();
-                                fleet_core::private_paths::hide_with(&via_home, &[raw], None)
-                            }
-                            None => text,
+                        let masked = if launch.home_forms.is_empty() {
+                            text
+                        } else {
+                            let via_home =
+                                crate::plugin_dir::hide_home_forms(&text, &launch.home_forms);
+                            fleet_core::private_paths::hide_with(
+                                &via_home,
+                                &launch.home_forms,
+                                None,
+                            )
                         };
                         fleet_core::private_paths::hide(&masked)
                     };
