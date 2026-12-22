@@ -1129,6 +1129,7 @@ pub enum RequestBody {
         /// The project.
         project: ProjectId,
         /// The new default.
+        #[serde(deserialize_with = "PluginSelection::deserialize_request")]
         selection: PluginSelection,
     },
     /// Changes a project's default selection incrementally. Answered with

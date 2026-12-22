@@ -198,6 +198,8 @@ pub enum ExtensionMode {
     Declared,
     ToolsOnly,
     PanelOnly,
+    #[serde(other)]
+    Unknown,
 }
 
 impl ExtensionMode {
@@ -206,6 +208,7 @@ impl ExtensionMode {
             Self::Declared => "declared",
             Self::ToolsOnly => "tools_only",
             Self::PanelOnly => "panel_only",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -214,13 +217,13 @@ impl ExtensionMode {
             Self::Declared => true,
             Self::ToolsOnly => grants.iter().any(|grant| grant == "tools"),
             Self::PanelOnly => grants.iter().any(|grant| grant == "ui.session_panel"),
+            Self::Unknown => false,
         }
     }
 }
 
 /// The member and full grant set the person reviewed, independent of plugin selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExtensionConsent {
     pub id: CompactString,
     pub digest: String,
@@ -245,11 +248,29 @@ impl ExtensionConsent {
     }
 }
 
+fn strict_consent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ExtensionConsent, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(remote = "ExtensionConsent", deny_unknown_fields)]
+    struct Strict {
+        id: CompactString,
+        digest: String,
+        grants: Vec<String>,
+        mode: ExtensionMode,
+        #[serde(default)]
+        stale: bool,
+    }
+    let consent = Strict::deserialize(de)?;
+    if consent.mode == ExtensionMode::Unknown {
+        return Err(serde::de::Error::custom("unknown extension mode"));
+    }
+    Ok(consent)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExtensionChange {
-    Enable(ExtensionConsent),
-    SetMode(ExtensionConsent),
+    Enable(#[serde(deserialize_with = "strict_consent")] ExtensionConsent),
+    SetMode(#[serde(deserialize_with = "strict_consent")] ExtensionConsent),
     Disable { id: CompactString },
 }
 
@@ -553,6 +574,22 @@ impl PluginPatch {
 }
 
 impl PluginSelection {
+    pub fn deserialize_request<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Approval(#[serde(deserialize_with = "strict_consent")] ExtensionConsent);
+        #[derive(Deserialize)]
+        struct Replacement {
+            #[serde(default)]
+            extensions: Vec<Approval>,
+            #[serde(flatten)]
+            selection: PluginSelection,
+        }
+        let input = Replacement::deserialize(de)?;
+        let mut selection = input.selection;
+        selection.extensions = input.extensions.into_iter().map(|item| item.0).collect();
+        Ok(selection)
+    }
+
     /// The empty selection: no plugins.
     #[must_use]
     pub fn none() -> Self {

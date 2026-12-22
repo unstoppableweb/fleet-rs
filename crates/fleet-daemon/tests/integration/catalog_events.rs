@@ -256,6 +256,59 @@ fn profile(id: EndpointId, url: &str) -> EndpointProfile {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_removal_checks_approvals_at_write_time() {
+    use fleet_core::plugins::SelectionRecord;
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
+    use fleet_store::forks::{CommitFence, CommitPause, CommitStage};
+    use fleet_store::{SelectionScope, WriteCmd};
+
+    let rig = rig().await;
+    let kernel = &rig.kernel;
+    let id = rig.project;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Session(SessionCaller {
+        session: Some(fleet_core::SessionId::new()),
+        harness: None,
+        evidence: Evidence::Tree,
+    });
+    let mut record = SelectionRecord::default();
+    let patch = crate::plugins::notes_patch(&"1".repeat(64), "declared");
+    record.selection.apply(&patch);
+    let store = &kernel.deps.store;
+    let limit = Duration::from_secs(10);
+    let fence = Arc::new(CommitFence::new(tokio::time::Instant::now() + limit));
+    let (pause, (entered, release)) = CommitPause::new(CommitStage::BeforeClaim);
+    fence.set_pause(pause);
+    let approve = WriteCmd::PutPluginSelection {
+        scope: SelectionScope::Project(id),
+        record: record.clone(),
+    };
+    let remove = async {
+        tokio::time::timeout(limit, entered).await.unwrap().unwrap();
+        let queued = async {
+            crate::wait::wait_for_within("project removal", limit, || async {
+                (store.stats().queue_depth > 0).then_some(())
+            })
+            .await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(kernel.handle(&ctx, R::RemoveProject { id }), queued).0
+    };
+    let (saved, result) = tokio::join!(store.write_fork(approve, fence, None), remove);
+    saved.unwrap();
+    let denied = fleet_protocol::ErrorCode::Unauthorized;
+    assert_eq!(result.unwrap_err().code, denied);
+    let retry = kernel.handle(&ctx, R::RemoveProject { id }).await;
+    assert_eq!(retry.unwrap_err().code, denied);
+    let plugins = &kernel.deps.plugins;
+    assert_eq!(plugins.project_selection(id).await.unwrap(), record);
+    ctx.caller = Caller::Person;
+    kernel.handle(&ctx, R::RemoveProject { id }).await.unwrap();
+    let empty = SelectionRecord::default();
+    assert_eq!(plugins.project_selection(id).await.unwrap(), empty);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_update_keeps_deleted_project_selection_absent() {
     use crate::plugins::{install_notes, notes_patch};
     use fleet_daemon::plugins::SelectionChange;

@@ -1974,7 +1974,7 @@ impl Kernel {
                         "sessions are live in this project; stop them first",
                     ));
                 }
-                self.projects.remove(id).await?;
+                self.projects.remove_as(id, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)

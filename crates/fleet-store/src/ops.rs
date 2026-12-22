@@ -102,6 +102,8 @@ pub enum WriteCmd {
         /// Project ids and their new ranks, usually produced by `plan_move`.
         ranks: Vec<(ProjectId, i64)>,
     },
+    /// Refuse the batch if the project has any extension approval.
+    RequireNoProjectApprovals(ProjectId),
     /// Delete a project; fails with a constraint error while worktrees reference it.
     DeleteProject(ProjectId),
     /// Insert or update a worktree by id. On conflict, stored rank and group
@@ -756,6 +758,7 @@ pub(crate) enum Op {
         created_at: i64,
     },
     SetProjectRanks(Vec<(IdBytes, i64)>),
+    RequireNoProjectApprovals(IdBytes),
     DeleteProject(IdBytes),
     UpsertWorktree {
         id: IdBytes,
@@ -1162,6 +1165,7 @@ impl WriteCmd {
                     .map(|(id, rank)| (*id.as_bytes(), rank))
                     .collect(),
             ),
+            Self::RequireNoProjectApprovals(id) => Op::RequireNoProjectApprovals(*id.as_bytes()),
             Self::DeleteProject(id) => Op::DeleteProject(*id.as_bytes()),
             Self::UpsertWorktree(w) => Op::UpsertWorktree {
                 id: *w.id.as_bytes(),
@@ -1986,6 +1990,15 @@ impl Op {
                     rows += stmt.execute(params![id, rank])?;
                 }
                 rows
+            }
+            Self::RequireNoProjectApprovals(id) => {
+                if conn.prepare_cached(
+                    "SELECT 1 FROM plugin_selections WHERE scope = 'project' AND scope_id = ?1 \
+                     AND json_array_length(data, '$.selection.extensions') > 0",
+                )?.exists(params![id])? {
+                    return Err(StoreError::GuardRefused);
+                }
+                0
             }
             Self::DeleteProject(id) => {
                 let mut rows = conn

@@ -4158,6 +4158,42 @@ fn turn_outcomes_are_additive_and_downgrade_for_old_clients() {
 }
 
 #[test]
+fn consent_reads_accept_future_modes_but_requests_do_not() {
+    use fleet_core::plugins::{PluginPatch, PluginSelection};
+    use serde_json::{from_value, json};
+
+    let mut entry = plugin_entry();
+    let grants = ["tools", "ui.session_panel"];
+    entry.inventory.extension =
+        Some(from_value(json!({"id":entry.name,"executable":true,"grants":grants})).unwrap());
+    let mut row = json!({"id":entry.name,"digest":entry.root,"grants":grants,"mode":"future"});
+    let replace = json!({"method":"set_project_plugins","params":{
+        "project":project_id(),"selection":{"extensions":[row]}}});
+    assert!(from_value::<RequestBody>(replace).is_err());
+    for op in ["enable", "set_mode"] {
+        let mut change = row.clone();
+        change["op"] = json!(op);
+        let patch = |value| from_value::<PluginPatch>(json!({"extensions":[value]}));
+        assert!(patch(change.clone()).is_err());
+        change["mode"] = json!("declared");
+        change["restriction"] = json!(true);
+        assert!(patch(change).is_err());
+    }
+    row["restriction"] = json!(true);
+    let mut selection: PluginSelection =
+        from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
+    assert_eq!(selection.extensions[0].mode.as_str(), "unknown");
+    assert!(selection.active_extension(&entry).is_none());
+    selection.extensions[0].mode = fleet_core::plugins::ExtensionMode::Declared;
+    assert!(selection.active_extension(&entry).is_some());
+    round_trip(&RequestBody::SetProjectPlugins {
+        project: project_id(),
+        selection,
+        mcp_servers: None,
+    });
+}
+
+#[test]
 fn consent_wire() {
     use fleet_core::plugins::{PluginPatch, PluginSelection};
     use serde_json::{json, to_value};
