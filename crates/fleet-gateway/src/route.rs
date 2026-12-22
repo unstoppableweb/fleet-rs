@@ -31,6 +31,8 @@ use crate::stats::{AttributionStat, RouteStats, Stats};
 /// (send on a channel, flip a flag).
 pub type CredentialRejectedFn = Arc<dyn Fn(u16, u64) + Send + Sync>;
 
+type ResponseFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The timing of the request that produced an upstream response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestTiming {
@@ -101,6 +103,7 @@ pub struct RouteSpec {
     pub on_credential_rejected: Option<CredentialRejectedFn>,
     /// Called for every upstream response.
     pub on_response: Option<ResponseObserverFn>,
+    pub response_text_allowed: Option<ResponseFilter>,
     /// Query strings the route accepts (exact match of the whole query; a
     /// request without a query is always fine). `None` = any query.
     pub allowed_queries: Option<Vec<String>>,
@@ -143,6 +146,7 @@ impl RouteSpec {
             attribution_headers: Vec::new(),
             on_credential_rejected: None,
             on_response: None,
+            response_text_allowed: None,
             allowed_queries: (api == EndpointApi::Gemini).then(|| vec!["alt=sse".to_owned()]),
             forward_headers: None,
             strip_cache_control: false,
@@ -230,7 +234,14 @@ impl fmt::Debug for RouteSpec {
         f.debug_struct("RouteSpec")
             .field("session", &self.session)
             .field("parent", &self.parent)
-            .field("upstream_base", &self.upstream_base)
+            .field(
+                "upstream_base",
+                &if self.response_text_allowed.is_some() {
+                    "<redacted>"
+                } else {
+                    &self.upstream_base
+                },
+            )
             .field("api", &self.api)
             .field("static_header_names", &names(&self.static_headers))
             .field("add_affinity_headers", &self.add_affinity_headers)
@@ -361,6 +372,7 @@ pub(crate) struct RouteInner {
     pub(crate) attribution: Vec<AttrSlot>,
     pub(crate) on_rejected: Option<CredentialRejectedFn>,
     pub(crate) on_response: Option<ResponseObserverFn>,
+    pub(crate) response_text_allowed: Option<ResponseFilter>,
     pub(crate) allowed_queries: Option<Vec<String>>,
     pub(crate) forward_only: Option<Vec<HeaderName>>,
     pub(crate) strip_cache_control: bool,
@@ -430,6 +442,7 @@ impl RouteInner {
             attribution,
             on_rejected: spec.on_credential_rejected,
             on_response: spec.on_response,
+            response_text_allowed: spec.response_text_allowed,
             allowed_queries: spec.allowed_queries,
             forward_only: spec.forward_headers,
             strip_cache_control: spec.strip_cache_control,

@@ -94,16 +94,21 @@ impl Labels {
             (Arc::clone(&cache.labels), refresh)
         };
         if refresh {
+            let address = svc.proxy.lock().configured_address(connection);
             let source = Arc::clone(source);
             let svc = Arc::clone(svc);
-            tokio::spawn(async move { source.refresh(&svc).await });
+            tokio::spawn(async move { source.refresh(&svc, address.as_deref()).await });
         }
         Some(labels)
     }
 }
 
 impl Source {
-    async fn refresh(&self, svc: &EndpointService) {
+    async fn refresh(
+        &self,
+        svc: &EndpointService,
+        address: Option<&super::account_proxy::Address>,
+    ) {
         let Some(key) = svc
             .resolve_management_key(&self.key, self.client.as_ref())
             .await
@@ -140,6 +145,12 @@ impl Source {
         let labels = answer
             .ok()
             .and_then(|answer| parse(&answer.body, &key))
+            .map(|mut labels| {
+                if let Some(address) = address {
+                    labels.retain(|_, text| address.allows(text));
+                }
+                labels
+            })
             .map(Arc::new);
         let fingerprint: [u8; 32] = Sha256::digest(key.expose().as_bytes()).into();
         let key_matches = svc

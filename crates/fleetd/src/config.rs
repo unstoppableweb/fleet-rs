@@ -1131,27 +1131,53 @@ mod tests {
         const NAME: &str = "FLEET_TEST_PROXY_ADDRESS";
         const MARKER: &str = "fixture-private-route";
         if let Ok(mode) = std::env::var("FLEET_TEST_PROXY_MODE") {
-            tracing_subscriber::fmt().with_ansi(false).init();
-            return check_proxy_address(mode == "present", MARKER).await;
+            let logs = tempfile::tempdir()?;
+            let file =
+                crate::logging::init(Some("debug,hyper_util=trace"), false, logs.path())?.unwrap();
+            tracing::debug!(target: "hyper_util::client::legacy::pool", "{MARKER}");
+            tracing::debug!("proxy fixture started");
+            check_proxy_address(mode == "present", MARKER).await?;
+            let log = std::fs::read_to_string(file)?;
+            assert!(log.contains("proxy fixture started"));
+            assert!(!log.contains(MARKER));
+            return Ok(());
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move {
-            for _ in 0..6 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut lines = BufReader::new(&mut stream).lines();
-                let request = lines.next_line().await.unwrap().unwrap();
-                assert!(request.starts_with(&format!("GET /r/{MARKER}/v1/models ")));
-                while lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .is_some_and(|line| !line.is_empty())
-                {}
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}")
-                    .await
-                    .unwrap();
+            let url = format!("http://{address}/r/{MARKER}");
+            for echo in [
+                url.clone(),
+                address.to_string(),
+                address.ip().to_string(),
+                url.clone(),
+            ] {
+                for probe in 0..3 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut lines = BufReader::new(&mut stream).lines();
+                    let request = lines.next_line().await.unwrap().unwrap();
+                    assert!(request.starts_with(&format!("GET /r/{MARKER}/v1/models ")));
+                    while lines
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .is_some_and(|line| !line.is_empty())
+                    {}
+                    let (status, body) = if probe == 2 {
+                        ("302 Found", serde_json::json!({"error":echo}))
+                    } else {
+                        (
+                            "200 OK",
+                            serde_json::json!({"data":[{"id":echo},{"id":"safe"},{"id":"owner","owned_by":echo}]}),
+                        )
+                    };
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-CPA-Version: {echo}\r\nX-CPA-Trace-ID: {echo}\r\nLocation: {url}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
             }
         });
         for mode in ["present", "missing", "empty"] {
@@ -1186,8 +1212,8 @@ mod tests {
         const REFERENCE: &str = "env:FLEET_TEST_PROXY_ADDRESS";
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
-        for step in ["config", "set", "restart"] {
-            let text = if step == "config" {
+        for step in ["config", "config-restart", "set", "restart"] {
+            let text = if step.starts_with("config") {
                 format!("[[account_proxy]]\nname='cpa'\nurl='{REFERENCE}'\n")
             } else {
                 String::new()
@@ -1213,6 +1239,9 @@ mod tests {
                 return Ok(());
             }
             let app = opened?;
+            if step.ends_with("restart") {
+                assert!(app.deps.endpoints.account_proxy().unwrap().check.is_none());
+            }
             let mut sub = app
                 .deps
                 .bus
@@ -1230,6 +1259,8 @@ mod tests {
                 panic!("proxy probe")
             };
             assert!(result.check.ok);
+            assert!(result.check.models.iter().any(|model| model.id == "safe"));
+            assert!(!serde_json::to_string(&result)?.contains("127.0.0.1"));
             assert_eq!(result.proxy.unwrap().url, REFERENCE);
             let Ok(ResponseBody::Endpoints(list)) = call(RequestBody::ListEndpoints).await else {
                 panic!("endpoint list")
@@ -1247,6 +1278,9 @@ mod tests {
                 panic!("gateway probe")
             };
             assert!(probe.ok);
+            assert!(probe.models.iter().any(|model| model == "safe"));
+            assert!(!serde_json::to_string(&probe)?.contains("127.0.0.1"));
+            check_proxy_redirect(&app).await?;
             while let Some(Some(Delivery::Event(event))) =
                 futures::FutureExt::now_or_never(sub.next())
             {
@@ -1265,6 +1299,50 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn check_proxy_redirect(app: &fleet_daemon::Kernel) -> anyhow::Result<()> {
+        use fleet_core::model::{HarnessKind, HarnessRef};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let endpoints = &app.deps.endpoints;
+        let id = fleet_daemon::endpoints::config_profile_id("cpa-claude");
+        let harness = HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("custom".into()),
+        };
+        let prepared = endpoints
+            .prepare(
+                id,
+                &harness,
+                None,
+                Some(fleet_core::endpoint::EndpointApi::Anthropic),
+            )
+            .await?;
+        let session = fleet_core::SessionId::new();
+        let active = endpoints.activate(prepared, session, None).await?;
+        let (host, path) = active
+            .endpoint
+            .base_url
+            .trim_start_matches("http://")
+            .split_once('/')
+            .unwrap();
+        let fleet_harness::endpoint::ResolvedAuth::Bearer(token) = &active.endpoint.auth else {
+            panic!("expected gateway bearer")
+        };
+        let mut stream = tokio::net::TcpStream::connect(host).await?;
+        let request = format!(
+            "GET /{path}/v1/models HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            token.expose()
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        assert!(response.starts_with("HTTP/1.1 302"));
+        assert!(!response.to_ascii_lowercase().contains("location:"));
+        assert!(!response.contains("127.0.0.1"));
+        assert!(!serde_json::to_string(&endpoints.route_stats(session))?.contains("127.0.0.1"));
         Ok(())
     }
 

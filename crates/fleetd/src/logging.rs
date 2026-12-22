@@ -64,6 +64,10 @@ pub(crate) fn init(
     });
     tracing_subscriber::registry()
         .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            *meta.level() <= tracing::Level::INFO
+                || !meta.target().starts_with("hyper_util::client::legacy")
+        }))
         .with(stderr_layer)
         .with(file_layer)
         .try_init()?;

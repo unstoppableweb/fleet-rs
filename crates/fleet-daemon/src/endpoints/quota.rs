@@ -842,12 +842,24 @@ impl EndpointService {
         if !(200..300).contains(&call.status_code) {
             return Err(Stop::Failed);
         }
-        match harness {
+        let mut quota = match harness {
             QuotaHarness::Antigravity => summary_windows(&call.body, key),
             QuotaHarness::Claude => claude_windows(&call.body),
             QuotaHarness::Codex => codex_windows(&call.body),
         }
-        .ok_or(Stop::Failed)
+        .ok_or(Stop::Failed)?;
+        let address = self.proxy.lock().configured_address(&source.connection);
+        if let Some(address) = address {
+            quota.windows.retain(|window| {
+                address.allows(&window.name)
+                    && address.allows(&window.label)
+                    && window
+                        .scope
+                        .as_deref()
+                        .is_none_or(|scope| address.allows(scope))
+            });
+        }
+        Ok(quota)
     }
 }
 

@@ -8878,8 +8878,16 @@ one connection. It comes from one of two places:
   models}`, keyed to the URL; `models` are those of that check (a failed
   re-check drops them). Config connections keep the last successful list by
   name and URL in `account_proxy.config_checks.v2`. Neither cache reads checks
-  saved before plain-http `localhost` was pinned. A restart reads the caches
-  without a network call. `remove` deletes both stored-connection rows.
+  saved before plain-http `localhost` was pinned. A restart restores checks
+  only for literal addresses, without a network call. An `env:NAME` check
+  matches both the reference and the resolved address in memory. Neither
+  the address nor its hash is persisted. `remove` deletes both stored rows.
+- *Private addresses.* A shadowed saved URL is not resolved. Its environment
+  name is still excluded from harness inheritance, as are valid URL names
+  on entries rejected later. Probes and route diagnostics omit text that
+  echoes the private host, including response headers and error JSON.
+  Both daemon log sinks suppress debug and trace from Hyper's legacy client
+  for every route because its pool and connector print destinations.
 - *Precedence.* A `[[account_proxy]]` connection is the one in force: the API
   shows it (one named by `[claude]`, `[codex]` or `[antigravity] account_proxy`, else the first)
   with source `config`, and a stored connection is ignored (left in `kv`) while

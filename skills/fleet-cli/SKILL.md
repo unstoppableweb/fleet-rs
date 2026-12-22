@@ -1998,7 +1998,9 @@ short version:
   Use `--url env:CPA_URL` for a private address (also `url = "env:CPA_URL"`
   under `[[account_proxy]]`). Set it in the daemon environment, not just the
   CLI shell. Only the reference is saved and shown. A missing or empty
-  variable fails the set or the next daemon start.
+  variable fails the set or the next daemon start for an active reference.
+  After a restart, run `fleet proxy test` to refresh models for an env URL;
+  the same name could now point to a different server.
   `test` refreshes the displayed connection, configured defaults and matching
   explicit-only ACP proxies. It reports the displayed connection's result.
   **Google account risk.** With `[antigravity] account_proxy` or
