@@ -51,7 +51,20 @@ pub async fn status(
         .map(|(status, _)| status)
 }
 
-/// Check both versions of changed paths against the commits of an interrupted reset.
+/// Whether a file on disk has the executable bit that Git recorded.
+#[cfg(unix)]
+fn mode_matches(meta: &std::fs::Metadata, mode: &[u8]) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    (meta.permissions().mode() & 0o100 != 0) == (mode == b"100755")
+}
+
+#[cfg(not(unix))]
+fn mode_matches(_: &std::fs::Metadata, _: &[u8]) -> bool {
+    true
+}
+
+/// Check both versions of changed paths against the commits of an interrupted
+/// reset: content and file mode. The kept roots are the ones the reset keeps.
 pub async fn check_reset(
     runner: &GitRunner,
     path: &Path,
@@ -62,7 +75,9 @@ pub async fn check_reset(
     let args = ["status", "--porcelain=v2", "-z", "-uall", "--no-renames"];
     let mut query = call(&args).arg("--");
     for root in keep {
-        query = query.arg(format!(":(top,literal,exclude){root}/"));
+        // The reset keeps `target` only as a directory, other roots as files too.
+        let end = if root == "target" { "/" } else { "" };
+        query = query.arg(format!(":(top,literal,exclude){root}{end}"));
     }
     let status = runner.run(query).await?;
     if !status.stderr.is_empty() {
@@ -87,7 +102,11 @@ pub async fn check_reset(
         let Some(&name) = fields.get(count - 1) else {
             return Err(GitError::InvalidInput("incomplete status record".into()));
         };
-        let staged = fields.get(7..count - 1).unwrap_or_default().to_vec();
+        // The index mode and object: one pair, or three for an unmerged path.
+        let modes = if count == 11 { 3..6 } else { 4..5 };
+        let modes = fields.get(modes).unwrap_or_default().iter().copied();
+        let oids = fields.get(7..count - 1).unwrap_or_default().iter().copied();
+        let staged: Vec<(&[u8], &[u8])> = modes.zip(oids).collect();
         changed.insert(name, (staged, Vec::new()));
     }
     for commit in commits {
@@ -101,9 +120,11 @@ pub async fn check_reset(
         for record in tree.stdout.split(|&byte| byte == 0) {
             if let Some(tab) = record.iter().position(|&byte| byte == b'\t')
                 && let Some((_, allowed)) = changed.get_mut(&record[tab + 1..])
-                && let Some(oid) = record[..tab].rsplit(|&byte| byte == b' ').next()
+                && let [mode, _, oid] = record[..tab]
+                    .split(|&byte| byte == b' ')
+                    .collect::<Vec<_>>()[..]
             {
-                allowed.push(oid.to_vec());
+                allowed.push((mode.to_vec(), oid.to_vec()));
             }
         }
     }
@@ -113,9 +134,9 @@ pub async fn check_reset(
     let mut links = Vec::new();
     for (name, (staged, allowed)) in &changed {
         let file = crate::parse::path_from_bytes(name);
-        let unexpected = |oid: &&[u8]| {
+        let unexpected = |&(mode, oid): &(&[u8], &[u8])| {
             oid.iter().any(|&byte| byte != b'0')
-                && !allowed.iter().any(|known| known.as_slice() == *oid)
+                && !allowed.iter().any(|(m, o)| m == mode && o == oid)
         };
         if commits.is_empty() || staged.iter().any(unexpected) {
             bad.push(file);
@@ -123,7 +144,14 @@ pub async fn check_reset(
         }
         let full = path.join(&file);
         match tokio::fs::symlink_metadata(&full).await {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            // A directory took the place of the file: Git lists what is in it.
+            // A name that ends in a slash is a nested repository.
+            Ok(meta) if meta.is_dir() && !name.ends_with(b"/") => {}
             Ok(meta) if meta.is_file() => {
                 input.push(b'"');
                 for &byte in *name {
@@ -134,7 +162,7 @@ pub async fn check_reset(
                     }
                 }
                 input.extend(b"\"\n");
-                files.push((file, allowed));
+                files.push((file, meta, allowed));
             }
             Ok(meta) if meta.is_symlink() => links.push((file, allowed)),
             _ => bad.push(file),
@@ -145,9 +173,12 @@ pub async fn check_reset(
             .run(call(&["hash-object", "--stdin-paths"]).stdin(input))
             .await?;
         let mut ids = hashes.stdout.split(|&byte| byte == b'\n');
-        for (file, allowed) in files {
+        for (file, meta, allowed) in files {
             let oid = ids.next().unwrap_or_default();
-            if !hashes.stderr.is_empty() || !allowed.iter().any(|known| known == oid) {
+            let known = |(mode, known): &(Vec<u8>, Vec<u8>)| {
+                known == oid && mode.starts_with(b"100") && mode_matches(&meta, mode)
+            };
+            if !hashes.stderr.is_empty() || !allowed.iter().any(known) {
                 bad.push(file);
             }
         }
@@ -155,7 +186,7 @@ pub async fn check_reset(
     if !links.is_empty() {
         use std::io::BufRead as _;
         let mut requests = Vec::new();
-        for oid in links.iter().flat_map(|(_, ids)| *ids) {
+        for (_, oid) in links.iter().flat_map(|(_, versions)| *versions) {
             requests.extend_from_slice(oid);
             requests.push(b'\n');
         }
@@ -168,13 +199,13 @@ pub async fn check_reset(
                 .await
                 .map_err(|err| GitError::io(file.display().to_string(), err))?;
             let mut matched = false;
-            for _ in allowed {
+            for (mode, _) in allowed {
                 let invalid = || GitError::InvalidInput(file.display().to_string());
                 let mut size = String::new();
                 data.read_line(&mut size).map_err(|_| invalid())?;
                 let len: usize = size.trim().parse().map_err(|_| invalid())?;
                 let blob = data.split_off(..len).ok_or_else(invalid)?;
-                matched |= blob == target.as_os_str().as_encoded_bytes();
+                matched |= mode == b"120000" && blob == target.as_os_str().as_encoded_bytes();
                 data = data.strip_prefix(b"\n").ok_or_else(invalid)?;
             }
             if !matched {

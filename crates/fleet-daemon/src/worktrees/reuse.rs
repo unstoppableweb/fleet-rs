@@ -466,13 +466,16 @@ impl Inner {
             self.check_retry(&old, &commits, &keep).await?;
         }
         if commits.is_empty() {
-            let head = self
+            // An unborn branch has no commit. Without it a later check knows
+            // only the reset base, so it can refuse more, never less.
+            if let Ok(head) = self
                 .deps
                 .git
                 .run(GitCall::new(["rev-parse", "--verify", "HEAD^{commit}"]).cwd(&old.path))
                 .await
-                .map_err(map_git)?;
-            commits.push(head.stdout_trimmed().into());
+            {
+                commits.push(head.stdout_trimmed().into());
+            }
         }
         if !commits.contains(&base_oid) {
             commits.push(base_oid.clone());
@@ -489,6 +492,10 @@ impl Inner {
         fleet_proc::holders::sweep(&old.path)
             .await
             .map_err(|e| ServiceError::conflict(format!("checkout holders: {e}")))?;
+        if !req.force {
+            // A stopped process can save files on its way out.
+            self.check_retry(&old, &commits, &keep).await?;
+        }
         let mut branch = req.branch.clone().unwrap_or_default();
         let mut reserved = false;
         for _ in 0..8 {
@@ -879,6 +886,8 @@ impl Inner {
             fleet_proc::holders::sweep(&row.path)
                 .await
                 .map_err(|e| ServiceError::conflict(e.to_string()))?;
+            self.check_retry(&row, &intent.commits, &intent.keep)
+                .await?;
             self.reset_reuse(project, row.clone(), &intent, &mut op)
                 .await?;
             Ok::<_, ServiceError>(())

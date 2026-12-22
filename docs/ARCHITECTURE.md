@@ -5310,7 +5310,9 @@ updates instead:
   `Failed`. The new row shares its operation's UUID for indexed lookup
   after failure. Recovery and unforced retries check fresh Git status:
   changed paths on disk and in the index must be absent or match the same
-  path at the original HEAD or a recorded reset base. Each retry adds its
+  path, content and file mode, at the original HEAD or a recorded reset
+  base. The check runs again after the holder sweep, because a stopped
+  process can save files. Each retry adds its
   base. Without a failed reset record with commits, retries require a clean
   checkout, including after a successful reuse followed by a failed removal.
 

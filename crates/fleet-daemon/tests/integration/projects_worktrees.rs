@@ -1502,11 +1502,99 @@ async fn reuse_retry_checks_index_and_accepts_partial_switch() -> TestResult {
 }
 
 #[tokio::test]
+async fn reuse_retry_keeps_mode_changes() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (env, wt) = failed_reuse().await?;
+    let file = wt.path.join("f0.txt");
+    let chmod = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
+    for (staged, disk) in [(true, 0o755), (true, 0o644), (false, 0o755)] {
+        chmod(0o755)?;
+        if staged {
+            git(&wt.path, &["add", "f0.txt"])?;
+        }
+        chmod(disk)?;
+        let err = reuse_named(&env, &wt, false).await.unwrap_err();
+        assert!(err.message.contains("f0.txt"), "{staged} {disk:o}: {err}");
+        git(&wt.path, &["restore", "--staged", "--worktree", "f0.txt"])?;
+    }
+    reuse_named(&env, &wt, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_keeps_what_a_stopped_process_saves() -> TestResult {
+    for failed in [true, false] {
+        let (env, wt) = failed_reuse().await?;
+        let wt = if failed {
+            wt
+        } else {
+            let wt = reuse_named(&env, &wt, true).await?;
+            let service = &env.kernel.worktrees;
+            service.recycle(wt.id, true, false).await?.worktree
+        };
+        let mut holder = Command::new("/bin/sh")
+            .args(["-c", "trap 'echo late > late.txt; exit' TERM; echo up > target/up; while :; do sleep 0.05; done"])
+            .current_dir({
+                std::fs::create_dir_all(wt.path.join("target"))?;
+                &wt.path
+            })
+            .spawn()?;
+        eventually("the holder runs", || async {
+            wt.path.join("target/up").exists()
+        })
+        .await?;
+        let result = reuse_named(&env, &wt, false).await;
+        holder.wait()?;
+        let err = result.unwrap_err();
+        assert!(err.message.contains("late.txt"), "failed={failed}: {err}");
+        assert_eq!(std::fs::read_to_string(wt.path.join("late.txt"))?, "late\n");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reuse_retry_accepts_a_file_that_became_a_directory() -> TestResult {
+    let (env, wt) = failed_reuse().await?;
+    std::fs::remove_file(wt.path.join("f1.txt"))?;
+    std::fs::create_dir(wt.path.join("f1.txt"))?;
+    let inside = wt.path.join("f1.txt/new");
+    std::fs::write(&inside, "mine")?;
+    let err = reuse_named(&env, &wt, false).await.unwrap_err();
+    assert!(err.message.contains("f1.txt/new"), "{err}");
+    std::fs::remove_file(inside)?;
+    reuse_named(&env, &wt, false).await?;
+    assert!(wt.path.join("f1.txt").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_reuse_accepts_an_unborn_branch() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    git(&wt.path, &["switch", "--orphan", "empty"])?;
+    let wt = reuse_named(&env, &wt, true).await?;
+    assert!(wt.path.join("README").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn reuse_retry_keeps_untracked_target() -> TestResult {
     let (env, wt) = failed_reuse().await?;
     let cache = wt.path.join("target");
     std::fs::create_dir_all(&cache)?;
     std::fs::write(cache.join("warm"), "keep")?;
+    // A kept root can be a file too.
+    let notes = wt.path.join("notes");
+    std::fs::write(&notes, "mine")?;
+    let head = git(&wt.path, &["rev-parse", "HEAD"])?;
+    let check = async |keep: &[compact_str::CompactString]| {
+        let commits = [head.as_str().into()];
+        fleet_git::status::check_reset(&env.kernel.deps.git, &wt.path, &commits, keep).await
+    };
+    assert!(check(&["target".into()]).await.is_err());
+    check(&["target".into(), "notes".into()]).await?;
+    std::fs::remove_file(notes)?;
     reuse_named(&env, &wt, false).await?;
     assert_eq!(std::fs::read_to_string(cache.join("warm"))?, "keep");
     Ok(())
