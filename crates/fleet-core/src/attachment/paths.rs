@@ -96,6 +96,19 @@ fn prefix_drive_letter(path: &Path) -> Option<u8> {
     }
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static DRIVE_CLASSIFY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HANDLE_DUP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+fn clone_probe_handle(file: &fs::File) -> io::Result<fs::File> {
+    #[cfg(test)]
+    HANDLE_DUP_COUNT.with(|count| count.set(count.get() + 1));
+    file.try_clone()
+}
+
 #[cfg(windows)]
 fn classify_no_follow_lane_with_remote(path: &Path, remote_lane: ProbeLane) -> ProbeLane {
     let drive = prefix_drive_letter(path).or_else(|| {
@@ -103,7 +116,11 @@ fn classify_no_follow_lane_with_remote(path: &Path, remote_lane: ProbeLane) -> P
             .ok()
             .and_then(|abs| prefix_drive_letter(&abs))
     });
-    if drive.is_some_and(|d| crate::win_fs::ensure_local_drive_letter(d).is_ok()) {
+    if drive.is_some_and(|d| {
+        #[cfg(test)]
+        DRIVE_CLASSIFY_COUNT.with(|count| count.set(count.get() + 1));
+        crate::win_fs::ensure_local_drive_letter(d).is_ok()
+    }) {
         ProbeLane::Local
     } else {
         remote_lane
@@ -727,8 +744,9 @@ fn bounded_file_identity(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<crate::win_fs::FileIdentity> {
+    budget.check()?;
     let lane = classify_no_follow_lane(path);
-    let cloned = file.try_clone()?;
+    let cloned = clone_probe_handle(file)?;
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
         crate::win_fs::file_identity_checked(&cloned, &chk)
@@ -775,9 +793,13 @@ fn windows_plainly_absent_probe(path: &Path) -> io::Result<Option<PathBuf>> {
 
 #[cfg(windows)]
 fn windows_lookup_entry_probe(path: &Path) -> io::Result<(bool, crate::win_fs::StableFileId)> {
+    let deadline = active_probe_deadline();
+    if std::time::Instant::now() >= deadline {
+        return Err(probe_timed_out());
+    }
     let lane = classify_no_follow_lane_with_remote(path, active_remote_lane());
     let owned = path.to_path_buf();
-    run_cancellable_probe_until(lane, active_probe_deadline(), move |cancelled, deadline| {
+    run_cancellable_probe_until(lane, deadline, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
         windows_lookup_entry_checked(&owned, &chk)
     })
@@ -788,10 +810,14 @@ fn windows_lookup_ancestors_probe(
     anchor: &Path,
     candidate_handle: Option<&fs::File>,
 ) -> io::Result<CandidateAncestry> {
+    let deadline = active_probe_deadline();
+    if std::time::Instant::now() >= deadline {
+        return Err(probe_timed_out());
+    }
     let lane = classify_no_follow_lane(anchor);
     let owned = anchor.to_path_buf();
-    let cloned = candidate_handle.map(fs::File::try_clone).transpose()?;
-    run_cancellable_probe_until(lane, active_probe_deadline(), move |cancelled, deadline| {
+    let cloned = candidate_handle.map(clone_probe_handle).transpose()?;
+    run_cancellable_probe_until(lane, deadline, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
         windows_lookup_ancestors_checked(&owned, cloned.as_ref(), &chk)
     })
@@ -1138,6 +1164,7 @@ impl<'a> SourceLocation<'a> {
         let handle = self.handle.ok_or_else(|| {
             io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
         })?;
+        budget.check()?;
         let real = self.real;
         let lane = classify_no_follow_lane(&real);
         let (handle, id, real) = budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -1159,6 +1186,7 @@ impl<'a> SourceLocation<'a> {
 
     #[cfg(windows)]
     fn verify_existing_with_budget(self, budget: &ProbeBudget<'_>) -> io::Result<PathBuf> {
+        budget.check()?;
         self.into_admitted_with_budget(true, budget)
             .map(AdmittedSource::into_path)
     }
@@ -1168,6 +1196,7 @@ impl<'a> SourceLocation<'a> {
         #[cfg(windows)]
         {
             let budget = ProbeBudget::from_deadline(self.deadline);
+            budget.check()?;
             self.verify_existing_with_budget(&budget)
         }
         #[cfg(not(windows))]
@@ -1185,10 +1214,11 @@ impl<'a> SourceLocation<'a> {
         fleet_home: &Path,
         session: crate::SessionId,
     ) -> io::Result<AdmittedSource> {
-        let home = std::env::home_dir().ok_or_else(protected)?;
         #[cfg(windows)]
         {
             let budget = ProbeBudget::from_deadline(self.deadline);
+            budget.check()?;
+            let home = std::env::home_dir().ok_or_else(protected)?;
             self.admit_attachment_in_with_budget(
                 fleet_home,
                 &home,
@@ -1199,6 +1229,7 @@ impl<'a> SourceLocation<'a> {
         }
         #[cfg(not(windows))]
         {
+            let home = std::env::home_dir().ok_or_else(protected)?;
             self.admit_attachment_in(fleet_home, &home, session, &PolicyOps::system())
         }
     }
@@ -1212,6 +1243,7 @@ impl<'a> SourceLocation<'a> {
         ops: &PolicyOps<'_>,
         budget: &ProbeBudget<'_>,
     ) -> io::Result<AdmittedSource> {
+        budget.check()?;
         let policy =
             source_policy_with_budget(&self, fleet_home, home, None, Some(session), ops, budget);
         map_attachment_policy_error(policy, true)?;
@@ -1260,6 +1292,7 @@ impl<'a> SourceLocation<'a> {
         #[cfg(windows)]
         {
             let budget = ProbeBudget::from_deadline(self.deadline);
+            budget.check()?;
             self.admit_reference_with_budget(fleet_home, checkout, &budget)
         }
         #[cfg(not(windows))]
@@ -1283,6 +1316,7 @@ impl<'a> SourceLocation<'a> {
         checkout: Option<&Path>,
         budget: &ProbeBudget<'_>,
     ) -> io::Result<Option<AdmittedSource>> {
+        budget.check()?;
         let home = std::env::home_dir().ok_or_else(protected)?;
         source_policy_with_budget(
             &self,
@@ -1427,6 +1461,8 @@ fn source_policy_with_impl(
 ) -> io::Result<()> {
     let env_var = ops.env_var;
     let real = &location.real;
+    #[cfg(windows)]
+    budget.check()?;
     #[cfg(windows)]
     let remote_lane = policy_remote_lane_for_candidate(
         location
@@ -1848,6 +1884,7 @@ fn missing_location_windows_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(PathBuf, PathBuf)> {
+    budget.check()?;
     let lane = classify_no_follow_lane(path);
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -1998,8 +2035,10 @@ fn resolve_blocking_regular_file_ancestor_checked(
     chk: crate::win_fs::Step<'_>,
 ) -> AbsentRootCheck {
     for ancestor in norm.ancestors().skip(1) {
-        if chk().is_err() {
-            return AbsentRootCheck::TimedOut;
+        match chk() {
+            Ok(()) => {}
+            Err(err) if is_timed_out(&err) => return AbsentRootCheck::TimedOut,
+            Err(_) => return AbsentRootCheck::Indeterminate,
         }
         let Ok(suffix) = norm.strip_prefix(ancestor) else {
             return AbsentRootCheck::Indeterminate;
@@ -2067,8 +2106,10 @@ fn resolve_plainly_absent_root_checked(
         Err(_) => return AbsentRootCheck::Indeterminate,
     }
     for ancestor in norm.ancestors().skip(1) {
-        if chk().is_err() {
-            return AbsentRootCheck::TimedOut;
+        match chk() {
+            Ok(()) => {}
+            Err(err) if is_timed_out(&err) => return AbsentRootCheck::TimedOut,
+            Err(_) => return AbsentRootCheck::Indeterminate,
         }
         let Ok(suffix) = norm.strip_prefix(ancestor) else {
             return AbsentRootCheck::Indeterminate;
@@ -2669,6 +2710,8 @@ fn check_against_with_ops_impl(
         .map(|ancestor| fs::metadata(ancestor).map(|meta| identity(&meta)))
         .collect::<io::Result<_>>()?;
     #[cfg(windows)]
+    budget.check()?;
+    #[cfg(windows)]
     let remote_lane = policy_remote_lane_for_candidate(existing.unwrap_or(real));
     #[cfg(windows)]
     let mut candidate_state = WindowsCandidateState {
@@ -2896,6 +2939,7 @@ fn windows_matches_protected_handle_bounded(
     remote_lane: ProbeLane,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<bool> {
+    budget.check()?;
     let real_owned = real.to_path_buf();
     let existing_owned = existing.map(Path::to_path_buf);
     let root_owned = protected_root.to_path_buf();
@@ -2995,6 +3039,7 @@ fn open_source_for_location_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<OpenedSource> {
+    budget.check()?;
     let lane = classify_no_follow_lane(path);
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -3201,6 +3246,7 @@ impl PreparedAttachment {
         #[cfg(windows)]
         let file = match Arc::try_unwrap(file) {
             Ok(owned) => {
+                budget.check()?;
                 let lane = classify_no_follow_lane(path);
                 let reopened = budget.run_cancellable_in(lane, move |cancelled, deadline| {
                     let chk = || probe_step_check(cancelled, deadline);
@@ -3303,6 +3349,7 @@ impl PreparedAttachment {
         check_exact_canonical: bool,
         budget: &ProbeBudget<'_>,
     ) -> io::Result<PreparedGuard> {
+        budget.check()?;
         let lane = classify_no_follow_lane(&self.path);
         let copy = self.clone();
         budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -3421,6 +3468,7 @@ impl PreparedAttachment {
         let size = guard.size;
         let cap = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
         hook(&self.path)?;
+        budget.check()?;
         let lane = classify_no_follow_lane(&self.path);
         let file = Arc::clone(&self.file);
         let bytes = budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -3429,9 +3477,10 @@ impl PreparedAttachment {
             crate::win_fs::read_exact_at(file.as_ref(), &mut buf, 0)?;
             Ok(buf)
         })?;
+        budget.check()?;
         let copy = self.clone();
-        let parent_clone = guard.parent.dir().try_clone()?;
-        let entry_clone = guard.entry.try_clone()?;
+        let parent_clone = clone_probe_handle(guard.parent.dir())?;
+        let entry_clone = clone_probe_handle(&guard.entry)?;
         budget.run_cancellable_in(lane, move |cancelled, deadline| {
             let chk = || probe_step_check(cancelled, deadline);
             copy.validate_handles_windows_checked(
@@ -3538,6 +3587,7 @@ fn bind_expected_parent_id_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
+    budget.check()?;
     let lane = combine_no_follow_lane(classify_no_follow_lane(home), classify_no_follow_lane(path));
     let owned_home = home.to_path_buf();
     let owned_session = session_name.to_owned();
@@ -3730,6 +3780,7 @@ fn open_regular_windows_checked(path: &Path, chk: crate::win_fs::Step<'_>) -> io
 
 #[cfg(windows)]
 fn open_regular_with_budget(path: &Path, budget: &ProbeBudget<'_>) -> io::Result<fs::File> {
+    budget.check()?;
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -7500,9 +7551,58 @@ mod tests {
 
         let mut admitted = SourceLocation::resolve(&note)?.admit_attachment(&fleet, sid)?;
         let opened = fs::File::open(&note)?;
+
+        // Confirm counters observe real drive classification and handle duplication before expiry.
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
+        admitted.verify_file(&opened)?;
+        assert!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get) >= 1);
+        assert!(HANDLE_DUP_COUNT.with(std::cell::Cell::get) >= 1);
+
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
+        let _reopened = admitted.open_regular()?;
+        assert!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get) >= 1);
+        assert!(HANDLE_DUP_COUNT.with(std::cell::Cell::get) >= 1);
+
+        // Once expired, AdmittedSource and SourceLocation skip drive classification and handle duplication.
         admitted.deadline = expired;
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
         assert_timeout(admitted.open_regular().unwrap_err());
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+        assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
+
         assert_timeout(admitted.verify_file(&opened).unwrap_err());
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+        assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
+
+        let mut loc_expired_zero = SourceLocation::resolve(&note)?;
+        loc_expired_zero.deadline = expired;
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
+        assert_timeout(loc_expired_zero.reference(&fleet, None).unwrap_err());
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+        assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
+
+        let loc_policy = SourceLocation::resolve(&note)?;
+        let expired_budget = ProbeBudget::from_deadline(expired);
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
+        assert_timeout(
+            source_policy_with_budget(
+                &loc_policy,
+                &fleet,
+                &home,
+                None,
+                None,
+                &PolicyOps::system(),
+                &expired_budget,
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+        assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
         Ok(())
     }
 
