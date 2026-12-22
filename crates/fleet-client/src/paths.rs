@@ -200,28 +200,171 @@ impl Paths {
         self.daemon_is_locked().ok()?.then_some(status.pid)
     }
 
-    /// Best-effort PID of a daemon in startup, including backup/migration.
+    /// Verified PID of a daemon in startup, including backup/migration.
     #[cfg(windows)]
     pub fn starting_pid(&self) -> Option<u32> {
         let pid = Self::read_starting_marker(&self.run_dir.join("starting.json"))?;
-        if !crate::process::is_alive(pid) {
-            return None;
-        }
         let lock = self.run_dir.join("fleetd.lock");
-        match read_live_lock_holder_checked(&lock, &|| true).ok()? {
-            LiveLockHolder::Bound(holder) => (holder.pid == pid).then_some(pid),
-            LiveLockHolder::Starting | LiveLockHolder::UnsupportedFormat => Some(pid),
-            LiveLockHolder::Unlocked | LiveLockHolder::Unbound => None,
+        let LiveLockHolder::Bound(holder) = read_live_lock_holder_checked(&lock, &|| true).ok()?
+        else {
+            return None;
+        };
+        (holder.pid == pid && verify_live_holder_process(&holder)).then_some(pid)
+    }
+
+    /// Verified PID of a starting daemon, bounded by `deadline`.
+    ///
+    /// Absent, oversized, invalid, or unmatched markers return `Ok(None)`.
+    /// Probe timeouts, contention, permission errors, and unsupported lock
+    /// formats return `Err`.
+    #[cfg(windows)]
+    pub async fn starting_pid_until(&self, deadline: tokio::time::Instant) -> Result<Option<u32>> {
+        self.starting_pid_until_with(
+            deadline,
+            read_starting_marker_bytes_checked,
+            read_live_lock_holder_checked,
+            verify_live_holder_process,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn starting_pid_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        marker_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+        lock_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+        verify_op: impl Fn(&fleet_core::win_ipc_acl::LockHolder) -> bool + Send + Sync + 'static,
+    ) -> Result<Option<u32>> {
+        enum StartingLockProbe {
+            Matched,
+            Absent,
+            Unbound,
+            UnsupportedFormat,
+        }
+        let marker = self.run_dir.join("starting.json");
+        let bytes = match run_runtime_op_with(&marker, deadline, marker_op).await {
+            Ok(bytes) => bytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) if is_contention_or_timeout(&e) => {
+                return Err(ClientError::Timeout {
+                    method: "connect",
+                    after: std::time::Duration::ZERO,
+                });
+            }
+            Err(e) => return Err(ClientError::io("read starting marker", e)),
+        };
+        let Some(pid) = Self::parse_starting_marker(&bytes) else {
+            return Ok(None);
+        };
+        let lock = self.run_dir.join("fleetd.lock");
+        match run_runtime_op_with(&lock, deadline, move |p, a| match lock_op(p, a)? {
+            LiveLockHolder::Bound(holder) => {
+                if holder.pid != pid {
+                    return Ok(StartingLockProbe::Absent);
+                }
+                a().then_some(()).ok_or_else(runtime_read_timeout)?;
+                let verified = verify_op(&holder);
+                a().then_some(()).ok_or_else(runtime_read_timeout)?;
+                Ok(if verified {
+                    StartingLockProbe::Matched
+                } else {
+                    StartingLockProbe::Absent
+                })
+            }
+            LiveLockHolder::Unlocked | LiveLockHolder::Starting => Ok(StartingLockProbe::Absent),
+            LiveLockHolder::Unbound => Ok(StartingLockProbe::Unbound),
+            LiveLockHolder::UnsupportedFormat => Ok(StartingLockProbe::UnsupportedFormat),
+        })
+        .await
+        {
+            Ok(StartingLockProbe::Matched) => Ok(Some(pid)),
+            Ok(StartingLockProbe::Absent) => Ok(None),
+            Ok(StartingLockProbe::Unbound) => Err(unbound_lock_identity_error()),
+            Ok(StartingLockProbe::UnsupportedFormat) => Err(unsupported_lock_format_error()),
+            Err(e) if is_contention_or_timeout(&e) => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            Err(e) => Err(ClientError::io("read daemon lock", e)),
         }
     }
 
     #[cfg(windows)]
-    pub(crate) fn read_starting_marker(path: &Path) -> Option<u32> {
+    pub(crate) async fn starting_marker_matches_holder_until(
+        &self,
+        holder: &fleet_core::win_ipc_acl::LockHolder,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool> {
+        self.starting_marker_matches_holder_with(
+            holder,
+            deadline,
+            read_starting_marker_bytes_checked,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn starting_marker_matches_holder_with(
+        &self,
+        holder: &fleet_core::win_ipc_acl::LockHolder,
+        deadline: tokio::time::Instant,
+        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<bool> {
+        let path = self.run_dir.join("starting.json");
+        let holder = holder.clone();
+        match run_runtime_op_with(&path, deadline, move |p, a| {
+            let buf = read_op(p, a)?;
+            a().then_some(()).ok_or_else(runtime_read_timeout)?;
+            let matched = Self::parse_starting_marker(&buf) == Some(holder.pid)
+                && verify_live_holder_process(&holder);
+            a().then_some(()).ok_or_else(runtime_read_timeout)?;
+            Ok(matched)
+        })
+        .await
+        {
+            Ok(matched) => Ok(matched),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) if is_contention_or_timeout(&e) => Err(ClientError::Timeout {
+                method: "connect",
+                after: std::time::Duration::ZERO,
+            }),
+            Err(e) => Err(ClientError::io("read starting marker", e)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn parse_starting_marker(buf: &[u8]) -> Option<u32> {
         #[derive(Deserialize)]
         struct Starting {
             pid: u32,
             state: String,
         }
+        if buf.len() > 4096 {
+            return None;
+        }
+        serde_json::from_slice::<Starting>(buf)
+            .ok()
+            .filter(|s| s.state == "starting")
+            .map(|s| s.pid)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read_starting_marker(path: &Path) -> Option<u32> {
         let file = fleet_core::win_ipc_acl::open_private_read(path).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > 4096 {
@@ -229,13 +372,7 @@ impl Paths {
         }
         let mut buf = Vec::new();
         file.take(4097).read_to_end(&mut buf).ok()?;
-        if buf.len() > 4096 {
-            return None;
-        }
-        serde_json::from_slice::<Starting>(&buf)
-            .ok()
-            .filter(|s| s.state == "starting")
-            .map(|s| s.pid)
+        Self::parse_starting_marker(&buf)
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.
@@ -343,10 +480,19 @@ impl Paths {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<LiveLockHolder> {
+        self.read_live_lock_holder_until_with(deadline, |p, a| read_live_lock_holder_checked(p, a))
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn read_live_lock_holder_until_with(
+        &self,
+        deadline: tokio::time::Instant,
+        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+    ) -> Result<LiveLockHolder> {
         let path = self.run_dir.join("fleetd.lock");
-        match run_runtime_op_with(&path, deadline, |p, a| read_live_lock_holder_checked(p, a)).await
-        {
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Timeout {
+        match run_runtime_op_with(&path, deadline, read_op).await {
+            Err(e) if is_contention_or_timeout(&e) => Err(ClientError::Timeout {
                 method: "connect",
                 after: std::time::Duration::ZERO,
             }),
@@ -398,11 +544,24 @@ fn probe_range_locked(
 }
 
 #[cfg(windows)]
-fn read_live_lock_holder_checked(
+pub(crate) fn read_live_lock_holder_checked(
     p: &Path,
     active: &dyn Fn() -> bool,
 ) -> io::Result<LiveLockHolder> {
     read_live_lock_holder_with_hook(p, active, || {})
+}
+
+#[cfg(windows)]
+fn verify_live_holder_process(holder: &fleet_core::win_ipc_acl::LockHolder) -> bool {
+    use fleet_core::win_ipc_acl as acl;
+    use std::os::windows::io::AsHandle as _;
+    let Ok(proc_h) = acl::verify_process_same_user_access(holder.pid, 0x0010_0000) else {
+        return false;
+    };
+    if !acl::is_process_handle_alive(proc_h.as_handle()) {
+        return false;
+    }
+    acl::process_creation_time(proc_h.as_handle()).is_ok_and(|ct| ct == holder.creation_time)
 }
 
 #[cfg(windows)]
@@ -411,11 +570,26 @@ pub(crate) fn read_live_lock_holder_with_hook(
     active: &dyn Fn() -> bool,
     after_read: impl FnOnce(),
 ) -> io::Result<LiveLockHolder> {
+    read_live_lock_holder_with_reader(
+        p,
+        active,
+        fleet_core::win_ipc_acl::read_lock_holder_bytes_checked,
+        after_read,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn read_live_lock_holder_with_reader(
+    p: &Path,
+    active: &dyn Fn() -> bool,
+    read_bytes: impl FnOnce(&std::fs::File, &dyn Fn() -> bool) -> io::Result<Option<Vec<u8>>>,
+    after_read: impl FnOnce(),
+) -> io::Result<LiveLockHolder> {
     use fleet_core::win_ipc_acl::{
         FULL_LOCK_PROBE_LEN, FULL_LOCK_PROBE_OFFSET, INSTANCE_MARKER_LEN, INSTANCE_MARKER_OFFSET,
         LOCK_HOLDER_LEN, LOCK_HOLDER_OFFSET, LOCK_MARKER_LEN, LOCK_MARKER_OFFSET, LockHolder,
         is_private_file_write_exclusive_checked, open_private_read_no_retry_checked,
-        read_lock_holder_bytes_checked, try_lock_range, unlock_range,
+        try_lock_range, unlock_range,
     };
     struct SharedLockGuard<'a>(&'a std::fs::File, u64, u64);
     impl Drop for SharedLockGuard<'_> {
@@ -423,22 +597,18 @@ pub(crate) fn read_live_lock_holder_with_hook(
             let _ = unlock_range(self.0, self.1, self.2);
         }
     }
-    let unready_state = |file: &std::fs::File| -> io::Result<LiveLockHolder> {
-        if probe_range_locked(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)?
-            || is_private_file_write_exclusive_checked(p, Some(active))?
-        {
-            Ok(LiveLockHolder::Starting)
-        } else {
-            Ok(LiveLockHolder::Unlocked)
-        }
-    };
-    let check_markers = |file: &std::fs::File| -> io::Result<Option<LiveLockHolder>> {
+    enum Snapshot {
+        Done(LiveLockHolder),
+        ProbeWriteExclusive,
+    }
+    let check_markers = |file: &std::fs::File| -> io::Result<Option<Snapshot>> {
         let owned = probe_range_locked(file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)?;
         let ready = probe_range_locked(file, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN, active)?;
         match (owned, ready) {
             (true, true) => Ok(None),
-            (false, true) => Ok(Some(LiveLockHolder::Unbound)),
-            (_, false) => unready_state(file).map(Some),
+            (false, true) => Ok(Some(Snapshot::Done(LiveLockHolder::Unbound))),
+            (true, false) => Ok(Some(Snapshot::Done(LiveLockHolder::Starting))),
+            (false, false) => Ok(Some(Snapshot::ProbeWriteExclusive)),
         }
     };
 
@@ -447,42 +617,70 @@ pub(crate) fn read_live_lock_holder_with_hook(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LiveLockHolder::Unlocked),
         Err(e) => return Err(e),
     };
-    active().then_some(()).ok_or_else(runtime_read_timeout)?;
-    let _shared = if try_lock_range(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)? {
-        SharedLockGuard(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN)
-    } else {
-        if probe_range_locked(&file, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, active)? {
-            return Ok(LiveLockHolder::UnsupportedFormat);
-        }
-        if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
-            return Ok(LiveLockHolder::Starting);
-        }
+    let snap = {
         active().then_some(()).ok_or_else(runtime_read_timeout)?;
-        if try_lock_range(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)? {
+        let _shared = if try_lock_range(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)? {
             SharedLockGuard(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN)
-        } else if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
-            return Ok(LiveLockHolder::Starting);
         } else {
-            return Ok(LiveLockHolder::UnsupportedFormat);
+            if probe_range_locked(&file, FULL_LOCK_PROBE_OFFSET, FULL_LOCK_PROBE_LEN, active)? {
+                return Ok(LiveLockHolder::UnsupportedFormat);
+            }
+            if probe_range_locked(&file, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN, active)? {
+                return Ok(LiveLockHolder::Starting);
+            }
+            active().then_some(()).ok_or_else(runtime_read_timeout)?;
+            if try_lock_range(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN, false)? {
+                SharedLockGuard(&file, LOCK_HOLDER_OFFSET, LOCK_HOLDER_LEN)
+            } else if probe_range_locked(
+                &file,
+                INSTANCE_MARKER_OFFSET,
+                INSTANCE_MARKER_LEN,
+                active,
+            )? {
+                return Ok(LiveLockHolder::Starting);
+            } else {
+                return Ok(LiveLockHolder::UnsupportedFormat);
+            }
+        };
+        if let Some(snap) = check_markers(&file)? {
+            snap
+        } else {
+            let parsed = read_bytes(&file, active)?
+                .as_deref()
+                .and_then(LockHolder::parse);
+            after_read();
+            if let Some(snap) = check_markers(&file)? {
+                snap
+            } else {
+                Snapshot::Done(parsed.map_or(LiveLockHolder::Unbound, LiveLockHolder::Bound))
+            }
         }
     };
-    if let Some(state) = check_markers(&file)? {
-        return Ok(state);
+    drop(file);
+    match snap {
+        Snapshot::Done(state) => Ok(state),
+        Snapshot::ProbeWriteExclusive => {
+            if is_private_file_write_exclusive_checked(p, Some(active))? {
+                Ok(LiveLockHolder::Starting)
+            } else {
+                Ok(LiveLockHolder::Unlocked)
+            }
+        }
     }
-    let parsed = match read_lock_holder_bytes_checked(&file, active) {
-        Ok(bytes) => bytes.as_deref().and_then(LockHolder::parse),
-        Err(e) if e.raw_os_error() == Some(33) => None,
-        Err(e) => return Err(e),
-    };
-    after_read();
-    if let Some(state) = check_markers(&file)? {
-        return Ok(state);
-    }
-    Ok(parsed.map_or(LiveLockHolder::Unbound, LiveLockHolder::Bound))
 }
 
 #[cfg(windows)]
 const MAX_RUNTIME_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+pub(crate) const MAX_STARTING_MARKER_BYTES: u64 = 4096;
+
+#[cfg(windows)]
+fn is_contention_or_timeout(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(32 | 33))
+}
 
 #[cfg(windows)]
 fn runtime_read_timeout() -> io::Error {
@@ -491,13 +689,37 @@ fn runtime_read_timeout() -> io::Error {
 
 #[cfg(windows)]
 pub(crate) fn read_file_checked(p: &Path, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+    read_file_checked_limit(p, MAX_RUNTIME_FILE_BYTES, active)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_starting_marker_bytes_checked(
+    p: &Path,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    read_file_checked_limit(p, MAX_STARTING_MARKER_BYTES, active)
+}
+
+#[cfg(windows)]
+fn read_file_checked_limit(p: &Path, limit: u64, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
     let mut f = fleet_core::win_ipc_acl::open_private_read_no_retry_checked(p, active)?;
     active().then_some(()).ok_or_else(runtime_read_timeout)?;
-    read_bounded(f.metadata()?.len(), &mut f, active)
+    read_bounded_limit(f.metadata()?.len(), limit, &mut f, active)
 }
-#[cfg(windows)]
+
+#[cfg(all(windows, test))]
 pub(crate) fn read_bounded(
     len: u64,
+    f: &mut impl io::Read,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    read_bounded_limit(len, MAX_RUNTIME_FILE_BYTES, f, active)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_bounded_limit(
+    len: u64,
+    limit: u64,
     f: &mut impl io::Read,
     active: &dyn Fn() -> bool,
 ) -> io::Result<Vec<u8>> {
@@ -508,19 +730,21 @@ pub(crate) fn read_bounded(
             "runtime file exceeds size limit",
         )
     };
-    if len > MAX_RUNTIME_FILE_BYTES {
+    if len > limit {
         return Err(too_big());
     }
     let cap = usize::try_from(len).unwrap_or(0);
     let (mut buf, mut chunk) = (Vec::with_capacity(cap), [0u8; 8192]);
     loop {
         check()?;
-        match f.read(&mut chunk)? {
+        let rem = limit
+            .saturating_add(1)
+            .saturating_sub(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        let take = usize::try_from(rem).unwrap_or(chunk.len()).min(chunk.len());
+        match f.read(&mut chunk[..take])? {
             0 => return Ok(buf),
             n => {
-                if u64::try_from(buf.len().saturating_add(n)).unwrap_or(u64::MAX)
-                    > MAX_RUNTIME_FILE_BYTES
-                {
+                if u64::try_from(buf.len().saturating_add(n)).unwrap_or(u64::MAX) > limit {
                     return Err(too_big());
                 }
                 buf.extend_from_slice(&chunk[..n]);

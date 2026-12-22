@@ -335,19 +335,13 @@ pub struct CreateSession {
     pub disabled_skills: Vec<SkillRef>,
 }
 
-/// Deserializes an optional [`Slug`], re-validating it: `Slug`'s own
-/// `Deserialize` accepts any string, but slugs become path segments and branch
-/// names, so untrusted input must pass [`Slug::parse`].
+/// Deserializes an optional [`Slug`], checking slug syntax: `Slug`'s own
+/// `TryFrom` accepts syntax-valid stored slugs, while new worktree inserts
+/// apply platform reserved-name checks in the daemon.
 fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, D::Error> {
     let raw: Option<CompactString> = Option::deserialize(d)?;
-    raw.map(|s| {
-        Slug::parse(&s).ok_or_else(|| {
-            serde::de::Error::custom(
-                "invalid slug: expected 1-64 chars of [a-z0-9-] not starting or ending with `-`",
-            )
-        })
-    })
-    .transpose()
+    raw.map(|s| Slug::try_from(s).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -2195,4 +2189,41 @@ pub enum HandoffChange {
     },
     /// Drop the pending handoff.
     Cancel,
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::*;
+
+    #[test]
+    fn worktree_request_slug_checks_syntax_at_protocol_boundary() {
+        let project = ProjectId::new();
+        let syntax_json = format!(
+            r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"BAD"}}}}"#
+        );
+        let syntax_err = serde_json::from_str::<RequestBody>(&syntax_json)
+            .unwrap_err()
+            .to_string();
+        assert!(syntax_err.contains("1-64 chars"), "{syntax_err}");
+
+        let attach_json = format!(
+            r#"{{"method":"attach_worktree","params":{{"project":"{project}","path":"/repo","slug":"aux"}}}}"#
+        );
+        let RequestBody::AttachWorktree { slug, .. } =
+            serde_json::from_str::<RequestBody>(&attach_json).unwrap()
+        else {
+            panic!("expected attach_worktree");
+        };
+        assert_eq!(slug.as_ref().map(Slug::as_str), Some("aux"));
+
+        let create_json = format!(
+            r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"con"}}}}"#
+        );
+        let RequestBody::CreateWorktree { slug, .. } =
+            serde_json::from_str::<RequestBody>(&create_json).unwrap()
+        else {
+            panic!("expected create_worktree");
+        };
+        assert_eq!(slug.as_ref().map(Slug::as_str), Some("con"));
+    }
 }

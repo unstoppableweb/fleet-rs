@@ -1154,7 +1154,9 @@ pub(crate) enum DaemonCommand {
         #[arg(long, value_name = "SECS", default_value_t = 30)]
         timeout: u64,
     },
-    /// Show daemon status without starting it (exit 3 if it is not running).
+    /// Show daemon status without starting it (exit 3 if it is not running;
+    /// on Windows, exit 1 if leftover discovery exists without a live daemon
+    /// or verified startup marker).
     Status,
     /// Stop the daemon gracefully, wait for it to exit, and start it again
     /// from the `fleetd` next to `fleet` (e.g. after rebuilding).
@@ -1369,7 +1371,8 @@ fn limit(key: LimitKey) -> impl Fn(&str) -> Result<LimitSetting, String> + Clone
 pub(crate) enum ProjectCommand {
     /// Register a repository (a local path or a git URL).
     Add {
-        /// Path to a local repository, or a git URL.
+        /// Local path or remote Git URL. Fleet mirrors a local repository directly.
+        /// The mirror's origin is the local path, not the checkout's own origin.
         source: String,
         /// Display name (default: derived from the source).
         #[arg(long)]
@@ -1382,10 +1385,10 @@ pub(crate) enum ProjectCommand {
         /// state). Without it the command waits for the mirror.
         #[arg(long)]
         background: bool,
-        /// Build the mirror from this local clone of the repository instead
-        /// of downloading it (only with a URL): its objects are hard-linked,
-        /// its upstream branches become the mirror's, and the first fetch from
-        /// the URL brings it up to date. The clone is only read, and becomes
+        /// Git URLs only (including file://): build the mirror from a local clone
+        /// instead of downloading it. The URL remains the mirror's origin. Fleet
+        /// hard-links the clone's objects and uses its upstream branches. The first
+        /// fetch brings the mirror up to date. The clone is only read, and becomes
         /// the project's local repository. If it cannot be used (another
         /// repository, shallow, missing) the mirror is cloned from the URL
         /// and the command says so.
@@ -2555,9 +2558,12 @@ pub(crate) struct McpArgs {
         default_value = "127.0.0.1:0"
     )]
     pub(crate) addr: std::net::SocketAddr,
-    /// Where --http writes its bearer token, mode 0600, regenerated on every
-    /// run (default: $FLEET_HOME/run/mcp-cli-<pid>.token, removed when the
-    /// server exits).
+    /// Where --http writes its bearer token (default:
+    /// $FLEET_HOME/run/mcp-cli-<pid>.token, removed when the server exits).
+    /// On Unix, writes with mode 0600 and replaces an existing file on
+    /// startup. On Windows, restricts the file to the current user and
+    /// refuses to replace an existing file on startup; remove any leftover
+    /// file before restarting with the same path.
     #[arg(long, requires = "http", value_name = "FILE")]
     pub(crate) token_file: Option<PathBuf>,
 }

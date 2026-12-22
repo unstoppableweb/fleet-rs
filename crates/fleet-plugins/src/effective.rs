@@ -32,7 +32,7 @@ use crate::layout::Layout;
 use crate::mcp::{McpServer, referenced_mcp_configs, strip_mcp, strip_mcp_with_exclusions};
 use crate::path::resolve_within;
 use crate::plugin::Plugin;
-use crate::project::{McpPolicy, ProjectOptions, project};
+use crate::project::{McpPolicy, ProjectOptions, project_with_reserved};
 use crate::root::PluginRef;
 use crate::store::PluginStore;
 
@@ -136,7 +136,15 @@ fn build(
 
     let stripped = strip_mcp_with_exclusions(&files, from, exclusions.as_ref())?;
     warnings.extend(stripped.warnings);
-    let projected = project(
+    #[cfg(windows)]
+    let reserved_skill_names = if target == Layout::Codex {
+        windows_reserved_codex_names(&parsed, from, disabled, &mut warnings)
+    } else {
+        BTreeSet::new()
+    };
+    #[cfg(not(windows))]
+    let reserved_skill_names = BTreeSet::new();
+    let projected = project_with_reserved(
         &stripped.files,
         from,
         target,
@@ -145,6 +153,7 @@ fn build(
             discover_commands: target == Layout::Codex && !parsed.commands.is_empty(),
             ..ProjectOptions::default()
         },
+        &reserved_skill_names,
     )?;
     let plugin = store.ingest_map(&projected)?;
     Ok(EffectivePlugin {
@@ -153,6 +162,78 @@ fn build(
         removed,
         warnings,
     })
+}
+
+#[cfg(windows)]
+fn windows_reserved_codex_names(
+    parsed: &Plugin,
+    from: Layout,
+    disabled: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> BTreeSet<String> {
+    let mut reserved = BTreeSet::new();
+    let projects_commands = matches!(from, Layout::Claude | Layout::Source)
+        || (from == Layout::Codex && !parsed.commands.is_empty());
+    let projects_agents = matches!(from, Layout::Claude | Layout::Source);
+    if !projects_commands && !projects_agents {
+        return reserved;
+    }
+    let mut used = BTreeSet::new();
+    for skill in &parsed.skills {
+        if disabled.contains(&skill.name) && !skill.dir.is_empty() {
+            if fleet_core::slug::is_windows_reserved_name(&skill.name) {
+                used.insert(skill.name.clone());
+                reserved.insert(skill.name.clone());
+            }
+        } else {
+            used.insert(skill.name.clone());
+        }
+    }
+    if projects_commands {
+        let mut commands: Vec<_> = parsed.commands.iter().collect();
+        commands.sort_by(|left, right| left.name.cmp(&right.name));
+        commands.dedup_by(|left, right| left.name == right.name);
+        for command in commands {
+            if disabled.contains(&command.name) {
+                let mut probe = used.clone();
+                let generated =
+                    fleet_core::plugins::generated_skill_name(&command.name, &mut probe);
+                if fleet_core::slug::is_windows_reserved_name(&generated) {
+                    used.insert(generated.clone());
+                    reserved.insert(generated);
+                }
+                continue;
+            }
+            let generated = fleet_core::plugins::generated_skill_name(&command.name, &mut used);
+            if fleet_core::slug::is_windows_reserved_name(&generated) {
+                warnings.push(format!(
+                    "command `{}` was skipped on Windows because its name is a Windows reserved device name",
+                    command.name.escape_default()
+                ));
+            }
+        }
+    }
+    if projects_agents {
+        for agent in &parsed.agents {
+            if disabled.contains(&agent.name) {
+                let mut probe = used.clone();
+                let generated = fleet_core::plugins::generated_skill_name(&agent.name, &mut probe);
+                if fleet_core::slug::is_windows_reserved_name(&generated) {
+                    used.insert(generated.clone());
+                    reserved.insert(generated);
+                }
+                continue;
+            }
+            let generated = fleet_core::plugins::generated_skill_name(&agent.name, &mut used);
+            if fleet_core::slug::is_windows_reserved_name(&generated) {
+                warnings.push(format!(
+                    "agent `{}` was skipped on Windows because its name is a Windows reserved device name",
+                    agent.name.escape_default()
+                ));
+            }
+        }
+    }
+    reserved
 }
 
 /// A published plugin with the given `name` and nothing in it: what a
@@ -684,5 +765,250 @@ mod tests {
         let built = build_effective(&store, &source, Layout::Claude, &disabled).unwrap();
         let files = store.read_root(&built.plugin).unwrap();
         assert!(crate::agents_dir(&[files]).files.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_effective_codex_skips_reserved_members_with_warning() {
+        let (_dir, store) = store();
+        let mut claude = FileMap::new();
+        claude
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                r#"{"name":"p","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        claude
+            .insert_text("commands/_aux_.md", "---\ndescription: Aux\n---\nbody\n")
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/helper.md",
+                "---\nname: con\ndescription: Con\n---\nbody\n",
+            )
+            .unwrap();
+        claude
+            .insert_text("commands/ok.md", "---\ndescription: Ok\n---\nbody\n")
+            .unwrap();
+        let source = store.ingest_map(&claude).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &BTreeSet::new()).unwrap();
+        let files = store.read_root(&built.plugin).unwrap();
+        assert!(files.contains_key("skills/ok/SKILL.md"));
+        assert!(!files.contains_key("skills/aux/SKILL.md"));
+        assert!(!files.contains_key("skills/con/SKILL.md"));
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("command `_aux_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("agent `con` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_projection_keeps_surviving_command_and_agent_names() {
+        let (_dir, store) = store();
+
+        let mut claude = FileMap::new();
+        claude
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                r#"{"name":"p","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        claude
+            .insert_text("commands/_aux_.md", "---\ndescription: First\n---\nbody\n")
+            .unwrap();
+        claude
+            .insert_text("commands/aux_.md", "---\ndescription: Second\n---\nbody\n")
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/first.md",
+                "---\nname: con\ndescription: First agent\n---\nbody\n",
+            )
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/second.md",
+                "---\nname: con_\ndescription: Second agent\n---\nbody\n",
+            )
+            .unwrap();
+        let source = store.ingest_map(&claude).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &BTreeSet::new()).unwrap();
+        let files = store.read_root(&built.plugin).unwrap();
+        assert!(!files.contains_key("skills/aux/SKILL.md"));
+        assert!(files.contains_key("skills/aux-2/SKILL.md"));
+        assert!(!files.contains_key("skills/con/SKILL.md"));
+        assert!(files.contains_key("skills/con-2/SKILL.md"));
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("command `_aux_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            !built
+                .warnings
+                .iter()
+                .any(|w| w.contains("command `aux_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            built
+                .warnings
+                .iter()
+                .any(|w| w.contains("agent `con` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+        assert!(
+            !built
+                .warnings
+                .iter()
+                .any(|w| w.contains("agent `con_` was skipped on Windows")),
+            "{:?}",
+            built.warnings
+        );
+
+        let mut native = FileMap::new();
+        native
+            .insert_text(
+                ".codex-plugin/plugin.json",
+                r#"{"name":"n","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        native
+            .insert_text("commands/_aux_.md", "---\ndescription: First\n---\nbody\n")
+            .unwrap();
+        native
+            .insert_text("commands/aux_.md", "---\ndescription: Second\n---\nbody\n")
+            .unwrap();
+        let native_source = store.ingest_map(&native).unwrap();
+        let native_built =
+            build_effective(&store, &native_source, Layout::Codex, &BTreeSet::new()).unwrap();
+        let native_files = store.read_root(&native_built.plugin).unwrap();
+        assert!(!native_files.contains_key("skills/aux/SKILL.md"));
+        assert!(native_files.contains_key("skills/aux-2/SKILL.md"));
+
+        // Disabling `_aux_` or `con` keeps those Windows reserved names claimed
+        // so `aux_` and `con_` remain at `aux-2` and `con-2` across layouts.
+        let disabled = set(&["_aux_", "con"]);
+        let claude_after = build_effective(&store, &source, Layout::Codex, &disabled).unwrap();
+        let claude_after_files = store.read_root(&claude_after.plugin).unwrap();
+        assert!(!claude_after_files.contains_key("skills/aux/SKILL.md"));
+        assert!(claude_after_files.contains_key("skills/aux-2/SKILL.md"));
+        assert!(!claude_after_files.contains_key("skills/con/SKILL.md"));
+        assert!(claude_after_files.contains_key("skills/con-2/SKILL.md"));
+        assert!(
+            claude_after.warnings.is_empty(),
+            "{:?}",
+            claude_after.warnings
+        );
+
+        let native_after =
+            build_effective(&store, &native_source, Layout::Codex, &set(&["_aux_"])).unwrap();
+        let native_after_files = store.read_root(&native_after.plugin).unwrap();
+        assert!(!native_after_files.contains_key("skills/aux/SKILL.md"));
+        assert!(native_after_files.contains_key("skills/aux-2/SKILL.md"));
+        assert!(
+            native_after.warnings.is_empty(),
+            "{:?}",
+            native_after.warnings
+        );
+
+        let mut src = FileMap::new();
+        src.insert_text("plugin.yaml", "name: s\ndescription: Demo\n")
+            .unwrap();
+        src.insert_text("commands/_aux_.md", "---\ndescription: First\n---\nbody\n")
+            .unwrap();
+        src.insert_text("commands/aux_.md", "---\ndescription: Second\n---\nbody\n")
+            .unwrap();
+        let src_ref = store.ingest_map(&src).unwrap();
+        let src_after = build_effective(&store, &src_ref, Layout::Codex, &set(&["_aux_"])).unwrap();
+        let src_after_files = store.read_root(&src_after.plugin).unwrap();
+        assert!(!src_after_files.contains_key("skills/aux/SKILL.md"));
+        assert!(src_after_files.contains_key("skills/aux-2/SKILL.md"));
+        assert!(src_after.warnings.is_empty(), "{:?}", src_after.warnings);
+
+        let mut with_skill = FileMap::new();
+        with_skill
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                r#"{"name":"sk","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        with_skill
+            .insert_text(
+                "skills/custom/SKILL.md",
+                "---\nname: aux\ndescription: Skill named aux\n---\nbody\n",
+            )
+            .unwrap();
+        with_skill
+            .insert_text("commands/aux_.md", "---\ndescription: Command\n---\nbody\n")
+            .unwrap();
+        let sk_ref = store.ingest_map(&with_skill).unwrap();
+        let sk_after = build_effective(&store, &sk_ref, Layout::Codex, &set(&["aux"])).unwrap();
+        let sk_after_files = store.read_root(&sk_after.plugin).unwrap();
+        assert!(!sk_after_files.contains_key("skills/aux/SKILL.md"));
+        assert!(sk_after_files.contains_key("skills/aux-2/SKILL.md"));
+        assert!(sk_after.warnings.is_empty(), "{:?}", sk_after.warnings);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserved_member_warnings_escape_control_characters() {
+        let (_dir, store) = store();
+        let mut claude = FileMap::new();
+        claude
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                r#"{"name":"p","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        claude
+            .insert_text(
+                "agents/helper.md",
+                "---\nname: \"con\\e[\\r\\n\\0\\x7f\\u009b\"\ndescription: Agent\n---\nbody\n",
+            )
+            .unwrap();
+        claude
+            .insert_text(
+                "commands/cmd.md",
+                "---\nname: \"aux\\e[\\r\\n\\0\\x7f\\u009b\"\ndescription: Cmd\n---\nbody\n",
+            )
+            .unwrap();
+        let source = store.ingest_map(&claude).unwrap();
+        let built = build_effective(&store, &source, Layout::Codex, &BTreeSet::new()).unwrap();
+        assert_eq!(built.warnings.len(), 2, "{:?}", built.warnings);
+        for warning in &built.warnings {
+            assert!(
+                !warning.chars().any(char::is_control),
+                "warning contains raw control character: {warning:?}"
+            );
+            assert!(
+                warning.contains(r"\u{1b}[\r\n\u{0}\u{7f}\u{9b}"),
+                "warning did not escape control characters: {warning:?}"
+            );
+        }
+        let files = store.read_root(&built.plugin).unwrap();
+        let readme = files.text("README.md").unwrap();
+        assert!(
+            !readme.contains('\u{1b}') && !readme.contains('\0') && !readme.contains('\u{9b}'),
+            "{readme:?}"
+        );
     }
 }

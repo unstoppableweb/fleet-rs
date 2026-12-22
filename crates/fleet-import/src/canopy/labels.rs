@@ -111,25 +111,58 @@ fn repo_ids(root: &Path, workspace: &str, kind: WorkspaceKind, notes: &mut Notes
 /// `workspace.json`, which names a multi-repo workspace's repositories). One
 /// directory listing and a `stat` per workspace.
 pub(super) fn stamp(root: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    let _root_handle = super::files::open_dir_no_follow(root).ok()?;
     let workspaces = root.join("workspaces");
+    #[cfg(windows)]
+    let _ws_handle = super::files::open_dir_no_follow(&workspaces).ok()?;
     let mut names: Vec<_> = fs::read_dir(&workspaces)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.file_name()))
         .collect();
     names.sort();
     let mut hasher = DefaultHasher::new();
-    let mut add = |path: &Path| {
+    #[cfg(windows)]
+    let mut add = |path: &Path| -> Option<()> {
+        path.hash(&mut hasher);
+        match super::files::open_regular_no_follow(path) {
+            Ok(file) => {
+                let meta = file.metadata().ok()?;
+                meta.len().hash(&mut hasher);
+                meta.modified().ok().hash(&mut hasher);
+                Some(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
+            Err(_) => None,
+        }
+    };
+    #[cfg(not(windows))]
+    let mut add = |path: &Path| -> Option<()> {
         path.hash(&mut hasher);
         if let Ok(meta) = fs::metadata(path) {
             meta.len().hash(&mut hasher);
             meta.modified().ok().hash(&mut hasher);
         }
+        Some(())
     };
-    add(&workspaces.join("index.json"));
+    add(&workspaces.join("index.json"))?;
     for name in names {
         let dir = workspaces.join(name);
-        add(&dir.join("worktrees.json"));
-        add(&dir.join("workspace.json"));
+        #[cfg(windows)]
+        match super::files::open_dir_no_follow(&dir) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+        add(&dir.join("worktrees.json"))?;
+        add(&dir.join("workspace.json"))?;
     }
     Some(hasher.finish())
 }

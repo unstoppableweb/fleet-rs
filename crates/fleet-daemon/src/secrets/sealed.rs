@@ -151,15 +151,19 @@ impl SlotKey {
     ///
     /// [`SecretError::SecureStorage`] when `text` is not a key.
     pub fn decode(text: &[u8]) -> Result<Self, SecretError> {
+        let malformed =
+            || SecretError::SecureStorage("the keychain's vault key is malformed".into());
+        if HEXLOWER.decode_len(text.len()).ok() != Some(KEY_LEN) {
+            return Err(malformed());
+        }
+        // Decode in place, into a buffer that `Drop` wipes: a decoder that
+        // allocates its own output frees partly decoded key bytes unwiped
+        // when a later digit is bad.
+        let mut key = Self([0; KEY_LEN]);
         HEXLOWER
-            .decode(text)
-            .ok()
-            .map(Zeroizing::new)
-            .and_then(|bytes| <[u8; KEY_LEN]>::try_from(bytes.as_slice()).ok())
-            .map(Self)
-            .ok_or_else(|| {
-                SecretError::SecureStorage("the keychain's vault key is malformed".into())
-            })
+            .decode_mut(text, &mut key.0)
+            .map_err(|_| malformed())?;
+        Ok(key)
     }
 }
 
@@ -2277,10 +2281,21 @@ mod tests {
     fn keys_encode_as_hex_and_malformed_items_are_unavailable() {
         let key = SlotKey::generate().unwrap();
         assert_eq!(SlotKey::decode(key.encode().as_bytes()).unwrap(), key);
-        assert!(matches!(
-            SlotKey::decode(b"short"),
-            Err(SecretError::SecureStorage(_))
-        ));
+        let hex = key.encode();
+        let mut bad_tail = hex.as_bytes().to_vec();
+        bad_tail[KEY_LEN * 2 - 1] = b'g';
+        for malformed in [
+            &b"short"[..],
+            &hex.as_bytes()[..KEY_LEN * 2 - 2],
+            &[b'0'; KEY_LEN * 2 + 2][..],
+            &bad_tail[..],
+            &[b'A'; KEY_LEN * 2][..],
+        ] {
+            assert!(matches!(
+                SlotKey::decode(malformed),
+                Err(SecretError::SecureStorage(_))
+            ));
+        }
         assert_eq!(format!("{key:?}"), "SlotKey(..)");
         let a = OsKeychain::for_vault(Path::new("/a/secrets"));
         assert_ne!(

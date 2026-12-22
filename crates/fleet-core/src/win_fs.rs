@@ -21,6 +21,7 @@ pub type StableFileId = (u64, u128);
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
+pub const FILE_READ_DATA: u32 = FILE_LIST_DIRECTORY;
 pub const FILE_TRAVERSE: u32 = 0x0020;
 pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 pub const DELETE: u32 = 0x0001_0000;
@@ -606,9 +607,8 @@ fn eq_ascii_w(a: &[u16], b: &[u8]) -> bool {
             .all(|(&x, &y)| u8::try_from(x).is_ok_and(|c| c.eq_ignore_ascii_case(&y)))
 }
 
-fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
+fn parse_walk_prefix(raw: &[u16]) -> io::Result<(Vec<u16>, usize, bool)> {
     let inv = |m| err_k(ErrorKind::InvalidInput, m);
-    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
     if raw.is_empty() || raw.contains(&0) {
         return Err(inv("empty or NUL path"));
     }
@@ -634,7 +634,7 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
         return Err(inv("device namespace refused"));
     } else if raw.len() >= 2 && is_sep(raw[0]) && is_sep(raw[1]) {
         parse_unc_walk(&raw[2..])?
-    } else if is_drv(&raw) {
+    } else if is_drv(raw) {
         (
             vec![raw[0], u16::from(b':'), u16::from(b'\\'), 0],
             &raw[3..],
@@ -642,8 +642,18 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
     } else {
         return Err(inv("path must be absolute drive or UNC"));
     };
+    let tail_start = raw.len() - tail.len();
+    Ok((root_w, tail_start, verbatim))
+}
+
+fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let (root_w, tail_start, _) = parse_walk_prefix(&raw)?;
     let mut parts = Vec::new();
-    for seg in tail.split(|&u| is_sep(u)).filter(|s| !s.is_empty()) {
+    for seg in raw[tail_start..]
+        .split(|&u| is_sep(u))
+        .filter(|s| !s.is_empty())
+    {
         let os = OsString::from_wide(seg);
         let _ = validate_component(&os)?;
         parts.push(os);
@@ -745,8 +755,15 @@ fn check_component_long_name_checked(
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "short filename alias"))
 }
 
-fn walk_dirs_pinned(rw: &[u16], ds: &[OsString], a: u32, s: u32, oa: u32) -> io::Result<Vec<File>> {
-    walk_dirs_chk(rw, ds, a, s, oa, &|| Ok(()))
+fn walk_dirs_pinned(
+    rw: &[u16],
+    ds: &[OsString],
+    a: u32,
+    s: u32,
+    oa: u32,
+    reject_short_alias: bool,
+) -> io::Result<Vec<File>> {
+    walk_dirs_chk(rw, ds, a, s, oa, reject_short_alias, &|| Ok(()))
 }
 fn walk_dirs_chk(
     root_w: &[u16],
@@ -754,6 +771,7 @@ fn walk_dirs_chk(
     leaf_acc: u32,
     leaf_share: u32,
     oa: u32,
+    reject_short_alias: bool,
     chk: Step<'_>,
 ) -> io::Result<Vec<File>> {
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -774,7 +792,9 @@ fn walk_dirs_chk(
         };
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
         let next = open_rel_checked(cur, Some(comp), (acc, share, dk, ci), chk)?;
-        check_component_long_name_checked(&next, comp, ci, chk)?;
+        if reject_short_alias {
+            check_component_long_name_checked(&next, comp, ci, chk)?;
+        }
         pinned.push(next);
     }
     Ok(pinned)
@@ -791,7 +811,7 @@ pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
 pub(crate) fn open_dir_walk_no_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_ALL, OBJ_CASE_INSENSITIVE);
-    walk_dirs_chk(&root_w, &parts, a, s, oa, chk)?
+    walk_dirs_chk(&root_w, &parts, a, s, oa, true, chk)?
         .pop()
         .ok_or_else(|| io::Error::other("no root"))
 }
@@ -801,8 +821,101 @@ pub fn open_dir_walk_pinned_no_follow(path: &Path) -> io::Result<PinnedParent> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
     Ok(PinnedParent {
-        ancestors: walk_dirs_pinned(&root_w, &parts, a, s, oa)?,
+        ancestors: walk_dirs_pinned(&root_w, &parts, a, s, oa, true)?,
     })
+}
+
+/// Opens a directory for traverse and attribute checks without requiring list or DACL read access,
+/// pinning every walked ancestor and the leaf (`SHARE_NO_DELETE`).
+pub(crate) fn open_dir_walk_pinned_traverse_no_follow(
+    path: &Path,
+    reject_short_alias: bool,
+) -> io::Result<PinnedParent> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    let acc = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    Ok(PinnedParent {
+        ancestors: walk_dirs_pinned(
+            &root_w,
+            &parts,
+            acc,
+            SHARE_NO_DELETE,
+            OBJ_CASE_INSENSITIVE,
+            reject_short_alias,
+        )?,
+    })
+}
+
+/// Result of walking a Windows path relative to pinned handles without following reparse points.
+pub(crate) enum WalkProbe {
+    Entry(File),
+    ReparseEntry(File),
+    IntermediateReparse,
+    AbsentOrdinary,
+    BlockedByRegularFile(File),
+}
+
+/// Inspects a Windows path component by component without following reparse points, separating
+/// missing entries, reparse components, blocking regular files, and OS/access errors.
+pub(crate) fn inspect_walk_no_follow(path: &Path) -> io::Result<WalkProbe> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let root = match open_root_no_follow(&root_w, mid, SHARE_NO_DELETE, &|| Ok(())) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound && !matches!(e.raw_os_error(), Some(53 | 67)) => {
+            return Ok(WalkProbe::AbsentOrdinary);
+        }
+        Err(e) => return Err(e),
+    };
+    if parts.is_empty() {
+        return Ok(WalkProbe::Entry(root));
+    }
+    let mut pinned = vec![root];
+    let (last, oe) = (parts.len() - 1, ChildDisposition::OpenExisting);
+    let probe = (
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+        oe,
+        ChildKind::Any,
+    );
+    for (i, comp) in parts.iter().enumerate() {
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
+        let child = match open_child_no_follow_raw(parent, comp, probe) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && !matches!(e.raw_os_error(), Some(53 | 67)) =>
+            {
+                return Ok(WalkProbe::AbsentOrdinary);
+            }
+            Err(e) => return Err(e),
+        };
+        let id = file_identity(&child)?;
+        if id.is_reparse_point() {
+            return Ok(if i == last {
+                WalkProbe::ReparseEntry(child)
+            } else {
+                WalkProbe::IntermediateReparse
+            });
+        }
+        if i == last {
+            return Ok(WalkProbe::Entry(child));
+        }
+        let sid = id.stable_id()?;
+        if !id.is_dir() {
+            return if child.metadata()?.is_file() {
+                Ok(WalkProbe::BlockedByRegularFile(child))
+            } else {
+                Err(err_k(ErrorKind::PermissionDenied, "non-dir intermediate"))
+            };
+        }
+        let dir =
+            open_child_no_follow(parent, comp, mid, SHARE_NO_DELETE, oe, ChildKind::Directory)?;
+        if file_identity(&dir)?.stable_id()? != sid {
+            return Err(err_k(ErrorKind::PermissionDenied, "directory changed"));
+        }
+        pinned.push(dir);
+    }
+    Err(io::Error::other("empty walk"))
 }
 
 /// Opens a file or directory by walking every component without following reparse points,
@@ -820,23 +933,115 @@ pub(crate) fn open_entry_walk_pinned_no_follow(
         let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
         return Ok((None, root));
     };
-    let ancestors = walk_dirs_pinned(&root_w, &parts, mid, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE)?;
+    let ancestors = walk_dirs_pinned(
+        &root_w,
+        &parts,
+        mid,
+        SHARE_NO_DELETE,
+        OBJ_CASE_INSENSITIVE,
+        false,
+    )?;
     let parent = PinnedParent { ancestors };
     let entry = if allow_leaf_reparse {
         open_child_metadata_allow_reparse(parent.dir(), &leaf)?
     } else {
-        let f = open_child_no_follow(
+        open_child_no_follow(
             parent.dir(),
             &leaf,
             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             SHARE_ALL,
             ChildDisposition::OpenExisting,
             ChildKind::Any,
-        )?;
-        check_component_long_name(&f, &leaf, true)?;
-        f
+        )?
     };
     Ok((Some(parent), entry))
+}
+
+const MAX_SOURCE_WALK_COMPONENTS: usize = 256;
+
+/// Opens a source path without following reparse points, resolving NTFS 8.3 short aliases and
+/// non-verbatim `.`/`..` segments across verified ordinary directories and retaining unique
+/// handles to intermediate directories popped by `..`.
+pub(crate) fn open_source_walk_pinned_no_follow(
+    path: &Path,
+) -> io::Result<(Option<PinnedParent>, File, Vec<File>)> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let (root_w, tail_start, verbatim) = parse_walk_prefix(&raw)?;
+    let dot = [u16::from(b'.')];
+    let dotdot = [u16::from(b'.'), u16::from(b'.')];
+    let mut segs = Vec::new();
+    let mut non_empty = 0usize;
+    for seg in raw[tail_start..]
+        .split(|&u| is_sep(u))
+        .filter(|s| !s.is_empty())
+    {
+        non_empty += 1;
+        if non_empty > MAX_SOURCE_WALK_COMPONENTS {
+            return Err(err_k(ErrorKind::InvalidInput, "too many path components"));
+        }
+        if verbatim || seg != dot {
+            segs.push(seg);
+        }
+    }
+    if verbatim {
+        let (parent, entry) = open_entry_walk_pinned_no_follow(path, false)?;
+        return Ok((parent, entry, Vec::new()));
+    }
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    if segs.is_empty() {
+        let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
+        return Ok((None, root, Vec::new()));
+    }
+    let mut pinned = vec![open_root_no_follow(&root_w, mid, SHARE_NO_DELETE, &|| {
+        Ok(())
+    })?];
+    let mut popped_dirs = Vec::new();
+    let mut popped_ids = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        let is_last = i + 1 == segs.len();
+        if *seg == dotdot {
+            if pinned.len() > 1
+                && let Some(popped) = pinned.pop()
+            {
+                let id = file_identity(&popped)?;
+                if id.is_reparse_point() {
+                    return Err(err_k(ErrorKind::PermissionDenied, "reparse point"));
+                }
+                let sid = id.stable_id()?;
+                if !popped_ids.contains(&sid) {
+                    popped_ids.push(sid);
+                    popped_dirs.push(popped);
+                }
+            }
+            continue;
+        }
+        let comp = OsString::from_wide(seg);
+        let _ = validate_component(&comp)?;
+        let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
+        if is_last {
+            let entry = open_child_no_follow(
+                cur,
+                &comp,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                ChildDisposition::OpenExisting,
+                ChildKind::Any,
+            )?;
+            return Ok((Some(PinnedParent { ancestors: pinned }), entry, popped_dirs));
+        }
+        let next = open_child_no_follow(
+            cur,
+            &comp,
+            mid,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )?;
+        pinned.push(next);
+    }
+    let dir = pinned.pop().ok_or_else(|| io::Error::other("no root"))?;
+    let parent = (!pinned.is_empty()).then_some(PinnedParent { ancestors: pinned });
+    Ok((parent, dir, popped_dirs))
 }
 
 /// Walks every parent component without following reparse points, returning `(parent, leaf)`.
@@ -847,6 +1052,18 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, 
     open_parent_chk(path, &|| Ok(()))
 }
 pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_inner(path, true, chk)
+}
+pub(crate) fn open_parent_and_leaf_traverse_no_follow(
+    path: &Path,
+) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_inner(path, false, &|| Ok(()))
+}
+fn open_parent_inner(
+    path: &Path,
+    reject_short_alias: bool,
+    chk: Step<'_>,
+) -> io::Result<(PinnedParent, OsString)> {
     if path.as_os_str().encode_wide().last().is_some_and(is_sep) {
         return Err(err_k(
             ErrorKind::InvalidInput,
@@ -859,7 +1076,7 @@ pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedP
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
     let trav = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (s, oa) = (SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
-    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, chk)?;
+    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, reject_short_alias, chk)?;
     Ok((PinnedParent { ancestors }, leaf))
 }
 
@@ -924,7 +1141,14 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
     on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, true, on_retry)
+    walk_existing_prefix_pinned_inner(path, true, true, on_retry, || {})
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], allowing 8.3 short aliases in existing ancestors.
+pub(crate) fn walk_existing_prefix_pinned_no_follow_short(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, true, false, |_| {}, || {})
 }
 
 /// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
@@ -935,13 +1159,28 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
 pub fn walk_existing_prefix_pinned_no_follow_no_retry(
     path: &Path,
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, false, |_| {})
+    walk_existing_prefix_pinned_inner(path, false, true, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short_counted(
+    path: &Path,
+    on_open_attempt: impl FnMut(),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, on_open_attempt)
 }
 
 fn walk_existing_prefix_pinned_inner(
     path: &Path,
     retry: bool,
+    reject_short_alias: bool,
     mut on_retry: impl FnMut(usize),
+    mut on_open_attempt: impl FnMut(),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
     if parts.is_empty() {
@@ -949,6 +1188,7 @@ fn walk_existing_prefix_pinned_inner(
     }
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let sh = SHARE_NO_DELETE;
+    on_open_attempt();
     let mut pinned = vec![open_root_no_follow(&root_w, mid, sh, &|| Ok(()))?];
     let (parent_count, oe, dk) = (
         parts.len() - 1,
@@ -958,19 +1198,27 @@ fn walk_existing_prefix_pinned_inner(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let mut open = || {
+            on_open_attempt();
+            // SAFETY: Null SD pointer is always valid for `open_child_raw`.
+            unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) }
+        };
         let res = if retry {
-            retry_sharing_with(open, &mut on_retry)
+            retry_sharing_with(&mut open, &mut on_retry)
         } else {
             open()
         };
         match res {
             Ok(next) => {
-                check_component_long_name(&next, &parts[i], true)?;
+                if reject_short_alias {
+                    check_component_long_name(&next, &parts[i], true)?;
+                }
                 pinned.push(next);
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && !matches!(e.raw_os_error(), Some(53 | 67)) =>
+            {
                 let tail = parts.split_off(i);
                 return Ok((pinned, tail));
             }
@@ -1040,10 +1288,47 @@ fn handle_final_path_cap(file: &File, mut cap: usize, chk: Step<'_>) -> io::Resu
 
 type SameAuthorityParts = (Vec<u16>, Vec<OsString>, Vec<OsString>);
 
+fn is_local_drive_root(root_w: &[u16]) -> bool {
+    root_w.len() == 4 && is_drive_prefix(root_w) && root_w[2] == u16::from(b'\\') && root_w[3] == 0
+}
+
 fn parse_same_authority(tp: &Path, rp: &Path) -> io::Result<Option<SameAuthorityParts>> {
     let (t_root, t_parts) = parse_walk_path(tp)?;
     let (r_root, r_parts) = parse_walk_path(rp)?;
     Ok(eq_wide_ci(&t_root, &r_root).then_some((t_root, t_parts, r_parts)))
+}
+
+/// Reports whether a Windows path uses a drive-letter authority (`X:\` or `\\?\X:\`).
+pub(crate) fn is_local_drive_path(path: &Path) -> bool {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    matches!(parse_walk_prefix(&raw), Ok((root_w, _, _)) if is_local_drive_root(&root_w))
+}
+
+/// Reports whether two Windows paths share the same drive letter or UNC server/share authority.
+pub(crate) fn same_authority(a: &Path, b: &Path) -> bool {
+    let raw_a: Vec<u16> = a.as_os_str().encode_wide().collect();
+    let raw_b: Vec<u16> = b.as_os_str().encode_wide().collect();
+    matches!(
+        (parse_walk_prefix(&raw_a), parse_walk_prefix(&raw_b)),
+        (Ok((ra, _, _)), Ok((rb, _, _))) if eq_wide_ci(&ra, &rb)
+    )
+}
+
+fn distinct_authority_volumes(
+    tid_vol: u64,
+    rid_vol: u64,
+    t_root: &[u16],
+    r_root: &[u16],
+    both_local_disk: impl FnOnce() -> bool,
+) -> io::Result<bool> {
+    if tid_vol != rid_vol
+        && is_local_drive_root(t_root)
+        && is_local_drive_root(r_root)
+        && both_local_disk()
+    {
+        return Ok(true);
+    }
+    Err(err_k(ErrorKind::PermissionDenied, "cross-authority alias"))
 }
 
 /// Pinned containment proof keeping the boundary-to-leaf handle chain open with `SHARE_NO_DELETE`.
@@ -1053,11 +1338,21 @@ pub struct ContainedGuard {
     _reached: File,
 }
 
+/// Reports `Ok(true)` only when `target` is proven distinct from non-directory handle `root`,
+/// failing closed on cross-authority aliases that cannot be proven to be separate local disks.
+pub(crate) fn is_proven_distinct_file_handle(target: &File, root: &File) -> io::Result<bool> {
+    is_proven_outside_handle(target, root, false)
+}
+
 /// Reports `Ok(true)` only when `target` is proven outside directory `root` without following
-/// reparse points; access, sharing, reparse, or path-change failures return `Err` (inconclusive).
+/// reparse points; access, sharing, reparse, cross-authority, or path-change failures return `Err`.
 pub(crate) fn is_proven_outside_dir_handle(target: &File, root: &File) -> io::Result<bool> {
+    is_proven_outside_handle(target, root, true)
+}
+
+fn is_proven_outside_handle(target: &File, root: &File, require_dir: bool) -> io::Result<bool> {
     let (tinfo, rinfo) = (file_identity(target)?, file_identity(root)?);
-    if tinfo.is_reparse_point() || rinfo.is_reparse_point() || !rinfo.is_dir() {
+    if tinfo.is_reparse_point() || rinfo.is_reparse_point() || (require_dir && !rinfo.is_dir()) {
         return Err(err_k(
             ErrorKind::PermissionDenied,
             "invalid containment handle",
@@ -1067,27 +1362,44 @@ pub(crate) fn is_proven_outside_dir_handle(target: &File, root: &File) -> io::Re
     if tid == rid {
         return Ok(false);
     }
-    if tid.0 != rid.0 {
+    let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
+    let ((t_root, t_parts), (r_root, r_parts)) = (parse_walk_path(&tp)?, parse_walk_path(&rp)?);
+    if !eq_wide_ci(&t_root, &r_root) {
+        return distinct_authority_volumes(tid.0, rid.0, &t_root, &r_root, || {
+            ensure_handle_on_local_disk(target).is_ok() && ensure_handle_on_local_disk(root).is_ok()
+        });
+    }
+    if !require_dir || tid.0 != rid.0 {
         return Ok(true);
     }
-    let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
-    let Some((t_root, t_parts, r_parts)) = parse_same_authority(&tp, &rp)? else {
-        return Ok(true);
-    };
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let stable = || -> io::Result<bool> {
         Ok(handle_final_path(target)? == tp && handle_final_path(root)? == rp)
     };
     if t_parts.len() <= r_parts.len() {
         let parent_len = t_parts.len().saturating_sub(1);
-        let _pinned = walk_dirs_pinned(&t_root, &t_parts[..parent_len], mid, SHARE_NO_DELETE, 0)?;
+        let _pinned = walk_dirs_pinned(
+            &t_root,
+            &t_parts[..parent_len],
+            mid,
+            SHARE_NO_DELETE,
+            0,
+            true,
+        )?;
         let _root_pin = reopen_dir_handle_no_follow(root, mid, SHARE_NO_DELETE)?;
         if !stable()? {
             return Err(io::Error::other("containment path changed"));
         }
         return Ok(true);
     }
-    let prefix = walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0)?;
+    let prefix = walk_dirs_pinned(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        0,
+        true,
+    )?;
     let boundary = prefix
         .last()
         .ok_or_else(|| io::Error::other("no boundary"))?;
@@ -1164,12 +1476,18 @@ pub fn pin_within_dir_handle(target: &File, root: &File) -> io::Result<Option<Co
     if t_parts.len() <= r_parts.len() {
         return Ok(None);
     }
-    let mut prefix =
-        match walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0) {
-            Ok(p) => p,
-            Err(e) if is_containment_miss(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        };
+    let mut prefix = match walk_dirs_pinned(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        0,
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) if is_containment_miss(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let boundary = prefix
         .pop()
         .ok_or_else(|| io::Error::other("no boundary"))?;
@@ -1214,16 +1532,10 @@ pub fn pin_within_dir_handle(target: &File, root: &File) -> io::Result<Option<Co
     guard(held, reached)
 }
 
-/// Reads `buf.len()` bytes at `offset` via `ReOpenFile` with 128-bit `StableFileId` check,
-/// leaving `file`'s cursor unchanged.
-///
-/// # Errors
-/// Returns `PermissionDenied` on identity mismatch, `UnexpectedEof` on short read, or OS error.
-pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+/// Reopens `file` as an independent read-only handle (`FILE_GENERIC_READ`, `SHARE_ALL`) and
+/// checks its 128-bit `StableFileId` matches the source handle.
+pub(crate) fn reopen_read_handle(file: &File) -> io::Result<File> {
     let expected = file_identity(file)?.stable_id()?;
-    if buf.is_empty() {
-        return Ok(());
-    }
     // SAFETY: `file` owns a valid handle; `ReOpenFile` returns an independent handle or invalid.
     let reopened = unsafe {
         let raw = ReOpenFile(file.as_raw_handle(), FILE_GENERIC_READ, SHARE_ALL, 0);
@@ -1235,6 +1547,20 @@ pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Re
     if file_identity(&reopened)?.stable_id()? != expected {
         return Err(err_k(ErrorKind::PermissionDenied, "reopened id mismatch"));
     }
+    Ok(reopened)
+}
+
+/// Reads `buf.len()` bytes at `offset` via `ReOpenFile` with 128-bit `StableFileId` check,
+/// leaving `file`'s cursor unchanged.
+///
+/// # Errors
+/// Returns `PermissionDenied` on identity mismatch, `UnexpectedEof` on short read, or OS error.
+pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    let _ = file_identity(file)?.stable_id()?;
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let reopened = reopen_read_handle(file)?;
     while !buf.is_empty() {
         let n = reopened.seek_read(buf, offset)?;
         if n == 0 {
@@ -1642,6 +1968,33 @@ pub fn dir_is_empty(dir: &File) -> io::Result<bool> {
         false
     })?;
     Ok(empty)
+}
+
+/// Case-insensitive, separator- and verbatim-normalized total ordering over native UTF-16 units.
+///
+/// Consistent with [`path_eq_ci`]: `path_cmp_ci(a, b) == Ordering::Equal` iff `path_eq_ci(a, b)`.
+#[must_use]
+pub fn path_cmp_ci(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let (na, nb) = (norm_sep_wide(a), norm_sep_wide(b));
+    cmp_wide_ci(trim_norm_wide(&na), trim_norm_wide(&nb))
+}
+
+fn cmp_wide_ci(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return a.cmp(b);
+    };
+    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
+    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
+    match unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) } {
+        1 => Ordering::Less,
+        2 => Ordering::Equal,
+        3 => Ordering::Greater,
+        _ => a.cmp(b),
+    }
 }
 
 #[cfg(test)]
@@ -2643,6 +2996,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn path_cmp_ci_is_total_order_and_matches_path_eq_ci() {
+        use std::cmp::Ordering;
+
+        let surrogate_a = PathBuf::from(OsString::from_wide(&[
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
+            0xD800,
+        ]));
+        let surrogate_b = PathBuf::from(OsString::from_wide(&[
+            u16::from(b'C'),
+            u16::from(b':'),
+            u16::from(b'\\'),
+            0xD801,
+        ]));
+        let samples = vec![
+            PathBuf::new(),
+            PathBuf::from(r"C:\"),
+            PathBuf::from("c:/"),
+            PathBuf::from(r"\\?\C:\wt"),
+            PathBuf::from(r"c:\WT\"),
+            PathBuf::from("C:\\wt\\caf\u{00E9}"),
+            PathBuf::from("c:/WT/CAF\u{00C9}"),
+            PathBuf::from("C:\\wt\\\u{00DF}"),
+            PathBuf::from(r"C:\wt\ss"),
+            PathBuf::from("C:\\wt\\\u{0130}"),
+            PathBuf::from("C:\\wt\\i\u{0307}"),
+            PathBuf::from("C:\\wt\\\u{212A}"),
+            PathBuf::from(r"C:\wt\k"),
+            surrogate_a,
+            surrogate_b,
+        ];
+        for a in &samples {
+            assert_eq!(path_cmp_ci(a, a), Ordering::Equal);
+            for b in &samples {
+                let ab = path_cmp_ci(a, b);
+                let ba = path_cmp_ci(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry: {a:?} vs {b:?}");
+                assert_eq!(
+                    ab == Ordering::Equal,
+                    path_eq_ci(a, b),
+                    "eq agreement: {a:?} vs {b:?}"
+                );
+                for c in &samples {
+                    let bc = path_cmp_ci(b, c);
+                    let ac = path_cmp_ci(a, c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity: {a:?} < {b:?} < {c:?}");
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(
+                            ac,
+                            Ordering::Equal,
+                            "eq transitivity: {a:?} == {b:?} == {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn visit_dir_entries_uses_opened_handle_and_supports_early_stop() {
         let root = tempfile::tempdir().unwrap();
         let orig = root.path().join("orig");
@@ -2729,5 +3144,98 @@ pub(crate) mod tests {
         let err = ntstatus_to_io_error(0xC000_0022_u32.cast_signed());
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(err.raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn walk_probe_and_cross_authority_volume_checks() {
+        let (dir, tgt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = dir.path().canonicalize().unwrap();
+        let (file, junc, locked) = (
+            root.join("regular.txt"),
+            root.join("junc"),
+            root.join("locked"),
+        );
+        std::fs::write(&file, b"ok").unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        create_ntfs_junction(&junc, tgt.path()).unwrap();
+        let probe = |p: &Path| inspect_walk_no_follow(p).unwrap();
+        assert!(matches!(probe(&file), WalkProbe::Entry(_)));
+        assert!(matches!(probe(&junc), WalkProbe::ReparseEntry(_)));
+        assert!(matches!(
+            probe(&junc.join("c")),
+            WalkProbe::IntermediateReparse
+        ));
+        assert!(matches!(
+            probe(&root.join("m/l")),
+            WalkProbe::AbsentOrdinary
+        ));
+        assert!(matches!(
+            probe(&file.join("c")),
+            WalkProbe::BlockedByRegularFile(_)
+        ));
+        let del = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(0x0200_0000)
+            .open(&locked)
+            .unwrap();
+        assert_eq!(
+            inspect_walk_no_follow(&locked.join("c"))
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(32)
+        );
+        drop(del);
+        std::fs::remove_dir(&junc).unwrap();
+        assert!(same_authority(Path::new(r"\\?\C:\a"), Path::new(r"c:\b")));
+        for other in [r"\\localhost\C$\a", r"\\?\Z:\a"] {
+            assert!(!same_authority(Path::new(r"\\?\C:\a"), Path::new(other)));
+        }
+        let wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() };
+        let (cr, zr, ur) = (wide(r"C:\"), wide(r"Z:\"), wide(r"\\localhost\C$\"));
+        assert_denied(distinct_authority_volumes(42, 42, &zr, &cr, || true));
+        assert_denied(distinct_authority_volumes(99, 42, &ur, &cr, || true));
+        assert_denied(distinct_authority_volumes(99, 42, &zr, &cr, || false));
+        assert!(distinct_authority_volumes(99, 42, &zr, &cr, || true).unwrap());
+    }
+
+    #[test]
+    fn source_walk_bounds_components_and_deduplicates_popped_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let locked = root.join("locked");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        let note = work.join("note.txt");
+        std::fs::write(&note, b"ok").unwrap();
+        let plain_root = PathBuf::from(strip_verbatim(&root.to_string_lossy()));
+
+        let mut repeated = plain_root.clone();
+        for _ in 0..10 {
+            repeated.push("work");
+            repeated.push("..");
+        }
+        repeated.push("work");
+        repeated.push("note.txt");
+        let (_parent, _file, popped) = open_source_walk_pinned_no_follow(&repeated).unwrap();
+        assert_eq!(popped.len(), 1);
+
+        let _del = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(0x0200_0000)
+            .open(&locked)
+            .unwrap();
+        let mut over_budget = plain_root;
+        for _ in 0..130 {
+            over_budget.push("locked");
+            over_budget.push("..");
+        }
+        over_budget.push("work");
+        over_budget.push("note.txt");
+        let err = open_source_walk_pinned_no_follow(&over_budget).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }
