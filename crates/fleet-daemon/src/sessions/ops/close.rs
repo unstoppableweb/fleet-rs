@@ -12,7 +12,7 @@ use super::super::actor::{CallError, ClosePolicy, Command, Emitter};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
-use crate::attachments::StopCutoff;
+use crate::attachments::DaemonCleanupTicket;
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::{Reach, SendGuard};
@@ -20,7 +20,7 @@ use crate::reach::{Reach, SendGuard};
 #[derive(Debug)]
 pub(in crate::sessions) struct CloseOutcome {
     pub(in crate::sessions) generation: Option<Generation>,
-    pub(in crate::sessions) stop_cutoff: Option<StopCutoff>,
+    pub(in crate::sessions) stop_ticket: Option<DaemonCleanupTicket>,
 }
 
 impl Env {
@@ -91,10 +91,14 @@ impl Env {
                         };
                         match closed {
                             Ok(()) => {
-                                let stop_cutoff = live.stop_cutoff.lock().clone();
+                                let stop_ticket = live
+                                    .stop_cutoff
+                                    .lock()
+                                    .clone()
+                                    .map(|cutoff| self.attachments.cleanup_ticket(cutoff));
                                 return Ok(CloseOutcome {
                                     generation: expected.map(|(generation, _)| generation.clone()),
-                                    stop_cutoff,
+                                    stop_ticket,
                                 });
                             }
                             Err(CallError::Rejected(e) | CallError::Busy(e)) => return Err(e),
@@ -117,10 +121,14 @@ impl Env {
                                 })?;
                         result?;
                         if mode == closing_mode || mode == CloseMode::Park {
-                            let stop_cutoff = live.stop_cutoff.lock().clone();
+                            let stop_ticket = live
+                                .stop_cutoff
+                                .lock()
+                                .clone()
+                                .map(|cutoff| self.attachments.cleanup_ticket(cutoff));
                             return Ok(CloseOutcome {
                                 generation: None,
-                                stop_cutoff,
+                                stop_ticket,
                             });
                         }
                     }
@@ -147,13 +155,13 @@ impl Env {
                         } else {
                             None
                         };
-                        let stop_cutoff = self
-                            .close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
+                        let stop_ticket = self
+                            .close_cold(claim, id, mode, ancestor, tree_stop.as_deref(), admission)
                             .await?;
                         self.supersede_usage_resume(id, usage).await;
                         return Ok(CloseOutcome {
                             generation: None,
-                            stop_cutoff,
+                            stop_ticket,
                         });
                     }
                 }
@@ -176,8 +184,15 @@ impl Env {
         mode: CloseMode,
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
-    ) -> ServiceResult<Option<StopCutoff>> {
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<Option<DaemonCleanupTicket>> {
         let mut session = self.load(id).await?;
+        if let Some((reach, caller)) = admission {
+            let auth = reach.authority(caller).await;
+            let ceiling =
+                super::super::settings::Autonomy::settled(session.permission_mode).ceiling;
+            Reach::check_target_mode(&auth, id, ceiling)?;
+        }
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
             != Some(fleet_core::model::ModelChoicePhase::Orphaned)
@@ -205,7 +220,9 @@ impl Env {
                 let env = Arc::clone(self);
                 return tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close_cutoff(session, key, record).await
+                    env.retry_cold_acp_close_cutoff(session, key, record)
+                        .await
+                        .map(|opt| opt.map(|cutoff| env.attachments.cleanup_ticket(cutoff)))
                 })
                 .await
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
@@ -228,10 +245,13 @@ impl Env {
                 self.store()
                     .write(WriteCmd::SetDispatchFailure(id, None))
                     .await?;
+                return Ok((!ancestor).then(|| self.attachments.stop_ticket(id)));
+            }
+            (CloseMode::Park, SessionState::Parked) => {
                 return Ok(None);
             }
-            (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
-                return Ok(None);
+            (CloseMode::Stop, SessionState::Stopped) => {
+                return Ok((!ancestor).then(|| self.attachments.stop_ticket(id)));
             }
             (CloseMode::Park, state) => {
                 return Err(ServiceError::conflict(format!(
@@ -273,6 +293,7 @@ impl Env {
                 }),
             )
             .await?;
+        let stop_ticket = stop_cutoff.map(|cutoff| self.attachments.cleanup_ticket(cutoff));
         let parent = session.parent;
         self.bus().publish(EventBody::SessionUpserted(session));
         if let Some(hooks) = self.hooks() {
@@ -287,6 +308,6 @@ impl Env {
                 writer_life: None,
             });
         }
-        Ok(stop_cutoff)
+        Ok(stop_ticket)
     }
 }

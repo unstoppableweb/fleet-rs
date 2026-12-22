@@ -1762,7 +1762,7 @@ impl SessionManager {
         scope: StopScope,
         mode: fleet_harness::CloseMode,
         admission: Option<(&Reach, &Caller)>,
-    ) -> ServiceResult<Vec<(SessionId, Option<crate::attachments::StopCutoff>)>> {
+    ) -> ServiceResult<Vec<crate::attachments::DaemonCleanupTicket>> {
         let start = tokio::time::Instant::now();
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
@@ -1787,8 +1787,8 @@ impl SessionManager {
                         .env
                         .stop_with_admission(id, admission)
                         .await
-                        .map(|cutoff| vec![(id, cutoff)]),
-                    StopScope::Tree => self.env.stop_tree(id).await,
+                        .map(|ticket| ticket.into_iter().collect()),
+                    StopScope::Tree => self.env.stop_tree_with_admission(id, admission).await,
                 },
             }
         };

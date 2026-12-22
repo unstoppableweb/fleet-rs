@@ -320,7 +320,7 @@ impl Broker {
         session: SessionId,
         scope: StopScope,
         admission: Option<(&crate::reach::Reach, &Caller)>,
-    ) -> ServiceResult<Vec<(SessionId, Option<crate::attachments::StopCutoff>)>> {
+    ) -> ServiceResult<Vec<crate::attachments::DaemonCleanupTicket>> {
         let recovered = self
             .inner
             .state
@@ -372,13 +372,11 @@ impl Broker {
             .map_err(|_| ServiceError::unavailable("legacy release task did not finish"))
             .and_then(|res| res);
         if let Err(error) = released {
-            let store = self.inner.sessions.attachment_store();
-            for (id, cutoff) in stopped {
-                match cutoff {
-                    Some(cutoff) => store.discard_staged_up_to(id, cutoff).await,
-                    None => store.discard_staged(id).await,
-                }
-            }
+            self.inner
+                .sessions
+                .attachment_store()
+                .discard_staged_batch(stopped)
+                .await;
             return Err(error);
         }
         Ok(stopped)

@@ -2486,7 +2486,7 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         admission: Option<(&Reach, &Caller)>,
-    ) -> ServiceResult<Option<crate::attachments::StopCutoff>> {
+    ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
         self.close_session(
             id,
             CloseMode::Stop,
@@ -2497,27 +2497,28 @@ impl Env {
             None,
         )
         .await
-        .map(|outcome| outcome.stop_cutoff)
+        .map(|outcome| outcome.stop_ticket)
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
-    pub(super) async fn stop_as_descendant(
+    pub(super) async fn stop_as_descendant_with_admission(
         self: &Arc<Self>,
         id: SessionId,
-    ) -> ServiceResult<Option<crate::attachments::StopCutoff>> {
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
         self.close_session(
             id,
             CloseMode::Stop,
             ClosePolicy::Stop,
             true,
             None,
-            None,
+            admission,
             None,
         )
         .await
-        .map(|outcome| outcome.stop_cutoff)
+        .map(|outcome| outcome.stop_ticket)
     }
 
     /// Reads a session row from the store.

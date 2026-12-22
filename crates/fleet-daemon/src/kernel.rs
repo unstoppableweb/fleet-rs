@@ -2337,14 +2337,7 @@ impl Kernel {
                 let stopped =
                     Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
                 // Uploads they never sent will not be sent now.
-                for (session, cutoff) in stopped {
-                    match cutoff {
-                        Some(cutoff) => {
-                            self.attachments.discard_staged_up_to(session, cutoff).await;
-                        }
-                        None => self.attachments.discard_staged(session).await,
-                    }
-                }
+                self.attachments.discard_staged_batch(stopped).await;
                 Ok(S::Ok)
             }
             R::ResumeSession { id, scope } => {
@@ -3283,6 +3276,7 @@ impl Kernel {
     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
     /// down, and closes the store.
     pub async fn shutdown(&self) {
+        self.attachments.begin_shutdown();
         self.deps.stop_before_sessions().await;
         self.sessions.shutdown().await;
         self.broker.shutdown().await;
