@@ -189,6 +189,8 @@ struct ProbePoolInner {
     wake_caller: std::sync::Condvar,
     #[cfg(test)]
     wake_observer: std::sync::Condvar,
+    #[cfg(test)]
+    before_recv_wait: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(windows)]
@@ -225,6 +227,35 @@ impl ProbePool {
                 wake_caller: std::sync::Condvar::new(),
                 #[cfg(test)]
                 wake_observer: std::sync::Condvar::new(),
+                #[cfg(test)]
+                before_recv_wait: None,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock_and_before_recv(
+        thread_name: &'static str,
+        max_workers: usize,
+        clock: Box<dyn Fn() -> std::time::Instant + Send + Sync>,
+        before_recv_wait: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ProbePoolInner {
+                thread_name,
+                max_workers,
+                clock,
+                state: std::sync::Mutex::new(ProbePoolState {
+                    queue: std::collections::VecDeque::new(),
+                    live_workers: 0,
+                    idle_workers: 0,
+                    waiters: 0,
+                    enqueued_count: 0,
+                }),
+                wake_worker: std::sync::Condvar::new(),
+                wake_caller: std::sync::Condvar::new(),
+                wake_observer: std::sync::Condvar::new(),
+                before_recv_wait: Some(before_recv_wait),
             }),
         }
     }
@@ -395,6 +426,10 @@ impl ProbePool {
             state.prune_inactive((self.inner.clock)());
             self.inner.wake_caller.notify_all();
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.inner.before_recv_wait {
+            hook();
+        }
         let Some(rem) = deadline
             .checked_duration_since((self.inner.clock)())
             .filter(|d| !d.is_zero())
@@ -6304,32 +6339,73 @@ mod tests {
         assert_eq!(denied_err.raw_os_error(), Some(5));
 
         // Bounded probe runner proves the worker started before the caller times out.
-        let timeout_pool = ProbePool::new("test-probe-start", 1);
+        let start_t = Instant::now();
+        let clock_t = Arc::new(Mutex::new(start_t));
+        let clock_t_pool = Arc::clone(&clock_t);
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        let proceed_rx = Mutex::new(proceed_rx);
+        let timeout_pool = ProbePool::with_clock_and_before_recv(
+            "test-probe-start",
+            1,
+            Box::new(move || *clock_t_pool.lock().unwrap()),
+            Box::new(move || {
+                if armed_hook.load(Ordering::Acquire) {
+                    proceed_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("test must release caller into recv wait");
+                }
+            }),
+        );
         timeout_pool.run_with_timeout(Duration::from_secs(2), |_| Ok(()))?;
+        armed.store(true, Ordering::Release);
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (caller_tx, caller_rx) = std::sync::mpsc::channel::<io::Result<()>>();
+        let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_cancel_job = Arc::clone(&saw_cancel);
         let pool_err = std::thread::scope(|scope| {
             let caller = scope.spawn(|| {
-                timeout_pool.run_with_timeout(Duration::from_millis(40), move |_| {
+                let res = timeout_pool.run_with_timeout(Duration::from_secs(5), move |cancelled| {
                     let _ = started_tx.send(());
                     let _ = release_rx.recv();
+                    saw_cancel_job.store(cancelled.load(Ordering::Acquire), Ordering::Release);
                     let _ = done_tx.send(());
                     Ok(())
-                })
+                });
+                let _ = caller_tx.send(res);
             });
-            started_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("worker must enter probe closure before caller timeout");
-            let err = caller.join().unwrap().unwrap_err();
+            if let Err(wait_err) = started_rx.recv_timeout(Duration::from_secs(5)) {
+                let _ = proceed_tx.send(());
+                let _ = release_tx.send(());
+                panic!("worker must enter probe closure before deadline expires: {wait_err}");
+            }
+            *clock_t.lock().unwrap() = start_t + Duration::from_millis(4_990);
+            let _ = proceed_tx.send(());
+            let err = match caller_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => res.unwrap_err(),
+                Err(wait_err) => {
+                    let _ = release_tx.send(());
+                    panic!("caller did not time out after deadline advanced: {wait_err}");
+                }
+            };
             assert!(
                 done_rx.try_recv().is_err(),
                 "worker must still be blocked when caller times out"
             );
             let _ = release_tx.send(());
             done_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("worker must finish once released");
+            assert!(
+                saw_cancel.load(Ordering::Acquire),
+                "worker must observe cancellation after caller timeout"
+            );
+            caller.join().unwrap();
             err
         });
         assert_path_free_timeout(&pool_err);
@@ -6358,7 +6434,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let wait_until = |pool: &ProbePool, pred: &dyn Fn(&ProbePoolState) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(5);
             let mut state = pool.inner.lock_state();
             while !pred(&state) {
                 let rem = deadline
@@ -6374,18 +6450,20 @@ mod tests {
         };
 
         // Part A: Dequeuing a job in a starting worker wakes a waiting caller immediately.
-        let wake_pool = ProbePool::new("test-wake-dequeue", 2);
-        wake_pool.run_with_timeout(Duration::from_secs(2), |_| Ok(()))?;
+        let start_a = Instant::now();
+        let wake_pool = ProbePool::with_clock("test-wake-dequeue", 2, Box::new(move || start_a));
+        wake_pool.run_with_timeout(Duration::from_secs(5), |_| Ok(()))?;
         wait_until(&wake_pool, &|s| s.idle_workers == 1 && s.live_workers == 1);
 
         let (started_b_tx, started_b_rx) = std::sync::mpsc::channel::<()>();
         let (release_b_tx, release_b_rx) = std::sync::mpsc::channel::<()>();
         let (done_b_tx, done_b_rx) = std::sync::mpsc::channel::<()>();
+        let (caller_c_tx, caller_c_rx) = std::sync::mpsc::channel::<io::Result<usize>>();
         {
             let mut state = wake_pool.inner.lock_state();
             state.queue.push_back(QueuedProbeJob {
                 cancelled: Arc::new(AtomicBool::new(false)),
-                deadline: Instant::now() + Duration::from_secs(2),
+                deadline: start_a + Duration::from_secs(5),
                 run: Box::new(move || {
                     let _ = started_b_tx.send(());
                     let _ = release_b_rx.recv();
@@ -6395,22 +6473,37 @@ mod tests {
             state.live_workers += 1;
         }
         std::thread::scope(|scope| {
-            let caller_c = scope
-                .spawn(|| wake_pool.run_with_timeout(Duration::from_millis(80), |_| Ok(42usize)));
+            let caller_c = scope.spawn(|| {
+                let res = wake_pool.run_with_timeout(Duration::from_secs(5), |_| Ok(42usize));
+                let _ = caller_c_tx.send(res);
+            });
             wait_until(&wake_pool, &|s| s.waiters == 1);
             let worker_inner = Arc::clone(&wake_pool.inner);
             let worker2 = std::thread::Builder::new()
                 .name("test-starting-worker".into())
                 .spawn(move || worker_inner.worker_loop())
                 .unwrap();
-            started_b_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("starting worker must dequeue and start queued job");
-            assert_eq!(caller_c.join().unwrap().unwrap(), 42);
+            if let Err(wait_err) = started_b_rx.recv_timeout(Duration::from_secs(5)) {
+                let _ = release_b_tx.send(());
+                panic!("starting worker must dequeue and start queued job: {wait_err}");
+            }
+            let caller_c_res = match caller_c_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(res) => res,
+                Err(wait_err) => {
+                    let _ = release_b_tx.send(());
+                    panic!("waiting caller did not wake on worker dequeue: {wait_err}");
+                }
+            };
+            assert_eq!(caller_c_res.unwrap(), 42);
+            assert!(
+                done_b_rx.try_recv().is_err(),
+                "waiting caller must complete while dequeued job is still running"
+            );
             let _ = release_b_tx.send(());
             done_b_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("blocking job must finish after release");
+            caller_c.join().unwrap();
             drop(worker2);
         });
 
@@ -6424,35 +6517,41 @@ mod tests {
         );
         let (started_a_tx, started_a_rx) = std::sync::mpsc::channel::<()>();
         let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::channel::<io::Result<()>>();
         let invoked_b = Arc::new(AtomicUsize::new(0));
         let invoked_b_job = Arc::clone(&invoked_b);
         std::thread::scope(|scope| {
             let holder = scope.spawn(|| {
-                exp_enq_pool.run_with_timeout(Duration::from_secs(5), move |_| {
+                exp_enq_pool.run_with_timeout(Duration::from_secs(10), move |_| {
                     let _ = started_a_tx.send(());
                     let _ = release_a_rx.recv();
                     Ok(())
                 })
             });
             started_a_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("holder job must start");
             let before_waiter = exp_enq_pool.enqueued_count();
             assert_eq!(before_waiter, 1);
             let waiter = scope.spawn(|| {
-                exp_enq_pool.run_with_timeout(Duration::from_millis(50), move |_| {
+                let res = exp_enq_pool.run_with_timeout(Duration::from_secs(2), move |_| {
                     invoked_b_job.fetch_add(1, Ordering::AcqRel);
                     Ok(())
-                })
+                });
+                let _ = waiter_tx.send(res);
             });
             wait_until(&exp_enq_pool, &|s| s.waiters == 1);
-            *clock_b.lock().unwrap() += Duration::from_secs(2);
+            *clock_b.lock().unwrap() += Duration::from_secs(5);
             let _ = release_a_tx.send(());
-            let err = waiter.join().unwrap().unwrap_err();
+            let err = waiter_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter must return after holder releases")
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert_eq!(err.to_string(), "attachment path check timed out");
             assert_eq!(exp_enq_pool.enqueued_count(), before_waiter);
             assert_eq!(invoked_b.load(Ordering::Acquire), 0);
+            waiter.join().unwrap();
             holder.join().unwrap().unwrap();
         });
 
