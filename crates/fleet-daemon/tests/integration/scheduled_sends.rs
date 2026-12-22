@@ -2415,7 +2415,7 @@ async fn failing_turn(kernel: &Kernel, session: SessionId, text: &str) {
     crate::wait::turn_ended(kernel, session, turn).await;
 }
 
-async fn assert_provider_reset(kernel: &Kernel, id: SessionId, reset: i64) {
+pub(super) async fn assert_provider_reset(kernel: &Kernel, id: SessionId, reset: i64) {
     let time = jiff::Timestamp::from_second(reset).unwrap();
     for request in [
         RequestBody::GetSessionDetail { id },

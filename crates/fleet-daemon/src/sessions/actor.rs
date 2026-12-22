@@ -9937,7 +9937,7 @@ impl Actor {
     async fn on_turn_ended_with_history_proof(
         &mut self,
         turn: TurnId,
-        outcome: TurnOutcome,
+        mut outcome: TurnOutcome,
         mut usage: Option<Usage>,
         source: TurnEndSource,
         history_proven: bool,
@@ -10171,6 +10171,13 @@ impl Actor {
         #[cfg(feature = "test-support")]
         self.env.turn_end_pause.pause(self.id).await;
         let harness_limit = if known { self.limit_hit.take() } else { None };
+        if let TurnOutcome::Failed { message, .. } = &mut outcome
+            && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
+            && let Some(reset) = harness_limit.and_then(|limit| limit.resets_at)
+            && let Ok(time) = jiff::Timestamp::from_second(reset)
+        {
+            *message = format!("{message}; provider reset at {time}");
+        }
         let retryable = matches!(outcome, TurnOutcome::Failed { retryable, .. } if retryable);
         let bare_429 = self.retry_hint == Some(429);
         let retry_hinted = known && self.retry_hint.take().is_some() && retryable;
@@ -10290,7 +10297,7 @@ impl Actor {
         } else {
             (self.env.is_closing(), None)
         };
-        let mut outcome = if !shutting_down
+        let outcome = if !shutting_down
             && routed_limit.is_some()
             && matches!(outcome, TurnOutcome::Completed)
         {
@@ -10318,13 +10325,6 @@ impl Actor {
         if let Some(hit) = hit {
             self.last_usage_stop_at = Some(hit.stop_at);
             self.interruption_binding = Change::Set(hit.turn);
-            if let TurnOutcome::Failed { message, .. } = &mut outcome
-                && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
-                && let Some(reset) = harness_limit.and_then(|limit| limit.resets_at)
-                && let Ok(time) = jiff::Timestamp::from_second(reset)
-            {
-                *message = format!("{message}; provider reset at {time}");
-            }
         }
         // Before the session reads `Idle`: a person's send that follows it
         // must find this hit's mark, so the send cancels this resume.
