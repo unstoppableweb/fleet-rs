@@ -212,13 +212,6 @@ impl Reaper {
     /// probes on a blocking thread on Windows so async callers never open
     /// filesystem handles on a Tokio worker thread.
     #[must_use]
-    #[cfg_attr(
-        not(windows),
-        expect(
-            clippy::unused_async,
-            reason = "Windows resolves shared trash directory identity on a blocking thread"
-        )
-    )]
     pub async fn shared_async(trash_dir: impl Into<PathBuf>, concurrency: usize) -> Self {
         #[cfg(windows)]
         {
@@ -230,7 +223,7 @@ impl Reaper {
         }
         #[cfg(not(windows))]
         {
-            Self::shared(trash_dir, concurrency)
+            std::future::ready(Self::shared(trash_dir, concurrency)).await
         }
     }
 
