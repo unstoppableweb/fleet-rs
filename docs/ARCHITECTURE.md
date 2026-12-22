@@ -5174,17 +5174,20 @@ updates instead:
      reports each PID, executable image name, and static refusal reason for
      unverified processes, and returns conflict without terminating processes.
      Only processes proven to have exited, proven to belong to a different
-     user, excluded on limited-open denial by kernel OS facts (Session 0
-     isolation for interactive callers, unauthenticated other sessions, or
-     pre-logon session bootstrap creation time), or proven to have both
-     executable and live working-directory object outside the checkout clear;
-     any unreadable or unproven process (access denied without an excluding OS
-     fact, unavailable token or start-time identity, cross-logon session,
-     unreadable or unverified live working-directory handle, denied
-     handle-relative path traversal, or network or directory-mounted volume
-     working directory) is classified as `Unknown` and refuses reuse. An
-     incomplete ancestor walk (for example, a recycled launcher PID) also
-     refuses reuse.
+     user, excluded by verified `(pid, start_time)` ancestor identity or on
+     limited-open denial by bound non-wall-clock session facts (Session 0
+     isolation for interactive callers or unauthenticated other sessions
+     confirmed across a post-open snapshot), or proven across a converged
+     process-set rescan to have both executable and bound live
+     working-directory object outside the checkout (with no cross-volume
+     directory mount) clear; any unreadable or unproven process (access denied
+     without an excluding session fact, unavailable token or start-time
+     identity, cross-logon session, empty, drifted, or unverified live
+     working-directory handle, denied handle-relative path traversal, or
+     network or directory-mounted volume working directory) is classified as
+     `Unknown` and refuses reuse. An empty, truncated, or self-missing
+     snapshot, an unconverged rescan, or an incomplete ancestor walk (for
+     example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:

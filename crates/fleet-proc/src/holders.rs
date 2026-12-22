@@ -149,29 +149,23 @@ pub async fn sweep(_path: &std::path::Path) -> crate::Result<()> {
 #[cfg(windows)]
 fn sweep_blocking(path: &Path) -> crate::Result<()> {
     let checkout_id = platform::checkout_file_id(path)?;
-    let excluded = platform::excluded_pids()?;
+    let excluded = platform::excluded_processes()?;
     let current_identity = platform::current_token_identity()?;
-    sweep_windows_with(|| platform::scan_holders(checkout_id, &excluded, &current_identity))
+    platform::sweep_converged(checkout_id, &excluded, &current_identity)
 }
 
 #[cfg(windows)]
-fn sweep_windows_with(
-    mut scan: impl FnMut() -> crate::Result<Vec<HolderProcess>>,
-) -> crate::Result<()> {
-    let mut holders = scan()?;
-    if !holders.is_empty() {
-        holders.sort_by(|a, b| {
-            a.pid
-                .cmp(&b.pid)
-                .then_with(|| a.reason.is_some().cmp(&b.reason.is_some()))
-                .then_with(|| a.image.is_none().cmp(&b.image.is_none()))
-                .then_with(|| a.image.cmp(&b.image))
-                .then_with(|| a.reason.cmp(&b.reason))
-        });
-        holders.dedup_by_key(|holder| holder.pid);
-        return Err(ProcError::HoldersDetected { holders });
-    }
-    Ok(())
+fn sort_and_dedup_holders(mut holders: Vec<HolderProcess>) -> Vec<HolderProcess> {
+    holders.sort_by(|a, b| {
+        a.pid
+            .cmp(&b.pid)
+            .then_with(|| a.reason.is_some().cmp(&b.reason.is_some()))
+            .then_with(|| a.image.is_none().cmp(&b.image.is_none()))
+            .then_with(|| a.image.cmp(&b.image))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    holders.dedup_by_key(|holder| holder.pid);
+    holders
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1014,8 +1008,8 @@ mod platform {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA,
-        ERROR_INVALID_PARAMETER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     #[cfg(test)]
     use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinWorldSid};
@@ -1025,14 +1019,16 @@ mod platform {
     };
     #[cfg(test)]
     use windows_sys::Win32::Storage::FileSystem::FILE_ID_128;
-    #[cfg(target_pointer_width = "64")]
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
         FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING, QueryDosDeviceW,
         SYNCHRONIZE,
+    };
+    #[cfg(target_pointer_width = "64")]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFinalPathNameByHandleW,
     };
     #[cfg(target_pointer_width = "64")]
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -1054,10 +1050,13 @@ mod platform {
 
     const SYSTEM_PID: u32 = 4;
     const ANCESTOR_WALK_DEPTH: usize = 64;
+    const MAX_SCAN_PASSES: usize = 5;
     const INITIAL_IMAGE_NAME_CAP: usize = 1024;
     const MAX_IMAGE_NAME_CAP: usize = 32_768;
     const INITIAL_DOS_DEVICE_CAP: usize = 1024;
     const MAX_DOS_DEVICE_CAP: usize = 32_768;
+    const INITIAL_VOLUME_MOUNT_CAP: usize = 512;
+    const MAX_VOLUME_MOUNT_CAP: usize = 32_768;
     const MAX_REPARSE_HOPS: usize = 16;
     #[cfg(target_pointer_width = "64")]
     const INITIAL_SPI_BUFFER_BYTES: usize = 512 * 1024;
@@ -1071,7 +1070,11 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     const VOLUME_NAME_DOS: u32 = 0x0;
     #[cfg(target_pointer_width = "64")]
+    const VOLUME_NAME_GUID: u32 = 0x1;
+    #[cfg(target_pointer_width = "64")]
     const VOLUME_NAME_NT: u32 = 0x2;
+    #[cfg(target_pointer_width = "64")]
+    const OBJECT_TYPE_INFORMATION_CLASS: u32 = 2;
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
@@ -1123,11 +1126,13 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     const PARAMS_FLAGS_OFFSET: usize = 0x08;
     #[cfg(target_pointer_width = "64")]
-    const PARAMS64_CURRENT_DIRECTORY_HANDLE_OFFSET: usize = 0x48;
+    const PARAMS64_CURRENT_DIRECTORY_OFFSET: usize = 0x38;
     #[cfg(target_pointer_width = "64")]
-    const PARAMS32_CURRENT_DIRECTORY_HANDLE_OFFSET: usize = 0x2C;
+    const PARAMS32_CURRENT_DIRECTORY_OFFSET: usize = 0x24;
     #[cfg(target_pointer_width = "64")]
     const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x01;
+    #[cfg(target_pointer_width = "64")]
+    const MAX_PEB_CWD_BYTES: usize = 65_534;
 
     #[repr(C)]
     struct NtUnicodeString {
@@ -1239,23 +1244,6 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(offset_of!(SystemProcessInformationHeader, session_id) == 0x64);
 
-    #[repr(C)]
-    struct SecurityLogonSessionDataPrefix {
-        size: u32,
-        logon_id: LUID,
-        user_name: NtUnicodeString,
-        logon_domain: NtUnicodeString,
-        authentication_package: NtUnicodeString,
-        logon_type: u32,
-        session: u32,
-        sid: PSID,
-        logon_time: i64,
-    }
-    #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(size_of::<SecurityLogonSessionDataPrefix>() == 88);
-    #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(offset_of!(SecurityLogonSessionDataPrefix, logon_time) == 80);
-
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtCreateFile(
@@ -1290,6 +1278,15 @@ mod platform {
         ) -> i32;
 
         #[cfg(target_pointer_width = "64")]
+        fn NtQueryObject(
+            handle: HANDLE,
+            object_information_class: u32,
+            object_information: *mut c_void,
+            object_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+
+        #[cfg(target_pointer_width = "64")]
         fn NtQuerySystemInformation(
             system_information_class: u32,
             system_information: *mut c_void,
@@ -1312,13 +1309,13 @@ mod platform {
         ) -> i32;
 
         fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
-    }
 
-    #[link(name = "secur32")]
-    unsafe extern "system" {
-        fn LsaGetLogonSessionData(logon_id: *const LUID, session_data: *mut *mut c_void) -> i32;
-
-        fn LsaFreeReturnBuffer(buffer: *mut c_void) -> i32;
+        fn GetVolumePathNamesForVolumeNameW(
+            volume_name: *const u16,
+            volume_path_names: *mut u16,
+            buffer_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "wtsapi32")]
@@ -1382,16 +1379,13 @@ mod platform {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct DeniedOpenFacts {
         current_session_id: Option<u32>,
-        current_logon_time: Option<u64>,
         target_session_id: Option<u32>,
-        target_create_time: Option<u64>,
         target_session_has_logged_on_user: Option<bool>,
     }
 
-    /// Returns `true` only when OS facts independently prove a process whose
-    /// limited-query open returned `ERROR_ACCESS_DENIED` cannot belong to the
-    /// caller's interactive logon session. Any unreadable (`None`) or
-    /// non-matching fact returns `false` so the process stays `Unknown`.
+    /// Returns `true` only when non-wall-clock session facts prove a process
+    /// whose limited-query open returned `ERROR_ACCESS_DENIED` cannot belong
+    /// to the caller's interactive logon session.
     fn is_excluded_denied_process(facts: DeniedOpenFacts) -> bool {
         let Some(cur_session) = facts.current_session_id else {
             return false;
@@ -1402,20 +1396,7 @@ mod platform {
         if cur_session != 0 && target_session == 0 {
             return true;
         }
-        if target_session != cur_session && facts.target_session_has_logged_on_user == Some(false) {
-            return true;
-        }
-        if cur_session != 0
-            && target_session == cur_session
-            && let (Some(logon_time), Some(create_time)) =
-                (facts.current_logon_time, facts.target_create_time)
-            && logon_time > 0
-            && create_time > 0
-            && create_time < logon_time
-        {
-            return true;
-        }
-        false
+        target_session != cur_session && facts.target_session_has_logged_on_user == Some(false)
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1423,7 +1404,9 @@ mod platform {
         file_id: FileId,
         local_disk_volume: bool,
         live_nt_path: Option<PathBuf>,
+        live_guid_path: Option<PathBuf>,
         live_dos_path: Option<PathBuf>,
+        peb_dos_path: PathBuf,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1437,13 +1420,6 @@ mod platform {
             Self {
                 low: luid.LowPart,
                 high: luid.HighPart,
-            }
-        }
-
-        fn to_luid(self) -> LUID {
-            LUID {
-                LowPart: self.low,
-                HighPart: self.high,
             }
         }
     }
@@ -1495,23 +1471,45 @@ mod platform {
         exe_state: Containment,
     }
 
-    pub(super) fn excluded_pids() -> Result<HashSet<u32>> {
-        excluded_pids_from(
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct ExcludedProcesses {
+        self_id: (u32, StartTime),
+        ancestors: HashSet<(u32, StartTime)>,
+    }
+
+    impl ExcludedProcesses {
+        const fn self_id(&self) -> (u32, StartTime) {
+            self.self_id
+        }
+
+        fn contains_identity(&self, pid: u32, start_time: StartTime) -> bool {
+            self.ancestors.contains(&(pid, start_time))
+        }
+    }
+
+    pub(super) fn excluded_processes() -> Result<ExcludedProcesses> {
+        excluded_processes_from(
             std::process::id(),
             identity::walk_parent_chain_current(ANCESTOR_WALK_DEPTH),
         )
     }
 
-    fn excluded_pids_from(
+    fn excluded_processes_from(
         self_pid: u32,
         walked: Option<(u64, ParentChain)>,
-    ) -> Result<HashSet<u32>> {
-        let Some((_, chain)) = walked else {
+    ) -> Result<ExcludedProcesses> {
+        let Some((self_start, chain)) = walked else {
             return Err(ProcError::Io {
                 context: "walking Windows ancestor chain",
                 source: io::Error::other("current process ancestor chain unavailable"),
             });
         };
+        if self_pid == 0 || self_start == 0 {
+            return Err(ProcError::Io {
+                context: "walking Windows ancestor chain",
+                source: io::Error::other("current process identity unavailable"),
+            });
+        }
         if !matches!(
             chain.stop,
             ParentChainStop::Root | ParentChainStop::ParentGone
@@ -1524,14 +1522,21 @@ mod platform {
                 )),
             });
         }
-        let mut excluded = HashSet::with_capacity(chain.chain.len() + 3);
-        excluded.insert(0);
-        excluded.insert(SYSTEM_PID);
-        excluded.insert(self_pid);
-        for (pid, _) in chain.chain {
-            excluded.insert(pid);
+        let mut ancestors = HashSet::with_capacity(chain.chain.len() + 1);
+        ancestors.insert((self_pid, self_start));
+        for (pid, start) in chain.chain {
+            if pid == 0 || start == 0 {
+                return Err(ProcError::Io {
+                    context: "walking Windows ancestor chain",
+                    source: io::Error::other("ancestor process identity unavailable"),
+                });
+            }
+            ancestors.insert((pid, start));
         }
-        Ok(excluded)
+        Ok(ExcludedProcesses {
+            self_id: (self_pid, self_start),
+            ancestors,
+        })
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1584,6 +1589,7 @@ mod platform {
 
         fn drive_type(&self, drive: u8) -> u32;
         fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>>;
+        fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>>;
         fn open_root(&self, root: &ValidatedVolumeRoot) -> std::result::Result<Self::Handle, u32>;
         fn is_local_disk_volume(&self, handle: &Self::Handle) -> bool;
         fn open_relative(
@@ -2006,6 +2012,67 @@ mod platform {
         file_id_from_file_id_info(&info)
     }
 
+    fn query_volume_mount_paths(volume_guid: &str) -> Option<Vec<PathBuf>> {
+        let mut wide_vol: Vec<u16> = volume_guid.encode_utf16().collect();
+        if wide_vol.is_empty() || wide_vol.contains(&0) {
+            return None;
+        }
+        wide_vol.push(0);
+        let mut cap = INITIAL_VOLUME_MOUNT_CAP;
+        while cap <= MAX_VOLUME_MOUNT_CAP {
+            let mut buf = vec![0u16; cap];
+            let cap_u32 = u32::try_from(buf.len()).ok()?;
+            let mut ret_len: u32 = 0;
+            // SAFETY: `wide_vol` is null-terminated UTF-16 and `buf` is writable for `cap_u32` units.
+            let ok = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    wide_vol.as_ptr(),
+                    buf.as_mut_ptr(),
+                    cap_u32,
+                    &raw mut ret_len,
+                )
+            };
+            if ok != 0 {
+                let len = usize::try_from(ret_len).ok()?.min(buf.len());
+                return Some(
+                    buf[..len]
+                        .split(|&u| u == 0)
+                        .take_while(|s| !s.is_empty())
+                        .map(|s| PathBuf::from(OsString::from_wide(s)))
+                        .collect(),
+                );
+            }
+            // SAFETY: Reads the thread-local Win32 error set by `GetVolumePathNamesForVolumeNameW`.
+            if unsafe { GetLastError() } != ERROR_MORE_DATA {
+                return None;
+            }
+            cap = cap.saturating_mul(2).max(usize::try_from(ret_len).ok()?);
+        }
+        None
+    }
+
+    fn extract_volume_guid_prefix(path: &Path) -> Option<String> {
+        const PREFIX: &str = r"\\?\Volume{";
+        let text = path.to_str()?;
+        let rest = text.get(PREFIX.len()..)?;
+        if !text[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        let (guid, after) = rest.split_once('}')?;
+        if guid.is_empty()
+            || !guid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            || (!after.is_empty() && !after.starts_with('\\'))
+        {
+            return None;
+        }
+        Some(format!(r"\\?\Volume{{{guid}}}\"))
+    }
+
+    fn is_plain_drive_root_mount(path: &Path) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        matches!(wide.as_slice(), [d, 0x3A, 0x5C] if u8::try_from(*d).is_ok_and(|b| b.is_ascii_alphabetic()))
+    }
+
     struct WinFsOps;
 
     impl WalkOps for WinFsOps {
@@ -2017,6 +2084,10 @@ mod platform {
 
         fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>> {
             query_dos_device_first(drive)
+        }
+
+        fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>> {
+            query_volume_mount_paths(volume_guid)
         }
 
         fn open_root(&self, root: &ValidatedVolumeRoot) -> std::result::Result<Self::Handle, u32> {
@@ -2384,24 +2455,74 @@ mod platform {
         if live.file_id == checkout_id {
             return Containment::Inside;
         }
-        let walk_path = if live.file_id.volume_serial == checkout_id.volume_serial {
+        if live.peb_dos_path.as_os_str().is_empty() {
+            return Containment::Unknown;
+        }
+        let matches_leaf = |walk: WalkContainment| {
+            matches!(
+                walk,
+                WalkContainment::Outside {
+                    leaf_id: Some(id),
+                    leaf_is_dir: true,
+                } if id == live.file_id
+            )
+        };
+        if live.file_id.volume_serial == checkout_id.volume_serial {
             let Some(nt_path) = live.live_nt_path.as_deref() else {
                 return Containment::Unknown;
             };
-            nt_path
-        } else {
-            let Some(dos_path) = live.live_dos_path.as_deref() else {
+            let nt_walk = walk_path_against_checkout_with(nt_path, checkout_id, ops);
+            if matches!(nt_walk, WalkContainment::Inside) {
+                return Containment::Inside;
+            }
+            if !matches_leaf(nt_walk) {
                 return Containment::Unknown;
+            }
+            let peb_walk = walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops);
+            if matches!(peb_walk, WalkContainment::Inside) {
+                return Containment::Inside;
+            }
+            return if matches_leaf(peb_walk) {
+                Containment::Outside
+            } else {
+                Containment::Unknown
             };
-            dos_path
+        }
+
+        // Different volume: never fall back to `live_nt_path`. Check positive
+        // `Inside` containment on DOS and PEB paths before gating `Outside` on
+        // MountMgr volume mount paths.
+        let dos_walk = live
+            .live_dos_path
+            .as_deref()
+            .map(|p| walk_path_against_checkout_with(p, checkout_id, ops));
+        if matches!(dos_walk, Some(WalkContainment::Inside)) {
+            return Containment::Inside;
+        }
+        let peb_walk = walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops);
+        if matches!(peb_walk, WalkContainment::Inside) {
+            return Containment::Inside;
+        }
+        let Some(dos_walk) = dos_walk else {
+            return Containment::Unknown;
         };
-        match walk_path_against_checkout_with(walk_path, checkout_id, ops) {
-            WalkContainment::Inside => Containment::Inside,
-            WalkContainment::Outside {
-                leaf_id: Some(leaf_id),
-                leaf_is_dir: true,
-            } if leaf_id == live.file_id => Containment::Outside,
-            WalkContainment::Outside { .. } | WalkContainment::Unknown => Containment::Unknown,
+        if !matches_leaf(dos_walk) || !matches_leaf(peb_walk) {
+            return Containment::Unknown;
+        }
+        let Some(vol_guid) = live
+            .live_guid_path
+            .as_deref()
+            .and_then(extract_volume_guid_prefix)
+        else {
+            return Containment::Unknown;
+        };
+        let Some(mounts) = ops.volume_mount_paths(&vol_guid) else {
+            return Containment::Unknown;
+        };
+        if !mounts.is_empty() && mounts.iter().all(|mp| is_plain_drive_root_mount(mp)) {
+            Containment::Outside
+        } else {
+            Containment::Unknown
         }
     }
 
@@ -2703,34 +2824,6 @@ mod platform {
         (ok != 0).then_some(session_id)
     }
 
-    fn current_logon_time(logon_id: LogonId) -> Option<u64> {
-        let luid = logon_id.to_luid();
-        let mut raw_data: *mut c_void = ptr::null_mut();
-        // SAFETY: `luid` is a valid `LUID` and `raw_data` receives an LSA-allocated buffer.
-        let status = unsafe { LsaGetLogonSessionData(&raw const luid, &raw mut raw_data) };
-        if status < 0 || raw_data.is_null() {
-            return None;
-        }
-        // SAFETY: `LsaGetLogonSessionData` returned `STATUS_SUCCESS` with a non-null buffer
-        // whose first 4 bytes are the `Size` field of `SECURITY_LOGON_SESSION_DATA`.
-        let size = unsafe { ptr::read_unaligned(raw_data.cast::<u32>()) };
-        let logon_time = if usize::try_from(size).ok()
-            >= Some(size_of::<SecurityLogonSessionDataPrefix>())
-        {
-            // SAFETY: `size` covers the full `SecurityLogonSessionDataPrefix`.
-            let prefix =
-                unsafe { ptr::read_unaligned(raw_data.cast::<SecurityLogonSessionDataPrefix>()) };
-            u64::try_from(prefix.logon_time).ok().filter(|&t| t > 0)
-        } else {
-            None
-        };
-        // SAFETY: `raw_data` was allocated by `LsaGetLogonSessionData`.
-        unsafe {
-            let _ = LsaFreeReturnBuffer(raw_data);
-        }
-        logon_time
-    }
-
     fn session_has_logged_on_user(session_id: u32) -> Option<bool> {
         let mut raw_buf: *mut u16 = ptr::null_mut();
         let mut bytes_returned: u32 = 0;
@@ -2815,19 +2908,34 @@ mod platform {
                 })?;
             break (buf, valid_len);
         };
+        parse_spi_snapshot(&buf, valid_len)
+    }
 
+    #[cfg(target_pointer_width = "64")]
+    fn parse_spi_snapshot(buf: &[u64], valid_len: usize) -> Result<Vec<SnapshotProcess>> {
+        let spi_err = |msg| ProcError::Io {
+            context: "querying Windows process snapshot",
+            source: io::Error::other(msg),
+        };
         let header_size = size_of::<SystemProcessInformationHeader>();
+        let byte_len = buf.len().saturating_mul(size_of::<u64>());
+        if valid_len < header_size || valid_len > byte_len {
+            return Err(spi_err("invalid process snapshot length"));
+        }
         let buf_start = buf.as_ptr() as usize;
         let Some(buf_end) = buf_start.checked_add(valid_len) else {
-            return Ok(Vec::new());
+            return Err(spi_err("process snapshot address overflow"));
         };
         let mut processes = Vec::new();
         let mut seen = HashSet::new();
         let mut offset = 0usize;
-        while offset
-            .checked_add(header_size)
-            .is_some_and(|end| end <= valid_len)
-        {
+        loop {
+            if offset
+                .checked_add(header_size)
+                .is_none_or(|end| end > valid_len)
+            {
+                return Err(spi_err("truncated Windows process snapshot"));
+            }
             // SAFETY: `offset + header_size <= valid_len <= buf.len() * 8`.
             let header = unsafe {
                 let ptr = buf.as_ptr().cast::<u8>().add(offset);
@@ -2873,16 +2981,15 @@ mod platform {
             if header.next_entry_offset == 0 {
                 break;
             }
-            let Ok(step) = usize::try_from(header.next_entry_offset) else {
-                break;
-            };
-            if step < header_size {
-                break;
-            }
-            let Some(next_offset) = offset.checked_add(step) else {
-                break;
-            };
-            offset = next_offset;
+            let next = usize::try_from(header.next_entry_offset)
+                .ok()
+                .filter(|&step| step >= header_size)
+                .and_then(|step| offset.checked_add(step))
+                .ok_or_else(|| spi_err("truncated Windows process snapshot"))?;
+            offset = next;
+        }
+        if processes.is_empty() {
+            return Err(spi_err("empty Windows process snapshot"));
         }
         Ok(processes)
     }
@@ -2931,9 +3038,6 @@ mod platform {
         if first_ok == 0 {
             // SAFETY: Reads the thread-local Win32 error set by `Process32FirstW`.
             let err = unsafe { GetLastError() };
-            if err == ERROR_NO_MORE_FILES {
-                return Ok(Vec::new());
-            }
             return Err(ProcError::Io {
                 context: "reading first Windows process snapshot entry",
                 source: io::Error::from_raw_os_error(err.cast_signed()),
@@ -3039,67 +3143,124 @@ mod platform {
     }
 
     #[cfg(target_pointer_width = "64")]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Wow64CwdHandleRead {
-        Handle(usize),
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct PebCurrentDir {
+        handle_val: usize,
+        dos_path: Vec<u16>,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Wow64CwdRead {
+        CurrentDir(PebCurrentDir),
         NotBootstrapped,
         Unverified,
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn resolve_wow64_cwd_handle(
-        wow64_read: Wow64CwdHandleRead,
-        read_peb64: impl FnOnce() -> Option<usize>,
-    ) -> Option<usize> {
+    fn resolve_wow64_cwd(
+        wow64_read: Wow64CwdRead,
+        read_peb64: impl FnOnce() -> Option<PebCurrentDir>,
+    ) -> Option<PebCurrentDir> {
         match wow64_read {
-            Wow64CwdHandleRead::Handle(handle) => Some(handle),
-            Wow64CwdHandleRead::NotBootstrapped => read_peb64(),
-            Wow64CwdHandleRead::Unverified => None,
+            Wow64CwdRead::CurrentDir(cur) => Some(cur),
+            Wow64CwdRead::NotBootstrapped => read_peb64(),
+            Wow64CwdRead::Unverified => None,
         }
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn read_wow64_peb_cwd_handle(handle: BorrowedHandle<'_>, peb32: usize) -> Wow64CwdHandleRead {
+    fn validate_peb_dos_path(units: &[u16]) -> bool {
+        !units.is_empty()
+            && !units.contains(&0)
+            && units
+                .iter()
+                .any(|&u| !u8::try_from(u).is_ok_and(|b| b.is_ascii_whitespace()))
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_remote_peb_dos_path(
+        handle: BorrowedHandle<'_>,
+        buf_addr: usize,
+        byte_len: u16,
+        max_len: u16,
+    ) -> Option<Vec<u16>> {
+        let len = usize::from(byte_len);
+        if len == 0
+            || !len.is_multiple_of(2)
+            || byte_len > max_len
+            || len > MAX_PEB_CWD_BYTES
+            || buf_addr == 0
+        {
+            return None;
+        }
+        let mut raw = vec![0u8; len];
+        if !read_remote_bytes(handle, buf_addr, &mut raw) {
+            return None;
+        }
+        let wide: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect();
+        validate_peb_dos_path(&wide).then_some(wide)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_wow64_peb_cwd(handle: BorrowedHandle<'_>, peb32: usize) -> Wow64CwdRead {
         let Some(params_addr) = peb32.checked_add(PEB32_PROCESS_PARAMETERS_OFFSET) else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
         let Some(raw_params_ptr) = read_remote_u32(handle, params_addr) else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
         let Ok(params_ptr) = usize::try_from(raw_params_ptr) else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
         if params_ptr == 0 {
-            return Wow64CwdHandleRead::NotBootstrapped;
+            return Wow64CwdRead::NotBootstrapped;
         }
         let Some(flags_addr) = params_ptr.checked_add(PARAMS_FLAGS_OFFSET) else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
         let Some(flags) = read_remote_u32(handle, flags_addr) else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
         if (flags & RTL_USER_PROC_PARAMS_NORMALIZED) == 0 {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         }
-        let Some(handle_addr) = params_ptr.checked_add(PARAMS32_CURRENT_DIRECTORY_HANDLE_OFFSET)
+        let Some(curdir_addr) = params_ptr.checked_add(PARAMS32_CURRENT_DIRECTORY_OFFSET) else {
+            return Wow64CwdRead::Unverified;
+        };
+        let mut raw = [0u8; 12];
+        if !read_remote_bytes(handle, curdir_addr, &mut raw) {
+            return Wow64CwdRead::Unverified;
+        }
+        let byte_len = u16::from_ne_bytes([raw[0], raw[1]]);
+        let max_len = u16::from_ne_bytes([raw[2], raw[3]]);
+        let Ok(buf_addr) = usize::try_from(u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]))
         else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
-        let Some(raw_handle) = read_remote_u32(handle, handle_addr) else {
-            return Wow64CwdHandleRead::Unverified;
-        };
+        let raw_handle = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
         let Ok(handle_val) = usize::try_from(raw_handle) else {
-            return Wow64CwdHandleRead::Unverified;
+            return Wow64CwdRead::Unverified;
         };
         if handle_val == 0 || raw_handle == u32::MAX {
-            Wow64CwdHandleRead::Unverified
-        } else {
-            Wow64CwdHandleRead::Handle(handle_val)
+            return Wow64CwdRead::Unverified;
         }
+        let Some(dos_path) = read_remote_peb_dos_path(handle, buf_addr, byte_len, max_len) else {
+            return Wow64CwdRead::Unverified;
+        };
+        Wow64CwdRead::CurrentDir(PebCurrentDir {
+            handle_val,
+            dos_path,
+        })
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn read_native64_peb_cwd_handle(handle: BorrowedHandle<'_>) -> Option<usize> {
+    fn read_native64_peb_cwd(handle: BorrowedHandle<'_>) -> Option<PebCurrentDir> {
         let mut pbi = MaybeUninit::<ProcessBasicInformation>::zeroed();
         let mut ret_len = 0u32;
         let pbi_len = u32::try_from(size_of::<ProcessBasicInformation>()).ok()?;
@@ -3133,9 +3294,130 @@ mod platform {
         if (flags & RTL_USER_PROC_PARAMS_NORMALIZED) == 0 {
             return None;
         }
-        let handle_addr = params_ptr.checked_add(PARAMS64_CURRENT_DIRECTORY_HANDLE_OFFSET)?;
-        let raw_handle = read_remote_usize(handle, handle_addr)?;
-        (raw_handle != 0 && raw_handle != usize::MAX).then_some(raw_handle)
+        let curdir_addr = params_ptr.checked_add(PARAMS64_CURRENT_DIRECTORY_OFFSET)?;
+        let mut raw = [0u8; 24];
+        if !read_remote_bytes(handle, curdir_addr, &mut raw) {
+            return None;
+        }
+        let byte_len = u16::from_ne_bytes([raw[0], raw[1]]);
+        let max_len = u16::from_ne_bytes([raw[2], raw[3]]);
+        let buf_addr = usize::from_ne_bytes(raw[8..16].try_into().ok()?);
+        let handle_val = usize::from_ne_bytes(raw[16..24].try_into().ok()?);
+        if handle_val == 0 || handle_val == usize::MAX {
+            return None;
+        }
+        let dos_path = read_remote_peb_dos_path(handle, buf_addr, byte_len, max_len)?;
+        Some(PebCurrentDir {
+            handle_val,
+            dos_path,
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_target_peb_cwd(handle: BorrowedHandle<'_>, wow64_peb: usize) -> Option<PebCurrentDir> {
+        if wow64_peb != 0 {
+            resolve_wow64_cwd(read_wow64_peb_cwd(handle, wow64_peb), || {
+                read_native64_peb_cwd(handle)
+            })
+        } else {
+            read_native64_peb_cwd(handle)
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn is_file_object_handle(handle: BorrowedHandle<'_>) -> bool {
+        const FILE_WIDE: [u16; 4] = [0x46, 0x69, 0x6C, 0x65];
+        let mut buf = [0u64; 128];
+        let byte_len = buf.len() * size_of::<u64>();
+        let Ok(buf_len) = u32::try_from(byte_len) else {
+            return false;
+        };
+        let mut ret_len = 0u32;
+        // SAFETY: `handle` is a valid kernel handle and `buf` is 8-byte aligned and writable.
+        let st = unsafe {
+            NtQueryObject(
+                handle.as_raw_handle().cast(),
+                OBJECT_TYPE_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast(),
+                buf_len,
+                &raw mut ret_len,
+            )
+        };
+        let Ok(valid) = usize::try_from(ret_len) else {
+            return false;
+        };
+        if st < 0 || valid < size_of::<NtUnicodeString>() || valid > byte_len {
+            return false;
+        }
+        // SAFETY: `NtQueryObject` initialized the leading `NtUnicodeString`.
+        let name = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<NtUnicodeString>()) };
+        let start = buf.as_ptr() as usize;
+        let ptr_addr = name.buffer as usize;
+        if usize::from(name.length) != 8
+            || name.buffer.is_null()
+            || ptr_addr < start
+            || start
+                .checked_add(valid)
+                .is_none_or(|end| ptr_addr.checked_add(8).is_none_or(|e| e > end))
+        {
+            return false;
+        }
+        // SAFETY: `name.buffer` points to 4 UTF-16 units inside `buf[..valid]`.
+        let wide = [0, 1, 2, 3].map(|i| unsafe { ptr::read_unaligned(name.buffer.add(i)) });
+        wide == FILE_WIDE
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn is_directory_handle(handle: BorrowedHandle<'_>) -> bool {
+        let mut info = MaybeUninit::<FILE_STANDARD_INFO>::zeroed();
+        let Ok(len) = u32::try_from(size_of::<FILE_STANDARD_INFO>()) else {
+            return false;
+        };
+        // SAFETY: `handle` is a valid file handle and `info` is writable for `len` bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle().cast(),
+                FileStandardInfo,
+                info.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        // SAFETY: Initialized when `ok != 0`.
+        ok != 0 && unsafe { info.assume_init() }.Directory
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    struct DupHandleCheck {
+        is_file_object: bool,
+        is_directory: bool,
+        live_obj: Option<LiveCwdObject>,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn bind_cwd_snapshot(
+        pre: Option<PebCurrentDir>,
+        dup_check: Option<DupHandleCheck>,
+        post: Option<PebCurrentDir>,
+        liveness_after: ProcessLiveness,
+        start_matches_after: bool,
+    ) -> CwdRead {
+        match liveness_after {
+            ProcessLiveness::Exited => return CwdRead::Exited,
+            ProcessLiveness::Unknown => return CwdRead::IdentityUnproven,
+            ProcessLiveness::Running if !start_matches_after => return CwdRead::IdentityUnproven,
+            ProcessLiveness::Running => {}
+        }
+        match (pre, post, dup_check) {
+            (Some(p1), Some(p2), Some(c))
+                if validate_peb_dos_path(&p1.dos_path)
+                    && p1 == p2
+                    && c.is_file_object
+                    && c.is_directory =>
+            {
+                c.live_obj.map_or(CwdRead::Unverified, CwdRead::Live)
+            }
+            _ => CwdRead::Unverified,
+        }
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -3174,7 +3456,7 @@ mod platform {
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn inspect_live_cwd_handle(dup: &OwnedHandle) -> Option<LiveCwdObject> {
+    fn inspect_live_cwd_handle(dup: &OwnedHandle, peb_dos_path: PathBuf) -> Option<LiveCwdObject> {
         if !WinFsOps.is_local_disk_volume(dup) {
             return Some(LiveCwdObject {
                 file_id: FileId {
@@ -3183,17 +3465,22 @@ mod platform {
                 },
                 local_disk_volume: false,
                 live_nt_path: None,
+                live_guid_path: None,
                 live_dos_path: None,
+                peb_dos_path,
             });
         }
         let file_id = WinFsOps.file_id(dup).ok()?;
         let live_nt_path = final_path_by_handle(dup.as_handle(), VOLUME_NAME_NT);
+        let live_guid_path = final_path_by_handle(dup.as_handle(), VOLUME_NAME_GUID);
         let live_dos_path = final_path_by_handle(dup.as_handle(), VOLUME_NAME_DOS);
         Some(LiveCwdObject {
             file_id,
             local_disk_volume: true,
             live_nt_path,
+            live_guid_path,
             live_dos_path,
+            peb_dos_path,
         })
     }
 
@@ -3256,28 +3543,19 @@ mod platform {
                 &raw mut ret_len,
             )
         };
-        let remote_cwd_handle =
-            if wow64_status < 0 || usize::try_from(ret_len).ok() != Some(size_of::<usize>()) {
-                None
-            } else if wow64_peb != 0 {
-                // Fall back to `PEB64` only while `PEB32` has not yet populated
-                // `ProcessParameters` during early WOW64 startup.
-                resolve_wow64_cwd_handle(
-                    read_wow64_peb_cwd_handle(handle.as_handle(), wow64_peb),
-                    || read_native64_peb_cwd_handle(handle.as_handle()),
-                )
-            } else {
-                read_native64_peb_cwd_handle(handle.as_handle())
-            };
-
-        let duplicated = remote_cwd_handle.and_then(|remote_val| {
+        let wow64_ok =
+            wow64_status >= 0 && usize::try_from(ret_len).ok() == Some(size_of::<usize>());
+        let pre = wow64_ok
+            .then(|| read_target_peb_cwd(handle.as_handle(), wow64_peb))
+            .flatten();
+        let dup_check = pre.as_ref().and_then(|cur| {
             let mut dup_raw: HANDLE = ptr::null_mut();
             // SAFETY: `handle` has `PROCESS_DUP_HANDLE`, `GetCurrentProcess` returns the
             // current process pseudo-handle, and `dup_raw` receives a fresh owned handle.
             let ok = unsafe {
                 DuplicateHandle(
                     handle.as_raw_handle().cast(),
-                    remote_val as HANDLE,
+                    cur.handle_val as HANDLE,
                     GetCurrentProcess(),
                     &raw mut dup_raw,
                     0,
@@ -3289,24 +3567,32 @@ mod platform {
                 return None;
             }
             // SAFETY: `DuplicateHandle` succeeded with a valid owned kernel handle.
-            Some(unsafe { OwnedHandle::from_raw_handle(dup_raw.cast()) })
+            let dup = unsafe { OwnedHandle::from_raw_handle(dup_raw.cast()) };
+            let is_file_object = is_file_object_handle(dup.as_handle());
+            let is_directory = is_file_object && is_directory_handle(dup.as_handle());
+            let live_obj = is_directory.then(|| {
+                let peb_path = PathBuf::from(OsString::from_wide(&cur.dos_path));
+                inspect_live_cwd_handle(&dup, peb_path)
+            })?;
+            Some(DupHandleCheck {
+                is_file_object,
+                is_directory,
+                live_obj,
+            })
         });
-
-        match handle_liveness(handle.as_handle(), has_sync) {
-            ProcessLiveness::Exited => return Ok(CwdRead::Exited),
-            ProcessLiveness::Unknown => return Ok(CwdRead::IdentityUnproven),
-            ProcessLiveness::Running => {}
-        }
-        if win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start) {
-            return Ok(CwdRead::IdentityUnproven);
-        }
-        let Some(dup) = duplicated else {
-            return Ok(CwdRead::Unverified);
-        };
-        Ok(match inspect_live_cwd_handle(&dup) {
-            Some(live) => CwdRead::Live(live),
-            None => CwdRead::Unverified,
-        })
+        let post = wow64_ok
+            .then(|| read_target_peb_cwd(handle.as_handle(), wow64_peb))
+            .flatten();
+        let liveness_after = handle_liveness(handle.as_handle(), has_sync);
+        let start_matches_after =
+            win_job::process_creation_time(handle.as_handle()).ok() == Some(expected_start);
+        Ok(bind_cwd_snapshot(
+            pre,
+            dup_check,
+            post,
+            liveness_after,
+            start_matches_after,
+        ))
     }
 
     #[cfg(not(target_pointer_width = "64"))]
@@ -3398,7 +3684,6 @@ mod platform {
         type Handle;
 
         fn current_session_id(&self) -> Option<u32>;
-        fn current_logon_time(&self, logon_id: LogonId) -> Option<u64>;
         fn session_has_logged_on_user(&self, session_id: u32) -> Option<bool>;
         fn snapshot(&self) -> Result<Vec<SnapshotProcess>>;
         fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>>;
@@ -3423,10 +3708,6 @@ mod platform {
 
         fn current_session_id(&self) -> Option<u32> {
             process_session_id(std::process::id())
-        }
-
-        fn current_logon_time(&self, logon_id: LogonId) -> Option<u64> {
-            current_logon_time(logon_id)
         }
 
         fn session_has_logged_on_user(&self, session_id: u32) -> Option<bool> {
@@ -3490,53 +3771,136 @@ mod platform {
         }
     }
 
-    fn scan_holders_with<O: ProcessScanOps>(
+    type SnapshotIdSet = HashSet<(u32, Option<u64>)>;
+
+    struct PassResult {
+        holders: Vec<HolderProcess>,
+        start_set: SnapshotIdSet,
+        post_set: Option<SnapshotIdSet>,
+    }
+
+    struct PendingDenied {
+        pid: u32,
+        create_time: u64,
+        session_id: u32,
+        image: Option<String>,
+        needs_session_recheck: bool,
+    }
+
+    fn snapshot_identity_set(snapshot: &[SnapshotProcess]) -> SnapshotIdSet {
+        snapshot.iter().map(|p| (p.pid, p.create_time)).collect()
+    }
+
+    fn validate_snapshot_with<O: ProcessScanOps>(
+        snapshot: &[SnapshotProcess],
+        self_id: (u32, StartTime),
+        ops: &O,
+    ) -> Result<()> {
+        let err = |msg| ProcError::Io {
+            context: "validating Windows process snapshot",
+            source: io::Error::other(msg),
+        };
+        let self_entry = snapshot
+            .iter()
+            .find(|p| p.pid == self_id.0)
+            .ok_or_else(|| err("Windows process snapshot missing current process"))?;
+        let verified = match self_entry.create_time {
+            Some(ct) => ct == self_id.1,
+            None => matches!(
+                ops.open_limited(self_id.0)?,
+                LimitedOpen::Opened(h)
+                    if ops.liveness(&h) == ProcessLiveness::Running
+                        && ops.creation_time(&h) == Some(self_id.1)
+            ),
+        };
+        verified
+            .then_some(())
+            .ok_or_else(|| err("Windows process snapshot current process mismatch"))
+    }
+
+    fn scan_pass_with<O: ProcessScanOps>(
         checkout_id: FileId,
-        excluded: &HashSet<u32>,
+        excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
         ops: &O,
-    ) -> Result<Vec<HolderProcess>> {
+    ) -> Result<PassResult> {
         let current_session_id = ops.current_session_id();
-        let current_logon_time = ops.current_logon_time(current_identity.logon_id);
         let mut session_user_cache: HashMap<u32, Option<bool>> = HashMap::new();
         let processes = ops.snapshot()?;
+        validate_snapshot_with(&processes, excluded.self_id(), ops)?;
+        let start_set = snapshot_identity_set(&processes);
         let mut holders = Vec::new();
+        let mut pending_denied = Vec::new();
+
         for proc_entry in processes {
             let pid = proc_entry.pid;
             let snapshot_image = proc_entry.image;
-            if excluded.contains(&pid) {
+            if pid == 0 {
+                if proc_entry.session_id != Some(0) {
+                    holders.push(HolderProcess {
+                        pid,
+                        image: snapshot_image,
+                        reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                    });
+                }
+                continue;
+            }
+            if pid == SYSTEM_PID && proc_entry.session_id == Some(0) {
+                continue;
+            }
+            if pid == excluded.self_id().0 {
                 continue;
             }
             let handle = match ops.open_limited(pid)? {
                 LimitedOpen::Opened(handle) => handle,
                 LimitedOpen::Exited => continue,
                 LimitedOpen::AccessDenied => {
-                    let target_session_has_logged_on_user =
-                        match (current_session_id, proc_entry.session_id) {
-                            (Some(cur_sess), Some(target_sess))
-                                if target_sess != 0 && target_sess != cur_sess =>
-                            {
-                                *session_user_cache
-                                    .entry(target_sess)
-                                    .or_insert_with(|| ops.session_has_logged_on_user(target_sess))
-                            }
-                            _ => None,
-                        };
+                    let Some(pre_ct) = proc_entry.create_time.filter(|&t| t > 0) else {
+                        holders.push(HolderProcess {
+                            pid,
+                            image: snapshot_image,
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        });
+                        continue;
+                    };
+                    let Some(pre_sess) = proc_entry.session_id else {
+                        holders.push(HolderProcess {
+                            pid,
+                            image: snapshot_image,
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        });
+                        continue;
+                    };
+                    let is_ancestor = excluded.contains_identity(pid, pre_ct);
+                    let other_non_zero =
+                        current_session_id.is_some_and(|cur| pre_sess != 0 && pre_sess != cur);
+                    let target_session_has_logged_on_user = if !is_ancestor && other_non_zero {
+                        *session_user_cache
+                            .entry(pre_sess)
+                            .or_insert_with(|| ops.session_has_logged_on_user(pre_sess))
+                    } else {
+                        None
+                    };
                     let facts = DeniedOpenFacts {
                         current_session_id,
-                        current_logon_time,
-                        target_session_id: proc_entry.session_id,
-                        target_create_time: proc_entry.create_time,
+                        target_session_id: Some(pre_sess),
                         target_session_has_logged_on_user,
                     };
-                    if is_excluded_denied_process(facts) {
-                        continue;
+                    if is_ancestor || is_excluded_denied_process(facts) {
+                        pending_denied.push(PendingDenied {
+                            pid,
+                            create_time: pre_ct,
+                            session_id: pre_sess,
+                            image: snapshot_image,
+                            needs_session_recheck: !is_ancestor && other_non_zero,
+                        });
+                    } else {
+                        holders.push(HolderProcess {
+                            pid,
+                            image: snapshot_image,
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        });
                     }
-                    holders.push(HolderProcess {
-                        pid,
-                        image: snapshot_image,
-                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
-                    });
                     continue;
                 }
             };
@@ -3562,6 +3926,9 @@ mod platform {
                 }
                 continue;
             };
+            if excluded.contains_identity(pid, start_time) {
+                continue;
+            }
             let proc_identity = match ops.token_identity(&handle)? {
                 TokenLookup::Identity(identity) => identity,
                 TokenLookup::Unavailable => {
@@ -3615,15 +3982,83 @@ mod platform {
                 HolderState::Clear => {}
             }
         }
-        Ok(holders)
+
+        let post_set = if holders.is_empty() && !pending_denied.is_empty() {
+            let post_snapshot = ops.snapshot()?;
+            validate_snapshot_with(&post_snapshot, excluded.self_id(), ops)?;
+            let post_ids = snapshot_identity_set(&post_snapshot);
+            let post_map: HashMap<u32, (Option<u64>, Option<u32>)> = post_snapshot
+                .iter()
+                .map(|p| (p.pid, (p.create_time, p.session_id)))
+                .collect();
+            for cand in pending_denied {
+                let bound = post_map.get(&cand.pid).copied()
+                    == Some((Some(cand.create_time), Some(cand.session_id)));
+                let session_ok = !cand.needs_session_recheck
+                    || ops.session_has_logged_on_user(cand.session_id) == Some(false);
+                if !bound || !session_ok {
+                    holders.push(HolderProcess {
+                        pid: cand.pid,
+                        image: cand.image,
+                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                    });
+                }
+            }
+            Some(post_ids)
+        } else {
+            None
+        };
+
+        Ok(PassResult {
+            holders,
+            start_set,
+            post_set,
+        })
     }
 
-    pub(super) fn scan_holders(
+    fn sweep_converged_with(mut run_pass: impl FnMut() -> Result<PassResult>) -> Result<()> {
+        let mut prev_set: Option<SnapshotIdSet> = None;
+        for pass in 1..=MAX_SCAN_PASSES {
+            let result = run_pass()?;
+            if !result.holders.is_empty() {
+                return Err(ProcError::HoldersDetected {
+                    holders: super::sort_and_dedup_holders(result.holders),
+                });
+            }
+            let start_matches_prev = prev_set.as_ref() == Some(&result.start_set);
+            let (post_stable, end_set) = match result.post_set {
+                Some(post) => (post == result.start_set, post),
+                None => (true, result.start_set),
+            };
+            if pass >= 2 && start_matches_prev && post_stable {
+                return Ok(());
+            }
+            prev_set = Some(end_set);
+        }
+        Err(ProcError::Io {
+            context: "scanning Windows process holders",
+            source: io::Error::other("Windows process set did not stabilize across rescans"),
+        })
+    }
+
+    pub(super) fn sweep_converged(
         checkout_id: FileId,
-        excluded: &HashSet<u32>,
+        excluded: &ExcludedProcesses,
+        current_identity: &TokenIdentity,
+    ) -> Result<()> {
+        sweep_converged_with(|| {
+            scan_pass_with(checkout_id, excluded, current_identity, &WinProcessOps)
+        })
+    }
+
+    #[cfg(test)]
+    fn scan_holders(
+        checkout_id: FileId,
+        excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
     ) -> Result<Vec<HolderProcess>> {
-        scan_holders_with(checkout_id, excluded, current_identity, &WinProcessOps)
+        scan_pass_with(checkout_id, excluded, current_identity, &WinProcessOps)
+            .map(|pass| pass.holders)
     }
 
     #[cfg(test)]
@@ -3856,6 +4291,10 @@ mod platform {
                 WinFsOps.query_dos_device(drive)
             }
 
+            fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>> {
+                WinFsOps.volume_mount_paths(volume_guid)
+            }
+
             fn open_root(
                 &self,
                 root: &ValidatedVolumeRoot,
@@ -3942,6 +4381,7 @@ mod platform {
         struct MockFsOps {
             drive_types: HashMap<u8, u32>,
             dos_devices: HashMap<u8, Vec<u16>>,
+            volume_mounts: HashMap<String, Option<Vec<PathBuf>>>,
             nodes: HashMap<String, MockNode>,
             root_opens: Cell<usize>,
             opened_roots: std::cell::RefCell<Vec<String>>,
@@ -3961,6 +4401,7 @@ mod platform {
                 Self {
                     drive_types,
                     dos_devices,
+                    volume_mounts: HashMap::new(),
                     nodes,
                     root_opens: Cell::new(0),
                     opened_roots: std::cell::RefCell::new(Vec::new()),
@@ -3999,6 +4440,13 @@ mod platform {
 
             fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>> {
                 self.dos_devices.get(&drive).cloned()
+            }
+
+            fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>> {
+                self.volume_mounts
+                    .get(&volume_guid.to_ascii_uppercase())
+                    .cloned()
+                    .flatten()
             }
 
             fn open_root(
@@ -4613,7 +5061,30 @@ mod platform {
                 },
                 local_disk_volume: true,
                 live_nt_path: nt_path.map(PathBuf::from),
+                live_guid_path: None,
                 live_dos_path: dos_path.map(PathBuf::from),
+                peb_dos_path: PathBuf::from(dos_path.or(nt_path).unwrap_or(r"C:\out")),
+            }
+        }
+
+        const MOCK_SELF_ID: (u32, StartTime) = (1, 10);
+
+        fn mock_excluded(extra_ancestors: &[(u32, StartTime)]) -> ExcludedProcesses {
+            let mut ancestors = HashSet::with_capacity(extra_ancestors.len() + 1);
+            ancestors.insert(MOCK_SELF_ID);
+            ancestors.extend(extra_ancestors.iter().copied());
+            ExcludedProcesses {
+                self_id: MOCK_SELF_ID,
+                ancestors,
+            }
+        }
+
+        fn mock_self_snapshot_entry() -> SnapshotProcess {
+            SnapshotProcess {
+                pid: MOCK_SELF_ID.0,
+                image: Some("fleetd.exe".to_owned()),
+                session_id: Some(2),
+                create_time: Some(MOCK_SELF_ID.1),
             }
         }
 
@@ -4644,8 +5115,11 @@ mod platform {
             entries: Vec<MockProcessEntry>,
             fs: MockFsOps,
             current_session_id: Option<u32>,
-            current_logon_time: Option<u64>,
             session_users: HashMap<u32, Option<bool>>,
+            session_user_queues:
+                std::cell::RefCell<HashMap<u32, std::collections::VecDeque<Option<bool>>>>,
+            snapshot_queue: std::cell::RefCell<std::collections::VecDeque<Vec<SnapshotProcess>>>,
+            include_self: bool,
             liveness_calls: std::cell::RefCell<HashMap<u32, usize>>,
         }
 
@@ -4655,8 +5129,10 @@ mod platform {
                     entries,
                     fs,
                     current_session_id: Some(2),
-                    current_logon_time: Some(1_000),
                     session_users: HashMap::new(),
+                    session_user_queues: std::cell::RefCell::new(HashMap::new()),
+                    snapshot_queue: std::cell::RefCell::new(std::collections::VecDeque::new()),
+                    include_self: true,
                     liveness_calls: std::cell::RefCell::new(HashMap::new()),
                 }
             }
@@ -4673,6 +5149,15 @@ mod platform {
             current_token_identity().expect("current token identity")
         }
 
+        fn sweep_mock(
+            wt_id: FileId,
+            excluded: &ExcludedProcesses,
+            current: &TokenIdentity,
+            ops: &MockProcessOps,
+        ) -> Result<()> {
+            sweep_converged_with(|| scan_pass_with(wt_id, excluded, current, ops))
+        }
+
         impl ProcessScanOps for MockProcessOps {
             type Handle = u32;
 
@@ -4680,25 +5165,30 @@ mod platform {
                 self.current_session_id
             }
 
-            fn current_logon_time(&self, _logon_id: LogonId) -> Option<u64> {
-                self.current_logon_time
-            }
-
             fn session_has_logged_on_user(&self, session_id: u32) -> Option<bool> {
+                if let Some(q) = self.session_user_queues.borrow_mut().get_mut(&session_id)
+                    && let Some(next) = q.pop_front()
+                {
+                    return next;
+                }
                 self.session_users.get(&session_id).copied().flatten()
             }
 
             fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
-                Ok(self
-                    .entries
-                    .iter()
-                    .map(|e| SnapshotProcess {
-                        pid: e.pid,
-                        image: e.snapshot_image.clone(),
-                        session_id: e.session_id,
-                        create_time: e.snapshot_create_time,
-                    })
-                    .collect())
+                if let Some(next) = self.snapshot_queue.borrow_mut().pop_front() {
+                    return Ok(next);
+                }
+                let mut out = Vec::with_capacity(self.entries.len() + 1);
+                if self.include_self {
+                    out.push(mock_self_snapshot_entry());
+                }
+                out.extend(self.entries.iter().map(|e| SnapshotProcess {
+                    pid: e.pid,
+                    image: e.snapshot_image.clone(),
+                    session_id: e.session_id,
+                    create_time: e.snapshot_create_time,
+                }));
+                Ok(out)
             }
 
             fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>> {
@@ -4791,7 +5281,7 @@ mod platform {
         fn unknown_access_denied_on_process_open_refuses_reuse_with_static_reason() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut denied = MockProcessEntry::base(6001, "protected.exe");
             denied.open = MockOpenBehavior::AccessDenied;
@@ -4799,10 +5289,8 @@ mod platform {
             exited.open = MockOpenBehavior::Exited;
             let ops = MockProcessOps::with_fs(vec![denied, exited], fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("ERROR_ACCESS_DENIED on process open must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("ERROR_ACCESS_DENIED on process open must refuse reuse");
             assert!(err.to_string().contains(REASON_PROCESS_ACCESS_DENIED));
             match err {
                 ProcError::HoldersDetected { holders } => {
@@ -4823,7 +5311,7 @@ mod platform {
         fn unknown_token_identity_unavailable_refuses_reuse_with_static_reason() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut no_token = MockProcessEntry::base(6101, "service.exe");
             no_token.token = MockTokenBehavior::Unavailable;
@@ -4833,10 +5321,8 @@ mod platform {
             other_user.token = MockTokenBehavior::DifferentUser;
             let ops = MockProcessOps::with_fs(vec![no_token, cwd_no_token, other_user], fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("unavailable token identity must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("unavailable token identity must refuse reuse");
             assert!(err.to_string().contains(REASON_TOKEN_IDENTITY_UNAVAILABLE));
             match err {
                 ProcError::HoldersDetected { holders } => {
@@ -4864,7 +5350,7 @@ mod platform {
         fn unknown_unreadable_cwd_including_protected_and_ui_access_refuses_with_static_reason() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             // Previously-cleared non-elevated/protected/UIAccess helper with exe outside and
             // CWD AccessDenied must now refuse reuse as Unknown with static reason.
@@ -4896,10 +5382,8 @@ mod platform {
                 fs,
             );
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("unreadable CWD must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("unreadable CWD must refuse reuse");
             let rendered = err.to_string();
             assert!(rendered.contains(REASON_CWD_ACCESS_DENIED));
             assert!(rendered.contains(REASON_CWD_UNREADABLE));
@@ -4994,7 +5478,7 @@ mod platform {
         fn unknown_unproven_pid_start_time_and_recycled_launcher_pid_refuse_reuse() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut no_start = MockProcessEntry::base(6301, "nostart.exe");
             no_start.creation_time = None;
@@ -5009,10 +5493,8 @@ mod platform {
                 fs,
             );
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("unproven PID start time or liveness must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("unproven PID start time or liveness must refuse reuse");
             assert!(
                 err.to_string()
                     .contains(REASON_PROCESS_IDENTITY_UNAVAILABLE)
@@ -5049,7 +5531,7 @@ mod platform {
             }
 
             // Recycled launcher PID produces `ParentChainStop::Incomplete` and refuses reuse.
-            let incomplete_err = excluded_pids_from(
+            let incomplete_err = excluded_processes_from(
                 std::process::id(),
                 Some((
                     100,
@@ -5074,7 +5556,7 @@ mod platform {
             fs.add_node("C:\\PF\\LOCKED\\SUB\\APP.EXE", MockNode::file(23));
 
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut denied_exe = MockProcessEntry::base(6401, "app.exe");
             denied_exe.image_path = Some(PathBuf::from(r"C:\pf\locked\sub\app.exe"));
@@ -5087,10 +5569,8 @@ mod platform {
             ));
             let ops = MockProcessOps::with_fs(vec![denied_exe, denied_cwd], fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("denied intermediate handle open must refuse reuse without fallback");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("denied intermediate handle open must refuse reuse without fallback");
             assert_eq!(
                 ops.fs.multi_component_opens.get(),
                 0,
@@ -5174,11 +5654,29 @@ mod platform {
                 ),
             );
 
-            let current = mock_current_identity();
-            let excluded = HashSet::new();
-
+            // Populate a working mounted-volume target `HarddiskVolume9\dir` matching
+            // `other_vol` so any native-path fallback would erroneously classify Outside.
+            let vol9_guid = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
             let other_vol: u64 = 0x9999_0000_0000_0001;
-            let remote_nt = r"\\?\GLOBALROOT\Device\HarddiskVolume9\dir";
+            fs.volume_mounts.insert(
+                vol9_guid.to_ascii_uppercase(),
+                Some(vec![PathBuf::from(r"D:\")]),
+            );
+            let mut hv9_root = MockNode::dir(50);
+            hv9_root.id.volume_serial = other_vol;
+            fs.add_node("HV:9", hv9_root);
+            for id_byte in 51..=57 {
+                let mut dir = MockNode::dir(id_byte);
+                dir.id.volume_serial = other_vol;
+                fs.add_node(&format!("HV:9\\DIR{id_byte}"), dir);
+            }
+
+            let current = mock_current_identity();
+            let excluded = mock_excluded(&[]);
+
+            let nt_for = |id: u8| format!(r"\\?\GLOBALROOT\Device\HarddiskVolume9\dir{id}");
+            let mut no_dos_with_guid = mock_live_cwd(52, other_vol, Some(&nt_for(52)), None);
+            no_dos_with_guid.live_guid_path = Some(PathBuf::from(format!("{vol9_guid}dir52")));
             let cases = [
                 (
                     6501,
@@ -5189,7 +5687,9 @@ mod platform {
                         },
                         local_disk_volume: false,
                         live_nt_path: None,
+                        live_guid_path: None,
                         live_dos_path: None,
+                        peb_dos_path: PathBuf::from(r"\\server\share"),
                     },
                 ),
                 (
@@ -5197,30 +5697,30 @@ mod platform {
                     mock_live_cwd(
                         51,
                         other_vol,
-                        Some(remote_nt),
-                        Some(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\dir"),
+                        Some(&nt_for(51)),
+                        Some(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\dir51"),
                     ),
                 ),
-                (6503, mock_live_cwd(52, other_vol, Some(remote_nt), None)),
+                (6503, no_dos_with_guid),
                 (
                     6504,
-                    mock_live_cwd(53, other_vol, Some(remote_nt), Some(r"Z:\mapped\dir")),
+                    mock_live_cwd(53, other_vol, Some(&nt_for(53)), Some(r"Z:\mapped\dir")),
                 ),
                 (
                     6505,
-                    mock_live_cwd(54, other_vol, Some(remote_nt), Some(r"R:\redirector\dir")),
+                    mock_live_cwd(54, other_vol, Some(&nt_for(54)), Some(r"R:\redirector\dir")),
                 ),
                 (
                     6506,
-                    mock_live_cwd(55, other_vol, Some(remote_nt), Some(r"C:\mnt\vol")),
+                    mock_live_cwd(55, other_vol, Some(&nt_for(55)), Some(r"C:\mnt\vol")),
                 ),
                 (
                     6507,
-                    mock_live_cwd(56, other_vol, Some(remote_nt), Some(r"C:\mnt\vol\subdir")),
+                    mock_live_cwd(56, other_vol, Some(&nt_for(56)), Some(r"C:\mnt\vol\subdir")),
                 ),
                 (
                     6508,
-                    mock_live_cwd(57, other_vol, Some(remote_nt), Some(r"C:\mnt\net\subdir")),
+                    mock_live_cwd(57, other_vol, Some(&nt_for(57)), Some(r"C:\mnt\net\subdir")),
                 ),
             ];
             let entries: Vec<MockProcessEntry> = cases
@@ -5233,10 +5733,8 @@ mod platform {
                 .collect();
             let ops = MockProcessOps::with_fs(entries, fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("network and directory-mounted volume CWDs must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("network and directory-mounted volume CWDs must refuse reuse");
             assert!(err.to_string().contains(REASON_CWD_UNVERIFIED));
             let expected: Vec<HolderProcess> = cases
                 .iter()
@@ -5253,7 +5751,6 @@ mod platform {
             pid: u32,
             name: &str,
             cur_sess: Option<u32>,
-            cur_logon: Option<u64>,
             tgt_sess: Option<u32>,
             tgt_ctime: Option<u64>,
             sess_user: Option<bool>,
@@ -5266,13 +5763,10 @@ mod platform {
             entry.snapshot_create_time = tgt_ctime;
             let mut ops = MockProcessOps::with_fs(vec![entry], fs);
             ops.current_session_id = cur_sess;
-            ops.current_logon_time = cur_logon;
             if let Some(ts) = tgt_sess {
                 ops.session_users.insert(ts, sess_user);
             }
-            super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &HashSet::new(), &current, &ops)
-            })
+            sweep_mock(wt_id, &mock_excluded(&[]), &current, &ops)
         }
 
         fn assert_access_denied_refusal(res: Result<()>, pid: u32, name: &str) {
@@ -5291,41 +5785,15 @@ mod platform {
 
         #[test]
         fn denied_open_session_zero_isolation_excludes_only_for_interactive_caller() {
-            // Accepted: interactive caller (session 2) excludes denied Session 0 target.
-            run_denied_open_case(
-                6601,
-                "service.exe",
-                Some(2),
-                Some(1_000),
-                Some(0),
-                Some(2_000),
-                None,
-            )
-            .expect("Session 0 target must clear for interactive caller");
-            // Non-accepted: Session 0 caller or same-session target stays Unknown.
+            run_denied_open_case(6601, "service.exe", Some(2), Some(0), Some(2_000), None)
+                .expect("Session 0 target must clear for interactive caller");
             assert_access_denied_refusal(
-                run_denied_open_case(
-                    6602,
-                    "service.exe",
-                    Some(0),
-                    Some(1_000),
-                    Some(0),
-                    Some(2_000),
-                    None,
-                ),
+                run_denied_open_case(6602, "service.exe", Some(0), Some(0), Some(2_000), None),
                 6602,
                 "service.exe",
             );
             assert_access_denied_refusal(
-                run_denied_open_case(
-                    6603,
-                    "same.exe",
-                    Some(2),
-                    Some(1_000),
-                    Some(2),
-                    Some(2_000),
-                    None,
-                ),
+                run_denied_open_case(6603, "same.exe", Some(2), Some(2), Some(1), None),
                 6603,
                 "same.exe",
             );
@@ -5333,158 +5801,405 @@ mod platform {
 
         #[test]
         fn denied_open_unauthenticated_other_session_excludes_only_when_empty() {
-            // Accepted: other session with empty WTSUserName clears.
-            run_denied_open_case(
-                6701,
-                "dwm.exe",
-                Some(2),
-                Some(1_000),
-                Some(1),
-                Some(2_000),
-                Some(false),
-            )
-            .expect("unauthenticated other session must clear");
-            // Non-accepted: other session with a logged-on user stays Unknown.
+            run_denied_open_case(6701, "dwm.exe", Some(2), Some(1), Some(2_000), Some(false))
+                .expect("unauthenticated other session must clear");
             assert_access_denied_refusal(
-                run_denied_open_case(
-                    6702,
-                    "other.exe",
-                    Some(2),
-                    Some(1_000),
-                    Some(1),
-                    Some(2_000),
-                    Some(true),
-                ),
+                run_denied_open_case(6702, "other.exe", Some(2), Some(1), Some(2_000), Some(true)),
                 6702,
                 "other.exe",
             );
-            // Non-accepted: same session never clears via the other-session empty-user check.
             assert!(!is_excluded_denied_process(DeniedOpenFacts {
                 current_session_id: Some(2),
-                current_logon_time: Some(1_000),
                 target_session_id: Some(2),
-                target_create_time: Some(2_000),
                 target_session_has_logged_on_user: Some(false),
             }));
         }
 
         #[test]
-        fn denied_open_pre_logon_bootstrap_excludes_only_before_caller_logon_time() {
-            // Accepted: same interactive session with create_time strictly before logon_time clears.
-            run_denied_open_case(
-                6801,
-                "bootstrap.exe",
-                Some(2),
-                Some(1_000),
-                Some(2),
-                Some(999),
-                None,
-            )
-            .expect("pre-logon bootstrap process must clear");
-            // Non-accepted: create_time == logon_time, > logon_time, 0, or Session 0 caller stay Unknown.
-            for (pid, name, cur_sess, ctime) in [
-                (6802, "at_logon.exe", 2, 1_000),
-                (6803, "after_logon.exe", 2, 1_001),
-                (6804, "zero_time.exe", 2, 0),
-                (6805, "s0_caller.exe", 0, 500),
-            ] {
-                assert_access_denied_refusal(
-                    run_denied_open_case(
-                        pid,
-                        name,
-                        Some(cur_sess),
-                        Some(1_000),
-                        Some(cur_sess),
-                        Some(ctime),
-                        None,
-                    ),
-                    pid,
-                    name,
-                );
-            }
-        }
-
-        #[test]
         fn denied_open_unreadable_os_facts_stay_unknown() {
-            // Even with system process names, unreadable OS facts must stay Unknown.
-            for (pid, name, cur_sess, cur_logon, tgt_sess, tgt_ctime, sess_user) in [
-                (
-                    6901,
-                    "csrss.exe",
-                    None,
-                    Some(1_000),
-                    Some(0),
-                    Some(500),
-                    Some(false),
-                ),
-                (
-                    6902,
-                    "lsass.exe",
-                    Some(2),
-                    Some(1_000),
-                    None,
-                    Some(500),
-                    Some(false),
-                ),
-                (
-                    6903,
-                    "winlogon.exe",
-                    Some(2),
-                    None,
-                    Some(2),
-                    Some(500),
-                    None,
-                ),
-                (6904, "dwm.exe", Some(2), Some(1_000), Some(2), None, None),
-                (
-                    6905,
-                    "services.exe",
-                    Some(2),
-                    Some(1_000),
-                    Some(1),
-                    Some(500),
-                    None,
-                ),
+            for (pid, name, cur_sess, tgt_sess, tgt_ctime, sess_user) in [
+                (6901, "csrss.exe", None, Some(0), Some(500), Some(false)),
+                (6902, "lsass.exe", Some(2), None, Some(500), Some(false)),
+                (6903, "winlogon.exe", Some(2), Some(0), None, None),
+                (6904, "dwm.exe", Some(2), Some(0), Some(0), None),
+                (6905, "services.exe", Some(2), Some(1), Some(500), None),
             ] {
                 assert_access_denied_refusal(
-                    run_denied_open_case(
-                        pid, name, cur_sess, cur_logon, tgt_sess, tgt_ctime, sess_user,
-                    ),
+                    run_denied_open_case(pid, name, cur_sess, tgt_sess, tgt_ctime, sess_user),
                     pid,
                     name,
                 );
             }
         }
 
+        fn mock_snap(pid: u32, name: &str, sess: u32, ct: u64) -> SnapshotProcess {
+            SnapshotProcess {
+                pid,
+                image: Some(name.to_owned()),
+                session_id: Some(sess),
+                create_time: Some(ct),
+            }
+        }
+
+        fn mock_denied_entry(pid: u32, name: &str, sess: u32, ct: u64) -> MockProcessEntry {
+            let mut e = MockProcessEntry::base(pid, name);
+            e.open = MockOpenBehavior::AccessDenied;
+            e.session_id = Some(sess);
+            e.snapshot_create_time = Some(ct);
+            e
+        }
+
         #[test]
-        fn live_idle_checkout_not_blocked_by_protected_system_processes() {
+        fn denied_open_pid_reuse_detected_by_post_snapshot_binding() {
+            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            for (pid, post) in [
+                (
+                    7001,
+                    vec![
+                        mock_self_snapshot_entry(),
+                        mock_snap(7001, "svc.exe", 2, 200),
+                    ],
+                ),
+                (7002, vec![mock_self_snapshot_entry()]),
+            ] {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                let ops =
+                    MockProcessOps::with_fs(vec![mock_denied_entry(pid, "svc.exe", 0, 100)], fs);
+                ops.snapshot_queue.borrow_mut().extend([
+                    vec![
+                        mock_self_snapshot_entry(),
+                        mock_snap(pid, "svc.exe", 0, 100),
+                    ],
+                    post,
+                ]);
+                assert_access_denied_refusal(sweep_mock(wt_id, &excl, &cur, &ops), pid, "svc.exe");
+            }
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let ops =
+                MockProcessOps::with_fs(vec![mock_denied_entry(7003, "lock.exe", 1, 100)], fs);
+            ops.session_user_queues
+                .borrow_mut()
+                .insert(1, [Some(false), Some(true)].into_iter().collect());
+            assert_access_denied_refusal(sweep_mock(wt_id, &excl, &cur, &ops), 7003, "lock.exe");
+            run_denied_open_case(7004, "svc.exe", Some(2), Some(0), Some(100), None)
+                .expect("stable bound Session 0 PID must clear");
+        }
+
+        #[test]
+        fn live_session_zero_system_processes_excluded_and_multi_session_mock() {
             let checkout = tempfile::tempdir().expect("idle checkout tempdir");
             let checkout_id = checkout_file_id(checkout.path()).expect("checkout id");
-            let excluded = excluded_pids().expect("excluded pids");
+            let excluded = excluded_processes().expect("excluded processes");
             let current = current_token_identity().expect("current token identity");
-
             let snapshot = snapshot_processes().expect("live process snapshot");
-            assert!(
-                snapshot.iter().any(|p| p
-                    .image
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("csrss.exe"))),
-                "live Windows snapshot must include csrss.exe"
-            );
-
-            let holders =
-                scan_holders(checkout_id, &excluded, &current).expect("idle checkout scan");
-            for entry in &holders {
-                assert_ne!(
-                    entry.reason,
-                    Some(REASON_PROCESS_ACCESS_DENIED),
-                    "protected system process must not block idle checkout: {entry:?}"
-                );
-                assert!(
-                    entry.reason.is_some(),
-                    "idle temp checkout must have no confirmed holder: {entry:?}"
-                );
+            if process_session_id(std::process::id()).is_some_and(|s| s != 0) {
+                let s0: HashSet<u32> = snapshot
+                    .iter()
+                    .filter(|p| p.session_id == Some(0))
+                    .map(|p| p.pid)
+                    .collect();
+                assert!(!s0.is_empty());
+                let holders = scan_holders(checkout_id, &excluded, &current).expect("scan");
+                assert!(holders.iter().all(|h| !s0.contains(&h.pid)), "{holders:?}");
             }
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let mut ops = MockProcessOps::with_fs(
+                vec![
+                    mock_denied_entry(7010, "s0.exe", 0, 100),
+                    mock_denied_entry(7011, "s1.exe", 1, 100),
+                    mock_denied_entry(7013, "s3.exe", 3, 100),
+                ],
+                fs,
+            );
+            ops.session_users
+                .extend([(1, Some(false)), (3, Some(true))]);
+            assert_access_denied_refusal(
+                sweep_mock(wt_id, &mock_excluded(&[]), &current, &ops),
+                7013,
+                "s3.exe",
+            );
+        }
+
+        #[test]
+        fn empty_truncated_or_self_missing_snapshot_refuses() {
+            let (_, wt_id) = mock_fs_with_checkout();
+            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            for snap in [
+                vec![],
+                vec![mock_snap(99, "x.exe", 2, 50)],
+                vec![mock_snap(MOCK_SELF_ID.0, "x.exe", 2, MOCK_SELF_ID.1 + 1)],
+            ] {
+                let ops = MockProcessOps::with_fs(Vec::new(), MockFsOps::new());
+                ops.snapshot_queue.borrow_mut().push_back(snap);
+                assert!(matches!(
+                    sweep_mock(wt_id, &excl, &cur, &ops),
+                    Err(ProcError::Io { .. })
+                ));
+            }
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert!(parse_spi_snapshot(&[0u64; 4], 16).is_err());
+                let mut buf = [0u64; 16];
+                buf[0] = 0xFFFF_u64;
+                assert!(
+                    parse_spi_snapshot(&buf, size_of::<SystemProcessInformationHeader>()).is_err()
+                );
+                buf[0] = 8u64;
+                assert!(parse_spi_snapshot(&buf, 128).is_err());
+            }
+        }
+
+        #[test]
+        fn ancestor_exclusion_requires_matching_start_time() {
+            let (cur, excl) = (
+                mock_current_identity(),
+                mock_excluded(&[(7101, 50), (7102, 60)]),
+            );
+            let run_exe = |start| {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                let mut e = MockProcessEntry::base(7101, "p.exe");
+                e.creation_time = Some(start);
+                e.snapshot_create_time = Some(start);
+                e.image_path = Some(PathBuf::from(r"C:\wt\p.exe"));
+                sweep_mock(wt_id, &excl, &cur, &MockProcessOps::with_fs(vec![e], fs))
+            };
+            run_exe(50).expect("matching ancestor clears");
+            assert!(matches!(
+                run_exe(51),
+                Err(ProcError::HoldersDetected { holders })
+                    if holders.len() == 1 && holders[0].pid == 7101 && holders[0].reason.is_none()
+            ));
+            let run_denied = |ct| {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                sweep_mock(
+                    wt_id,
+                    &excl,
+                    &cur,
+                    &MockProcessOps::with_fs(vec![mock_denied_entry(7102, "anc.exe", 2, ct)], fs),
+                )
+            };
+            run_denied(60).expect("bound denied ancestor clears");
+            assert_access_denied_refusal(run_denied(61), 7102, "anc.exe");
+        }
+
+        #[test]
+        fn rescan_converges_on_stable_process_set_and_refuses_churn() {
+            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let mut h = MockProcessEntry::base(7201, "late.exe");
+            h.image_path = Some(PathBuf::from(r"C:\wt\late.exe"));
+            let ops = MockProcessOps::with_fs(vec![h], fs);
+            ops.snapshot_queue.borrow_mut().extend([
+                vec![mock_self_snapshot_entry()],
+                vec![
+                    mock_self_snapshot_entry(),
+                    mock_snap(7201, "late.exe", 2, 200),
+                ],
+            ]);
+            assert!(matches!(
+                sweep_mock(wt_id, &excl, &cur, &ops),
+                Err(ProcError::HoldersDetected { .. })
+            ));
+
+            // Pass 2 post_snapshot observes a new process -> requires pass 3 stability.
+            let (fs2, wt_id2) = mock_fs_with_checkout();
+            let ops2 = MockProcessOps::with_fs(
+                vec![
+                    mock_denied_entry(7202, "s0.exe", 0, 100),
+                    MockProcessEntry::base(7203, "out.exe"),
+                ],
+                fs2,
+            );
+            let s_base = vec![
+                mock_self_snapshot_entry(),
+                mock_snap(7202, "s0.exe", 0, 100),
+            ];
+            let s_out = vec![
+                mock_self_snapshot_entry(),
+                mock_snap(7202, "s0.exe", 0, 100),
+                mock_snap(7203, "out.exe", 2, 2000),
+            ];
+            ops2.snapshot_queue.borrow_mut().extend([
+                s_base.clone(),
+                s_base.clone(),
+                s_base,
+                s_out.clone(),
+                s_out.clone(),
+                s_out,
+            ]);
+            sweep_mock(wt_id2, &excl, &cur, &ops2).expect("converges on pass 3");
+            assert!(ops2.snapshot_queue.borrow().is_empty());
+
+            // Continuous churn across MAX_SCAN_PASSES refuses with ProcError::Io.
+            let (fs3, wt_id3) = mock_fs_with_checkout();
+            let n = u32::try_from(MAX_SCAN_PASSES).unwrap_or(5);
+            let entries = (0..n)
+                .map(|i| {
+                    let mut e = MockProcessEntry::base(7300 + i, "c.exe");
+                    e.open = MockOpenBehavior::Exited;
+                    e
+                })
+                .collect();
+            let ops3 = MockProcessOps::with_fs(entries, fs3);
+            ops3.snapshot_queue.borrow_mut().extend((0..n).map(|i| {
+                vec![
+                    mock_self_snapshot_entry(),
+                    mock_snap(7300 + i, "c.exe", 2, u64::from(i + 1)),
+                ]
+            }));
+            assert!(matches!(
+                sweep_mock(wt_id3, &excl, &cur, &ops3),
+                Err(ProcError::Io { .. })
+            ));
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn peb_cwd_empty_drifted_and_non_dir_handle_binding_fail_closed() {
+            let valid = PebCurrentDir {
+                handle_val: 0x44,
+                dos_path: wide(r"C:\out"),
+            };
+            let live_ok = mock_live_cwd(
+                11,
+                0x1122_3344_5566_7788,
+                Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\out"),
+                Some(r"\\?\C:\out"),
+            );
+            let dup = |file, dir| {
+                Some(DupHandleCheck {
+                    is_file_object: file,
+                    is_directory: dir,
+                    live_obj: Some(live_ok.clone()),
+                })
+            };
+            assert!(
+                !validate_peb_dos_path(&[])
+                    && !validate_peb_dos_path(&wide("  "))
+                    && !validate_peb_dos_path(&[0x43, 0])
+            );
+            let empty = PebCurrentDir {
+                dos_path: vec![],
+                ..valid.clone()
+            };
+            for (pre, d, post) in [
+                (None, dup(true, true), Some(valid.clone())),
+                (Some(valid.clone()), dup(true, true), None),
+                (Some(empty.clone()), dup(true, true), Some(empty)),
+                (
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(PebCurrentDir {
+                        handle_val: 0x48,
+                        ..valid.clone()
+                    }),
+                ),
+                (
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(PebCurrentDir {
+                        dos_path: wide(r"C:\wt"),
+                        ..valid.clone()
+                    }),
+                ),
+                (Some(valid.clone()), dup(false, true), Some(valid.clone())),
+                (Some(valid.clone()), dup(true, false), Some(valid.clone())),
+            ] {
+                assert!(matches!(
+                    bind_cwd_snapshot(pre, d, post, ProcessLiveness::Running, true),
+                    CwdRead::Unverified
+                ));
+            }
+            assert!(matches!(
+                bind_cwd_snapshot(None, None, None, ProcessLiveness::Exited, true),
+                CwdRead::Exited
+            ));
+            assert!(matches!(
+                bind_cwd_snapshot(
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(valid.clone()),
+                    ProcessLiveness::Running,
+                    false
+                ),
+                CwdRead::IdentityUnproven
+            ));
+            assert!(matches!(
+                bind_cwd_snapshot(
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(valid),
+                    ProcessLiveness::Running,
+                    true
+                ),
+                CwdRead::Live(_)
+            ));
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.add_node("C:\\OTHER", MockNode::dir(18));
+            let mut bad_peb = live_ok;
+            bad_peb.peb_dos_path = PathBuf::from(r"C:\other");
+            assert_eq!(
+                classify_live_cwd_with(&bad_peb, wt_id, &fs),
+                Containment::Unknown
+            );
+        }
+
+        #[test]
+        fn cross_volume_dual_mounted_cwd_refuses_even_with_drive_letter() {
+            const OTHER_VOL: u64 = 0x7777_8888_9999_0001;
+            const VOL_GUID: &str = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.drive_types.insert(b'D', DRIVE_FIXED);
+            fs.dos_devices
+                .insert(b'D', wide(r"\Device\HarddiskVolume9"));
+            let (mut hv9, mut sub) = (MockNode::dir(80), MockNode::dir(81));
+            (hv9.id.volume_serial, sub.id.volume_serial) = (OTHER_VOL, OTHER_VOL);
+            fs.add_node("HV:9", hv9);
+            fs.add_node("HV:9\\SUB", sub);
+            fs.add_node(
+                "C:\\WT\\MNT",
+                MockNode::reparse(
+                    82,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    IO_REPARSE_TAG_MOUNT_POINT,
+                    Some(ReparseTarget::Absolute(wide(
+                        r"\??\Volume{11111111-2222-3333-4444-555555555555}\",
+                    ))),
+                ),
+            );
+            fs.volume_mounts.insert(
+                VOL_GUID.to_ascii_uppercase(),
+                Some(vec![PathBuf::from(r"D:\"), PathBuf::from(r"C:\wt\mnt\")]),
+            );
+            let mut dual = LiveCwdObject {
+                file_id: FileId {
+                    volume_serial: OTHER_VOL,
+                    file_id: [81; 16],
+                },
+                local_disk_volume: true,
+                live_nt_path: Some(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume9\sub")),
+                live_guid_path: Some(PathBuf::from(format!("{VOL_GUID}sub"))),
+                live_dos_path: Some(PathBuf::from(r"\\?\D:\sub")),
+                peb_dos_path: PathBuf::from(r"D:\sub"),
+            };
+            assert_eq!(
+                classify_live_cwd_with(&dual, wt_id, &fs),
+                Containment::Unknown
+            );
+            dual.peb_dos_path = PathBuf::from(r"C:\wt\mnt\sub");
+            assert_eq!(
+                classify_live_cwd_with(&dual, wt_id, &fs),
+                Containment::Inside
+            );
+            dual.peb_dos_path = PathBuf::from(r"D:\sub");
+            fs.volume_mounts.insert(
+                VOL_GUID.to_ascii_uppercase(),
+                Some(vec![PathBuf::from(r"D:\")]),
+            );
+            assert_eq!(
+                classify_live_cwd_with(&dual, wt_id, &fs),
+                Containment::Outside
+            );
         }
 
         #[test]
@@ -5696,18 +6411,26 @@ mod platform {
         #[cfg(target_pointer_width = "64")]
         #[test]
         fn windows_wow64_cwd_fallback_only_before_peb32_bootstrap() {
+            let cur32 = PebCurrentDir {
+                handle_val: 0x44,
+                dos_path: wide(r"C:\out"),
+            };
+            let cur64 = PebCurrentDir {
+                handle_val: 0x88,
+                dos_path: wide(r"C:\out"),
+            };
             assert_eq!(
-                resolve_wow64_cwd_handle(Wow64CwdHandleRead::Handle(0x44), || {
-                    panic!("PEB64 fallback must not run when PEB32 returned a handle")
+                resolve_wow64_cwd(Wow64CwdRead::CurrentDir(cur32.clone()), || {
+                    panic!("PEB64 fallback must not run when PEB32 returned a CWD")
                 }),
-                Some(0x44)
+                Some(cur32)
             );
             assert_eq!(
-                resolve_wow64_cwd_handle(Wow64CwdHandleRead::NotBootstrapped, || Some(0x88)),
-                Some(0x88)
+                resolve_wow64_cwd(Wow64CwdRead::NotBootstrapped, || Some(cur64.clone())),
+                Some(cur64)
             );
             assert_eq!(
-                resolve_wow64_cwd_handle(Wow64CwdHandleRead::Unverified, || {
+                resolve_wow64_cwd(Wow64CwdRead::Unverified, || {
                     panic!("PEB64 fallback must not run after PEB32 bootstrap fails")
                 }),
                 None
@@ -5930,7 +6653,7 @@ mod platform {
             let mut outside = spawn_waiter(&system_findstr_path(), outside_dir.path());
             let holder_pid = holder.id();
             let outside_pid = outside.id();
-            let excluded = excluded_pids().expect("excluded pids");
+            let excluded = excluded_processes().expect("excluded processes");
             let current = current_token_identity().expect("current token identity");
 
             let other_user = TokenIdentity {
@@ -5977,10 +6700,10 @@ mod platform {
         #[test]
         fn windows_caller_and_ancestors_excluded_and_incomplete_chain_fails_closed() {
             let self_pid = std::process::id();
-            let err_none = excluded_pids_from(self_pid, None).unwrap_err();
+            let err_none = excluded_processes_from(self_pid, None).unwrap_err();
             assert!(matches!(err_none, ProcError::Io { .. }), "{err_none:?}");
 
-            let err_incomplete = excluded_pids_from(
+            let err_incomplete = excluded_processes_from(
                 self_pid,
                 Some((
                     1,
@@ -5996,7 +6719,7 @@ mod platform {
                 "{err_incomplete:?}"
             );
 
-            let err_denied = excluded_pids_from(
+            let err_denied = excluded_processes_from(
                 self_pid,
                 Some((
                     1,
@@ -6009,7 +6732,7 @@ mod platform {
             .unwrap_err();
             assert!(matches!(err_denied, ProcError::Io { .. }), "{err_denied:?}");
 
-            let complete = excluded_pids_from(
+            let complete = excluded_processes_from(
                 self_pid,
                 Some((
                     1,
@@ -6020,19 +6743,16 @@ mod platform {
                 )),
             )
             .expect("root-terminated chain must succeed");
-            assert!(complete.contains(&0));
-            assert!(complete.contains(&SYSTEM_PID));
-            assert!(complete.contains(&self_pid));
-            assert!(complete.contains(&10));
+            assert!(complete.contains_identity(self_pid, 1));
+            assert!(complete.contains_identity(10, 1));
+            assert!(!complete.contains_identity(10, 2));
 
             let walked = identity::walk_parent_chain_current(ANCESTOR_WALK_DEPTH)
                 .expect("walk current parent chain");
-            let excluded = excluded_pids().expect("excluded pids");
-            assert!(excluded.contains(&0));
-            assert!(excluded.contains(&SYSTEM_PID));
-            assert!(excluded.contains(&self_pid));
-            for (ancestor_pid, _) in walked.1.chain {
-                assert!(excluded.contains(&ancestor_pid));
+            let excluded = excluded_processes().expect("excluded processes");
+            assert!(excluded.contains_identity(self_pid, walked.0));
+            for (ancestor_pid, ancestor_start) in &walked.1.chain {
+                assert!(excluded.contains_identity(*ancestor_pid, *ancestor_start));
             }
 
             let cwd = std::env::current_dir().expect("current dir");
@@ -6040,33 +6760,37 @@ mod platform {
             let current = current_token_identity().expect("current token identity");
             let holders = scan_holders(checkout_id, &excluded, &current).expect("scan cwd");
             assert!(
-                holders.iter().all(|entry| !excluded.contains(&entry.pid)),
-                "excluded caller or ancestor appeared in scan"
+                holders.iter().all(|entry| entry.pid != self_pid),
+                "excluded caller appeared in scan"
             );
         }
 
         #[test]
         fn windows_holders_detected_returns_sorted_deduped_holders_with_names() {
             let mut scans = 0usize;
-            let err = super::super::sweep_windows_with(|| {
+            let err = sweep_converged_with(|| {
                 scans += 1;
-                Ok(vec![
-                    HolderProcess {
-                        pid: 420,
-                        image: None,
-                        reason: None,
-                    },
-                    HolderProcess {
-                        pid: 105,
-                        image: None,
-                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
-                    },
-                    HolderProcess {
-                        pid: 420,
-                        image: Some("tool.exe".to_owned()),
-                        reason: None,
-                    },
-                ])
+                Ok(PassResult {
+                    holders: vec![
+                        HolderProcess {
+                            pid: 420,
+                            image: None,
+                            reason: None,
+                        },
+                        HolderProcess {
+                            pid: 105,
+                            image: None,
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        },
+                        HolderProcess {
+                            pid: 420,
+                            image: Some("tool.exe".to_owned()),
+                            reason: None,
+                        },
+                    ],
+                    start_set: HashSet::new(),
+                    post_set: None,
+                })
             })
             .unwrap_err();
 
