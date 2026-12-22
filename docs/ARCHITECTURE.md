@@ -5091,18 +5091,23 @@ updates instead:
      errors, other enumeration failures, and surviving holders also
      stop reuse and leave the old row unchanged. On Windows, the sweep detects
      active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target and walking handle-relative
-     components without following reparse points, matching 128-bit directory
-     file identity), reports each PID, executable image name, and static
-     refusal reason for unverified processes, and returns conflict without
-     terminating processes. Only processes proven to have exited, proven to
-     belong to a different user, or proven to have both executable and working
-     directory outside the checkout clear; any unreadable or unproven process
-     (access denied on process open, unavailable token or start-time identity,
-     cross-logon session, unreadable working directory, denied handle-relative
-     path traversal, or network or directory-mounted volume working directory)
-     is classified as `Unknown` and refuses reuse. An incomplete ancestor walk
-     (for example, a recycled launcher PID) also refuses reuse.
+     their validated `HarddiskVolume` target, inspecting each process's live
+     duplicated working-directory handle and 128-bit directory file identity,
+     and walking handle-relative components without following reparse points),
+     reports each PID, executable image name, and static refusal reason for
+     unverified processes, and returns conflict without terminating processes.
+     Only processes proven to have exited, proven to belong to a different
+     user, excluded on limited-open denial by kernel OS facts (Session 0
+     isolation for interactive callers, unauthenticated other sessions, or
+     pre-logon session bootstrap creation time), or proven to have both
+     executable and live working-directory object outside the checkout clear;
+     any unreadable or unproven process (access denied without an excluding OS
+     fact, unavailable token or start-time identity, cross-logon session,
+     unreadable or unverified live working-directory handle, denied
+     handle-relative path traversal, or network or directory-mounted volume
+     working directory) is classified as `Unknown` and refuses reuse. An
+     incomplete ancestor walk (for example, a recycled launcher PID) also
+     refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
