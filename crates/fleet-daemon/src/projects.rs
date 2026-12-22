@@ -2714,6 +2714,7 @@ fn resolve_local_entry_with(
         path,
         fleet_core::win_fs::resolve_local_reparse_handle_with,
         |file| {
+            fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
             let id = handle_dir_id(&file)?;
             if !matches!(id.0, WindowsAuthority::Local) {
                 return Err(std::io::ErrorKind::InvalidInput.into());
