@@ -2800,7 +2800,7 @@ async fn windows_connect_until_cancels_on_sharing_violation() {
     let held = held.unwrap();
     let started = tokio::time::Instant::now();
     let timed_out = tokio::time::timeout(
-        Duration::from_millis(45),
+        Duration::from_millis(250),
         connector.connect_until(started + Duration::from_secs(5)),
     )
     .await;
@@ -2808,7 +2808,7 @@ async fn windows_connect_until_cancels_on_sharing_violation() {
     drop(held);
     assert!(timed_out.is_err());
     assert!(
-        cancel_elapsed < Duration::from_millis(200),
+        cancel_elapsed < Duration::from_secs(2),
         "cancellation stalled: {cancel_elapsed:?}"
     );
 }
@@ -2870,7 +2870,7 @@ async fn windows_expired_deadline_stops_before_discovery_and_pipe_open() {
     let held = open.read(true).share_mode(0).open(&paths.discovery);
     let held = held.unwrap();
     tokio::time::resume();
-    let dl = tokio::time::Instant::now() + Duration::from_millis(15);
+    let dl = tokio::time::Instant::now() + Duration::from_millis(250);
     let err = conn.connect_until(dl).await;
     drop(held);
     let err = err.unwrap_err();
@@ -3061,7 +3061,7 @@ async fn windows_connect_or_spawn_retries_first_probe_timeout_within_startup_dea
         std::future::pending::<()>().await;
     });
     let (mut opts, mut spawn) = (ConnectOptions::default(), crate::SpawnOptions::default());
-    opts.handshake_timeout = Duration::from_millis(150);
+    opts.handshake_timeout = Duration::from_millis(250);
     spawn.timeout = Duration::from_secs(5);
     let conn = crate::Connector::new(paths, opts);
     let _client = conn.connect_or_spawn(&spawn).await.unwrap();

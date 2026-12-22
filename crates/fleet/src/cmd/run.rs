@@ -185,7 +185,7 @@ mod tests {
             json: false,
             spawn: SpawnOptions {
                 fleetd_bin: Some(home.path().join("missing-fleetd")),
-                timeout: Duration::from_millis(200),
+                timeout: Duration::from_secs(3),
                 ..SpawnOptions::default()
             },
         };
@@ -195,7 +195,14 @@ mod tests {
         let mut f = fleet_core::win_ipc_acl::create_private_file_new(&ctx.paths.discovery).unwrap();
         f.write_all(disc.to_string().as_bytes()).unwrap();
         drop(f);
-        let starting_err = connect_tool_client(&ctx).await.unwrap_err();
+        let virtual_budget = Duration::from_millis(200);
+        let starting_err = tool_connect_result(
+            &ctx,
+            ctx.running_client_with_virtual_clock(&Ctx::connect_options(), virtual_budget)
+                .await,
+        )
+        .await
+        .unwrap_err();
         let msg = starting_err.to_string();
         assert!(
             msg.contains("still starting") && msg.contains(&cur.to_string()),
@@ -212,7 +219,13 @@ mod tests {
             Some(ClientError::ServerIdentity(_))
         ));
         std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let raw_err = connect_tool_client(&ctx).await.unwrap_err();
+        let raw_err = tool_connect_result(
+            &ctx,
+            ctx.running_client_with_virtual_clock(&Ctx::connect_options(), virtual_budget)
+                .await,
+        )
+        .await
+        .unwrap_err();
         assert!(Ctx::is_outdated_discovery_error(&raw_err));
         drop(lock);
         let not_run = connect_tool_client(&ctx).await.unwrap_err();
