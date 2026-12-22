@@ -324,7 +324,6 @@ pub fn config_profile_id(name: &str) -> EndpointId {
 /// activated for one session.
 pub struct Prepared {
     profile: EndpointProfile,
-    address: Option<Arc<account_proxy::Address>>,
     required: Option<EndpointApi>,
     pub(crate) catalog: tokio_util::sync::CancellationToken,
     /// The profile with real values (credential resolved in direct mode).
@@ -452,7 +451,7 @@ pub async fn startup_env_names(
                 break;
             }
         }
-        names.extend(account_proxy::stored_env_names(&conn)?);
+        names.extend(account_proxy::stored_env_name(&conn)?);
         Ok(Some(names))
     })
     .await;
@@ -980,6 +979,7 @@ pub struct EndpointService {
     clock: Arc<dyn Clock>,
     /// Account-proxy connections by the id of the profile they provide.
     proxies: HashMap<EndpointId, ProxyConnection>,
+    addresses: HashMap<CompactString, Arc<account_proxy::Address>>,
     /// Where a stored profile's change is announced.
     catalogs: CatalogEvents,
     /// The account-proxy connection (config or stored) and its cached check.
@@ -1139,7 +1139,7 @@ impl EndpointService {
                 )));
             }
             connections.push(&conn.name);
-            let resolved = account_proxy::resolve_url(&conn.url, &secrets, |_| {}).await?;
+            let resolved = account_proxy::resolve_url(&conn.url, &secrets).await?;
             let url = resolved
                 .as_deref()
                 .map_or(conn.url.as_str(), account_proxy::Address::url);
@@ -1220,7 +1220,6 @@ impl EndpointService {
             .map(|c| account_proxy::Connection {
                 name: c.name.clone(),
                 url: c.url.trim_end_matches('/').to_owned(),
-                resolved: addresses.get(&c.name).cloned(),
                 key: c.client_key.clone(),
                 source: EndpointSource::Config,
                 profiles: config
@@ -1286,15 +1285,14 @@ impl EndpointService {
             .collect();
         let proxy = account_proxy::load(
             &store,
-            &secrets,
             config_proxies,
             configured_proxy,
             &config_names,
             &mut startup_env_names,
         )
-        .await?;
+        .await;
         for conn in &mut routing.account_proxies {
-            if let Some(address) = addresses.remove(&conn.name) {
+            if let Some(address) = addresses.get(&conn.name) {
                 address.url().clone_into(&mut conn.url);
             }
         }
@@ -1351,6 +1349,7 @@ impl EndpointService {
             )),
             clock: Arc::new(SystemClock),
             proxies,
+            addresses,
             catalogs,
         };
         svc.audit().await?;
@@ -1827,29 +1826,31 @@ impl EndpointService {
     /// is read (a stored row may come from an older build that did not
     /// check it).
     async fn get_for_use(&self, id: EndpointId) -> ServiceResult<EndpointProfile> {
-        Ok(self.profile_and_reference(id).await?.0)
-    }
-
-    async fn profile_and_reference(
-        &self,
-        id: EndpointId,
-    ) -> ServiceResult<(EndpointProfile, Option<Arc<account_proxy::Address>>)> {
         let mut info = self
             .get_raw_for_route(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("endpoint profile {id}")))?;
-        let address = if info.profile.base_url.starts_with("env:") {
-            self.proxy.lock().expand(&mut info.profile)
-        } else {
-            None
-        };
+        if let Some(address) = self.config_address(id) {
+            address.url().clone_into(&mut info.profile.base_url);
+            if matches!(
+                info.profile.api,
+                EndpointApi::OpenAiResponses | EndpointApi::OpenAiChat
+            ) {
+                info.profile.base_url.push_str("/v1");
+            }
+        }
         validate_profile(&info.profile).map_err(|e| {
             ServiceError::invalid(format!(
                 "endpoint profile `{}`: {}",
                 info.profile.name, e.message
             ))
         })?;
-        Ok((info.profile, address))
+        Ok(info.profile)
+    }
+
+    fn config_address(&self, id: EndpointId) -> Option<&Arc<account_proxy::Address>> {
+        let proxy = self.proxies.get(&id)?;
+        self.addresses.get(&proxy.name)
     }
 
     /// The profile called `name` (config wins over the store). Header values
@@ -2121,7 +2122,7 @@ impl EndpointService {
         required: Option<EndpointApi>,
     ) -> ServiceResult<Prepared> {
         let catalog = self.acp_catalog.lock().clone();
-        let (profile, address) = self.profile_and_reference(id).await?;
+        let profile = self.get_for_use(id).await?;
         check_suits(&profile, harness)?;
         if let Some(api) = required
             && (profile.api != api
@@ -2147,7 +2148,6 @@ impl EndpointService {
         };
         Ok(Prepared {
             profile,
-            address,
             required,
             catalog,
             base,
@@ -2189,8 +2189,7 @@ impl EndpointService {
         parent: Option<SessionId>,
     ) -> ServiceResult<Activated> {
         let Prepared {
-            mut profile,
-            address,
+            profile,
             required,
             base,
             ..
@@ -2239,11 +2238,7 @@ impl EndpointService {
         } else {
             (None, None)
         };
-        let mut spec = self.route_spec(&profile, session, parent, seq, tx, proxy.as_ref())?;
-        if let Some(address) = &address {
-            address.protect(&mut spec);
-            profile.base_url.clone_from(&address.reference);
-        }
+        let spec = self.route_spec(&profile, session, parent, seq, tx, proxy.as_ref())?;
         #[cfg(feature = "test-support")]
         BEFORE_PROXY_REGISTER.pause(session).await;
         // Removal and replacement publish under this same lock.
@@ -2253,7 +2248,6 @@ impl EndpointService {
             && !state
                 .stored
                 .iter()
-                .filter(|conn| conn.resolved == address)
                 .flat_map(|conn| &conn.profiles)
                 .any(|(current, connection)| {
                     current == &profile && Some(connection) == proxy.as_ref()
@@ -2332,6 +2326,9 @@ impl EndpointService {
         };
         let mut spec = RouteSpec::new(session, profile.api, profile.base_url.clone(), credential)
             .strip_harness_session_headers();
+        if let Some(address) = self.config_address(profile.id) {
+            address.protect(&mut spec);
+        }
         spec.parent = parent;
         spec.attribution_headers
             .push(HeaderName::from_static(ATTRIBUTION_HEADER));
@@ -2588,8 +2585,9 @@ impl EndpointService {
     /// (unresolved secret, refused connection, timeout) is reported in the
     /// result, not as an error.
     pub async fn test(&self, id: EndpointId) -> ServiceResult<EndpointTest> {
-        let (profile, address) = self.profile_and_reference(id).await?;
+        let profile = self.get_for_use(id).await?;
         validate_gateway_env_name(credential_env(&profile.auth))?;
+        let address = self.config_address(id);
         let path = probe_path(profile.api, &profile.base_url);
         let mut result = EndpointTest {
             endpoint: profile.id,
@@ -2620,7 +2618,7 @@ impl EndpointService {
         let gateway = self.gateway().await?;
         let probe = SessionId::new();
         let proxy = self.connection_of(profile.id);
-        let mut spec = self.route_spec(
+        let spec = self.route_spec(
             &profile,
             probe,
             None,
@@ -2628,9 +2626,6 @@ impl EndpointService {
             None,
             proxy.as_ref(),
         )?;
-        if let Some(address) = &address {
-            address.protect(&mut spec);
-        }
         let handle = match gateway.register(spec) {
             Ok(h) => h,
             Err(e) => {
@@ -2655,7 +2650,7 @@ impl EndpointService {
                 result.models_total = answer.models_total;
                 result.failure = classify(answer.status, answer.gateway_code.as_deref());
                 result.error = result.failure.map(|failure| {
-                    let display = address.as_ref().map_or(&profile.base_url, |a| &a.reference);
+                    let display = address.map_or(&profile.base_url, |private| &private.reference);
                     failure_message(failure, answer.status, display, path)
                 });
             }
@@ -3913,6 +3908,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                     startup_proxy_config(),
                     AccountProxyConfig {
                         name: "skipped".into(),
+                        url: "env:FLEET_TEST_SKIPPED_URL".into(),
                         client_key: Some(SecretRef(format!("env:{SIBLING}").into())),
                         management_key: Some(SecretRef("env:PATH".into())),
                         ..startup_proxy_config()
@@ -3930,122 +3926,8 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         kernel.shutdown().await;
         assert!(names.contains("OPENAI_FLEET_TEST_CONFIGURED_PROXY"));
         assert!(names.contains(SIBLING));
+        assert!(names.contains("FLEET_TEST_SKIPPED_URL"));
         assert!(!names.contains("PATH"));
-    }
-
-    #[tokio::test]
-    async fn saved_proxy_address_policy() {
-        const NAME: &str = "OPENAI_FLEET_TEST_SAVED_ADDRESS";
-        let Ok(case) = std::env::var("FLEET_PROXY_POLICY_CASE") else {
-            let mut failed = Vec::new();
-            for case in ["shadow", "invalid", "required", "cache"] {
-                let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-                child
-                    .args(["--exact", "endpoints::tests::saved_proxy_address_policy"])
-                    .env("FLEET_PROXY_POLICY_CASE", case)
-                    .env_remove(NAME);
-                match case {
-                    "invalid" => {
-                        child.env(NAME, "http://example.invalid");
-                    }
-                    "required" => {
-                        child.env(NAME, "http://[::1]:9/r/fixture");
-                    }
-                    "cache" => {
-                        child.env(NAME, "http://LOCALHOST:9/r/fixture");
-                    }
-                    _ => {}
-                }
-                let output = child.output().await.unwrap();
-                if !output.status.success()
-                    || !String::from_utf8_lossy(&output.stdout).contains("1 passed")
-                {
-                    failed.push(case);
-                }
-            }
-            assert!(failed.is_empty(), "failed saved address cases: {failed:?}");
-            return;
-        };
-        let home = tempfile::tempdir().unwrap();
-        let paths = crate::Paths::new(home.path());
-        let store = Store::open(&paths.db, fleet_store::StoreConfig::default()).unwrap();
-        store
-            .write(WriteCmd::PutKv {
-                key: account_proxy::KV_CONNECTION.into(),
-                value: serde_json::to_vec(&serde_json::json!({"url":format!("env:{NAME}")}))
-                    .unwrap(),
-            })
-            .await
-            .unwrap();
-        if case == "cache" {
-            store
-                .write(WriteCmd::PutKv {
-                    key: account_proxy::KV_CHECK.into(),
-                    value: serde_json::to_vec(&serde_json::json!({
-                        "url":format!("env:{NAME}"), "models":[{"id":"old"}],
-                        "check":{"ok":true,"checked_at":1,"elapsed_ms":2}
-                    }))
-                    .unwrap(),
-                })
-                .await
-                .unwrap();
-        }
-        store.close().await.unwrap();
-        let mut routing = RoutingConfig::default();
-        if case == "shadow" {
-            routing.endpoints.push(startup_config_endpoint("cpa-chat"));
-        }
-        let kernel = crate::Kernel::open_with(
-            paths,
-            crate::DaemonConfig::default(),
-            crate::DriverRegistry::new(),
-            fleet_proc::Supervisor::new(),
-            routing,
-        )
-        .await
-        .unwrap();
-        let endpoints = &kernel.deps.endpoints;
-        assert!(endpoints.gateway_env_names().read().contains(NAME));
-        if case == "cache" {
-            assert!(endpoints.account_proxy().unwrap().check.is_none());
-            assert_eq!(
-                endpoints.proxy_models(HarnessKind::Claude),
-                [] as [fleet_protocol::ProxyModel; 0]
-            );
-        } else if case == "required" {
-            let harness = HarnessRef {
-                kind: HarnessKind::Acp,
-                agent: Some("custom".into()),
-            };
-            let prepare = async || {
-                endpoints
-                    .prepare(
-                        config_profile_id("cpa-claude"),
-                        &harness,
-                        None,
-                        Some(EndpointApi::Anthropic),
-                    )
-                    .await
-                    .unwrap()
-            };
-            let active = endpoints
-                .activate(prepare().await, SessionId::new(), None)
-                .await
-                .unwrap();
-            assert!(active.route.is_some());
-            let pending = prepare().await;
-            assert!(!format!("{pending:?}").contains("::1"));
-            endpoints.remove_account_proxy().await.unwrap();
-            assert!(
-                endpoints
-                    .activate(pending, SessionId::new(), None)
-                    .await
-                    .is_err()
-            );
-        } else {
-            assert!(endpoints.account_proxy().is_none());
-        }
-        kernel.shutdown().await;
     }
 
     #[tokio::test]
@@ -4053,6 +3935,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         const NAME: &str = "OPENAI_FLEET_TEST_SHADOWED_PROXY";
         let mut observed = Vec::new();
         for routing in [
+            RoutingConfig::default(),
             RoutingConfig {
                 account_proxies: vec![startup_proxy_config()],
                 ..RoutingConfig::default()
@@ -4076,7 +3959,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                 .write(WriteCmd::PutKv {
                     key: account_proxy::KV_CONNECTION.into(),
                     value: serde_json::to_vec(&serde_json::json!({
-                        "url": "http://127.0.0.1:9", "key_ref": format!("env:{NAME}")
+                        "url": "env:443", "key_ref": format!("env:{NAME}")
                     }))
                     .unwrap(),
                 })
@@ -4093,15 +3976,19 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             .await
             .unwrap();
             let endpoints = &kernel.deps.endpoints;
-            assert!(endpoints.find_by_name("cpa-codex").await.unwrap().is_none());
+            if observed.is_empty() {
+                assert_eq!(endpoints.account_proxy().unwrap().url, "https://env:443");
+            } else {
+                assert!(endpoints.find_by_name("cpa-codex").await.unwrap().is_none());
+            }
             assert!(endpoints.table.routes.lock().is_empty());
             observed.push(endpoints.gateway_env_names().read().contains(NAME));
             kernel.shutdown().await;
         }
         assert_eq!(
             observed,
-            [true, true, true],
-            "config precedence, skipped config precedence, and name conflict"
+            [true, true, true, true],
+            "literal address, config precedence, skipped config precedence, and name conflict"
         );
     }
 
@@ -4397,7 +4284,6 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             endpoints.activate(
                 Prepared {
                     profile: profile.clone(),
-                    address: None,
                     required: None,
                     catalog: tokio_util::sync::CancellationToken::new(),
                     base: ResolvedEndpoint {

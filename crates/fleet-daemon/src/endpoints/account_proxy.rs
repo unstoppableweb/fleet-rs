@@ -70,21 +70,19 @@ struct StoredRow {
     key_ref: Option<SecretRef>,
 }
 
-pub(super) fn stored_env_names(conn: &fleet_store::Connection) -> fleet_store::Result<Vec<String>> {
+pub(super) fn stored_env_name(
+    conn: &fleet_store::Connection,
+) -> fleet_store::Result<Option<String>> {
     let Some(value) = fleet_store::kv::get(conn, KV_CONNECTION)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let row: StoredRow = serde_json::from_slice(&value)?;
     Ok(row
         .key_ref
-        .iter()
-        .map(|key| key.0.as_str())
-        .chain([row.url.as_str()])
-        .filter_map(|text| text.strip_prefix("env:").map(str::to_owned))
-        .collect())
+        .and_then(|key| key.0.strip_prefix("env:").map(str::to_owned)))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct Address {
     pub(super) reference: String,
     value: Secret,
@@ -97,11 +95,18 @@ impl Address {
     }
 
     pub(super) fn allows(&self, text: &str) -> bool {
-        let host = self.host.expose().as_bytes();
-        !text
-            .as_bytes()
-            .windows(host.len())
-            .any(|part| part.eq_ignore_ascii_case(host))
+        let contains = |part: &str| {
+            !part.is_empty()
+                && text
+                    .as_bytes()
+                    .windows(part.len())
+                    .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
+        };
+        let path = self
+            .url()
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]));
+        !contains(self.host.expose().trim_end_matches('.')) && !path.is_some_and(contains)
     }
 
     pub(super) fn protect(self: &Arc<Self>, spec: &mut fleet_gateway::RouteSpec) {
@@ -113,7 +118,6 @@ impl Address {
 pub(super) async fn resolve_url(
     raw: &str,
     secrets: &SecretStore,
-    record: impl FnOnce(&str),
 ) -> ServiceResult<Option<Arc<Address>>> {
     let Some(name) = raw.strip_prefix("env:") else {
         return Ok(None);
@@ -121,18 +125,18 @@ pub(super) async fn resolve_url(
     let reference = SecretRef(raw.into());
     SecretSource::parse(&reference).map_err(|error| ServiceError::invalid(error.to_string()))?;
     super::validate_gateway_env_name(Some(name))?;
-    record(name);
     let value = secrets.resolve(&reference).await.map_err(|_| {
         ServiceError::invalid(format!(
             "account proxy URL variable {name} is missing or empty"
         ))
     })?;
-    let url = normalize_url(value.expose()).map_err(ServiceError::invalid)?;
-    let authority = host_of(&url)
+    super::parse_base_url(value.expose()).map_err(ServiceError::invalid)?;
+    let url = value.expose().trim_end_matches('/');
+    let authority = host_of(url)
         .parse::<http::uri::Authority>()
         .map_err(|_| ServiceError::invalid("invalid account proxy authority"))?;
     let host = authority.host().trim_matches(['[', ']']);
-    if host.is_empty() {
+    if host.trim_end_matches('.').is_empty() {
         return Err(ServiceError::invalid("missing account proxy host"));
     }
     Ok(Some(Arc::new(Address {
@@ -147,20 +151,14 @@ pub(super) async fn resolve_url(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct CachedCheck {
     url: String,
-    #[serde(skip)]
-    resolved: Option<Arc<Address>>,
     check: ProxyCheck,
     #[serde(default)]
     models: Vec<ProxyModel>,
 }
 
 impl CachedCheck {
-    fn matches(&self, conn: &Connection) -> bool {
-        self.url == conn.url && self.resolved == conn.resolved
-    }
-
-    fn refreshed(conn: &Connection, check: ProxyCheck, older: Option<&Self>) -> (Self, bool) {
-        let previous = older.filter(|cached| cached.matches(conn));
+    fn refreshed(url: String, check: ProxyCheck, older: Option<&Self>) -> (Self, bool) {
+        let previous = older.filter(|cached| cached.url == url);
         let models = if check.ok {
             check.models.clone()
         } else {
@@ -171,15 +169,7 @@ impl CachedCheck {
                 || cached.check.ok != check.ok
                 || cached.check.failure != check.failure
         });
-        (
-            Self {
-                url: conn.url.clone(),
-                resolved: conn.resolved.clone(),
-                check,
-                models,
-            },
-            changed,
-        )
+        (Self { url, check, models }, changed)
     }
 }
 
@@ -188,20 +178,9 @@ impl CachedCheck {
 pub(super) struct Connection {
     pub(super) name: CompactString,
     pub(super) url: String,
-    pub(super) resolved: Option<Arc<Address>>,
     pub(super) key: Option<SecretRef>,
     pub(super) source: EndpointSource,
     pub(super) profiles: Vec<(EndpointProfile, ProxyConnection)>,
-}
-
-impl Connection {
-    fn hide_url(&mut self) {
-        if self.resolved.is_some() {
-            for (profile, _) in &mut self.profiles {
-                profile.base_url.clone_from(&self.url);
-            }
-        }
-    }
 }
 
 /// What the service keeps about the account proxy.
@@ -219,35 +198,6 @@ pub(super) struct ProxyState {
 }
 
 impl ProxyState {
-    pub(super) fn configured_address(&self, name: &str) -> Option<Arc<Address>> {
-        self.config
-            .iter()
-            .find(|conn| conn.name == name)?
-            .resolved
-            .clone()
-    }
-
-    pub(super) fn expand(&self, profile: &mut EndpointProfile) -> Option<Arc<Address>> {
-        if let Some(conn) = self.config.iter().chain(&self.stored).find(|conn| {
-            conn.url == profile.base_url
-                && conn
-                    .profiles
-                    .iter()
-                    .any(|(candidate, _)| candidate.id == profile.id)
-        }) && let Some(address) = &conn.resolved
-        {
-            address.url().clone_into(&mut profile.base_url);
-            if matches!(
-                profile.api,
-                EndpointApi::OpenAiResponses | EndpointApi::OpenAiChat
-            ) {
-                profile.base_url.push_str("/v1");
-            }
-            return Some(Arc::clone(address));
-        }
-        None
-    }
-
     pub(super) fn current(&self) -> Option<&Connection> {
         self.config.first().or(self.stored.as_ref())
     }
@@ -257,7 +207,7 @@ impl ProxyState {
             EndpointSource::Config => self.config_checks.get(&conn.name),
             EndpointSource::Store => self.cache.as_ref(),
         }
-        .filter(|cached| cached.matches(conn))
+        .filter(|cached| cached.url == conn.url)
     }
 }
 
@@ -336,11 +286,7 @@ pub(super) fn connection_profiles(
 }
 
 /// A stored connection at `url` (already normalized) with `key`.
-fn stored_connection(
-    url: String,
-    key: Option<SecretRef>,
-    resolved: Option<Arc<Address>>,
-) -> Connection {
+fn stored_connection(url: String, key: Option<SecretRef>) -> Connection {
     let all = Provides {
         claude: true,
         codex: true,
@@ -348,26 +294,11 @@ fn stored_connection(
         gemini: false,
     };
     Connection {
-        profiles: connection_profiles(
-            CONNECTION,
-            resolved.as_deref().map_or(url.as_str(), Address::url),
-            key.as_ref(),
-            true,
-            all,
-        ),
-        resolved,
+        profiles: connection_profiles(CONNECTION, &url, key.as_ref(), true, all),
         name: CONNECTION.into(),
         url,
         key,
         source: EndpointSource::Store,
-    }
-}
-
-fn public_url(raw: &str) -> Result<String, String> {
-    if raw.starts_with("env:") {
-        Ok(raw.to_owned())
-    } else {
-        normalize_url(raw)
     }
 }
 
@@ -593,16 +524,6 @@ fn probe_failure(error: &ProbeError, host: &str, timeout: Duration) -> Outcome {
             ProxyFailure::Refused,
             format!("nothing accepted a connection at {host}"),
         ),
-        ProbeError::Tls(_)
-            if host
-                .strip_prefix("env:")
-                .is_some_and(|name| !name.starts_with(|ch: char| ch.is_ascii_digit())) =>
-        {
-            Outcome::failed(
-                ProxyFailure::Tls,
-                format!("the TLS handshake with {host} failed"),
-            )
-        }
         ProbeError::Tls(why) => Outcome::failed(
             ProxyFailure::Tls,
             format!("the TLS handshake with {host} failed: {why}"),
@@ -654,40 +575,15 @@ async fn kv_read<T: for<'de> Deserialize<'de>>(store: &Store, key: &'static str)
 /// startup environment policy in either case.
 pub(super) async fn load(
     store: &Store,
-    secrets: &SecretStore,
     config: Vec<Connection>,
     configured_name: Option<CompactString>,
     config_names: &BTreeSet<&str>,
     startup_env_names: &mut super::StartupGatewayEnvNames,
-) -> ServiceResult<ProxyState> {
-    let row = kv_read::<StoredRow>(store, KV_CONNECTION).await;
-    let shadowed = configured_name.is_some()
-        || ["cpa-claude", "cpa-codex", "cpa-chat"]
-            .iter()
-            .any(|name| config_names.contains(name));
-    let resolved = match &row {
-        Some(row) if !shadowed => {
-            resolve_url(&row.url, secrets, |name| {
-                startup_env_names.insert_shared(name.to_owned());
-            })
-            .await?
-        }
-        _ => None,
-    };
-    let stored = match row {
-        Some(row) if shadowed && row.url.starts_with("env:") => {
-            for key in row.key_ref.iter().chain([&SecretRef(row.url.into())]) {
-                if let Ok(SecretSource::Env(name)) = SecretSource::parse_stored(key)
-                    && super::validate_gateway_env_name(Some(&name)).is_ok()
-                {
-                    startup_env_names.insert_shared(name);
-                }
-            }
-            None
-        }
-        Some(row) => match public_url(&row.url) {
+) -> ProxyState {
+    let stored = match kv_read::<StoredRow>(store, KV_CONNECTION).await {
+        Some(row) => match normalize_url(&row.url) {
             Ok(url) => {
-                let mut conn = stored_connection(url, row.key_ref, resolved);
+                let conn = stored_connection(url, row.key_ref);
                 // The same check `set` makes: a row saved by an older daemon
                 // is never trusted as it is.
                 let invalid = conn
@@ -706,7 +602,6 @@ pub(super) async fn load(
                     );
                     None
                 } else {
-                    conn.hide_url();
                     startup_env_names.extend_shared(
                         conn.key
                             .as_ref()
@@ -746,24 +641,25 @@ pub(super) async fn load(
         },
         None => None,
     };
-    let cache = kv_read::<CachedCheck>(store, KV_CHECK)
-        .await
-        .filter(|check| !check.url.starts_with("env:"));
+    let cache = kv_read::<CachedCheck>(store, KV_CHECK).await;
     let mut config_checks: BTreeMap<CompactString, CachedCheck> =
         kv_read(store, KV_CONFIG_CHECKS).await.unwrap_or_default();
     config_checks.retain(|name, check| {
+        if check.url.starts_with("env:") {
+            return false;
+        }
         config
             .iter()
-            .any(|conn| conn.name == *name && check.matches(conn))
+            .any(|conn| conn.name == *name && conn.url == check.url)
     });
-    Ok(ProxyState {
+    ProxyState {
         revision: 0,
         config,
         configured_name,
         stored,
         cache,
         config_checks,
-    })
+    }
 }
 
 impl EndpointService {
@@ -885,12 +781,7 @@ impl EndpointService {
         let _writing = self.proxy_writing.lock().await;
         let started = Instant::now();
         let current = || self.account_proxy();
-        let url = url.trim();
-        let resolved = resolve_url(url, &self.secrets, |name| {
-            self.record_gateway_env_name(Some(name));
-        })
-        .await?;
-        let url = match public_url(url) {
+        let url = match normalize_url(url) {
             Ok(url) => url,
             Err(why) => {
                 let check = finish(Outcome::failed(ProxyFailure::BadUrl, why), started);
@@ -900,7 +791,7 @@ impl EndpointService {
                 });
             }
         };
-        let mut conn = stored_connection(url, key, resolved);
+        let conn = stored_connection(url, key);
         for (profile, _) in &conn.profiles {
             if let Err(e) = validate_profile_for_write(profile) {
                 let check = finish(Outcome::failed(ProxyFailure::BadUrl, e.message), started);
@@ -911,7 +802,6 @@ impl EndpointService {
             }
             self.refuse_taken_name(&profile.name).await?;
         }
-        conn.hide_url();
         let check = self.check_proxy(&conn).await;
         if !check.ok {
             return Ok(AccountProxyResult {
@@ -921,7 +811,6 @@ impl EndpointService {
         }
         let cache = CachedCheck {
             url: conn.url.clone(),
-            resolved: conn.resolved.clone(),
             models: check.models.clone(),
             check: check.clone(),
         };
@@ -1003,7 +892,8 @@ impl EndpointService {
             let mut caches = self.proxy.lock().config_checks.clone();
             let mut changed = false;
             for (conn, check) in connections.iter().zip(results) {
-                let (cache, updated) = CachedCheck::refreshed(conn, check, caches.get(&conn.name));
+                let (cache, updated) =
+                    CachedCheck::refreshed(conn.url.clone(), check, caches.get(&conn.name));
                 caches.insert(conn.name.clone(), cache);
                 changed |= updated;
             }
@@ -1029,7 +919,7 @@ impl EndpointService {
             .ok_or_else(|| ServiceError::internal("missing proxy check"))?;
         let previous = {
             let state = self.proxy.lock();
-            state.cached(summary).cloned()
+            state.cache.clone().filter(|c| c.url == url)
         };
         // A failed check drops the saved list: it may no longer be what the
         // proxy at this URL serves.
@@ -1039,7 +929,6 @@ impl EndpointService {
         });
         let cache = CachedCheck {
             url,
-            resolved: summary.resolved.clone(),
             check: check.clone(),
             models,
         };
@@ -1101,10 +990,8 @@ impl EndpointService {
     async fn check_proxy(&self, conn: &Connection) -> ProxyCheck {
         let started = Instant::now();
         let host = host_of(&conn.url);
-        let url = conn
-            .resolved
-            .as_deref()
-            .map_or(conn.url.as_str(), Address::url);
+        let private = self.addresses.get(&conn.name);
+        let url = private.map_or(conn.url.as_str(), |address| address.url());
         let bearer = match &conn.key {
             None => None,
             Some(reference) => {
@@ -1138,10 +1025,14 @@ impl EndpointService {
                 &answer.body,
                 host,
             ),
+            Err(ProbeError::Tls(_)) if private.is_some() => Outcome::failed(
+                ProxyFailure::Tls,
+                format!("the TLS handshake with {host} failed"),
+            ),
             Err(e) => probe_failure(&e, host, self.proxy_timeout),
         };
         let mut check = finish(outcome, started);
-        if let Some(address) = &conn.resolved {
+        if let Some(address) = private {
             check.models.retain(|model| {
                 address.allows(&model.id)
                     && model
@@ -1193,11 +1084,11 @@ mod tests {
         .await
         .unwrap();
         let endpoints = &kernel.deps.endpoints;
-        let conn = stored_connection("http://127.0.0.1:1".into(), None, None);
+        let conn = stored_connection("http://127.0.0.1:1".into(), None);
         let body = br#"{"data":[{"id":"gpt","owned_by":"openai"},
             {"id":"a","owned_by":"Anthropic"},{"id":"local","owned_by":"custom"}]}"#;
         let check = finish(classify(200, None, body, "test"), Instant::now());
-        let (mut cache, _) = CachedCheck::refreshed(&conn, check, None);
+        let (mut cache, _) = CachedCheck::refreshed(conn.url.clone(), check, None);
         cache.models.push(cache.models[1].clone());
         cache.models.extend((0..1025).map(|index| ProxyModel {
             id: format!("extra-{index}").into(),
@@ -1225,18 +1116,23 @@ mod tests {
 
     #[test]
     fn private_proxy_tls_diagnostics() {
+        let address = Address {
+            reference: "env:PROXY_URL".into(),
+            value: Secret::new("https://Private.Example.:8443/r/mock"),
+            host: Secret::new("Private.Example."),
+        };
         for text in [
-            "https://Private.Example:8443/r/mock",
+            address.url(),
             "PRIVATE.example:8443",
             "private.example",
-            "[::1]:443",
-            "::1",
+            "/r/mock/next",
         ] {
             let error = ProbeError::Tls(format!("certificate mismatch: {text}"));
-            let message = |host| probe_failure(&error, host, Duration::ZERO).message.unwrap();
-            assert!(!message("env:PROXY_URL").contains(text));
-            assert!(message("plain.example").contains(text));
-            assert!(message("env:443").contains(text));
+            let message = probe_failure(&error, "env:443", Duration::ZERO)
+                .message
+                .unwrap();
+            assert!(message.contains(text));
+            assert!(!address.allows(&message));
         }
     }
 

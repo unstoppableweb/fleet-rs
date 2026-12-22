@@ -839,10 +839,7 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
                     let remove: Vec<_> = resp
                         .headers()
                         .iter()
-                        .filter(|(name, value)| {
-                            !allowed(name.as_str())
-                                || !value.to_str().is_ok_and(|text| allowed(text))
-                        })
+                        .filter(|(_, value)| !value.to_str().is_ok_and(|text| allowed(text)))
                         .map(|(name, _)| name.clone())
                         .collect();
                     for name in remove {

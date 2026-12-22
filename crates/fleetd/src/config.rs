@@ -1136,7 +1136,7 @@ mod tests {
                 crate::logging::init(Some("debug,hyper_util=trace"), false, logs.path())?.unwrap();
             tracing::debug!(target: "hyper_util::client::legacy::pool", "{MARKER}");
             tracing::debug!("proxy fixture started");
-            check_proxy_address(mode == "present", MARKER).await?;
+            check_proxy_address(&mode, MARKER).await?;
             let log = std::fs::read_to_string(file)?;
             assert!(log.contains("proxy fixture started"));
             assert!(!log.contains(MARKER));
@@ -1145,13 +1145,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move {
-            let url = format!("http://{address}/r/{MARKER}");
-            for echo in [
-                url.clone(),
-                address.to_string(),
-                address.ip().to_string(),
-                url.clone(),
-            ] {
+            let path = format!("/r/{MARKER}");
+            for echo in [address.ip().to_string(), path.clone()] {
                 for probe in 0..3 {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut lines = BufReader::new(&mut stream).lines();
@@ -1173,14 +1168,14 @@ mod tests {
                     };
                     let body = body.to_string();
                     let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-CPA-Version: {echo}\r\nX-CPA-Trace-ID: {echo}\r\nLocation: {url}\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-CPA-Version: {echo}\r\nX-CPA-Trace-ID: {echo}\r\nLocation: {path}/next\r\n\r\n{body}",
                         body.len()
                     );
                     stream.write_all(response.as_bytes()).await.unwrap();
                 }
             }
         });
-        for mode in ["present", "missing", "empty"] {
+        for mode in ["present", "missing", "empty", "invalid"] {
             let mut child = tokio::process::Command::new(std::env::current_exe()?);
             child
                 .args([
@@ -1194,6 +1189,8 @@ mod tests {
                 child.env(NAME, format!("http://{address}/r/{MARKER}"));
             } else if mode == "empty" {
                 child.env(NAME, "");
+            } else if mode == "invalid" {
+                child.env(NAME, MARKER);
             }
             let output = child.output().await?;
             let text = String::from_utf8_lossy(&output.stdout).to_string()
@@ -1205,20 +1202,16 @@ mod tests {
         Ok(())
     }
 
-    async fn check_proxy_address(present: bool, marker: &str) -> anyhow::Result<()> {
+    async fn check_proxy_address(mode: &str, marker: &str) -> anyhow::Result<()> {
         use fleet_daemon::{Kernel, Paths, bus::Delivery, ctx::RequestCtx};
         use fleet_protocol::{request::RequestBody, response::ResponseBody};
 
         const REFERENCE: &str = "env:FLEET_TEST_PROXY_ADDRESS";
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
-        for step in ["config", "config-restart", "set", "restart"] {
-            let text = if step.starts_with("config") {
-                format!("[[account_proxy]]\nname='cpa'\nurl='{REFERENCE}'\n")
-            } else {
-                String::new()
-            };
-            std::fs::write(&path, &text)?;
+        let text = format!("[[account_proxy]]\nname='cpa'\nurl='{REFERENCE}'\n");
+        std::fs::write(&path, &text)?;
+        for _ in 0..2 {
             let cfg = FileConfig::load(&path)?;
             let opened = Kernel::open_with(
                 Paths::new(dir.path()),
@@ -1228,49 +1221,43 @@ mod tests {
                 cfg.routing(),
             )
             .await;
-            if !present {
+            if mode != "present" {
                 let Err(error) = opened else {
-                    panic!("accepted missing proxy address")
+                    panic!("accepted invalid proxy address")
                 };
-                assert_eq!(
-                    error.message,
-                    "account proxy URL variable FLEET_TEST_PROXY_ADDRESS is missing or empty"
-                );
+                if mode == "invalid" {
+                    assert!(!error.message.contains(marker));
+                } else {
+                    assert_eq!(
+                        error.message,
+                        "account proxy URL variable FLEET_TEST_PROXY_ADDRESS is missing or empty"
+                    );
+                }
                 return Ok(());
             }
             let app = opened?;
-            if step.ends_with("restart") {
-                assert!(app.deps.endpoints.account_proxy().unwrap().check.is_none());
-            }
+            assert!(app.deps.endpoints.account_proxy().unwrap().check.is_none());
             let mut sub = app
                 .deps
                 .bus
                 .subscribe(fleet_protocol::SubscriptionFilter::default(), None)?;
-            let request = if step == "set" {
-                RequestBody::SetAccountProxy {
-                    url: REFERENCE.into(),
-                    key: None,
-                }
-            } else {
-                RequestBody::TestAccountProxy
-            };
+            let request = RequestBody::TestAccountProxy;
             let call = async |body| app.handle(&RequestCtx::internal(), body).await;
             let Ok(ResponseBody::AccountProxyResult(result)) = call(request).await else {
                 panic!("proxy probe")
             };
             assert!(result.check.ok);
             assert!(result.check.models.iter().any(|model| model.id == "safe"));
-            assert!(!serde_json::to_string(&result)?.contains("127.0.0.1"));
+            let visible = |text: &str| !text.contains("127.0.0.1") && !text.contains(marker);
+            assert!(visible(&serde_json::to_string(&result)?));
             assert_eq!(result.proxy.unwrap().url, REFERENCE);
             let Ok(ResponseBody::Endpoints(list)) = call(RequestBody::ListEndpoints).await else {
                 panic!("endpoint list")
             };
-            assert!(
-                list.len() == 3
-                    && list
-                        .iter()
-                        .all(|entry| entry.profile.base_url.starts_with(REFERENCE))
-            );
+            assert_eq!(list.len(), 3);
+            for entry in list {
+                assert_eq!(entry.profile.base_url, REFERENCE);
+            }
             let id = fleet_daemon::endpoints::config_profile_id("cpa-codex");
             let Ok(ResponseBody::EndpointTest(probe)) =
                 call(RequestBody::TestEndpoint { id }).await
@@ -1279,8 +1266,8 @@ mod tests {
             };
             assert!(probe.ok);
             assert!(probe.models.iter().any(|model| model == "safe"));
-            assert!(!serde_json::to_string(&probe)?.contains("127.0.0.1"));
-            check_proxy_redirect(&app).await?;
+            assert!(visible(&serde_json::to_string(&probe)?));
+            check_proxy_redirect(&app, marker).await?;
             while let Some(Some(Delivery::Event(event))) =
                 futures::FutureExt::now_or_never(sub.next())
             {
@@ -1302,7 +1289,7 @@ mod tests {
         Ok(())
     }
 
-    async fn check_proxy_redirect(app: &fleet_daemon::Kernel) -> anyhow::Result<()> {
+    async fn check_proxy_redirect(app: &fleet_daemon::Kernel, marker: &str) -> anyhow::Result<()> {
         use fleet_core::model::{HarnessKind, HarnessRef};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -1341,7 +1328,7 @@ mod tests {
         stream.read_to_string(&mut response).await?;
         assert!(response.starts_with("HTTP/1.1 302"));
         assert!(!response.to_ascii_lowercase().contains("location:"));
-        assert!(!response.contains("127.0.0.1"));
+        assert!(!response.contains("127.0.0.1") && !response.contains(marker));
         assert!(!serde_json::to_string(&endpoints.route_stats(session))?.contains("127.0.0.1"));
         Ok(())
     }

@@ -848,7 +848,7 @@ impl EndpointService {
             QuotaHarness::Codex => codex_windows(&call.body),
         }
         .ok_or(Stop::Failed)?;
-        let address = self.proxy.lock().configured_address(&source.connection);
+        let address = self.addresses.get(&source.connection);
         if let Some(address) = address {
             quota.windows.retain(|window| {
                 address.allows(&window.name)

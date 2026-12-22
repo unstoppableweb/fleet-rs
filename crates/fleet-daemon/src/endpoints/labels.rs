@@ -94,7 +94,7 @@ impl Labels {
             (Arc::clone(&cache.labels), refresh)
         };
         if refresh {
-            let address = svc.proxy.lock().configured_address(connection);
+            let address = svc.addresses.get(connection).cloned();
             let source = Arc::clone(source);
             let svc = Arc::clone(svc);
             tokio::spawn(async move { source.refresh(&svc, address.as_deref()).await });

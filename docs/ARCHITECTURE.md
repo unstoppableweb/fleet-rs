@@ -6361,11 +6361,9 @@ and warns and skips configured gateway or proxy entries that name reserved varia
 A skipped entry still shadows its profile names. Lookups for those names fail and
 refer to the startup warning. Any configured proxy still shadows the stored proxy,
 even if the names differ and the daemon skips the configured proxy.
-`[[account_proxy]].url` and `fleet proxy set --url` accept `env:NAME`.
-The daemon resolves active references at startup or set time. An unset or
-empty variable fails with its name only. The address stays in memory;
-profiles, saved connections, check caches and diagnostics use the reference.
-Plain URLs keep their existing behavior.
+In `[[account_proxy]]`, `url = "env:NAME"` reads the address at startup.
+An unset or empty variable fails with its name only. The address stays
+in memory; profiles and checks use the reference.
 
 Gateway credentials, proxy URL references and both account-proxy keys cannot
 use an `env:` reference to a reserved process name. The reserved names are `FLEET_SESSION_HOME`,
@@ -8879,13 +8877,10 @@ one connection. It comes from one of two places:
   re-check drops them). Config connections keep the last successful list by
   name and URL in `account_proxy.config_checks.v2`. Neither cache reads checks
   saved before plain-http `localhost` was pinned. A restart restores checks
-  only for literal addresses, without a network call. An `env:NAME` check
-  matches both the reference and the resolved address in memory. Neither
-  the address nor its hash is persisted. `remove` deletes both stored rows.
-- *Private addresses.* A shadowed saved URL is not resolved. Its environment
-  name is still excluded from harness inheritance, as are valid URL names
-  on entries rejected later. Probes and route diagnostics omit text that
-  echoes the private host, including response headers and error JSON.
+  only for literal addresses, without a network call. `remove` deletes
+  both stored rows.
+- *Private addresses.* Probes and route diagnostics omit text that echoes
+  the private host or path, including response header values and error JSON.
   Both daemon log sinks suppress debug and trace from Hyper's legacy client
   for every route because its pool and connector print destinations.
 - *Precedence.* A `[[account_proxy]]` connection is the one in force: the API

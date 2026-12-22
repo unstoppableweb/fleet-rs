@@ -639,6 +639,7 @@ async fn attribution_headers_are_captured_per_route() {
     let up = spawn_upstream().await;
     let gw = gateway().await;
     let mut spec = bearer_spec(up.base(), REAL);
+    spec.response_text_allowed = Some(Arc::new(|text| !text.contains("cpa")));
     spec.attribution_headers = vec![
         HeaderName::from_static("x-cpa-trace-id"),
         HeaderName::from_static("x-cpa-version"),
