@@ -5216,18 +5216,25 @@ updates instead:
      errors, other enumeration failures, and surviving holders also
      stop reuse and leave the old row unchanged. On Windows, the sweep detects
      active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target and walking handle-relative
-     components without following reparse points, matching 128-bit directory
-     file identity), reports each PID, executable image name, and static
-     refusal reason for unverified processes, and returns conflict without
-     terminating processes. Only processes proven to have exited, proven to
-     belong to a different user, or proven to have both executable and working
-     directory outside the checkout clear; any unreadable or unproven process
-     (access denied on process open, unavailable token or start-time identity,
-     cross-logon session, unreadable working directory, denied handle-relative
-     path traversal, or network or directory-mounted volume working directory)
-     is classified as `Unknown` and refuses reuse. An incomplete ancestor walk
-     (for example, a recycled launcher PID) also refuses reuse.
+     their validated `HarddiskVolume` target, inspecting each process's live
+     duplicated working-directory handle and 128-bit directory file identity,
+     and walking handle-relative components without following reparse points),
+     reports each PID, executable image name, and static refusal reason for
+     unverified processes, and returns conflict without terminating processes.
+     Only processes proven to have exited, proven to belong to a different
+     account, excluded by verified `(pid, start_time)` ancestor identity
+     (confirmed across a post-open snapshot when limited-open is denied) plus
+     kernel PIDs `0` and `4`, or proven across a converged process-set rescan
+     to have both executable and bound live working-directory object outside
+     the checkout (with no cross-volume directory mount) clear; any other
+     access-denied, unreadable, or unproven process (access denied on process
+     open, unavailable token or start-time identity, cross-logon session,
+     empty, drifted, or unverified live working-directory handle, denied
+     handle-relative path traversal, or network or directory-mounted volume
+     working directory) is classified as `Unknown` and refuses reuse. An
+     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
+     incomplete ancestor walk (for example, a recycled launcher PID) also
+     refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:

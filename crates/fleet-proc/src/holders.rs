@@ -122,9 +122,12 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
 /// file identity without terminating processes, returning
 /// [`ProcError::HoldersDetected`] with each process ID, executable image name,
 /// and static refusal reason when unverified (Fleet-owned children inside Job
-/// Objects are stopped through their Job Object). Any unreadable or unproven
-/// process, network or directory-mounted volume path, or failed enumeration or
-/// ancestor verification refuses reuse.
+/// Objects are stopped through their Job Object). Reuse clears only when every
+/// process on the host is proven exited, another user account, a verified
+/// `(pid, start_time)` ancestor (plus kernel PIDs `0` and `4`), or outside the
+/// checkout across a converged rescan; any other access-denied, unreadable, or
+/// unproven process, network or directory-mounted volume path, or failed
+/// enumeration or ancestor verification refuses reuse.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn sweep(path: &Path) -> crate::Result<()> {
     let path = path.to_path_buf();
@@ -149,29 +152,23 @@ pub async fn sweep(_path: &std::path::Path) -> crate::Result<()> {
 #[cfg(windows)]
 fn sweep_blocking(path: &Path) -> crate::Result<()> {
     let checkout_id = platform::checkout_file_id(path)?;
-    let excluded = platform::excluded_pids()?;
+    let excluded = platform::excluded_processes()?;
     let current_identity = platform::current_token_identity()?;
-    sweep_windows_with(|| platform::scan_holders(checkout_id, &excluded, &current_identity))
+    platform::sweep_converged(checkout_id, &excluded, &current_identity)
 }
 
 #[cfg(windows)]
-fn sweep_windows_with(
-    mut scan: impl FnMut() -> crate::Result<Vec<HolderProcess>>,
-) -> crate::Result<()> {
-    let mut holders = scan()?;
-    if !holders.is_empty() {
-        holders.sort_by(|a, b| {
-            a.pid
-                .cmp(&b.pid)
-                .then_with(|| a.reason.is_some().cmp(&b.reason.is_some()))
-                .then_with(|| a.image.is_none().cmp(&b.image.is_none()))
-                .then_with(|| a.image.cmp(&b.image))
-                .then_with(|| a.reason.cmp(&b.reason))
-        });
-        holders.dedup_by_key(|holder| holder.pid);
-        return Err(ProcError::HoldersDetected { holders });
-    }
-    Ok(())
+fn sort_and_dedup_holders(mut holders: Vec<HolderProcess>) -> Vec<HolderProcess> {
+    holders.sort_by(|a, b| {
+        a.pid
+            .cmp(&b.pid)
+            .then_with(|| a.reason.is_some().cmp(&b.reason.is_some()))
+            .then_with(|| a.image.is_none().cmp(&b.image.is_none()))
+            .then_with(|| a.image.cmp(&b.image))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    holders.dedup_by_key(|holder| holder.pid);
+    holders
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -997,10 +994,10 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{OsString, c_void};
     use std::io;
-    use std::mem::{MaybeUninit, offset_of, size_of};
+    use std::mem::{MaybeUninit, align_of, offset_of, size_of};
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::io::{
         AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
@@ -1008,10 +1005,14 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::ptr;
 
+    #[cfg(not(target_pointer_width = "64"))]
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    #[cfg(target_pointer_width = "64")]
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA,
-        ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-        LUID, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     #[cfg(test)]
     use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinWorldSid};
@@ -1029,17 +1030,22 @@ mod platform {
         SYNCHRONIZE,
     };
     #[cfg(target_pointer_width = "64")]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFinalPathNameByHandleW,
+    };
+    #[cfg(target_pointer_width = "64")]
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    #[cfg(not(target_pointer_width = "64"))]
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    #[cfg(target_pointer_width = "64")]
-    use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
     };
+    #[cfg(target_pointer_width = "64")]
+    use windows_sys::Win32::System::Threading::{PROCESS_DUP_HANDLE, PROCESS_VM_READ};
 
     use crate::error::{HolderProcess, ProcError, Result};
     use crate::identity::{self, ParentChain, ParentChainStop, StartTime};
@@ -1047,11 +1053,34 @@ mod platform {
 
     const SYSTEM_PID: u32 = 4;
     const ANCESTOR_WALK_DEPTH: usize = 64;
+    const MAX_SCAN_PASSES: usize = 5;
     const INITIAL_IMAGE_NAME_CAP: usize = 1024;
     const MAX_IMAGE_NAME_CAP: usize = 32_768;
     const INITIAL_DOS_DEVICE_CAP: usize = 1024;
     const MAX_DOS_DEVICE_CAP: usize = 32_768;
+    const INITIAL_VOLUME_MOUNT_CAP: usize = 512;
+    const MAX_VOLUME_MOUNT_CAP: usize = 32_768;
     const MAX_REPARSE_HOPS: usize = 16;
+    #[cfg(target_pointer_width = "64")]
+    const INITIAL_SPI_BUFFER_BYTES: usize = 512 * 1024;
+    #[cfg(target_pointer_width = "64")]
+    const MAX_SPI_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+    #[cfg(target_pointer_width = "64")]
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    #[cfg(target_pointer_width = "64")]
+    const SPI_FIXED_STRUCT_SIZE: usize = 0x100;
+    #[cfg(target_pointer_width = "64")]
+    const STI_STRUCT_SIZE: usize = 0x50;
+    #[cfg(target_pointer_width = "64")]
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32.cast_signed();
+    #[cfg(target_pointer_width = "64")]
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    #[cfg(target_pointer_width = "64")]
+    const VOLUME_NAME_GUID: u32 = 0x1;
+    #[cfg(target_pointer_width = "64")]
+    const VOLUME_NAME_NT: u32 = 0x2;
+    #[cfg(target_pointer_width = "64")]
+    const OBJECT_TYPE_INFORMATION_CLASS: u32 = 2;
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
@@ -1103,13 +1132,13 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     const PARAMS_FLAGS_OFFSET: usize = 0x08;
     #[cfg(target_pointer_width = "64")]
-    const PARAMS64_CURRENT_DIRECTORY_DOS_PATH_OFFSET: usize = 0x38;
+    const PARAMS64_CURRENT_DIRECTORY_OFFSET: usize = 0x38;
     #[cfg(target_pointer_width = "64")]
-    const PARAMS32_CURRENT_DIRECTORY_DOS_PATH_OFFSET: usize = 0x24;
+    const PARAMS32_CURRENT_DIRECTORY_OFFSET: usize = 0x24;
     #[cfg(target_pointer_width = "64")]
     const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x01;
     #[cfg(target_pointer_width = "64")]
-    const MAX_UNICODE_STRING_BYTES: u16 = 65_534;
+    const MAX_PEB_CWD_BYTES: usize = 65_534;
 
     #[repr(C)]
     struct NtUnicodeString {
@@ -1190,24 +1219,40 @@ mod platform {
 
     #[cfg(target_pointer_width = "64")]
     #[repr(C)]
-    struct UnicodeString64 {
-        length: u16,
-        maximum_length: u16,
-        _pad: u32,
-        buffer: usize,
+    struct SystemProcessInformationHeader {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        working_set_private_size: i64,
+        hard_fault_count: u32,
+        number_of_threads_high_watermark: u32,
+        cycle_time: u64,
+        create_time: i64,
+        user_time: i64,
+        kernel_time: i64,
+        image_name: NtUnicodeString,
+        base_priority: i32,
+        _pad0: u32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+        handle_count: u32,
+        session_id: u32,
     }
     #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(size_of::<UnicodeString64>() == 16);
-
+    const _: () = assert!(size_of::<SystemProcessInformationHeader>() == 0x68);
     #[cfg(target_pointer_width = "64")]
-    #[repr(C)]
-    struct UnicodeString32 {
-        length: u16,
-        maximum_length: u16,
-        buffer: u32,
-    }
+    const _: () = assert!(size_of::<SystemProcessInformationHeader>() <= SPI_FIXED_STRUCT_SIZE);
     #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(size_of::<UnicodeString32>() == 8);
+    const _: () = assert!(align_of::<SystemProcessInformationHeader>() == 8);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(offset_of!(SystemProcessInformationHeader, number_of_threads) == 0x04);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(offset_of!(SystemProcessInformationHeader, create_time) == 0x20);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(offset_of!(SystemProcessInformationHeader, image_name) == 0x38);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(offset_of!(SystemProcessInformationHeader, unique_process_id) == 0x50);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(offset_of!(SystemProcessInformationHeader, session_id) == 0x64);
 
     #[link(name = "ntdll")]
     unsafe extern "system" {
@@ -1241,6 +1286,23 @@ mod platform {
             process_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
+
+        #[cfg(target_pointer_width = "64")]
+        fn NtQueryObject(
+            handle: HANDLE,
+            object_information_class: u32,
+            object_information: *mut c_void,
+            object_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+
+        #[cfg(target_pointer_width = "64")]
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -1254,6 +1316,13 @@ mod platform {
             out_buffer_size: u32,
             bytes_returned: *mut u32,
             overlapped: *mut c_void,
+        ) -> i32;
+
+        fn GetVolumePathNamesForVolumeNameW(
+            volume_name: *const u16,
+            volume_path_names: *mut u16,
+            buffer_length: u32,
+            return_length: *mut u32,
         ) -> i32;
     }
 
@@ -1282,6 +1351,34 @@ mod platform {
         Inside,
         Outside,
         Unknown,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WalkContainment {
+        Inside,
+        Outside {
+            leaf_id: Option<FileId>,
+            leaf_is_dir: bool,
+        },
+        Unknown,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SnapshotProcess {
+        pid: u32,
+        image: Option<String>,
+        session_id: Option<u32>,
+        create_time: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct LiveCwdObject {
+        file_id: FileId,
+        local_disk_volume: bool,
+        live_nt_path: Option<PathBuf>,
+        live_guid_path: Option<PathBuf>,
+        live_dos_path: Option<PathBuf>,
+        peb_dos_path: PathBuf,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1330,7 +1427,7 @@ mod platform {
     }
 
     enum CwdRead {
-        Path(PathBuf),
+        Live(LiveCwdObject),
         Exited,
         DifferentUser,
         AccessDenied,
@@ -1346,23 +1443,45 @@ mod platform {
         exe_state: Containment,
     }
 
-    pub(super) fn excluded_pids() -> Result<HashSet<u32>> {
-        excluded_pids_from(
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct ExcludedProcesses {
+        self_id: (u32, StartTime),
+        ancestors: HashSet<(u32, StartTime)>,
+    }
+
+    impl ExcludedProcesses {
+        const fn self_id(&self) -> (u32, StartTime) {
+            self.self_id
+        }
+
+        fn contains_identity(&self, pid: u32, start_time: StartTime) -> bool {
+            self.ancestors.contains(&(pid, start_time))
+        }
+    }
+
+    pub(super) fn excluded_processes() -> Result<ExcludedProcesses> {
+        excluded_processes_from(
             std::process::id(),
             identity::walk_parent_chain_current(ANCESTOR_WALK_DEPTH),
         )
     }
 
-    fn excluded_pids_from(
+    fn excluded_processes_from(
         self_pid: u32,
         walked: Option<(u64, ParentChain)>,
-    ) -> Result<HashSet<u32>> {
-        let Some((_, chain)) = walked else {
+    ) -> Result<ExcludedProcesses> {
+        let Some((self_start, chain)) = walked else {
             return Err(ProcError::Io {
                 context: "walking Windows ancestor chain",
                 source: io::Error::other("current process ancestor chain unavailable"),
             });
         };
+        if self_pid == 0 || self_start == 0 {
+            return Err(ProcError::Io {
+                context: "walking Windows ancestor chain",
+                source: io::Error::other("current process identity unavailable"),
+            });
+        }
         if !matches!(
             chain.stop,
             ParentChainStop::Root | ParentChainStop::ParentGone
@@ -1375,14 +1494,21 @@ mod platform {
                 )),
             });
         }
-        let mut excluded = HashSet::with_capacity(chain.chain.len() + 3);
-        excluded.insert(0);
-        excluded.insert(SYSTEM_PID);
-        excluded.insert(self_pid);
-        for (pid, _) in chain.chain {
-            excluded.insert(pid);
+        let mut ancestors = HashSet::with_capacity(chain.chain.len() + 1);
+        ancestors.insert((self_pid, self_start));
+        for (pid, start) in chain.chain {
+            if pid == 0 || start == 0 {
+                return Err(ProcError::Io {
+                    context: "walking Windows ancestor chain",
+                    source: io::Error::other("ancestor process identity unavailable"),
+                });
+            }
+            ancestors.insert((pid, start));
         }
-        Ok(excluded)
+        Ok(ExcludedProcesses {
+            self_id: (self_pid, self_start),
+            ancestors,
+        })
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1435,6 +1561,7 @@ mod platform {
 
         fn drive_type(&self, drive: u8) -> u32;
         fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>>;
+        fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>>;
         fn open_root(&self, root: &ValidatedVolumeRoot) -> std::result::Result<Self::Handle, u32>;
         fn is_local_disk_volume(&self, handle: &Self::Handle) -> bool;
         fn open_relative(
@@ -1857,6 +1984,67 @@ mod platform {
         file_id_from_file_id_info(&info)
     }
 
+    fn query_volume_mount_paths(volume_guid: &str) -> Option<Vec<PathBuf>> {
+        let mut wide_vol: Vec<u16> = volume_guid.encode_utf16().collect();
+        if wide_vol.is_empty() || wide_vol.contains(&0) {
+            return None;
+        }
+        wide_vol.push(0);
+        let mut cap = INITIAL_VOLUME_MOUNT_CAP;
+        while cap <= MAX_VOLUME_MOUNT_CAP {
+            let mut buf = vec![0u16; cap];
+            let cap_u32 = u32::try_from(buf.len()).ok()?;
+            let mut ret_len: u32 = 0;
+            // SAFETY: `wide_vol` is null-terminated UTF-16 and `buf` is writable for `cap_u32` units.
+            let ok = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    wide_vol.as_ptr(),
+                    buf.as_mut_ptr(),
+                    cap_u32,
+                    &raw mut ret_len,
+                )
+            };
+            if ok != 0 {
+                let len = usize::try_from(ret_len).ok()?.min(buf.len());
+                return Some(
+                    buf[..len]
+                        .split(|&u| u == 0)
+                        .take_while(|s| !s.is_empty())
+                        .map(|s| PathBuf::from(OsString::from_wide(s)))
+                        .collect(),
+                );
+            }
+            // SAFETY: Reads the thread-local Win32 error set by `GetVolumePathNamesForVolumeNameW`.
+            if unsafe { GetLastError() } != ERROR_MORE_DATA {
+                return None;
+            }
+            cap = cap.saturating_mul(2).max(usize::try_from(ret_len).ok()?);
+        }
+        None
+    }
+
+    fn extract_volume_guid_prefix(path: &Path) -> Option<String> {
+        const PREFIX: &str = r"\\?\Volume{";
+        let text = path.to_str()?;
+        let rest = text.get(PREFIX.len()..)?;
+        if !text[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        let (guid, after) = rest.split_once('}')?;
+        if guid.is_empty()
+            || !guid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            || (!after.is_empty() && !after.starts_with('\\'))
+        {
+            return None;
+        }
+        Some(format!(r"\\?\Volume{{{guid}}}\"))
+    }
+
+    fn is_plain_drive_root_mount(path: &Path) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        matches!(wide.as_slice(), [d, 0x3A, 0x5C] if u8::try_from(*d).is_ok_and(|b| b.is_ascii_alphabetic()))
+    }
+
     struct WinFsOps;
 
     impl WalkOps for WinFsOps {
@@ -1868,6 +2056,10 @@ mod platform {
 
         fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>> {
             query_dos_device_first(drive)
+        }
+
+        fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>> {
+            query_volume_mount_paths(volume_guid)
         }
 
         fn open_root(&self, root: &ValidatedVolumeRoot) -> std::result::Result<Self::Handle, u32> {
@@ -2213,28 +2405,129 @@ mod platform {
         checkout_id: FileId,
         ops: &O,
     ) -> Containment {
+        match walk_path_against_checkout_with(path, checkout_id, ops) {
+            WalkContainment::Inside => Containment::Inside,
+            WalkContainment::Outside { .. } => Containment::Outside,
+            WalkContainment::Unknown => Containment::Unknown,
+        }
+    }
+
+    fn classify_live_cwd(live: &LiveCwdObject, checkout_id: FileId) -> Containment {
+        classify_live_cwd_with(live, checkout_id, &WinFsOps)
+    }
+
+    fn classify_live_cwd_with<O: WalkOps>(
+        live: &LiveCwdObject,
+        checkout_id: FileId,
+        ops: &O,
+    ) -> Containment {
+        if !live.local_disk_volume {
+            return Containment::Unknown;
+        }
+        if live.file_id == checkout_id {
+            return Containment::Inside;
+        }
+        if live.peb_dos_path.as_os_str().is_empty() {
+            return Containment::Unknown;
+        }
+        let matches_leaf = |walk: WalkContainment| {
+            matches!(
+                walk,
+                WalkContainment::Outside {
+                    leaf_id: Some(id),
+                    leaf_is_dir: true,
+                } if id == live.file_id
+            )
+        };
+        if live.file_id.volume_serial == checkout_id.volume_serial {
+            let Some(nt_path) = live.live_nt_path.as_deref() else {
+                return Containment::Unknown;
+            };
+            let nt_walk = walk_path_against_checkout_with(nt_path, checkout_id, ops);
+            if matches!(nt_walk, WalkContainment::Inside) {
+                return Containment::Inside;
+            }
+            if !matches_leaf(nt_walk) {
+                return Containment::Unknown;
+            }
+            let peb_walk = walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops);
+            if matches!(peb_walk, WalkContainment::Inside) {
+                return Containment::Inside;
+            }
+            return if matches_leaf(peb_walk) {
+                Containment::Outside
+            } else {
+                Containment::Unknown
+            };
+        }
+
+        // Different volume: never fall back to `live_nt_path`. Check positive
+        // `Inside` containment on DOS and PEB paths before gating `Outside` on
+        // MountMgr volume mount paths.
+        let dos_walk = live
+            .live_dos_path
+            .as_deref()
+            .map(|p| walk_path_against_checkout_with(p, checkout_id, ops));
+        if matches!(dos_walk, Some(WalkContainment::Inside)) {
+            return Containment::Inside;
+        }
+        let peb_walk = walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops);
+        if matches!(peb_walk, WalkContainment::Inside) {
+            return Containment::Inside;
+        }
+        let Some(dos_walk) = dos_walk else {
+            return Containment::Unknown;
+        };
+        if !matches_leaf(dos_walk) || !matches_leaf(peb_walk) {
+            return Containment::Unknown;
+        }
+        let Some(vol_guid) = live
+            .live_guid_path
+            .as_deref()
+            .and_then(extract_volume_guid_prefix)
+        else {
+            return Containment::Unknown;
+        };
+        let Some(mounts) = ops.volume_mount_paths(&vol_guid) else {
+            return Containment::Unknown;
+        };
+        if !mounts.is_empty() && mounts.iter().all(|mp| is_plain_drive_root_mount(mp)) {
+            Containment::Outside
+        } else {
+            Containment::Unknown
+        }
+    }
+
+    fn walk_path_against_checkout_with<O: WalkOps>(
+        path: &Path,
+        checkout_id: FileId,
+        ops: &O,
+    ) -> WalkContainment {
         let mut hops = 0usize;
         let Some(mut current) = parse_input_local_path(path)
             .and_then(|p| validate_and_resolve_local_root(p, &mut hops, ops))
         else {
-            return Containment::Unknown;
+            return WalkContainment::Unknown;
         };
 
         'restart: loop {
             let Ok(mut cur_handle) = ops.open_root(&current.root) else {
-                return Containment::Unknown;
+                return WalkContainment::Unknown;
             };
             if !ops.is_local_disk_volume(&cur_handle) {
-                return Containment::Unknown;
+                return WalkContainment::Unknown;
             }
             let Ok(root_id) = ops.file_id(&cur_handle) else {
-                return Containment::Unknown;
+                return WalkContainment::Unknown;
             };
             if root_id == checkout_id {
-                return Containment::Inside;
+                return WalkContainment::Inside;
             }
             if current.comps.is_empty() {
-                return Containment::Outside;
+                return WalkContainment::Outside {
+                    leaf_id: Some(root_id),
+                    leaf_is_dir: true,
+                };
             }
 
             let mut idx = 0usize;
@@ -2244,68 +2537,81 @@ mod platform {
                     match open_relative_step(ops, &cur_handle, &current.comps[idx], is_leaf) {
                         Ok(handle) => handle,
                         Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                            return Containment::Outside;
+                            return WalkContainment::Outside {
+                                leaf_id: None,
+                                leaf_is_dir: false,
+                            };
                         }
-                        Err(_) => return Containment::Unknown,
+                        Err(_) => return WalkContainment::Unknown,
                     };
 
                 let Ok(attr_tag) = ops.attr_tag(&step_handle) else {
-                    return Containment::Unknown;
+                    return WalkContainment::Unknown;
                 };
                 if (attr_tag.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
                     let Ok(id) = ops.file_id(&step_handle) else {
-                        return Containment::Unknown;
+                        return WalkContainment::Unknown;
                     };
                     if id == checkout_id {
-                        return Containment::Inside;
+                        return WalkContainment::Inside;
                     }
+                    let is_dir = (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     if !is_leaf {
-                        if (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                            return Containment::Unknown;
+                        if !is_dir {
+                            return WalkContainment::Unknown;
                         }
                         cur_handle = step_handle;
                         idx += 1;
                         continue;
                     }
-                    return Containment::Outside;
+                    return WalkContainment::Outside {
+                        leaf_id: Some(id),
+                        leaf_is_dir: is_dir,
+                    };
                 }
 
                 match attr_tag.reparse_tag {
                     IO_REPARSE_TAG_WOF => {
                         if !is_leaf || (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            return Containment::Unknown;
+                            return WalkContainment::Unknown;
                         }
                         let Ok(id) = ops.file_id(&step_handle) else {
-                            return Containment::Unknown;
+                            return WalkContainment::Unknown;
                         };
                         return if id == checkout_id {
-                            Containment::Inside
+                            WalkContainment::Inside
                         } else {
-                            Containment::Outside
+                            WalkContainment::Outside {
+                                leaf_id: Some(id),
+                                leaf_is_dir: false,
+                            }
                         };
                     }
                     IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT => {
                         hops = hops.saturating_add(1);
                         if hops > MAX_REPARSE_HOPS {
-                            return Containment::Unknown;
+                            return WalkContainment::Unknown;
                         }
                         let Some(target) =
                             ops.read_reparse_target(&step_handle, attr_tag.reparse_tag)
                         else {
-                            return Containment::Unknown;
+                            return WalkContainment::Unknown;
                         };
                         let Some(next_path) =
                             resolve_reparse_path(&current, idx, target, &mut hops, ops)
                         else {
-                            return Containment::Unknown;
+                            return WalkContainment::Unknown;
                         };
                         current = next_path;
                         continue 'restart;
                     }
-                    _ => return Containment::Unknown,
+                    _ => return WalkContainment::Unknown,
                 }
             }
-            return Containment::Outside;
+            return WalkContainment::Outside {
+                leaf_id: None,
+                leaf_is_dir: false,
+            };
         }
     }
 
@@ -2483,6 +2789,155 @@ mod platform {
         (!name.is_empty()).then(|| name.into_owned())
     }
 
+    #[cfg(target_pointer_width = "64")]
+    fn snapshot_processes() -> Result<Vec<SnapshotProcess>> {
+        let mut cap_bytes = INITIAL_SPI_BUFFER_BYTES;
+        let (buf, valid_len) = loop {
+            let words = cap_bytes.div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let byte_len = buf.len().saturating_mul(size_of::<u64>());
+            let buf_len_u32 = u32::try_from(byte_len).map_err(|_| ProcError::Io {
+                context: "sizing Windows process snapshot buffer",
+                source: io::Error::other("process snapshot buffer size overflow"),
+            })?;
+            let mut ret_len: u32 = 0;
+            // SAFETY: `buf` is 8-byte aligned and writable for `buf_len_u32` bytes.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    buf_len_u32,
+                    &raw mut ret_len,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let needed = usize::try_from(ret_len).unwrap_or(0).saturating_add(65_536);
+                let next_cap = cap_bytes.saturating_mul(2).max(needed);
+                if next_cap > MAX_SPI_BUFFER_BYTES {
+                    return Err(ProcError::Io {
+                        context: "querying Windows process snapshot",
+                        source: io::Error::other("process snapshot exceeds maximum buffer size"),
+                    });
+                }
+                cap_bytes = next_cap;
+                continue;
+            }
+            if status < 0 {
+                return Err(ProcError::Io {
+                    context: "querying Windows process snapshot",
+                    source: io::Error::other(format!(
+                        "NtQuerySystemInformation failed: 0x{:08X}",
+                        status.cast_unsigned()
+                    )),
+                });
+            }
+            let valid_len = usize::try_from(ret_len)
+                .ok()
+                .filter(|&n| n <= byte_len)
+                .ok_or_else(|| ProcError::Io {
+                    context: "querying Windows process snapshot",
+                    source: io::Error::other("invalid process snapshot length"),
+                })?;
+            break (buf, valid_len);
+        };
+        parse_spi_snapshot(&buf, valid_len)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn parse_spi_snapshot(buf: &[u64], valid_len: usize) -> Result<Vec<SnapshotProcess>> {
+        let spi_err = |msg| ProcError::Io {
+            context: "querying Windows process snapshot",
+            source: io::Error::other(msg),
+        };
+        let byte_len = buf.len().saturating_mul(size_of::<u64>());
+        if valid_len < SPI_FIXED_STRUCT_SIZE || valid_len > byte_len {
+            return Err(spi_err("invalid process snapshot length"));
+        }
+        let buf_start = buf.as_ptr() as usize;
+        let Some(buf_end) = buf_start.checked_add(valid_len) else {
+            return Err(spi_err("process snapshot address overflow"));
+        };
+        let mut processes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0usize;
+        loop {
+            if offset
+                .checked_add(SPI_FIXED_STRUCT_SIZE)
+                .is_none_or(|end| end > valid_len)
+            {
+                return Err(spi_err("truncated Windows process snapshot"));
+            }
+            // SAFETY: `offset + SPI_FIXED_STRUCT_SIZE <= valid_len <= buf.len() * 8` and
+            // `size_of::<SystemProcessInformationHeader>() <= SPI_FIXED_STRUCT_SIZE`.
+            let header = unsafe {
+                let ptr = buf.as_ptr().cast::<u8>().add(offset);
+                ptr::read_unaligned(ptr.cast::<SystemProcessInformationHeader>())
+            };
+            let record_min = usize::try_from(header.number_of_threads)
+                .ok()
+                .and_then(|n| n.checked_mul(STI_STRUCT_SIZE))
+                .and_then(|bytes| SPI_FIXED_STRUCT_SIZE.checked_add(bytes))
+                .ok_or_else(|| spi_err("truncated Windows process snapshot"))?;
+            if offset
+                .checked_add(record_min)
+                .is_none_or(|end| end > valid_len)
+            {
+                return Err(spi_err("truncated Windows process snapshot"));
+            }
+            if let Ok(pid) = u32::try_from(header.unique_process_id)
+                && seen.insert(pid)
+            {
+                let image = if header.image_name.length > 0
+                    && header.image_name.length.is_multiple_of(2)
+                    && !header.image_name.buffer.is_null()
+                {
+                    let img_start = header.image_name.buffer as usize;
+                    let img_bytes = usize::from(header.image_name.length);
+                    if img_start >= buf_start
+                        && img_start
+                            .checked_add(img_bytes)
+                            .is_some_and(|end| end <= buf_end)
+                    {
+                        let units = img_bytes / 2;
+                        // SAFETY: `img_start..img_start+img_bytes` lies within `buf[..valid_len]`.
+                        let wide: Vec<u16> = (0..units)
+                            .map(|i| unsafe {
+                                ptr::read_unaligned(header.image_name.buffer.add(i))
+                            })
+                            .collect();
+                        let name = OsString::from_wide(&wide).to_string_lossy().into_owned();
+                        (!name.is_empty()).then_some(name)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let create_time = u64::try_from(header.create_time).ok().filter(|&t| t > 0);
+                processes.push(SnapshotProcess {
+                    pid,
+                    image,
+                    session_id: Some(header.session_id),
+                    create_time,
+                });
+            }
+            if header.next_entry_offset == 0 {
+                break;
+            }
+            let next = usize::try_from(header.next_entry_offset)
+                .ok()
+                .filter(|&step| step >= record_min)
+                .and_then(|step| offset.checked_add(step))
+                .ok_or_else(|| spi_err("truncated Windows process snapshot"))?;
+            offset = next;
+        }
+        if processes.is_empty() {
+            return Err(spi_err("empty Windows process snapshot"));
+        }
+        Ok(processes)
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
     fn snapshot_image_name(entry: &PROCESSENTRY32W) -> Option<String> {
         let end = entry
             .szExeFile
@@ -2498,7 +2953,8 @@ mod platform {
         (!name.is_empty()).then_some(name)
     }
 
-    fn snapshot_processes() -> Result<Vec<(u32, Option<String>)>> {
+    #[cfg(not(target_pointer_width = "64"))]
+    fn snapshot_processes() -> Result<Vec<SnapshotProcess>> {
         // SAFETY: `CreateToolhelp32Snapshot` accepts integer flags and returns
         // either null, `INVALID_HANDLE_VALUE`, or a fresh owned snapshot handle.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -2525,9 +2981,6 @@ mod platform {
         if first_ok == 0 {
             // SAFETY: Reads the thread-local Win32 error set by `Process32FirstW`.
             let err = unsafe { GetLastError() };
-            if err == ERROR_NO_MORE_FILES {
-                return Ok(Vec::new());
-            }
             return Err(ProcError::Io {
                 context: "reading first Windows process snapshot entry",
                 source: io::Error::from_raw_os_error(err.cast_signed()),
@@ -2538,7 +2991,12 @@ mod platform {
         let mut seen = HashSet::new();
         loop {
             if seen.insert(entry.th32ProcessID) {
-                processes.push((entry.th32ProcessID, snapshot_image_name(&entry)));
+                processes.push(SnapshotProcess {
+                    pid: entry.th32ProcessID,
+                    image: snapshot_image_name(&entry),
+                    session_id: None,
+                    create_time: None,
+                });
             }
             entry.dwSize = struct_size;
             // SAFETY: `snap` and `entry` remain valid for the iteration.
@@ -2628,41 +3086,16 @@ mod platform {
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn read_remote_wide_string(
-        handle: BorrowedHandle<'_>,
-        length_bytes: u16,
-        max_bytes: u16,
-        buffer_addr: usize,
-    ) -> Option<PathBuf> {
-        if length_bytes == 0
-            || !length_bytes.is_multiple_of(2)
-            || length_bytes > MAX_UNICODE_STRING_BYTES
-            || length_bytes > max_bytes
-            || buffer_addr == 0
-        {
-            return None;
-        }
-        let byte_len = usize::from(length_bytes);
-        let mut raw = vec![0u8; byte_len];
-        if !read_remote_bytes(handle, buffer_addr, &mut raw) {
-            return None;
-        }
-        let mut wide: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_ne_bytes(pair))
-            .collect();
-        while wide.last() == Some(&0) {
-            wide.pop();
-        }
-        (!wide.is_empty()).then(|| PathBuf::from(OsString::from_wide(&wide)))
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct PebCurrentDir {
+        handle_val: usize,
+        dos_path: Vec<u16>,
     }
 
     #[cfg(target_pointer_width = "64")]
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     enum Wow64CwdRead {
-        Path(PathBuf),
+        CurrentDir(PebCurrentDir),
         NotBootstrapped,
         Unverified,
     }
@@ -2670,13 +3103,51 @@ mod platform {
     #[cfg(target_pointer_width = "64")]
     fn resolve_wow64_cwd(
         wow64_read: Wow64CwdRead,
-        read_peb64: impl FnOnce() -> Option<PathBuf>,
-    ) -> Option<PathBuf> {
+        read_peb64: impl FnOnce() -> Option<PebCurrentDir>,
+    ) -> Option<PebCurrentDir> {
         match wow64_read {
-            Wow64CwdRead::Path(path) => Some(path),
+            Wow64CwdRead::CurrentDir(cur) => Some(cur),
             Wow64CwdRead::NotBootstrapped => read_peb64(),
             Wow64CwdRead::Unverified => None,
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn validate_peb_dos_path(units: &[u16]) -> bool {
+        !units.is_empty()
+            && !units.contains(&0)
+            && units
+                .iter()
+                .any(|&u| !u8::try_from(u).is_ok_and(|b| b.is_ascii_whitespace()))
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_remote_peb_dos_path(
+        handle: BorrowedHandle<'_>,
+        buf_addr: usize,
+        byte_len: u16,
+        max_len: u16,
+    ) -> Option<Vec<u16>> {
+        let len = usize::from(byte_len);
+        if len == 0
+            || !len.is_multiple_of(2)
+            || byte_len > max_len
+            || len > MAX_PEB_CWD_BYTES
+            || buf_addr == 0
+        {
+            return None;
+        }
+        let mut raw = vec![0u8; len];
+        if !read_remote_bytes(handle, buf_addr, &mut raw) {
+            return None;
+        }
+        let wide: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .collect();
+        validate_peb_dos_path(&wide).then_some(wide)
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -2702,29 +3173,37 @@ mod platform {
         if (flags & RTL_USER_PROC_PARAMS_NORMALIZED) == 0 {
             return Wow64CwdRead::Unverified;
         }
-        let mut us_bytes = [0u8; size_of::<UnicodeString32>()];
-        let Some(dos_path_addr) =
-            params_ptr.checked_add(PARAMS32_CURRENT_DIRECTORY_DOS_PATH_OFFSET)
+        let Some(curdir_addr) = params_ptr.checked_add(PARAMS32_CURRENT_DIRECTORY_OFFSET) else {
+            return Wow64CwdRead::Unverified;
+        };
+        let mut raw = [0u8; 12];
+        if !read_remote_bytes(handle, curdir_addr, &mut raw) {
+            return Wow64CwdRead::Unverified;
+        }
+        let byte_len = u16::from_ne_bytes([raw[0], raw[1]]);
+        let max_len = u16::from_ne_bytes([raw[2], raw[3]]);
+        let Ok(buf_addr) = usize::try_from(u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]))
         else {
             return Wow64CwdRead::Unverified;
         };
-        if !read_remote_bytes(handle, dos_path_addr, &mut us_bytes) {
-            return Wow64CwdRead::Unverified;
-        }
-        let length = u16::from_ne_bytes([us_bytes[0], us_bytes[1]]);
-        let maximum_length = u16::from_ne_bytes([us_bytes[2], us_bytes[3]]);
-        let buffer = u32::from_ne_bytes([us_bytes[4], us_bytes[5], us_bytes[6], us_bytes[7]]);
-        let Ok(buffer_addr) = usize::try_from(buffer) else {
+        let raw_handle = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let Ok(handle_val) = usize::try_from(raw_handle) else {
             return Wow64CwdRead::Unverified;
         };
-        match read_remote_wide_string(handle, length, maximum_length, buffer_addr) {
-            Some(path) => Wow64CwdRead::Path(path),
-            None => Wow64CwdRead::Unverified,
+        if handle_val == 0 || raw_handle == u32::MAX {
+            return Wow64CwdRead::Unverified;
         }
+        let Some(dos_path) = read_remote_peb_dos_path(handle, buf_addr, byte_len, max_len) else {
+            return Wow64CwdRead::Unverified;
+        };
+        Wow64CwdRead::CurrentDir(PebCurrentDir {
+            handle_val,
+            dos_path,
+        })
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn read_native64_peb_cwd(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
+    fn read_native64_peb_cwd(handle: BorrowedHandle<'_>) -> Option<PebCurrentDir> {
         let mut pbi = MaybeUninit::<ProcessBasicInformation>::zeroed();
         let mut ret_len = 0u32;
         let pbi_len = u32::try_from(size_of::<ProcessBasicInformation>()).ok()?;
@@ -2758,15 +3237,222 @@ mod platform {
         if (flags & RTL_USER_PROC_PARAMS_NORMALIZED) == 0 {
             return None;
         }
-        let mut us_bytes = [0u8; size_of::<UnicodeString64>()];
-        let dos_path_addr = params_ptr.checked_add(PARAMS64_CURRENT_DIRECTORY_DOS_PATH_OFFSET)?;
-        if !read_remote_bytes(handle, dos_path_addr, &mut us_bytes) {
+        let curdir_addr = params_ptr.checked_add(PARAMS64_CURRENT_DIRECTORY_OFFSET)?;
+        let mut raw = [0u8; 24];
+        if !read_remote_bytes(handle, curdir_addr, &mut raw) {
             return None;
         }
-        let length = u16::from_ne_bytes([us_bytes[0], us_bytes[1]]);
-        let maximum_length = u16::from_ne_bytes([us_bytes[2], us_bytes[3]]);
-        let buffer = usize::from_ne_bytes(us_bytes[8..16].try_into().ok()?);
-        read_remote_wide_string(handle, length, maximum_length, buffer)
+        let byte_len = u16::from_ne_bytes([raw[0], raw[1]]);
+        let max_len = u16::from_ne_bytes([raw[2], raw[3]]);
+        let buf_addr = usize::from_ne_bytes(raw[8..16].try_into().ok()?);
+        let handle_val = usize::from_ne_bytes(raw[16..24].try_into().ok()?);
+        if handle_val == 0 || handle_val == usize::MAX {
+            return None;
+        }
+        let dos_path = read_remote_peb_dos_path(handle, buf_addr, byte_len, max_len)?;
+        Some(PebCurrentDir {
+            handle_val,
+            dos_path,
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn read_target_peb_cwd(handle: BorrowedHandle<'_>, wow64_peb: usize) -> Option<PebCurrentDir> {
+        if wow64_peb != 0 {
+            resolve_wow64_cwd(read_wow64_peb_cwd(handle, wow64_peb), || {
+                read_native64_peb_cwd(handle)
+            })
+        } else {
+            read_native64_peb_cwd(handle)
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn is_file_object_handle(handle: BorrowedHandle<'_>) -> bool {
+        const FILE_WIDE: [u16; 4] = [0x46, 0x69, 0x6C, 0x65];
+        let mut buf = [0u64; 128];
+        let byte_len = buf.len() * size_of::<u64>();
+        let Ok(buf_len) = u32::try_from(byte_len) else {
+            return false;
+        };
+        let mut ret_len = 0u32;
+        // SAFETY: `handle` is a valid kernel handle and `buf` is 8-byte aligned and writable.
+        let st = unsafe {
+            NtQueryObject(
+                handle.as_raw_handle().cast(),
+                OBJECT_TYPE_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast(),
+                buf_len,
+                &raw mut ret_len,
+            )
+        };
+        let Ok(valid) = usize::try_from(ret_len) else {
+            return false;
+        };
+        if st < 0 || valid < size_of::<NtUnicodeString>() || valid > byte_len {
+            return false;
+        }
+        // SAFETY: `NtQueryObject` initialized the leading `NtUnicodeString`.
+        let name = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<NtUnicodeString>()) };
+        let start = buf.as_ptr() as usize;
+        let ptr_addr = name.buffer as usize;
+        if usize::from(name.length) != 8
+            || name.buffer.is_null()
+            || ptr_addr < start
+            || start
+                .checked_add(valid)
+                .is_none_or(|end| ptr_addr.checked_add(8).is_none_or(|e| e > end))
+        {
+            return false;
+        }
+        // SAFETY: `name.buffer` points to 4 UTF-16 units inside `buf[..valid]`.
+        let wide = [0, 1, 2, 3].map(|i| unsafe { ptr::read_unaligned(name.buffer.add(i)) });
+        wide == FILE_WIDE
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn is_directory_handle(handle: BorrowedHandle<'_>) -> bool {
+        let mut info = MaybeUninit::<FILE_STANDARD_INFO>::zeroed();
+        let Ok(len) = u32::try_from(size_of::<FILE_STANDARD_INFO>()) else {
+            return false;
+        };
+        // SAFETY: `handle` is a valid file handle and `info` is writable for `len` bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle().cast(),
+                FileStandardInfo,
+                info.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        // SAFETY: Initialized when `ok != 0`.
+        ok != 0 && unsafe { info.assume_init() }.Directory
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    struct DupHandleCheck {
+        is_file_object: bool,
+        is_directory: bool,
+        live_obj: Option<LiveCwdObject>,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn probe_dup_cwd_handle(
+        is_file_object: impl FnOnce() -> bool,
+        is_local_disk: impl FnOnce() -> bool,
+        is_directory: impl FnOnce() -> bool,
+        inspect_local: impl FnOnce() -> Option<LiveCwdObject>,
+    ) -> Option<DupHandleCheck> {
+        if !is_file_object() {
+            return Some(DupHandleCheck {
+                is_file_object: false,
+                is_directory: false,
+                live_obj: None,
+            });
+        }
+        // Check kernel device locality before any file metadata query so a
+        // remote SMB working directory returns Unknown without blocking.
+        if !is_local_disk() {
+            return None;
+        }
+        let is_dir = is_directory();
+        let live_obj = is_dir.then(inspect_local).flatten();
+        Some(DupHandleCheck {
+            is_file_object: true,
+            is_directory: is_dir,
+            live_obj,
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn bind_cwd_snapshot(
+        pre: Option<PebCurrentDir>,
+        dup_check: Option<DupHandleCheck>,
+        post: Option<PebCurrentDir>,
+        liveness_after: ProcessLiveness,
+        start_matches_after: bool,
+    ) -> CwdRead {
+        match liveness_after {
+            ProcessLiveness::Exited => return CwdRead::Exited,
+            ProcessLiveness::Unknown => return CwdRead::IdentityUnproven,
+            ProcessLiveness::Running if !start_matches_after => return CwdRead::IdentityUnproven,
+            ProcessLiveness::Running => {}
+        }
+        match (pre, post, dup_check) {
+            (Some(p1), Some(p2), Some(c))
+                if validate_peb_dos_path(&p1.dos_path)
+                    && p1 == p2
+                    && c.is_file_object
+                    && c.is_directory =>
+            {
+                c.live_obj.map_or(CwdRead::Unverified, CwdRead::Live)
+            }
+            _ => CwdRead::Unverified,
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn final_path_by_handle(handle: BorrowedHandle<'_>, flags: u32) -> Option<PathBuf> {
+        let mut cap = INITIAL_IMAGE_NAME_CAP;
+        while cap <= MAX_IMAGE_NAME_CAP {
+            let mut buf = vec![0u16; cap];
+            let Ok(cap_u32) = u32::try_from(buf.len()) else {
+                return None;
+            };
+            // SAFETY: `handle` is a valid local disk handle and `buf` is writable for `cap_u32` units.
+            let written = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle.as_raw_handle().cast(),
+                    buf.as_mut_ptr(),
+                    cap_u32,
+                    flags,
+                )
+            };
+            if written == 0 {
+                return None;
+            }
+            let written_usize = usize::try_from(written).ok()?;
+            if written_usize < buf.len() {
+                let raw = OsString::from_wide(&buf[..written_usize]);
+                if flags == VOLUME_NAME_NT {
+                    let mut global = OsString::from(r"\\?\GLOBALROOT");
+                    global.push(raw);
+                    return Some(PathBuf::from(global));
+                }
+                return Some(PathBuf::from(raw));
+            }
+            cap = written_usize.saturating_add(1);
+        }
+        None
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn inspect_live_cwd_handle(dup: &OwnedHandle, peb_dos_path: PathBuf) -> Option<LiveCwdObject> {
+        if !WinFsOps.is_local_disk_volume(dup) {
+            return Some(LiveCwdObject {
+                file_id: FileId {
+                    volume_serial: 0,
+                    file_id: [0u8; 16],
+                },
+                local_disk_volume: false,
+                live_nt_path: None,
+                live_guid_path: None,
+                live_dos_path: None,
+                peb_dos_path,
+            });
+        }
+        let file_id = WinFsOps.file_id(dup).ok()?;
+        let live_nt_path = final_path_by_handle(dup.as_handle(), VOLUME_NAME_NT);
+        let live_guid_path = final_path_by_handle(dup.as_handle(), VOLUME_NAME_GUID);
+        let live_dos_path = final_path_by_handle(dup.as_handle(), VOLUME_NAME_DOS);
+        Some(LiveCwdObject {
+            file_id,
+            local_disk_volume: true,
+            live_nt_path,
+            live_guid_path,
+            live_dos_path,
+            peb_dos_path,
+        })
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -2775,7 +3461,7 @@ mod platform {
         expected_start: StartTime,
         current_identity: &TokenIdentity,
     ) -> Result<CwdRead> {
-        let base_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
+        let base_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE;
         let (handle, has_sync) = match open_process_with_sync_fallback(pid, base_access) {
             Ok(opened) => opened,
             Err(ERROR_INVALID_PARAMETER) => return Ok(CwdRead::Exited),
@@ -2828,30 +3514,54 @@ mod platform {
                 &raw mut ret_len,
             )
         };
-        let cwd = if wow64_status < 0 || usize::try_from(ret_len).ok() != Some(size_of::<usize>()) {
-            None
-        } else if wow64_peb != 0 {
-            // Fall back to `PEB64` only while `PEB32` has not yet populated
-            // `ProcessParameters` during early WOW64 startup.
-            resolve_wow64_cwd(read_wow64_peb_cwd(handle.as_handle(), wow64_peb), || {
-                read_native64_peb_cwd(handle.as_handle())
-            })
-        } else {
-            read_native64_peb_cwd(handle.as_handle())
-        };
-
-        match handle_liveness(handle.as_handle(), has_sync) {
-            ProcessLiveness::Exited => return Ok(CwdRead::Exited),
-            ProcessLiveness::Unknown => return Ok(CwdRead::IdentityUnproven),
-            ProcessLiveness::Running => {}
-        }
-        if win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start) {
-            return Ok(CwdRead::IdentityUnproven);
-        }
-        Ok(match cwd {
-            Some(path) => CwdRead::Path(path),
-            None => CwdRead::Unverified,
-        })
+        let wow64_ok =
+            wow64_status >= 0 && usize::try_from(ret_len).ok() == Some(size_of::<usize>());
+        let pre = wow64_ok
+            .then(|| read_target_peb_cwd(handle.as_handle(), wow64_peb))
+            .flatten();
+        let dup_check = pre.as_ref().and_then(|cur| {
+            let mut dup_raw: HANDLE = ptr::null_mut();
+            // SAFETY: `handle` has `PROCESS_DUP_HANDLE`, `GetCurrentProcess` returns the
+            // current process pseudo-handle, and `dup_raw` receives a fresh owned handle.
+            let ok = unsafe {
+                DuplicateHandle(
+                    handle.as_raw_handle().cast(),
+                    cur.handle_val as HANDLE,
+                    GetCurrentProcess(),
+                    &raw mut dup_raw,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 || dup_raw.is_null() || dup_raw == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            // SAFETY: `DuplicateHandle` succeeded with a valid owned kernel handle.
+            let dup = unsafe { OwnedHandle::from_raw_handle(dup_raw.cast()) };
+            probe_dup_cwd_handle(
+                || is_file_object_handle(dup.as_handle()),
+                || WinFsOps.is_local_disk_volume(&dup),
+                || is_directory_handle(dup.as_handle()),
+                || {
+                    let peb_path = PathBuf::from(OsString::from_wide(&cur.dos_path));
+                    inspect_live_cwd_handle(&dup, peb_path)
+                },
+            )
+        });
+        let post = wow64_ok
+            .then(|| read_target_peb_cwd(handle.as_handle(), wow64_peb))
+            .flatten();
+        let liveness_after = handle_liveness(handle.as_handle(), has_sync);
+        let start_matches_after =
+            win_job::process_creation_time(handle.as_handle()).ok() == Some(expected_start);
+        Ok(bind_cwd_snapshot(
+            pre,
+            dup_check,
+            post,
+            liveness_after,
+            start_matches_after,
+        ))
     }
 
     #[cfg(not(target_pointer_width = "64"))]
@@ -2867,7 +3577,7 @@ mod platform {
         ctx: CwdDecisionContext,
         read_cwd: impl FnOnce() -> Result<CwdRead>,
         pinned_exited: impl FnOnce() -> bool,
-        classify_cwd: impl FnOnce(&Path) -> Containment,
+        classify_cwd: impl FnOnce(&LiveCwdObject) -> Containment,
     ) -> Result<HolderState> {
         match ctx.exe_state {
             Containment::Inside => {
@@ -2920,7 +3630,7 @@ mod platform {
             } else {
                 HolderState::Unknown(REASON_CWD_UNREADABLE)
             }),
-            CwdRead::Path(cwd) => Ok(match classify_cwd(&cwd) {
+            CwdRead::Live(live) => Ok(match classify_cwd(&live) {
                 Containment::Inside => HolderState::Holder,
                 Containment::Unknown => HolderState::Unknown(REASON_CWD_UNVERIFIED),
                 Containment::Outside => HolderState::Clear,
@@ -2942,7 +3652,7 @@ mod platform {
     trait ProcessScanOps {
         type Handle;
 
-        fn snapshot(&self) -> Result<Vec<(u32, Option<String>)>>;
+        fn snapshot(&self) -> Result<Vec<SnapshotProcess>>;
         fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>>;
         fn liveness(&self, handle: &Self::Handle) -> ProcessLiveness;
         fn creation_time(&self, handle: &Self::Handle) -> Option<StartTime>;
@@ -2955,6 +3665,7 @@ mod platform {
             current_identity: &TokenIdentity,
         ) -> Result<CwdRead>;
         fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment;
+        fn classify_live_cwd(&self, live: &LiveCwdObject, checkout_id: FileId) -> Containment;
     }
 
     struct WinProcessOps;
@@ -2962,7 +3673,7 @@ mod platform {
     impl ProcessScanOps for WinProcessOps {
         type Handle = (OwnedHandle, bool);
 
-        fn snapshot(&self) -> Result<Vec<(u32, Option<String>)>> {
+        fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
             snapshot_processes()
         }
 
@@ -3013,29 +3724,111 @@ mod platform {
         fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment {
             classify_path_against_checkout(path, checkout_id)
         }
+
+        fn classify_live_cwd(&self, live: &LiveCwdObject, checkout_id: FileId) -> Containment {
+            classify_live_cwd(live, checkout_id)
+        }
     }
 
-    fn scan_holders_with<O: ProcessScanOps>(
+    type SnapshotIdSet = HashSet<(u32, Option<u64>)>;
+
+    struct PassResult {
+        holders: Vec<HolderProcess>,
+        start_set: SnapshotIdSet,
+        post_set: Option<SnapshotIdSet>,
+    }
+
+    struct PendingDenied {
+        pid: u32,
+        create_time: u64,
+        session_id: u32,
+        image: Option<String>,
+    }
+
+    fn snapshot_identity_set(snapshot: &[SnapshotProcess]) -> SnapshotIdSet {
+        snapshot.iter().map(|p| (p.pid, p.create_time)).collect()
+    }
+
+    fn validate_snapshot_with<O: ProcessScanOps>(
+        snapshot: &[SnapshotProcess],
+        self_id: (u32, StartTime),
+        ops: &O,
+    ) -> Result<()> {
+        let err = |msg| ProcError::Io {
+            context: "validating Windows process snapshot",
+            source: io::Error::other(msg),
+        };
+        let self_entry = snapshot
+            .iter()
+            .find(|p| p.pid == self_id.0)
+            .ok_or_else(|| err("Windows process snapshot missing current process"))?;
+        let verified = match self_entry.create_time {
+            Some(ct) => ct == self_id.1,
+            None => matches!(
+                ops.open_limited(self_id.0)?,
+                LimitedOpen::Opened(h)
+                    if ops.liveness(&h) == ProcessLiveness::Running
+                        && ops.creation_time(&h) == Some(self_id.1)
+            ),
+        };
+        verified
+            .then_some(())
+            .ok_or_else(|| err("Windows process snapshot current process mismatch"))
+    }
+
+    fn scan_pass_with<O: ProcessScanOps>(
         checkout_id: FileId,
-        excluded: &HashSet<u32>,
+        excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
         ops: &O,
-    ) -> Result<Vec<HolderProcess>> {
+    ) -> Result<PassResult> {
         let processes = ops.snapshot()?;
+        validate_snapshot_with(&processes, excluded.self_id(), ops)?;
+        let start_set = snapshot_identity_set(&processes);
         let mut holders = Vec::new();
-        for (pid, snapshot_image) in processes {
-            if excluded.contains(&pid) {
+        let mut pending_denied = Vec::new();
+
+        for proc_entry in processes {
+            let pid = proc_entry.pid;
+            let snapshot_image = proc_entry.image;
+            if pid == 0 {
+                if proc_entry.session_id.is_some_and(|s| s != 0) {
+                    holders.push(HolderProcess {
+                        pid,
+                        image: snapshot_image,
+                        reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                    });
+                }
+                continue;
+            }
+            if pid == SYSTEM_PID && proc_entry.session_id.is_none_or(|s| s == 0) {
+                continue;
+            }
+            if pid == excluded.self_id().0 {
                 continue;
             }
             let handle = match ops.open_limited(pid)? {
                 LimitedOpen::Opened(handle) => handle,
                 LimitedOpen::Exited => continue,
                 LimitedOpen::AccessDenied => {
-                    holders.push(HolderProcess {
-                        pid,
-                        image: snapshot_image,
-                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
-                    });
+                    if let (Some(pre_ct), Some(pre_sess)) = (
+                        proc_entry.create_time.filter(|&t| t > 0),
+                        proc_entry.session_id,
+                    ) && excluded.contains_identity(pid, pre_ct)
+                    {
+                        pending_denied.push(PendingDenied {
+                            pid,
+                            create_time: pre_ct,
+                            session_id: pre_sess,
+                            image: snapshot_image,
+                        });
+                    } else {
+                        holders.push(HolderProcess {
+                            pid,
+                            image: snapshot_image,
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        });
+                    }
                     continue;
                 }
             };
@@ -3061,6 +3854,9 @@ mod platform {
                 }
                 continue;
             };
+            if excluded.contains_identity(pid, start_time) {
+                continue;
+            }
             let proc_identity = match ops.token_identity(&handle)? {
                 TokenLookup::Identity(identity) => identity,
                 TokenLookup::Unavailable => {
@@ -3096,7 +3892,7 @@ mod platform {
                 },
                 || ops.read_cwd(pid, start_time, current_identity),
                 pinned_exited,
-                |cwd| ops.classify_path(cwd, checkout_id),
+                |live| ops.classify_live_cwd(live, checkout_id),
             )?;
             drop(handle);
 
@@ -3114,15 +3910,85 @@ mod platform {
                 HolderState::Clear => {}
             }
         }
-        Ok(holders)
+
+        let post_set = if pending_denied.is_empty() && !holders.is_empty() {
+            None
+        } else {
+            let post_snapshot = ops.snapshot()?;
+            validate_snapshot_with(&post_snapshot, excluded.self_id(), ops)?;
+            let post_ids = snapshot_identity_set(&post_snapshot);
+            let post_map: HashMap<u32, (Option<u64>, Option<u32>)> = if pending_denied.is_empty() {
+                HashMap::new()
+            } else {
+                post_snapshot
+                    .iter()
+                    .map(|p| (p.pid, (p.create_time, p.session_id)))
+                    .collect()
+            };
+            for cand in pending_denied {
+                let bound = post_map.get(&cand.pid).copied()
+                    == Some((Some(cand.create_time), Some(cand.session_id)));
+                if !bound {
+                    holders.push(HolderProcess {
+                        pid: cand.pid,
+                        image: cand.image,
+                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                    });
+                }
+            }
+            Some(post_ids)
+        };
+
+        Ok(PassResult {
+            holders,
+            start_set,
+            post_set,
+        })
     }
 
-    pub(super) fn scan_holders(
+    fn sweep_converged_with(mut run_pass: impl FnMut() -> Result<PassResult>) -> Result<()> {
+        let mut prev_set: Option<SnapshotIdSet> = None;
+        for pass in 1..=MAX_SCAN_PASSES {
+            let result = run_pass()?;
+            if !result.holders.is_empty() {
+                return Err(ProcError::HoldersDetected {
+                    holders: super::sort_and_dedup_holders(result.holders),
+                });
+            }
+            let start_matches_prev = prev_set.as_ref() == Some(&result.start_set);
+            let Some(post) = result.post_set else {
+                prev_set = Some(result.start_set);
+                continue;
+            };
+            if pass >= 2 && start_matches_prev && post == result.start_set {
+                return Ok(());
+            }
+            prev_set = Some(post);
+        }
+        Err(ProcError::Io {
+            context: "scanning Windows process holders",
+            source: io::Error::other("Windows process set did not stabilize across rescans"),
+        })
+    }
+
+    pub(super) fn sweep_converged(
         checkout_id: FileId,
-        excluded: &HashSet<u32>,
+        excluded: &ExcludedProcesses,
+        current_identity: &TokenIdentity,
+    ) -> Result<()> {
+        sweep_converged_with(|| {
+            scan_pass_with(checkout_id, excluded, current_identity, &WinProcessOps)
+        })
+    }
+
+    #[cfg(test)]
+    fn scan_holders(
+        checkout_id: FileId,
+        excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
     ) -> Result<Vec<HolderProcess>> {
-        scan_holders_with(checkout_id, excluded, current_identity, &WinProcessOps)
+        scan_pass_with(checkout_id, excluded, current_identity, &WinProcessOps)
+            .map(|pass| pass.holders)
     }
 
     #[cfg(test)]
@@ -3272,7 +4138,27 @@ mod platform {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .expect("spawn waiting helper");
-            ChildGuard::new(child)
+            let guard = ChildGuard::new(child);
+            // Wait briefly for child initialization so its live `CurrentDirectory.Handle`
+            // is populated before tests inspect the process snapshot.
+            let current = current_token_identity().expect("current token identity");
+            let pid = guard.id();
+            if let Ok((handle, _)) =
+                open_process_with_sync_fallback(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                && let Ok(start_time) = win_job::process_creation_time(handle.as_handle())
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if matches!(
+                        read_process_cwd(pid, start_time, &current),
+                        Ok(CwdRead::Live(_))
+                    ) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            guard
         }
 
         fn world_sid() -> UserSid {
@@ -3333,6 +4219,10 @@ mod platform {
 
             fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>> {
                 WinFsOps.query_dos_device(drive)
+            }
+
+            fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>> {
+                WinFsOps.volume_mount_paths(volume_guid)
             }
 
             fn open_root(
@@ -3421,6 +4311,7 @@ mod platform {
         struct MockFsOps {
             drive_types: HashMap<u8, u32>,
             dos_devices: HashMap<u8, Vec<u16>>,
+            volume_mounts: HashMap<String, Option<Vec<PathBuf>>>,
             nodes: HashMap<String, MockNode>,
             root_opens: Cell<usize>,
             opened_roots: std::cell::RefCell<Vec<String>>,
@@ -3440,6 +4331,7 @@ mod platform {
                 Self {
                     drive_types,
                     dos_devices,
+                    volume_mounts: HashMap::new(),
                     nodes,
                     root_opens: Cell::new(0),
                     opened_roots: std::cell::RefCell::new(Vec::new()),
@@ -3478,6 +4370,13 @@ mod platform {
 
             fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>> {
                 self.dos_devices.get(&drive).cloned()
+            }
+
+            fn volume_mount_paths(&self, volume_guid: &str) -> Option<Vec<PathBuf>> {
+                self.volume_mounts
+                    .get(&volume_guid.to_ascii_uppercase())
+                    .cloned()
+                    .flatten()
             }
 
             fn open_root(
@@ -4044,6 +4943,8 @@ mod platform {
         struct MockProcessEntry {
             pid: u32,
             snapshot_image: Option<String>,
+            session_id: Option<u32>,
+            snapshot_create_time: Option<u64>,
             open: MockOpenBehavior,
             liveness: ProcessLiveness,
             liveness_after: Option<ProcessLiveness>,
@@ -4067,7 +4968,7 @@ mod platform {
         }
 
         enum MockCwdBehavior {
-            Path(PathBuf),
+            Live(LiveCwdObject),
             Exited,
             DifferentUser,
             AccessDenied,
@@ -4077,18 +4978,65 @@ mod platform {
             Unverified,
         }
 
+        fn mock_live_cwd(
+            id_byte: u8,
+            volume_serial: u64,
+            nt_path: Option<&str>,
+            dos_path: Option<&str>,
+        ) -> LiveCwdObject {
+            LiveCwdObject {
+                file_id: FileId {
+                    volume_serial,
+                    file_id: [id_byte; 16],
+                },
+                local_disk_volume: true,
+                live_nt_path: nt_path.map(PathBuf::from),
+                live_guid_path: None,
+                live_dos_path: dos_path.map(PathBuf::from),
+                peb_dos_path: PathBuf::from(dos_path.or(nt_path).unwrap_or(r"C:\out")),
+            }
+        }
+
+        const MOCK_SELF_ID: (u32, StartTime) = (1, 10);
+
+        fn mock_excluded(extra_ancestors: &[(u32, StartTime)]) -> ExcludedProcesses {
+            let mut ancestors = HashSet::with_capacity(extra_ancestors.len() + 1);
+            ancestors.insert(MOCK_SELF_ID);
+            ancestors.extend(extra_ancestors.iter().copied());
+            ExcludedProcesses {
+                self_id: MOCK_SELF_ID,
+                ancestors,
+            }
+        }
+
+        fn mock_self_snapshot_entry() -> SnapshotProcess {
+            SnapshotProcess {
+                pid: MOCK_SELF_ID.0,
+                image: Some("fleetd.exe".to_owned()),
+                session_id: Some(2),
+                create_time: Some(MOCK_SELF_ID.1),
+            }
+        }
+
         impl MockProcessEntry {
             fn base(pid: u32, image: &str) -> Self {
                 Self {
                     pid,
                     snapshot_image: Some(image.to_owned()),
+                    session_id: Some(2),
+                    snapshot_create_time: Some(2_000),
                     open: MockOpenBehavior::Opened,
                     liveness: ProcessLiveness::Running,
                     liveness_after: None,
                     creation_time: Some(100),
                     token: MockTokenBehavior::SameUserSameLogon,
                     image_path: Some(PathBuf::from(r"C:\out\tool.exe")),
-                    cwd: MockCwdBehavior::Path(PathBuf::from(r"C:\out")),
+                    cwd: MockCwdBehavior::Live(mock_live_cwd(
+                        11,
+                        0x1122_3344_5566_7788,
+                        Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\out"),
+                        Some(r"\\?\C:\out"),
+                    )),
                 }
             }
         }
@@ -4096,6 +5044,8 @@ mod platform {
         struct MockProcessOps {
             entries: Vec<MockProcessEntry>,
             fs: MockFsOps,
+            snapshot_queue: std::cell::RefCell<std::collections::VecDeque<Vec<SnapshotProcess>>>,
+            include_self: bool,
             liveness_calls: std::cell::RefCell<HashMap<u32, usize>>,
         }
 
@@ -4104,6 +5054,8 @@ mod platform {
                 Self {
                     entries,
                     fs,
+                    snapshot_queue: std::cell::RefCell::new(std::collections::VecDeque::new()),
+                    include_self: true,
                     liveness_calls: std::cell::RefCell::new(HashMap::new()),
                 }
             }
@@ -4120,15 +5072,33 @@ mod platform {
             current_token_identity().expect("current token identity")
         }
 
+        fn sweep_mock(
+            wt_id: FileId,
+            excluded: &ExcludedProcesses,
+            current: &TokenIdentity,
+            ops: &MockProcessOps,
+        ) -> Result<()> {
+            sweep_converged_with(|| scan_pass_with(wt_id, excluded, current, ops))
+        }
+
         impl ProcessScanOps for MockProcessOps {
             type Handle = u32;
 
-            fn snapshot(&self) -> Result<Vec<(u32, Option<String>)>> {
-                Ok(self
-                    .entries
-                    .iter()
-                    .map(|e| (e.pid, e.snapshot_image.clone()))
-                    .collect())
+            fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
+                if let Some(next) = self.snapshot_queue.borrow_mut().pop_front() {
+                    return Ok(next);
+                }
+                let mut out = Vec::with_capacity(self.entries.len() + 1);
+                if self.include_self {
+                    out.push(mock_self_snapshot_entry());
+                }
+                out.extend(self.entries.iter().map(|e| SnapshotProcess {
+                    pid: e.pid,
+                    image: e.snapshot_image.clone(),
+                    session_id: e.session_id,
+                    create_time: e.snapshot_create_time,
+                }));
+                Ok(out)
             }
 
             fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>> {
@@ -4187,7 +5157,7 @@ mod platform {
                 _current_identity: &TokenIdentity,
             ) -> Result<CwdRead> {
                 Ok(match &self.find(pid).cwd {
-                    MockCwdBehavior::Path(p) => CwdRead::Path(p.clone()),
+                    MockCwdBehavior::Live(live) => CwdRead::Live(live.clone()),
                     MockCwdBehavior::Exited => CwdRead::Exited,
                     MockCwdBehavior::DifferentUser => CwdRead::DifferentUser,
                     MockCwdBehavior::AccessDenied => CwdRead::AccessDenied,
@@ -4200,6 +5170,10 @@ mod platform {
 
             fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment {
                 classify_path_against_checkout_with(path, checkout_id, &self.fs)
+            }
+
+            fn classify_live_cwd(&self, live: &LiveCwdObject, checkout_id: FileId) -> Containment {
+                classify_live_cwd_with(live, checkout_id, &self.fs)
             }
         }
 
@@ -4217,7 +5191,7 @@ mod platform {
         fn unknown_access_denied_on_process_open_refuses_reuse_with_static_reason() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut denied = MockProcessEntry::base(6001, "protected.exe");
             denied.open = MockOpenBehavior::AccessDenied;
@@ -4225,10 +5199,8 @@ mod platform {
             exited.open = MockOpenBehavior::Exited;
             let ops = MockProcessOps::with_fs(vec![denied, exited], fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("ERROR_ACCESS_DENIED on process open must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("ERROR_ACCESS_DENIED on process open must refuse reuse");
             assert!(err.to_string().contains(REASON_PROCESS_ACCESS_DENIED));
             match err {
                 ProcError::HoldersDetected { holders } => {
@@ -4249,7 +5221,7 @@ mod platform {
         fn unknown_token_identity_unavailable_refuses_reuse_with_static_reason() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut no_token = MockProcessEntry::base(6101, "service.exe");
             no_token.token = MockTokenBehavior::Unavailable;
@@ -4259,10 +5231,8 @@ mod platform {
             other_user.token = MockTokenBehavior::DifferentUser;
             let ops = MockProcessOps::with_fs(vec![no_token, cwd_no_token, other_user], fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("unavailable token identity must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("unavailable token identity must refuse reuse");
             assert!(err.to_string().contains(REASON_TOKEN_IDENTITY_UNAVAILABLE));
             match err {
                 ProcError::HoldersDetected { holders } => {
@@ -4290,7 +5260,7 @@ mod platform {
         fn unknown_unreadable_cwd_including_protected_and_ui_access_refuses_with_static_reason() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             // Previously-cleared non-elevated/protected/UIAccess helper with exe outside and
             // CWD AccessDenied must now refuse reuse as Unknown with static reason.
@@ -4322,10 +5292,8 @@ mod platform {
                 fs,
             );
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("unreadable CWD must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("unreadable CWD must refuse reuse");
             let rendered = err.to_string();
             assert!(rendered.contains(REASON_CWD_ACCESS_DENIED));
             assert!(rendered.contains(REASON_CWD_UNREADABLE));
@@ -4420,7 +5388,7 @@ mod platform {
         fn unknown_unproven_pid_start_time_and_recycled_launcher_pid_refuse_reuse() {
             let (fs, wt_id) = mock_fs_with_checkout();
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut no_start = MockProcessEntry::base(6301, "nostart.exe");
             no_start.creation_time = None;
@@ -4435,10 +5403,8 @@ mod platform {
                 fs,
             );
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("unproven PID start time or liveness must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("unproven PID start time or liveness must refuse reuse");
             assert!(
                 err.to_string()
                     .contains(REASON_PROCESS_IDENTITY_UNAVAILABLE)
@@ -4475,7 +5441,7 @@ mod platform {
             }
 
             // Recycled launcher PID produces `ParentChainStop::Incomplete` and refuses reuse.
-            let incomplete_err = excluded_pids_from(
+            let incomplete_err = excluded_processes_from(
                 std::process::id(),
                 Some((
                     100,
@@ -4500,18 +5466,21 @@ mod platform {
             fs.add_node("C:\\PF\\LOCKED\\SUB\\APP.EXE", MockNode::file(23));
 
             let current = mock_current_identity();
-            let excluded = HashSet::new();
+            let excluded = mock_excluded(&[]);
 
             let mut denied_exe = MockProcessEntry::base(6401, "app.exe");
             denied_exe.image_path = Some(PathBuf::from(r"C:\pf\locked\sub\app.exe"));
             let mut denied_cwd = MockProcessEntry::base(6402, "shell.exe");
-            denied_cwd.cwd = MockCwdBehavior::Path(PathBuf::from(r"C:\pf\locked\sub"));
+            denied_cwd.cwd = MockCwdBehavior::Live(mock_live_cwd(
+                22,
+                0x1122_3344_5566_7788,
+                Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\pf\locked\sub"),
+                Some(r"\\?\C:\pf\locked\sub"),
+            ));
             let ops = MockProcessOps::with_fs(vec![denied_exe, denied_cwd], fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("denied intermediate handle open must refuse reuse without fallback");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("denied intermediate handle open must refuse reuse without fallback");
             assert_eq!(
                 ops.fs.multi_component_opens.get(),
                 0,
@@ -4595,51 +5564,742 @@ mod platform {
                 ),
             );
 
-            let current = mock_current_identity();
-            let excluded = HashSet::new();
+            // Populate a working mounted-volume target `HarddiskVolume9\dir` matching
+            // `other_vol` so any native-path fallback would erroneously classify Outside.
+            let vol9_guid = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+            let other_vol: u64 = 0x9999_0000_0000_0001;
+            fs.volume_mounts.insert(
+                vol9_guid.to_ascii_uppercase(),
+                Some(vec![PathBuf::from(r"D:\")]),
+            );
+            let mut hv9_root = MockNode::dir(50);
+            hv9_root.id.volume_serial = other_vol;
+            fs.add_node("HV:9", hv9_root);
+            for id_byte in 51..=57 {
+                let mut dir = MockNode::dir(id_byte);
+                dir.id.volume_serial = other_vol;
+                fs.add_node(&format!("HV:9\\DIR{id_byte}"), dir);
+            }
 
+            let current = mock_current_identity();
+            let excluded = mock_excluded(&[]);
+
+            let nt_for = |id: u8| format!(r"\\?\GLOBALROOT\Device\HarddiskVolume9\dir{id}");
+            let mut no_dos_with_guid = mock_live_cwd(52, other_vol, Some(&nt_for(52)), None);
+            no_dos_with_guid.live_guid_path = Some(PathBuf::from(format!("{vol9_guid}dir52")));
             let cases = [
-                (6501, r"\\192.0.2.1\share\dir"),
-                (6502, r"\\?\UNC\192.0.2.1\share\dir"),
-                (6503, r"Z:\mapped\dir"),
-                (6504, r"R:\redirector\dir"),
+                (
+                    6501,
+                    LiveCwdObject {
+                        file_id: FileId {
+                            volume_serial: 0,
+                            file_id: [0u8; 16],
+                        },
+                        local_disk_volume: false,
+                        live_nt_path: None,
+                        live_guid_path: None,
+                        live_dos_path: None,
+                        peb_dos_path: PathBuf::from(r"\\server\share"),
+                    },
+                ),
+                (
+                    6502,
+                    mock_live_cwd(
+                        51,
+                        other_vol,
+                        Some(&nt_for(51)),
+                        Some(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\dir51"),
+                    ),
+                ),
+                (6503, no_dos_with_guid),
+                (
+                    6504,
+                    mock_live_cwd(53, other_vol, Some(&nt_for(53)), Some(r"Z:\mapped\dir")),
+                ),
                 (
                     6505,
-                    r"\\?\Volume{11111111-2222-3333-4444-555555555555}\dir",
+                    mock_live_cwd(54, other_vol, Some(&nt_for(54)), Some(r"R:\redirector\dir")),
                 ),
-                (6506, r"C:\mnt\vol"),
-                (6507, r"C:\mnt\vol\subdir"),
-                (6508, r"C:\mnt\net\subdir"),
+                (
+                    6506,
+                    mock_live_cwd(55, other_vol, Some(&nt_for(55)), Some(r"C:\mnt\vol")),
+                ),
+                (
+                    6507,
+                    mock_live_cwd(56, other_vol, Some(&nt_for(56)), Some(r"C:\mnt\vol\subdir")),
+                ),
+                (
+                    6508,
+                    mock_live_cwd(57, other_vol, Some(&nt_for(57)), Some(r"C:\mnt\net\subdir")),
+                ),
             ];
             let entries: Vec<MockProcessEntry> = cases
                 .iter()
-                .map(|(pid, cwd)| {
+                .map(|(pid, live)| {
                     let mut entry = MockProcessEntry::base(*pid, "shell.exe");
-                    entry.cwd = MockCwdBehavior::Path(PathBuf::from(cwd));
+                    entry.cwd = MockCwdBehavior::Live(live.clone());
                     entry
                 })
                 .collect();
             let ops = MockProcessOps::with_fs(entries, fs);
 
-            let err = super::super::sweep_windows_with(|| {
-                scan_holders_with(wt_id, &excluded, &current, &ops)
-            })
-            .expect_err("network and directory-mounted volume CWDs must refuse reuse");
+            let err = sweep_mock(wt_id, &excluded, &current, &ops)
+                .expect_err("network and directory-mounted volume CWDs must refuse reuse");
             assert!(err.to_string().contains(REASON_CWD_UNVERIFIED));
-            match err {
-                ProcError::HoldersDetected { holders } => {
-                    let expected: Vec<HolderProcess> = cases
-                        .iter()
-                        .map(|(pid, _)| HolderProcess {
-                            pid: *pid,
-                            image: Some("tool.exe".to_owned()),
-                            reason: Some(REASON_CWD_UNVERIFIED),
-                        })
-                        .collect();
-                    assert_eq!(holders, expected);
-                }
+            let expected: Vec<HolderProcess> = cases
+                .iter()
+                .map(|(pid, _)| HolderProcess {
+                    pid: *pid,
+                    image: Some("tool.exe".to_owned()),
+                    reason: Some(REASON_CWD_UNVERIFIED),
+                })
+                .collect();
+            assert!(matches!(err, ProcError::HoldersDetected { holders } if holders == expected));
+        }
+
+        fn assert_access_denied_refusal(res: Result<()>, pid: u32, name: &str) {
+            match res.expect_err("expected access-denied refusal") {
+                ProcError::HoldersDetected { holders } => assert_eq!(
+                    holders,
+                    vec![HolderProcess {
+                        pid,
+                        image: Some(name.to_owned()),
+                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                    }]
+                ),
                 other => panic!("expected HoldersDetected, got {other:?}"),
             }
+        }
+
+        fn mock_snap(pid: u32, name: &str, sess: u32, ct: u64) -> SnapshotProcess {
+            SnapshotProcess {
+                pid,
+                image: Some(name.to_owned()),
+                session_id: Some(sess),
+                create_time: Some(ct),
+            }
+        }
+
+        fn mock_denied_entry(pid: u32, name: &str, sess: u32, ct: u64) -> MockProcessEntry {
+            let mut e = MockProcessEntry::base(pid, name);
+            e.open = MockOpenBehavior::AccessDenied;
+            e.session_id = Some(sess);
+            e.snapshot_create_time = Some(ct);
+            e
+        }
+
+        #[test]
+        fn denied_open_excludes_only_bound_ancestors_and_kernel_pids() {
+            let cur = mock_current_identity();
+            let no_anc = mock_excluded(&[]);
+            // Session 0, other-session, and same-session non-ancestor denied opens all stay Unknown.
+            for (pid, name, sess, ct) in [
+                (6601, "service.exe", Some(0), Some(2_000)),
+                (6701, "dwm.exe", Some(1), Some(2_000)),
+                (6603, "same.exe", Some(2), Some(1)),
+                (6901, "csrss.exe", None, Some(500)),
+                (6902, "lsass.exe", Some(0), None),
+            ] {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                let mut e = MockProcessEntry::base(pid, name);
+                e.open = MockOpenBehavior::AccessDenied;
+                e.session_id = sess;
+                e.snapshot_create_time = ct;
+                let ops = MockProcessOps::with_fs(vec![e], fs);
+                assert_access_denied_refusal(sweep_mock(wt_id, &no_anc, &cur, &ops), pid, name);
+            }
+
+            // Kernel PIDs 0 and 4 in Session 0 or without a Toolhelp session ID plus a bound
+            // denied ancestor clear; non-zero session IDs on kernel PIDs stay Unknown.
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let excl = mock_excluded(&[(7004, 100)]);
+            let ops = MockProcessOps::with_fs(
+                vec![
+                    mock_denied_entry(0, "System Idle Process", 0, 0),
+                    mock_denied_entry(SYSTEM_PID, "System", 0, 10),
+                    mock_denied_entry(7004, "parent.exe", 2, 100),
+                ],
+                fs,
+            );
+            sweep_mock(wt_id, &excl, &cur, &ops)
+                .expect("kernel PIDs 0/4 and bound denied ancestor clear");
+
+            let (fs_th, wt_id_th) = mock_fs_with_checkout();
+            let mut idle_th = MockProcessEntry::base(0, "System Idle Process");
+            idle_th.session_id = None;
+            idle_th.snapshot_create_time = None;
+            let mut sys_th = MockProcessEntry::base(SYSTEM_PID, "System");
+            sys_th.open = MockOpenBehavior::AccessDenied;
+            sys_th.session_id = None;
+            sys_th.snapshot_create_time = None;
+            sweep_mock(
+                wt_id_th,
+                &no_anc,
+                &cur,
+                &MockProcessOps::with_fs(vec![idle_th, sys_th], fs_th),
+            )
+            .expect("Toolhelp kernel PIDs 0/4 without session_id clear");
+
+            let (fs_bad, wt_id_bad) = mock_fs_with_checkout();
+            assert_access_denied_refusal(
+                sweep_mock(
+                    wt_id_bad,
+                    &no_anc,
+                    &cur,
+                    &MockProcessOps::with_fs(
+                        vec![mock_denied_entry(SYSTEM_PID, "System", 1, 10)],
+                        fs_bad,
+                    ),
+                ),
+                SYSTEM_PID,
+                "System",
+            );
+        }
+
+        #[test]
+        fn denied_ancestor_pid_reuse_and_combined_holder_both_reported() {
+            let cur = mock_current_identity();
+            // Reused or vanished denied ancestor PID stays Unknown.
+            for (pid, post) in [
+                (
+                    7001,
+                    vec![
+                        mock_self_snapshot_entry(),
+                        mock_snap(7001, "anc.exe", 2, 200),
+                    ],
+                ),
+                (7002, vec![mock_self_snapshot_entry()]),
+            ] {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                let excl = mock_excluded(&[(pid, 100)]);
+                let ops =
+                    MockProcessOps::with_fs(vec![mock_denied_entry(pid, "anc.exe", 2, 100)], fs);
+                ops.snapshot_queue.borrow_mut().extend([
+                    vec![
+                        mock_self_snapshot_entry(),
+                        mock_snap(pid, "anc.exe", 2, 100),
+                    ],
+                    post,
+                ]);
+                assert_access_denied_refusal(sweep_mock(wt_id, &excl, &cur, &ops), pid, "anc.exe");
+            }
+
+            // Pending denied ancestor still confirms and reports alongside an active holder.
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let excl = mock_excluded(&[(7021, 60)]);
+            let mut holder = MockProcessEntry::base(7020, "holder.exe");
+            holder.image_path = Some(PathBuf::from(r"C:\wt\holder.exe"));
+            let ops = MockProcessOps::with_fs(
+                vec![holder, mock_denied_entry(7021, "anc.exe", 2, 60)],
+                fs,
+            );
+            ops.snapshot_queue.borrow_mut().extend([
+                vec![
+                    mock_self_snapshot_entry(),
+                    mock_snap(7020, "holder.exe", 2, 2_000),
+                    mock_snap(7021, "anc.exe", 2, 60),
+                ],
+                vec![
+                    mock_self_snapshot_entry(),
+                    mock_snap(7020, "holder.exe", 2, 2_000),
+                    mock_snap(7021, "anc.exe", 2, 99),
+                ],
+            ]);
+            match sweep_mock(wt_id, &excl, &cur, &ops).unwrap_err() {
+                ProcError::HoldersDetected { holders } => assert_eq!(
+                    holders,
+                    vec![
+                        HolderProcess {
+                            pid: 7020,
+                            image: Some("holder.exe".to_owned()),
+                            reason: None,
+                        },
+                        HolderProcess {
+                            pid: 7021,
+                            image: Some("anc.exe".to_owned()),
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        },
+                    ]
+                ),
+                other => panic!("expected HoldersDetected with both entries, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn empty_truncated_or_self_missing_snapshot_refuses() {
+            let (_, wt_id) = mock_fs_with_checkout();
+            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            for snap in [
+                vec![],
+                vec![mock_snap(99, "x.exe", 2, 50)],
+                vec![mock_snap(MOCK_SELF_ID.0, "x.exe", 2, MOCK_SELF_ID.1 + 1)],
+            ] {
+                let ops = MockProcessOps::with_fs(Vec::new(), MockFsOps::new());
+                ops.snapshot_queue.borrow_mut().push_back(snap);
+                assert!(matches!(
+                    sweep_mock(wt_id, &excl, &cur, &ops),
+                    Err(ProcError::Io { .. })
+                ));
+            }
+            #[cfg(target_pointer_width = "64")]
+            {
+                // Buffer shorter than full 0x100 SYSTEM_PROCESS_INFORMATION fails closed.
+                assert!(parse_spi_snapshot(&[0u64; 16], 16).is_err());
+                let mut buf = [0u64; 64];
+                buf[10] = 42; // unique_process_id at 0x50
+                buf[4] = 99; // create_time at 0x20
+                assert!(
+                    parse_spi_snapshot(&buf, size_of::<SystemProcessInformationHeader>()).is_err()
+                );
+                // Final record missing thread array (1 thread needs 0x150, only 0x100 available).
+                buf[0] = 1u64 << 32;
+                assert!(parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE).is_err());
+                // Thread count overflow / exceeds buffer length.
+                buf[0] = u64::from(u32::MAX) << 32;
+                assert!(parse_spi_snapshot(&buf, buf.len() * 8).is_err());
+                // Non-final next_entry_offset smaller than record_min (0x100 < 0x150).
+                buf[0] = (1u64 << 32) | u64::try_from(SPI_FIXED_STRUCT_SIZE).unwrap();
+                assert!(parse_spi_snapshot(&buf, buf.len() * 8).is_err());
+                // Valid final record covering 0x100 + 1 * 0x50 succeeds.
+                buf[0] = 1u64 << 32;
+                let parsed = parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE + STI_STRUCT_SIZE)
+                    .expect("complete single SPI record parses");
+                assert_eq!(parsed.len(), 1);
+                assert_eq!(parsed[0].pid, 42);
+                assert_eq!(parsed[0].create_time, Some(99));
+            }
+        }
+
+        #[test]
+        fn ancestor_exclusion_requires_matching_start_time() {
+            let (cur, excl) = (
+                mock_current_identity(),
+                mock_excluded(&[(7101, 50), (7102, 60)]),
+            );
+            let run_exe = |start| {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                let mut e = MockProcessEntry::base(7101, "p.exe");
+                e.creation_time = Some(start);
+                e.snapshot_create_time = Some(start);
+                e.image_path = Some(PathBuf::from(r"C:\wt\p.exe"));
+                sweep_mock(wt_id, &excl, &cur, &MockProcessOps::with_fs(vec![e], fs))
+            };
+            run_exe(50).expect("matching ancestor clears");
+            assert!(matches!(
+                run_exe(51),
+                Err(ProcError::HoldersDetected { holders })
+                    if holders.len() == 1 && holders[0].pid == 7101 && holders[0].reason.is_none()
+            ));
+            let run_denied = |ct| {
+                let (fs, wt_id) = mock_fs_with_checkout();
+                sweep_mock(
+                    wt_id,
+                    &excl,
+                    &cur,
+                    &MockProcessOps::with_fs(vec![mock_denied_entry(7102, "anc.exe", 2, ct)], fs),
+                )
+            };
+            run_denied(60).expect("bound denied ancestor clears");
+            assert_access_denied_refusal(run_denied(61), 7102, "anc.exe");
+        }
+
+        #[test]
+        fn rescan_converges_on_stable_process_set_and_refuses_churn() {
+            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            // Pass 1 and pass 2 opening snapshots match with no denied ancestors, but a
+            // new holder first appears in pass 2's closing snapshot -> pass 3 detects it.
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let mut h = MockProcessEntry::base(7201, "late.exe");
+            h.image_path = Some(PathBuf::from(r"C:\wt\late.exe"));
+            let ops = MockProcessOps::with_fs(vec![h], fs);
+            let s_only_self = vec![mock_self_snapshot_entry()];
+            let s_with_late = vec![
+                mock_self_snapshot_entry(),
+                mock_snap(7201, "late.exe", 2, 200),
+            ];
+            ops.snapshot_queue.borrow_mut().extend([
+                s_only_self.clone(),
+                s_only_self.clone(),
+                s_only_self,
+                s_with_late.clone(),
+                s_with_late,
+            ]);
+            assert!(matches!(
+                sweep_mock(wt_id, &excl, &cur, &ops),
+                Err(ProcError::HoldersDetected { holders })
+                    if holders.len() == 1 && holders[0].pid == 7201 && holders[0].reason.is_none()
+            ));
+            assert!(ops.snapshot_queue.borrow().is_empty());
+
+            // Pass 2 post_snapshot observes a new process -> requires pass 3 stability.
+            let (fs2, wt_id2) = mock_fs_with_checkout();
+            let excl_anc = mock_excluded(&[(7202, 100)]);
+            let ops2 = MockProcessOps::with_fs(
+                vec![
+                    mock_denied_entry(7202, "anc.exe", 2, 100),
+                    MockProcessEntry::base(7203, "out.exe"),
+                ],
+                fs2,
+            );
+            let s_base = vec![
+                mock_self_snapshot_entry(),
+                mock_snap(7202, "anc.exe", 2, 100),
+            ];
+            let s_out = vec![
+                mock_self_snapshot_entry(),
+                mock_snap(7202, "anc.exe", 2, 100),
+                mock_snap(7203, "out.exe", 2, 2000),
+            ];
+            ops2.snapshot_queue.borrow_mut().extend([
+                s_base.clone(),
+                s_base.clone(),
+                s_base,
+                s_out.clone(),
+                s_out.clone(),
+                s_out,
+            ]);
+            sweep_mock(wt_id2, &excl_anc, &cur, &ops2).expect("converges on pass 3");
+            assert!(ops2.snapshot_queue.borrow().is_empty());
+
+            // Continuous churn across MAX_SCAN_PASSES refuses with ProcError::Io.
+            let (fs3, wt_id3) = mock_fs_with_checkout();
+            let n = u32::try_from(MAX_SCAN_PASSES).unwrap_or(5);
+            let entries = (0..(2 * n))
+                .map(|i| {
+                    let mut e = MockProcessEntry::base(7300 + i, "c.exe");
+                    e.open = MockOpenBehavior::Exited;
+                    e
+                })
+                .collect();
+            let ops3 = MockProcessOps::with_fs(entries, fs3);
+            ops3.snapshot_queue
+                .borrow_mut()
+                .extend((0..(2 * n)).map(|i| {
+                    vec![
+                        mock_self_snapshot_entry(),
+                        mock_snap(7300 + i, "c.exe", 2, u64::from(i + 1)),
+                    ]
+                }));
+            assert!(matches!(
+                sweep_mock(wt_id3, &excl, &cur, &ops3),
+                Err(ProcError::Io { .. })
+            ));
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn peb_cwd_empty_drifted_and_non_dir_handle_binding_fail_closed() {
+            let valid = PebCurrentDir {
+                handle_val: 0x44,
+                dos_path: wide(r"C:\out"),
+            };
+            let live_ok = mock_live_cwd(
+                11,
+                0x1122_3344_5566_7788,
+                Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\out"),
+                Some(r"\\?\C:\out"),
+            );
+            let dup = |file, dir| {
+                Some(DupHandleCheck {
+                    is_file_object: file,
+                    is_directory: dir,
+                    live_obj: Some(live_ok.clone()),
+                })
+            };
+            assert!(
+                !validate_peb_dos_path(&[])
+                    && !validate_peb_dos_path(&wide("  "))
+                    && !validate_peb_dos_path(&[0x43, 0])
+            );
+            let empty = PebCurrentDir {
+                dos_path: vec![],
+                ..valid.clone()
+            };
+            for (pre, d, post) in [
+                (None, dup(true, true), Some(valid.clone())),
+                (Some(valid.clone()), dup(true, true), None),
+                (Some(empty.clone()), dup(true, true), Some(empty)),
+                (
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(PebCurrentDir {
+                        handle_val: 0x48,
+                        ..valid.clone()
+                    }),
+                ),
+                (
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(PebCurrentDir {
+                        dos_path: wide(r"C:\wt"),
+                        ..valid.clone()
+                    }),
+                ),
+                (Some(valid.clone()), dup(false, true), Some(valid.clone())),
+                (Some(valid.clone()), dup(true, false), Some(valid.clone())),
+            ] {
+                assert!(matches!(
+                    bind_cwd_snapshot(pre, d, post, ProcessLiveness::Running, true),
+                    CwdRead::Unverified
+                ));
+            }
+            assert!(matches!(
+                bind_cwd_snapshot(None, None, None, ProcessLiveness::Exited, true),
+                CwdRead::Exited
+            ));
+            assert!(matches!(
+                bind_cwd_snapshot(
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(valid.clone()),
+                    ProcessLiveness::Running,
+                    false
+                ),
+                CwdRead::IdentityUnproven
+            ));
+            assert!(matches!(
+                bind_cwd_snapshot(
+                    Some(valid.clone()),
+                    dup(true, true),
+                    Some(valid),
+                    ProcessLiveness::Running,
+                    true
+                ),
+                CwdRead::Live(_)
+            ));
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.add_node("C:\\OTHER", MockNode::dir(18));
+            let mut bad_peb = live_ok;
+            bad_peb.peb_dos_path = PathBuf::from(r"C:\other");
+            assert_eq!(
+                classify_live_cwd_with(&bad_peb, wt_id, &fs),
+                Containment::Unknown
+            );
+
+            // Remote or unverified handle locality fails closed before querying FileStandardInfo.
+            let remote_check = probe_dup_cwd_handle(
+                || true,
+                || false,
+                || panic!("remote handle must not query directory metadata"),
+                || panic!("remote handle must not inspect live file metadata"),
+            );
+            assert!(remote_check.is_none());
+            assert!(matches!(
+                bind_cwd_snapshot(
+                    Some(PebCurrentDir {
+                        handle_val: 0x44,
+                        dos_path: wide(r"\\srv\share"),
+                    }),
+                    remote_check,
+                    Some(PebCurrentDir {
+                        handle_val: 0x44,
+                        dos_path: wide(r"\\srv\share"),
+                    }),
+                    ProcessLiveness::Running,
+                    true,
+                ),
+                CwdRead::Unverified
+            ));
+        }
+
+        #[test]
+        fn cross_volume_dual_mounted_cwd_refuses_even_with_drive_letter() {
+            const OTHER_VOL: u64 = 0x7777_8888_9999_0001;
+            const VOL_GUID: &str = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.drive_types.insert(b'D', DRIVE_FIXED);
+            fs.dos_devices
+                .insert(b'D', wide(r"\Device\HarddiskVolume9"));
+            let (mut hv9, mut sub) = (MockNode::dir(80), MockNode::dir(81));
+            (hv9.id.volume_serial, sub.id.volume_serial) = (OTHER_VOL, OTHER_VOL);
+            fs.add_node("HV:9", hv9);
+            fs.add_node("HV:9\\SUB", sub);
+            fs.add_node(
+                "C:\\WT\\MNT",
+                MockNode::reparse(
+                    82,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    IO_REPARSE_TAG_MOUNT_POINT,
+                    Some(ReparseTarget::Absolute(wide(
+                        r"\??\Volume{11111111-2222-3333-4444-555555555555}\",
+                    ))),
+                ),
+            );
+            fs.volume_mounts.insert(
+                VOL_GUID.to_ascii_uppercase(),
+                Some(vec![PathBuf::from(r"D:\"), PathBuf::from(r"C:\wt\mnt\")]),
+            );
+            let mut dual = LiveCwdObject {
+                file_id: FileId {
+                    volume_serial: OTHER_VOL,
+                    file_id: [81; 16],
+                },
+                local_disk_volume: true,
+                live_nt_path: Some(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume9\sub")),
+                live_guid_path: Some(PathBuf::from(format!("{VOL_GUID}sub"))),
+                live_dos_path: Some(PathBuf::from(r"\\?\D:\sub")),
+                peb_dos_path: PathBuf::from(r"D:\sub"),
+            };
+            assert_eq!(
+                classify_live_cwd_with(&dual, wt_id, &fs),
+                Containment::Unknown
+            );
+            dual.peb_dos_path = PathBuf::from(r"C:\wt\mnt\sub");
+            assert_eq!(
+                classify_live_cwd_with(&dual, wt_id, &fs),
+                Containment::Inside
+            );
+            dual.peb_dos_path = PathBuf::from(r"D:\sub");
+            fs.volume_mounts.insert(
+                VOL_GUID.to_ascii_uppercase(),
+                Some(vec![PathBuf::from(r"D:\")]),
+            );
+            assert_eq!(
+                classify_live_cwd_with(&dual, wt_id, &fs),
+                Containment::Outside
+            );
+        }
+
+        #[test]
+        fn live_cwd_handle_identity_detects_holder_after_mapping_change_and_fails_closed_on_leaf_mismatch()
+         {
+            const VOL: u64 = 0x1122_3344_5566_7788;
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.add_node("C:\\WT\\SUB", MockNode::dir(15));
+            fs.add_node("C:\\OUT\\SUB", MockNode::dir(16));
+            fs.add_node(
+                "C:\\LINK",
+                MockNode::reparse(
+                    17,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    IO_REPARSE_TAG_MOUNT_POINT,
+                    Some(ReparseTarget::Absolute(wide(r"\??\C:\out\sub"))),
+                ),
+            );
+            assert_eq!(
+                classify_path_against_checkout_with(Path::new(r"C:\link"), wt_id, &fs),
+                Containment::Outside
+            );
+
+            // Live handle identity still points inside checkout; exact root matches without walk.
+            assert_eq!(
+                classify_live_cwd_with(
+                    &mock_live_cwd(
+                        15,
+                        VOL,
+                        Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\wt\sub"),
+                        Some(r"\\?\C:\wt\sub"),
+                    ),
+                    wt_id,
+                    &fs,
+                ),
+                Containment::Inside
+            );
+            assert_eq!(
+                classify_live_cwd_with(&mock_live_cwd(10, VOL, None, None), wt_id, &fs),
+                Containment::Inside
+            );
+
+            // Leaf file ID mismatch or missing walked target fails closed to Unknown, never Outside.
+            assert_eq!(
+                classify_live_cwd_with(
+                    &mock_live_cwd(
+                        15,
+                        VOL,
+                        Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\out\sub"),
+                        None,
+                    ),
+                    wt_id,
+                    &fs,
+                ),
+                Containment::Unknown
+            );
+            assert_eq!(
+                classify_live_cwd_with(
+                    &mock_live_cwd(
+                        15,
+                        VOL,
+                        Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\out\missing"),
+                        None,
+                    ),
+                    wt_id,
+                    &fs,
+                ),
+                Containment::Unknown
+            );
+
+            // Matching outside directory and volume root clear as Outside.
+            assert_eq!(
+                classify_live_cwd_with(
+                    &mock_live_cwd(
+                        16,
+                        VOL,
+                        Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\out\sub"),
+                        None,
+                    ),
+                    wt_id,
+                    &fs,
+                ),
+                Containment::Outside
+            );
+            assert_eq!(
+                classify_live_cwd_with(
+                    &mock_live_cwd(
+                        1,
+                        VOL,
+                        Some(r"\\?\GLOBALROOT\Device\HarddiskVolume3\"),
+                        None,
+                    ),
+                    wt_id,
+                    &fs,
+                ),
+                Containment::Outside
+            );
+        }
+
+        #[tokio::test]
+        async fn live_cwd_holder_remains_detected_after_junction_retarget_outside_checkout() {
+            let parent = tempfile::tempdir().expect("parent tempdir");
+            let checkout = parent.path().join("wt");
+            let checkout_sub = checkout.join("sub");
+            let outside = parent.path().join("outside");
+            std::fs::create_dir_all(&checkout_sub).expect("create checkout sub");
+            std::fs::create_dir_all(&outside).expect("create outside");
+
+            let link_path = parent.path().join("mapped_link");
+            let link_guard =
+                create_ntfs_junction(&link_path, &format!(r"\??\{}", checkout_sub.display()));
+            let mut holder = spawn_waiter(&system_findstr_path(), &link_path);
+            let holder_pid = holder.id();
+
+            drop(link_guard);
+            let _retargeted =
+                create_ntfs_junction(&link_path, &format!(r"\??\{}", outside.display()));
+
+            let checkout_id = checkout_file_id(&checkout).expect("checkout id");
+            assert_eq!(
+                classify_path_against_checkout(&link_path, checkout_id),
+                Containment::Outside
+            );
+
+            let err = super::super::sweep(&checkout)
+                .await
+                .expect_err("live CWD holder must still refuse checkout reuse after retarget");
+            match err {
+                ProcError::HoldersDetected { holders } => assert!(
+                    holders.iter().any(|entry| {
+                        entry.pid == holder_pid
+                            && entry.reason.is_none()
+                            && entry
+                                .image
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case("findstr.exe"))
+                    }),
+                    "live holder {holder_pid} missing after junction retarget: {holders:?}"
+                ),
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+            holder.stop();
         }
 
         #[test]
@@ -4709,18 +6369,23 @@ mod platform {
         #[cfg(target_pointer_width = "64")]
         #[test]
         fn windows_wow64_cwd_fallback_only_before_peb32_bootstrap() {
-            let peb32_path = PathBuf::from(r"C:\work\peb32");
-            let peb64_path = PathBuf::from(r"C:\work\peb64");
-
+            let cur32 = PebCurrentDir {
+                handle_val: 0x44,
+                dos_path: wide(r"C:\out"),
+            };
+            let cur64 = PebCurrentDir {
+                handle_val: 0x88,
+                dos_path: wide(r"C:\out"),
+            };
             assert_eq!(
-                resolve_wow64_cwd(Wow64CwdRead::Path(peb32_path.clone()), || {
-                    panic!("PEB64 fallback must not run when PEB32 returned a path")
+                resolve_wow64_cwd(Wow64CwdRead::CurrentDir(cur32.clone()), || {
+                    panic!("PEB64 fallback must not run when PEB32 returned a CWD")
                 }),
-                Some(peb32_path)
+                Some(cur32)
             );
             assert_eq!(
-                resolve_wow64_cwd(Wow64CwdRead::NotBootstrapped, || Some(peb64_path.clone())),
-                Some(peb64_path)
+                resolve_wow64_cwd(Wow64CwdRead::NotBootstrapped, || Some(cur64.clone())),
+                Some(cur64)
             );
             assert_eq!(
                 resolve_wow64_cwd(Wow64CwdRead::Unverified, || {
@@ -4946,7 +6611,7 @@ mod platform {
             let mut outside = spawn_waiter(&system_findstr_path(), outside_dir.path());
             let holder_pid = holder.id();
             let outside_pid = outside.id();
-            let excluded = excluded_pids().expect("excluded pids");
+            let excluded = excluded_processes().expect("excluded processes");
             let current = current_token_identity().expect("current token identity");
 
             let other_user = TokenIdentity {
@@ -4993,10 +6658,10 @@ mod platform {
         #[test]
         fn windows_caller_and_ancestors_excluded_and_incomplete_chain_fails_closed() {
             let self_pid = std::process::id();
-            let err_none = excluded_pids_from(self_pid, None).unwrap_err();
+            let err_none = excluded_processes_from(self_pid, None).unwrap_err();
             assert!(matches!(err_none, ProcError::Io { .. }), "{err_none:?}");
 
-            let err_incomplete = excluded_pids_from(
+            let err_incomplete = excluded_processes_from(
                 self_pid,
                 Some((
                     1,
@@ -5012,7 +6677,7 @@ mod platform {
                 "{err_incomplete:?}"
             );
 
-            let err_denied = excluded_pids_from(
+            let err_denied = excluded_processes_from(
                 self_pid,
                 Some((
                     1,
@@ -5025,7 +6690,7 @@ mod platform {
             .unwrap_err();
             assert!(matches!(err_denied, ProcError::Io { .. }), "{err_denied:?}");
 
-            let complete = excluded_pids_from(
+            let complete = excluded_processes_from(
                 self_pid,
                 Some((
                     1,
@@ -5036,19 +6701,16 @@ mod platform {
                 )),
             )
             .expect("root-terminated chain must succeed");
-            assert!(complete.contains(&0));
-            assert!(complete.contains(&SYSTEM_PID));
-            assert!(complete.contains(&self_pid));
-            assert!(complete.contains(&10));
+            assert!(complete.contains_identity(self_pid, 1));
+            assert!(complete.contains_identity(10, 1));
+            assert!(!complete.contains_identity(10, 2));
 
             let walked = identity::walk_parent_chain_current(ANCESTOR_WALK_DEPTH)
                 .expect("walk current parent chain");
-            let excluded = excluded_pids().expect("excluded pids");
-            assert!(excluded.contains(&0));
-            assert!(excluded.contains(&SYSTEM_PID));
-            assert!(excluded.contains(&self_pid));
-            for (ancestor_pid, _) in walked.1.chain {
-                assert!(excluded.contains(&ancestor_pid));
+            let excluded = excluded_processes().expect("excluded processes");
+            assert!(excluded.contains_identity(self_pid, walked.0));
+            for (ancestor_pid, ancestor_start) in &walked.1.chain {
+                assert!(excluded.contains_identity(*ancestor_pid, *ancestor_start));
             }
 
             let cwd = std::env::current_dir().expect("current dir");
@@ -5056,33 +6718,37 @@ mod platform {
             let current = current_token_identity().expect("current token identity");
             let holders = scan_holders(checkout_id, &excluded, &current).expect("scan cwd");
             assert!(
-                holders.iter().all(|entry| !excluded.contains(&entry.pid)),
-                "excluded caller or ancestor appeared in scan"
+                holders.iter().all(|entry| entry.pid != self_pid),
+                "excluded caller appeared in scan"
             );
         }
 
         #[test]
         fn windows_holders_detected_returns_sorted_deduped_holders_with_names() {
             let mut scans = 0usize;
-            let err = super::super::sweep_windows_with(|| {
+            let err = sweep_converged_with(|| {
                 scans += 1;
-                Ok(vec![
-                    HolderProcess {
-                        pid: 420,
-                        image: None,
-                        reason: None,
-                    },
-                    HolderProcess {
-                        pid: 105,
-                        image: None,
-                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
-                    },
-                    HolderProcess {
-                        pid: 420,
-                        image: Some("tool.exe".to_owned()),
-                        reason: None,
-                    },
-                ])
+                Ok(PassResult {
+                    holders: vec![
+                        HolderProcess {
+                            pid: 420,
+                            image: None,
+                            reason: None,
+                        },
+                        HolderProcess {
+                            pid: 105,
+                            image: None,
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        },
+                        HolderProcess {
+                            pid: 420,
+                            image: Some("tool.exe".to_owned()),
+                            reason: None,
+                        },
+                    ],
+                    start_set: HashSet::new(),
+                    post_set: None,
+                })
             })
             .unwrap_err();
 
