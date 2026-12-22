@@ -698,7 +698,16 @@ impl StagingCoordinator {
         lease: &mut RestoreLease,
     ) -> io::Result<()> {
         let sid = lease.session;
-        let discard = || dir.with_claim(now, expected, dir, directory::Claim::discard);
+        let discard = || {
+            #[cfg(windows)]
+            {
+                dir.with_claim_dispose(now, expected, dir, directory::Claim::discard)
+            }
+            #[cfg(not(windows))]
+            {
+                dir.with_claim(now, expected, dir, directory::Claim::discard)
+            }
+        };
         if self.is_cut_off(sid, upload_epoch) {
             return discard();
         }
@@ -739,9 +748,23 @@ impl StagingCoordinator {
             drop(shared);
             return discard();
         }
-        let res = dir
-            .child(super::STAGED)
-            .and_then(|staged| dir.with_claim(now, expected, dir, |e| e.move_to(&staged, was)));
+        let res = dir.child(super::STAGED).and_then(|staged| {
+            #[cfg(windows)]
+            {
+                dir.with_claim_restore(
+                    now,
+                    expected,
+                    dir,
+                    super::ops::OpDir::Session,
+                    super::ops::OpDir::Staged,
+                    |e| e.move_to(&staged, was),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                dir.with_claim(now, expected, dir, |e| e.move_to(&staged, was))
+            }
+        });
         let spawn = {
             let mut st = self.inner.lock();
             let mut arm_stop = false;

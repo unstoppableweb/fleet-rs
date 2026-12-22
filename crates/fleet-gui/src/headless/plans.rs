@@ -286,7 +286,7 @@ pub fn render_plan_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     )?;
     expect(
         app.with_state(|s, _| s.model.totals().attention) == attention_before + 1,
-        "the status bar counts it as awaiting",
+        "the status bar includes the idle plan in 'needs you'",
     )?;
     shots(&mut app, dir, "codex", &["dark", "light"], &mut written)?;
     // "Show plan" takes the transcript to the plan.
@@ -416,9 +416,20 @@ pub fn render_plan_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     )?;
     expect(
         app.with_state(|s, _| s.model.totals().attention) == attention_before + 1,
-        "the status bar counts it as awaiting",
+        "the status bar includes the parked plan in 'needs you'",
     )?;
     shots(&mut app, dir, "parked", &["dark", "light"], &mut written)?;
+    app.filter(|filter| filter.states.push(StateKind::AwaitingApproval));
+    app.settle();
+    expect(
+        app.with_state(|state, _| {
+            let rows = state.model.rows();
+            rows.iter().any(|row| row.key == NodeKey::Session(id))
+        }),
+        "Needs you reveals the parked plan",
+    )?;
+    app.filter(crate::model::NavFilter::clear_filters);
+    app.settle();
 
     // A plan whose row is not loaded (an older page): the card shows it.
     app.resolved(id, 40, first.id, Decision::Cancelled);

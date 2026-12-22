@@ -35,7 +35,7 @@ pub const COMPRESS_ABOVE: usize = 1024;
 /// zstd level used for item payloads.
 pub const ZSTD_LEVEL: i32 = 3;
 /// Largest decompressed payload accepted on read (corruption guard).
-const MAX_DECODED: usize = 64 << 20;
+pub(crate) const MAX_DECODED: usize = 64 << 20;
 
 thread_local! {
     static COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };

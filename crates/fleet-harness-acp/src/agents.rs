@@ -656,13 +656,35 @@ impl AcpAgentConfig {
         agent
     }
 
+    #[cfg(windows)]
+    pub(crate) fn launch_command(&self) -> Result<VerifiedLaunch, HarnessError> {
+        if self.ri_fleet_home.is_none() {
+            return Ok(VerifiedLaunch {
+                path: self.command.clone(),
+                pin: None,
+            });
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.launch_check_gate {
+            hook();
+        }
+        let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
+        let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
+        let (final_path, identity, parent, file) =
+            pin_windows_executable(&self.command).map_err(|_| changed())?;
+        if (&final_path, &identity) != (&expected.0, &expected.1) {
+            return Err(changed());
+        }
+        Ok(VerifiedLaunch {
+            path: final_path,
+            pin: Some((parent, file)),
+        })
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn launch_command(&self) -> Result<&Path, HarnessError> {
         if self.ri_fleet_home.is_none() {
             return Ok(&self.command);
-        }
-        #[cfg(all(windows, test))]
-        if let Some(gate) = &self.launch_check_gate {
-            gate();
         }
         let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
         let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
@@ -878,12 +900,11 @@ fn shell_word(word: &str) -> String {
 
 /// `<prefix>/node_modules/<package>/<bin>` as a string argument.
 fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
-    prefix
-        .join("node_modules")
-        .join(package)
-        .join(bin)
-        .to_string_lossy()
-        .into_owned()
+    let mut path = prefix.join("node_modules");
+    for part in package.split('/').chain(bin.split('/')) {
+        path.push(part);
+    }
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(windows)]
@@ -989,26 +1010,59 @@ fn validate_windows_local_drive_path(path: &Path) -> std::io::Result<u8> {
     Ok(drive)
 }
 
+#[cfg(windows)]
+pub(crate) struct VerifiedLaunch {
+    pub(crate) path: PathBuf,
+    pin: Option<(fleet_core::win_fs::PinnedParent, std::fs::File)>,
+}
+
+#[cfg(windows)]
+impl fmt::Debug for VerifiedLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedLaunch")
+            .field("path", &self.path)
+            .field("pinned", &self.pin.is_some())
+            .finish()
+    }
+}
+
+#[cfg(windows)]
+fn pin_windows_executable(
+    path: &Path,
+) -> std::io::Result<(
+    PathBuf,
+    ExecutableId,
+    fleet_core::win_fs::PinnedParent,
+    std::fs::File,
+)> {
+    let drive = validate_windows_local_drive_path(path)?;
+    fleet_core::win_fs::ensure_local_drive_letter(drive)?;
+    let (parent, leaf) = fleet_core::win_fs::open_parent_and_leaf_no_follow(path)?;
+    let file = fleet_core::win_fs::open_child_no_follow(
+        parent.dir(),
+        &leaf,
+        fleet_core::win_fs::FILE_READ_DATA | fleet_core::win_fs::FILE_READ_ATTRIBUTES,
+        fleet_core::win_fs::SHARE_READ,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::File,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+    let info = fleet_core::win_fs::file_identity(&file)?;
+    if info.is_dir() || info.is_reparse_point() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let identity = info.stable_id()?;
+    let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+    if !has_exe_extension(&final_path) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok((final_path, identity, parent, file))
+}
+
 fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, ExecutableId)> {
     #[cfg(windows)]
     {
-        let drive = validate_windows_local_drive_path(path)?;
-        fleet_core::win_fs::ensure_local_drive_letter(drive)?;
-        let file = fleet_core::win_fs::open_file_walk_no_follow(
-            path,
-            fleet_core::win_fs::FILE_READ_ATTRIBUTES,
-            fleet_core::win_fs::SHARE_ALL,
-        )?;
-        fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
-        let info = fleet_core::win_fs::file_identity(&file)?;
-        if info.is_dir() || info.is_reparse_point() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        let identity = info.stable_id()?;
-        let final_path = fleet_core::win_fs::handle_final_path(&file)?;
-        if !has_exe_extension(&final_path) {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
+        let (final_path, identity, _parent, _file) = pin_windows_executable(path)?;
         Ok((final_path, identity))
     }
     #[cfg(not(windows))]
@@ -1059,9 +1113,12 @@ mod tests {
         assert_eq!(cfg.id, "claude-acp");
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
+        assert_eq!(cfg.args.len(), 1);
         assert_eq!(
-            cfg.args,
-            vec!["/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"]
+            Path::new(&cfg.args[0]),
+            Path::new(
+                "/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+            )
         );
         assert_eq!(cfg.max_sessions_per_process, 16);
         assert!(cfg.known.resume && cfg.known.mcp_http);
@@ -1073,7 +1130,7 @@ mod tests {
         let cfg = AcpAgentConfig::codex_acp("node", Path::new("/p"));
         assert_eq!(cfg.id, "codex-acp");
         assert_eq!(cfg.version, "2.5.0");
-        assert!(cfg.args[0].ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
+        assert!(Path::new(&cfg.args[0]).ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
         assert_eq!(cfg.env_inherit, ["OPENAI_*", "CODEX_*"]);
     }
 
@@ -1162,6 +1219,67 @@ mod tests {
         let cfg = AcpAgentConfig::new("x", "/bin/x").env("TOKEN", "hunter2");
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("TOKEN") && !dbg.contains("hunter2"));
+    }
+
+    #[test]
+    fn ri_executable_identity_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ri.exe");
+        let other = dir.path().join("other.exe");
+        std::fs::write(&bin, b"first").unwrap();
+        std::fs::write(&other, b"second").unwrap();
+        assert!(executable_identity(dir.path()).is_err());
+
+        let agent = AcpAgentConfig::ri(&bin, dir.path());
+        assert!(agent.launch_command().is_ok());
+
+        let moved = dir.path().join("moved.exe");
+        std::fs::rename(&bin, &moved).unwrap();
+        std::fs::rename(&other, &bin).unwrap();
+        assert!(agent.launch_command().is_err());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let link = dir.path().join("ri-link.exe");
+            match std::os::windows::fs::symlink_file(&moved, &link) {
+                Ok(()) => {
+                    assert!(
+                        executable_identity(&link).is_err(),
+                        "symlinked executable must be refused"
+                    );
+                }
+                Err(err) if err.raw_os_error() == Some(1314) => {}
+                Err(err) => panic!("unexpected symlink error: {err}"),
+            }
+
+            let real_dir = dir.path().join("real-dir");
+            let junc_dir = dir.path().join("junc-dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            std::fs::write(real_dir.join("ri.exe"), b"target").unwrap();
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_JUNC_PATH -Target $env:FLEET_JUNC_TARGET | Out-Null",
+                ])
+                .env("FLEET_JUNC_PATH", &junc_dir)
+                .env("FLEET_JUNC_TARGET", &real_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "junction creation failed: {status}");
+            let res = executable_identity(&junc_dir.join("ri.exe"));
+            let _ = std::fs::remove_dir(&junc_dir);
+            assert!(res.is_err(), "executable behind a junction must be refused");
+        }
     }
 
     #[cfg(windows)]
@@ -1356,14 +1474,15 @@ mod tests {
             "local .exe must be available: {:?}",
             exe_agent.unavailable_reason
         );
-        let cmd = exe_agent.launch_command().unwrap().to_path_buf();
+        let launch = exe_agent.launch_command().unwrap();
         let supervisor = fleet_proc::Supervisor::new();
-        let spec = fleet_proc::SpawnSpec::new(&cmd)
+        let spec = fleet_proc::SpawnSpec::new(&launch.path)
             .args(["--exact", "__nonexistent_probe__"])
             .stdin(fleet_proc::StdioMode::Null)
             .stdout(fleet_proc::StdioMode::Piped)
             .stderr(fleet_proc::StdioMode::Null);
         let child = supervisor.spawn(spec).unwrap();
+        drop(launch);
         let status = child.wait().await.unwrap();
         assert!(status.success(), "verified exe exited with {status:?}");
     }

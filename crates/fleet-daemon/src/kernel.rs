@@ -1265,6 +1265,8 @@ impl Kernel {
             .with_acp_defaults(drivers.get(HarnessKind::Acp).map(Arc::as_ref))
             .with_clock(Arc::clone(&clock)),
         );
+        #[cfg(windows)]
+        let attachment_sweep_lock = vault_sweep_lock.clone();
         let vault_dir = paths.secrets.clone();
         let vault = tokio::task::spawn_blocking(move || {
             let vault = FileVault::open(vault_dir)?;
@@ -1284,6 +1286,39 @@ impl Kernel {
         .await
         .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
         .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
+        #[cfg(windows)]
+        if let Some(guard) = attachment_sweep_lock {
+            let attachments = crate::attachments::Attachments::new(&paths);
+            let summary = tokio::task::spawn_blocking(move || {
+                attachments.sweep_startup_leftovers_with_guard(&guard)
+            })
+            .await
+            .map_err(|_| ServiceError::internal("attachment startup sweep interrupted"))?
+            .map_err(|err| {
+                tracing::warn!(
+                    step = "attachment_startup_sweep",
+                    kind = ?err.kind(),
+                    "attachment startup sweep failed"
+                );
+                ServiceError::internal("attachments store is unavailable or not private")
+            })?;
+            if summary.disposed > 0
+                || summary.recovered > 0
+                || summary.kept_leftovers > 0
+                || summary.skipped_sessions > 0
+                || summary.refused_subtrees > 0
+            {
+                tracing::info!(
+                    disposed = summary.disposed,
+                    recovered = summary.recovered,
+                    records_cleared = summary.records_cleared,
+                    kept_leftovers = summary.kept_leftovers,
+                    skipped_sessions = summary.skipped_sessions,
+                    refused_subtrees = summary.refused_subtrees,
+                    "attachment startup sweep completed"
+                );
+            }
+        }
         // OAuth records are sealed with a key from the OS keychain, read on
         // first use (never at boot unless a stored sign-in exists).
         // After the open: the account is derived from the created, canonical path.
@@ -1383,7 +1418,12 @@ impl Kernel {
             watch_source,
         };
         let saved_models = crate::model_catalog::load(&deps.store, &drivers).await;
-        let worktrees = WorktreeService::new(deps.clone());
+        let reaper = fleet_git::Reaper::shared_async(
+            deps.paths.trash.clone(),
+            crate::worktrees::REAPER_CONCURRENCY,
+        )
+        .await;
+        let worktrees = WorktreeService::with_reaper(deps.clone(), reaper.clone());
         #[cfg(feature = "test-support")]
         let start_worktrees = worktree_wait_observer.is_none();
         #[cfg(not(feature = "test-support"))]
@@ -1391,7 +1431,11 @@ impl Kernel {
         #[cfg(feature = "test-support")]
         let worktrees = worktrees.with_ready_wait_observer(worktree_wait_observer);
         let worktrees = Arc::new(worktrees);
-        let projects = Arc::new(ProjectService::new(deps.clone(), Arc::clone(&worktrees)));
+        let projects = Arc::new(ProjectService::new(
+            deps.clone(),
+            Arc::clone(&worktrees),
+            reaper,
+        ));
         let sessions = Arc::new(SessionManager::new(
             deps.clone(),
             drivers.clone(),
@@ -1418,7 +1462,7 @@ impl Kernel {
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
-                    .set_gateway_env_names(deps.endpoints.gateway_env_names())
+                    .set_gateway_env_names(deps.endpoints.gateway_env_names_for(driver.kind()))
                     .map_err(|error| ServiceError::conflict(error.to_string()))?;
             }
             sessions.recover(previous_children_gone).await?;

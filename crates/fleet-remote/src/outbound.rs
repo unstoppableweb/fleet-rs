@@ -43,6 +43,7 @@ use tokio::{
     time::Instant,
 };
 
+use crate::env::SlackAccess;
 use crate::mirror::{StaleView, lock};
 
 const QUEUED_MESSAGES: usize = 128;
@@ -82,6 +83,7 @@ struct Write {
     stale_view: Option<StaleView>,
     // A prepared answer: the transport encodes it off the async workers.
     large: bool,
+    slack: Option<SlackAccess>,
     _answer: Option<OwnedSemaphorePermit>,
     request: Option<RequestWrite>,
 }
@@ -115,15 +117,14 @@ impl Answer {
     /// that this returns, and [`QueuedTransport::send`] puts the answer back.
     /// The copy runs off the async workers, which also read the relay.
     pub(crate) async fn ready_prepared(self, prepared: Arc<Prepared>) -> Option<Value> {
-        let cost = prepared.cost;
-        let value = tokio::task::spawn_blocking(move || prepared.value.clone())
+        let reply = tokio::task::spawn_blocking(move || Arc::unwrap_or_clone(prepared))
             .await
             .ok()?;
         let token = {
             let mut state = lock(&self.session.state);
             state.next_token += 1;
             let token = state.next_token;
-            state.prepared.insert(token, (value, cost));
+            state.prepared.insert(token, reply);
             token
         };
         self.ready();
@@ -136,13 +137,21 @@ const STAND_IN: &str = "\u{0}fleet-remote prepared answer ";
 
 /// An answer value with its price, computed once and shared by every
 /// controller that reads the same snapshot generation and parameters.
+#[derive(Clone)]
 pub(crate) struct Prepared {
     value: Value,
     cost: Result<Cost, SendError>,
     retained: usize,
+    slack: Option<SlackAccess>,
 }
 
 impl Prepared {
+    pub(crate) fn slack((value, access): crate::env::SlackReply) -> Arc<Self> {
+        let mut reply = Self::new(value);
+        reply.slack = Some(access);
+        Arc::new(reply)
+    }
+
     /// The memory this answer keeps while it is cached, in bytes, or `None`
     /// when it cannot be sent (such an answer is never cached).
     pub(crate) fn retained(&self) -> Option<usize> {
@@ -168,6 +177,7 @@ impl Prepared {
             value,
             cost,
             retained,
+            slack: None,
         }
     }
 }
@@ -176,7 +186,7 @@ struct State {
     pending: usize,
     closing: Option<CloseReason>,
     answers: VecDeque<Reservation>,
-    prepared: HashMap<u64, (Value, Result<Cost, SendError>)>,
+    prepared: HashMap<u64, Prepared>,
     next_token: u64,
     stale_pending: bool,
     last_push: Option<Instant>,
@@ -496,8 +506,9 @@ impl QueuedTransport {
         // Validate and price the message before queuing. A prepared answer
         // was priced once already, and moves in without a copy.
         let large = prepared.is_some();
+        let slack = prepared.as_ref().and_then(|row| row.slack.clone());
         let (message, cost) = match prepared {
-            Some((value, price)) => (with_value(message, value), price?),
+            Some(row) => (with_value(message, row.value), row.cost?),
             None => (message.clone(), cost(message)?),
         };
         state.pending += 1;
@@ -511,6 +522,7 @@ impl QueuedTransport {
             push,
             stale_view,
             large,
+            slack,
             _answer: slot.1,
             request: None,
         });
@@ -555,6 +567,7 @@ impl Transport for QueuedTransport {
             push: false,
             stale_view: None,
             large: false,
+            slack: None,
             _answer: None,
             request: Some(RequestWrite { id, abort, ack }),
         });
@@ -620,6 +633,13 @@ fn refuse_lost_reply(write: &mut Write) {
     let lost = (is_snapshot(&write.message) && !(write.session.authorized)())
         || (checked_reply(&write.message) && !(write.session.replies)());
     if !lost {
+        if write.slack.as_ref().is_some_and(|access| !access()) {
+            let id = write.message.get("id").map(Value::to_json);
+            write.message = serde_json::json!({"kind":"response","ok":false,"id":id,"error":{
+                "code":fleet_relay::rpc::codes::CHANNEL_UNAVAILABLE,
+                "message":"This computer isn't listening for Slack mentions yet."}})
+            .into();
+        }
         return;
     }
     let id = write.message.get("id").cloned().unwrap_or(Value::Null);
@@ -655,8 +675,11 @@ fn admission(write: &Write) -> Option<Gate> {
         return None;
     }
     let session = Arc::clone(&write.session);
+    let slack = write.slack.clone();
     Some(Arc::new(move || {
-        (!push || (session.authorized)()) && (!reply || (session.replies)())
+        (!push || (session.authorized)())
+            && (!reply || (session.replies)())
+            && slack.as_ref().is_none_or(|access| access())
     }))
 }
 
@@ -983,6 +1006,7 @@ mod tests {
             push: false,
             stale_view: None,
             large: false,
+            slack: None,
             _answer: None,
             request: None,
         };
@@ -1211,6 +1235,38 @@ mod tests {
             ("ok", Value::Bool(true)),
             ("value", value),
         ])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slack_reply_order() {
+        let (outbound, writer) = Outbound::start();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let access = allowed.clone();
+        let queue = outbound.session(RevokedDuringEncode { sent, allowed }, || true);
+        let valid = move || access.load(Ordering::Acquire);
+        let status = Value::object([("state", Value::from("completed"))]);
+        let read = Prepared::slack((status, Arc::new(valid)));
+        queue.answer().await.unwrap().ready();
+        let second = queue.answer().await.unwrap();
+        let token = second.ready_prepared(read).await.unwrap();
+        queue.send(&reply(2.0, token)).unwrap();
+        queue.send(&reply(1.0, Value::from("hello"))).unwrap();
+        queue.send(&reply(3.0, Value::from("command"))).unwrap();
+        queue.close(CloseReason::Closed);
+        queue.closed().await;
+        writer.stop().await;
+        let rows = lock(&log);
+        assert_eq!(rows.len(), 3, "Slack reply count");
+        assert!(rows[0].get("value").is_none(), "Slack admission");
+        assert_eq!(rows[1].get("value"), Some(&Value::from("hello")), "Hello");
+        assert_eq!(
+            rows[2].get("value"),
+            Some(&Value::from("command")),
+            "Command"
+        );
+        assert!(!*queue.session.refused.borrow());
     }
 
     #[tokio::test(start_paused = true)]

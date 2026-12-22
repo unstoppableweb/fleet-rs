@@ -532,6 +532,35 @@ type RetryHook = Box<dyn FnMut(usize)>;
 #[cfg(test)]
 type PostRenameBackHook = Box<dyn FnOnce()>;
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveCrashPoint {
+    M0,
+    M1,
+    M2,
+    M3,
+    M4,
+}
+#[cfg(test)]
+#[derive(Debug)]
+struct SimulatedMoveCrash;
+#[cfg(test)]
+impl std::fmt::Display for SimulatedMoveCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated move crash")
+    }
+}
+#[cfg(test)]
+impl std::error::Error for SimulatedMoveCrash {}
+#[cfg(test)]
+fn simulated_crash_err() -> io::Error {
+    io::Error::new(ErrorKind::Interrupted, SimulatedMoveCrash)
+}
+#[cfg(test)]
+pub(crate) fn is_simulated_crash(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<SimulatedMoveCrash>)
+}
+#[cfg(test)]
 thread_local! {
     static RETRY_HOOK: std::cell::RefCell<Option<RetryHook>> =
         const { std::cell::RefCell::new(None) };
@@ -546,6 +575,83 @@ thread_local! {
     static AFTER_TIGHTEN_DACL: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
+    static MOVE_CRASH_POINT: std::cell::Cell<Option<(usize, MoveCrashPoint)>> =
+        const { std::cell::Cell::new(None) };
+    static FAIL_FLUSH_DIR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static BEFORE_PUBLISH_STAGED: std::cell::RefCell<Option<PostRenameBackHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_before_publish_staged(hook: impl FnOnce() + 'static) {
+    BEFORE_PUBLISH_STAGED.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn arm_flush_dir_failure(skip: usize) {
+    FAIL_FLUSH_DIR.with(|c| c.set(Some(skip)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_flush_dir_failure() {
+    FAIL_FLUSH_DIR.with(|c| c.set(None));
+}
+
+#[cfg(test)]
+fn take_flush_dir_failure() -> bool {
+    FAIL_FLUSH_DIR.with(|c| match c.get() {
+        Some(0) => {
+            c.set(None);
+            true
+        }
+        Some(skip) => {
+            c.set(Some(skip - 1));
+            false
+        }
+        None => false,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn arm_move_crash(skip_moves: usize, point: MoveCrashPoint) {
+    MOVE_CRASH_POINT.with(|c| c.set(Some((skip_moves, point))));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_move_crash() {
+    MOVE_CRASH_POINT.with(|c| c.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn arm_move_rollback_failure() {
+    FAIL_OW_LOCKED_SEC.with(|f| f.set(true));
+    FAIL_RESTORE_DACL.with(|f| f.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn arm_dacl_rollback_failure() {
+    FAIL_RESTORE_DACL.with(|f| f.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_move_rollback_failure() {
+    FAIL_OW_LOCKED_SEC.with(|f| f.set(false));
+    FAIL_RESTORE_DACL.with(|f| f.set(false));
+}
+
+#[cfg(test)]
+fn take_move_crash_point() -> Option<MoveCrashPoint> {
+    MOVE_CRASH_POINT.with(|c| match c.get() {
+        Some((0, point)) => {
+            c.set(None);
+            Some(point)
+        }
+        Some((skip, point)) => {
+            c.set(Some((skip - 1, point)));
+            None
+        }
+        None => None,
+    })
 }
 
 #[cfg(test)]
@@ -798,18 +904,21 @@ pub(crate) fn create_private_dir_no_tighten(path: &Path) -> io::Result<File> {
 fn create_private_file_new_in_checked(
     dir: &File,
     name: &OsStr,
+    share: u32,
+    check_reserved: bool,
     verify: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
-    reject_reserved_prefix(name)?;
-    let (sd, a, s, c, f) = (
+    if check_reserved {
+        reject_reserved_prefix(name)?;
+    }
+    let (sd, a, c, f) = (
         owner_only_sd(false)?,
         PRIVATE_FILE_ACCESS,
-        SHARE_ALL,
         ChildDisposition::CreateNew,
         ChildKind::File,
     );
     // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
-    let file = unsafe { open_child_no_follow_sd(dir, name, a, s, c, f, sd.raw_descriptor()) }?;
+    let file = unsafe { open_child_no_follow_sd(dir, name, a, share, c, f, sd.raw_descriptor()) }?;
     if let Err(err) = verify(&file) {
         return Err(delete_handle_on_error(&file, err));
     }
@@ -821,7 +930,63 @@ fn create_private_file_new_in_checked(
 /// # Errors
 /// Fails if already exists, invalid name, privacy verification fails, or on OS error.
 pub fn create_private_file_new_in(dir: &File, name: &OsStr) -> io::Result<File> {
-    create_private_file_new_in_checked(dir, name, |f| verify_private_handle(f, false, true))
+    create_private_file_new_in_checked(dir, name, SHARE_ALL, true, |f| {
+        verify_private_handle(f, false, true)
+    })
+}
+
+pub(crate) fn is_op_record_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(".fleet-op-")?.strip_suffix(".json"))
+        .is_some_and(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub(crate) fn is_move_stage_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(".fleet-move-"))
+        .is_some_and(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Creates a brand-new private `.fleet-op-<32hex>.json` intent record inside `dir`.
+pub(crate) fn create_private_op_record_in(dir: &File, name: &OsStr) -> io::Result<File> {
+    if !is_op_record_name(name) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid record name",
+        ));
+    }
+    create_private_file_new_in_checked(dir, name, SHARE_NO_DELETE, false, |f| {
+        verify_private_handle(f, false, true)
+    })
+}
+
+fn is_flush_dir_unsupported(e: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    e.kind() == ErrorKind::Unsupported
+        || matches!(
+            e.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        )
+}
+
+fn classify_flush_dir_result(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(ref e) if is_flush_dir_unsupported(e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Flushes directory metadata where supported by the underlying Windows filesystem.
+pub(crate) fn flush_dir_if_supported(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if take_flush_dir_failure() {
+        return classify_flush_dir_result(Err(io::Error::from_raw_os_error(5)));
+    }
+    let res = reopen_dir_handle_no_follow(dir, wfs::FILE_WRITE_DATA | SYNCHRONIZE, SHARE_ALL)
+        .and_then(|h| h.sync_all());
+    classify_flush_dir_result(res)
 }
 
 /// Walks parents without following reparse points and creates a brand-new private regular file.
@@ -1208,7 +1373,7 @@ fn verify_ow_locked_identity(
     sid
 }
 
-fn verify_ow_locked_security(file: &File, expected_mask: u32) -> io::Result<()> {
+pub(crate) fn verify_ow_locked_security(file: &File, expected_mask: u32) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_OW_LOCKED_SEC.with(|f| f.replace(false)) {
         return Err(denied("injected locked security failure"));
@@ -1296,7 +1461,7 @@ pub(crate) fn delete_private_child_in_dir(
 
 pub(crate) fn is_reserved_prefix(name: &OsStr) -> bool {
     let b = name.as_encoded_bytes();
-    [b".fleet-stage-".as_slice(), b".fleet-move-"]
+    [b".fleet-stage-".as_slice(), b".fleet-move-", b".fleet-op-"]
         .into_iter()
         .any(|p| b.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
         || b.get(..20)
@@ -1908,9 +2073,25 @@ fn check_moved_id(id: FileIdentity, pre_id: StableFileId, is_dir: bool) -> io::R
 }
 
 fn move_private_child_into_with(
+    src_spec: (&File, &OsStr, Option<StableFileId>),
+    dst_spec: (&File, &OsStr),
+    is_dir: bool,
+    hooks: (
+        impl FnOnce(wf::HANDLE) -> io::Result<()>,
+        impl FnOnce() -> io::Result<()>,
+        impl FnOnce(&File) -> io::Result<FileIdentity>,
+        impl FnOnce(&OsStr) -> io::Result<()>,
+        impl FnOnce(&File, &OsStr) -> io::Result<(File, FileIdentity)>,
+    ),
+) -> io::Result<()> {
+    move_private_child_into_staged_with(src_spec, dst_spec, is_dir, None, hooks)
+}
+
+fn move_private_child_into_staged_with(
     (src_parent, src_name, expected_id): (&File, &OsStr, Option<StableFileId>),
     (dst, dst_name): (&File, &OsStr),
     is_dir: bool,
+    preset_stage: Option<&OsStr>,
     (before_lock, before_stage, stage_id, before_publish, post_probe): (
         impl FnOnce(wf::HANDLE) -> io::Result<()>,
         impl FnOnce() -> io::Result<()>,
@@ -1919,6 +2100,20 @@ fn move_private_child_into_with(
         impl FnOnce(&File, &OsStr) -> io::Result<(File, FileIdentity)>,
     ),
 ) -> io::Result<()> {
+    if let Some(stage) = preset_stage
+        && !is_move_stage_name(stage)
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid move staging name",
+        ));
+    }
+    #[cfg(test)]
+    let crash_at = if preset_stage.is_some() {
+        take_move_crash_point()
+    } else {
+        None
+    };
     reject_reserved_prefix(dst_name)?;
     verify_private_handle(src_parent, true, true)?;
     verify_private_handle(dst, true, true)?;
@@ -1973,12 +2168,16 @@ fn move_private_child_into_with(
             io::Error::new(ErrorKind::ResourceBusy, "stable id mismatch"),
         ));
     }
+    #[cfg(test)]
+    if crash_at == Some(MoveCrashPoint::M0) {
+        return Err(rel(op, simulated_crash_err()));
+    }
     let lock_res = before_lock(op.as_ref().map_or(null_mut(), Oplock::event))
         .and_then(|()| apply_protected_dacl(src.as_handle(), lock_sd.raw_descriptor()));
     if let Err(err) = lock_res {
         return Err(rel(op, err));
     }
-    let pre_stage = (|| -> io::Result<(StableFileId, String, OsString)> {
+    let pre_stage = (|| -> io::Result<(StableFileId, OsString, OsString)> {
         if let Some(o) = op {
             o.release()?;
         }
@@ -1992,20 +2191,35 @@ fn move_private_child_into_with(
         }
         let orig_name = handle_leaf_name(&src).map_err(|e| with_step("query source name", e))?;
         known_name = Some(orig_name.clone());
-        let staging_name = format!(".fleet-move-{:032x}", rand::random::<u128>());
+        #[cfg(test)]
+        if crash_at == Some(MoveCrashPoint::M1) {
+            return Err(simulated_crash_err());
+        }
+        let staging_name = match preset_stage {
+            Some(stage) => stage.to_os_string(),
+            None => OsString::from(format!(".fleet-move-{:032x}", rand::random::<u128>())),
+        };
         before_stage()?;
-        rename_handle_to(&src, dst, OsStr::new(&staging_name), false)
+        rename_handle_to(&src, dst, &staging_name, false)
             .map_err(|e| with_step("staging rename", e))?;
         Ok((pre_id, staging_name, orig_name))
     })();
     let (pre_id, staging_name, orig_name) = match pre_stage {
         Ok(v) => v,
         Err(err) => {
+            #[cfg(test)]
+            if is_simulated_crash(&err) {
+                return Err(err);
+            }
             let leaf = known_name.as_deref().unwrap_or(src_name);
             return Err(restore_dacl_err(&src, orig_sd, leaf, known_id, err));
         }
     };
-    let staging = OsStr::new(&staging_name);
+    #[cfg(test)]
+    if crash_at == Some(MoveCrashPoint::M2) {
+        return Err(simulated_crash_err());
+    }
+    let staging = staging_name.as_os_str();
     let restore = |cur: &OsStr, err: io::Error| {
         restore_moved_child(&src, (src_parent, &orig_name, cur, pre_id), orig_sd, err)
     };
@@ -2026,6 +2240,10 @@ fn move_private_child_into_with(
     {
         return Err(restore(staging, err));
     }
+    #[cfg(test)]
+    if crash_at == Some(MoveCrashPoint::M3) {
+        return Err(simulated_crash_err());
+    }
     let finish = (|| {
         verify_private_handle(dst, true, true)
             .map_err(|e| with_step("post-publish dst verify", e))?;
@@ -2037,6 +2255,16 @@ fn move_private_child_into_with(
     })();
     if let Err(err) = finish {
         return Err(restore(dst_name, err));
+    }
+    if preset_stage.is_some() {
+        flush_dir_if_supported(dst)?;
+        if file_identity(src_parent)?.stable_id()? != file_identity(dst)?.stable_id()? {
+            flush_dir_if_supported(src_parent)?;
+        }
+    }
+    #[cfg(test)]
+    if crash_at == Some(MoveCrashPoint::M4) {
+        return Err(simulated_crash_err());
     }
     Ok(())
 }
@@ -2083,6 +2311,38 @@ pub fn move_private_file_into(
         (src_parent, src_name, expected_id),
         (dst, dst_name),
         false,
+        h,
+    )
+}
+
+/// Moves a private file or directory using a caller-generated `.fleet-move-<32hex>` staging name.
+pub(crate) fn move_private_child_into_staged(
+    src_parent: &File,
+    src_name: &OsStr,
+    is_dir: bool,
+    expected_id: Option<StableFileId>,
+    dst: &File,
+    dst_name: &OsStr,
+    stage_name: &OsStr,
+) -> io::Result<()> {
+    let h = (
+        |_| Ok(()),
+        || Ok(()),
+        file_identity,
+        |_: &OsStr| {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_PUBLISH_STAGED.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
+            Ok(())
+        },
+        default_post_probe,
+    );
+    move_private_child_into_staged_with(
+        (src_parent, src_name, expected_id),
+        (dst, dst_name),
+        is_dir,
+        Some(stage_name),
         h,
     )
 }
@@ -2330,17 +2590,33 @@ fn open_child_owner_dac_no_follow(parent: &File, name: &OsStr, is_dir: bool) -> 
     Ok(unsafe { File::from_raw_handle(h) })
 }
 
-fn recover_empty_dacl_leftover(
+fn recover_empty_dacl_inner(
     parent: &File,
     name: &OsStr,
     is_dir: bool,
+    expected: Option<StableFileId>,
 ) -> io::Result<StableFileId> {
+    if let Some(exp) = expected
+        && file_identity(parent)?.stable_id()?.0 != exp.0
+    {
+        return Err(denied("parent volume mismatch"));
+    }
     let h = open_child_owner_dac_no_follow(parent, name, is_dir)?;
     let h_idx = nt_file_index(&h)?;
-    let (_, attrs, _) = enumerate_dir_children_ids(parent)?
-        .into_iter()
-        .find(|(n, _, fid)| n == name && *fid == h_idx)
-        .ok_or_else(|| denied("restricted staging leftover id mismatch"))?;
+    if let Some(exp) = expected
+        && u128::from(h_idx.cast_unsigned()) != exp.1
+    {
+        return Err(denied("restricted staging leftover id mismatch"));
+    }
+    let mut found_attrs = None;
+    for_each_dir_child_id(parent, |n, attrs, fid| {
+        if n == name && fid == h_idx {
+            found_attrs = Some(attrs);
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    let attrs = found_attrs.ok_or_else(|| denied("restricted staging leftover id mismatch"))?;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(denied("reparse point in restricted staging leftover"));
     }
@@ -2398,7 +2674,31 @@ fn recover_empty_dacl_leftover(
         // SAFETY: `ReOpenFile` succeeded with an owned handle.
         unsafe { File::from_raw_handle(raw) }
     };
-    file_identity(&reopened)?.stable_id()
+    let actual = file_identity(&reopened)?.stable_id()?;
+    if let Some(exp) = expected
+        && actual != exp
+    {
+        return Err(denied("recovered entry stable id mismatch"));
+    }
+    Ok(actual)
+}
+
+fn recover_empty_dacl_leftover(
+    parent: &File,
+    name: &OsStr,
+    is_dir: bool,
+) -> io::Result<StableFileId> {
+    recover_empty_dacl_inner(parent, name, is_dir, None)
+}
+
+/// Verifies an empty-protected-DACL child against `expected` before setting an owner-only DACL.
+pub(crate) fn try_recover_empty_dacl_verified(
+    parent: &File,
+    name: &OsStr,
+    is_dir: bool,
+    expected: StableFileId,
+) -> io::Result<()> {
+    recover_empty_dacl_inner(parent, name, is_dir, Some(expected)).map(|_| ())
 }
 
 fn sweep_entry_recursive(parent: &File, name: &OsStr, attrs: u32, depth: usize) -> io::Result<()> {
@@ -2916,7 +3216,7 @@ pub(crate) fn test_sd_snapshot(file: &File) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
 
@@ -3376,7 +3676,7 @@ mod tests {
 
         // Post-create verification failure deletes the newly created file/dir through its handle.
         let retry_file = OsStr::new("retry.bin");
-        let err = create_private_file_new_in_checked(&dir, retry_file, |_| {
+        let err = create_private_file_new_in_checked(&dir, retry_file, SHARE_ALL, true, |_| {
             Err(denied("forced verify fail"))
         })
         .unwrap_err();
@@ -6045,6 +6345,40 @@ mod tests {
     }
 
     #[test]
+    fn flush_dir_classifier_propagates_denied_and_flushes_ntfs_dir() {
+        assert!(classify_flush_dir_result(Ok(())).is_ok());
+        assert!(classify_flush_dir_result(Err(io::Error::from(ErrorKind::Unsupported))).is_ok());
+        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(1))).is_ok());
+        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(50))).is_ok());
+        assert_eq!(
+            classify_flush_dir_result(Err(io::Error::from(ErrorKind::PermissionDenied)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_flush_dir_result(Err(io::Error::from_raw_os_error(5)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(87))).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = create_private_dir(&tmp.path().join("fl")).unwrap();
+        flush_dir_if_supported(&dir).unwrap();
+        let ro_path = tmp.path().join("fl_ro");
+        let ro_dir = create_private_dir(&ro_path).unwrap();
+        let ro_wd =
+            reopen_dir_handle_no_follow(&ro_dir, wfs::WRITE_DAC | SYNCHRONIZE, SHARE_ALL).unwrap();
+        test_apply_sddl(&ro_path, "D:P(A;;FR;;;OW)", true);
+        let ro_err = flush_dir_if_supported(&ro_dir).unwrap_err();
+        assert_eq!(ro_err.kind(), ErrorKind::PermissionDenied);
+        let ow_sd = owner_only_sd(true).unwrap();
+        apply_protected_dacl(ro_wd.as_handle(), ow_sd.raw_descriptor()).unwrap();
+    }
+
+    #[test]
     fn for_each_dir_child_id_streams_and_stops_early() {
         let dir = crate::test_tempdir::tempdir().unwrap();
         let pdir = dir.path().join("stream");
@@ -6179,5 +6513,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sd_snapshot(&moved_h), nc_before);
+    }
+
+    pub(crate) fn create_raw_ntfs_junction(
+        junction: &Path,
+        sub: &str,
+        print: &str,
+    ) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        std::fs::create_dir(junction)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut rb = Vec::with_capacity(8 + usize::from(dlen));
+        rb.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            rb.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            rb.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw = encode_wide_nul(junction.as_os_str()).unwrap();
+        let (mut ret, rl, z) = (0u32, u32::try_from(rb.len()).unwrap(), null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16 (`BACKUP_SEMANTICS | OPEN_REPARSE_POINT`) and
+        // `rb` holds a valid `REPARSE_DATA_BUFFER` for `FSCTL_SET_REPARSE_POINT`.
+        unsafe {
+            let r = wfs::CreateFileW(
+                jw.as_ptr(),
+                wfs::FILE_WRITE_ATTRIBUTES,
+                SHARE_ALL,
+                null_mut(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            if r == wf::INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let h = File::from_raw_handle(r.cast());
+            let ok = DeviceIoControl(
+                h.as_raw_handle().cast(),
+                0x0009_00A4,
+                rb.as_ptr().cast(),
+                rl,
+                z,
+                0,
+                &raw mut ret,
+                null_mut(),
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }

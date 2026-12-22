@@ -23,7 +23,7 @@ use super::{IdMap, IdSet, Model, NodeKey, Row, SessionRow, StateKind};
 pub const NO_PARENT: u32 = u32::MAX;
 
 /// The states the Status filter offers, in menu order. `Starting` counts as
-/// `Running`.
+/// `Running`. `AwaitingApproval` keys the broader Needs you choice.
 pub const STATUS_FILTERS: [StateKind; 6] = [
     StateKind::Running,
     StateKind::Idle,
@@ -32,6 +32,14 @@ pub const STATUS_FILTERS: [StateKind; 6] = [
     StateKind::Failed,
     StateKind::Stopped,
 ];
+
+fn lifecycle_status(row: &SessionRow) -> Option<StateKind> {
+    match row.kind() {
+        StateKind::Starting => Some(StateKind::Running),
+        StateKind::AwaitingApproval => None,
+        kind => Some(kind),
+    }
+}
 
 /// What the sidebar is narrowed to. Every list is "any of"; an empty list
 /// does not filter.
@@ -382,6 +390,8 @@ pub struct NavOptions {
     pub projects: Vec<(ProjectId, CompactString, usize)>,
     /// [`STATUS_FILTERS`].
     pub states: Vec<(StateKind, usize)>,
+    /// Needs you outside projects, shown separately from the project sum.
+    pub other_attention: usize,
     /// Harnesses that run a session.
     pub harnesses: Vec<(HarnessRef, usize)>,
     /// Model ids in use, sorted.
@@ -429,11 +439,12 @@ impl Model {
             if let Some(p) = s.project {
                 *by_project.entry(p).or_default() += 1;
             }
-            let kind = match s.kind() {
-                StateKind::Starting => StateKind::Running,
-                k => k,
-            };
-            tally(&mut o.states, kind, false);
+            if let Some(kind) = lifecycle_status(s) {
+                tally(&mut o.states, kind, false);
+            }
+            if s.project.is_none() && s.needs_you() {
+                o.other_attention += 1;
+            }
             tally(&mut o.harnesses, s.harness.clone(), true);
             if let Some(m) = &s.model {
                 tally(&mut o.models, m.clone(), true);
@@ -445,8 +456,15 @@ impl Model {
                 .entry(s.worktree.and_then(|w| self.group_of(w)))
                 .or_default() += 1;
         }
+        let mut attention = 0;
         for (p, _, n) in &mut o.projects {
             *n = by_project.get(p).copied().unwrap_or(0);
+            attention += self.project_counts(*p).attention as usize;
+        }
+        for (kind, count) in &mut o.states {
+            if *kind == StateKind::AwaitingApproval {
+                *count = attention;
+            }
         }
         for (g, n) in &mut o.groups {
             *n = by_group.get(g).copied().unwrap_or(0);
@@ -528,13 +546,11 @@ impl Model {
 
     /// Whether session `s` passes every filter (not the query).
     fn passes(&self, s: &SessionRow, f: &NavSets<'_>) -> bool {
-        let kind = match s.kind() {
-            StateKind::Starting => StateKind::Running,
-            k => k,
-        };
         let worktree = s.worktree.and_then(|w| self.worktrees.get(&w));
         (f.projects.is_empty() || s.project.is_some_and(|p| f.projects.contains(&p)))
-            && (f.states.is_empty() || f.states.contains(&kind))
+            && (f.states.is_empty()
+                || lifecycle_status(s).is_some_and(|kind| f.states.contains(&kind))
+                || (s.needs_you() && f.states.contains(&StateKind::AwaitingApproval)))
             && (f.harnesses.is_empty() || f.harnesses.contains(&s.harness))
             && (f.models.is_empty()
                 || s.model

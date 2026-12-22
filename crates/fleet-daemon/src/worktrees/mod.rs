@@ -89,7 +89,7 @@ use self::prune::Pruner;
 pub(crate) use self::snapshot::key as status_snapshot_key;
 
 /// Concurrent trash deletions.
-const REAPER_CONCURRENCY: usize = 2;
+pub(crate) const REAPER_CONCURRENCY: usize = 2;
 /// Capacity of the status-result channel (workers pause when it is full).
 const STATUS_RESULTS: usize = 256;
 /// Repository-wide tracking passes, across all sources of refreshes.
@@ -311,9 +311,13 @@ impl WorktreeService {
     /// Creates the service.
     #[must_use]
     pub fn new(deps: Deps) -> Self {
-        let (tx, rx) = mpsc::channel(STATUS_RESULTS);
-        // One reaper per trash directory, shared with the project service.
         let reaper = Reaper::shared(deps.paths.trash.clone(), REAPER_CONCURRENCY);
+        Self::with_reaper(deps, reaper)
+    }
+
+    #[must_use]
+    pub(crate) fn with_reaper(deps: Deps, reaper: Reaper) -> Self {
+        let (tx, rx) = mpsc::channel(STATUS_RESULTS);
         let pruner = Pruner::new(deps.clone());
         let owned_root = std::fs::canonicalize(&deps.paths.worktrees)
             .unwrap_or_else(|_| deps.paths.worktrees.clone());
@@ -708,6 +712,13 @@ impl WorktreeService {
         }
         action();
         true
+    }
+
+    pub(crate) fn checkout_current(&self, id: WorktreeId, expected: &CheckoutIdentity) -> bool {
+        self.inner
+            .state
+            .try_read()
+            .is_some_and(|state| self.checkout(&state, id).as_ref() == Some(expected))
     }
 
     fn checkout(&self, state: &Index, id: WorktreeId) -> Option<CheckoutIdentity> {

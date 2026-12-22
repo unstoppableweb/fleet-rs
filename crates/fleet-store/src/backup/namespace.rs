@@ -96,6 +96,14 @@ pub(super) fn live_generation(path: &Path) -> io::Result<Option<Uuid>> {
     decode_generation(result, &bytes)
 }
 
+pub(super) fn path_identity(path: &Path) -> io::Result<Option<Identity>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(Identity::of(&metadata)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn encode_generation(token: Uuid) -> [u8; 17] {
     let mut bytes = [2; 17];
     bytes[1..].copy_from_slice(token.as_bytes());

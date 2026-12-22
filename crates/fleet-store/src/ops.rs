@@ -28,6 +28,7 @@ use crate::acp_lifecycle::{
 };
 use crate::broker_delivery::DeliveryTransaction;
 use crate::error::{Result, StoreError};
+use crate::forks::CommitFence;
 use crate::types::{Operation, SelectionScope, SessionStateTag, TurnRecord, worktree_state_tag};
 
 /// The scope of a failed write. A later failure can only widen it.
@@ -431,17 +432,10 @@ pub enum WriteCmd {
     /// Copies ended turns through the specified boundary, their items and
     /// input records, and turnless items from `from` to `to`. A reserved
     /// fork's input records stay private until registration.
-    /// Copied positions follow any destination preamble. The source creation
-    /// entry (its session-derived item id) is not inherited. Existing ids in
-    /// the destination keep their rows.
-    CopyTranscript {
-        /// The session copied.
-        from: SessionId,
-        /// The session receiving the copy.
-        to: SessionId,
-        /// Inclusive upper bound on the ended turns; `None` copies the current transcript.
-        through: Option<TurnId>,
-    },
+    /// Copied positions follow any destination preamble. The copy omits the
+    /// source creation entry and all label history. Existing ids in the
+    /// destination keep their rows.
+    CopyTranscript(TranscriptCopy),
     /// Records that the session has published events up to `seq` (never
     /// lowers the stored value), so a later actor numbers its events above
     /// it whatever the wall clock says. A no-op for an unknown session.
@@ -728,6 +722,16 @@ pub struct WriteOutcome {
 
 type IdBytes = [u8; 16];
 
+/// A transcript copy prepared by [`crate::Store::prepare_transcript_copy`].
+#[derive(Debug, Clone)]
+pub struct TranscriptCopy {
+    from: IdBytes,
+    to: IdBytes,
+    through: Option<IdBytes>,
+    boundary: Option<i64>,
+    label_ids: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedWorktreeGroup {
     id: String,
@@ -940,11 +944,7 @@ pub(crate) enum Op {
         through: IdBytes,
         native_id: String,
     },
-    CopyTranscript {
-        from: IdBytes,
-        to: IdBytes,
-        through: Option<IdBytes>,
-    },
+    CopyTranscript(TranscriptCopy),
     SetSessionEventSeq {
         session: IdBytes,
         seq: i64,
@@ -1615,11 +1615,7 @@ impl WriteCmd {
                 through: *through.as_bytes(),
                 native_id,
             },
-            Self::CopyTranscript { from, to, through } => Op::CopyTranscript {
-                from: *from.as_bytes(),
-                to: *to.as_bytes(),
-                through: through.map(|turn| *turn.as_bytes()),
-            },
+            Self::CopyTranscript(copy) => Op::CopyTranscript(copy),
             Self::SetSessionEventSeq { session, seq } => Op::SetSessionEventSeq {
                 session: *session.as_bytes(),
                 seq: i64::try_from(seq).unwrap_or(i64::MAX),
@@ -1910,6 +1906,113 @@ impl ItemSeqs {
     fn forget(&mut self, session: &IdBytes) {
         self.last.remove(session);
     }
+}
+
+pub(crate) fn prepare_transcript_copy(
+    conn: &Connection,
+    from: SessionId,
+    to: SessionId,
+    through: Option<TurnId>,
+    fence: Option<&CommitFence>,
+) -> Result<WriteCmd> {
+    check_transcript_copy_abort(fence)?;
+    let from = *from.as_bytes();
+    let through = through.map(|turn| *turn.as_bytes());
+    let snapshot = conn.unchecked_transaction()?;
+    let boundary = through
+        .as_ref()
+        .map(|through| transcript_copy_boundary(&snapshot, &from, through))
+        .transpose()?;
+    let label_ids = transcript_copy_label_ids(&snapshot, &from, boundary, fence)?;
+    check_transcript_copy_abort(fence)?;
+    snapshot.commit()?;
+    Ok(WriteCmd::CopyTranscript(TranscriptCopy {
+        from,
+        to: *to.as_bytes(),
+        through,
+        boundary,
+        label_ids: serde_json::to_string(&label_ids)?,
+    }))
+}
+
+fn transcript_copy_boundary(conn: &Connection, from: &IdBytes, through: &IdBytes) -> Result<i64> {
+    let (boundary, legacy_end): (Option<i64>, bool) = conn
+        .prepare_cached(
+            "SELECT (SELECT transcript_seq FROM turns \
+             WHERE session_id = ?1 AND turn_id = ?2 AND ended_at IS NOT NULL), \
+             EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
+             AND transcript_seq IS NULL AND ended_at IS NOT NULL)",
+        )?
+        .query_row(params![from, through], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if legacy_end {
+        return Err(StoreError::Refused(
+            "the source has a legacy turn with no recorded item sequence".into(),
+        ));
+    }
+    boundary.ok_or_else(|| {
+        StoreError::Refused("the source has no recorded item-sequence boundary".into())
+    })
+}
+
+fn transcript_copy_label_ids(
+    conn: &Connection,
+    from: &IdBytes,
+    boundary: Option<i64>,
+    fence: Option<&CommitFence>,
+) -> Result<Vec<String>> {
+    // Yield each source row so the abort check also runs between rows with
+    // no candidate payload. The outer CASE keeps payload reads in scope.
+    // Plain MessagePack includes the variant name. Compressed rows and
+    // plain matches need decoding to confirm the kind.
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.item_id, CASE WHEN i.item_id != ?1 AND (i.turn_id IS NULL \
+             OR (?2 IS NULL AND NOT EXISTS (SELECT 1 FROM turns t \
+                 WHERE t.session_id = ?1 AND t.turn_id = i.turn_id AND t.ended_at IS NULL)) \
+             OR (?2 IS NOT NULL AND EXISTS (SELECT 1 FROM turns t \
+                 WHERE t.session_id = ?1 AND t.turn_id = i.turn_id \
+                 AND t.ended_at IS NOT NULL AND t.transcript_seq <= ?2))) \
+         THEN CASE WHEN substr(i.data, 1, 1) = ?3 OR instr(i.data, ?4) > 0 THEN i.data END END \
+         FROM items i WHERE i.session_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![
+        from,
+        boundary,
+        &[crate::codec::TAG_ZSTD][..],
+        &b"session_labels"[..]
+    ])?;
+    let mut ids = Vec::new();
+    loop {
+        check_transcript_copy_abort(fence)?;
+        let Some(row) = rows.next()? else { break };
+        let Some(data) = row
+            .get_ref(1)?
+            .as_blob_or_null()
+            .map_err(|error| StoreError::Corrupt(error.to_string()))?
+        else {
+            continue;
+        };
+        check_transcript_copy_abort(fence)?;
+        // Label items are small. Keep oversized compressed items opaque.
+        if data.first() == Some(&crate::codec::TAG_ZSTD)
+            && crate::codec::decoded_len(data)? > crate::codec::MAX_DECODED
+        {
+            continue;
+        }
+        if matches!(
+            crate::codec::decode_item(data)?.body,
+            fleet_core::event::ItemBody::SessionLabels { .. }
+        ) {
+            ids.push(row.get::<_, Uuid>(0)?.simple().to_string());
+        }
+    }
+    Ok(ids)
+}
+
+fn check_transcript_copy_abort(fence: Option<&CommitFence>) -> Result<()> {
+    if fence.is_some_and(CommitFence::aborted) {
+        return Err(StoreError::Refused("fork copy was cancelled".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn delete_session_rows(
@@ -2705,27 +2808,7 @@ impl Op {
                 }
                 0
             }
-            Self::CopyTranscript { from, to, through } => {
-                let boundary = if let Some(through) = through {
-                    let (boundary, legacy_end): (Option<i64>, bool) = conn
-                    .prepare_cached(
-                        "SELECT (SELECT transcript_seq FROM turns \
-                         WHERE session_id = ?1 AND turn_id = ?2 AND ended_at IS NOT NULL), \
-                         EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
-                         AND transcript_seq IS NULL AND ended_at IS NOT NULL)",
-                    )?
-                    .query_row(params![from, through], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                    if legacy_end {
-                        return Err(StoreError::Refused(
-                            "the source has a legacy turn with no recorded item sequence".into(),
-                        ));
-                    }
-                    Some(boundary.ok_or_else(|| StoreError::Refused(
-                        "the source has no recorded item-sequence boundary".into(),
-                    ))?)
-                } else {
-                    None
-                };
+            Self::CopyTranscript(TranscriptCopy { from, to, through, boundary, label_ids }) => {
                 // The next new item of `to` numbers above the copied ones.
                 let offset = seqs.last(conn, to)?;
                 seqs.forget(to);
@@ -2740,13 +2823,14 @@ impl Op {
                     .prepare_cached(
                         "INSERT OR IGNORE INTO items (session_id, item_id, seq, turn_id, data, updated_at, blob, created_at) \
                          SELECT ?2, item_id, seq + ?3, turn_id, data, updated_at, blob, created_at FROM items \
-                         WHERE session_id = ?1 AND item_id != ?1 AND (turn_id IS NULL \
+                         WHERE session_id = ?1 AND item_id != ?1 \
+                         AND item_id NOT IN (SELECT unhex(value) FROM json_each(?5)) AND (turn_id IS NULL \
                          OR (?4 IS NULL AND turn_id NOT IN \
                              (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NULL)) \
                          OR (?4 IS NOT NULL AND turn_id IN \
                              (SELECT turn_id FROM turns WHERE session_id = ?1 AND ended_at IS NOT NULL AND transcript_seq <= ?4)))",
                     )?
-                    .execute(params![from, to, offset, boundary])?;
+                    .execute(params![from, to, offset, boundary, label_ids])?;
                 let reserved = conn.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM session_forks WHERE child = ?1)",
                 )?.query_row(params![to], |row| row.get::<_, bool>(0))?;
@@ -3145,7 +3229,7 @@ impl Op {
                 }
                 | Self::PublishAcpFork { .. }
                 | Self::PublishFork(..)
-                | Self::CopyTranscript { .. }
+                | Self::CopyTranscript(_)
                 | Self::DeleteProject(_)
                 | Self::SetProjectRanks(_)
                 | Self::SetWorktreeRanks(_)

@@ -26,9 +26,13 @@
 
 mod cleanup;
 mod directory;
+#[cfg(windows)]
+mod ops;
 mod staging;
 
 pub(crate) use directory::Directory;
+#[cfg(windows)]
+pub use ops::AttachmentSweepSummary;
 pub(crate) use staging::{DaemonCleanupTicket, StagedLockGuard, StopCommitGuard, UploadTicket};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -401,6 +405,28 @@ impl Attachments {
     #[must_use]
     pub fn session_dir(&self, session: SessionId) -> PathBuf {
         self.root.join(session.to_string())
+    }
+
+    /// Reconciles recorded move leftovers under proof that this process holds
+    /// the daemon [`crate::server::InstanceLock`] for the matching data root.
+    ///
+    /// # Errors
+    /// Fails closed when the locked data root does not match or the attachments
+    /// root is non-private or contains a reparse point.
+    #[cfg(windows)]
+    pub fn sweep_startup_leftovers(
+        &self,
+        lock: &crate::server::InstanceLock,
+    ) -> io::Result<AttachmentSweepSummary> {
+        self.sweep_startup_leftovers_with_guard(&lock.vault_sweep_guard())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sweep_startup_leftovers_with_guard(
+        &self,
+        guard: &crate::server::VaultSweepGuard,
+    ) -> io::Result<AttachmentSweepSummary> {
+        ops::sweep_startup_leftovers_with_guard(&self.home, &self.root, guard)
     }
 
     pub(crate) async fn hold_create(&self, session: SessionId) -> KeyGuard {
@@ -858,6 +884,23 @@ impl Attachments {
                 drop(source);
                 #[cfg(not(any(unix, windows)))]
                 let source = Arc::new(source);
+                #[cfg(windows)]
+                let (to, ()) = staged
+                    .with_claim_restore(
+                        was,
+                        &expected,
+                        &dir,
+                        ops::OpDir::Staged,
+                        ops::OpDir::Session,
+                        |entry| {
+                            with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
+                        },
+                    )
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::AlreadyExists => ServiceError::conflict(error.to_string()),
+                        _ => read_failure(error),
+                    })?;
+                #[cfg(not(windows))]
                 let (to, ()) = staged
                     .with_claim(was, &expected, &dir, |entry| {
                         with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
@@ -1068,10 +1111,13 @@ impl Attachments {
                 .staging
                 .commit_or_abort_upload(session, entry_id, upload_epoch, &shared)
             {
-                if dir
-                    .with_claim(&leaf, &expected, &parent, directory::Claim::discard)
-                    .is_err()
-                {
+                #[cfg(windows)]
+                let discarded =
+                    dir.with_claim_dispose(&leaf, &expected, &parent, directory::Claim::discard);
+                #[cfg(not(windows))]
+                let discarded =
+                    dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard);
+                if discarded.is_err() {
                     this.staging.record_and_arm_stop_retry(
                         &this,
                         session,
@@ -1332,7 +1378,14 @@ impl Undo {
         for step in self.0.into_iter().rev() {
             let applied = match step {
                 Step::Remove(dir, name, file, workspace) => {
-                    dir.claim_in(&name, &file, workspace, directory::Claim::discard)
+                    #[cfg(windows)]
+                    {
+                        dir.claim_in_dispose(&name, &file, workspace, directory::Claim::discard)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        dir.claim_in(&name, &file, workspace, directory::Claim::discard)
+                    }
                 }
                 Step::Restore {
                     dir,
@@ -1375,7 +1428,14 @@ fn rollback_owned_file(
     file: File,
 ) -> io::Result<()> {
     let expected = directory::EntryToken::from_owned(file)?;
-    dir.with_claim(leaf, &expected, parent, directory::Claim::discard)
+    #[cfg(windows)]
+    {
+        dir.with_claim_dispose(leaf, &expected, parent, directory::Claim::discard)
+    }
+    #[cfg(not(windows))]
+    {
+        dir.with_claim(leaf, &expected, parent, directory::Claim::discard)
+    }
 }
 
 #[cfg(any(unix, test))]
@@ -1644,6 +1704,10 @@ fn display_name(name: &str) -> ServiceResult<CompactString> {
             "an attachment's name must be 1 to {MAX_NAME_BYTES} bytes without control characters"
         )));
     }
+    #[cfg(windows)]
+    if ops::is_reserved_user_name(OsStr::new(name)) {
+        return Err(ServiceError::invalid("an attachment's name is reserved"));
+    }
     Ok(name.into())
 }
 
@@ -1794,7 +1858,7 @@ fn copy_file_with_reopen(
                             Arc::new(reopened)
                         }
                         Err(err) => {
-                            return match dir.claim_in(
+                            return match dir.claim_in_dispose(
                                 &leaf,
                                 &expected,
                                 workspace,
@@ -1821,6 +1885,10 @@ fn copy_file_with_reopen(
         )),
         Err(e) => e,
     };
+    #[cfg(all(test, windows))]
+    if crate::win_fs::is_simulated_crash(&error) {
+        return Err(error);
+    }
     entry.discard()?;
     Err(error)
 }
@@ -3632,5 +3700,30 @@ fn main() {
         wait_idle(&store).await;
         assert_eq!(store.staging.session_count(), 0);
         drop(sh5);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stop_cleanup_keeps_operations_records_and_move_leftovers() {
+        let (_base, store) = test_store();
+        let (sid, pre) = new_staged(&store, "pre.txt", b"pre").await;
+        let sess = Directory::session(&store.home, sid).unwrap();
+        let ops_dir = sess.child(".operations").unwrap();
+        let op_rec = ops_dir.path.join(".fleet-op-test.json");
+        let op_claim = ops_dir.path.join(".claim-test");
+        fs::write(&op_rec, b"{\"kind\":\"dispose\"}").unwrap();
+        fs::write(&op_claim, b"claim").unwrap();
+        let staged_dir = sess.child(STAGED).unwrap();
+        let move_leftover = staged_dir.path.join(".fleet-move-test");
+        fs::write(&move_leftover, b"leftover").unwrap();
+        drop((ops_dir, staged_dir, sess));
+
+        store.discard_staged(sid).await;
+        assert!(!pre.exists());
+        assert_eq!(fs::read(&op_rec).unwrap(), b"{\"kind\":\"dispose\"}");
+        assert_eq!(fs::read(&op_claim).unwrap(), b"claim");
+        assert_eq!(fs::read(&move_leftover).unwrap(), b"leftover");
+        assert!(store.session_dir(sid).join(STAGED).is_dir());
+        assert!(store.active_cleanup_count() == 0 && store.staging.session_count() == 0);
     }
 }
