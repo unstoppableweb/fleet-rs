@@ -664,10 +664,7 @@ fn verify_user_or_default_owner(owner: Raw, user_sid: Raw, token_owner_sid: Raw)
         .ok_or_else(|| denied("owned by another principal"))
 }
 
-/// Verifies `file` is owned by `TokenUser`, default `TokenOwner`, or `BUILTIN\Administrators`.
-pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
-    let (_ub, usid) = current_user_sid()?;
-    let (_ob, osid) = current_owner_sid()?;
+fn verify_handle_owner_against(file: &File, user_sid: Raw, token_owner_sid: Raw) -> io::Result<()> {
     let (z, mp): (Raw, M) = (ptr::null_mut(), ptr::null_mut());
     let (mut ow, mut sd) = (z, z);
     // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER_SECURITY_INFORMATION` = 1; `sd` is freed by `LocalMem`.
@@ -687,7 +684,14 @@ pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
         return Err(os_err(st));
     }
     let _guard = LocalMem(sd);
-    verify_user_or_default_owner(ow, usid, osid)
+    verify_user_or_default_owner(ow, user_sid, token_owner_sid)
+}
+
+/// Verifies `file` is owned by `TokenUser`, default `TokenOwner`, or `BUILTIN\Administrators`.
+pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
+    let (_ub, usid) = current_user_sid()?;
+    let (_ob, osid) = current_owner_sid()?;
+    verify_handle_owner_against(file, usid, osid)
 }
 
 fn is_system_or_admin_sid(sid: Raw) -> bool {
@@ -3278,8 +3282,13 @@ mod tests {
         let (_sb, system_sid) = sid_from_str("S-1-5-18");
         let (_ob2, other_user_sid) = sid_from_str("S-1-5-21-1-2-3-1001");
 
+        // Verify real GetSecurityInfo handle owner queries when TokenOwner differs from TokenUser
+        // and is not BUILTIN\Administrators (using real kernel32.dll and user-owned handles).
+        verify_handle_owner_against(&sys_h, usid, sys_ow).unwrap();
+        verify_handle_owner_against(&deny_h, other_user_sid, usid).unwrap();
+        let e = verify_handle_owner_against(&sys_h, usid, osid).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         verify_user_or_default_owner(admin_sid, usid, usid).unwrap();
-        verify_user_or_default_owner(sys_ow, usid, sys_ow).unwrap();
         verify_user_or_default_owner(usid, usid, sys_ow).unwrap();
         for rejected in [system_sid, other_user_sid, sys_ow] {
             assert_eq!(

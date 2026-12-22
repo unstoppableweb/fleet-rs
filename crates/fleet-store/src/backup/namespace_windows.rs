@@ -78,8 +78,45 @@ thread_local! {
     static INJECT_TARGET: Cell<Option<&'static str>> = const { Cell::new(None) };
     static INJECT_OPEN_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
     static INJECT_ADS_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_ADS_READ_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
     static INJECT_ANY_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static IN_POST_OPEN_RECHECK: Cell<bool> = const { Cell::new(false) };
+    static POST_OPEN_RECHECK_HIT: Cell<bool> = const { Cell::new(false) };
     static INJECT_DELETE_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static OP_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static PRE_RETRY_PAUSE_MS: Cell<u64> = const { Cell::new(0) };
+    static ON_DELETE_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn try_mut_op(leaf: &OsStr, op: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        OP_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        take_injected_os_err(&INJECT_DELETE_ERR, Some(leaf))?;
+    }
+    let _ = leaf;
+    op()
+}
+
+fn check_retry_deadline(
+    last_err: &mut Option<io::Error>,
+    dl: Instant,
+    p: &Path,
+    op: &'static str,
+) -> Result<()> {
+    #[cfg(test)]
+    if last_err.is_some() {
+        let ms = PRE_RETRY_PAUSE_MS.with(|c| c.replace(0));
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+    if let Some(prev) = last_err.take()
+        && Instant::now() >= dl
+    {
+        return Err(error(p, op, prev));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -221,7 +258,10 @@ fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
     let leaf = name.as_ref();
     retry_sharing_open(|| {
         #[cfg(test)]
-        take_injected_os_err(&INJECT_ANY_ERR, Some(leaf))?;
+        if IN_POST_OPEN_RECHECK.with(Cell::get) {
+            POST_OPEN_RECHECK_HIT.with(|c| c.set(true));
+            take_injected_os_err(&INJECT_ANY_ERR, Some(leaf))?;
+        }
         win_fs::open_child_no_follow(dir, leaf, acc, SHARE_ALL, OE, ChildKind::Any)
     })
 }
@@ -287,7 +327,7 @@ fn classify_generation(b: &[u8]) -> io::Result<DirGen> {
         Err(invalid("malformed ownership generation"))
     }
 }
-fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
+fn open_ads_once(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
     #[cfg(test)]
     if is_dir && FORCE_NO_DIR_ADS.with(Cell::get) {
         return Err(io::Error::new(
@@ -295,24 +335,31 @@ fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Resu
             "dir streams unsupported",
         ));
     }
+    #[cfg(test)]
+    if !is_dir {
+        take_injected_os_err(&INJECT_ADS_ERR, Some(OsStr::new("file-ads")))?;
+    }
     let _ = is_dir;
-    retry_sharing_open(|| {
-        #[cfg(test)]
-        if !is_dir {
-            take_injected_os_err(&INJECT_ADS_ERR, Some(OsStr::new("file-ads")))?;
-        }
-        win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
-    })
+    win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
+}
+fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
+    retry_sharing_open(|| open_ads_once(handle, is_dir, acc, create_new))
 }
 fn read_ads_bytes(handle: &File, is_dir: bool) -> io::Result<Option<Vec<u8>>> {
-    let s = match open_ads(handle, is_dir, win_fs::FILE_READ_DATA, false) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut buf = Vec::with_capacity(18);
-    s.take(18).read_to_end(&mut buf)?;
-    Ok(Some(buf))
+    retry_sharing_open(|| {
+        let s = match open_ads_once(handle, is_dir, win_fs::FILE_READ_DATA, false) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut buf = Vec::with_capacity(18);
+        s.take(18).read_to_end(&mut buf)?;
+        #[cfg(test)]
+        if !is_dir {
+            take_injected_os_err(&INJECT_ADS_READ_ERR, Some(OsStr::new("file-ads")))?;
+        }
+        Ok(Some(buf))
+    })
 }
 fn read_ads_generation(handle: &File, is_dir: bool) -> io::Result<Option<Uuid>> {
     Ok(read_ads_bytes(handle, is_dir)?.and_then(|b| decode_generation(&b)))
@@ -694,7 +741,11 @@ fn open_verified_file(
     let stable = fid.stable_id().bctx(&ep, "read managed file id")?;
     let mut id = id_from_stable(stable)?;
     id.generation = read_ads_generation(&file, false).bctx(&ep, "read managed gen")?;
+    #[cfg(test)]
+    let recheck = tests::set_flag(&IN_POST_OPEN_RECHECK);
     let fresh = stable_at(dir, name).bctx(&ep, "recheck")?;
+    #[cfg(test)]
+    drop(recheck);
     if live.protects(id).bctx(&ep, "exclude live file")? || fresh != Some(stable) {
         return fail(&ep, "verify managed file", "path changed/live alias");
     }
@@ -1614,7 +1665,7 @@ impl Namespace {
         let (fp, tp) = (self.path.join(from), self.path.join(to));
         let deadline = active_deadline();
         let _dl = with_deadline(deadline);
-        let mut delay_ms = 0u64;
+        let (mut delay_ms, mut last_err) = (0u64, None);
         loop {
             self.verify(live)?;
             let Some((del_h, _, _, found)) =
@@ -1628,13 +1679,22 @@ impl Namespace {
             if replace && self.identity(OsStr::new(to), live)? != expected_target {
                 return fail(&tp, "revalidate target", "target identity changed");
             }
-            match win_fs::rename_handle_to(&del_h, &self.directory, OsStr::new(to), replace) {
+            check_retry_deadline(
+                &mut last_err,
+                deadline,
+                &tp,
+                "atomic handle-relative rename",
+            )?;
+            match try_mut_op(OsStr::new(from), || {
+                win_fs::rename_handle_to(&del_h, &self.directory, OsStr::new(to), replace)
+            }) {
                 Ok(()) => return Ok(()),
                 Err(e) if is_transient_win_io(&e) => {
                     drop(del_h);
                     if !step_backoff(deadline, &mut delay_ms) {
                         return Err(error(&tp, "atomic handle-relative rename", e));
                     }
+                    last_err = Some(e);
                 }
                 Err(e) => return Err(error(&tp, "atomic handle-relative rename", e)),
             }
@@ -1651,7 +1711,31 @@ impl Namespace {
         l: &LiveFiles,
         h: Hook<'_>,
     ) -> Result<bool> {
-        let _dl = with_deadline(active_deadline());
+        let deadline = active_deadline();
+        let _dl = with_deadline(deadline);
+        let (mut delay_ms, mut hooked, mut last_err) = (0u64, false, None);
+        loop {
+            let done = self.unlink_once(n, id, l, h, (&mut hooked, &mut last_err, deadline))?;
+            if last_err.is_none() {
+                return Ok(done);
+            }
+            if !step_backoff(deadline, &mut delay_ms) {
+                let e = last_err
+                    .take()
+                    .unwrap_or_else(|| io::Error::other("timeout"));
+                return Err(error(&self.path.join(n), "unlink owned file", e));
+            }
+        }
+    }
+    fn unlink_once(
+        &self,
+        n: &OsStr,
+        id: Identity,
+        l: &LiveFiles,
+        h: Hook<'_>,
+        (hooked, last_err, deadline): (&mut bool, &mut Option<io::Error>, Instant),
+    ) -> Result<bool> {
+        let mut prev = last_err.take();
         let ep = self.path.join(n);
         self.verify(l)?;
         if live_at(&self.directory, n, l)? {
@@ -1663,7 +1747,9 @@ impl Namespace {
                 Some((fd, _, sid, got)) if got.same_generation(id) => (fd, sid, got),
                 Some(_) => return Ok(false),
             };
-        h(Boundary::BeforeOwnedUnlink, &ep)?;
+        if !std::mem::replace(hooked, true) {
+            h(Boundary::BeforeOwnedUnlink, &ep)?;
+        }
         self.verify(l)?;
         if live_at(&self.directory, n, l)? {
             return Ok(false);
@@ -1678,16 +1764,25 @@ impl Namespace {
             return Ok(false);
         }
         self.ensure_registry_durable(l)?;
-        retry_sharing_open(|| {
-            #[cfg(test)]
-            take_injected_os_err(&INJECT_DELETE_ERR, Some(n))?;
-            win_fs::delete_handle(&file)
-        })
-        .bctx(&ep, "unlink owned file")?;
-        drop(file);
-        h(Boundary::AfterOwnedUnlink, &ep)?;
-        self.sync_dir("sync owned unlink")?;
-        Ok(true)
+        check_retry_deadline(&mut prev, deadline, &ep, "unlink owned file")?;
+        match try_mut_op(n, || win_fs::delete_handle(&file)) {
+            Ok(()) => {
+                drop(file);
+                h(Boundary::AfterOwnedUnlink, &ep)?;
+                self.sync_dir("sync owned unlink")?;
+                Ok(true)
+            }
+            Err(e) if is_sharing_conflict(&e) => {
+                drop(file);
+                #[cfg(test)]
+                if let Some(cb) = ON_DELETE_RETRY.with(|c| c.borrow_mut().take()) {
+                    cb();
+                }
+                *last_err = Some(e);
+                Ok(false)
+            }
+            Err(e) => Err(error(&ep, "unlink owned file", e)),
+        }
     }
 }
 
@@ -1703,14 +1798,16 @@ mod tests {
     };
     use rusqlite::{Connection, OpenFlags};
 
-    struct FlagGuard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+    pub(super) struct FlagGuard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
     impl Drop for FlagGuard {
         fn drop(&mut self) {
             self.0.with(|c| c.set(false));
         }
     }
 
-    fn set_flag(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> FlagGuard {
+    pub(super) fn set_flag(
+        flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+    ) -> FlagGuard {
         flag.with(|c| c.set(true));
         FlagGuard(flag)
     }
@@ -2434,29 +2531,71 @@ mod tests {
         let lock_err = LockedNamespace::acquire(&ns.directory, false, &live).unwrap_err();
         assert_eq!(lock_err.kind(), io::ErrorKind::WouldBlock);
 
-        // 6. One shared deadline governs open, ADS read, identity recheck, and delete on "stage".
-        for (slot, target, expected_op) in [
-            (&INJECT_OPEN_ERR, "stage", "open managed file"),
-            (&INJECT_ADS_ERR, "file-ads", "read managed gen"),
-            (&INJECT_ANY_ERR, "stage", "os error 32"),
-            (&INJECT_DELETE_ERR, "stage", "unlink owned file"),
+        // 6. One shared deadline governs open, ADS read, post-open recheck, and delete on "stage".
+        for (slot, target, expected_op, need_recheck) in [
+            (&INJECT_OPEN_ERR, "stage", "open managed file", false),
+            (&INJECT_ADS_ERR, "file-ads", "read managed gen", false),
+            (&INJECT_ANY_ERR, "stage", "recheck", true),
+            (&INJECT_DELETE_ERR, "stage", "unlink owned file", false),
         ] {
             let _dl = with_deadline(Instant::now());
+            POST_OPEN_RECHECK_HIT.with(|c| c.set(false));
             INJECT_TARGET.with(|c| c.set(Some(target)));
             let _g = ErrGuard(slot);
             slot.with(|c| c.set((32, 1)));
             let err = ns.unlink(OsStr::new("stage"), id, &live).unwrap_err();
             INJECT_TARGET.with(|c| c.set(None));
+            if need_recheck {
+                assert!(POST_OPEN_RECHECK_HIT.with(Cell::get));
+            }
             assert!(err.to_string().contains(expected_op), "unexpected: {err}");
             assert_eq!(slot.with(Cell::get).1, 0);
             assert!(ns.path.join("stage").exists());
         }
 
-        // 7. Short sharing conflict on handle-bound unlink retries and completes cleanly.
+        // 6b. Transient sharing/lock error during ADS stream read retries open+read from byte 0.
         {
+            let _g = ErrGuard(&INJECT_ADS_READ_ERR);
+            INJECT_ADS_READ_ERR.with(|c| c.set((33, 2)));
+            assert_eq!(ns.identity(OsStr::new("stage"), &live).unwrap(), Some(id));
+            assert_eq!(INJECT_ADS_READ_ERR.with(Cell::get).1, 0);
+        }
+
+        // 6c-7a. Rename and unlink retries stop before mutating if re-checks exhaust the deadline.
+        for is_rename in [true, false] {
+            let _dl = with_deadline(Instant::now() + Duration::from_millis(60));
             let _g = ErrGuard(&INJECT_DELETE_ERR);
+            OP_ATTEMPTS.with(|c| c.set(0));
+            INJECT_DELETE_ERR.with(|c| c.set((32, 1)));
+            PRE_RETRY_PAUSE_MS.with(|c| c.set(100));
+            let err = if is_rename {
+                ns.rename_checked("stage", "published", id, false, None, &live)
+                    .unwrap_err()
+            } else {
+                ns.unlink(OsStr::new("stage"), id, &live).unwrap_err()
+            };
+            PRE_RETRY_PAUSE_MS.with(|c| c.set(0));
+            assert!(err.to_string().contains("os error 32"), "unexpected: {err}");
+            assert_eq!(OP_ATTEMPTS.with(Cell::get), 1);
+            assert!(ns.path.join("stage").exists() && !ns.path.join("published").exists());
+        }
+
+        // 7b. Unlink retry re-runs pre-delete checks (sparing replaced file) and retries cleanly.
+        {
+            let (_g, sp) = (ErrGuard(&INJECT_DELETE_ERR), ns.path.join("stage"));
+            INJECT_DELETE_ERR.with(|c| c.set((32, 1)));
+            ON_DELETE_RETRY.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&sp).unwrap();
+                    let f = win_ipc_acl::create_private_file_new(&sp).unwrap();
+                    stamp_ads(&f, false, Uuid::now_v7(), false).unwrap();
+                }));
+            });
+            assert!(!ns.unlink(OsStr::new("stage"), id, &live).unwrap());
+            let new_id = ns.identity(OsStr::new("stage"), &live).unwrap().unwrap();
+            assert_ne!(new_id.generation, id.generation);
             INJECT_DELETE_ERR.with(|c| c.set((32, 2)));
-            assert!(ns.unlink(OsStr::new("stage"), id, &live).unwrap());
+            assert!(ns.unlink(OsStr::new("stage"), new_id, &live).unwrap());
             assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
             assert!(!ns.path.join("stage").exists());
         }
