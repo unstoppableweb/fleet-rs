@@ -198,9 +198,14 @@ fleet session route <ses>                              # requests, rejections, s
   fields in `[[account_proxy]]` cannot use `env:` with these reserved process names:
   `FLEET_SESSION_HOME`, `FLEET_SESSION_CREDENTIAL`,
   `FLEET_ENDPOINT_API_KEY`, `PATH`, `HOME`, `CODEX_HOME`, `USER`, `SHELL`, `TMPDIR`,
-  or `LANG`. A switch to a profile with one of these references is refused and
-  leaves the current selection unchanged. `fleet endpoint test` also refuses
-  direct profiles with these references.
+  or `LANG`. On Windows, matching ignores ASCII letter case and also reserves
+  `FLEET_SESSION_ID`, `LOGNAME`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `SYSTEMROOT`,
+  `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
+  `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`,
+  `PROGRAMFILES`, `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `OS`,
+  `NUMBER_OF_PROCESSORS`, and `PROCESSOR_ARCHITECTURE`. A switch to a profile with
+  one of these references is refused and leaves the current selection unchanged.
+  `fleet endpoint test` also refuses direct profiles with these references.
 - Codex, Claude (including model discovery), and ACP do not inherit daemon variables
   named by a gateway credential or a proxy client or management key, even for sessions
   with no endpoint. Explicit session assignments still apply. ACP also keeps explicit

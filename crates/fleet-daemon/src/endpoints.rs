@@ -545,30 +545,49 @@ impl DriverGatewayEnvNames {
         Arc::clone(&self.shared)
     }
 
-    fn insert_shared(&self, name: &str) {
-        self.shared.write().insert(name.to_owned());
-        #[cfg(windows)]
-        self.codex.write().insert(name.to_owned());
+    #[cfg(windows)]
+    fn with_both_write(&self, update: impl FnOnce(&mut BTreeSet<String>, &mut BTreeSet<String>)) {
+        let mut shared = self.shared.write();
+        let mut codex = self.codex.write();
+        update(&mut shared, &mut codex);
+        drop(codex);
+        drop(shared);
     }
 
-    fn extend_shared(&self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        self.shared.write().extend(names.iter().cloned());
+    fn insert_shared(&self, name: &str) {
         #[cfg(windows)]
-        self.codex.write().extend(names.iter().cloned());
+        self.with_both_write(|shared, codex| {
+            shared.insert(name.to_owned());
+            codex.insert(name.to_owned());
+        });
+        #[cfg(not(windows))]
+        self.shared.write().insert(name.to_owned());
+    }
+
+    #[cfg(not(windows))]
+    fn extend_shared(&self, names: &[String]) {
+        if !names.is_empty() {
+            self.shared.write().extend(names.iter().cloned());
+        }
     }
 
     #[cfg(windows)]
-    fn extend_rejected(&self, shared: BTreeSet<String>, codex_reserved: BTreeSet<String>) {
-        if !shared.is_empty() {
-            self.shared.write().extend(shared.iter().cloned());
-            self.codex.write().extend(shared);
+    fn extend_audit(
+        &self,
+        valid: &[String],
+        rejected_shared: BTreeSet<String>,
+        rejected_codex: BTreeSet<String>,
+    ) {
+        if valid.is_empty() && rejected_shared.is_empty() && rejected_codex.is_empty() {
+            return;
         }
-        if !codex_reserved.is_empty() {
-            self.codex.write().extend(codex_reserved);
-        }
+        self.with_both_write(|shared, codex| {
+            shared.extend(valid.iter().cloned());
+            shared.extend(rejected_shared.iter().cloned());
+            codex.extend(valid.iter().cloned());
+            codex.extend(rejected_shared);
+            codex.extend(rejected_codex);
+        });
     }
 }
 
@@ -1502,10 +1521,11 @@ impl EndpointService {
             .filter_map(gateway_credential_env)
             .map(str::to_owned)
             .collect();
+        #[cfg(not(windows))]
         self.gateway_env_names.extend_shared(&valid_names);
         #[cfg(windows)]
         self.gateway_env_names
-            .extend_rejected(rejected_shared, rejected_codex_reserved);
+            .extend_audit(&valid_names, rejected_shared, rejected_codex_reserved);
         for profile in stored {
             if self.config_shadows(&profile.name) {
                 tracing::warn!(
@@ -6029,6 +6049,61 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             ref_codex_seen.get("CODEX_HOME").map(String::as_str),
             Some(r"C:\ambient\codex-home")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_credential_enrollment_publishes_atomically_across_drivers() {
+        let assert_atomic =
+            |key: &'static str, write_op: fn(&DriverGatewayEnvNames, &'static str)| {
+                let names = Arc::new(DriverGatewayEnvNames::from_startup(
+                    StartupGatewayEnvNames::default(),
+                ));
+                let codex_set = names.for_driver(HarnessKind::Codex);
+                let shared_set = names.shared();
+                let codex_guard = codex_set.read();
+                let ready = Arc::new(std::sync::Barrier::new(2));
+                let writer_ready = Arc::clone(&ready);
+                let writer_names = Arc::clone(&names);
+                let writer = std::thread::spawn(move || {
+                    writer_ready.wait();
+                    write_op(&writer_names, key);
+                });
+                ready.wait();
+
+                let mut blocked_streak = 0u8;
+                loop {
+                    match shared_set.try_read() {
+                        None => {
+                            blocked_streak += 1;
+                            if blocked_streak >= 16 {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        Some(guard) => {
+                            blocked_streak = 0;
+                            assert!(
+                                !guard.contains(key),
+                                "shared set published {key} while Codex read guard still missed it"
+                            );
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+
+                assert!(!codex_guard.contains(key));
+                drop(codex_guard);
+                writer.join().unwrap();
+
+                assert!(shared_set.read().contains(key));
+                assert!(codex_set.read().contains(key));
+            };
+
+        assert_atomic("LIVE_ENROLLED_KEY", DriverGatewayEnvNames::insert_shared);
+        assert_atomic("AUDIT_ENROLLED_KEY", |names, key| {
+            names.extend_audit(&[key.to_owned()], BTreeSet::new(), BTreeSet::new());
+        });
     }
 
     #[cfg(unix)]
