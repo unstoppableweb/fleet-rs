@@ -2524,6 +2524,100 @@ async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() 
         state_after_dead,
         crate::WindowsStartupState::Starting { pid: None }
     );
+
+    // Recheck after matching metadata reads: lock release classifies as NotRunning.
+    let dm_ready_exit = FakeDaemon::start_private();
+    let dl_ready_exit = tokio::time::Instant::now() + Duration::from_secs(2);
+    let state_ready_after_exit = dm_ready_exit
+        .paths
+        .windows_startup_state_until_after_metadata(dl_ready_exit, || {
+            dm_ready_exit.drop_lock();
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        state_ready_after_exit,
+        crate::WindowsStartupState::NotRunning
+    );
+
+    // Recheck after matching metadata reads: holder rotation reclassifies fresh state.
+    let dm_ready_rot = FakeDaemon::start_private();
+    let rotated_ready_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020002"));
+    let rotated_ready_holder = fleet_core::win_ipc_acl::LockHolder::new(
+        cur,
+        ct,
+        rotated_ready_pipe.to_string_lossy().into_owned(),
+        dm_ready_rot.instance_id.as_bytes(),
+    );
+    let ready_rot_swapped = std::sync::atomic::AtomicBool::new(false);
+    let dl_ready_rot = tokio::time::Instant::now() + Duration::from_secs(2);
+    let state_ready_after_rot = dm_ready_rot
+        .paths
+        .windows_startup_state_until_after_metadata(dl_ready_rot, || {
+            if !ready_rot_swapped.swap(true, Ordering::AcqRel) {
+                dm_ready_rot.overwrite_lock_holder(&rotated_ready_holder);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        state_ready_after_rot,
+        crate::WindowsStartupState::Starting { pid: Some(cur) }
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
+    let cur = std::process::id();
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+    let marker_json = format!(r#"{{"pid":{cur},"state":"starting"}}"#);
+
+    // Stable live Bound holder with matching starting.json returns the verified PID.
+    let dm_live = FakeDaemon::start_private();
+    write_test_file(
+        &dm_live.paths.run_dir.join("starting.json"),
+        marker_json.as_bytes(),
+    );
+    let dl_live = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert_eq!(dm_live.paths.starting_pid_until(dl_live).await, Some(cur));
+
+    // Lock release after marker match returns None while the process remains alive.
+    let dm_released = FakeDaemon::start_private();
+    write_test_file(
+        &dm_released.paths.run_dir.join("starting.json"),
+        marker_json.as_bytes(),
+    );
+    let dl_released = tokio::time::Instant::now() + Duration::from_secs(2);
+    let pid_after_release = dm_released
+        .paths
+        .starting_pid_until_after_marker(dl_released, || {
+            dm_released.drop_lock();
+        })
+        .await;
+    assert_eq!(pid_after_release, None);
+
+    // Lock holder change after marker match returns None.
+    let dm_changed = FakeDaemon::start_private();
+    write_test_file(
+        &dm_changed.paths.run_dir.join("starting.json"),
+        marker_json.as_bytes(),
+    );
+    let changed_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020003"));
+    let changed_holder = fleet_core::win_ipc_acl::LockHolder::new(
+        cur,
+        ct,
+        changed_pipe.to_string_lossy().into_owned(),
+        dm_changed.instance_id.as_bytes(),
+    );
+    let dl_changed = tokio::time::Instant::now() + Duration::from_secs(2);
+    let pid_after_change = dm_changed
+        .paths
+        .starting_pid_until_after_marker(dl_changed, || {
+            dm_changed.overwrite_lock_holder(&changed_holder);
+        })
+        .await;
+    assert_eq!(pid_after_change, None);
 }
 
 #[cfg(windows)]
@@ -2689,6 +2783,71 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
         "confirmed sharing-violation retries exceeded 50 ms budget: {elapsed:?}"
     );
     assert!(conf_share_calls.load(Ordering::Acquire) >= 3);
+
+    // Case 5: Confirmed UnsupportedFormat followed by OS error 32 sharing-violation
+    // retries reaching the clipped outer deadline returns Timeout.
+    let clipped_conf_calls = Arc::new(AtomicUsize::new(0));
+    let clipped_conf_c = Arc::clone(&clipped_conf_calls);
+    let started = tokio::time::Instant::now();
+    let err = paths
+        .read_live_lock_holder_until_with_budget(
+            started + Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            move |_p, _active| {
+                if clipped_conf_c.fetch_add(1, Ordering::AcqRel) < 2 {
+                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                }
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClientError::Timeout {
+                method: "connect",
+                ..
+            }
+        ),
+        "expected Timeout when confirmed sharing retries reach clipped outer deadline, got {err:?}"
+    );
+    assert!(
+        clipped_conf_calls.load(Ordering::Acquire) >= 3,
+        "expected initial poll, confirmation poll, and sharing retry poll"
+    );
+
+    // Case 6: Unconfirmed OS error 32 sharing-violation retries reaching the clipped
+    // outer deadline preserve ClientError::Io(32).
+    let clipped_unconf_calls = Arc::new(AtomicUsize::new(0));
+    let clipped_unconf_c = Arc::clone(&clipped_unconf_calls);
+    let started = tokio::time::Instant::now();
+    let err = paths
+        .read_live_lock_holder_until_with_budget(
+            started + Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            move |_p, _active| {
+                if clipped_unconf_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                }
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
+        ),
+        "expected sharing violation error 32 for unconfirmed clipped retries, got {err:?}"
+    );
+    assert!(
+        clipped_unconf_calls.load(Ordering::Acquire) >= 2,
+        "expected initial poll and unconfirmed sharing retry poll"
+    );
 }
 
 #[cfg(windows)]

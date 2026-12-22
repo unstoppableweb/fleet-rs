@@ -215,15 +215,42 @@ impl Paths {
     /// Verified PID of a daemon in startup, bounded by `deadline`.
     #[cfg(windows)]
     pub async fn starting_pid_until(&self, deadline: tokio::time::Instant) -> Option<u32> {
+        self.starting_pid_with(deadline, || {}).await
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) async fn starting_pid_until_after_marker(
+        &self,
+        deadline: tokio::time::Instant,
+        on_after_marker: impl FnOnce(),
+    ) -> Option<u32> {
+        self.starting_pid_with(deadline, on_after_marker).await
+    }
+
+    #[cfg(windows)]
+    async fn starting_pid_with(
+        &self,
+        deadline: tokio::time::Instant,
+        on_after_marker: impl FnOnce(),
+    ) -> Option<u32> {
         let LiveLockHolder::Bound(holder) =
             self.read_live_lock_holder_until(deadline).await.ok()?
         else {
             return None;
         };
-        self.starting_marker_matches_holder_until(&holder, deadline)
+        if !self
+            .starting_marker_matches_holder_until(&holder, deadline)
             .await
             .ok()?
-            .then_some(holder.pid)
+        {
+            return None;
+        }
+        on_after_marker();
+        let LiveLockHolder::Bound(fresh) = self.read_live_lock_holder_until(deadline).await.ok()?
+        else {
+            return None;
+        };
+        (fresh == holder && verify_live_holder_process(&fresh)).then_some(holder.pid)
     }
 
     /// Classifies the live Windows daemon lock within `deadline` without relying on
@@ -276,18 +303,20 @@ impl Paths {
                     let pipe_name = self.read_pipe_name_until(deadline).await?;
                     on_after_metadata();
                     let holder_pipe = std::path::Path::new(&holder.pipe);
-                    if discovery.is_some_and(|d| d.pid == holder.pid && d.socket == holder_pipe)
-                        && pipe_name.as_deref() == Some(holder_pipe)
-                    {
-                        return Ok(WindowsStartupState::Ready { pid: holder.pid });
-                    }
+                    let metadata_matches = discovery
+                        .is_some_and(|d| d.pid == holder.pid && d.socket == holder_pipe)
+                        && pipe_name.as_deref() == Some(holder_pipe);
                     let fresh = self.read_live_lock_holder_until(deadline).await?;
                     match fresh {
                         LiveLockHolder::Bound(ref same)
                             if *same == holder && verify_live_holder_process(same) =>
                         {
-                            return Ok(WindowsStartupState::Starting {
-                                pid: Some(holder.pid),
+                            return Ok(if metadata_matches {
+                                WindowsStartupState::Ready { pid: holder.pid }
+                            } else {
+                                WindowsStartupState::Starting {
+                                    pid: Some(holder.pid),
+                                }
                             });
                         }
                         other => current = other,
@@ -490,8 +519,14 @@ impl Paths {
         deadline: tokio::time::Instant,
         read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
     ) -> Result<LiveLockHolder> {
-        self.read_live_lock_holder_until_inner(deadline, std::sync::Arc::new(read_op), || {})
-            .await
+        self.read_live_lock_holder_until_inner(
+            deadline,
+            Self::UNSUPPORTED_CONFIRM_BUDGET,
+            Self::UNSUPPORTED_CONFIRM_POLL,
+            std::sync::Arc::new(read_op),
+            || {},
+        )
+        .await
     }
 
     #[cfg(windows)]
@@ -511,22 +546,47 @@ impl Paths {
     ) -> Result<LiveLockHolder> {
         self.read_live_lock_holder_until_inner(
             deadline,
+            Self::UNSUPPORTED_CONFIRM_BUDGET,
+            Self::UNSUPPORTED_CONFIRM_POLL,
             std::sync::Arc::new(|p, a| read_live_lock_holder_checked(p, a)),
             on_unsupported,
         )
         .await
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) async fn read_live_lock_holder_until_with_budget(
+        &self,
+        deadline: tokio::time::Instant,
+        confirm_budget: std::time::Duration,
+        poll_interval: std::time::Duration,
+        read_op: impl Fn(&Path, &dyn Fn() -> bool) -> io::Result<LiveLockHolder> + Send + Sync + 'static,
+    ) -> Result<LiveLockHolder> {
+        self.read_live_lock_holder_until_inner(
+            deadline,
+            confirm_budget,
+            poll_interval,
+            std::sync::Arc::new(read_op),
+            || {},
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    const UNSUPPORTED_CONFIRM_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+    #[cfg(windows)]
+    const UNSUPPORTED_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
     #[cfg(windows)]
     async fn read_live_lock_holder_until_inner(
         &self,
         deadline: tokio::time::Instant,
+        confirm_budget: std::time::Duration,
+        poll_interval: std::time::Duration,
         read_op: LiveLockReadOp,
         mut on_unsupported: impl FnMut(),
     ) -> Result<LiveLockHolder> {
-        const UNSUPPORTED_CONFIRM_BUDGET: std::time::Duration =
-            std::time::Duration::from_millis(50);
-        const UNSUPPORTED_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_millis(10);
         loop {
             match self
                 .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&read_op))
@@ -537,8 +597,8 @@ impl Paths {
                     match self
                         .confirm_unsupported_lock_holder(
                             deadline,
-                            UNSUPPORTED_CONFIRM_BUDGET,
-                            UNSUPPORTED_CONFIRM_POLL,
+                            confirm_budget,
+                            poll_interval,
                             std::sync::Arc::clone(&read_op),
                         )
                         .await?
@@ -602,11 +662,9 @@ impl Paths {
                     return finish_probe(confirmed, tokio::time::Instant::now());
                 }
                 Err(ClientError::Io { ref source, .. })
-                    if source.raw_os_error() == Some(32)
-                        && confirmed
-                        && tokio::time::Instant::now() < deadline =>
+                    if source.raw_os_error() == Some(32) && confirmed =>
                 {
-                    return Ok(ConfirmProbe::Resolved(LiveLockHolder::UnsupportedFormat));
+                    return finish_probe(confirmed, tokio::time::Instant::now());
                 }
                 Err(err) => return Err(err),
             }
