@@ -68,15 +68,37 @@ pub enum PermissionChannel {
     Slack,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelSettings {
     pub enabled: bool,
     pub worktree: Option<crate::WorktreeId>,
     pub model: Option<String>,
-    pub permission_mode: MessagingMode,
+    pub permission_mode: serde_json::Value,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for ChannelSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            worktree: None,
+            model: None,
+            permission_mode: MessagingMode::Ask.as_str().into(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl ChannelSettings {
+    pub fn mode(&self) -> MessagingMode {
+        match self.permission_mode.as_str() {
+            Some("accept_edits") => MessagingMode::AcceptEdits,
+            Some("full_access") => MessagingMode::FullAccess,
+            _ => MessagingMode::Ask,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,10 +172,8 @@ impl RemoteMessaging {
                 channel: PermissionChannel::Slack,
                 permission_mode,
             } => {
-                self.channels
-                    .entry("slack".into())
-                    .or_default()
-                    .permission_mode = permission_mode;
+                let slack = self.channels.entry("slack".into()).or_default();
+                slack.permission_mode = permission_mode.as_str().into();
             }
             MessagingChange::Channel {
                 channel,

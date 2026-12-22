@@ -13,6 +13,7 @@ use std::{
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::{CanopyError, Origin};
 use fleet_core::remote::MessagingChannel::{self, Slack};
+use fleet_core::remote::MessagingMode;
 use fleet_core::{
     SessionId, Timestamp, TurnId,
     remote::{
@@ -267,6 +268,38 @@ struct StoredPin {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredMessaging {
+    #[serde(flatten)]
+    settings: RemoteMessaging,
+    slack_account: Option<String>,
+}
+
+impl Inner {
+    fn account(&self) -> Option<&str> {
+        let id = self.auth.as_ref()?.account.as_str();
+        (!id.trim().is_empty()).then_some(id)
+    }
+
+    fn slack_mode(&self) -> MessagingMode {
+        let owner = self.messaging.slack_account.as_deref();
+        if owner.is_some() && self.account() == owner {
+            self.messaging.settings.channels["slack"].mode()
+        } else {
+            MessagingMode::Ask
+        }
+    }
+
+    fn visible_messaging(&self) -> RemoteMessaging {
+        let mut settings = self.messaging.settings.clone();
+        if let Some(row) = settings.channels.get_mut("slack") {
+            row.permission_mode = self.slack_mode().as_str().into();
+        }
+        settings
+    }
+}
+
 struct LiveSession {
     display: RemoteSession,
     public_key: String,
@@ -276,7 +309,7 @@ struct LiveSession {
 struct Inner {
     slack: SlackState,
     settings: Settings,
-    messaging: RemoteMessaging,
+    messaging: StoredMessaging,
     identity: Option<(PublicIdentity, Zeroizing<Vec<u8>>)>,
     pins: Vec<PinRecord>,
     // Per (account, device): a pairing and a removal of one account never
@@ -432,12 +465,12 @@ impl RemoteService {
     }
 
     pub fn get_remote_messaging(&self) -> RemoteMessaging {
-        self.inner.lock().messaging.clone()
+        self.inner.lock().visible_messaging()
     }
 
     pub fn messaging_active_for_run(&self, run: u64, channel: MessagingChannel) -> bool {
         let inner = self.inner.lock();
-        Self::live(&inner) && inner.generation == run && inner.messaging.active(channel)
+        Self::live(&inner) && inner.generation == run && inner.messaging.settings.active(channel)
     }
 
     #[cfg(feature = "test-support")]
@@ -499,13 +532,13 @@ impl RemoteService {
     ) -> Result<(Wire, ReadAccess), &'static str> {
         const DENY: &str = "This remote channel is not available.";
         let scope = |inner: &Inner| {
-            if !inner.messaging.active(Slack)
+            if !inner.messaging.settings.active(Slack)
                 || !Self::slack_owner(inner, source.as_ref())
                 || !open()
             {
                 return Err(SLACK_OFF);
             }
-            let tree = inner.messaging.channels["slack"]
+            let tree = inner.messaging.settings.channels["slack"]
                 .worktree
                 .ok_or(SLACK_OFF)?;
             let account = &inner.auth.as_ref().ok_or(SLACK_OFF)?.account;
@@ -621,16 +654,16 @@ impl RemoteService {
         let (mut result, duplicate) = {
             let mut inner = self.inner.lock();
             if inner.stopped
-                || !inner.messaging.active(Slack)
+                || !inner.messaging.settings.active(Slack)
                 || !Self::slack_owner(&inner, source.as_ref())
                 || (source.is_some() && !active(&mut || {}))
             {
                 return Err(SLACK_OFF);
             }
-            let target = inner.messaging.channels.get("slack").ok_or(SLACK_OFF)?;
+            let target = &inner.messaging.settings.channels["slack"];
             let worktree = target.worktree.ok_or(MISSING)?;
             let model = target.model.clone();
-            let mode = target.permission_mode.session_mode();
+            let mode = inner.slack_mode().session_mode();
             let account = inner.auth.as_ref().ok_or(SLACK_OFF)?.account.clone();
             let state = &mut inner.slack;
             if let Some((_, reply)) = state
@@ -739,15 +772,13 @@ impl RemoteService {
         let mode = pending.mode;
         let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
             let inner = owner.inner.lock();
-            let settings = &inner.messaging;
+            let settings = &inner.messaging.settings;
             !inner.stopped
                 && !cancel.is_cancelled()
                 && matches!(&inner.auth, Some(auth) if auth.account == account)
                 && settings.active(Slack)
-                && settings.channels.get("slack").is_some_and(|row| {
-                    row.worktree == Some(worktree)
-                        && mode.within(row.permission_mode.session_mode())
-                })
+                && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
+                && mode.within(inner.slack_mode().session_mode())
                 && Self::slack_owner(&inner, source.as_ref())
                 && active(action)
         });
@@ -954,31 +985,39 @@ impl RemoteService {
                 *model = trimmed.to_owned();
             }
         }
+        let account = self.inner.lock().account().map(str::to_owned);
         let owner = Arc::clone(self);
         self.finish(async move {
             let _commit = owner.commit.lock().await;
-            let mut settings = owner.get_remote_messaging();
-            settings.apply(change);
-            if settings == owner.inner.lock().messaging {
-                return Ok(settings);
+            let mut next = owner.inner.lock().messaging.clone();
+            if let MessagingChange::PermissionMode {
+                permission_mode, ..
+            } = change
+            {
+                next.slack_account = match permission_mode {
+                    MessagingMode::Ask => None,
+                    _ => Some(account.ok_or_else(|| {
+                        ServiceError::conflict("Sign in to Canopy before you raise the Slack mode.")
+                    })?),
+                };
             }
-            owner.save("messaging", &settings).await?;
+            next.settings.apply(change);
+            if next == owner.inner.lock().messaging {
+                return Ok(owner.get_remote_messaging());
+            }
+            owner.save("messaging", &next).await?;
             let mut inner = owner.inner.lock();
-            let old = inner.messaging.channels.get("slack");
-            let new = settings.channels.get("slack");
-            let changed = (inner.messaging.master && !settings.master)
-                || (old.is_some_and(|row| row.enabled) && !new.is_some_and(|row| row.enabled))
-                || old.zip(new).is_some_and(|(before, after)| {
-                    !before
-                        .permission_mode
-                        .session_mode()
-                        .within(after.permission_mode.session_mode())
-                })
-                || old.and_then(|row| row.worktree) != new.and_then(|row| row.worktree);
-            inner.messaging.clone_from(&settings);
-            if changed {
+            let previous = inner.slack_mode().session_mode();
+            let old = &inner.messaging.settings;
+            let new = &next.settings;
+            let changed = (old.master && !new.master)
+                || (old.channels["slack"].enabled && !new.channels["slack"].enabled)
+                || old.channels["slack"].worktree != new.channels["slack"].worktree;
+            inner.messaging = next;
+            if changed || !previous.within(inner.slack_mode().session_mode()) {
                 Self::cancel_slack(&mut inner);
             }
+            let settings = inner.visible_messaging();
             drop(inner);
             owner.announce();
             Ok(settings)

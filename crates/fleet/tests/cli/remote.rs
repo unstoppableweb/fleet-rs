@@ -23,7 +23,7 @@ fn status_defaults_to_off_and_devices_are_an_array() {
 
 #[test]
 fn messaging_shows_and_updates_one_channel_at_a_time() {
-    let fleet = Fleet::new_as_person();
+    let (fleet, _stub) = signed_in_person();
     let help = fleet.ok(&["remote", "messaging", "--help"]);
     assert!(help.contains("Starting limits"));
     let initial = fleet.json(&["remote", "messaging"]);
@@ -89,6 +89,18 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
 }
 
 #[test]
+fn messaging_refuses_a_raise_without_sign_in() {
+    let fleet = Fleet::new_as_person();
+    let slack = ["remote", "messaging", "channel", "slack"];
+    let change = |mode| [&slack[..], &["--permission-mode", mode]].concat();
+    let result = fleet.output(&change("full_access"));
+    assert_eq!(result.status.code(), Some(1), "Signed-out raise");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Sign in to Canopy"));
+    let settings = fleet.json(&change("ask"));
+    assert_eq!(settings["channels"]["slack"]["permission_mode"], "ask");
+}
+
+#[test]
 fn enable_and_disable_round_trip_json_settings() {
     let fleet = Fleet::new();
     let enabled = fleet.json(&["remote", "enable", "--name", "Test computer"]);
@@ -139,18 +151,18 @@ fn pair_requires_a_terminal_unless_json_and_a_live_host() {
     );
 }
 
-#[test]
-fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
-    let fleet = Fleet::new();
+fn signed_in_person() -> (Fleet, CanopyStub) {
+    let home = Fleet::temp_home();
     let stub = CanopyStub::new();
     std::fs::write(
-        fleet.home.path().join("config.toml"),
+        home.path().join("config.toml"),
         format!(
             "[canopy]\norigin = {}\n",
             serde_json::to_string(&stub.origin).unwrap()
         ),
     )
     .unwrap();
+    let fleet = Fleet::person_in(home);
     let mut login = fleet
         .cmd(&["canopy", "login", "--no-browser", "--json"])
         .stdin(Stdio::piped())
@@ -173,6 +185,12 @@ fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
     stdin.flush().unwrap();
     let (status, _, _) = collect_login(login, stdout, stdin);
     assert!(status.success());
+    (fleet, stub)
+}
+
+#[test]
+fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
+    let (fleet, _stub) = signed_in_person();
     assert_eq!(fleet.json(&["remote", "enable"])["enabled"], true);
 
     for ctrl_c in [false, true] {

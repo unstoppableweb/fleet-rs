@@ -152,7 +152,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
                 .worktree
                 .map_or_else(|| "-".into(), |id| id.to_string()),
             printable(target.model.as_deref().unwrap_or("-")),
-            target.permission_mode.as_str().to_owned(),
+            target.mode().as_str().to_owned(),
         ]);
     }
     table.print("No messaging channels.")?;

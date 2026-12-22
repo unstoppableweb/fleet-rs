@@ -14943,6 +14943,37 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_permission_follows_the_signed_in_account() {
+        use PermissionMode::{Ask, FullAccess};
+        use fleet_core::Change::Keep;
+        let (rig, provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let remote = kernel.remote_control();
+        let mode =
+            || serde_json::json!(remote.get_remote_messaging().channels["slack"].permission_mode);
+        sign_in(&kernel.deps.canopy).await;
+        set_slack_mode(kernel, "full_access").await;
+        assert_eq!(mode(), "full_access");
+        provider.second_account.store(true, Ordering::SeqCst);
+        let id = slack_thread(kernel, rig.worktree).await;
+        let sessions = &kernel.sessions;
+        let row = sessions.get(id).await.unwrap();
+        assert_eq!(row.permission_mode, Ask, "Other account mode");
+        assert_eq!(mode(), "ask");
+        let raised = sessions.update_settings(id, Keep, Keep, Some(FullAccess), None);
+        raised.await.unwrap();
+        remote.advance_slack_time();
+        let send = remote.deliver_slack("two", "thread", "next", "hi", || true);
+        assert_eq!(send.await, Err("Slack message could not be delivered."));
+        provider.second_account.store(false, Ordering::SeqCst);
+        sign_in(&kernel.deps.canopy).await;
+        assert_eq!(mode(), "full_access");
+        kernel.deps.canopy.sign_out(false).await.unwrap();
+        assert_eq!(mode(), "ask");
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn slack_permission_applies_to_new_chats_and_limits_each_send() {
         let (rig, _provider) = slack_rig().await;
         let kernel = &rig.kernel;
@@ -15000,14 +15031,9 @@ mod leases {
         let reply = send.await.unwrap();
         let id = reply["entityId"].as_str().unwrap().parse().unwrap();
         let turn = probe.last_start.lock().unwrap().unwrap();
-        probe
-            .sink(id)
-            .emit(EventKind::TurnStarted {
-                turn,
-                provenance: Provenance::System,
-            })
-            .await
-            .unwrap();
+        let provenance = Provenance::System;
+        let start = EventKind::TurnStarted { turn, provenance };
+        probe.sink(id).emit(start).await.unwrap();
         let running = SessionState::Running { turn };
         wait_for("Slack turn", || async {
             (kernel.sessions.get(id).await.unwrap().state == running).then_some(())
@@ -15027,6 +15053,7 @@ mod leases {
     async fn slack_permission_reduction_and_switches_cancel_pending_sends() {
         let (rig, _provider) = slack_rig().await;
         let kernel = &rig.kernel;
+        sign_in(&kernel.deps.canopy).await;
         set_slack_mode(kernel, "full_access").await;
         let id = slack_thread(kernel, rig.worktree).await;
         let remote = kernel.remote_control();
@@ -15037,21 +15064,14 @@ mod leases {
             let (ready, resume) = remote.pause_slack();
             let send = remote.deliver_slack(action, "thread", action, "hi", || true);
             let change = async {
-                assert_eq!(
-                    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap(),
-                    id
-                );
+                let paused = tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+                assert_eq!(paused, id);
                 if action == "mode" {
                     set_slack_mode(kernel, "accept_edits").await;
                     set_slack_mode(kernel, "full_access").await;
                 } else {
-                    slack_settings(
-                        kernel,
-                        rig.worktree,
-                        action != "channel",
-                        action != "master",
-                    )
-                    .await;
+                    let enabled = action != "channel";
+                    slack_settings(kernel, rig.worktree, enabled, action != "master").await;
                     let next = remote.deliver_slack("next", "thread", "other", "hi", || true);
                     assert_eq!(next.await, off);
                     slack_settings(kernel, rig.worktree, true, true).await;

@@ -11996,7 +11996,10 @@ It sends a device update when the name changes.
   The default name is `<hostname> (fleet)`.
 - `remote.messaging/<origin key>` stores a master switch (on by default) and
   Slack, Telegram and Discord settings (off, no worktree or model by default).
-  A missing `permission_mode` means `ask`. The other values are `accept_edits` and `full_access`.
+  A missing or unknown Slack `permission_mode` means `ask`. The daemon keeps other channels' values unchanged.
+  A raise to `accept_edits` or `full_access` requires sign-in. The record binds one raise to that Canopy account.
+  Other accounts and signed-out users get `ask`. The original account keeps the raise until the person replaces or clears it.
+  Messaging responses show the effective Slack mode, not the account ID.
   A channel needs the master switch, its own switch and a worktree.
   Missing channels default to off. The daemon settings store keeps distinct
   unknown channel keys and unknown fields on each channel. Unknown channels

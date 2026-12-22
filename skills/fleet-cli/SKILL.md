@@ -2262,6 +2262,8 @@ Supply at least one option. Omitted options keep their values. Use the worktree 
 Each channel starts off and needs both switches on and a worktree. The model is optional.
 Only the local person can run `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access`.
 Use `--permission-mode` alone. It sets the mode for new Slack chats and the limit for each send.
+Sign in to Canopy before you raise the mode. Other accounts and signed-out users see `ask`.
+Sign in with the same account to use the raise again. A new raise replaces it. Set `ask` to clear it, even after sign-out.
 `ask` is the default. A Slack message can read files. Edits and untrusted commands need approval.
 `accept_edits` permits edits and commands in the workspace without approval.
 With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.

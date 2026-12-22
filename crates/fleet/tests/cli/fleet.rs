@@ -48,7 +48,7 @@ fn without_session_env(cmd: &mut Command) -> &mut Command {
 }
 
 impl Fleet {
-    fn temp_home() -> tempfile::TempDir {
+    pub(super) fn temp_home() -> tempfile::TempDir {
         let home = tempfile::Builder::new()
             .prefix("fl")
             .tempdir_in("/tmp")
@@ -73,7 +73,10 @@ impl Fleet {
 
     #[allow(dead_code, reason = "only the cli test binary tests the person path")]
     pub(super) fn new_as_person() -> Self {
-        let home = Self::temp_home();
+        Self::person_in(Self::temp_home())
+    }
+
+    pub(super) fn person_in(home: tempfile::TempDir) -> Self {
         let mut cmd = Command::new(fleetd_bin());
         let mut child = ChildGuard(
             without_session_env(&mut cmd)

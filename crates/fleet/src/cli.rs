@@ -645,6 +645,7 @@ pub(crate) enum MessagingCommand {
         #[arg(value_parser = messaging_channel, value_name = "slack|telegram|discord")]
         channel: MessagingChannel,
         /// Set the mode for new Slack chats and the limit for each send. Use this option alone.
+        /// Sign in to Canopy before you raise the mode. The raise applies only to that account.
         ///
         /// ask: A Slack message can read files. Edits and untrusted commands need approval.
         ///
@@ -676,12 +677,7 @@ pub(crate) enum MessagingSwitch {
 }
 
 fn messaging_mode(name: &str) -> Result<MessagingMode, &'static str> {
-    match name {
-        "ask" => Ok(MessagingMode::Ask),
-        "accept_edits" => Ok(MessagingMode::AcceptEdits),
-        "full_access" => Ok(MessagingMode::FullAccess),
-        _ => Err("Choose ask, accept_edits or full_access."),
-    }
+    serde_json::from_value(name.into()).map_err(|_| "Choose ask, accept_edits or full_access.")
 }
 
 fn messaging_channel(name: &str) -> Result<MessagingChannel, &'static str> {

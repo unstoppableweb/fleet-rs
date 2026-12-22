@@ -121,6 +121,16 @@ fn messaging_events(kernel: &fleet_daemon::Kernel) -> fleet_daemon::bus::Subscri
 
 async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> RemoteMessaging {
     let kernel = messaging_kernel(paths, canopy_origin).await;
+    call_messaging(kernel, body).await
+}
+
+async fn signed(paths: &Paths, provider: &Provider, body: RequestBody) -> RemoteMessaging {
+    let kernel = messaging_kernel(paths, provider.origin.clone()).await;
+    sign_in(&kernel.deps.canopy).await;
+    call_messaging(kernel, body).await
+}
+
+async fn call_messaging(kernel: Arc<fleet_daemon::Kernel>, body: RequestBody) -> RemoteMessaging {
     let mut events = messaging_events(&kernel);
     let mut ctx = RequestCtx::internal();
     ctx.caller = fleet_daemon::ctx::Caller::Person;
@@ -142,41 +152,35 @@ async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> R
 
 pub(crate) fn slack_mode(mode: &str) -> RequestBody {
     let change = json!({"scope":"permission_mode", "channel":"slack", "permission_mode":mode});
-    RequestBody::SetRemoteMessaging(
-        serde_json::from_value(change).expect("Slack permission change"),
-    )
+    let request = serde_json::from_value(change).expect("Slack permission change");
+    RequestBody::SetRemoteMessaging(request)
 }
 
 #[tokio::test]
 async fn messaging_permission_is_local_to_one_service_and_origin() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(temp.path().join("fleet"));
-    let origin = Origin::production();
+    let provider = Provider::new().await;
     let other = Origin::parse("http://127.0.0.1:8102").unwrap();
     let get = RequestBody::GetRemoteMessaging;
-    let original = messaging(&paths, origin.clone(), get.clone()).await;
+    let original = signed(&paths, &provider, get.clone()).await;
     let mut expected = json!(original);
     expected["channels"]["slack"]["permission_mode"] = json!("full_access");
-    let saved = messaging(&paths, origin.clone(), slack_mode("full_access")).await;
+    let saved = signed(&paths, &provider, slack_mode("full_access")).await;
     assert_eq!(json!(saved), expected);
     assert_eq!(messaging(&paths, other, get.clone()).await, original);
-    assert_eq!(messaging(&paths, origin, get).await, saved);
+    assert_eq!(signed(&paths, &provider, get).await, saved);
 }
 
 #[tokio::test]
 async fn messaging_permission_survives_a_failed_save() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(temp.path().join("fleet"));
-    let origin = Origin::production();
-    let saved = messaging(&paths, origin.clone(), slack_mode("accept_edits")).await;
-    let kernel = messaging_kernel(&paths, origin.clone()).await;
-    rusqlite::Connection::open(&paths.db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER refuse_mode BEFORE INSERT ON kv WHEN NEW.key LIKE 'remote.messaging/%'
-         BEGIN SELECT RAISE(ABORT, 'settings write failed'); END;",
-        )
-        .unwrap();
+    let provider = Provider::new().await;
+    let saved = signed(&paths, &provider, slack_mode("accept_edits")).await;
+    let kernel = messaging_kernel(&paths, provider.origin.clone()).await;
+    sign_in(&kernel.deps.canopy).await;
+    refuse_messaging_writes(&paths).unwrap();
     let mut ctx = RequestCtx::internal();
     ctx.caller = fleet_daemon::ctx::Caller::Person;
     for mode in ["full_access", "ask"] {
@@ -185,10 +189,8 @@ async fn messaging_permission_survives_a_failed_save() {
     }
     kernel.shutdown().await;
     drop(kernel);
-    assert_eq!(
-        messaging(&paths, origin, RequestBody::GetRemoteMessaging).await,
-        saved
-    );
+    let get = RequestBody::GetRemoteMessaging;
+    assert_eq!(signed(&paths, &provider, get).await, saved);
 }
 
 pub(crate) fn slack(
@@ -241,10 +243,11 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
     let provider = Provider::new().await;
     let origin = provider.origin.clone();
     let kernel = messaging_kernel(&paths, origin.clone()).await;
-    let value = json!({"master":true, "channels":{
+    let value = json!({"master":true, "slack_account":"remote-person", "channels":{
         "webhook":{"enabled":true, "worktree":WorktreeId::new(), "extra":1},
-        "other":{"model":"small", "options":{"mode":"quiet"}},
-        "slack":{"tags":["team"]}
+        "other":{"model":"small", "options":{"mode":"quiet"}, "permission_mode":{"custom":1}},
+        "telegram":{"permission_mode":false},
+        "slack":{"tags":["team"], "permission_mode":"future"}
     }});
     kernel
         .deps
@@ -260,6 +263,8 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
     let kernel = messaging_kernel(&paths, origin.clone()).await;
     sign_in(&kernel.deps.canopy).await;
     let remote = kernel.remote_control();
+    let visible = json!(remote.get_remote_messaging());
+    assert_eq!(visible["channels"]["slack"]["permission_mode"], "ask");
     let reply = remote.deliver_slack("one", "chat", "m", "hi", || true);
     let off = Err("This computer isn't listening for Slack mentions yet.");
     assert_eq!(reply.await, off, "Slack unknown channel");
@@ -279,6 +284,10 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
             "expected webhook field"
         );
         assert_eq!(channels["other"].extra["options"], json!({"mode":"quiet"}));
+        let visible = json!(channels);
+        assert_eq!(visible["other"]["permission_mode"], json!({"custom":1}));
+        assert_eq!(visible["telegram"]["permission_mode"], false);
+        assert_eq!(visible["slack"]["permission_mode"], "ask");
         assert_eq!(channels["slack"].extra["tags"], json!(["team"]));
         assert_eq!(channels["slack"].enabled, enabled);
         assert!(!settings.master && !settings.active(MessagingChannel::Slack));
@@ -312,6 +321,13 @@ async fn messaging_model_uses_trimmed_utf8_bytes() {
     );
 }
 
+fn refuse_messaging_writes(paths: &Paths) -> rusqlite::Result<()> {
+    rusqlite::Connection::open(&paths.db)?.execute_batch(
+        "CREATE TRIGGER watch_messaging BEFORE INSERT ON kv WHEN NEW.key LIKE 'remote.messaging/%'
+         BEGIN SELECT RAISE(ABORT, 'unexpected settings write'); END;",
+    )
+}
+
 #[tokio::test]
 async fn messaging_unchanged_requests_skip_save_and_notice() {
     let temp = tempfile::tempdir().unwrap();
@@ -322,10 +338,7 @@ async fn messaging_unchanged_requests_skip_save_and_notice() {
     let saved = kernel.handle(&ctx, set.clone()).await.unwrap();
     kernel.deps.catalogs.flush_now();
     let mut events = messaging_events(&kernel);
-    rusqlite::Connection::open(&paths.db).unwrap().execute_batch(
-        "CREATE TRIGGER watch_messaging BEFORE INSERT ON kv WHEN NEW.key LIKE 'remote.messaging/%'
-         BEGIN SELECT RAISE(ABORT, 'unexpected settings write'); END;",
-    ).unwrap();
+    refuse_messaging_writes(&paths).unwrap();
     for body in [set, slack(None, Change::Keep, Change::Keep)] {
         let reply = kernel.handle(&ctx, body).await;
         assert_eq!(reply, Ok(saved.clone()));

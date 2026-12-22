@@ -2373,7 +2373,7 @@ fn delegation_delivery_outcomes_wire_contract() {
 }
 
 #[test]
-fn messaging_permission_defaults_to_ask_and_refuses_invalid_modes() {
+fn messaging_permission_defaults_to_ask_and_preserves_unknown_values() {
     use fleet_core::remote::ChannelSettings;
     use serde_json::json;
 
@@ -2381,7 +2381,8 @@ fn messaging_permission_defaults_to_ask_and_refuses_invalid_modes() {
     assert_eq!(json!(old)["permission_mode"], "ask", "Missing Slack mode");
     for mode in [json!("plan"), json!("unknown"), json!(null)] {
         let settings = json!({"permission_mode":mode});
-        assert!(serde_json::from_value::<ChannelSettings>(settings).is_err());
+        let row: ChannelSettings = serde_json::from_value(settings).expect("Stored channel mode");
+        assert_eq!(json!(row)["permission_mode"], mode);
     }
 }
 
