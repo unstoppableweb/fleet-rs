@@ -65,14 +65,32 @@ const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
 where
-    F: Future<Output = fleet_git::Reaper>,
+    F: FnOnce() -> fleet_git::Reaper + Send + 'static,
 {
-    tokio::time::timeout(timeout, probe).await.map_err(|_| {
-        ServiceError::new(
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("fleet-reaper-probe".to_owned())
+        .spawn(move || {
+            let reaper = probe();
+            // If the receiver was dropped on timeout, dropping `Err(reaper)`
+            // releases the unstarted handle without touching the trash folder.
+            let _ = tx.send(reaper);
+        })
+        .map_err(|error| {
+            ServiceError::internal(format!(
+                "trash directory identity probe thread failed to start: {error}"
+            ))
+        })?;
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(reaper)) => Ok(reaper),
+        Ok(Err(_)) => Err(ServiceError::internal(
+            "trash directory identity probe did not return a result",
+        )),
+        Err(_) => Err(ServiceError::new(
             fleet_protocol::ErrorCode::Timeout,
             "trash directory identity probe timed out",
-        )
-    })
+        )),
+    }
 }
 
 /// Harness drivers by family. Built by the binary (which knows the concrete
@@ -1400,21 +1418,21 @@ impl Kernel {
         };
         let saved_models = crate::model_catalog::load(&deps.store, &drivers).await;
         #[cfg(windows)]
-        let reaper = match open_shared_reaper_with(
-            fleet_git::Reaper::shared_async(
-                deps.paths.trash.clone(),
-                crate::worktrees::REAPER_CONCURRENCY,
-            ),
-            REAPER_STARTUP_PROBE_TIMEOUT,
-        )
-        .await
-        {
-            Ok(reaper) => reaper,
-            Err(error) => {
-                deps.stop_before_sessions().await;
-                deps.endpoints.shutdown();
-                close_store(&deps.store).await;
-                return Err(error);
+        let reaper = {
+            let trash_dir = deps.paths.trash.clone();
+            match open_shared_reaper_with(
+                move || fleet_git::Reaper::shared(trash_dir, crate::worktrees::REAPER_CONCURRENCY),
+                REAPER_STARTUP_PROBE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(reaper) => reaper,
+                Err(error) => {
+                    deps.stop_before_sessions().await;
+                    deps.endpoints.shutdown();
+                    close_store(&deps.store).await;
+                    return Err(error);
+                }
             }
         };
         #[cfg(not(windows))]
@@ -3411,11 +3429,24 @@ async fn reaper_startup_probe_enforces_deadline() {
     use fleet_protocol::ErrorCode::Timeout;
     use std::pin::pin;
 
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let tmp = tempfile::tempdir().unwrap();
+    let blocked_trash = tmp.path().join("blocked-trash");
+
     let mut pending = pin!(open_shared_reaper_with(
-        std::future::pending(),
+        move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let reaper = fleet_git::Reaper::shared(blocked_trash, 1);
+            let _ = done_tx.send(());
+            reaper
+        },
         REAPER_STARTUP_PROBE_TIMEOUT,
     ));
     assert!(futures::poll!(pending.as_mut()).is_pending());
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     tokio::time::advance(REAPER_STARTUP_PROBE_TIMEOUT.saturating_sub(Duration::from_millis(1)))
         .await;
     assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -3426,14 +3457,70 @@ async fn reaper_startup_probe_enforces_deadline() {
     assert_eq!(err.code, Timeout);
     assert!(err.message.contains("trash"));
     assert!(!err.message.contains('\\') && !err.message.contains('/'));
+    let _ = release_tx.send(());
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn reaper_startup_probe_timeout_does_not_block_runtime_shutdown() {
+    use fleet_protocol::ErrorCode::Timeout;
 
     let tmp = tempfile::tempdir().unwrap();
-    let ready = open_shared_reaper_with(
-        fleet_git::Reaper::shared_async(tmp.path().join("trash"), 1),
+    let ready_trash = tmp.path().join("ready-trash");
+    let trash = tmp.path().join("absent-trash");
+    let trash_probe = trash.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_tx = release_tx.clone();
+    let watchdog = std::thread::spawn(move || {
+        if cancel_rx.recv_timeout(Duration::from_secs(1)).is_err() {
+            let _ = watchdog_tx.send(());
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ready = rt.block_on(open_shared_reaper_with(
+        move || fleet_git::Reaper::shared(ready_trash, 1),
         REAPER_STARTUP_PROBE_TIMEOUT,
-    )
-    .await;
+    ));
     assert!(ready.is_ok());
+
+    let err = rt
+        .block_on(open_shared_reaper_with(
+            move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                let reaper = fleet_git::Reaper::shared(trash_probe, 1);
+                let _ = done_tx.send(());
+                reaper
+            },
+            Duration::from_millis(20),
+        ))
+        .unwrap_err();
+    assert_eq!(err.code, Timeout);
+    assert!(err.message.contains("trash"));
+    assert!(!err.message.contains('\\') && !err.message.contains('/'));
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let drop_start = Instant::now();
+    drop(rt);
+    let drop_elapsed = drop_start.elapsed();
+    let _ = cancel_tx.send(());
+    let _ = release_tx.send(());
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = watchdog.join();
+
+    assert!(
+        drop_elapsed < Duration::from_millis(500),
+        "runtime shutdown waited on stalled probe thread ({drop_elapsed:?})"
+    );
+    assert!(!trash.exists());
 }
 
 #[cfg(test)]
