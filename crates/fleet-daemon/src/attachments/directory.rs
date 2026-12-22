@@ -1105,7 +1105,7 @@ impl Claim {
             to,
             name,
         )?;
-        let _ = crate::win_fs::flush_dir_if_supported(&self.private.fd);
+        crate::win_fs::flush_dir_if_supported(&self.private.fd)?;
         Ok(())
     }
 
@@ -1200,7 +1200,7 @@ impl Claim {
                 self.is_dir,
                 self.expected_id,
             )?;
-            let _ = crate::win_fs::flush_dir_if_supported(&self.private.fd);
+            crate::win_fs::flush_dir_if_supported(&self.private.fd)?;
             self.clear_pending_record();
             Ok(())
         }
