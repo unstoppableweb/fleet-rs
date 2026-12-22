@@ -182,6 +182,10 @@ Explicit `mcp_migration` items atomically replace importer-created wrapper plugi
 carrying whole-value placeholders as `env:` references and preserving every enabled
 project/session selection. Missing source config (auth unknown), embedded or argument
 placeholders are unavailable; `dry_run` leaves catalog and selections unchanged.
+Scan `notes` report `mcp-migrations` warnings when the import staging directory is
+refused (symbolic link, Windows reparse point, non-local drive, or unreadable path)
+and `mcp-migrations/<plugin>` warnings when an individual `canopy-mcp-*` wrapper
+directory is symlinked or unreadable and skipped.
 
 ## Resources
 

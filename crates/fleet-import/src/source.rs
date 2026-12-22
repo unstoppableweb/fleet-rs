@@ -348,6 +348,49 @@ impl Ord for WinCiPath {
 }
 
 #[cfg(windows)]
+fn is_short_name_like(part: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut prev_tilde = false;
+    for unit in part.encode_wide() {
+        if prev_tilde && (u16::from(b'0')..=u16::from(b'9')).contains(&unit) {
+            return true;
+        }
+        prev_tilde = unit == u16::from(b'~');
+    }
+    false
+}
+
+#[cfg(windows)]
+fn has_non_canonical_component(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Component;
+    if path.components().any(|comp| match comp {
+        Component::CurDir | Component::ParentDir => true,
+        Component::Normal(part) => is_short_name_like(part),
+        Component::Prefix(_) | Component::RootDir => false,
+    }) {
+        return true;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let is_sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
+    let start = if wide.len() >= 4
+        && wide[0] == u16::from(b'\\')
+        && wide[1] == u16::from(b'\\')
+        && (wide[2] == u16::from(b'?') || wide[2] == u16::from(b'.'))
+        && wide[3] == u16::from(b'\\')
+    {
+        4
+    } else if wide.len() >= 2 && is_sep(wide[0]) && is_sep(wide[1]) {
+        2
+    } else {
+        0
+    };
+    wide[start..]
+        .windows(2)
+        .any(|pair| is_sep(pair[0]) && is_sep(pair[1]))
+}
+
+#[cfg(windows)]
 fn local_path_stable_id(path: &Path) -> Option<fleet_core::win_fs::StableFileId> {
     if !is_valid_local_root(path) {
         return None;
@@ -382,6 +425,8 @@ pub struct WorktreeLabels {
 pub struct WorktreeLabels {
     by_id: BTreeMap<fleet_core::win_fs::StableFileId, (PathBuf, WorktreeLabel)>,
     id_by_path: BTreeMap<WinCiPath, Vec<fleet_core::win_fs::StableFileId>>,
+    id_parents: BTreeMap<WinCiPath, usize>,
+    non_canonical_ids: usize,
     by_path: BTreeMap<WinCiPath, WorktreeLabel>,
 }
 
@@ -429,6 +474,54 @@ impl WorktreeLabels {
     }
 
     #[cfg(windows)]
+    fn track_id_path(&mut self, path: &Path) {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            *self
+                .id_parents
+                .entry(WinCiPath(parent.to_path_buf()))
+                .or_insert(0) += 1;
+        }
+        if has_non_canonical_component(path) {
+            self.non_canonical_ids += 1;
+        }
+    }
+
+    #[cfg(windows)]
+    fn untrack_id_path(&mut self, path: &Path) {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let key = WinCiPath(parent.to_path_buf());
+            if let Some(count) = self.id_parents.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.id_parents.remove(&key);
+                }
+            }
+        }
+        if has_non_canonical_component(path) {
+            self.non_canonical_ids = self.non_canonical_ids.saturating_sub(1);
+        }
+    }
+
+    #[cfg(windows)]
+    fn may_match_identity(&self, path: &Path, path_key: &WinCiPath) -> bool {
+        if self.by_id.is_empty() {
+            return false;
+        }
+        if self.non_canonical_ids > 0
+            || self.id_by_path.contains_key(path_key)
+            || has_non_canonical_component(path)
+        {
+            return true;
+        }
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_some_and(|parent| {
+                self.id_parents
+                    .contains_key(&WinCiPath(parent.to_path_buf()))
+            })
+    }
+
+    #[cfg(windows)]
     fn insert_with(
         &mut self,
         path: PathBuf,
@@ -439,9 +532,9 @@ impl WorktreeLabels {
         let path_key = WinCiPath(path.clone());
         self.by_path.remove(&path_key);
 
-        if let Some(prev_ids) = self.id_by_path.get_mut(&path_key) {
+        if let Some(prev_ids) = self.id_by_path.remove(&path_key) {
             let mut keep = Vec::with_capacity(prev_ids.len());
-            for old_id in prev_ids.drain(..) {
+            for old_id in prev_ids {
                 if Some(old_id) == id {
                     keep.push(old_id);
                     continue;
@@ -452,20 +545,20 @@ impl WorktreeLabels {
                     .is_some_and(|(old_path, _)| resolve_id(old_path) == Some(old_id));
                 if still_bound {
                     keep.push(old_id);
-                } else {
-                    self.by_id.remove(&old_id);
+                } else if let Some((evicted_path, _)) = self.by_id.remove(&old_id) {
+                    self.untrack_id_path(&evicted_path);
                 }
             }
-            if keep.is_empty() {
-                self.id_by_path.remove(&path_key);
-            } else {
-                *prev_ids = keep;
+            if !keep.is_empty() {
+                self.id_by_path.insert(path_key.clone(), keep);
             }
         }
 
         match id {
             Some(id) => {
+                self.track_id_path(&path);
                 if let Some((old_path, _)) = self.by_id.insert(id, (path, label)) {
+                    self.untrack_id_path(&old_path);
                     let old_key = WinCiPath(old_path);
                     if old_key != path_key
                         && let Some(bucket) = self.id_by_path.get_mut(&old_key)
@@ -497,7 +590,7 @@ impl WorktreeLabels {
             return None;
         }
         let path_key = WinCiPath(path.to_path_buf());
-        if self.by_id.is_empty() {
+        if !self.may_match_identity(path, &path_key) {
             return self.by_path.get(&path_key);
         }
         if let Some(id) = resolve_id(path) {
@@ -532,6 +625,7 @@ impl WorktreeLabels {
                 }
                 let path_key = WinCiPath(path.clone());
                 let label = self.by_path.remove(&path_key).unwrap_or(label);
+                self.track_id_path(&path);
                 self.by_id.insert(id, (path, label));
                 let bucket = self.id_by_path.entry(path_key).or_default();
                 if !bucket.contains(&id) {
@@ -931,6 +1025,79 @@ mod tests {
         });
         assert_eq!(got, None);
         assert_eq!(probes, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_skip_identity_probe_for_unrelated_paths() {
+        let l_alpha = WorktreeLabel::fit("alpha").unwrap();
+        let l_offline = WorktreeLabel::fit("offline").unwrap();
+        let alpha_path = PathBuf::from(r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha");
+        let offline_path = PathBuf::from(r"C:\Offline\absent");
+
+        let mut labels = WorktreeLabels::default();
+        labels.insert_with(alpha_path, l_alpha.clone(), |_| Some((1, 100)));
+        labels.insert_with(offline_path.clone(), l_offline.clone(), |_| None);
+
+        // Unrelated canonical paths miss without probing filesystem identity.
+        for unrelated in [
+            Path::new(r"C:\Dev\OtherRepo\wt-new"),
+            Path::new(r"\\?\C:\Dev\OtherRepo\wt-new"),
+            Path::new(r"D:\Projects\app"),
+        ] {
+            let mut probes = 0usize;
+            let got = labels.get_with(unrelated, |_| {
+                probes += 1;
+                Some((1, 999))
+            });
+            assert_eq!(got, None, "{unrelated:?}");
+            assert_eq!(probes, 0, "unrelated path must not probe: {unrelated:?}");
+        }
+
+        // Unrelated path-keyed entries resolve directly without probing identity.
+        let mut offline_probes = 0usize;
+        let got_offline = labels.get_with(&offline_path, |_| {
+            offline_probes += 1;
+            Some((1, 999))
+        });
+        assert_eq!(got_offline, Some(&l_offline));
+        assert_eq!(offline_probes, 0);
+
+        // Casing, slash, verbatim, 8.3 short-name, and dot-segment aliases still probe and resolve.
+        for alias in [
+            Path::new(r"c:/users/alice/.canopy/workspaces/ws1/worktrees/WT-ALPHA/"),
+            Path::new(r"\\?\C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha"),
+            Path::new(r"C:\Users\alice\.canopy\WORKSP~1\ws1\WORKTR~1\WT-ALP~1"),
+            Path::new(r"C:\Users\alice\.canopy\workspaces\ws1\other\..\worktrees\wt-alpha"),
+        ] {
+            let mut probes = 0usize;
+            let got = labels.get_with(alias, |_| {
+                probes += 1;
+                Some((1, 100))
+            });
+            assert_eq!(got, Some(&l_alpha), "{alias:?}");
+            assert_eq!(probes, 1, "alias must probe identity: {alias:?}");
+        }
+
+        // Sibling paths under a known parent still probe identity.
+        let sibling_other = Path::new(r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-beta");
+        let mut sibling_miss_probes = 0usize;
+        let got_sibling_miss = labels.get_with(sibling_other, |_| {
+            sibling_miss_probes += 1;
+            Some((1, 200))
+        });
+        assert_eq!(got_sibling_miss, None);
+        assert_eq!(sibling_miss_probes, 1);
+
+        let sibling_alias =
+            Path::new(r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha-link");
+        let mut sibling_hit_probes = 0usize;
+        let got_sibling_hit = labels.get_with(sibling_alias, |_| {
+            sibling_hit_probes += 1;
+            Some((1, 100))
+        });
+        assert_eq!(got_sibling_hit, Some(&l_alpha));
+        assert_eq!(sibling_hit_probes, 1);
     }
 
     #[cfg(windows)]

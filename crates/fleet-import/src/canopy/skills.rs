@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
 use fleet_plugins::parse_frontmatter;
 
+#[cfg(not(windows))]
+use super::files::is_dir;
 use super::files::{
-    Loaded, Notes, is_dir, is_link_meta, is_safe_segment, read_head, read_plain, read_versioned,
+    Loaded, Notes, is_link_meta, is_safe_segment, read_head, read_plain, read_versioned,
 };
 use super::model::{LockEntry, SkillsLock, SourceJson};
 use crate::source::{Intent, SkillIntent, SourceItem, slugify};
@@ -84,11 +86,44 @@ fn escape_note_segment(text: &str) -> String {
     out
 }
 
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillDescriptor {
+    Missing,
+    Regular,
+    Reparse,
+}
+
+#[cfg(windows)]
+fn find_skill_descriptor(dir: &fs::File) -> std::io::Result<SkillDescriptor> {
+    let mut found = SkillDescriptor::Missing;
+    fleet_core::win_fs::visit_dir_entries(dir, |name, attrs| {
+        let Some(name_str) = name.to_str() else {
+            return true;
+        };
+        if !name_str.eq_ignore_ascii_case("SKILL.md") {
+            return true;
+        }
+        let is_reparse = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let is_entry_dir = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let candidate = if is_reparse {
+            SkillDescriptor::Reparse
+        } else if !is_entry_dir {
+            SkillDescriptor::Regular
+        } else {
+            return true;
+        };
+        found = candidate;
+        name_str != "SKILL.md"
+    })?;
+    Ok(found)
+}
+
 /// Reads every skill under `root`.
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let skills_dir = root.join("skills");
     #[cfg(windows)]
-    let mut dirs: Vec<(String, PathBuf)> = {
+    let (skills_handle, mut dirs): (fs::File, Vec<(String, u32, PathBuf)>) = {
         let handle = match super::files::open_dir_no_follow(&skills_dir) {
             Ok(handle) => handle,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -103,7 +138,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
                 && let Ok(name_str) = name.into_string()
             {
                 let path = skills_dir.join(&name_str);
-                found.push((name_str, path));
+                found.push((name_str, attrs, path));
             }
             true
         }) {
@@ -113,35 +148,45 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
             );
             return Vec::new();
         }
-        found
+        (handle, found)
     };
     #[cfg(not(windows))]
-    let mut dirs: Vec<(String, PathBuf)> = {
+    let mut dirs: Vec<(String, u32, PathBuf)> = {
         let Ok(entries) = fs::read_dir(&skills_dir) else {
             return Vec::new();
         };
         entries
             .filter_map(Result::ok)
             .filter(|e| is_dir(&e.path()))
-            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, 0u32, e.path())))
             .collect()
     };
     let lock = read_lock(&skills_dir, notes);
     dirs.sort();
     let mut items = Vec::new();
     let mut link_warnings = SkippedLinkWarnings::default();
-    for (dir_name, dir) in dirs {
+    for (dir_name, attrs, dir) in dirs {
         if dir_name.starts_with('.') || is_builtin(&dir_name) {
             continue;
         }
         #[cfg(windows)]
-        let flat_v1 = !is_symlink(&dir) && {
-            let skill_md = dir.join("SKILL.md");
-            is_symlink(&skill_md) || super::files::has_regular_file_no_follow(&skill_md)
+        let flat_v1 = if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            None
+        } else {
+            super::files::open_child_dir_no_follow(&skills_handle, &dir_name)
+                .ok()
+                .and_then(|child_handle| match find_skill_descriptor(&child_handle) {
+                    Ok(SkillDescriptor::Regular) => Some(false),
+                    Ok(SkillDescriptor::Reparse) => Some(true),
+                    Ok(SkillDescriptor::Missing) | Err(_) => None,
+                })
         };
         #[cfg(not(windows))]
-        let flat_v1 = dir.join("SKILL.md").is_file();
-        if flat_v1 {
+        let flat_v1 = {
+            let _ = attrs;
+            dir.join("SKILL.md").is_file().then_some(false)
+        };
+        if let Some(descriptor_linked) = flat_v1 {
             // Version 1 layout: the skill sits directly under `skills/`.
             let source = legacy_source(&dir_name, &lock);
             let rel = format!("skills/{}", escape_note_segment(&dir_name));
@@ -149,7 +194,7 @@ pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
                 &source,
                 &dir_name,
                 &dir,
-                false,
+                descriptor_linked,
                 &rel,
                 notes,
                 &mut link_warnings,
@@ -206,7 +251,10 @@ pub(super) fn count(root: &Path) -> usize {
             let Ok(child_h) = super::files::open_child_dir_no_follow(&handle, &name) else {
                 continue;
             };
-            if super::files::open_child_file_attrs_no_follow(&child_h, "SKILL.md").is_ok() {
+            if matches!(
+                find_skill_descriptor(&child_h),
+                Ok(SkillDescriptor::Regular)
+            ) {
                 total += 1;
             } else {
                 let mut grand_names = Vec::new();
@@ -223,10 +271,8 @@ pub(super) fn count(root: &Path) -> usize {
                 {
                     for gname in grand_names {
                         if super::files::open_child_dir_no_follow(&child_h, &gname)
-                            .and_then(|gh| {
-                                super::files::open_child_file_attrs_no_follow(&gh, "SKILL.md")
-                            })
-                            .is_ok()
+                            .and_then(|gh| find_skill_descriptor(&gh))
+                            .is_ok_and(|desc| desc == SkillDescriptor::Regular)
                         {
                             total += 1;
                         }
@@ -343,57 +389,108 @@ fn source_items(
         origin: Some(meta.url.trim().to_owned()).filter(|u| !u.is_empty()),
         id,
     };
-    let children = match fs::read_dir(dir) {
-        Ok(children) => children,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(err) => {
+    #[cfg(windows)]
+    let skills: Vec<(String, PathBuf, bool)> = {
+        let dir_handle = match super::files::open_dir_no_follow(dir) {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && err
+                        .get_ref()
+                        .is_some_and(|src| src.to_string() == "reparse point")
+                {
+                    link_warnings.warn(
+                        &format!("skills/{safe_dir}"),
+                        "is a symbolic link, which fleet does not follow; skipped",
+                        notes,
+                    );
+                } else {
+                    notes.warn(
+                        &format!("skills/{safe_dir}"),
+                        format!("could not be read ({}); skipped", err.kind()),
+                    );
+                }
+                return Vec::new();
+            }
+        };
+        let mut entries: Vec<(String, u32)> = Vec::new();
+        if let Err(err) = fleet_core::win_fs::visit_dir_entries(&dir_handle, |name, attrs| {
+            if let Ok(name_str) = name.into_string() {
+                entries.push((name_str, attrs));
+            }
+            true
+        }) {
             notes.warn(
                 &format!("skills/{safe_dir}"),
                 format!("could not be read ({}); skipped", err.kind()),
             );
             return Vec::new();
         }
+        entries.sort();
+        let mut skills = Vec::new();
+        for (name, attrs) in entries {
+            let path = dir.join(&name);
+            let is_reparse = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            let is_entry_dir = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if is_reparse {
+                if is_entry_dir || !name.eq_ignore_ascii_case("source.json") {
+                    let safe_name = escape_note_segment(&name);
+                    link_warnings.warn(
+                        &format!("skills/{safe_dir}/{safe_name}"),
+                        "is a symbolic link, which fleet does not follow; skipped",
+                        notes,
+                    );
+                }
+                if is_entry_dir {
+                    skills.push((name, path, true));
+                }
+                continue;
+            }
+            if !is_entry_dir {
+                continue;
+            }
+            let Ok(child_handle) = super::files::open_child_dir_no_follow(&dir_handle, &name)
+            else {
+                continue;
+            };
+            match find_skill_descriptor(&child_handle) {
+                Ok(SkillDescriptor::Regular) => skills.push((name, path, false)),
+                Ok(SkillDescriptor::Reparse) => skills.push((name, path, true)),
+                Ok(SkillDescriptor::Missing) | Err(_) => {}
+            }
+        }
+        skills
     };
-    let mut entries: Vec<(String, PathBuf)> = children
-        .filter_map(Result::ok)
-        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .collect();
-    entries.sort();
-    let mut skills = Vec::new();
-    for (name, path) in entries {
-        #[cfg(windows)]
-        if is_symlink(&path) {
-            use std::os::windows::fs::MetadataExt as _;
-            let is_link_dir = fs::symlink_metadata(&path).is_ok_and(|m| {
-                (m.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
-            });
-            if is_link_dir || !name.eq_ignore_ascii_case("source.json") {
-                let safe_name = escape_note_segment(&name);
-                link_warnings.warn(
-                    &format!("skills/{safe_dir}/{safe_name}"),
-                    "is a symbolic link, which fleet does not follow; skipped",
-                    notes,
+    #[cfg(not(windows))]
+    let skills: Vec<(String, PathBuf, bool)> = {
+        let children = match fs::read_dir(dir) {
+            Ok(children) => children,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                notes.warn(
+                    &format!("skills/{safe_dir}"),
+                    format!("could not be read ({}); skipped", err.kind()),
                 );
+                return Vec::new();
             }
-            if is_link_dir {
-                skills.push((name, path));
-            }
-            continue;
-        }
-        #[cfg(windows)]
-        let has_skill_md = {
-            let skill_md = path.join("SKILL.md");
-            is_symlink(&skill_md) || super::files::has_regular_file_no_follow(&skill_md)
         };
-        #[cfg(not(windows))]
-        let has_skill_md = path.join("SKILL.md").is_file();
-        if is_dir(&path) && has_skill_md {
-            skills.push((name, path));
+        let mut entries: Vec<(String, PathBuf)> = children
+            .filter_map(Result::ok)
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .collect();
+        entries.sort();
+        let mut skills = Vec::new();
+        for (name, path) in entries {
+            if is_dir(&path) && path.join("SKILL.md").is_file() {
+                skills.push((name, path, false));
+            }
         }
-    }
+        skills
+    };
     skills
         .into_iter()
-        .filter_map(|(name, path)| {
+        .filter_map(|(name, path, descriptor_linked)| {
             let mut source = source.clone();
             if source.origin.is_none() {
                 source.origin = lock
@@ -407,7 +504,7 @@ fn source_items(
                 &source,
                 &name,
                 &path,
-                source_linked,
+                source_linked || descriptor_linked,
                 &rel,
                 notes,
                 link_warnings,
@@ -1076,6 +1173,94 @@ mod tests {
             warnings
                 .iter()
                 .any(|w| w.starts_with("skills/locked-v1/SKILL.md: could not be read")),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_skill_descriptor_denying_read_attributes_is_listed_and_reported() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        struct DenyGuard(PathBuf);
+        impl Drop for DenyGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls.exe")
+                    .arg(&self.0)
+                    .arg("/reset")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+        }
+
+        let deny_descriptor_open = |path: &Path| {
+            let status = Command::new("icacls.exe")
+                .arg(path)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-1-0:(RD,D,WDAC,WO)",
+                    "/deny",
+                    "*S-1-1-0:(RA,S)",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls /deny failed: {status}");
+            DenyGuard(path.to_path_buf())
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("canopy");
+        let v2_skill = root.join("skills").join("custom%3Aapp").join("no-attrs-v2");
+        let v1_skill = root.join("skills").join("no-attrs-v1");
+        fs::create_dir_all(&v2_skill).unwrap();
+        fs::create_dir_all(&v1_skill).unwrap();
+        let v2_md = v2_skill.join("SKILL.md");
+        let v1_md = v1_skill.join("SKILL.md");
+        fs::write(&v2_md, "---\nname: no-attrs-v2\n---\nbody\n").unwrap();
+        fs::write(&v1_md, "---\nname: no-attrs-v1\n---\nbody\n").unwrap();
+
+        let _guard_v2 = deny_descriptor_open(&v2_md);
+        let _guard_v1 = deny_descriptor_open(&v1_md);
+
+        assert_eq!(count(&root), 2);
+
+        let mut notes = Notes::default();
+        let items = scan(&root, &mut notes);
+        for name in ["no-attrs-v2", "no-attrs-v1"] {
+            let item = items
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("skill {name} must stay listed"));
+            assert!(
+                item.unavailable
+                    .as_deref()
+                    .is_some_and(|why| why.contains("SKILL.md could not be read")),
+                "{name}: {:?}",
+                item.unavailable
+            );
+        }
+        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert!(
+            warnings.iter().any(|w| {
+                w.starts_with("skills/custom%3Aapp/no-attrs-v2/SKILL.md: could not be read")
+            }),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("skills/no-attrs-v1/SKILL.md: could not be read")),
             "{warnings:?}"
         );
     }

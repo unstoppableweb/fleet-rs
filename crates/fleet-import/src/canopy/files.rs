@@ -108,21 +108,6 @@ pub(super) fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
-pub(super) fn has_regular_file_no_follow(path: &Path) -> bool {
-    let Ok(abs) = local_drive_abs(path) else {
-        return false;
-    };
-    let Ok(file) = fleet_core::win_fs::open_file_walk_no_follow(
-        &abs,
-        fleet_core::win_fs::FILE_READ_ATTRIBUTES,
-        fleet_core::win_fs::SHARE_ALL,
-    ) else {
-        return false;
-    };
-    fleet_core::win_fs::ensure_handle_on_local_disk(&file).is_ok()
-}
-
-#[cfg(windows)]
 pub(super) fn open_dir_no_follow(path: &Path) -> std::io::Result<File> {
     let abs = local_drive_abs(path)?;
     let dir = fleet_core::win_fs::open_dir_walk_no_follow(&abs)?;
@@ -166,20 +151,6 @@ pub(super) fn open_child_file_no_follow(parent: &File, name: &str) -> std::io::R
         parent,
         name.as_ref(),
         fleet_core::win_fs::FILE_GENERIC_READ,
-        fleet_core::win_fs::SHARE_ALL,
-        fleet_core::win_fs::ChildDisposition::OpenExisting,
-        fleet_core::win_fs::ChildKind::File,
-    )?;
-    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
-    Ok(file)
-}
-
-#[cfg(windows)]
-pub(super) fn open_child_file_attrs_no_follow(parent: &File, name: &str) -> std::io::Result<File> {
-    let file = fleet_core::win_fs::open_child_no_follow(
-        parent,
-        name.as_ref(),
-        fleet_core::win_fs::FILE_READ_ATTRIBUTES,
         fleet_core::win_fs::SHARE_ALL,
         fleet_core::win_fs::ChildDisposition::OpenExisting,
         fleet_core::win_fs::ChildKind::File,
