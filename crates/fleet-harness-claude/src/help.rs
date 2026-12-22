@@ -304,6 +304,11 @@ unsafe extern "system" {
 }
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--child"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").output().unwrap();
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        return;
+    }
     if args != ["--help"] {
         std::process::exit(2);
     }
@@ -333,6 +338,16 @@ fn main() {
             assert_eq!(
                 documented_aliases(&exe, TIMEOUT, None).await,
                 Some(vec!["isolated-no-hwnd".to_owned()])
+            );
+            let inherited = std::process::Command::new(&exe)
+                .creation_flags(HELP_CREATION_FLAGS)
+                .arg("--child")
+                .output()
+                .unwrap();
+            assert!(inherited.status.success());
+            assert_eq!(
+                parse_aliases(&String::from_utf8_lossy(&inherited.stdout)),
+                ["attached-console"]
             );
         }
     }
