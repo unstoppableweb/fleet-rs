@@ -58,7 +58,7 @@ impl HeadlessApp {
         (top, stack)
     }
 
-    fn filter(&mut self, f: impl FnOnce(&mut NavFilter)) {
+    pub(super) fn filter(&mut self, f: impl FnOnce(&mut NavFilter)) {
         self.with_state(|s, cx| {
             s.model.update_nav_filter(f);
             cx.notify();

@@ -10147,6 +10147,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let owner = fleet_core::SessionId::new();
         let home = dir.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let home = home
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| home.clone(), PathBuf::from);
         let folder = home.join("attachments").join(owner.to_string());
         std::fs::create_dir_all(&folder).unwrap();
         let notes = folder.join("notes.md");

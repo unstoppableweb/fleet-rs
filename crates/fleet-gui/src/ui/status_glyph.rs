@@ -55,7 +55,7 @@ impl GlyphState {
     /// and failed-turn markers. A delegate needing input outranks running.
     #[must_use]
     pub fn for_session(model: &Model, row: &SessionRow) -> Self {
-        if row.needs_plan_answer() || model.background_work(row).needs > 0 {
+        if row.needs_you() || model.background_work(row).needs > 0 {
             Self::NeedsYou
         } else if model.is_waiting(row) {
             Self::for_background(model.background_work(row))
