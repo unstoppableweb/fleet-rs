@@ -1322,7 +1322,15 @@ mod close_retry_tests {
     async fn ri_refuses_an_ask_mode_cold_close_retry() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let agent = AcpAgentConfig::ri(home.path().join("ri"), home.path());
+        #[cfg(windows)]
+        let binary = {
+            let path = home.path().join("ri.exe");
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        #[cfg(not(windows))]
+        let binary = home.path().join("ri");
+        let agent = AcpAgentConfig::ri(binary, home.path());
         let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
         let mut spec =
             SessionSpec::new(SessionId::new(), HarnessKind::Acp, workspace.path().into());

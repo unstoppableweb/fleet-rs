@@ -110,6 +110,18 @@ impl Drop for Pending<'_> {
 }
 
 impl HostEnv for Env {
+    fn read_slack(
+        &self,
+        _owner: &str,
+        _chat: &str,
+        _message: &str,
+        _open: impl Fn() -> bool + Send + Sync,
+    ) -> impl Future<Output = Result<fleet_remote::env::SlackReply, &'static str>> + Send {
+        let reply = Value::object([("state", Value::from("not_found"))]);
+        let access: fleet_remote::env::SlackAccess = Arc::new(|| true);
+        std::future::ready(Ok((reply, access)))
+    }
+
     fn identity(&self) -> Arc<Identity> {
         Arc::clone(&self.identity)
     }
@@ -1097,7 +1109,7 @@ async fn a_v1_signature_cannot_authorize_a_first_party_client() {
 }
 
 #[tokio::test]
-async fn first_party_sessions_only_answer_messaging_commands() {
+async fn first_party_sessions_scope_messaging_calls() {
     use serde_json::json;
     let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
     pair(&env, &root).await;
@@ -1127,6 +1139,32 @@ async fn first_party_sessions_only_answer_messaging_commands() {
                 .await
                 .unwrap(),
         );
+        let limit = "🦀".repeat(128);
+        for alias in [
+            "app-advisor:slack-turn-status",
+            "app-advisor:messaging-turn-status",
+        ] {
+            let status = json!({"channel":alias,"args":[{"chatId":limit,"userMessageId":limit}]});
+            let result = ask(&rpc, "ipc.invoke", status.clone().into()).await;
+            if name != "slack" {
+                assert!(result.is_err(), "Status client {name}");
+                error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+                continue;
+            }
+            let reply = result.unwrap_or_else(|error| panic!("Status at 256 units: {error:?}"));
+            assert_eq!(reply.to_json(), json!({"state":"not_found"}));
+            for (key, value) in [
+                ("extra", json!(true)),
+                ("chatId", json!(format!("{limit}x"))),
+                ("userMessageId", json!(format!("{limit}x"))),
+            ] {
+                let mut invalid = status.clone();
+                invalid["args"][0][key] = value;
+                let result = ask(&rpc, "ipc.invoke", invalid.into()).await;
+                assert!(result.is_err(), "Status field {key}");
+                error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+            }
+        }
         let command_id = "é".repeat(256);
         let mut command = json!({"channel":"chat:command", "args":[{
             "schemaVersion":1, "commandId":command_id, "projectId":"app-advisor",

@@ -239,13 +239,26 @@ pub(crate) fn count_untracked(worktree: &Path, paths: &[u8]) -> UntrackedSummary
 }
 
 fn is_transient_read_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        if matches!(
+            Errno::from_io_error(err),
+            Some(Errno::MFILE | Errno::NFILE | Errno::STALE)
+        ) {
+            return true;
+        }
+    }
     #[cfg(windows)]
     if matches!(err.raw_os_error(), Some(32 | 33)) {
         return true;
     }
     matches!(
         err.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ResourceBusy
     )
 }
 
@@ -295,7 +308,8 @@ fn read_regular_file(path: &Path, before: &fs::Metadata) -> std::io::Result<u32>
     let mut file = open_nofollow(path)?;
     let opened_metadata = file.metadata()?;
     if !opened_metadata.file_type().is_file() || !same_file(before, &opened_metadata) {
-        return Err(std::io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
             "untracked file changed identity before reading",
         ));
     }
@@ -309,7 +323,8 @@ fn read_regular_file(path: &Path, before: &fs::Metadata) -> std::io::Result<u32>
     let after = fs::symlink_metadata(path)?;
     let opened_after = file.metadata()?;
     if !same_file(&opened_metadata, &opened_after) || !same_file(&after, &opened_after) {
-        return Err(std::io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
             "untracked file changed identity while reading",
         ));
     }
@@ -318,7 +333,8 @@ fn read_regular_file(path: &Path, before: &fs::Metadata) -> std::io::Result<u32>
         let after_file = open_nofollow(path)?;
         let after_id = fleet_core::win_fs::file_identity(&after_file)?;
         if after_id.stable_id()? != opened_id.stable_id()? {
-            return Err(std::io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
                 "untracked file changed identity while reading",
             ));
         }
@@ -326,7 +342,8 @@ fn read_regular_file(path: &Path, before: &fs::Metadata) -> std::io::Result<u32>
     if opened_after.len() > MAX_UNTRACKED_FILE_SIZE
         || u64::try_from(contents.len()).unwrap_or(u64::MAX) > MAX_UNTRACKED_FILE_SIZE
     {
-        return Err(std::io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
             "untracked file grew past the size limit",
         ));
     }

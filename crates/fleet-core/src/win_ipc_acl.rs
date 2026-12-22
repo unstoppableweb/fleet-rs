@@ -406,6 +406,21 @@ pub fn is_process_handle_alive(proc_handle: BorrowedHandle<'_>) -> bool {
     unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }
 
+/// Waits up to `timeout` for `proc_handle` to signal exit (`Ok(true)` if exited, `Ok(false)` on timeout).
+pub fn wait_process_handle_exit(
+    proc_handle: BorrowedHandle<'_>,
+    timeout: std::time::Duration,
+) -> io::Result<bool> {
+    const WAIT_OBJECT_0: u32 = 0;
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: `proc_handle` is a valid process handle with `SYNCHRONIZE` access.
+    match unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Verifies `pid` runs under the current user's `TokenUser` SID, opening it with `access | 0x1000`.
 pub fn verify_process_same_user_access(pid: u32, access: u32) -> io::Result<OwnedHandle> {
     if pid == 0 {
@@ -501,7 +516,7 @@ impl OwnerOnlySd {
 }
 
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-const WRITE_DAC: u32 = 0x0004_0000;
+pub const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
@@ -515,6 +530,8 @@ const FILE_APPEND_DATA: u32 = 0x0000_0004;
 const FILE_WRITE_EA: u32 = 0x0000_0010;
 const FILE_DELETE_CHILD: u32 = 0x0000_0040;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const SEALED_ALLOWED_MASK: u32 =
+    win_fs::FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | WRITE_DAC | GENERIC_READ | GENERIC_EXECUTE;
 const UNTRUSTED_WRITE_MASK: u32 = WRITE_DAC
     | WRITE_OWNER
     | win_fs::DELETE
@@ -697,6 +714,143 @@ fn verify_safe_to_tighten(dacl: Raw, usid: Raw) -> io::Result<()> {
     Ok(())
 }
 
+fn verify_safe_to_narrow_empty(dacl: Raw, usid: Raw) -> io::Result<()> {
+    if dacl.is_null() {
+        return Err(denied("null DACL grants untrusted access"));
+    }
+    let mut dir_mask = 0u32;
+    for idx in 0..acl_ace_count(dacl, NOOP)? {
+        let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
+        // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+        if unsafe { EqualSid(sid, usid) != 0 } {
+            if (flags & 0x08) == 0 {
+                dir_mask |= expand_file_access(mask);
+            }
+        } else if !is_system_or_admin_sid(sid) && (mask & UNTRUSTED_WRITE_MASK) != 0 {
+            return Err(denied(
+                "existing directory grants untrusted write or permission rights",
+            ));
+        }
+    }
+    if dir_mask != FILE_ALL_ACCESS {
+        return Err(denied("existing directory lacks full owner access"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSecurityState {
+    Private,
+    Upgradeable,
+    Invalid(&'static str),
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingFileStage {
+    BeforeInitialClassify,
+    AfterSnapshot,
+    BeforeReopenClassify,
+    BeforeApplyDacl,
+}
+
+#[cfg(test)]
+type ExistingFileStageHook = Box<dyn FnMut(ExistingFileStage)>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_EXISTING_FILE_STAGE: std::cell::RefCell<Option<ExistingFileStageHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_existing_file_stage(stage: ExistingFileStage) {
+    ON_EXISTING_FILE_STAGE.with(|slot| {
+        let cb = slot.borrow_mut().take();
+        if let Some(mut f) = cb {
+            f(stage);
+            let mut cur = slot.borrow_mut();
+            if cur.is_none() {
+                *cur = Some(f);
+            }
+        }
+    });
+}
+
+fn classify_existing_file_dacl(file: &File, usid: Raw) -> io::Result<FileSecurityState> {
+    let (sd, owner, dacl, _guard) = query_owner_and_dacl(file)?;
+    #[cfg(test)]
+    fire_existing_file_stage(ExistingFileStage::AfterSnapshot);
+    // SAFETY: `owner` and `usid` are valid SID pointers when non-null.
+    if owner.is_null() || unsafe { EqualSid(owner, usid) } == 0 {
+        return Ok(FileSecurityState::Invalid("owned by another principal"));
+    }
+    if dacl.is_null() {
+        return Ok(FileSecurityState::Invalid(
+            "null DACL grants untrusted access",
+        ));
+    }
+    let (mut ctrl, mut rev) = (0u16, 0u32);
+    // SAFETY: `sd` is a valid descriptor kept alive by `_guard`.
+    nz(unsafe { GetSecurityDescriptorControl(sd, &raw mut ctrl, &raw mut rev) } != 0)?;
+    let count = acl_ace_count(dacl, NOOP)?;
+    if (ctrl & 0x1000) != 0 {
+        let mut has_owner = false;
+        for idx in 0..count {
+            let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
+            // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+            if unsafe { EqualSid(sid, usid) } == 0 {
+                return Ok(FileSecurityState::Invalid("foreign ACE SID"));
+            }
+            let full = (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS || (mask & GENERIC_ALL) != 0;
+            has_owner |= full && (flags & 0x08) == 0;
+        }
+        return if has_owner {
+            Ok(FileSecurityState::Private)
+        } else {
+            Ok(FileSecurityState::Invalid("DACL missing full owner access"))
+        };
+    }
+    let mut owner_mask = 0u32;
+    for idx in 0..count {
+        let (flags, mask, sid) = read_allowed_ace(dacl, idx, NOOP)?;
+        // SAFETY: `sid` is validated within ACE bounds and `usid` is valid.
+        if unsafe { EqualSid(sid, usid) } != 0 {
+            if (flags & 0x08) == 0 {
+                owner_mask |= expand_file_access(mask);
+            }
+        } else if !is_system_or_admin_sid(sid) {
+            return Ok(FileSecurityState::Invalid(
+                "existing file grants access to an unexpected principal",
+            ));
+        }
+    }
+    if owner_mask != FILE_ALL_ACCESS {
+        return Ok(FileSecurityState::Invalid(
+            "existing file lacks full owner access",
+        ));
+    }
+    Ok(FileSecurityState::Upgradeable)
+}
+
+fn reopen_file_for_dacl_update(file: &File) -> io::Result<File> {
+    let acc = WRITE_DAC | win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    // SAFETY: `file` owns a valid handle (`0x0020_0000` = `FILE_FLAG_OPEN_REPARSE_POINT`).
+    let raw = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            acc,
+            win_fs::SHARE_NO_DELETE,
+            0x0020_0000,
+        )
+    };
+    if raw == ptr::without_provenance_mut(usize::MAX) || raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(raw) })
+}
+
 fn apply_protected_dacl(file: &File, sd: Raw) -> io::Result<()> {
     // SAFETY: `file` has `WRITE_DAC` and `sd` is a valid self-relative security descriptor.
     nz(
@@ -742,6 +896,154 @@ fn verify_private_handle_step(file: &File, expect_dir: bool, step: Step<'_>) -> 
         has_owner |= full && (flags & 0x08) == 0 && dir_ok;
     }
     chk(has_owner, "DACL missing full owner access")
+}
+
+fn verify_sealed_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
+    let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
+    let id = win_fs::file_identity(handle)?;
+    let t_ok = !id.is_reparse_point() && id.is_dir() == expect_dir;
+    chk(
+        t_ok && (expect_dir || id.links == 1),
+        "bad type or hard link",
+    )?;
+    let _ = id.stable_id()?;
+    let (_ub, usid) = current_user_sid()?;
+    let (sd, ow, dc, _guard) = query_owner_and_dacl(handle)?;
+    let (mut ctrl, mut rev) = (0u16, 0u32);
+    let (cp, rp) = (&raw mut ctrl, &raw mut rev);
+    // SAFETY: `ow`, `usid`, and `sd` are valid inside `_guard` (`SE_DACL_PROTECTED` = 0x1000).
+    let ok = !ow.is_null()
+        && !dc.is_null()
+        && unsafe { EqualSid(ow, usid) != 0 }
+        && unsafe { GetSecurityDescriptorControl(sd, cp, rp) != 0 }
+        && (ctrl & 0x1000) != 0;
+    chk(ok, "non-owner, unprotected, or null DACL")?;
+    let req = if expect_dir {
+        win_fs::DIR_READ_ACCESS
+    } else {
+        win_fs::FILE_GENERIC_READ
+    };
+    let mut has_owner_read = false;
+    for idx in 0..acl_ace_count(dc, NOOP)? {
+        let (flags, mask, sid) = read_allowed_ace(dc, idx, NOOP)?;
+        // SAFETY: `sid` and `usid` are valid SIDs.
+        chk(unsafe { EqualSid(sid, usid) != 0 }, "foreign ACE SID")?;
+        let eff = expand_file_access(mask);
+        chk(
+            (mask & !SEALED_ALLOWED_MASK) == 0 && (eff & !SEALED_ALLOWED_MASK) == 0,
+            "sealed DACL grants write or delete rights",
+        )?;
+        has_owner_read |= (flags & 0x08) == 0 && (eff & req) == req;
+    }
+    chk(has_owner_read, "sealed DACL missing owner read access")
+}
+
+/// Verifies `handle` is a non-reparse entry of the expected kind owned by the current user
+/// (and single-link when expecting a file).
+pub fn verify_seal_target_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
+    let id = win_fs::file_identity(handle)?;
+    if id.is_reparse_point() || id.is_dir() != expect_dir || (!expect_dir && id.links != 1) {
+        return Err(denied("bad type or hard link"));
+    }
+    let _ = id.stable_id()?;
+    let (_ub, usid) = current_user_sid()?;
+    let (_, owner, _, _guard) = query_owner_and_dacl(handle)?;
+    verify_strict_owner(owner, usid)
+}
+
+fn seal_private_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
+    verify_seal_target_handle(handle, expect_dir)?;
+    let sd = OwnerOnlySd::for_user_ace("A;;0x001600a9")?;
+    apply_protected_dacl(handle, sd.raw_descriptor())?;
+    verify_sealed_handle(handle, expect_dir)
+}
+
+fn unseal_private_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
+    verify_seal_target_handle(handle, expect_dir)?;
+    let ace = if expect_dir { "A;OICI;FA" } else { "A;;FA" };
+    let sd = OwnerOnlySd::for_user_ace(ace)?;
+    apply_protected_dacl(handle, sd.raw_descriptor())?;
+    verify_private_handle(handle, expect_dir)
+}
+
+/// Verifies `dir` is a non-reparse directory owned by the current user with a protected
+/// owner-only read/traverse DACL granting no write, child-creation, or delete rights.
+pub fn verify_sealed_dir_handle(dir: &File) -> io::Result<()> {
+    verify_sealed_handle(dir, true)
+}
+
+/// Applies a protected owner-only read/traverse DACL (`WRITE_DAC` retained for cleanup) to `dir`.
+pub fn seal_private_dir_handle(dir: &File) -> io::Result<()> {
+    seal_private_handle(dir, true)
+}
+
+/// Applies the protected owner-only full-control DACL (`O:{sid}D:P(A;OICI;FA;;;{sid})`) to `dir`.
+pub fn unseal_private_dir_handle(dir: &File) -> io::Result<()> {
+    unseal_private_handle(dir, true)
+}
+
+/// Verifies `file` is a single-link non-reparse file owned by the current user with a protected
+/// owner-only read/execute DACL granting no write or delete rights.
+pub fn verify_sealed_file_handle(file: &File) -> io::Result<()> {
+    verify_sealed_handle(file, false)
+}
+
+/// Applies a protected owner-only read/execute DACL (`WRITE_DAC` retained for cleanup) to `file`.
+pub fn seal_private_file_handle(file: &File) -> io::Result<()> {
+    seal_private_handle(file, false)
+}
+
+/// Applies the protected owner-only full-control DACL (`O:{sid}D:P(A;;FA;;;{sid})`) to `file`.
+pub fn unseal_private_file_handle(file: &File) -> io::Result<()> {
+    unseal_private_handle(file, false)
+}
+
+/// Creates a new private child directory relative to `parent`, failing if the entry already
+/// exists.
+pub fn create_private_child_dir_new(parent: &File, name: &OsStr) -> io::Result<File> {
+    let sd = OwnerOnlySd::for_user_ace("A;OICI;FA")?;
+    let acc = win_fs::DIR_READ_ACCESS;
+    // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
+    let dir = unsafe {
+        win_fs::open_child_no_follow_sd(
+            parent,
+            name,
+            acc | win_fs::DELETE,
+            0,
+            win_fs::ChildDisposition::CreateNew,
+            win_fs::ChildKind::Directory,
+            sd.raw_descriptor(),
+        )
+    }?;
+    if let Err(err) = verify_private_handle(&dir, true) {
+        return Err(win_fs::delete_handle_on_error(&dir, err));
+    }
+    Ok(dir)
+}
+
+/// Creates a new private child directory relative to `parent`, or verifies an existing child
+/// directory without modifying its DACL.
+pub fn create_or_verify_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    let acc = win_fs::DIR_READ_ACCESS;
+    let deadline = Instant::now() + SHARING_RETRY_BUDGET;
+    match create_private_child_dir_new(parent, name) {
+        Ok(dir) => Ok(dir),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_ALL,
+                    win_fs::ChildDisposition::OpenExisting,
+                    win_fs::ChildKind::Directory,
+                )
+            })?;
+            verify_private_handle(&existing, true)?;
+            Ok(existing)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn is_verbatim_or_device(path: &Path) -> bool {
@@ -852,10 +1154,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[derive(Clone, Copy)]
+enum ExistingDirPolicy {
+    RequirePrivate,
+    UpdateLeaf,
+    LeaveUnchanged,
+}
+
 fn create_private_child_dir(
     parent: &File,
     name: &OsStr,
-    allow_tighten: bool,
+    existing: ExistingDirPolicy,
     deadline: std::time::Instant,
 ) -> io::Result<File> {
     let (sd, acc, all) = (
@@ -868,7 +1177,7 @@ fn create_private_child_dir(
         win_fs::ChildDisposition::CreateNew,
         win_fs::ChildKind::Directory,
     );
-    // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
+    // SAFETY: `sd.raw_descriptor()` is a valid Win32 SD alive for the call.
     match unsafe {
         win_fs::open_child_no_follow_sd(
             parent,
@@ -897,7 +1206,7 @@ fn create_private_child_dir(
                 return Err(denied("directory id changed"));
             }
             drop(dir);
-            let share = if allow_tighten {
+            let share = if matches!(existing, ExistingDirPolicy::UpdateLeaf) {
                 all
             } else {
                 win_fs::SHARE_NO_DELETE
@@ -915,12 +1224,34 @@ fn create_private_child_dir(
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
-    if !allow_tighten {
-        let ro = retry_sharing_until(deadline, || {
-            win_fs::open_child_no_follow(parent, name, acc, win_fs::SHARE_NO_DELETE, oe, dir_kind)
-        })?;
-        verify_private_handle(&ro, true)?;
-        return Ok(ro);
+    match existing {
+        ExistingDirPolicy::LeaveUnchanged => {
+            return retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_NO_DELETE,
+                    oe,
+                    dir_kind,
+                )
+            });
+        }
+        ExistingDirPolicy::RequirePrivate => {
+            let ro = retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_NO_DELETE,
+                    oe,
+                    dir_kind,
+                )
+            })?;
+            verify_private_handle(&ro, true)?;
+            return Ok(ro);
+        }
+        ExistingDirPolicy::UpdateLeaf => {}
     }
     let ro = retry_sharing_until(deadline, || {
         win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind)
@@ -985,10 +1316,268 @@ pub fn ensure_private_dir_until(dir: &Path, deadline: std::time::Instant) -> io:
     };
     for comp in intermediates {
         let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-        pinned.push(create_private_child_dir(parent, comp, false, deadline)?);
+        pinned.push(create_private_child_dir(
+            parent,
+            comp,
+            ExistingDirPolicy::RequirePrivate,
+            deadline,
+        )?);
     }
     let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-    let _leaf = create_private_child_dir(parent, leaf, true, deadline)?;
+    let _leaf = create_private_child_dir(parent, leaf, ExistingDirPolicy::UpdateLeaf, deadline)?;
+    drop(pinned);
+    Ok(())
+}
+
+/// Creates missing directory components under `dir` with an owner-only protected DACL
+/// (`O:{sid}D:P(A;OICI;FA;;;{sid})`) without modifying any existing or concurrently created
+/// directory's DACL.
+pub fn create_missing_private_dirs(dir: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+    let abs = resolve_walk_path(dir)?;
+    let (mut pinned, tail) = retry_sharing_until(deadline, || {
+        win_fs::walk_existing_prefix_pinned_no_follow_no_retry(&abs)
+    })?;
+    for comp in &tail {
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+        pinned.push(create_private_child_dir(
+            parent,
+            comp,
+            ExistingDirPolicy::LeaveUnchanged,
+            deadline,
+        )?);
+    }
+    drop(pinned);
+    Ok(())
+}
+
+struct DaclRollback<'a>(&'a File, Raw, bool);
+
+impl DaclRollback<'_> {
+    fn commit(mut self) {
+        self.2 = false;
+    }
+
+    fn rollback_with(mut self, err: io::Error) -> io::Error {
+        self.2 = false;
+        let _ = apply_protected_dacl(self.0, self.1);
+        err
+    }
+}
+
+impl Drop for DaclRollback<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            let _ = apply_protected_dacl(self.0, self.1);
+        }
+    }
+}
+
+fn create_private_empty_child_dir(
+    parent: &File,
+    name: &OsStr,
+    deadline: std::time::Instant,
+) -> io::Result<File> {
+    let (sd, acc, all) = (
+        OwnerOnlySd::for_user_ace("A;OICI;FA")?,
+        win_fs::DIR_READ_ACCESS,
+        win_fs::SHARE_ALL,
+    );
+    let (oe, cr, dir_kind) = (
+        win_fs::ChildDisposition::OpenExisting,
+        win_fs::ChildDisposition::CreateNew,
+        win_fs::ChildKind::Directory,
+    );
+    // SAFETY: `sd.raw_descriptor()` is a valid Win32 descriptor alive for the call.
+    match unsafe {
+        win_fs::open_child_no_follow_sd(
+            parent,
+            name,
+            acc | win_fs::DELETE,
+            0,
+            cr,
+            dir_kind,
+            sd.raw_descriptor(),
+        )
+    } {
+        Ok(dir) => {
+            let initial = match win_fs::file_identity(&dir)
+                .and_then(|id| id.stable_id())
+                .and_then(|id| verify_private_handle(&dir, true).map(|()| id))
+            {
+                Ok(id) => id,
+                Err(err) => return Err(win_fs::delete_handle_on_error(&dir, err)),
+            };
+            let meta = win_fs::reopen_dir_handle_no_follow(
+                &dir,
+                win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                all,
+            )?;
+            if win_fs::file_identity(&meta)?.stable_id()? != initial {
+                return Err(denied("directory id changed"));
+            }
+            drop(dir);
+            let ro = retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind)
+            })?;
+            if win_fs::file_identity(&ro)?.stable_id()? != initial {
+                return Err(denied("directory changed after creation"));
+            }
+            verify_private_handle(&ro, true)?;
+            drop(meta);
+            return Ok(ro);
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let ro = retry_sharing_until(deadline, || {
+        win_fs::open_child_no_follow(parent, name, acc, all, oe, dir_kind)
+    })?;
+    let initial = win_fs::file_identity(&ro)?.stable_id()?;
+    if !win_fs::dir_is_empty(&ro)? {
+        return Err(io::Error::new(
+            io::ErrorKind::DirectoryNotEmpty,
+            "directory is not empty",
+        ));
+    }
+    if verify_private_handle(&ro, true).is_ok() {
+        return Ok(ro);
+    }
+    let (_ub, usid) = current_user_sid()?;
+    let (_, ro_owner, ro_dacl, g1) = query_owner_and_dacl(&ro)?;
+    verify_strict_owner(ro_owner, usid)?;
+    verify_safe_to_narrow_empty(ro_dacl, usid)?;
+    drop((g1, ro));
+
+    let rw = retry_sharing_until(deadline, || {
+        win_fs::open_child_no_follow(parent, name, WRITE_DAC | acc, 0, oe, dir_kind)
+    })?;
+    if win_fs::file_identity(&rw)?.stable_id()? != initial {
+        return Err(denied("directory changed before ACL update"));
+    }
+    let (rw_sd, rw_owner, rw_dacl, g2) = query_owner_and_dacl(&rw)?;
+    verify_strict_owner(rw_owner, usid)?;
+    verify_safe_to_narrow_empty(rw_dacl, usid)?;
+    if !win_fs::dir_is_empty(&rw)? {
+        return Err(io::Error::new(
+            io::ErrorKind::DirectoryNotEmpty,
+            "directory is not empty",
+        ));
+    }
+    apply_protected_dacl(&rw, sd.raw_descriptor())?;
+    let guard = DaclRollback(&rw, rw_sd, true);
+    let post = (|| -> io::Result<File> {
+        if !win_fs::dir_is_empty(&rw)? {
+            return Err(denied("directory became non-empty during ACL update"));
+        }
+        verify_private_handle(&rw, true)?;
+        if win_fs::file_identity(&rw)?.stable_id()? != initial {
+            return Err(denied("directory changed during ACL update"));
+        }
+        let final_ro = win_fs::reopen_dir_handle_no_follow(
+            &rw,
+            win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+            all,
+        )?;
+        verify_private_handle(&final_ro, true)?;
+        if win_fs::file_identity(&final_ro)?.stable_id()? != initial {
+            return Err(denied("directory id changed"));
+        }
+        Ok(final_ro)
+    })();
+    let final_ro = match post {
+        Ok(final_ro) => final_ro,
+        Err(err) => return Err(guard.rollback_with(err)),
+    };
+    guard.commit();
+    drop((g2, rw));
+    let listed = retry_sharing_until(deadline, || {
+        win_fs::reopen_dir_handle_no_follow(&final_ro, acc, all)
+    })?;
+    verify_private_handle(&listed, true)?;
+    if win_fs::file_identity(&listed)?.stable_id()? != initial {
+        return Err(denied("directory id changed"));
+    }
+    Ok(listed)
+}
+
+fn ensure_local_drive_path(abs: &Path) -> io::Result<()> {
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or NUL path",
+        ));
+    }
+    let is_sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
+    let rest = if raw.len() >= 4
+        && raw[0] == u16::from(b'\\')
+        && raw[1] == u16::from(b'\\')
+        && raw[2] == u16::from(b'?')
+        && raw[3] == u16::from(b'\\')
+    {
+        &raw[4..]
+    } else {
+        &raw[..]
+    };
+    if rest.len() >= 3
+        && let Ok(drive) = u8::try_from(rest[0])
+        && drive.is_ascii_alphabetic()
+        && rest[1] == u16::from(b':')
+        && is_sep(rest[2])
+    {
+        return win_fs::ensure_local_drive_letter(drive);
+    }
+    Err(denied("non-local path"))
+}
+
+/// Verifies `dir` resolves to an existing non-reparse directory on a local disk volume.
+pub fn ensure_local_existing_dir(dir: &Path) -> io::Result<()> {
+    let abs = resolve_walk_path(dir)?;
+    ensure_local_drive_path(&abs)?;
+    let pinned = win_fs::open_dir_walk_pinned_no_follow(&abs)?;
+    win_fs::ensure_handle_on_local_disk(pinned.dir())?;
+    Ok(())
+}
+
+/// Ensures `dir` is a new or empty non-reparse owner-only directory (`O:{sid}D:P(A;OICI;FA;;;{sid})`)
+/// on a local disk volume.
+///
+/// Rejects non-local drives and UNC paths before opening handles, walks existing ancestors
+/// without following reparse points, creates missing components with a protected owner-only DACL,
+/// and narrows an existing empty user-owned leaf directory that grants no deny ACEs and no
+/// foreign write or permission rights.
+pub fn ensure_private_empty_dir(dir: &Path) -> io::Result<()> {
+    ensure_private_empty_dir_until(dir, std::time::Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+/// Like [`ensure_private_empty_dir`], sharing `deadline` across internal sharing retries.
+pub fn ensure_private_empty_dir_until(dir: &Path, deadline: std::time::Instant) -> io::Result<()> {
+    let abs = resolve_walk_path(dir)?;
+    ensure_local_drive_path(&abs)?;
+    let (mut pinned, tail) = retry_sharing_until(deadline, || {
+        win_fs::walk_existing_prefix_pinned_no_follow_no_retry(&abs)
+    })?;
+    for ancestor in &pinned {
+        win_fs::ensure_handle_on_local_disk(ancestor)?;
+    }
+    let Some((leaf, intermediates)) = tail.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no leaf",
+        ));
+    };
+    for comp in intermediates {
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+        let created =
+            create_private_child_dir(parent, comp, ExistingDirPolicy::RequirePrivate, deadline)?;
+        win_fs::ensure_handle_on_local_disk(&created)?;
+        pinned.push(created);
+    }
+    let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+    let leaf_h = create_private_empty_child_dir(parent, leaf, deadline)?;
+    win_fs::ensure_handle_on_local_disk(&leaf_h)?;
     drop(pinned);
     Ok(())
 }
@@ -1028,19 +1617,19 @@ fn open_private_existing_checked(
     Ok(file)
 }
 
-/// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
-pub fn create_private_file_new(path: &Path) -> io::Result<File> {
-    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
-    let abs = resolve_walk_path(path)?;
-    let (parent, leaf) =
-        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
-    verify_trusted_parent_dir(parent.dir())?;
+/// Atomically creates a new file inside `parent` with an owner-only protected DACL
+/// (`O:{sid}D:P(A;;FA;;;{sid})`) after verifying `parent` is a trusted private directory.
+///
+/// # Errors
+/// Fails if `parent` is untrusted, `leaf` is invalid or already exists, or OS creation fails.
+pub fn create_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    verify_trusted_parent_dir(parent)?;
     let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
     let file = unsafe {
         win_fs::open_child_no_follow_sd(
-            parent.dir(),
-            &leaf,
+            parent,
+            leaf,
             PRIVATE_CREATE_ACCESS | win_fs::DELETE,
             0,
             win_fs::ChildDisposition::CreateNew,
@@ -1051,8 +1640,103 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     if let Err(err) = verify_private_handle(&file, false) {
         return Err(win_fs::delete_handle_on_error(&file, err));
     }
+    Ok(file)
+}
+
+/// Atomically creates a new file with an owner-only protected DACL (`O:{sid}D:P(A;;FA;;;{sid})`).
+pub fn create_private_file_new(path: &Path) -> io::Result<File> {
+    let deadline = std::time::Instant::now() + SHARING_RETRY_BUDGET;
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    let file = create_private_file_new_in(parent.dir(), &leaf)?;
     drop(parent);
     Ok(file)
+}
+
+/// Verifies an existing single-link regular file at `path` inside a trusted parent directory,
+/// applying a protected owner-only DACL (`O:{sid}D:P(A;;FA;;;{sid})`) directly on the open
+/// handle when the file currently carries an inherited DACL from the current user, `SYSTEM`,
+/// or `BUILTIN\Administrators`.
+///
+/// Returns `Ok(None)` when `path` does not exist. Leaves the parent directory DACL unchanged.
+pub fn ensure_private_existing_file(path: &Path) -> io::Result<Option<win_fs::StableFileId>> {
+    ensure_private_existing_file_until(path, Instant::now() + SHARING_RETRY_BUDGET)
+}
+
+/// Like [`ensure_private_existing_file`], sharing `deadline` across internal sharing retries.
+pub fn ensure_private_existing_file_until(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<Option<win_fs::StableFileId>> {
+    let abs = resolve_walk_path(path)?;
+    let (parent, leaf) =
+        retry_sharing_until(deadline, || win_fs::open_parent_and_leaf_no_follow(&abs))?;
+    verify_trusted_parent_dir(parent.dir())?;
+    let probe_acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    let ro = match retry_sharing_until(deadline, || {
+        win_fs::open_child_no_follow(
+            parent.dir(),
+            &leaf,
+            probe_acc,
+            win_fs::SHARE_ALL,
+            win_fs::ChildDisposition::OpenExisting,
+            win_fs::ChildKind::Any,
+        )
+    }) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_dir_as_denied(err)),
+    };
+    let id = win_fs::file_identity(&ro)?;
+    if id.is_reparse_point() || id.is_dir() || id.links != 1 {
+        return Err(denied("bad type or hard link"));
+    }
+    let initial = id.stable_id()?;
+    let (_ub, usid) = current_user_sid()?;
+    #[cfg(test)]
+    fire_existing_file_stage(ExistingFileStage::BeforeInitialClassify);
+    match classify_existing_file_dacl(&ro, usid)? {
+        FileSecurityState::Private => {
+            drop((ro, parent));
+            return Ok(Some(initial));
+        }
+        FileSecurityState::Upgradeable => {}
+        FileSecurityState::Invalid(msg) => return Err(denied(msg)),
+    }
+
+    let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
+    let dac_h = retry_sharing_until(deadline, || reopen_file_for_dacl_update(&ro))?;
+    let dac_id = win_fs::file_identity(&dac_h)?;
+    if dac_id.is_reparse_point()
+        || dac_id.is_dir()
+        || dac_id.links != 1
+        || dac_id.stable_id()? != initial
+    {
+        return Err(denied("file identity changed before ACL update"));
+    }
+    #[cfg(test)]
+    fire_existing_file_stage(ExistingFileStage::BeforeReopenClassify);
+    match classify_existing_file_dacl(&dac_h, usid)? {
+        FileSecurityState::Private => {}
+        FileSecurityState::Upgradeable => {
+            #[cfg(test)]
+            fire_existing_file_stage(ExistingFileStage::BeforeApplyDacl);
+            apply_protected_dacl(&dac_h, sd.raw_descriptor())?;
+            verify_private_handle(&dac_h, false)?;
+        }
+        FileSecurityState::Invalid(msg) => return Err(denied(msg)),
+    }
+    let after = win_fs::file_identity(&dac_h)?;
+    if after.is_reparse_point()
+        || after.is_dir()
+        || after.links != 1
+        || after.stable_id()? != initial
+    {
+        return Err(denied("file identity changed after ACL update"));
+    }
+    drop((dac_h, ro, parent));
+    Ok(Some(initial))
 }
 
 /// Opens (or creates when `create` is true) a non-reparse owner-only file without delete sharing.
@@ -2003,5 +2687,402 @@ mod tests {
         assert!(read_lock_holder_bytes(&rd).unwrap().is_none());
         unlock_range(&lk, LOCK_MARKER_OFFSET, LOCK_MARKER_LEN).unwrap();
         unlock_range(&lk, INSTANCE_MARKER_OFFSET, INSTANCE_MARKER_LEN).unwrap();
+    }
+
+    #[test]
+    fn create_private_file_new_in_uses_pinned_parent_and_rejects_existing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pinned");
+        ensure_private_dir(&dir).unwrap();
+        let target = dir.join("entry.dat");
+        let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&target).unwrap();
+        let file = create_private_file_new_in(parent.dir(), &leaf).unwrap();
+        verify_private_handle(&file, false).unwrap();
+        let dup = create_private_file_new_in(parent.dir(), &leaf).unwrap_err();
+        assert_eq!(dup.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    fn create_file_with_sddl(path: &Path, sddl: &str) {
+        let abs = resolve_walk_path(path).unwrap();
+        let (parent, leaf) = win_fs::open_parent_and_leaf_no_follow(&abs).unwrap();
+        let sd = OwnerOnlySd::from_sddl(sddl).unwrap();
+        // SAFETY: `sd.raw_descriptor()` is a valid descriptor alive for the call.
+        drop(
+            unsafe {
+                win_fs::open_child_no_follow_sd(
+                    parent.dir(),
+                    &leaf,
+                    PRIVATE_CREATE_ACCESS | win_fs::DELETE,
+                    win_fs::SHARE_ALL,
+                    win_fs::ChildDisposition::CreateNew,
+                    win_fs::ChildKind::File,
+                    sd.raw_descriptor(),
+                )
+            }
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn ensure_private_existing_file_updates_inherited_and_rejects_foreign_acls() {
+        let sid = current_user_sid_string().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir(&store_dir).unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&store_dir.join("absent.lock")).unwrap(),
+            None
+        );
+
+        let inherited = store_dir.join("inherited.lock");
+        std::fs::write(&inherited, b"keep").unwrap();
+        let before_id = win_fs::file_identity(
+            &win_fs::open_file_walk_no_follow(
+                &inherited,
+                win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                win_fs::SHARE_ALL,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .stable_id()
+        .unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&inherited).unwrap(),
+            Some(before_id)
+        );
+        let opened = open_private_file(&inherited, false).unwrap();
+        verify_private_handle(&opened, false).unwrap();
+        assert_eq!(
+            win_fs::file_identity(&opened).unwrap().stable_id().unwrap(),
+            before_id
+        );
+        drop(opened);
+        assert_eq!(std::fs::read(&inherited).unwrap(), b"keep");
+        // Parent directory keeps its inherited DACL.
+        assert!(
+            verify_private_handle(&win_fs::open_dir_walk_no_follow(&store_dir).unwrap(), true)
+                .is_err()
+        );
+        // Repeated call on already-private file is idempotent.
+        assert_eq!(
+            ensure_private_existing_file(&inherited).unwrap(),
+            Some(before_id)
+        );
+
+        // Multi-link inherited file is refused and keeps its original ACL.
+        let linked = store_dir.join("linked.lock");
+        let alias = store_dir.join("linked.alias");
+        std::fs::write(&linked, b"hl").unwrap();
+        std::fs::hard_link(&linked, &alias).unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&linked).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        std::fs::remove_file(&alias).unwrap();
+
+        // Files with foreign ACEs, deny ACEs, null DACL, or non-owner protected DACL are refused.
+        for (name, sddl) in [
+            ("wd", format!("O:{sid}D:(A;;FA;;;{sid})(A;;FR;;;WD)")),
+            ("bu", format!("O:{sid}D:(A;;FA;;;{sid})(A;;FW;;;BU)")),
+            ("deny", format!("O:{sid}D:(D;;FR;;;WD)(A;;FA;;;{sid})")),
+            ("null", format!("O:{sid}D:NO_ACCESS_CONTROL")),
+            ("prot_ba", format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;BA)")),
+        ] {
+            let p = store_dir.join(format!("{name}.lock"));
+            create_file_with_sddl(&p, &sddl);
+            assert_eq!(
+                ensure_private_existing_file(&p).unwrap_err().kind(),
+                K::PermissionDenied,
+                "{name}"
+            );
+        }
+
+        // Inherited file inside an untrusted writable parent directory is refused.
+        let untrusted_dir = dir.path().join("untrusted");
+        drop(create_dir_with_sddl(
+            &untrusted_dir,
+            &format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FW;;;WD)"),
+        ));
+        let in_untrusted = untrusted_dir.join("lock");
+        std::fs::write(&in_untrusted, b"x").unwrap();
+        assert_eq!(
+            ensure_private_existing_file(&in_untrusted)
+                .unwrap_err()
+                .kind(),
+            K::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn ensure_private_existing_file_handles_concurrent_acl_upgrade_interleavings() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct StageHookGuard;
+        impl Drop for StageHookGuard {
+            fn drop(&mut self) {
+                ON_EXISTING_FILE_STAGE.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
+        fn run_with_stage_hook(
+            path: &Path,
+            cb: impl FnMut(ExistingFileStage) + 'static,
+        ) -> io::Result<Option<win_fs::StableFileId>> {
+            let _guard = StageHookGuard;
+            ON_EXISTING_FILE_STAGE.with(|slot| *slot.borrow_mut() = Some(Box::new(cb)));
+            ensure_private_existing_file(path)
+        }
+
+        fn make_inherited(dir: &Path, name: &str) -> (std::path::PathBuf, win_fs::StableFileId) {
+            let path = dir.join(name);
+            std::fs::write(&path, b"lock").unwrap();
+            let id = win_fs::file_identity(
+                &win_fs::open_file_walk_no_follow(
+                    &path,
+                    win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                    win_fs::SHARE_ALL,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .stable_id()
+            .unwrap();
+            (path, id)
+        }
+
+        let sid = current_user_sid_string().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("concurrent");
+        std::fs::create_dir(&store_dir).unwrap();
+
+        // Another opener upgrades the file before the initial snapshot runs.
+        let (before_init, before_init_id) = make_inherited(&store_dir, "before-init.lock");
+        let (snaps, reopened, applied) = (
+            Rc::new(Cell::new(0usize)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        );
+        let (p1, s1, r1, a1) = (
+            before_init.clone(),
+            Rc::clone(&snaps),
+            Rc::clone(&reopened),
+            Rc::clone(&applied),
+        );
+        let res = run_with_stage_hook(&before_init, move |stage| match stage {
+            ExistingFileStage::BeforeInitialClassify => {
+                assert_eq!(
+                    ensure_private_existing_file(&p1).unwrap(),
+                    Some(before_init_id)
+                );
+            }
+            ExistingFileStage::AfterSnapshot => s1.set(s1.get() + 1),
+            ExistingFileStage::BeforeReopenClassify => r1.set(true),
+            ExistingFileStage::BeforeApplyDacl => a1.set(true),
+        })
+        .unwrap();
+        assert_eq!(res, Some(before_init_id));
+        assert_eq!(snaps.get(), 1);
+        assert!(!reopened.get());
+        assert!(!applied.get());
+        verify_private_handle(&open_private_file(&before_init, false).unwrap(), false).unwrap();
+
+        // Another opener upgrades the file right after the initial snapshot is read.
+        let (after_init, after_init_id) = make_inherited(&store_dir, "after-init.lock");
+        let (snaps, reopened, applied) = (
+            Rc::new(Cell::new(0usize)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        );
+        let (p2, s2, r2, a2) = (
+            after_init.clone(),
+            Rc::clone(&snaps),
+            Rc::clone(&reopened),
+            Rc::clone(&applied),
+        );
+        let res = run_with_stage_hook(&after_init, move |stage| match stage {
+            ExistingFileStage::AfterSnapshot => {
+                let n = s2.get() + 1;
+                s2.set(n);
+                if n == 1 {
+                    assert_eq!(
+                        ensure_private_existing_file(&p2).unwrap(),
+                        Some(after_init_id)
+                    );
+                }
+            }
+            ExistingFileStage::BeforeReopenClassify => r2.set(true),
+            ExistingFileStage::BeforeApplyDacl => a2.set(true),
+            ExistingFileStage::BeforeInitialClassify => {}
+        })
+        .unwrap();
+        assert_eq!(res, Some(after_init_id));
+        assert_eq!(snaps.get(), 2);
+        assert!(reopened.get());
+        assert!(!applied.get());
+        verify_private_handle(&open_private_file(&after_init, false).unwrap(), false).unwrap();
+
+        // Another opener upgrades the file between initial classification and WRITE_DAC inspection.
+        let (before_reopen, before_reopen_id) = make_inherited(&store_dir, "before-reopen.lock");
+        let (snaps, reopened, applied) = (
+            Rc::new(Cell::new(0usize)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        );
+        let (p3, s3, r3, a3) = (
+            before_reopen.clone(),
+            Rc::clone(&snaps),
+            Rc::clone(&reopened),
+            Rc::clone(&applied),
+        );
+        let res = run_with_stage_hook(&before_reopen, move |stage| match stage {
+            ExistingFileStage::BeforeReopenClassify => {
+                r3.set(true);
+                assert_eq!(
+                    ensure_private_existing_file(&p3).unwrap(),
+                    Some(before_reopen_id)
+                );
+            }
+            ExistingFileStage::AfterSnapshot => s3.set(s3.get() + 1),
+            ExistingFileStage::BeforeApplyDacl => a3.set(true),
+            ExistingFileStage::BeforeInitialClassify => {}
+        })
+        .unwrap();
+        assert_eq!(res, Some(before_reopen_id));
+        assert_eq!(snaps.get(), 2);
+        assert!(reopened.get());
+        assert!(!applied.get());
+        verify_private_handle(&open_private_file(&before_reopen, false).unwrap(), false).unwrap();
+
+        // Another opener upgrades the file right after the WRITE_DAC snapshot is read.
+        let (after_reopen, after_reopen_id) = make_inherited(&store_dir, "after-reopen.lock");
+        let (snaps, applied) = (Rc::new(Cell::new(0usize)), Rc::new(Cell::new(false)));
+        let (p4, s4, a4) = (after_reopen.clone(), Rc::clone(&snaps), Rc::clone(&applied));
+        let res = run_with_stage_hook(&after_reopen, move |stage| match stage {
+            ExistingFileStage::AfterSnapshot => {
+                let n = s4.get() + 1;
+                s4.set(n);
+                if n == 2 {
+                    assert_eq!(
+                        ensure_private_existing_file(&p4).unwrap(),
+                        Some(after_reopen_id)
+                    );
+                }
+            }
+            ExistingFileStage::BeforeApplyDacl => a4.set(true),
+            ExistingFileStage::BeforeInitialClassify | ExistingFileStage::BeforeReopenClassify => {}
+        })
+        .unwrap();
+        assert_eq!(res, Some(after_reopen_id));
+        assert_eq!(snaps.get(), 2);
+        assert!(applied.get());
+        verify_private_handle(&open_private_file(&after_reopen, false).unwrap(), false).unwrap();
+
+        // A foreign protected DACL installed before WRITE_DAC inspection is refused unchanged.
+        let (foreign_reopen, _) = make_inherited(&store_dir, "foreign-reopen.lock");
+        let foreign_sddl = format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;BA)");
+        let applied = Rc::new(Cell::new(false));
+        let (p5, a5, sddl5) = (
+            foreign_reopen.clone(),
+            Rc::clone(&applied),
+            foreign_sddl.clone(),
+        );
+        let err = run_with_stage_hook(&foreign_reopen, move |stage| match stage {
+            ExistingFileStage::BeforeReopenClassify => {
+                let h = win_fs::open_file_walk_no_follow(
+                    &p5,
+                    WRITE_DAC | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+                    win_fs::SHARE_ALL,
+                )
+                .unwrap();
+                let sd = OwnerOnlySd::from_sddl(&sddl5).unwrap();
+                apply_protected_dacl(&h, sd.raw_descriptor()).unwrap();
+            }
+            ExistingFileStage::BeforeApplyDacl => a5.set(true),
+            ExistingFileStage::BeforeInitialClassify | ExistingFileStage::AfterSnapshot => {}
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), K::PermissionDenied);
+        assert!(!applied.get());
+        let check_h = win_fs::open_file_walk_no_follow(
+            &foreign_reopen,
+            win_fs::READ_CONTROL | win_fs::SYNCHRONIZE,
+            win_fs::SHARE_ALL,
+        )
+        .unwrap();
+        assert_eq!(handle_sddl(&check_h), foreign_sddl);
+    }
+
+    #[test]
+    fn ensure_private_empty_dir_narrows_inherited_foreign_read_and_rejects_unsafe_cases() {
+        let sid = current_user_sid_string().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let base = base_dir.path();
+
+        // Parent with foreign read; empty child inherits foreign read ACE.
+        let parent = base.join("shared_parent");
+        drop(create_dir_with_sddl(
+            &parent,
+            &format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FR;;;WD)"),
+        ));
+        let inherited = parent.join("bench_home");
+        std::fs::create_dir(&inherited).unwrap();
+        ensure_private_empty_dir(&inherited).unwrap();
+        let secured = win_fs::open_dir_walk_no_follow(&inherited).unwrap();
+        verify_private_handle(&secured, true).unwrap();
+        drop(secured);
+
+        // Non-empty directory with foreign read is rejected without mutating DACL.
+        let nonempty = parent.join("nonempty");
+        std::fs::create_dir(&nonempty).unwrap();
+        std::fs::write(nonempty.join("existing.txt"), b"keep").unwrap();
+        let before_nonempty = handle_sddl(&win_fs::open_dir_walk_no_follow(&nonempty).unwrap());
+        assert_eq!(
+            ensure_private_empty_dir(&nonempty).unwrap_err().kind(),
+            K::DirectoryNotEmpty
+        );
+        assert_eq!(
+            handle_sddl(&win_fs::open_dir_walk_no_follow(&nonempty).unwrap()),
+            before_nonempty
+        );
+
+        // Empty directory with foreign write or restricted owner is rejected without mutating DACL.
+        for (nm, sddl) in [
+            (
+                "foreign_write",
+                format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FW;;;WD)"),
+            ),
+            ("ro_owner", format!("O:{sid}D:P(A;OICI;FR;;;{sid})")),
+        ] {
+            let dir = base.join(nm);
+            let h = create_dir_with_sddl(&dir, &sddl);
+            let before = handle_sddl(&h);
+            assert_eq!(
+                ensure_private_empty_dir(&dir).unwrap_err().kind(),
+                K::PermissionDenied,
+                "case {nm} should be refused"
+            );
+            assert_eq!(handle_sddl(&h), before, "case {nm} DACL changed");
+            win_fs::delete_handle(&h).unwrap();
+        }
+
+        // Non-local UNC paths are refused before opening handles or creating directories.
+        for unc in [
+            Path::new(r"\\127.0.0.1\nonexistent_fleet_share\bench"),
+            Path::new(r"\\?\UNC\127.0.0.1\nonexistent_fleet_share\bench"),
+        ] {
+            assert_eq!(
+                ensure_private_empty_dir(unc).unwrap_err().kind(),
+                K::PermissionDenied,
+                "case {unc:?} should be refused as non-local"
+            );
+            assert_eq!(
+                ensure_local_existing_dir(unc).unwrap_err().kind(),
+                K::PermissionDenied,
+                "case {unc:?} should be refused as non-local temp parent"
+            );
+        }
+        ensure_local_existing_dir(base).unwrap();
     }
 }

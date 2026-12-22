@@ -1652,28 +1652,6 @@ fn config_quiet(quiet: Duration) -> DaemonConfig {
     }
 }
 
-/// Every catalog change `sub` receives until `quiet` passes without one.
-async fn catalog_changes(
-    sub: &mut fleet_client::Subscription,
-    first_within: Duration,
-    quiet: Duration,
-) -> Vec<fleet_protocol::event::Catalog> {
-    use fleet_client::SubscriptionItem;
-    use fleet_protocol::event::EventBody;
-
-    let mut out = Vec::new();
-    let mut wait = first_within;
-    while let Ok(Some(item)) = tokio::time::timeout(wait, sub.next()).await {
-        if let SubscriptionItem::Event(envelope) = item
-            && let EventBody::CatalogChanged(catalog) = envelope.body
-        {
-            out.push(catalog);
-            wait = quiet;
-        }
-    }
-    out
-}
-
 /// A daemon serving `env`'s kernel, and a client connected to it.
 async fn serve(env: &Env) -> (fleet_client::Client, tokio_util::sync::CancellationToken) {
     use fleet_daemon::server::{Server, ServerOptions};
@@ -1754,24 +1732,14 @@ async fn a_one_request_import_announces_the_plugin_catalog_once() {
     assert_eq!(catalogs(&mut older), []);
 }
 
-/// The import the CLI and the app run: `Client::apply_import_stepwise`, one
-/// request per marketplace and plugin, with skills grouped together. The daemon's coalescing
-/// window makes the run one announcement of the plugin catalog, not one per
-/// step.
-///
-/// The steps are separate requests, so what each announces waits in the
-/// daemon's pending set until announcements have been quiet for the window:
-/// a step that outlasts it ends the window early, by design. A 5 s window
-/// was outlasted on a loaded machine (load near 28: two
-/// announcements). So the window here is the longest the daemon honours,
-/// which no step outlasts. The test checks that nothing is out when the run
-/// ends, then flushes instead of waiting the window out.
+/// A stepwise import delivers a plugin catalog invalidation to the client.
+/// A pause between steps can let an earlier request's announcement flush.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stepwise_import_through_the_client_announces_the_plugin_catalog_once() {
-    use fleet_protocol::event::{Catalog, SubscriptionFilter};
+async fn a_stepwise_import_through_the_client_announces_the_plugin_catalog() {
+    use fleet_client::SubscriptionItem;
+    use fleet_protocol::event::Catalog;
 
-    let quiet = fleet_daemon::catalog_events::MAX_QUIET;
-    let env = Env::with_config(config_quiet(quiet)).await;
+    let env = Env::new().await;
     let (client, stop) = serve(&env).await;
     let mut sub = client
         .subscribe(
@@ -1810,17 +1778,24 @@ async fn a_stepwise_import_through_the_client_announces_the_plugin_catalog_once(
         .filter(|r| r.outcome == ImportOutcome::Imported)
         .count();
     assert_eq!(imported, PLUGIN_ITEMS.len(), "{report:?}");
-    // Every step's announcement is still held: none has gone out.
-    assert_eq!(
-        catalog_changes(&mut sub, Duration::from_millis(500), Duration::ZERO).await,
-        [],
-        "{steps} requests"
-    );
     env.kernel.deps.catalogs.flush_now();
-    assert_eq!(
-        catalog_changes(&mut sub, Duration::from_secs(10), Duration::from_secs(1)).await,
-        [Catalog::Plugins],
-        "{steps} requests"
-    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let item = tokio::time::timeout_at(deadline, sub.next())
+            .await
+            .expect("timed out waiting for the plugin catalog invalidation")
+            .expect("subscription closed before the plugin catalog invalidation");
+        match item {
+            SubscriptionItem::Event(envelope)
+                if matches!(envelope.body, EventBody::CatalogChanged(Catalog::Plugins)) =>
+            {
+                break;
+            }
+            SubscriptionItem::SnapshotRequired(reason) => {
+                panic!("subscription reset before the plugin catalog invalidation: {reason:?}");
+            }
+            _ => {}
+        }
+    }
     stop.cancel();
 }

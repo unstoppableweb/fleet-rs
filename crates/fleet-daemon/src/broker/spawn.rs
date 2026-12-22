@@ -1537,6 +1537,8 @@ impl Inner {
             endpoint: plan.endpoint,
             title: Some(plan.title.clone()),
             no_endpoint: plan.no_endpoint,
+            // Resolve the project's extension approvals in create_inner after
+            // admission, never from the queued plan or the parent's selection.
             plugins: None,
             disabled_skills: Vec::new(),
             // The delegate's task: its requester's words (a handoff replays
@@ -2240,5 +2242,25 @@ mod tests {
             launch_error(&ServiceError::internal("boom")).code,
             "launch_failed"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prompt_under_temp_resolves_and_admits_regular_file() {
+        let home = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let prompt = temp_dir.path().join("prompt.txt");
+        std::fs::write(&prompt, "delegate task").unwrap();
+        let loc = fleet_core::attachment::paths::SourceLocation::resolve(&prompt).unwrap();
+        assert!(prompt_under_temp(&prompt, loc.path()));
+        let mut file = loc
+            .admit_reference(home.path(), None)
+            .unwrap()
+            .expect("existing prompt file")
+            .open_regular()
+            .unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "delegate task");
     }
 }

@@ -144,6 +144,11 @@ impl Render for StatusBar {
                 bar = bar.child(stat(&theme, "events/s", format::int(rate)));
             }
         }
+        let theme_tip = if cfg!(target_os = "macos") {
+            "Toggle theme (\u{2318}\u{21e7}T)"
+        } else {
+            "Toggle theme (Ctrl+Shift+T)"
+        };
         bar.child(
             Button::icon_only(
                 "toggle-theme",
@@ -154,6 +159,8 @@ impl Render for StatusBar {
                 },
             )
             .variant(ButtonVariant::GhostQuiet)
+            .tooltip(Some(theme_tip))
+            .aria_label(theme_tip)
             .on_click(|_: &ClickEvent, _: &mut Window, cx| Theme::toggle(cx)),
         )
     }

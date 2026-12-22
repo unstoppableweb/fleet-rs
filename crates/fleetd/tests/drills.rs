@@ -612,6 +612,12 @@ async fn sigkill_mid_turn_then_restart_recovers_everything() {
         (!status.outside_callers_limited && status.earlier_children.is_empty()).then_some(())
     })
     .await;
+    eventually("exit proof acknowledgement", WAIT, async || {
+        std::fs::copy(daemon.paths.run_dir.join("children.json"), &registry_copy).ok()?;
+        let registry = OrphanRegistry::open(&registry_copy).ok()?;
+        (!registry.has_unproven_inherited() && registry.recheck().gone.is_empty()).then_some(())
+    })
+    .await;
 
     // 2. Clients reconnect and are told to re-list (the epoch changed).
     let notice = tokio::time::timeout(WAIT, async {

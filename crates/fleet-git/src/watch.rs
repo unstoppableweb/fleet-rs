@@ -247,13 +247,50 @@ fn strip_mirror_prefix<'a>(mirror: &Path, path: &'a Path) -> Option<Cow<'a, Path
     }
 }
 
+#[cfg(windows)]
+fn is_verbatim_path(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut units = path.as_os_str().encode_wide();
+    matches!(
+        (units.next(), units.next(), units.next(), units.next()),
+        (Some(0x5C), Some(0x5C), Some(0x3F), Some(0x5C))
+    )
+}
+
+#[cfg(windows)]
+fn is_ref_lock_file(rel: &Path, verbatim: bool) -> bool {
+    let Some(raw) = rel.to_str() else {
+        return rel.extension().is_some_and(|e| e == "lock");
+    };
+    let leaf = if verbatim {
+        raw.rsplit('\\').next().unwrap_or("")
+    } else {
+        rel.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .trim_end_matches(['.', ' '])
+    };
+    leaf.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext == "lock")
+}
+
+#[cfg(not(windows))]
+fn is_ref_lock_file(rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "lock")
+}
+
 #[cfg(test)]
 fn classify(mirror: &Path, path: &Path, layout: Layout) -> Option<Hit> {
     let rel = strip_mirror_prefix(mirror, path)?;
-    classify_rel(&rel, layout)
+    classify_rel(
+        &rel,
+        layout,
+        #[cfg(windows)]
+        is_verbatim_path(path),
+    )
 }
 
-fn classify_rel(rel: &Path, layout: Layout) -> Option<Hit> {
+fn classify_rel(rel: &Path, layout: Layout, #[cfg(windows)] verbatim: bool) -> Option<Hit> {
     let mut comps = rel.components().map(|c| c.as_os_str().to_str());
     match comps.next()?? {
         // The main checkout's git state lives in the common directory itself.
@@ -282,7 +319,15 @@ fn classify_rel(rel: &Path, layout: Layout) -> Option<Hit> {
             }
         }
         // Local commits only wake explicit comparison-base dependents.
-        "refs" if rel.extension().is_some_and(|e| e == "lock") => None,
+        "refs"
+            if is_ref_lock_file(
+                rel,
+                #[cfg(windows)]
+                verbatim,
+            ) =>
+        {
+            None
+        }
         "refs" if matches!(comps.next(), Some(Some("remotes"))) => Some(Hit::Refs),
         "refs" => {
             let raw = rel.to_str()?;
@@ -618,7 +663,12 @@ impl Shared {
                             p.overflow = true;
                             touched = true;
                         }
-                        match classify_rel(&rel, self.layout) {
+                        match classify_rel(
+                            &rel,
+                            self.layout,
+                            #[cfg(windows)]
+                            is_verbatim_path(path),
+                        ) {
                             Some(Hit::Worktree(name)) => {
                                 p.dirty.insert(name);
                                 touched = true;
@@ -693,7 +743,8 @@ impl Shared {
     fn rewatch_needed(&self, batch: &Pending) -> bool {
         batch.rewatch
             || ((batch.overflow || batch.root_hit)
-                && *self.worktrees_id.lock() != Some(dir_id(&self.mirror.join("worktrees"))))
+                && dir_id(&self.mirror.join("worktrees"))
+                    .is_none_or(|current| self.worktrees_id.lock().flatten() != Some(current)))
     }
 }
 
@@ -1589,6 +1640,18 @@ mod tests {
         assert!(took < Duration::from_secs(3), "{took:?}");
     }
 
+    #[test]
+    fn overflow_rebuilds_when_both_directory_identities_are_unknown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut shared = Arc::into_inner(shared_for_test()).expect("sole owner");
+        shared.mirror = tmp.path().to_owned();
+        *shared.worktrees_id.lock() = Some(dir_id(&shared.mirror.join("worktrees")));
+        assert!(shared.rewatch_needed(&Pending {
+            overflow: true,
+            ..Pending::default()
+        }));
+    }
+
     /// Linux reports a full inotify queue as a rescan flag and nothing else: the
     /// removal of `worktrees/` may be among what was lost. Whether the stream
     /// has to be rebuilt is then a question of whether `worktrees/` is still the
@@ -1723,5 +1786,197 @@ mod tests {
                 Some(Cow::Owned(ref rel)) if rel == Path::new(r"worktrees\wt1\HEAD")
             ));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ref_lock_classification_matches_ntfs_verbatim_and_win32_rules() {
+        let mirror = Path::new(r"\\?\C:\m\p.git");
+        let lref = |s: &str| Some(Hit::LocalRef(CompactString::from(s)));
+
+        // Git reserves lowercase `.lock` for ref and admin lock files.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\main.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\release.LOCK.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\packed-refs.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\HEAD.lock"),
+                Layout::UserRepo
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\worktrees\wt1\HEAD.lock"),
+                Layout::Mirror
+            ),
+            None
+        );
+
+        // Non-lowercase `.LOCK` / `.Lock` suffixes are valid Git ref names.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\remotes\origin\release.LOCK"),
+                Layout::Mirror
+            ),
+            Some(Hit::Refs)
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\remotes\origin\release.LOCK"),
+                Layout::Mirror
+            ),
+            Some(Hit::Refs)
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\release.LOCK"),
+                Layout::Mirror
+            ),
+            lref("refs/heads/release.LOCK")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\release.LOCK"),
+                Layout::Mirror
+            ),
+            lref("refs/heads/release.LOCK")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.Lock"),
+                Layout::Mirror
+            ),
+            lref("refs/heads/main.Lock")
+        );
+
+        // Non-verbatim Win32 paths trim trailing dots and spaces, aliasing `.lock`.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\main.lock."),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\main.lock "),
+                Layout::Mirror
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\remotes\origin\main.lock."),
+                Layout::Mirror
+            ),
+            None
+        );
+
+        // Verbatim paths keep literal trailing dots under NTFS rules.
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.lock."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/main.lock.")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\foo."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/foo.")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"\\?\C:\m\p.git\refs\heads\main.lock\."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/main.lock/.")
+        );
+        assert_eq!(
+            classify(
+                mirror,
+                Path::new(r"c:\m\p.git\refs\heads\foo."),
+                Layout::Mirror
+            ),
+            lref("refs/heads/foo.")
+        );
+
+        // Watcher event ingestion queues a tracking refresh for `release.LOCK`
+        // while suppressing `.lock` files.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (shared, _, root) = probed(tmp.path());
+        shared.on_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Any,
+        ))
+        .add_path(
+            root.join("refs")
+                .join("remotes")
+                .join("origin")
+                .join("main.lock"),
+        )
+        .add_path(root.join("packed-refs.lock"))
+        .add_path(root.join("HEAD.lock"))));
+        let lock_batch = shared.take();
+        assert!(lock_batch.is_empty(), "lock files must not emit refreshes");
+
+        shared.on_event(Ok(Event::new(EventKind::Modify(
+            notify::event::ModifyKind::Any,
+        ))
+        .add_path(
+            root.join("refs")
+                .join("remotes")
+                .join("origin")
+                .join("release.LOCK"),
+        )));
+        let ref_batch = shared.take();
+        assert!(
+            ref_batch.refs,
+            "valid remote ref ending in .LOCK must request RefsChanged"
+        );
     }
 }

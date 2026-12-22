@@ -211,6 +211,12 @@ impl Inner {
             }
         }
 
+        if let Some(slug) = &slug {
+            Slug::parse_reason(slug.as_str()).map_err(|reason| {
+                ServiceError::invalid(format!("invalid slug `{slug}`: {reason}"))
+            })?;
+        }
+
         let project = self.ready_project(project_id).await?;
         let explicit_slug = slug.is_some();
         self.ensure_watcher(&project).await;
@@ -843,7 +849,7 @@ impl Inner {
         };
         match trashed {
             Ok(Some(entry)) => {
-                self.reaper.enqueue(entry);
+                self.reaper.enqueue(entry).await;
             }
             Ok(None) => {}
             Err(GitError::InvalidInput(_)) => {
@@ -853,7 +859,7 @@ impl Inner {
                 // blocked forever).
                 match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
                     Ok(Some(entry)) => {
-                        self.reaper.enqueue(entry);
+                        self.reaper.enqueue(entry).await;
                     }
                     Ok(None) => {}
                     Err(e) => {

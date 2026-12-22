@@ -291,12 +291,22 @@ fn clean_files(
     eligible: impl Fn(&File) -> io::Result<bool>,
     bound: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    clean_files_with(dir, root_dir, super::directory::file_ino, eligible, bound)
+}
+
+fn clean_files_with(
+    dir: &Directory,
+    root_dir: &Directory,
+    read_id: impl Fn(&File) -> io::Result<super::directory::EntryId>,
+    eligible: impl Fn(&File) -> io::Result<bool>,
+    bound: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     for (name, ino) in dir.entries()? {
         if !name.to_str().is_some_and(stored_name) {
             continue;
         }
         let Ok(file) = dir.entry(&name) else { continue };
-        if super::directory::file_ino(&file) != Some(ino) || !eligible(&file)? {
+        if read_id(&file)? != ino || !eligible(&file)? {
             continue;
         }
         bound()?;
@@ -373,6 +383,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
         assert!(sess_b.path.join(STAGED).join("keep.txt").exists());
+    }
+
+    #[test]
+    fn clean_files_propagates_identity_error() {
+        let base = tempfile::tempdir().unwrap();
+        let root = Directory::prepare_root(base.path()).unwrap();
+        let sess = Directory::session(base.path(), SessionId::new()).unwrap();
+        let staged = sess.child(STAGED).unwrap();
+        drop(staged.create("keep.txt").unwrap());
+        let err = clean_files_with(
+            &staged,
+            &root,
+            |_| Err(io::Error::new(io::ErrorKind::Interrupted, "metadata error")),
+            |_| Ok(true),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(staged.path.join("keep.txt").exists());
     }
 
     #[cfg(windows)]

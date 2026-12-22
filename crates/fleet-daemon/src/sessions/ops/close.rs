@@ -8,13 +8,13 @@ use fleet_harness::CloseMode;
 use fleet_protocol::event::EventBody;
 use fleet_store::WriteCmd;
 
-use super::super::actor::{CallError, ClosePolicy, Command, Emitter};
+use super::super::actor::{CallError, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
-use crate::reach::{Reach, SendGuard};
+use crate::reach::Reach;
 
 impl Env {
     #[expect(clippy::too_many_arguments, reason = "one close path for every caller")]
@@ -26,7 +26,7 @@ impl Env {
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
         admission: Option<(&Reach, &Caller)>,
-        expected: Option<(&Generation, Option<&SendGuard>)>,
+        expected: Option<(&Generation, Option<&ParkGuard>)>,
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;

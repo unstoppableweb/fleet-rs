@@ -404,6 +404,7 @@ mod tests {
         pending: bool,
     ) -> SessionPluginsInfo {
         let mut selection = PluginSelection {
+            extensions: Vec::new(),
             mcp_servers: Vec::new(),
             enabled: enabled.iter().map(|p| (*p).into()).collect(),
             disabled_skills: off

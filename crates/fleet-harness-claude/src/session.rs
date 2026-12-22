@@ -92,6 +92,11 @@ impl ClaudeSession {
         let _ = tokio::time::timeout(patience, self.link.wait_finished()).await;
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn abort_and_wait(self) {
+        self.link.abort_and_wait().await;
+    }
+
     fn ensure_open(&self) -> Result<(), HarnessError> {
         if self.link.shared.closed.load(Ordering::Acquire) {
             Err(HarnessError::Closed)
@@ -567,7 +572,16 @@ fn collect_parts<'input, Part>(
 }
 
 fn render_part(text: &str, check_reference: bool) -> Cow<'_, str> {
-    if check_reference && let Some(path) = fleet_core::attachment::paths::literal_reference(text) {
+    #[cfg(windows)]
+    let parsed = check_reference
+        .then(|| fleet_core::file_uri::parse_local_file_uri(text))
+        .flatten()
+        .filter(|path| !path.starts_with(r"\\"));
+    #[cfg(not(windows))]
+    let parsed = check_reference
+        .then(|| fleet_core::attachment::paths::literal_reference(text))
+        .flatten();
+    if let Some(path) = parsed {
         Cow::Owned(format!("@{path}"))
     } else {
         Cow::Borrowed(text)
@@ -763,11 +777,15 @@ mod tests {
 
     #[test]
     fn mixed_content_becomes_blocks_and_images_are_counted() {
+        #[cfg(windows)]
+        let (uri, expected) = ("file:///C:/work/a.rs", r"@C:\work\a.rs");
+        #[cfg(not(windows))]
+        let (uri, expected) = ("file:///work/a.rs", "@/work/a.rs");
         let input = TurnInput::blocks(vec![
             ContentBlock::Text {
                 text: "look".into(),
             },
-            ContentBlock::resource("file:///work/a.rs"),
+            ContentBlock::resource(uri),
             ContentBlock::Image {
                 mime: "image/png".into(),
                 blob: "sha256:00".into(),
@@ -780,7 +798,7 @@ mod tests {
             v["message"]["content"],
             json!([
                 {"type": "text", "text": "look"},
-                {"type": "text", "text": "@/work/a.rs"}
+                {"type": "text", "text": expected}
             ])
         );
     }
@@ -815,6 +833,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let owner = fleet_core::SessionId::new();
+        #[cfg(windows)]
+        let home = std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(
+            &dir.path().canonicalize().unwrap().to_string_lossy(),
+        ));
+        #[cfg(not(windows))]
         let home = dir.path().canonicalize().unwrap();
         let folder = home.join("attachments").join(owner.to_string());
         std::fs::create_dir_all(&folder).unwrap();
@@ -908,5 +931,47 @@ mod tests {
                  {pdf}\n</system_instruction>"
             ))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_uri_resource_becomes_at_path() {
+        let input = TurnInput::blocks(vec![
+            ContentBlock::Text {
+                text: "inspect".into(),
+            },
+            ContentBlock::resource("file:///C:/work/a.rs"),
+            ContentBlock::resource("file:///C:/work/note%23appendix.md"),
+            ContentBlock::resource("file:///C:/work/notes%2520here"),
+        ]);
+        let (parts, dropped) = text_parts(&input);
+        assert_eq!(dropped, 0);
+        let v: Value = serde_json::from_slice(&user_line(&parts, None)).unwrap();
+        assert_eq!(v["client_composed"], json!(true));
+        assert_eq!(
+            v["message"]["content"],
+            json!([
+                {"type": "text", "text": "inspect"},
+                {"type": "text", "text": r"@C:\work\a.rs"},
+                {"type": "text", "text": r"@C:\work\note#appendix.md"},
+                {"type": "text", "text": r"@C:\work\notes%20here"}
+            ])
+        );
+
+        // Unverified backslash, UNC, Unix-root, traversal, and reserved forms stay plain text.
+        for rejected in [
+            r"file://C:\work\a.rs",
+            "file://filesrv/share/b.rs",
+            "file:////filesrv/share/b.rs",
+            "file:///etc/passwd",
+            "file:///C:/work/../other.rs",
+            "file:///C:/CON",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(rejected)]);
+            let (parts, _) = text_parts(&input);
+            let v: Value = serde_json::from_slice(&user_line(&parts, None)).unwrap();
+            assert_eq!(v["message"]["content"], json!(rejected), "{rejected}");
+            assert!(v.get("client_composed").is_none(), "{rejected}");
+        }
     }
 }
