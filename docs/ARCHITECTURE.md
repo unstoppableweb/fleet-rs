@@ -11225,12 +11225,15 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again. On Windows, fleet does not traverse directory reparse
-  points: a symlinked or junctioned top-level `skills/` directory is skipped
-  with no items or warning, a symlinked or junctioned direct child folder under
-  `skills/` emits a single warning note instead of per-skill unavailable rows,
-  and a linked skill subfolder inside a real source directory or a linked
-  `SKILL.md` is listed as unavailable.
+  refuses it again. On Windows, fleet does not traverse directory
+  reparse points: a symlinked or junctioned top-level `skills/`
+  directory is skipped with a warning note and no items, a symlinked or
+  junctioned direct child folder under `skills/` emits a single warning
+  note instead of per-skill unavailable rows, a linked skill subfolder
+  inside a real source directory emits a warning note and is listed as
+  unavailable (while skipped non-directory links also emit a warning
+  note), a linked `SKILL.md` is listed as unavailable, and a nested link
+  inside a skill directory is skipped with a warning note.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
@@ -12058,6 +12061,8 @@ Retries of accepted commands do not consume another attempt. Replies carry
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
+Slack sends and status reads require 1 to 1,024 UTF-8 bytes in each of these IDs.
+This limit lets status reads use IDs that earlier sends accepted.
 The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
 It contains no agent text. An unknown thread or message gives only `state: not_found`.
 The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps
@@ -12964,10 +12969,19 @@ errors and unlinking multiply-linked read-only files via
 `FileDispositionInfoEx` `IGNORE_READONLY_ATTRIBUTE` on Windows). `fleet-github`
 suppresses console creation for its `gh` helper. `fleet-harness-acp` supports
 Windows plugin-directory projection (sealed owner-only directory and file DACLs,
-handle-relative no-reparse checks, and home path masking) and Windows `ri`
-executable identity and workspace containment checks. Remaining ACP/Claude/Codex
-harness adapter porting, daemon worktree wiring, and the GUI follow in later
-changes.
+handle-relative no-reparse checks, and home path masking), Windows `ri`
+executable identity (local `.exe` path validation, handle-relative no-reparse
+local-disk open, and 128-bit `StableFileId` verification between registration
+and launch) and workspace containment checks, owner-only catalog scratch homes
+(setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+per-segment relative path validation for registry binary commands and package
+binary paths, minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+`WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+`TEMP`, `TMP`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
+launch policies. Windows executable identity verification applies to `ri`;
+generic ACP commands and remaining Claude/Codex harness adapter porting, daemon
+worktree wiring, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain, the Linux

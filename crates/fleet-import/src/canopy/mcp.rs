@@ -44,7 +44,10 @@ const MAX_PLUGIN_NAME: usize = 64;
 pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
     let dir = root.join("mcp-servers");
     #[cfg(windows)]
-    if super::files::open_dir_no_follow(&dir).is_err() {
+    if let Err(err) = super::files::open_dir_no_follow(&dir) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            super::files::warn_refused_dir("mcp-servers", &err, notes);
+        }
         return Vec::new();
     }
     #[cfg(not(windows))]
@@ -737,23 +740,62 @@ struct WrapperLedger {
 }
 
 /// The wrappers whose provenance appears in a valid fleet-owned ledger.
+#[cfg(all(test, windows))]
 pub(super) fn migrations(
     scan: &super::super::source::SourceScan,
     staging: &Path,
+) -> Vec<SourceItem> {
+    let mut notes = Notes::default();
+    migrations_with_notes(scan, staging, &mut notes)
+}
+
+/// The wrappers whose provenance appears in a valid fleet-owned ledger.
+pub(super) fn migrations_with_notes(
+    scan: &super::super::source::SourceScan,
+    staging: &Path,
+    notes: &mut Notes,
 ) -> Vec<SourceItem> {
     if scan.install.source != fleet_core::import::ImportSourceKind::Canopy {
         return Vec::new();
     }
     #[cfg(windows)]
     let staging_buf = match std::path::absolute(staging) {
-        Ok(abs) if super::files::open_dir_no_follow(&abs).is_ok() => abs,
-        _ => return Vec::new(),
+        Ok(abs) => match super::files::open_dir_no_follow(&abs) {
+            Ok(_) => abs,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                super::files::warn_refused_dir("mcp-migrations", &err, notes);
+                return Vec::new();
+            }
+        },
+        Err(err) => {
+            notes.warn(
+                "mcp-migrations",
+                format!("could not be read ({}); skipped", err.kind()),
+            );
+            return Vec::new();
+        }
     };
     #[cfg(windows)]
     let staging = staging_buf.as_path();
     #[cfg(not(windows))]
-    if !safe_staging_path(staging) {
-        return Vec::new();
+    match check_staging_path(staging) {
+        StagingPathCheck::Ready => {}
+        StagingPathCheck::Missing => return Vec::new(),
+        StagingPathCheck::Symlink => {
+            notes.warn(
+                "mcp-migrations",
+                "is a symbolic link, which fleet does not follow; skipped",
+            );
+            return Vec::new();
+        }
+        StagingPathCheck::Unreadable(kind) => {
+            notes.warn(
+                "mcp-migrations",
+                format!("could not be read ({kind}); skipped"),
+            );
+            return Vec::new();
+        }
     }
     let scanned: HashMap<&str, &SourceItem> = scan
         .items
@@ -761,85 +803,248 @@ pub(super) fn migrations(
         .filter(|item| item.kind == ImportItemKind::McpServer)
         .map(|item| (item.id.as_str(), item))
         .collect();
-    let Ok(entries) = fs::read_dir(staging) else {
-        return Vec::new();
+    let entries = match fs::read_dir(staging) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            notes.warn(
+                "mcp-migrations",
+                format!("could not be read ({}); skipped", err.kind()),
+            );
+            return Vec::new();
+        }
     };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(fs::DirEntry::file_name);
-    entries
-        .into_iter()
-        .filter_map(|entry| {
-            let plugin = entry.file_name().into_string().ok()?;
-            if !plugin.starts_with("canopy-mcp-") || !is_safe_segment(&plugin) {
-                return None;
+    let mut items = Vec::new();
+    let (mut warned, mut suppressed) = (0usize, 0usize);
+    let mut warn_wrapper = |what: &str, problem: String, notes: &mut Notes| {
+        if warned < MAX_WRAPPER_WARNINGS {
+            warned += 1;
+            notes.warn(what, problem);
+        } else {
+            suppressed += 1;
+        }
+    };
+    for entry in entries {
+        let Ok(plugin) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !plugin.starts_with("canopy-mcp-") || !is_safe_segment(&plugin) {
+            continue;
+        }
+        let wrapper = entry.path();
+        match fs::symlink_metadata(&wrapper) {
+            Ok(metadata) if metadata.is_dir() && !is_link_meta(&metadata) => {}
+            Ok(metadata) if is_link_meta(&metadata) => {
+                warn_wrapper(
+                    &format!("mcp-migrations/{plugin}"),
+                    "is a symbolic link, which fleet does not follow; skipped".to_owned(),
+                    notes,
+                );
+                continue;
             }
-            let wrapper = entry.path();
-            if !is_real_directory(&wrapper) {
-                return None;
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                warn_wrapper(
+                    &format!("mcp-migrations/{plugin}"),
+                    format!("could not be read ({}); skipped", err.kind()),
+                    notes,
+                );
+                continue;
             }
-            let source_item = read_wrapper_ledger(&wrapper)?;
-            Some(migration_item(
-                &plugin,
-                &source_item,
-                &wrapper,
-                scanned.get(source_item.as_str()).copied(),
-            ))
-        })
-        .collect()
+        }
+        let source_item = match read_wrapper_ledger(&wrapper) {
+            LedgerRead::Found(item) => item,
+            LedgerRead::MissingOrInvalid => continue,
+            LedgerRead::Symlink => {
+                warn_wrapper(
+                    &format!("mcp-migrations/{plugin}"),
+                    "is a symbolic link, which fleet does not follow; skipped".to_owned(),
+                    notes,
+                );
+                continue;
+            }
+            LedgerRead::Unreadable(kind) => {
+                warn_wrapper(
+                    &format!("mcp-migrations/{plugin}"),
+                    format!("could not be read ({kind}); skipped"),
+                    notes,
+                );
+                continue;
+            }
+        };
+        items.push(migration_item(
+            &plugin,
+            &source_item,
+            &wrapper,
+            scanned.get(source_item.as_str()).copied(),
+        ));
+    }
+    if suppressed > 0 {
+        notes.warn(
+            "mcp-migrations",
+            format!("... and {suppressed} more skipped wrapper(s)"),
+        );
+    }
+    items
+}
+
+/// Most individual wrapper warnings emitted per MCP migration scan.
+const MAX_WRAPPER_WARNINGS: usize = 32;
+
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingPathCheck {
+    Ready,
+    Missing,
+    Symlink,
+    Unreadable(std::io::ErrorKind),
+}
+
+#[cfg(any(not(windows), test))]
+fn classify_staging_ancestors(
+    staging: &Path,
+    mut inspect: impl FnMut(&Path) -> StagingPathCheck,
+) -> StagingPathCheck {
+    let (mut missing, mut unreadable) = (false, None);
+    for path in staging.ancestors().take(3) {
+        match inspect(path) {
+            StagingPathCheck::Symlink => return StagingPathCheck::Symlink,
+            StagingPathCheck::Ready => {}
+            StagingPathCheck::Missing => missing = true,
+            StagingPathCheck::Unreadable(kind) => {
+                unreadable.get_or_insert(kind);
+            }
+        }
+    }
+    unreadable.map_or(
+        if missing {
+            StagingPathCheck::Missing
+        } else {
+            StagingPathCheck::Ready
+        },
+        StagingPathCheck::Unreadable,
+    )
 }
 
 #[cfg(not(windows))]
-fn safe_staging_path(staging: &Path) -> bool {
-    // The staging directory is `<FLEET_HOME>/imports/canopy`; reject symlinks
-    // in those three path components so a reader cannot be redirected into
-    // Canopy's data or a user's checkout.
-    staging.ancestors().take(3).all(is_real_directory)
+fn check_staging_path(staging: &Path) -> StagingPathCheck {
+    classify_staging_ancestors(staging, |path| match fs::symlink_metadata(path) {
+        Ok(m) if is_link_meta(&m) => StagingPathCheck::Symlink,
+        Ok(m) if m.is_dir() => StagingPathCheck::Ready,
+        Ok(_) => StagingPathCheck::Unreadable(std::io::ErrorKind::NotADirectory),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StagingPathCheck::Missing,
+        Err(e) => StagingPathCheck::Unreadable(e.kind()),
+    })
 }
 
 fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link_meta(&metadata))
 }
 
-#[cfg(not(windows))]
-fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && !is_link_meta(&metadata))
+enum JsonFileRead {
+    Found(Value),
+    MissingOrInvalid,
+    Symlink,
+    Unreadable(std::io::ErrorKind),
+}
+
+enum LedgerRead {
+    Found(String),
+    MissingOrInvalid,
+    Symlink,
+    Unreadable(std::io::ErrorKind),
+}
+
+fn read_json_file_checked(path: &Path, limit: u64) -> JsonFileRead {
+    #[cfg(windows)]
+    let mut file = match super::files::open_regular_no_follow(path) {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            return JsonFileRead::MissingOrInvalid;
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && err
+                    .get_ref()
+                    .is_some_and(|src| src.to_string() == "reparse point") =>
+        {
+            return JsonFileRead::Symlink;
+        }
+        Err(err) => return JsonFileRead::Unreadable(err.kind()),
+    };
+    #[cfg(not(windows))]
+    let mut file = {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if is_link_meta(&metadata) => return JsonFileRead::Symlink,
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return JsonFileRead::MissingOrInvalid,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return JsonFileRead::MissingOrInvalid;
+            }
+            Err(err) => return JsonFileRead::Unreadable(err.kind()),
+        }
+        match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return JsonFileRead::MissingOrInvalid;
+            }
+            Err(err) => return JsonFileRead::Unreadable(err.kind()),
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => return JsonFileRead::Unreadable(err.kind()),
+    };
+    if !metadata.is_file() || metadata.len() > limit {
+        return JsonFileRead::MissingOrInvalid;
+    }
+    let Ok(capacity) = usize::try_from(metadata.len()) else {
+        return JsonFileRead::MissingOrInvalid;
+    };
+    let mut bytes = Vec::with_capacity(capacity);
+    if let Err(err) = file
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return JsonFileRead::Unreadable(err.kind());
+    }
+    if !u64::try_from(bytes.len()).is_ok_and(|n| n <= limit) {
+        return JsonFileRead::MissingOrInvalid;
+    }
+    serde_json::from_slice(&bytes).map_or(JsonFileRead::MissingOrInvalid, JsonFileRead::Found)
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
-    read_json_file_bounded(path, super::files::MAX_JSON_BYTES)
-}
-
-fn read_json_file_bounded(path: &Path, limit: u64) -> Option<Value> {
-    #[cfg(windows)]
-    let mut file = super::files::open_regular_no_follow(path).ok()?;
-    #[cfg(not(windows))]
-    let mut file = {
-        if !is_regular_file(path) {
-            return None;
+    match read_json_file_checked(path, super::files::MAX_JSON_BYTES) {
+        JsonFileRead::Found(value) => Some(value),
+        JsonFileRead::MissingOrInvalid | JsonFileRead::Symlink | JsonFileRead::Unreadable(_) => {
+            None
         }
-        fs::File::open(path).ok()?
-    };
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > limit {
-        return None;
     }
-    let capacity = usize::try_from(metadata.len()).ok()?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.by_ref()
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if !u64::try_from(bytes.len()).is_ok_and(|n| n <= limit) {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
 }
 
-fn read_wrapper_ledger(wrapper: &Path) -> Option<String> {
-    let value = read_json_file_bounded(&wrapper.join("import.json"), MAX_WRAPPER_LEDGER_BYTES)?;
-    let ledger: WrapperLedger = serde_json::from_value(value).ok()?;
+fn read_wrapper_ledger(wrapper: &Path) -> LedgerRead {
+    let value = match read_json_file_checked(&wrapper.join("import.json"), MAX_WRAPPER_LEDGER_BYTES)
+    {
+        JsonFileRead::Found(value) => value,
+        JsonFileRead::MissingOrInvalid => return LedgerRead::MissingOrInvalid,
+        JsonFileRead::Symlink => return LedgerRead::Symlink,
+        JsonFileRead::Unreadable(kind) => return LedgerRead::Unreadable(kind),
+    };
+    let Ok(ledger) = serde_json::from_value::<WrapperLedger>(value) else {
+        return LedgerRead::MissingOrInvalid;
+    };
     if ledger.version != 1 || ledger.source != "canopy" {
-        return None;
+        return LedgerRead::MissingOrInvalid;
     }
     let mut item_ids: Vec<String> = ledger
         .items
@@ -848,7 +1053,11 @@ fn read_wrapper_ledger(wrapper: &Path) -> Option<String> {
         .collect();
     item_ids.sort();
     item_ids.dedup();
-    (item_ids.len() == 1).then(|| item_ids.remove(0))
+    if item_ids.len() == 1 {
+        LedgerRead::Found(item_ids.remove(0))
+    } else {
+        LedgerRead::MissingOrInvalid
+    }
 }
 
 fn valid_mcp_item_id(item: &str) -> bool {
