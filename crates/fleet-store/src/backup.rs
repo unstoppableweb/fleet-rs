@@ -5,7 +5,9 @@
 //! Generations persist across restores; device/inode checks pin each session
 //! and exclude live files. Unsupported identity operations fail closed.
 
-use std::fs::{self, Metadata};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Metadata;
 #[cfg(all(test, unix))]
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -19,7 +21,10 @@ use crate::error::{Result, StoreError};
 
 #[cfg(unix)]
 mod namespace;
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "backup/namespace_windows.rs"]
+mod namespace;
+#[cfg(not(any(unix, windows)))]
 #[path = "backup/namespace_unsupported.rs"]
 mod namespace;
 use namespace::Namespace;
@@ -41,31 +46,18 @@ impl Identity {
         self.generation.is_some() && self.generation == other.generation
     }
 
-    #[cfg_attr(
-        unix,
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "non-Unix ownership checks return Unsupported"
-        )
+    #[cfg(unix)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "keeps fallible identity extraction across platform modules"
     )]
     fn of(metadata: &Metadata) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Ok(Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                generation: None,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "database backup ownership requires filesystem identity",
-            ))
-        }
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            generation: None,
+        })
     }
 }
 
@@ -381,11 +373,6 @@ fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
     }
 }
 
-fn metadata_identity_matches(metadata: &Metadata, identity: Identity) -> io::Result<bool> {
-    let weak = Identity::of(metadata)?;
-    Ok(weak.device == identity.device && weak.inode == identity.inode)
-}
-
 /// Both the initially open database inode and fresh path resolutions are live.
 /// Retaining initial identities covers a path replaced while SQLite owns it.
 #[derive(Debug)]
@@ -396,10 +383,10 @@ struct LiveFiles {
 
 impl LiveFiles {
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             dead_code,
-            reason = "live-file pinning is only invoked on Unix while non-Unix backup namespaces fail closed"
+            reason = "live-file pinning is only invoked where backup namespaces are supported"
         )
     )]
     fn capture(path: &Path, conn: Option<&Connection>) -> io::Result<Self> {
@@ -419,10 +406,8 @@ impl LiveFiles {
             pinned: Vec::new(),
         };
         for path in &live.paths {
-            match fs::metadata(path) {
-                Ok(metadata) => live.pinned.push(Identity::of(&metadata)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if let Some(id) = namespace::path_identity(path)? {
+                live.pinned.push(id);
             }
         }
         Ok(live)
@@ -437,11 +422,11 @@ impl LiveFiles {
             return Ok(true);
         }
         for path in &self.paths {
-            match fs::metadata(path) {
-                Ok(metadata) if metadata_identity_matches(&metadata, identity)? => return Ok(true),
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if let Some(weak) = namespace::path_identity(path)?
+                && weak.device == identity.device
+                && weak.inode == identity.inode
+            {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -465,10 +450,10 @@ impl LiveFiles {
 /// Local interruption hooks also exercise production ordering without globals.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(
-    not(unix),
+    not(any(unix, windows)),
     expect(
         dead_code,
-        reason = "namespace boundary variants are only constructed on Unix"
+        reason = "namespace boundary variants are only constructed on supported platforms"
     )
 )]
 pub(crate) enum Boundary {
@@ -518,7 +503,7 @@ pub(crate) struct Backups {
 
 impl Backups {
     pub(crate) fn open(path: &Path, conn: Option<&Connection>) -> Result<Self> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = conn;
             let namespace = Namespace::open(
@@ -541,7 +526,7 @@ impl Backups {
                 namespace,
             })
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let live = LiveFiles::capture(path, conn)?;
             let namespace = Namespace::open(path, false, &live)?;
@@ -651,7 +636,7 @@ impl Backups {
         self.live.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
-                "backup ownership requires Unix identity",
+                "backup ownership requires filesystem identity",
             )
         })
     }

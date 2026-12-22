@@ -4511,8 +4511,22 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   when occupied) using an atomic no-replace rename, so hard-link support is not
   required. Generation xattrs, directory fsync and atomic
   no-replace rename must be supported; capability failures refuse before SQL
-  migration. Linux/macOS provide these identity-dependent operations; unsupported
-  platforms fail closed.
+  migration. Linux and macOS provide these operations via POSIX xattrs,
+  directory `flock`, and `fsync(dirfd)`. On Windows local NTFS volumes
+  advertising `FILE_NAMED_STREAMS`, backup ownership pins the parent and
+  owner-only private namespace directory with `SHARE_NO_DELETE`, serializes
+  mutable operations through a private `SHARE_NO_DELETE` `namespace.lock`
+  handle locked via `LockFileEx`, stores 17-byte generation tokens in
+  handle-bound `:fleet-backup-generation:$DATA` alternate data streams (falling
+  back to a private single-link `.generation` file only when directory streams
+  explicitly return `Unsupported`, while refusing stray `.generation` files on
+  stream-capable directories), and performs handle-relative no-replace renames
+  and `FileDispositionInfoEx` unlinks. Volumes without named streams (FAT32,
+  exFAT) and 128-bit file IDs exceeding 64 bits fail closed with `Unsupported`.
+  Unprivileged Win32 cannot call `FlushFileBuffers` on directory handles, so
+  Windows flushes writable file, stream, and `namespace.lock` handles instead;
+  Microsoft does not document this as strict POSIX `fsync(dirfd)` equivalence.
+  Other unsupported platforms fail closed.
 - Recovery runs under the store-open lock even for an already-current database.
   Recognized bootstrap state resumes when a backup copy is required, under the
   directory flock: reuse a verified private directory, stamp a missing directory generation only while it is unbound,

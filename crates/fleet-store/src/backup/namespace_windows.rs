@@ -1,0 +1,1536 @@
+//! Windows NTFS private backup namespace with pinned handle-relative operations,
+//! exclusive `namespace.lock`, and handle-bound NTFS ADS generation tokens.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::windows::fs::{FileExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use fleet_core::win_fs::{
+    self, ChildDisposition, ChildKind, FileIdentity, PinnedParent, SHARE_ALL, SHARE_NO_DELETE,
+    StableFileId,
+};
+use fleet_core::win_ipc_acl::{self, verify_private_handle};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{Boundary, Identity, LiveFiles, MAX_BYTES, Registry, invalid, parent};
+use crate::error::{Result, StoreError};
+
+pub(super) const REMEDY: &str = "recognized interrupted bootstrap resumes when a backup copy is required; unpublished slots resume during bound recovery; if refusal persists, stop all store owners and keep BOTH the root binding and private backup namespace; use a compatible build and supported NTFS volume, or archive the pair together leaving both active names vacant; never remove only one member or overwrite backup data";
+
+const JOURNAL_LIMIT: u64 = 4096;
+const ROOT_LIMIT: u64 = MAX_BYTES + JOURNAL_LIMIT;
+const GEN_STREAM: &str = "fleet-backup-generation";
+const LOCK_NAME: &str = "namespace.lock";
+const DOT_GEN: &str = ".generation";
+const PROBE_ACC: u32 = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+const RW_ACC: u32 = win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA | PROBE_ACC;
+const ROOT_ACC: u32 = win_fs::FILE_READ_DATA | win_fs::FILE_APPEND_DATA | PROBE_ACC;
+const DEL_ACC: u32 = win_fs::DELETE | PROBE_ACC;
+const READ_CTRL: u32 = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_NO_STREAMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_NO_DIR_ADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn error(path: &Path, op: &'static str, reason: impl std::fmt::Display) -> StoreError {
+    StoreError::Backup {
+        path: path.to_owned(),
+        operation: op,
+        reason: reason.to_string(),
+        remedy: REMEDY,
+    }
+}
+fn fail<T>(path: &Path, op: &'static str, msg: &'static str) -> Result<T> {
+    Err(error(path, op, msg))
+}
+trait BackupCtx<T> {
+    fn bctx(self, path: &Path, op: &'static str) -> Result<T>;
+}
+impl<T, E: std::fmt::Display> BackupCtx<T> for std::result::Result<T, E> {
+    fn bctx(self, path: &Path, op: &'static str) -> Result<T> {
+        self.map_err(|e| error(path, op, e))
+    }
+}
+pub(super) fn sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+const OE: ChildDisposition = ChildDisposition::OpenExisting;
+fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
+    win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::File)
+}
+fn open_dir(dir: &File, name: impl AsRef<OsStr>, share: u32) -> io::Result<File> {
+    win_fs::open_child_no_follow(
+        dir,
+        name.as_ref(),
+        win_fs::DIR_READ_ACCESS,
+        share,
+        OE,
+        ChildKind::Directory,
+    )
+}
+fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
+    win_fs::open_child_no_follow(dir, name.as_ref(), acc, SHARE_ALL, OE, ChildKind::Any)
+}
+fn create_child(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
+    win_ipc_acl::create_private_child_file_in(dir, name.as_ref(), acc, share)
+}
+
+fn id_from_stable(stable: win_fs::StableFileId) -> io::Result<Identity> {
+    let inode = u64::try_from(stable.1)
+        .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "128-bit file ID exceeds u64"))?;
+    Ok(Identity {
+        device: stable.0,
+        inode,
+        generation: None,
+    })
+}
+
+fn handle_identity(file: &File) -> io::Result<(win_fs::StableFileId, Identity)> {
+    let stable = win_fs::file_identity(file)?.stable_id()?;
+    Ok((stable, id_from_stable(stable)?))
+}
+
+fn require_named_streams(handle: &File) -> io::Result<()> {
+    #[cfg(test)]
+    let supported = !FORCE_NO_STREAMS.with(std::cell::Cell::get)
+        && win_fs::volume_supports_named_streams(handle)?;
+    #[cfg(not(test))]
+    let supported = win_fs::volume_supports_named_streams(handle)?;
+    if !supported {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume lacks named streams",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_generation(token: Uuid) -> [u8; 17] {
+    let mut b = [2u8; 17];
+    b[1..].copy_from_slice(token.as_bytes());
+    b
+}
+
+fn decode_generation(b: &[u8]) -> Option<Uuid> {
+    (b.len() == 17 && b[0] == 2).then(|| Uuid::from_bytes(b[1..17].try_into().unwrap_or([0; 16])))
+}
+
+fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
+    #[cfg(test)]
+    if is_dir && FORCE_NO_DIR_ADS.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "dir streams unsupported",
+        ));
+    }
+    let _ = is_dir;
+    win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
+}
+
+fn read_ads_generation(handle: &File, is_dir: bool) -> io::Result<Option<Uuid>> {
+    let s = match open_ads(handle, is_dir, win_fs::FILE_READ_DATA, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::with_capacity(18);
+    s.take(18).read_to_end(&mut buf)?;
+    Ok(decode_generation(&buf))
+}
+
+fn stamp_ads(handle: &File, is_dir: bool, token: Uuid) -> io::Result<()> {
+    let mut s = open_ads(handle, is_dir, win_fs::FILE_WRITE_DATA, true)?;
+    s.write_all(&encode_generation(token))?;
+    s.sync_all()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirGenMode {
+    Ads,
+    DotGeneration,
+}
+
+fn inspect_dir_generation(dir: &File, live: &LiveFiles) -> io::Result<(Option<Uuid>, DirGenMode)> {
+    match read_ads_generation(dir, true) {
+        Ok(gen_id) => {
+            let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE;
+            if !matches!(open_any(dir, DOT_GEN, acc), Err(ref e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(invalid("unexpected .generation on ADS-capable volume"));
+            }
+            Ok((gen_id, DirGenMode::Ads))
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            let file = match open_file(dir, DOT_GEN, READ_CTRL, SHARE_ALL) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok((None, DirGenMode::DotGeneration));
+                }
+                Err(e) => return Err(e),
+            };
+            verify_private_handle(&file, false)?;
+            if live.protects(handle_identity(&file)?.1)? {
+                return Err(invalid(".generation aliases live file"));
+            }
+            let b = read_bounded_from_zero(&file, 18)?;
+            Ok((decode_generation(&b), DirGenMode::DotGeneration))
+        }
+        Err(e) => Err(e),
+    }
+}
+type Hook<'a> = &'a mut dyn FnMut(Boundary, &Path) -> Result<()>;
+fn stamp_dir_generation(dir: &File, m: DirGenMode, p: &Path, hook: Hook<'_>) -> Result<Identity> {
+    let (token, (_, mut id)) = (Uuid::now_v7(), handle_identity(dir).bctx(p, "ns id")?);
+    match m {
+        DirGenMode::Ads => stamp_ads(dir, true, token).bctx(p, "stamp dir generation")?,
+        DirGenMode::DotGeneration => {
+            let (gp, rw) = (
+                p.join(DOT_GEN),
+                win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA,
+            );
+            let mut f =
+                create_child(dir, DOT_GEN, rw, SHARE_ALL).bctx(&gp, "create .generation")?;
+            f.write_all(&encode_generation(token))
+                .bctx(&gp, "write .generation")?;
+            f.sync_all().bctx(&gp, "sync .generation")?;
+        }
+    }
+    hook(Boundary::GenerationWritten, p)?;
+    id.generation = Some(token);
+    Ok(id)
+}
+fn candidate_identity(file: &File) -> io::Result<(StableFileId, Identity)> {
+    let (stable, mut id) = handle_identity(file)?;
+    id.generation = read_ads_generation(file, false)?;
+    Ok((stable, id))
+}
+fn stamp_file(file: &File, path: &Path, hook: Hook<'_>) -> Result<Identity> {
+    let token = Uuid::now_v7();
+    stamp_ads(file, false, token).bctx(path, "stamp ownership generation")?;
+    hook(Boundary::GenerationWritten, path)?;
+    sync(file).bctx(path, "sync stamped file")?;
+    let (_, mut id) = handle_identity(file).bctx(path, "read stamped id")?;
+    id.generation = Some(token);
+    Ok(id)
+}
+fn is_transient_win_io(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+fn step_backoff(deadline: Instant, delay_ms: &mut u64) -> bool {
+    let Some(rem) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return false;
+    };
+    if *delay_ms == 0 {
+        std::thread::yield_now();
+        *delay_ms = 1;
+    } else {
+        std::thread::sleep(Duration::from_millis(*delay_ms).min(rem));
+        *delay_ms = (*delay_ms * 2).min(25);
+    }
+    true
+}
+
+/// Resolves a live database or sidecar path on local disk following symlinks/junctions
+/// (matching Unix `fs::metadata`/`getxattr`) without disturbing SQLite locks.
+fn open_live_follow(path: &Path) -> io::Result<Option<File>> {
+    let (mut opt, deadline, mut delay_ms) = (
+        OpenOptions::new(),
+        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
+        0u64,
+    );
+    opt.access_mode(win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE)
+        .share_mode(SHARE_ALL)
+        .custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    let file = loop {
+        match opt.open(path) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_transient_win_io(&e) && step_backoff(deadline, &mut delay_ms) => {}
+            Err(e) => return Err(e),
+        }
+    };
+    win_fs::ensure_handle_on_local_disk(&file)?;
+    Ok(Some(file))
+}
+
+pub(super) fn path_identity(path: &Path) -> io::Result<Option<Identity>> {
+    open_live_follow(path)?
+        .map(|f| handle_identity(&f).map(|(_, id)| id))
+        .transpose()
+}
+
+pub(super) fn live_generation(path: &Path) -> io::Result<Option<Uuid>> {
+    let Some(file) = open_live_follow(path)? else {
+        return Ok(None);
+    };
+    if win_fs::file_identity(&file)?.is_dir() {
+        return Ok(None);
+    }
+    read_ads_generation(&file, false)
+}
+
+fn read_bounded_from_zero(file: &File, limit: u64) -> io::Result<Vec<u8>> {
+    let (mut out, mut chunk, mut offset) = (Vec::new(), [0u8; 8192], 0u64);
+    while let n @ 1.. = file.seek_read(&mut chunk, offset)? {
+        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if out.len().saturating_add(n) > usize::try_from(limit).unwrap_or(usize::MAX) {
+            return Err(invalid("backup metadata exceeds size limit"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+fn identity_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<(StableFileId, Identity)>> {
+    let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE;
+    match open_any(dir, n, acc) {
+        Ok(f) => Ok(Some(handle_identity(&f)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn live_at(dir: &File, name: impl AsRef<OsStr>, live: &LiveFiles) -> io::Result<bool> {
+    identity_at(dir, name)?.map_or(Ok(false), |(_, id)| live.protects(id))
+}
+fn exclude_live_at(dir: &File, name: impl AsRef<OsStr>, live: &LiveFiles) -> io::Result<()> {
+    if live_at(dir, name, live)? {
+        return Err(invalid("target aliases live database or sidecar"));
+    }
+    Ok(())
+}
+
+fn normalize_v1_provenance(first: &mut serde_json::Value) {
+    let Some(entries) = first
+        .get_mut("entries")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for o in entries
+        .iter_mut()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        o.entry("provenance").or_insert_with(|| "protected".into());
+    }
+}
+
+fn validate_v1_prefix(bytes: &[u8]) -> io::Result<()> {
+    let mut stream = serde_json::Deserializer::from_slice(bytes).into_iter::<serde_json::Value>();
+    let mut first = stream.next().ok_or_else(|| invalid("empty v1 archive"))??;
+    if first.get("format").and_then(serde_json::Value::as_u64) != Some(1) || stream.next().is_some()
+    {
+        return Err(invalid("v1 archive invalid or trailing"));
+    }
+    normalize_v1_provenance(&mut first);
+    serde_json::from_value::<Registry>(first)
+        .map_err(|_| invalid("bad v1 archive"))?
+        .validate()
+}
+
+fn parse_root_binding(
+    bytes: &[u8],
+    has_root: bool,
+    pdir: &File,
+    dir_name: &OsStr,
+    dir_path: &Path,
+    rp: &Path,
+) -> Result<(Option<Binding>, Option<Vec<u8>>)> {
+    let (max, mut v1) = (usize::try_from(MAX_BYTES).unwrap_or(usize::MAX), None);
+    let binding = if bytes.is_empty() {
+        if has_root && identity_at(pdir, dir_name).bctx(dir_path, "dir")?.is_none() {
+            return fail(rp, "parse root binding", "empty root without bootstrap dir");
+        }
+        None
+    } else {
+        let mut s = serde_json::Deserializer::from_slice(bytes).into_iter::<serde_json::Value>();
+        let mut first = s
+            .next()
+            .ok_or_else(|| error(rp, "parse root", "empty"))?
+            .bctx(rp, "root")?;
+        let off = s.byte_offset();
+        if first.get("format").and_then(serde_json::Value::as_u64) == Some(1) {
+            normalize_v1_provenance(&mut first);
+            serde_json::from_value::<Registry>(first)
+                .bctx(rp, "v1")?
+                .validate()
+                .bctx(rp, "v1")?;
+            if off > max {
+                return fail(rp, "read v1 prefix", "oversized format1 registry");
+            }
+            match s.next() {
+                None => {
+                    if bytes.len() > max {
+                        return fail(rp, "read v1 prefix", "oversized format1 registry");
+                    }
+                    v1 = Some(bytes.to_vec());
+                    None
+                }
+                Some(val) => {
+                    let m: Binding =
+                        serde_json::from_value(val.bctx(rp, "marker")?).bctx(rp, "marker")?;
+                    if s.next().is_some() {
+                        return fail(rp, "parse marker", "expected one appended marker");
+                    }
+                    Some(m)
+                }
+            }
+        } else {
+            let m: Binding = serde_json::from_value(first).bctx(rp, "parse root binding")?;
+            if s.next().is_some() {
+                return fail(rp, "parse root binding", "unexpected trailing metadata");
+            }
+            Some(m)
+        }
+    };
+    if binding
+        .as_ref()
+        .is_some_and(|b| b.format != 2 || b.namespace.generation.is_none())
+    {
+        return fail(rp, "validate format", "unsupported backup format");
+    }
+    Ok((binding, v1))
+}
+
+fn open_verified_file(
+    dir: &File,
+    path: &Path,
+    name: &OsStr,
+    acc: u32,
+    live: &LiveFiles,
+) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
+    let ep = path.join(name);
+    exclude_live_at(dir, name, live).bctx(&ep, "exclude live file")?;
+    let file = match open_file(dir, name, acc, SHARE_ALL) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(&ep, "open managed file", e)),
+    };
+    verify_private_handle(&file, false).bctx(&ep, "validate managed file")?;
+    let fid = win_fs::file_identity(&file).bctx(&ep, "read managed metadata")?;
+    let stable = fid.stable_id().bctx(&ep, "read managed file id")?;
+    let mut id = id_from_stable(stable).bctx(&ep, "read managed id")?;
+    id.generation = read_ads_generation(&file, false).bctx(&ep, "read managed gen")?;
+    let fresh = identity_at(dir, name).bctx(&ep, "recheck")?.map(|(s, _)| s);
+    if live.protects(id).bctx(&ep, "exclude live file")? || fresh != Some(stable) {
+        return fail(&ep, "verify managed file", "path changed/live alias");
+    }
+    Ok(Some((file, fid, stable, id)))
+}
+
+fn read_private_bytes(
+    dir: &File,
+    path: &Path,
+    name: &str,
+    limit: u64,
+    live: &LiveFiles,
+) -> Result<Option<(Vec<u8>, Identity)>> {
+    let fp = path.join(name);
+    let Some((file, _, stable, id)) =
+        open_verified_file(dir, path, OsStr::new(name), READ_CTRL, live)?
+    else {
+        return Ok(None);
+    };
+    if id.generation.is_none() {
+        return fail(&fp, "read bootstrap gen", "missing ownership generation");
+    }
+    let bytes = read_bounded_from_zero(&file, limit).bctx(&fp, "read bootstrap file")?;
+    let fresh = identity_at(dir, name).bctx(&fp, "recheck")?.map(|(s, _)| s);
+    if live.protects(id).bctx(&fp, "live")? || fresh != Some(stable) {
+        return fail(&fp, "verify read file", "path changed/live alias");
+    }
+    Ok(Some((bytes, id)))
+}
+
+fn read_pending_marker(dir: &File, path: &Path, live: &LiveFiles) -> Result<Option<Vec<u8>>> {
+    let Some((bytes, _)) = read_private_bytes(dir, path, "binding.pending", JOURNAL_LIMIT, live)?
+    else {
+        return Ok(None);
+    };
+    let jp = path.join("binding.pending");
+    let Some(json) = bytes.strip_prefix(b"\n") else {
+        return fail(&jp, "parse binding journal", "missing leading newline");
+    };
+    let binding: Binding = serde_json::from_slice(json).bctx(&jp, "parse binding journal")?;
+    let (dir_gen, _) = inspect_dir_generation(dir, live).bctx(path, "read journal dir gen")?;
+    let (_, mut dir_id) = handle_identity(dir).bctx(path, "read journal dir id")?;
+    dir_id.generation = dir_gen;
+    if binding.format != 2 || !binding.namespace.same_generation(dir_id) {
+        return fail(&jp, "validate binding journal", "namespace gen mismatch");
+    }
+    Ok(Some(bytes))
+}
+
+fn read_journal_v1(dir: &File, path: &Path, live: &LiveFiles) -> Result<Option<Vec<u8>>> {
+    let v1 = read_private_bytes(dir, path, "legacy-v1.json", MAX_BYTES, live)?.map(|(b, _)| b);
+    if let Some(prefix) = &v1 {
+        validate_v1_prefix(prefix).bctx(&path.join("legacy-v1.json"), "validate v1 prefix")?;
+    }
+    Ok(v1)
+}
+fn require_empty_bootstrap_registry(dir: &File, path: &Path, live: &LiveFiles) -> Result<()> {
+    let (reg, _) = read_private_bytes(dir, path, "registry.json", MAX_BYTES, live)?
+        .ok_or_else(|| error(path, "validate binding plan", "missing bootstrap registry"))?;
+    validate_empty_registry(&reg).bctx(path, "validate binding plan")
+}
+fn expected_root(v1: Option<&[u8]>, marker: &[u8]) -> Vec<u8> {
+    let mut expected = v1.unwrap_or_default().to_vec();
+    expected.extend_from_slice(marker);
+    expected
+}
+fn validate_empty_registry(bytes: &[u8]) -> io::Result<()> {
+    let r: Registry = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    let empty =
+        r.entries.is_empty() && r.pin.is_none() && !r.prune_pending && r.prune_plan.is_none();
+    if r.format != 2 || !empty {
+        return Err(invalid("bootstrap registry is not empty format2"));
+    }
+    r.validate()
+}
+fn validate_unbound(
+    dir: &File,
+    path: &Path,
+    m: DirGenMode,
+    v1: Option<&[u8]>,
+    l: &LiveFiles,
+) -> Result<()> {
+    const OK: &[&str] = &[
+        "registry.json",
+        "registry.next",
+        "stage",
+        "legacy-v1.json",
+        "binding.pending",
+        LOCK_NAME,
+    ];
+    let mut entries = Vec::new();
+    win_fs::visit_dir_entries(dir, |name, attrs| {
+        entries.push((name.clone(), attrs));
+        true
+    })
+    .bctx(path, "read bootstrap dir")?;
+    let bad = win_fs::FILE_ATTRIBUTE_DIRECTORY | win_fs::FILE_ATTRIBUTE_REPARSE_POINT;
+    for (name, attrs) in entries {
+        let ep = path.join(&name);
+        if (attrs & bad) != 0 {
+            return fail(&ep, "validate bootstrap entry", "unexpected dir or reparse");
+        }
+        let Some(ns) = name.to_str() else {
+            return fail(&ep, "validate bootstrap entry", "non-UTF-8 entry");
+        };
+        if !(OK.contains(&ns) || (m == DirGenMode::DotGeneration && ns == DOT_GEN)) {
+            return fail(&ep, "validate bootstrap entry", "unknown unbound entry");
+        }
+        let (file, fid, _, id) = open_verified_file(dir, path, &name, READ_CTRL, l)?
+            .ok_or_else(|| error(&ep, "open bootstrap", "entry disappeared"))?;
+        match ns {
+            "binding.pending" => {
+                read_pending_marker(dir, path, l)?
+                    .ok_or_else(|| error(path, "validate journal", "journal disappeared"))?;
+            }
+            "registry.json" => {
+                if id.generation.is_none() {
+                    return fail(&ep, "read bootstrap registry gen", "missing generation");
+                }
+                let b = read_bounded_from_zero(&file, MAX_BYTES).bctx(&ep, "read registry")?;
+                validate_empty_registry(&b).bctx(&ep, "validate bootstrap registry")?;
+            }
+            "legacy-v1.json" => {
+                let b = read_bounded_from_zero(&file, MAX_BYTES).bctx(&ep, "read v1 archive")?;
+                if v1 != Some(b.as_slice()) {
+                    return fail(&ep, "validate v1 archive", "archive differs from root");
+                }
+            }
+            "stage" if fid.size != 0 => return fail(&ep, "validate stage", "stage non-empty"),
+            LOCK_NAME if fid.size != 0 => return fail(&ep, "validate lock", "lock non-empty"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct Pin<'a>(&'a PinnedParent, &'a Path, StableFileId, &'a OsStr);
+
+fn verify_pins(pin: &Pin<'_>, dir: &File) -> io::Result<()> {
+    win_ipc_acl::verify_trusted_parent_dir(pin.0.dir())?;
+    if win_fs::file_identity(&win_fs::open_dir_walk_no_follow(pin.1)?)?.stable_id()? != pin.2 {
+        return Err(invalid("parent directory replaced"));
+    }
+    let dir_stable = win_fs::file_identity(dir)?.stable_id()?;
+    if dir_stable.0 != pin.2.0 {
+        return Err(invalid("namespace directory on another volume"));
+    }
+    if win_fs::file_identity(&open_dir(pin.0.dir(), pin.3, SHARE_ALL)?)?.stable_id()? != dir_stable
+    {
+        return Err(invalid("namespace directory replaced"));
+    }
+    Ok(())
+}
+
+fn verify_ns_dir(dir: &File, path: &Path, pvol: u64) -> Result<(StableFileId, Identity)> {
+    verify_private_handle(dir, true).bctx(path, "validate namespace")?;
+    win_fs::ensure_handle_on_local_disk(dir).bctx(path, "check namespace disk")?;
+    require_named_streams(dir).bctx(path, "check namespace named streams")?;
+    let (stable, id) = handle_identity(dir).bctx(path, "read ns id")?;
+    if stable.0 != pvol {
+        return fail(path, "validate namespace volume", "namespace on other vol");
+    }
+    Ok((stable, id))
+}
+
+fn probe_rootless(pin: &Pin<'_>, path: &Path, live: &LiveFiles) -> Result<()> {
+    let dir = match open_dir(pin.0.dir(), pin.3, SHARE_NO_DELETE) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(error(path, "pin rootless namespace", e)),
+    };
+    let _ = verify_ns_dir(&dir, path, pin.2.0)?;
+    let _lock = LockedNamespace::acquire(&dir, false, live).bctx(path, "acquire rootless lock")?;
+    verify_pins(pin, &dir).bctx(path, "verify pins")?;
+    let (_, mode) = inspect_dir_generation(&dir, live).bctx(path, "inspect rootless gen")?;
+    let v1 = if read_pending_marker(&dir, path, live)?.is_some() {
+        let v1 = read_journal_v1(&dir, path, live)?;
+        require_empty_bootstrap_registry(&dir, path, live)?;
+        v1
+    } else {
+        None
+    };
+    validate_unbound(&dir, path, mode, v1.as_deref(), live)?;
+    verify_pins(pin, &dir).bctx(path, "reverify pins")
+}
+
+#[derive(Debug)]
+struct LockedNamespace {
+    file: File,
+    stable_id: StableFileId,
+}
+
+impl LockedNamespace {
+    fn acquire(dir: &File, create_if_missing: bool, live: &LiveFiles) -> io::Result<Option<Self>> {
+        let (mut tries, rw) = (0u8, win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA);
+        let file = loop {
+            match open_file(dir, LOCK_NAME, RW_ACC, SHARE_NO_DELETE) {
+                Ok(f) => break f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !create_if_missing => {
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match create_child(dir, LOCK_NAME, rw, SHARE_NO_DELETE) {
+                        Ok(f) => break f,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 2 => {
+                            tries += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        verify_private_handle(&file, false)?;
+        let fid = win_fs::file_identity(&file)?;
+        if fid.size != 0 {
+            return Err(invalid("namespace lock contains data"));
+        }
+        let stable_id = fid.stable_id()?;
+        if live.protects(id_from_stable(stable_id)?)? {
+            return Err(invalid("namespace lock aliases live file"));
+        }
+        if !win_ipc_acl::try_lock_range(&file, 0, 1, true)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "backup lock held by another owner",
+            ));
+        }
+        let locked = Self { file, stable_id };
+        let check = open_file(dir, LOCK_NAME, PROBE_ACC, SHARE_ALL)?;
+        verify_private_handle(&check, false)?;
+        if win_fs::file_identity(&check)?.stable_id()? != locked.stable_id {
+            return Err(invalid("namespace lock changed during acquisition"));
+        }
+        Ok(Some(locked))
+    }
+}
+
+impl Drop for LockedNamespace {
+    fn drop(&mut self) {
+        let _ = win_ipc_acl::unlock_range(&self.file, 0, 1);
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    format: u32,
+    namespace: Identity,
+}
+
+#[derive(Debug)]
+pub(super) struct Namespace {
+    pub(super) path: PathBuf,
+    pub(super) root_path: PathBuf,
+    parent_path: PathBuf,
+    parent: PinnedParent,
+    directory: File,
+    lock: LockedNamespace,
+    root: File,
+    root_name: OsString,
+    dir_name: OsString,
+    parent_stable: StableFileId,
+    dir_stable: StableFileId,
+    root_stable: StableFileId,
+    root_identity: Identity,
+    directory_identity: Identity,
+    dir_gen_mode: DirGenMode,
+    root_bytes: Vec<u8>,
+}
+
+impl Namespace {
+    pub(super) fn open(database: &Path, create: bool, live: &LiveFiles) -> Result<Option<Self>> {
+        Self::open_with_hook(database, create, live, &mut |_, _| Ok(()))
+    }
+
+    pub(super) fn open_with_hook(
+        database: &Path,
+        create: bool,
+        live: &LiveFiles,
+        hook: Hook<'_>,
+    ) -> Result<Option<Self>> {
+        let parent_path = fs::canonicalize(parent(database)).bctx(database, "resolve parent")?;
+        let parent =
+            win_fs::open_dir_walk_pinned_no_follow(&parent_path).bctx(database, "pin parent")?;
+        win_fs::ensure_handle_on_local_disk(parent.dir()).bctx(&parent_path, "check local disk")?;
+        win_ipc_acl::verify_trusted_parent_dir(parent.dir()).bctx(&parent_path, "verify parent")?;
+        let (parent_stable, _) = handle_identity(parent.dir()).bctx(&parent_path, "parent id")?;
+
+        let base = database
+            .file_name()
+            .ok_or_else(|| error(database, "open", "missing basename"))?;
+        let (mut root_name, mut dir_name) = (base.to_os_string(), base.to_os_string());
+        root_name.push(".fleet-backups.json");
+        dir_name.push(".fleet-backup-state");
+        let (rp, path) = (parent_path.join(&root_name), parent_path.join(&dir_name));
+
+        let pin = Pin(&parent, &parent_path, parent_stable, &dir_name);
+        exclude_live_at(parent.dir(), &root_name, live).bctx(&rp, "exclude live root")?;
+        let root = match open_file(parent.dir(), &root_name, ROOT_ACC, SHARE_NO_DELETE) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(error(&rp, "open root binding", e)),
+        };
+        if root.is_none() && !create {
+            probe_rootless(&pin, &path, live)?;
+            return Ok(None);
+        }
+
+        let bytes = if let Some(root) = &root {
+            verify_private_handle(root, false).bctx(&rp, "validate root binding")?;
+            if handle_identity(root).bctx(&rp, "read root id")?.0.0 != parent_stable.0 {
+                return fail(&rp, "validate root volume", "root on another volume");
+            }
+            read_bounded_from_zero(root, ROOT_LIMIT).bctx(&rp, "read root binding")?
+        } else {
+            Vec::new()
+        };
+
+        let (binding, mut v1, parse_error) =
+            match parse_root_binding(&bytes, root.is_some(), parent.dir(), &dir_name, &path, &rp) {
+                Ok((b, v1)) => (b, v1, None),
+                Err(e) => (None, None, Some(e)),
+            };
+        let (bootstrap, no_err) = (binding.is_none(), parse_error.is_none());
+        let directory = if bootstrap && create && no_err {
+            require_named_streams(parent.dir()).bctx(&path, "check volume named streams")?;
+            let dl = Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET;
+            win_ipc_acl::create_private_child_dir_pinned(parent.dir(), &dir_name, dl)
+                .bctx(&path, "create namespace")?
+        } else {
+            match open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE) {
+                Ok(d) => d,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && bootstrap && !create && no_err => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(error(&path, "pin namespace", e)),
+            }
+        };
+
+        let (dir_stable, mut dir_base_id) = verify_ns_dir(&directory, &path, parent_stable.0)?;
+
+        let lock_opt = LockedNamespace::acquire(&directory, create, live)
+            .bctx(&path, "acquire exclusive namespace ownership")?;
+        if bootstrap {
+            hook(Boundary::NamespaceCreated, &path)?;
+        }
+        verify_pins(&pin, &directory).bctx(&path, "pins")?;
+        let (dir_gen, dir_gen_mode) =
+            inspect_dir_generation(&directory, live).bctx(&path, "dir gen")?;
+
+        let pending_marker = read_pending_marker(&directory, &path, live)?;
+        if pending_marker.is_none()
+            && let Some(e) = parse_error
+        {
+            return Err(e);
+        }
+        if let Some(marker) = &pending_marker {
+            v1 = read_journal_v1(&directory, &path, live)?;
+            let expected = expected_root(v1.as_deref(), marker);
+            if !expected.starts_with(&bytes) || (!bootstrap && bytes != expected) {
+                return fail(&rp, "match durable plan", "root differs from journal");
+            }
+        }
+        if bootstrap {
+            validate_unbound(&directory, &path, dir_gen_mode, v1.as_deref(), live)?;
+            if pending_marker.is_some() {
+                require_empty_bootstrap_registry(&directory, &path, live)?;
+            }
+            if !create {
+                return Ok(None);
+            }
+        }
+        let lock = lock_opt.ok_or_else(|| error(&path.join(LOCK_NAME), "lock", "missing"))?;
+
+        let directory_identity = if bootstrap {
+            if let Some(token) = dir_gen {
+                dir_base_id.generation = Some(token);
+                dir_base_id
+            } else {
+                verify_pins(&pin, &directory).bctx(&path, "verify before stamping")?;
+                stamp_dir_generation(&directory, dir_gen_mode, &path, hook)?
+            }
+        } else {
+            let token = dir_gen.ok_or_else(|| error(&path, "dir gen", "missing generation"))?;
+            dir_base_id.generation = Some(token);
+            dir_base_id
+        };
+        if bootstrap {
+            hook(Boundary::NamespaceGenerationSynced, &path)?;
+        }
+        if let Some(b) = &binding
+            && !b.namespace.same_generation(directory_identity)
+        {
+            return fail(&path, "bind namespace", "directory generation mismatch");
+        }
+
+        verify_pins(&pin, &directory).bctx(&path, "root")?;
+        let root_reserved = root.is_none();
+        let root = if let Some(r) = root {
+            r
+        } else {
+            let ra = win_fs::FILE_READ_DATA | win_fs::FILE_APPEND_DATA;
+            create_child(parent.dir(), &root_name, ra, SHARE_NO_DELETE)
+                .bctx(&rp, "reserve root binding")?
+        };
+        let (root_stable, root_identity) = handle_identity(&root).bctx(&rp, "read root id")?;
+        if root_stable.0 != parent_stable.0 {
+            return fail(&rp, "validate root volume", "root on another volume");
+        }
+
+        let mut ns = Self {
+            path,
+            root_path: rp,
+            parent_path,
+            parent,
+            directory,
+            lock,
+            root,
+            root_name,
+            dir_name,
+            parent_stable,
+            dir_stable,
+            root_stable,
+            root_identity,
+            directory_identity,
+            dir_gen_mode,
+            root_bytes: bytes,
+        };
+        if bootstrap {
+            ns.finish_bootstrap(root_reserved, v1.as_deref(), pending_marker, live, hook)?;
+        }
+        ns.verify(live)?;
+        Ok(Some(ns))
+    }
+
+    fn finish_bootstrap(
+        &mut self,
+        root_reserved: bool,
+        v1: Option<&[u8]>,
+        pending_marker: Option<Vec<u8>>,
+        live: &LiveFiles,
+        hook: Hook<'_>,
+    ) -> Result<()> {
+        self.verify(live)?;
+        if root_reserved {
+            hook(Boundary::EmptyRootReserved, &self.root_path)?;
+        }
+        self.recover_slots(&Registry::default(), live)?;
+        if let Some(v1_bytes) = v1 {
+            if identity_at(&self.directory, "legacy-v1.json")?.is_none() {
+                self.publish_scratch("legacy-v1.json", v1_bytes, true, live, hook)?;
+            }
+            self.sync_bootstrap_file("legacy-v1.json", live)?;
+        }
+        if identity_at(&self.directory, "registry.json")?.is_none() {
+            let init = serde_json::to_vec(&Registry::default()).bctx(&self.path, "encode reg")?;
+            self.write_registry_with_hook(&init, None, live, hook)?;
+        } else {
+            let (reg_bytes, _) = self.read_registry(live)?;
+            validate_empty_registry(&reg_bytes).bctx(&self.path, "validate bootstrap registry")?;
+        }
+        self.sync_bootstrap_file("registry.json", live)?;
+        let marker = if let Some(m) = pending_marker {
+            m
+        } else {
+            let mut m = vec![b'\n'];
+            let b = Binding {
+                format: 2,
+                namespace: self.directory_identity,
+            };
+            m.extend(serde_json::to_vec(&b).bctx(&self.root_path, "encode plan")?);
+            if u64::try_from(m.len()).unwrap_or(u64::MAX) > JOURNAL_LIMIT {
+                return fail(
+                    &self.path.join("binding.pending"),
+                    "write plan",
+                    "exceeds 4KiB",
+                );
+            }
+            self.publish_scratch("binding.pending", &m, false, live, hook)?;
+            m
+        };
+        self.sync_bootstrap_file("binding.pending", live)?;
+        let expected = expected_root(v1, &marker);
+        if !expected.starts_with(&self.root_bytes) {
+            return fail(&self.root_path, "resume append", "root differs from plan");
+        }
+        self.verify(live)?;
+        hook(Boundary::BeforeRootAppend, &self.root_path)?;
+        self.verify(live)?;
+        let tail = &expected[self.root_bytes.len()..];
+        (&self.root)
+            .write_all(tail)
+            .bctx(&self.root_path, "append")?;
+        hook(Boundary::AfterRootAppend, &self.root_path)?;
+        sync(&self.root).bctx(&self.root_path, "sync binding")?;
+        self.sync_dir();
+        self.root_bytes = expected;
+        hook(Boundary::BindingSynced, &self.root_path)?;
+        self.verify(live)
+    }
+
+    fn sync_dir(&self) {
+        // Unprivileged Win32 rejects FlushFileBuffers on directory handles.
+        // Flush the writable lock handle inside the namespace directory.
+        let _ = self.lock.file.sync_all();
+    }
+
+    pub(super) fn verify(&self, live: &LiveFiles) -> Result<()> {
+        let (dir_p, rp) = (&self.path, &self.root_path);
+        let lim = u64::try_from(self.root_bytes.len()).unwrap_or(0) + 1;
+        if read_bounded_from_zero(&self.root, lim).bctx(rp, "verify root")? != self.root_bytes {
+            return fail(rp, "verify root", "binding bytes changed");
+        }
+        verify_private_handle(&self.directory, true).bctx(dir_p, "verify private dir")?;
+        verify_private_handle(&self.root, false).bctx(rp, "verify private root")?;
+        win_fs::ensure_handle_on_local_disk(&self.directory).bctx(dir_p, "verify disk")?;
+        let pin = Pin(
+            &self.parent,
+            &self.parent_path,
+            self.parent_stable,
+            &self.dir_name,
+        );
+        verify_pins(&pin, &self.directory).bctx(dir_p, "verify pins")?;
+        let (fg, fm) = inspect_dir_generation(&self.directory, live).bctx(dir_p, "dir gen")?;
+        if fm != self.dir_gen_mode || fg != self.directory_identity.generation {
+            return fail(dir_p, "verify dir gen", "namespace generation changed");
+        }
+        exclude_live_at(self.parent.dir(), &self.root_name, live).bctx(rp, "live root")?;
+        let rc = open_file(self.parent.dir(), &self.root_name, PROBE_ACC, SHARE_ALL)
+            .bctx(rp, "verify root path")?;
+        let (rs, _) = handle_identity(&rc).bctx(rp, "stat root path")?;
+        let root_live = live.protects(self.root_identity).bctx(rp, "exclude live")?;
+        if rs != self.root_stable
+            || rs.0 != self.parent_stable.0
+            || self.dir_stable.0 != self.parent_stable.0
+            || root_live
+        {
+            return fail(rp, "verify binding", "identity changed/live alias");
+        }
+        let lp = dir_p.join(LOCK_NAME);
+        let lc = open_file(&self.directory, LOCK_NAME, PROBE_ACC, SHARE_ALL).bctx(&lp, "lock")?;
+        let ls = win_fs::file_identity(&lc)
+            .and_then(|f| f.stable_id())
+            .bctx(&lp, "stat lock")?;
+        if ls != self.lock.stable_id {
+            return fail(&lp, "verify namespace lock", "namespace lock replaced");
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_slots(&self, registry: &Registry, live: &LiveFiles) -> Result<()> {
+        self.verify(live)?;
+        sync(&self.root).bctx(&self.root_path, "sync recovered binding")?;
+        let mut slots = Vec::new();
+        for name in ["registry.next", "stage"] {
+            let sp = self.path.join(name);
+            let Some((file, fid, stable, identity)) =
+                open_verified_file(&self.directory, &self.path, OsStr::new(name), DEL_ACC, live)?
+            else {
+                continue;
+            };
+            if name == "stage" {
+                let known = registry
+                    .entries
+                    .iter()
+                    .any(|e| e.identity.same_generation(identity));
+                if known {
+                    continue;
+                }
+                if fid.size != 0 {
+                    return fail(&sp, "recover stage", "unregistered stage contains data");
+                }
+            }
+            slots.push((name, file, stable, identity));
+        }
+        for (name, file, stable, identity) in slots {
+            let sp = self.path.join(name);
+            self.verify(live)?;
+            verify_private_handle(&file, false).bctx(&sp, "revalidate scratch")?;
+            let (fs, fi) = candidate_identity(&file).bctx(&sp, "recheck scratch gen")?;
+            if live_at(&self.directory, name, live)?
+                || fs != stable
+                || fi != identity
+                || self.identity(OsStr::new(name), live)? != Some(identity)
+            {
+                return fail(&sp, "revalidate slot", "identity changed/live alias");
+            }
+            win_fs::delete_handle(&file).bctx(&sp, "reclaim unpublished slot")?;
+            drop(file);
+            self.sync_dir();
+        }
+        Ok(())
+    }
+
+    fn publish_scratch(
+        &self,
+        dst_name: &str,
+        bytes: &[u8],
+        v1_hooks: bool,
+        live: &LiveFiles,
+        hook: Hook<'_>,
+    ) -> Result<()> {
+        let (next, dst) = (self.path.join("registry.next"), self.path.join(dst_name));
+        let (mut file, identity) = self.create_with_hook("registry.next", live, hook)?;
+        if v1_hooks {
+            hook(Boundary::LegacyArchiveReserved, &next)?;
+        }
+        file.write_all(bytes).bctx(&next, "write scratch")?;
+        sync(&file).bctx(&next, "sync scratch")?;
+        drop(file);
+        hook(Boundary::BeforeMetadataRename, &dst)?;
+        self.rename_with_hook("registry.next", dst_name, identity, live, hook)?;
+        hook(Boundary::AfterMetadataRename, &dst)?;
+        if v1_hooks {
+            hook(Boundary::LegacyArchiveWritten, &dst)?;
+        }
+        Ok(())
+    }
+
+    fn sync_bootstrap_file(&self, name: &str, live: &LiveFiles) -> Result<()> {
+        self.verify(live)?;
+        let (fp, acc) = (self.path.join(name), win_fs::FILE_WRITE_DATA | PROBE_ACC);
+        let (file, _, _, _) =
+            open_verified_file(&self.directory, &self.path, OsStr::new(name), acc, live)?
+                .ok_or_else(|| error(&fp, "open bootstrap", "missing"))?;
+        sync(&file).bctx(&fp, "sync resumed bootstrap")?;
+        self.sync_dir();
+        Ok(())
+    }
+
+    pub(super) fn create_with_hook(
+        &self,
+        n: &str,
+        l: &LiveFiles,
+        h: Hook<'_>,
+    ) -> Result<(File, Identity)> {
+        self.verify(l)?;
+        let (sp, rw) = (
+            self.path.join(n),
+            win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA,
+        );
+        let file = create_child(&self.directory, n, rw, SHARE_ALL).bctx(&sp, "reserve slot")?;
+        h(Boundary::SlotCreated, &sp)?;
+        let id = stamp_file(&file, &sp, h)?;
+        self.sync_dir();
+        h(Boundary::SlotGenerationSynced, &sp)?;
+        if l.protects(id).bctx(&sp, "exclude live slot")?
+            || self.identity(OsStr::new(n), l)? != Some(id)
+        {
+            return fail(&sp, "verify created slot", "identity changed/live alias");
+        }
+        Ok((file, id))
+    }
+
+    pub(super) fn identity(&self, name: &OsStr, live: &LiveFiles) -> Result<Option<Identity>> {
+        let found = open_verified_file(&self.directory, &self.path, name, PROBE_ACC, live)?;
+        Ok(found.map(|(_, _, _, id)| id))
+    }
+
+    pub(super) fn read_registry(&self, live: &LiveFiles) -> Result<(Vec<u8>, Identity)> {
+        let p = &self.path;
+        read_private_bytes(&self.directory, p, "registry.json", MAX_BYTES, live)?
+            .ok_or_else(|| error(&p.join("registry.json"), "open reg", "missing"))
+    }
+
+    pub(super) fn write_registry(
+        &self,
+        b: &[u8],
+        prev: Option<Identity>,
+        l: &LiveFiles,
+    ) -> Result<Identity> {
+        self.write_registry_with_hook(b, prev, l, &mut |_, _| Ok(()))
+    }
+
+    pub(super) fn write_registry_with_hook(
+        &self,
+        bytes: &[u8],
+        previous: Option<Identity>,
+        live: &LiveFiles,
+        hook: Hook<'_>,
+    ) -> Result<Identity> {
+        let (rp, np) = (
+            self.path.join("registry.json"),
+            self.path.join("registry.next"),
+        );
+        self.verify(live)?;
+        let cur = self.identity(OsStr::new("registry.json"), live)?;
+        if cur != previous || cur.is_some_and(|id| live.protects(id).unwrap_or(true)) {
+            return fail(&rp, "replace registry", "ownership changed/live alias");
+        }
+        let (mut file, id) = self.create_with_hook("registry.next", live, hook)?;
+        file.write_all(bytes).bctx(&np, "write registry")?;
+        sync(&file).bctx(&np, "sync registry")?;
+        drop(file);
+        self.verify(live)?;
+        if self.identity(OsStr::new("registry.next"), live)? != Some(id)
+            || self.identity(OsStr::new("registry.json"), live)? != previous
+        {
+            return fail(&self.path, "publish registry", "ownership changed");
+        }
+        hook(Boundary::BeforeMetadataRename, &rp)?;
+        let repl = previous.is_some();
+        self.rename_checked("registry.next", "registry.json", id, repl, previous, live)?;
+        hook(Boundary::AfterMetadataRename, &rp)?;
+        self.sync_dir();
+        Ok(id)
+    }
+
+    pub(super) fn rename_with_hook(
+        &self,
+        from: &str,
+        to: &str,
+        id: Identity,
+        live: &LiveFiles,
+        hook: Hook<'_>,
+    ) -> Result<()> {
+        self.verify(live)?;
+        let is_live = live.protects(id).bctx(&self.path, "exclude live")?;
+        if self.identity(OsStr::new(from), live)? != Some(id) || is_live {
+            return fail(&self.path.join(from), "publish backup", "changed/live");
+        }
+        hook(Boundary::BeforeNoReplaceRename, &self.path.join(to))?;
+        self.rename_checked(from, to, id, false, None, live)?;
+        self.sync_dir();
+        Ok(())
+    }
+
+    fn rename_checked(
+        &self,
+        from: &str,
+        to: &str,
+        identity: Identity,
+        replace: bool,
+        expected_target: Option<Identity>,
+        live: &LiveFiles,
+    ) -> Result<()> {
+        let (fp, tp) = (self.path.join(from), self.path.join(to));
+        let (deadline, mut delay_ms) = (Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET, 0u64);
+        loop {
+            self.verify(live)?;
+            let Some((del_h, _, _, found)) =
+                open_verified_file(&self.directory, &self.path, OsStr::new(from), DEL_ACC, live)?
+            else {
+                return fail(&fp, "revalidate publish", "source missing");
+            };
+            if found != identity || live.protects(identity)? {
+                return fail(&fp, "revalidate publish", "identity changed");
+            }
+            if replace && self.identity(OsStr::new(to), live)? != expected_target {
+                return fail(&tp, "revalidate target", "target identity changed");
+            }
+            match win_fs::rename_handle_to(&del_h, &self.directory, OsStr::new(to), replace) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_transient_win_io(&e) => {
+                    drop(del_h);
+                    if !step_backoff(deadline, &mut delay_ms) {
+                        return Err(error(&tp, "atomic handle-relative rename", e));
+                    }
+                }
+                Err(e) => return Err(error(&tp, "atomic handle-relative rename", e)),
+            }
+        }
+    }
+
+    pub(super) fn unlink(&self, name: &OsStr, id: Identity, live: &LiveFiles) -> Result<bool> {
+        self.unlink_with_hook(name, id, live, &mut |_, _| Ok(()))
+    }
+    pub(super) fn unlink_with_hook(
+        &self,
+        n: &OsStr,
+        id: Identity,
+        l: &LiveFiles,
+        h: Hook<'_>,
+    ) -> Result<bool> {
+        let ep = self.path.join(n);
+        self.verify(l)?;
+        if live_at(&self.directory, n, l)? {
+            return Ok(false);
+        }
+        let (file, found_stable, found) =
+            match open_verified_file(&self.directory, &self.path, n, DEL_ACC, l)? {
+                None => return Ok(true),
+                Some((fd, _, sid, got)) if got.same_generation(id) => (fd, sid, got),
+                Some(_) => return Ok(false),
+            };
+        h(Boundary::BeforeOwnedUnlink, &ep)?;
+        self.verify(l)?;
+        if live_at(&self.directory, n, l)? {
+            return Ok(false);
+        }
+        match self.identity(n, l)? {
+            None => return Ok(true),
+            Some(cur) if cur == found => {}
+            Some(_) => return Ok(false),
+        }
+        verify_private_handle(&file, false).bctx(&ep, "revalidate unlink handle")?;
+        if candidate_identity(&file).bctx(&ep, "recheck unlink gen")? != (found_stable, found) {
+            return Ok(false);
+        }
+        win_fs::delete_handle(&file).bctx(&ep, "unlink owned file")?;
+        drop(file);
+        h(Boundary::AfterOwnedUnlink, &ep)?;
+        self.sync_dir();
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Windows NTFS backup namespace unit tests"
+)]
+mod tests {
+    use super::*;
+    use crate::backup::{Entry, Phase, Provenance, namespace_path};
+    use rusqlite::{Connection, OpenFlags};
+
+    struct FlagGuard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            self.0.with(|c| c.set(false));
+        }
+    }
+
+    fn set_flag(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> FlagGuard {
+        flag.with(|c| c.set(true));
+        FlagGuard(flag)
+    }
+    fn init_db(dir: &Path) -> (PathBuf, LiveFiles) {
+        let db = dir.join("fleet.db");
+        fs::write(&db, b"sqlite-main").unwrap();
+        (db.clone(), LiveFiles::capture(&db, None).unwrap())
+    }
+    fn stop_at(db: &Path, live: &LiveFiles, stop: Boundary) {
+        let mut h = |b, _: &Path| {
+            if b == stop {
+                Err(io::Error::other("stop").into())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(
+            Namespace::open_with_hook(db, true, live, &mut h).is_err(),
+            "stop {stop:?}"
+        );
+    }
+    fn open_gen(db: &Path, live: &LiveFiles) -> Option<Uuid> {
+        Namespace::open(db, false, live)
+            .unwrap()
+            .unwrap()
+            .directory_identity
+            .generation
+    }
+    fn mk(ns: &Namespace, name: &str, live: &LiveFiles) -> (File, Identity) {
+        ns.create_with_hook(name, live, &mut |_, _| Ok(())).unwrap()
+    }
+    fn mv(ns: &Namespace, from: &str, to: &str, id: Identity, live: &LiveFiles) -> Result<()> {
+        ns.rename_with_hook(from, to, id, live, &mut |_, _| Ok(()))
+    }
+
+    #[test]
+    fn rootless_and_unbound_probes_never_mutate_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let (ns_path, rp) = (
+            namespace_path(&db),
+            db.with_file_name("fleet.db.fleet-backups.json"),
+        );
+        assert!(Namespace::open(&db, false, &live).unwrap().is_none());
+        assert!(!ns_path.exists() && !rp.exists());
+
+        let (pdir, leaf) = win_fs::open_parent_and_leaf_no_follow(&ns_path).unwrap();
+        let dl = Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET;
+        drop(win_ipc_acl::create_private_child_dir_pinned(pdir.dir(), &leaf, dl).unwrap());
+        assert!(Namespace::open(&db, false, &live).unwrap().is_none());
+        assert!(!ns_path.join(LOCK_NAME).exists() && !rp.exists());
+        let nh = win_fs::open_dir_walk_no_follow(&ns_path).unwrap();
+        assert_eq!(read_ads_generation(&nh, true).unwrap(), None);
+
+        let stray = ns_path.join("foreign.txt");
+        drop(win_ipc_acl::create_private_file_new(&stray).unwrap());
+        assert!(Namespace::open(&db, false, &live).is_err());
+        fs::remove_file(&stray).unwrap();
+
+        let stage = ns_path.join("stage");
+        let mut sf = win_ipc_acl::create_private_file_new(&stage).unwrap();
+        sf.write_all(b"partial").unwrap();
+        drop(sf);
+        assert!(Namespace::open(&db, false, &live).is_err());
+        fs::remove_file(&stage).unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, live2) = init_db(dir2.path());
+        let bad_ns = namespace_path(&db2);
+        fs::create_dir(&bad_ns).unwrap();
+        assert!(Namespace::open(&db2, false, &live2).is_err());
+        let bh = win_fs::open_dir_walk_no_follow(&bad_ns).unwrap();
+        assert!(verify_private_handle(&bh, true).is_err());
+    }
+
+    #[test]
+    fn bootstrap_crash_boundaries_resume_and_refuse_corrupt_prefix() {
+        for stop in [
+            Boundary::NamespaceCreated,
+            Boundary::NamespaceGenerationSynced,
+            Boundary::EmptyRootReserved,
+            Boundary::BeforeMetadataRename,
+            Boundary::BeforeRootAppend,
+            Boundary::AfterRootAppend,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, live) = init_db(dir.path());
+            stop_at(&db, &live, stop);
+            let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+            let g = ns.directory_identity.generation;
+            drop(ns);
+            assert_eq!(open_gen(&db, &live), g);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        stop_at(&db, &live, Boundary::BeforeRootAppend);
+        let root_path = db.with_file_name("fleet.db.fleet-backups.json");
+        let marker = fs::read(namespace_path(&db).join("binding.pending")).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&root_path)
+            .unwrap()
+            .write_all(&marker[..10])
+            .unwrap();
+        assert!(Namespace::open(&db, false, &live).unwrap().is_none());
+        assert_eq!(fs::read(&root_path).unwrap(), marker[..10]);
+        drop(Namespace::open(&db, true, &live).unwrap().unwrap());
+        assert_eq!(fs::read(&root_path).unwrap(), marker);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, live2) = init_db(dir2.path());
+        stop_at(&db2, &live2, Boundary::BeforeRootAppend);
+        let rp2 = db2.with_file_name("fleet.db.fleet-backups.json");
+        OpenOptions::new()
+            .write(true)
+            .open(&rp2)
+            .unwrap()
+            .write_all(b"{corrupt")
+            .unwrap();
+        assert!(Namespace::open(&db2, true, &live2).is_err());
+    }
+
+    #[test]
+    fn namespace_lock_enforces_mutual_exclusion_and_rejects_bad_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+        let lock_path = ns.path.join(LOCK_NAME);
+        let e = Namespace::open(&db, false, &live).unwrap_err().to_string();
+        assert!(e.contains("another owner"));
+        assert_eq!(
+            fs::remove_file(&lock_path).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop(ns);
+        drop(Namespace::open(&db, false, &live).unwrap().unwrap());
+
+        let alias = dir.path().join("lock.alias");
+        fs::hard_link(&lock_path, &alias).unwrap();
+        assert!(Namespace::open(&db, false, &live).is_err());
+        fs::remove_file(&alias).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert!(Namespace::open(&db, false, &live).is_err());
+
+        fs::remove_file(&lock_path).unwrap();
+        assert!(Namespace::open(&db, false, &live).is_err());
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn ads_generation_authority_stray_fallback_and_unsupported_fs() {
+        let e128 = id_from_stable((7, u128::from(u64::MAX) + 1)).unwrap_err();
+        assert_eq!(e128.kind(), io::ErrorKind::Unsupported);
+
+        let dir0 = tempfile::tempdir().unwrap();
+        let (db0, live0) = init_db(dir0.path());
+        let g0 = set_flag(&FORCE_NO_STREAMS);
+        let e0 = Namespace::open(&db0, true, &live0).unwrap_err().to_string();
+        assert!(e0.contains("named streams") && !namespace_path(&db0).exists());
+        drop(g0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+        let (mut f, id) = mk(&ns, "stage", &live);
+        f.write_all(b"keep-me").unwrap();
+        drop(f);
+        let wrong = Identity {
+            generation: Some(Uuid::now_v7()),
+            ..id
+        };
+        assert!(!ns.unlink(OsStr::new("stage"), wrong, &live).unwrap());
+        assert_eq!(fs::read(ns.path.join("stage")).unwrap(), b"keep-me");
+        assert!(ns.unlink(OsStr::new("stage"), id, &live).unwrap());
+        assert!(!ns.path.join("stage").exists());
+
+        let stray_gen = ns.path.join(DOT_GEN);
+        let gen_bytes = encode_generation(Uuid::now_v7());
+        win_ipc_acl::create_private_file_new(&stray_gen)
+            .unwrap()
+            .write_all(&gen_bytes)
+            .unwrap();
+        assert!(ns.verify(&live).is_err());
+        drop(ns);
+        assert!(Namespace::open(&db, false, &live).is_err());
+        fs::remove_file(&stray_gen).unwrap();
+        drop(Namespace::open(&db, false, &live).unwrap().unwrap());
+
+        let dir_fb = tempfile::tempdir().unwrap();
+        let (db_fb, live_fb) = init_db(dir_fb.path());
+        let _g_fb = set_flag(&FORCE_NO_DIR_ADS);
+        let ns_fb = Namespace::open(&db_fb, true, &live_fb).unwrap().unwrap();
+        assert_eq!(ns_fb.dir_gen_mode, DirGenMode::DotGeneration);
+        assert!(ns_fb.path.join(DOT_GEN).is_file());
+        let g = ns_fb.directory_identity.generation;
+        drop(ns_fb);
+        assert_eq!(open_gen(&db_fb, &live_fb), g);
+    }
+
+    #[test]
+    fn reparse_hardlink_foreign_live_and_stage_sqlite_coexistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+
+        let (stage_file, id) = mk(&ns, "stage", &live);
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(ns.path.join("stage"), flags).unwrap();
+        conn.execute_batch("CREATE TABLE t(x INT); INSERT INTO t VALUES (1);")
+            .unwrap();
+        conn.close().unwrap();
+        sync(&stage_file).unwrap();
+        mv(&ns, "stage", ".bak-v1", id, &live).unwrap();
+        drop(stage_file);
+        assert!(ns.path.join(".bak-v1").is_file());
+
+        let (s2, id2) = mk(&ns, "stage", &live);
+        drop(s2);
+        assert!(mv(&ns, "stage", ".bak-v1", id2, &live).is_err());
+        assert!(ns.unlink(OsStr::new("stage"), id2, &live).unwrap());
+
+        let alias = dir.path().join("bak.hl");
+        fs::hard_link(ns.path.join(".bak-v1"), &alias).unwrap();
+        assert!(ns.identity(OsStr::new(".bak-v1"), &live).is_err());
+        assert!(ns.unlink(OsStr::new(".bak-v1"), id, &live).is_err());
+        fs::remove_file(&alias).unwrap();
+        assert!(live.protects(path_identity(&db).unwrap().unwrap()).unwrap());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, live2) = init_db(dir2.path());
+        let target = dir2.path().join("real-target");
+        win_ipc_acl::ensure_private_dir(&target).unwrap();
+        win_fs::create_ntfs_junction(&namespace_path(&db2), &target).unwrap();
+        assert!(Namespace::open(&db2, false, &live2).is_err());
+        assert!(Namespace::open(&db2, true, &live2).is_err());
+        assert_eq!(live_generation(dir2.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn slot_recovery_reclaims_only_safe_unpublished_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+
+        let (mut rn, _) = mk(&ns, "registry.next", &live);
+        rn.write_all(b"scratch").unwrap();
+        drop(rn);
+        drop(mk(&ns, "stage", &live).0);
+        ns.recover_slots(&Registry::default(), &live).unwrap();
+        assert!(!ns.path.join("registry.next").exists() && !ns.path.join("stage").exists());
+
+        drop(mk(&ns, "registry.next", &live).0);
+        let (mut st2, st2_id) = mk(&ns, "stage", &live);
+        st2.write_all(b"non-empty").unwrap();
+        drop(st2);
+        assert!(ns.recover_slots(&Registry::default(), &live).is_err());
+        assert!(ns.path.join("registry.next").exists() && ns.path.join("stage").exists());
+
+        let entry = Entry {
+            version: 1,
+            stage: format!(".bak-v1.tmp-{}", Uuid::now_v7()),
+            destination: ".bak-v1".into(),
+            identity: st2_id,
+            phase: Phase::Copying,
+            provenance: Provenance::Unresolved,
+            retry_cleanup_pending: false,
+            cleanup_plan: None,
+        };
+        ns.recover_slots(
+            &Registry {
+                entries: vec![entry],
+                ..Registry::default()
+            },
+            &live,
+        )
+        .unwrap();
+        assert!(!ns.path.join("registry.next").exists() && ns.path.join("stage").exists());
+    }
+}
