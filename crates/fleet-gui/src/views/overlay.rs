@@ -1017,37 +1017,34 @@ impl Render for ConfirmRemoveWorktree {
             .pt(px(space::TIGHT))
             .text_color(t.fg_tertiary)
             .child(path);
-        let (folder_in_intro, folder_by_option) = if offer_force && !needs_force {
-            (None, Some(folder))
-        } else {
-            (Some(folder), None)
-        };
         let mut dialog = Dialog::new("Remove this worktree?").subtitle(branch).body(
             div()
                 .type_xs()
                 .text_color(t.fg_secondary)
                 .child("The checkout is deleted from disk. Its sessions keep their history.")
-                .children(folder_in_intro),
+                .child(folder),
         );
         let show_force = needs_force || offer_force;
         if show_force {
-            let description = if needs_force {
-                format!("Needed because {}.", reasons.join(" and "))
+            let (label, description) = if needs_force {
+                (
+                    "Remove it anyway",
+                    format!("Needed because {}.", reasons.join(" and ")),
+                )
             } else {
-                "Needed if Fleet cannot check this worktree for changes.".to_owned()
+                (
+                    "Remove without a check",
+                    "If Fleet cannot check this worktree, changes that are not committed are lost."
+                        .to_owned(),
+                )
             };
             dialog = dialog.body(
-                div()
-                    .type_xs()
-                    .child(
-                        Checkbox::new("force-remove", "Remove it anyway", self.force)
-                            .description(description)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.force = !this.force;
-                                cx.notify();
-                            })),
-                    )
-                    .children(folder_by_option),
+                Checkbox::new("force-remove", label, self.force)
+                    .description(description)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.force = !this.force;
+                        cx.notify();
+                    })),
             );
         }
         let blocked = needs_force && !self.force;
