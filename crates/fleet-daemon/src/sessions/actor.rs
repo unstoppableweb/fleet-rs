@@ -555,10 +555,16 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
-        guard: Option<crate::reach::SendGuard>,
+        guard: Option<ParkGuard>,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
     },
+}
+
+#[derive(Clone)]
+pub(super) struct ParkGuard {
+    pub(super) reach: Option<crate::reach::SendGuard>,
+    pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
 }
 
 /// [`Command::HandoffPark`].
@@ -2833,7 +2839,10 @@ impl Actor {
                             ClosePolicy::Handoff,
                             reply,
                             None,
-                            guard.as_ref(),
+                            Some(&ParkGuard {
+                                reach: guard,
+                                dispatch_fence: None,
+                            }),
                         )
                         .await;
                     }
@@ -7377,16 +7386,16 @@ impl Actor {
         Ok(())
     }
 
-    /// `guard`: a handoff park's sender reach (`ClosePolicy::Handoff`),
-    /// checked again here after the park mark's write.
+    /// Check sender reach and restart ownership before committing to park.
     async fn close(
         &mut self,
         mode: CloseMode,
         policy: ClosePolicy,
         mut reply: Reply<()>,
         tree_stop: Option<&super::tree::TreeStop>,
-        guard: Option<&crate::reach::SendGuard>,
+        park_guard: Option<&ParkGuard>,
     ) {
+        let guard = park_guard.and_then(|park| park.reach.as_ref());
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
         if acp && reply.is_closed() {
             return;
@@ -7569,6 +7578,12 @@ impl Actor {
                     "Background tasks remained five minutes after wait expiry.",
                 );
             }
+        }
+        if let Some(fence) = park_guard.and_then(|park| park.dispatch_fence.as_ref())
+            && let Err(error) = fence.check()
+        {
+            let _ = reply.send(Err(error.unsent(UnsentCause::Superseded).into()));
+            return;
         }
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
         let closing = !stale()
