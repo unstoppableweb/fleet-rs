@@ -1466,9 +1466,13 @@ mod win_tests {
 
         let canon_db = std::fs::canonicalize(dir.path()).unwrap().join("fleet.db");
         let canon_wal = canon_db.with_file_name("fleet.db-wal");
+        let canon_shm = canon_db.with_file_name("fleet.db-shm");
         std::fs::write(&canon_wal, b"wal-data").unwrap();
+        std::fs::write(&canon_shm, b"shm-data").unwrap();
+        assert!(reject_database_alias(&canon_db).unwrap());
+        reject_database_sidecar_aliases(&canon_db).unwrap();
 
-        for target in [&canon_db, &canon_wal] {
+        for target in [&canon_db, &canon_wal, &canon_shm] {
             let _g = set_foreign(target);
             for err in [
                 crate::Store::open(&db, crate::StoreConfig::default()).unwrap_err(),

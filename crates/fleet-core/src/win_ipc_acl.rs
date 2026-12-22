@@ -654,12 +654,17 @@ fn verify_strict_owner(owner: Raw, usid: Raw) -> io::Result<()> {
 fn verify_user_or_default_owner(owner: Raw, user_sid: Raw, token_owner_sid: Raw) -> io::Result<()> {
     // SAFETY: `owner`, `user_sid`, and `token_owner_sid` are valid SID pointers when non-null.
     let ok = !owner.is_null()
-        && unsafe { EqualSid(owner, user_sid) != 0 || EqualSid(owner, token_owner_sid) != 0 };
+        && unsafe {
+            IsValidSid(owner) != 0
+                && (EqualSid(owner, user_sid) != 0
+                    || EqualSid(owner, token_owner_sid) != 0
+                    || IsWellKnownSid(owner, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
+        };
     ok.then_some(())
         .ok_or_else(|| denied("owned by another principal"))
 }
 
-/// Verifies `file` is owned by the current process `TokenUser` or default `TokenOwner` SID.
+/// Verifies `file` is owned by `TokenUser`, default `TokenOwner`, or `BUILTIN\Administrators`.
 pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
     let (_ub, usid) = current_user_sid()?;
     let (_ob, osid) = current_owner_sid()?;
@@ -3227,12 +3232,27 @@ mod tests {
 
     #[test]
     fn verify_handle_owner_current_user_accepts_own_and_rejects_system_file() {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSidToSidW(string_sid: P16, sid: M) -> i32;
+        }
+        let sid_from_str = |s: &str| -> (LocalMem, Raw) {
+            let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
+            let mut raw: Raw = ptr::null_mut();
+            // SAFETY: `wide` is NUL-terminated; Windows allocates `raw` via `LocalAlloc`.
+            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &raw mut raw) };
+            nz(ok != 0 && !raw.is_null()).unwrap();
+            (LocalMem(raw), raw)
+        };
+
         let dir = tempfile::tempdir().unwrap();
-        let own = dir.path().join("own.db");
-        std::fs::write(&own, b"db").unwrap();
         let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
-        let own_h = win_fs::open_file_walk_no_follow(&own, acc, win_fs::SHARE_ALL).unwrap();
-        verify_handle_owner_current_user(&own_h).unwrap();
+        for name in ["own.db", "own.db-wal"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"db").unwrap();
+            let h = win_fs::open_file_walk_no_follow(&path, acc, win_fs::SHARE_ALL).unwrap();
+            verify_handle_owner_current_user(&h).unwrap();
+        }
 
         // Owner check ignores inherited or explicit deny ACEs on user-owned files.
         let sid = current_user_sid_string().unwrap();
@@ -3249,18 +3269,25 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
 
-        // Elevated tokens create files with a distinct TokenOwner SID; accept either
-        // TokenUser or TokenOwner while still rejecting unrelated owners.
+        // Accept TokenUser, TokenOwner, or BUILTIN\Administrators (elevated-to-normal open);
+        // reject SYSTEM, TrustedInstaller, and unrelated user SIDs.
         let (_ub, usid) = current_user_sid().unwrap();
         let (_ob, osid) = current_owner_sid().unwrap();
         let (_, sys_ow, _, _g) = query_owner_and_dacl(&sys_h).unwrap();
+        let (_ab, admin_sid) = sid_from_str("S-1-5-32-544");
+        let (_sb, system_sid) = sid_from_str("S-1-5-18");
+        let (_ob2, other_user_sid) = sid_from_str("S-1-5-21-1-2-3-1001");
+
+        verify_user_or_default_owner(admin_sid, usid, usid).unwrap();
         verify_user_or_default_owner(sys_ow, usid, sys_ow).unwrap();
         verify_user_or_default_owner(usid, usid, sys_ow).unwrap();
-        assert_eq!(
-            verify_user_or_default_owner(sys_ow, usid, osid)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        for rejected in [system_sid, other_user_sid, sys_ow] {
+            assert_eq!(
+                verify_user_or_default_owner(rejected, usid, osid)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }
