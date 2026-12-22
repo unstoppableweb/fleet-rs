@@ -91,11 +91,7 @@ impl Env {
                         };
                         match closed {
                             Ok(()) => {
-                                let stop_ticket = live
-                                    .stop_cutoff
-                                    .lock()
-                                    .clone()
-                                    .map(|cutoff| self.attachments.cleanup_ticket(cutoff));
+                                let stop_ticket = live.stop_ticket.lock().take();
                                 return Ok(CloseOutcome {
                                     generation: expected.map(|(generation, _)| generation.clone()),
                                     stop_ticket,
@@ -121,11 +117,9 @@ impl Env {
                                 })?;
                         result?;
                         if mode == closing_mode || mode == CloseMode::Park {
-                            let stop_ticket = live
-                                .stop_cutoff
-                                .lock()
-                                .clone()
-                                .map(|cutoff| self.attachments.cleanup_ticket(cutoff));
+                            let stop_ticket = (mode == CloseMode::Stop)
+                                .then(|| live.stop_ticket.lock().take())
+                                .flatten();
                             return Ok(CloseOutcome {
                                 generation: None,
                                 stop_ticket,
@@ -220,9 +214,7 @@ impl Env {
                 let env = Arc::clone(self);
                 return tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close_cutoff(session, key, record)
-                        .await
-                        .map(|opt| opt.map(|cutoff| env.attachments.cleanup_ticket(cutoff)))
+                    env.retry_cold_acp_close_cutoff(session, key, record).await
                 })
                 .await
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
@@ -277,37 +269,42 @@ impl Env {
                 },
             });
         }
-        let mut stop_cutoff = None;
-        emitter
-            .state_committed(
-                self.store(),
-                WriteCmd::UpsertSession(session.clone()),
-                Some(previous),
-                &session,
-                None,
-                &self.turn_signal_tap,
-                (None, || {
-                    if target == SessionState::Stopped {
-                        stop_cutoff = Some(self.attachments.advance_stop_cutoff(id));
-                    }
-                }),
-            )
-            .await?;
-        let stop_ticket = stop_cutoff.map(|cutoff| self.attachments.cleanup_ticket(cutoff));
-        let parent = session.parent;
-        self.bus().publish(EventBody::SessionUpserted(session));
-        if let Some(hooks) = self.hooks() {
-            hooks.session_ended(super::SessionEnd {
-                session: id,
-                parent,
-                state: target,
-                ancestor,
-                turn_cut: false,
-                owned: None,
-                unused: None,
-                writer_life: None,
-            });
-        }
-        Ok(stop_ticket)
+        let env = Arc::clone(self);
+        tokio::spawn(async move {
+            let _claim = claim;
+            let mut stop_ticket = None;
+            emitter
+                .state_committed(
+                    env.store(),
+                    WriteCmd::UpsertSession(session.clone()),
+                    Some(previous),
+                    &session,
+                    None,
+                    &env.turn_signal_tap,
+                    (None, || {
+                        if target == SessionState::Stopped {
+                            stop_ticket = Some(env.attachments.stop_ticket(id));
+                        }
+                    }),
+                )
+                .await?;
+            let parent = session.parent;
+            env.bus().publish(EventBody::SessionUpserted(session));
+            if let Some(hooks) = env.hooks() {
+                hooks.session_ended(super::SessionEnd {
+                    session: id,
+                    parent,
+                    state: target,
+                    ancestor,
+                    turn_cut: false,
+                    owned: None,
+                    unused: None,
+                    writer_life: None,
+                });
+            }
+            Ok(stop_ticket)
+        })
+        .await
+        .map_err(|_| ServiceError::internal("session close commit task failed"))?
     }
 }

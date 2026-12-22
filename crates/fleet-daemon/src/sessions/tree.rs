@@ -261,15 +261,26 @@ mod tests {
             .path
     }
 
+    async fn wait_for(mut cond: impl FnMut() -> bool) {
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond() {
+            assert!(tokio::time::Instant::now() < dl);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
     #[tokio::test]
     async fn stop_scope_tree_cuts_off_and_discards_descendant_uploads() {
+        use fleet_core::model::{HarnessKind, HarnessRef};
         use fleet_harness::CloseMode;
+        use fleet_harness::fake::{FakeConfig, FakeDriver};
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
+        let drivers = crate::DriverRegistry::new()
+            .with(std::sync::Arc::new(FakeDriver::new(FakeConfig::default())));
         let k = crate::Kernel::open(
-            crate::Paths::new(&home),
+            crate::Paths::new(dir.path().join("home")),
             crate::DaemonConfig::default(),
-            crate::DriverRegistry::new(),
+            drivers,
             fleet_proc::Supervisor::new(),
         )
         .await
@@ -285,12 +296,10 @@ mod tests {
         let pre = k.attachments.admit_upload(c0);
         stop(r0, StopScope::Tree).await.unwrap();
         assert!(!r0_up.exists() && !c0_up.exists());
-        let err = k
+        let late = k
             .attachments
-            .stage_with_ticket_for_test(pre, "late.txt".into(), b"x".to_vec())
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Conflict);
+            .stage_with_ticket_for_test(pre, "l.txt".into(), b"x".to_vec());
+        assert_eq!(late.await.unwrap_err().code, ErrorCode::Conflict);
         assert!(!k.attachments.session_dir(c0).join("staged").exists());
 
         // 2. Cold descendant above caller reach stays unchanged with staged upload intact.
@@ -299,15 +308,10 @@ mod tests {
         let caller = crate::ctx::Caller::Unverified {
             conflicting_session_evidence: false,
         };
+        let adm = Some((k.reach.as_ref(), &caller));
         let err = k
             .sessions
-            .close_from_request(
-                &ctx,
-                r1,
-                StopScope::Tree,
-                CloseMode::Stop,
-                Some((k.reach.as_ref(), &caller)),
-            )
+            .close_from_request(&ctx, r1, StopScope::Tree, CloseMode::Stop, adm)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Unauthorized);
@@ -322,7 +326,55 @@ mod tests {
         stop(c2, StopScope::Session).await.unwrap();
         assert!(!c2_up.exists());
 
-        // 4. Kernel::shutdown cancels a sleeping detached cleanup retry immediately.
+        // 4. Cancelled live and cold stop requesters still run detached attachment cleanup.
+        let req = serde_json::json!({
+            "harness": HarnessRef::new(HarnessKind::Fake), "cwd": dir.path(), "no_endpoint": true
+        });
+        let live_id = k
+            .sessions
+            .create(&ctx, serde_json::from_value(req).unwrap())
+            .await
+            .unwrap()
+            .id;
+        let (cold_id, _) = put_pair(&k, plan, parked, plan).await;
+        k.deps.store.flush().await.unwrap();
+        for (sid, name) in [(live_id, "live.txt"), (cold_id, "cold.txt")] {
+            let up = stage(&k, sid, name).await;
+            let (etx, erx) = tokio::sync::oneshot::channel();
+            let (utx, urx) = std::sync::mpsc::channel();
+            let (etx, urx) = (
+                parking_lot::Mutex::new(Some(etx)),
+                parking_lot::Mutex::new(urx),
+            );
+            let st = k.deps.store.clone();
+            let blocker = tokio::spawn(async move {
+                let empty = fleet_store::WriteCmd::Batch(Vec::new());
+                st.write_if(empty, move || {
+                    etx.lock().take().unwrap().send(()).unwrap();
+                    urx.lock()
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .is_ok()
+                })
+                .await
+            });
+            erx.await.unwrap();
+            let (k_req, ctx_req) = (std::sync::Arc::clone(&k), ctx.clone());
+            let req = tokio::spawn(async move {
+                let _ = k_req
+                    .sessions
+                    .close_from_request(&ctx_req, sid, StopScope::Session, CloseMode::Stop, None)
+                    .await;
+            });
+            wait_for(|| k.deps.store.stats().queue_depth > 0).await;
+            req.abort();
+            let _ = req.await;
+            utx.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            wait_for(|| !up.exists() && k.attachments.active_cleanup_count() == 0).await;
+            assert!(!up.exists());
+        }
+
+        // 5. Kernel::shutdown cancels a sleeping detached cleanup retry immediately.
         let (r3, _) = put_pair(&k, plan, stopped, plan).await;
         let _r3_up = stage(&k, r3, "r3.txt").await;
         let lock = k.attachments.hold_shared_lock_for_test(r3);
@@ -330,11 +382,7 @@ mod tests {
         assert_eq!(k.attachments.active_cleanup_count(), 1);
         let t0 = std::time::Instant::now();
         k.shutdown().await;
-        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while k.attachments.active_cleanup_count() > 0 {
-            assert!(tokio::time::Instant::now() < dl);
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for(|| k.attachments.active_cleanup_count() == 0).await;
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         drop(lock);
     }

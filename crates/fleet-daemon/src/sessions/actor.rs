@@ -12017,8 +12017,7 @@ impl Actor {
             &self.env.turn_signal_tap,
             (settle.map(|turn| (self.env.as_ref(), turn)), || {
                 if snapshot.state == SessionState::Stopped {
-                    *self.live.stop_cutoff.lock() =
-                        Some(self.env.attachments.advance_stop_cutoff(self.id));
+                    *self.live.stop_ticket.lock() = Some(self.env.attachments.stop_ticket(self.id));
                 }
                 drop(holds.take());
             }),

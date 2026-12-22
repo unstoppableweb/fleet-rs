@@ -13,6 +13,12 @@ struct ForkCleanupDriver {
     unknown: bool,
     unsupported: bool,
     guarded: bool,
+    post_commit_stage: Mutex<
+        Option<(
+            crate::attachments::Attachments,
+            tokio::sync::oneshot::Sender<std::path::PathBuf>,
+        )>,
+    >,
 }
 
 impl ForkCleanupDriver {
@@ -94,10 +100,26 @@ impl fleet_harness::HarnessDriver for ForkCleanupDriver {
     async fn retry_acp_close(
         &self,
         spec: SessionSpec,
-        _key: NativeKey,
-        _previous: OperationId,
+        key: NativeKey,
+        previous: OperationId,
     ) -> Result<(), HarnessError> {
         self.check_launch(&spec.env, &spec.env_inherit, spec.check_open.as_ref())?;
+        let post_stage = self.post_commit_stage.lock().take();
+        if let Some((attachments, tx)) = post_stage {
+            let (journal, attempt) = (spec.acp_journal.as_ref().unwrap(), OperationId::new());
+            journal
+                .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
+                .await?;
+            let dl = std::time::Instant::now() + Duration::from_secs(5);
+            journal.finish_retry(&key, attempt, Ok(()), dl).await?;
+            let p = attachments
+                .stage_for_test(spec.session, "post.txt".into(), b"post".to_vec())
+                .await
+                .unwrap()
+                .path;
+            let _ = tx.send(p);
+            return Ok(());
+        }
         Err(HarnessError::Unavailable(
             "synthetic init diagnostic: /synthetic/private/adapter".into(),
         ))
@@ -928,5 +950,61 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
         operation.state,
         OperationState::Failed { settled: true, .. }
     ));
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_acp_close_retry_captures_cutoff_at_finish_retry() {
+    let driver = Arc::new(ForkCleanupDriver::default());
+    let (_dir, kernel, row, key) = recovery_rig(Arc::clone(&driver)).await;
+    let (env, previous) = (&kernel.sessions.env, OperationId::new());
+    let journal = Journal::new(env, None);
+    let close = AcpWork::Close(Timestamp(i64::MAX));
+    journal
+        .begin(&key, row.id, None, previous, close)
+        .await
+        .unwrap();
+    let mut failed = row.clone();
+    failed.state = SessionState::Failed {
+        reason: "synthetic".into(),
+    };
+    let fail = OperationFailure {
+        reason: "synthetic".into(),
+        settled: true,
+    };
+    env.store()
+        .write(WriteCmd::FinishAcpClose {
+            key: key.clone(),
+            attempt: previous,
+            row: failed.clone(),
+            outcome: Err(fail),
+        })
+        .await
+        .unwrap();
+    let pre = kernel
+        .attachments
+        .stage_for_test(row.id, "pre.txt".into(), b"pre".to_vec())
+        .await
+        .unwrap()
+        .path;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *driver.post_commit_stage.lock() = Some((kernel.attachments.clone(), tx));
+    let record = journal
+        .close_retry_candidate(row.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+    let ticket = env
+        .retry_cold_acp_close_cutoff(failed, key, record)
+        .await
+        .unwrap();
+    let post = rx.await.unwrap();
+    assert!(ticket.is_some());
+    kernel
+        .attachments
+        .discard_staged_batch(ticket.into_iter().collect())
+        .await;
+    assert!(!pre.exists() && std::fs::read(&post).unwrap() == b"post");
     kernel.shutdown().await;
 }
