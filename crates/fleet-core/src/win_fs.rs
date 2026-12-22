@@ -22,6 +22,8 @@ pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
 pub const FILE_READ_DATA: u32 = FILE_LIST_DIRECTORY;
+pub const FILE_WRITE_DATA: u32 = 0x0002;
+pub const FILE_APPEND_DATA: u32 = 0x0004;
 pub const FILE_TRAVERSE: u32 = 0x0020;
 pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 pub const DELETE: u32 = 0x0001_0000;
@@ -152,6 +154,16 @@ unsafe extern "system" {
     fn GetLogicalDrives() -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
     fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
+    fn GetVolumeInformationByHandleW(
+        f: H,
+        vn: *mut u16,
+        vl: u32,
+        sn: *mut u32,
+        mc: *mut u32,
+        fl: *mut u32,
+        fnm: *mut u16,
+        fln: u32,
+    ) -> i32;
     fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
     fn LCMapStringEx(
         locale: *const u16,
@@ -664,6 +676,98 @@ pub fn reopen_dir_handle_no_follow(dir: &File, access: u32, share: u32) -> io::R
     let (oe, dk) = (ChildDisposition::OpenExisting, ChildKind::Directory);
     // SAFETY: Null security descriptor is always valid for `open_rel_raw`.
     unsafe { open_rel_raw(dir, None, (access, share, oe, dk, 0), null_mut()) }
+}
+
+/// Reports whether the volume backing `handle` advertises `FILE_NAMED_STREAMS`.
+///
+/// # Errors
+/// Fails if `GetVolumeInformationByHandleW` fails on `handle`.
+pub fn volume_supports_named_streams(handle: &File) -> io::Result<bool> {
+    let (mut flags, n16, n32) = (0u32, null_mut(), null_mut());
+    // SAFETY: `handle` owns a valid file or directory handle and `flags` is writable.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw_handle(),
+            n16,
+            0,
+            n32,
+            n32,
+            &raw mut flags,
+            n16,
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((flags & 0x0004_0000) != 0) // FILE_NAMED_STREAMS
+}
+
+/// Opens or creates NTFS alternate data stream `:{stream}:$DATA` bound directly to `handle`.
+///
+/// # Errors
+/// Rejects invalid stream names (`InvalidInput`), maps unsupported stream operations to
+/// `Unsupported`, and propagates `NotFound` / `AlreadyExists` / OS errors.
+pub fn open_handle_ads(
+    handle: &File,
+    stream: &str,
+    access: u32,
+    share: u32,
+    create_new: bool,
+) -> io::Result<File> {
+    let valid_b = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    if stream.is_empty() || !stream.bytes().all(valid_b) || (share & !SHARE_ALL) != 0 {
+        return Err(err_k(ErrorKind::InvalidInput, "invalid stream or share"));
+    }
+    let mut w: Vec<u16> = format!(":{stream}:$DATA").encode_utf16().collect();
+    let n = u16::try_from(w.len() * 2).map_err(|_| err_k(ErrorKind::InvalidInput, "long"))?;
+    let mut us = UnicodeString {
+        length: n,
+        maximum_length: n,
+        buffer: w.as_mut_ptr(),
+    };
+    let mut oa = ObjectAttributes {
+        length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
+        root_directory: handle.as_raw_handle(),
+        object_name: &raw mut us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
+    let acc = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let disp = if create_new { FILE_CREATE } else { FILE_OPEN };
+    let opt = FILE_NON_DIRECTORY_FILE | 0x0000_0020; // FILE_SYNCHRONOUS_IO_NONALERT
+    // SAFETY: `handle`, `oa`, and `us` stay valid across `NtCreateFile`.
+    let st = unsafe {
+        NtCreateFile(
+            &raw mut h,
+            acc,
+            &raw mut oa,
+            &raw mut iosb,
+            null_mut(),
+            0x80,
+            share,
+            disp,
+            opt,
+            n0,
+            0,
+        )
+    };
+    if st < 0 {
+        if matches!(
+            st.cast_unsigned(),
+            0xC000_00BB | 0xC000_0010 | 0xC000_0033 | 0xC000_004F | 0xC000_000D
+        ) {
+            return Err(err_k(ErrorKind::Unsupported, "named streams unsupported"));
+        }
+        return Err(ntstatus_to_io_error(st));
+    }
+    if h.is_null() || h == INVALID_H {
+        return Err(io::Error::other("invalid stream handle"));
+    }
+    // SAFETY: `NtCreateFile` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(h) })
 }
 
 /// Opens or creates a single child relative to `dir` via `NtCreateFile` without following reparse points.
@@ -2692,6 +2796,67 @@ pub fn verify_local_reparse_chain_with(
     resolve_local_reparse_handle_with(path, is_local_drive).map(|_| ())
 }
 
+#[doc(hidden)]
+pub fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+    std::fs::create_dir(junction)?;
+    let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
+    let (sw, pw): (Vec<u16>, Vec<u16>) = (
+        OsStr::new(&format!(r"\??\{print}")).encode_wide().collect(),
+        OsStr::new(&print).encode_wide().collect(),
+    );
+    let long = || err_k(ErrorKind::InvalidInput, "junction path too long");
+    let sb = u16::try_from(sw.len() * 2).map_err(|_| long())?;
+    let pb = u16::try_from(pw.len() * 2).map_err(|_| long())?;
+    let dlen = 12u16
+        .checked_add(sb)
+        .and_then(|v| v.checked_add(pb))
+        .ok_or_else(long)?;
+    let mut buf = Vec::with_capacity(8 + usize::from(dlen));
+    buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+    for w in [dlen, 0, 0, sb, sb + 2, pb] {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (len, mut ret, n0) = (
+        u32::try_from(buf.len()).map_err(|_| long())?,
+        0u32,
+        null_mut(),
+    );
+    // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
+    unsafe {
+        let raw = CreateFileW(
+            jw.as_ptr(),
+            0x4000_0000,
+            SHARE_ALL,
+            ptr::null(),
+            3,
+            0x0220_0000,
+            n0,
+        );
+        if raw == INVALID_H {
+            return Err(io::Error::last_os_error());
+        }
+        let h = OwnedHandle::from_raw_handle(raw);
+        let ok = DeviceIoControl(
+            h.as_raw_handle(),
+            0x0009_00A4,
+            buf.as_ptr(),
+            len,
+            n0,
+            0,
+            &raw mut ret,
+            n0,
+        );
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::OpenOptions;
@@ -2741,49 +2906,7 @@ pub(crate) mod tests {
         fn SetKernelObjectSecurity(h: H, info: u32, sd: H) -> i32;
     }
 
-    pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
-        std::fs::create_dir(junction)?;
-        let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
-        let sub = format!(r"\??\{print}");
-        let sw: Vec<u16> = OsStr::new(&sub).encode_wide().collect();
-        let pw: Vec<u16> = OsStr::new(&print).encode_wide().collect();
-        let sb = u16::try_from(sw.len() * 2).unwrap();
-        let pb = u16::try_from(pw.len() * 2).unwrap();
-        let dlen = 8u16 + sb + 2 + pb + 2;
-        let mut buf = Vec::with_capacity(8 + usize::from(dlen));
-        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
-        for w in [dlen, 0, 0, sb, sb + 2, pb] {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
-            buf.extend_from_slice(&u.to_le_bytes());
-        }
-        let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
-        let (jp, bp, len) = (jw.as_ptr(), buf.as_ptr(), u32::try_from(buf.len()).unwrap());
-        let (mut ret, n0) = (0u32, null_mut());
-        // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
-        unsafe {
-            let raw = CreateFileW(jp, 0x4000_0000, SHARE_ALL, ptr::null(), 3, 0x0220_0000, n0);
-            if raw == INVALID_H {
-                return Err(io::Error::last_os_error());
-            }
-            let h = OwnedHandle::from_raw_handle(raw);
-            let ok = DeviceIoControl(
-                h.as_raw_handle(),
-                0x0009_00A4,
-                bp,
-                len,
-                n0,
-                0,
-                &raw mut ret,
-                n0,
-            );
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
+    pub(crate) use super::create_ntfs_junction;
 
     fn assert_denied<T: std::fmt::Debug>(res: io::Result<T>) {
         assert_eq!(res.unwrap_err().kind(), ErrorKind::PermissionDenied);
@@ -4376,5 +4499,39 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_ne!(s_ce, s_ce_swapped);
+    }
+
+    #[test]
+    fn handle_ads_open_create_exclusive_and_stream_capability() {
+        use std::io::{Read as _, Write as _};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open_dir_walk_no_follow(temp.path()).unwrap();
+        assert!(volume_supports_named_streams(&dir).unwrap());
+        for bad in ["", "a:b", r"a\b", "a/b", "bad\0name"] {
+            let err = open_handle_ads(&dir, bad, FILE_READ_DATA, SHARE_ALL, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        let fp = temp.path().join("item.dat");
+        std::fs::write(&fp, b"body").unwrap();
+        let acc = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let file = open_file_walk_no_follow(&fp, acc, SHARE_ALL).unwrap();
+        for base in [&dir, &file] {
+            let e =
+                open_handle_ads(base, "fleet-gen", FILE_READ_DATA, SHARE_ALL, false).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NotFound);
+            let mut s =
+                open_handle_ads(base, "fleet-gen", FILE_WRITE_DATA, SHARE_ALL, true).unwrap();
+            s.write_all(b"v2-token").unwrap();
+            s.sync_all().unwrap();
+            drop(s);
+            let e2 =
+                open_handle_ads(base, "fleet-gen", FILE_WRITE_DATA, SHARE_ALL, true).unwrap_err();
+            assert_eq!(e2.kind(), ErrorKind::AlreadyExists);
+            let mut r =
+                open_handle_ads(base, "fleet-gen", FILE_READ_DATA, SHARE_ALL, false).unwrap();
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"v2-token");
+        }
     }
 }
