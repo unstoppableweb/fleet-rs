@@ -130,8 +130,19 @@ impl ClaudeDriver {
 
     async fn shutdown_with_spill_drain_timeout(&self, #[cfg(windows)] drain_timeout: Duration) {
         #[cfg(windows)]
-        {
-            self.mcp_spills.lock().shutting_down = true;
+        let initializing: Vec<InitializingSession> = {
+            let mut spills = self.mcp_spills.lock();
+            spills.shutting_down = true;
+            spills
+                .initializing
+                .drain()
+                .map(|(_, entry)| entry)
+                .collect()
+        };
+        #[cfg(windows)]
+        for entry in initializing {
+            entry.cancel.cancel();
+            let _ = entry.child.kill_tree();
         }
         let sessions: Vec<Arc<ClaudeSession>> = self
             .live
@@ -429,8 +440,51 @@ impl HarnessDriver for ClaudeDriver {
             },
         );
 
+        #[cfg(windows)]
+        let mut init_reg = {
+            let mut spills = self.mcp_spills.lock();
+            if spills.shutting_down {
+                None
+            } else {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                spills.initializing.insert(
+                    key,
+                    InitializingSession {
+                        child: Arc::clone(&child),
+                        cancel: cancel.clone(),
+                    },
+                );
+                Some((
+                    InitializingGuard {
+                        spills: Arc::clone(&self.mcp_spills),
+                        key: Some(key),
+                    },
+                    cancel,
+                ))
+            }
+        };
+        #[cfg(all(windows, test))]
+        if init_reg.is_some()
+            && let Some(tx) = self.test_hooks.on_initializing.lock().take()
+        {
+            let _ = tx.send(());
+        }
+
         // `initialize` proves the child is alive and speaks the protocol,
         // and registers the in-band fleet tool server when there is one.
+        #[cfg(windows)]
+        let init = match &init_reg {
+            Some((_, init_cancel)) => tokio::select! {
+                biased;
+                () = init_cancel.cancelled() => Err(HarnessError::Closed),
+                res = tokio::time::timeout(
+                    cfg.startup_timeout + Duration::from_secs(5),
+                    link.initialize(spec.system_prompt_append),
+                ) => res.unwrap_or(Err(HarnessError::Timeout("initialize"))),
+            },
+            None => Err(HarnessError::Closed),
+        };
+        #[cfg(not(windows))]
         let init = tokio::time::timeout(
             cfg.startup_timeout + Duration::from_secs(5),
             link.initialize(spec.system_prompt_append),
@@ -438,12 +492,25 @@ impl HarnessDriver for ClaudeDriver {
         .await
         .unwrap_or(Err(HarnessError::Timeout("initialize")));
         if let Err(error) = init {
+            #[cfg(windows)]
+            let canceled = init_reg
+                .as_ref()
+                .is_none_or(|(_, cancel)| cancel.is_cancelled());
+            #[cfg(windows)]
+            drop(init_reg);
             let _ = child.kill_tree();
             link.abort_and_wait().await;
             #[cfg(windows)]
             if let Some(barrier) = mcp_cleanup_barrier {
                 barrier.wait().await;
             }
+            #[cfg(windows)]
+            let error = if canceled {
+                HarnessError::Closed
+            } else {
+                startup_error(error, &child)
+            };
+            #[cfg(not(windows))]
             let error = startup_error(error, &child);
             confirm_failed_fork_reap(fork_discard, child);
             return Err(error);
@@ -470,7 +537,12 @@ impl HarnessDriver for ClaudeDriver {
         }
         #[cfg(windows)]
         let inserted = {
-            let spills = self.mcp_spills.lock();
+            let mut spills = self.mcp_spills.lock();
+            if let Some((guard, _)) = init_reg.as_mut()
+                && let Some(init_key) = guard.key.take()
+            {
+                spills.initializing.remove(&init_key);
+            }
             if spills.shutting_down {
                 false
             } else {
@@ -617,11 +689,34 @@ fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
 }
 
 #[cfg(windows)]
+#[derive(Debug)]
+struct InitializingSession {
+    child: Arc<Child>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(windows)]
+struct InitializingGuard {
+    spills: Arc<Mutex<McpSpillRegistry>>,
+    key: Option<u64>,
+}
+
+#[cfg(windows)]
+impl Drop for InitializingGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.spills.lock().initializing.remove(&key);
+        }
+    }
+}
+
+#[cfg(windows)]
 #[derive(Debug, Default)]
 struct McpSpillRegistry {
     shutting_down: bool,
     next_key: u64,
     active: HashMap<u64, TempMcpCleanupBarrier>,
+    initializing: HashMap<u64, InitializingSession>,
 }
 
 #[cfg(all(windows, test))]
@@ -635,6 +730,7 @@ struct BeforeLiveInsertHook {
 struct DriverTestHooks {
     spill_hooks: Mutex<Option<SpillTestHooks>>,
     before_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_initializing: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     before_live_insert: Mutex<Option<BeforeLiveInsertHook>>,
 }
 
@@ -1265,8 +1361,6 @@ mod tests {
     async fn windows_mcp_config_spill_cleans_up_on_spawn_and_init_failure() {
         use std::os::windows::process::CommandExt as _;
 
-        use fleet_harness::{McpServerSpec, McpTransport};
-
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1276,27 +1370,7 @@ mod tests {
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
 
-        let make_spec = || {
-            let mut spec = SessionSpec::new(
-                fleet_core::SessionId::new(),
-                HarnessKind::Claude,
-                cwd.clone(),
-            );
-            for i in 0..220 {
-                spec.mcp_servers.push(McpServerSpec {
-                    name: format!("server_{i:03}").into(),
-                    transport: McpTransport::Stdio {
-                        command: "node".into(),
-                        args: vec![
-                            "--experimental-flag".into(),
-                            format!("mcp-server-script-{i:03}.mjs"),
-                        ],
-                        env: vec![("API_TOKEN".into(), format!("token-{i}"))],
-                    },
-                });
-            }
-            spec
-        };
+        let make_spec = || make_oversized_mcp_spec(cwd.clone());
 
         // Case 1: spawn failure (missing binary) cleans up spill file immediately.
         let missing_driver = ClaudeDriver::new(
@@ -1446,33 +1520,14 @@ fn main() {
         use std::sync::mpsc::sync_channel;
         use std::task::{Context, Poll, Waker};
 
-        use fleet_harness::{McpServerSpec, McpTransport};
-
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
 
         // 1. Failing open-authority check returns before creating the spill directory.
         let denied_run_dir = dir.path().join("run-denied");
-        let mut denied_spec = SessionSpec::new(
-            fleet_core::SessionId::new(),
-            HarnessKind::Claude,
-            cwd.clone(),
-        );
+        let mut denied_spec = make_oversized_mcp_spec(cwd.clone());
         denied_spec.check_open = Some(Arc::new(|| Err(HarnessError::Closed)));
-        for i in 0..220 {
-            denied_spec.mcp_servers.push(McpServerSpec {
-                name: format!("server_{i:03}").into(),
-                transport: McpTransport::Stdio {
-                    command: "node".into(),
-                    args: vec![
-                        "--experimental-flag".into(),
-                        format!("mcp-server-script-{i:03}.mjs"),
-                    ],
-                    env: vec![("API_TOKEN".into(), format!("token-{i}"))],
-                },
-            });
-        }
         let denied_driver = ClaudeDriver::new(
             ClaudeConfig {
                 binary: dir.path().join("missing-claude.exe"),
@@ -1783,6 +1838,14 @@ use std::io::{BufRead as _, Write as _};
 
 fn main() {
     let stdin = std::io::stdin();
+    if std::env::args().any(|a| a == "--hang-init") {
+        for rest in stdin.lock().lines() {
+            if rest.is_err() {
+                break;
+            }
+        }
+        return;
+    }
     let mut line = String::new();
     let n = stdin.lock().read_line(&mut line).expect("read initialize");
     assert!(n > 0 && line.contains("\"subtype\":\"initialize\""));
@@ -1822,7 +1885,7 @@ fn main() {
 
         let driver = ClaudeDriver::new(
             ClaudeConfig {
-                binary: fixture_exe,
+                binary: fixture_exe.clone(),
                 runtime_dir: Some(run_dir.clone()),
                 ..ClaudeConfig::default()
             },
@@ -1886,6 +1949,46 @@ fn main() {
             Err(HarnessError::Closed)
         ));
         assert!(std::fs::read_dir(&run_dir).unwrap().next().is_none());
+
+        // Shutdown while a spawned child is blocked inside initialize cancels and cleans up promptly.
+        let hang_run_dir = dir.path().join("run-init-hang");
+        let hang_driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: fixture_exe,
+                runtime_dir: Some(hang_run_dir.clone()),
+                startup_timeout: Duration::from_secs(30),
+                extra_args: vec!["--hang-init".into()],
+                ..ClaudeConfig::default()
+            },
+            Supervisor::new(),
+        );
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+        *hang_driver.test_hooks.on_initializing.lock() = Some(init_tx);
+        let hang_open_driver = hang_driver.clone();
+        let (sink3, _events3) = fleet_harness::sink::channel(8);
+        let hang_open = tokio::spawn(async move {
+            hang_open_driver
+                .open(make_oversized_mcp_spec(dir.path().join("work")), sink3)
+                .await
+                .map(|_| ())
+        });
+        tokio::time::timeout(Duration::from_secs(10), init_rx)
+            .await
+            .expect("open entered initializing state")
+            .expect("init sender intact");
+        assert_eq!(std::fs::read_dir(&hang_run_dir).unwrap().count(), 1);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            hang_driver.shutdown_with_spill_drain_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .expect("shutdown canceled initializing child inside budget");
+        assert_eq!(hang_driver.active_spill_count(), 0);
+        assert!(std::fs::read_dir(&hang_run_dir).unwrap().next().is_none());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), hang_open).await,
+            Ok(Ok(Err(HarnessError::Closed)))
+        ));
     }
 
     #[cfg(windows)]

@@ -1153,6 +1153,62 @@ fn windows_claude_relative_literal(trimmed: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+fn windows_claude_drive_uri(trimmed: &str) -> Option<PathBuf> {
+    let rest = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &trimmed[7..])?;
+    let rest = if rest
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    let after_slash = rest.strip_prefix('/')?;
+    if !fleet_core::file_uri::is_windows_drive_path(after_slash)
+        || after_slash.contains(['\\', '?', '#'])
+        || after_slash.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let hex = |b: u8| u8::try_from(char::from(b).to_digit(16)?).ok();
+    let bytes = after_slash.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let val = (bytes.get(i + 1).copied().and_then(hex)? << 4)
+                | bytes.get(i + 2).copied().and_then(hex)?;
+            if val == 0 || matches!(val, b'/' | b'\\') {
+                return None;
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) || decoded[2..].contains('\\') {
+        return None;
+    }
+    let tail = &decoded[3..];
+    if !tail.is_empty()
+        && tail
+            .strip_suffix('/')
+            .unwrap_or(tail)
+            .split('/')
+            .any(fleet_core::file_uri::is_invalid_windows_component)
+    {
+        return None;
+    }
+    Some(PathBuf::from(decoded.replace('/', r"\")))
+}
+
 fn reference_path(
     uri: &str,
     kind: fleet_core::model::HarnessKind,
@@ -1169,13 +1225,9 @@ fn reference_path(
             .get(..7)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
         {
-            if let Some(relative) = windows_claude_relative_literal(trimmed) {
-                return Ok(relative);
-            }
-            let parsed = fleet_core::file_uri::parse_local_file_uri(trimmed)
-                .filter(|path| !path.starts_with(r"\\"))
-                .ok_or_else(refused_reference)?;
-            return Ok(PathBuf::from(parsed.as_ref()));
+            return windows_claude_relative_literal(trimmed)
+                .or_else(|| windows_claude_drive_uri(trimmed))
+                .ok_or_else(refused_reference);
         }
     }
     let target = if matches!(kind, Claude | Codex)
@@ -1923,22 +1975,10 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_claude_bound_resource_renders_as_at_mention_with_client_composed() {
-        use std::os::windows::process::CommandExt as _;
-
-        use fleet_core::TurnId;
-        use fleet_core::model::HarnessKind;
-        use fleet_harness::{CloseMode, HarnessDriver as _, SessionSpec};
-        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let base = tempfile::tempdir().unwrap();
-        let home = base.path().join("fleet");
-        let work = base.path().join("work");
-        fs::create_dir_all(&work).unwrap();
-        let paths = Paths::new(&home);
+    async fn test_claude_kernel(
+        home: &Path,
+    ) -> (Arc<crate::kernel::Kernel>, crate::server::InstanceLock) {
+        let paths = Paths::new(home);
         let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
         let kernel = crate::kernel::Kernel::open_after_sweep(
             paths,
@@ -1954,6 +1994,26 @@ mod tests {
         )
         .await
         .unwrap();
+        (kernel, lock)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_bound_resource_renders_as_at_mention_with_client_composed() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::TurnId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{CloseMode, HarnessDriver as _, SessionSpec};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
 
         let note = work.join("note#appendix.md");
         fs::write(&note, b"synthetic").unwrap();
@@ -2126,31 +2186,18 @@ fn main() {
         let work = base.path().join("work");
         let sub = work.join("sub");
         fs::create_dir_all(&sub).unwrap();
-        let paths = Paths::new(&home);
-        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
-        let kernel = crate::kernel::Kernel::open_after_sweep(
-            paths,
-            crate::config::DaemonConfig {
-                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
-                ..crate::config::DaemonConfig::default()
-            },
-            crate::DriverRegistry::new(),
-            fleet_proc::Supervisor::new(),
-            crate::endpoints::RoutingConfig::default(),
-            &fleet_proc::SweepReport::default(),
-            &lock,
-        )
-        .await
-        .unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
 
         let notes = work.join("notes.md");
         let readme = work.join("README");
         let spaced = work.join("my file.txt");
+        let cafe = work.join("caf\u{00e9}.txt");
         let nested = sub.join("notes.md");
         let protected = home.join("daemon-state.txt");
         fs::write(&notes, b"synthetic").unwrap();
         fs::write(&readme, b"synthetic").unwrap();
         fs::write(&spaced, b"synthetic").unwrap();
+        fs::write(&cafe, b"synthetic").unwrap();
         fs::write(&nested, b"synthetic").unwrap();
         fs::write(&protected, b"synthetic").unwrap();
 
@@ -2170,11 +2217,19 @@ fn main() {
             spaced.canonicalize().unwrap().to_str().unwrap(),
         )
         .unwrap();
+        let expected_cafe = fleet_core::file_uri::try_path_to_literal_uri(
+            cafe.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
         let expected_nested = fleet_core::file_uri::try_path_to_literal_uri(
             nested.canonicalize().unwrap().to_str().unwrap(),
         )
         .unwrap();
         let trimmed_upper_drive = format!("  {}", expected_notes.replacen("file://", "FILE://", 1));
+        let encoded_upper_spaced = format!("FILE://{}/my%20file.txt", &expected_work[7..]);
+        let encoded_cafe = format!("{expected_work}/caf%C3%A9.txt");
+        let encoded_localhost_spaced =
+            format!("file://localhost{}/my%20file.txt", &expected_work[7..]);
 
         let attachments = Attachments::new(&kernel.deps.paths);
         let work_receiver = Some((
@@ -2203,34 +2258,37 @@ fn main() {
         ));
 
         for (raw, receiver, expected) in [
-            ("file://notes.md", work_receiver.clone(), &expected_notes),
-            ("FILE://notes.md", work_receiver.clone(), &expected_notes),
-            ("  file://notes.md", work_receiver.clone(), &expected_notes),
-            ("FILE://README", work_receiver.clone(), &expected_readme),
-            (
-                "  file://my file.txt",
-                work_receiver.clone(),
-                &expected_spaced,
-            ),
-            ("file://./notes.md", work_receiver.clone(), &expected_notes),
-            ("FILE://./notes.md", work_receiver.clone(), &expected_notes),
-            (
-                "file://./sub/notes.md",
-                work_receiver.clone(),
-                &expected_nested,
-            ),
-            ("file://notes.md", sub_receiver.clone(), &expected_nested),
-            ("file://.", work_receiver.clone(), &expected_work),
-            ("file://./", work_receiver.clone(), &expected_work),
+            ("file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://notes.md", &work_receiver, &expected_notes),
+            ("  file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://README", &work_receiver, &expected_readme),
+            ("  file://my file.txt", &work_receiver, &expected_spaced),
+            ("file://./notes.md", &work_receiver, &expected_notes),
+            ("FILE://./notes.md", &work_receiver, &expected_notes),
+            ("file://./sub/notes.md", &work_receiver, &expected_nested),
+            ("file://notes.md", &sub_receiver, &expected_nested),
+            ("file://.", &work_receiver, &expected_work),
+            ("file://./", &work_receiver, &expected_work),
             (
                 trimmed_upper_drive.as_str(),
-                work_receiver.clone(),
+                &work_receiver,
                 &expected_notes,
+            ),
+            (
+                encoded_upper_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+            (encoded_cafe.as_str(), &work_receiver, &expected_cafe),
+            (
+                encoded_localhost_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
             ),
         ] {
             let input = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
             let bound = attachments
-                .reference_blocks(&input, receiver, false)
+                .reference_blocks(&input, receiver.clone(), false)
                 .await
                 .unwrap_or_else(|err| panic!("expected cwd-relative literal {raw} to bind: {err}"));
             assert_eq!(bound.len(), 1, "{raw}");
@@ -2310,22 +2368,7 @@ fn main() {
         let sub = work.join("sub");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("notes.md"), b"synthetic").unwrap();
-        let paths = Paths::new(&home);
-        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
-        let kernel = crate::kernel::Kernel::open_after_sweep(
-            paths,
-            crate::config::DaemonConfig {
-                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
-                ..crate::config::DaemonConfig::default()
-            },
-            crate::DriverRegistry::new(),
-            fleet_proc::Supervisor::new(),
-            crate::endpoints::RoutingConfig::default(),
-            &fleet_proc::SweepReport::default(),
-            &lock,
-        )
-        .await
-        .unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
 
         let attachments = Attachments::new(&kernel.deps.paths);
         let work_receiver = Some((
@@ -2351,6 +2394,15 @@ fn main() {
             "file://%2e%2e",
             "file://notes.md?x=1",
             "file://notes.md#frag",
+            "file:///C:/work/my%2",
+            "file:///C:/work/my%ZZ",
+            "file:///C:/work/my%00file.txt",
+            "file:///C:/work/a%2Fb.txt",
+            "file:///C:/work/a%5Cb.txt",
+            "file:///C:/work/bad%FF.txt",
+            "file:///C:/work/%2e%2e/other.txt",
+            "file:///C:/work/notes.md%3Aads",
+            "file:///C:/work/C%4FN",
         ] {
             let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
             assert!(
