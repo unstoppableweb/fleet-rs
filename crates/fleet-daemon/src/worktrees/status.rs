@@ -1589,11 +1589,15 @@ impl Inner {
 
     /// Checks local fallback refs, including an absent base that may have
     /// been recreated, without git or repository-wide work.
+    /// Returns `true` when any probed local ref is currently in
+    /// `LocalRefState::Unknown`.
     /// Remote bases retain the existing metadata-only status path.
-    async fn refresh_scanned_local_base(&self, id: WorktreeId) {
+    async fn refresh_scanned_local_base(&self, id: WorktreeId) -> bool {
         let target = {
             let state = self.state.read();
-            let Some(entry) = state.get(id) else { return };
+            let Some(entry) = state.get(id) else {
+                return false;
+            };
             let local = entry.diff_local_ref.as_ref().map(|reference| {
                 (
                     reference.clone(),
@@ -1618,7 +1622,7 @@ impl Inner {
             })
         };
         let Some((project, attached, repository, probes)) = target else {
-            return;
+            return false;
         };
         let cache = Arc::clone(
             self.packed_refs
@@ -1627,20 +1631,35 @@ impl Inner {
                 .or_default(),
         );
         let common = repository.clone();
+        let retry_interval = self.deps.watch_source.base_poll_interval();
         let current = tokio::task::spawn_blocking(move || {
+            let now = std::time::Instant::now();
             let mut cache = cache.lock();
-            probes.iter().flatten().any(|(reference, recorded)| {
-                local_ref_probe_changed(&common, reference, recorded.as_ref(), &mut cache)
-            })
+            let mut should_refresh = false;
+            let mut any_unknown = false;
+            for (reference, recorded) in probes.iter().flatten() {
+                let outcome = local_ref_probe_changed(
+                    &common,
+                    reference,
+                    recorded.as_ref(),
+                    &mut cache,
+                    now,
+                    retry_interval,
+                );
+                should_refresh |= outcome.should_refresh;
+                any_unknown |= outcome.unknown;
+            }
+            (should_refresh, any_unknown)
         })
         .await;
-        if matches!(current, Ok(true)) {
+        if matches!(current, Ok((true, _))) {
             if attached {
                 self.refresh_user_tracking(&repository, true).await;
             } else {
                 self.refresh_tracking(project, &repository, true).await;
             }
         }
+        matches!(current, Ok((_, true)))
         // Default-only local refs keep the existing stat-based scan check;
         // explicit local choices additionally receive targeted watcher refreshes.
     }
@@ -1665,7 +1684,7 @@ impl Inner {
             self.handle_stale_link(id, stale_path, why).await;
             return;
         }
-        self.refresh_scanned_local_base(id).await;
+        let local_ref_unknown = self.refresh_scanned_local_base(id).await;
 
         // Fingerprint first (blocking stats, off the workers): it must be read
         // after the scan and judged against the scan's start time.
@@ -1704,7 +1723,7 @@ impl Inner {
                         .is_some_and(|committed| committed.base == entry.diff_base)
             });
             let committed_current = cache.is_some();
-            let diff_current = !diff_failed && committed_current;
+            let diff_current = diff_is_current(diff_failed, committed_current, local_ref_unknown);
             let resolve = !entry.diff_base_ready;
             let rerun = !committed_current
                 && (committed_collected || !diff_failed)
@@ -2162,17 +2181,81 @@ pub(super) async fn status_consumer(
     }
 }
 
+/// Per-repository cache for fast local branch ref reads and bounded retry
+/// throttling when a ref stays in `LocalRefState::Unknown`.
+#[derive(Debug, Default)]
+pub(super) struct LocalRefCache {
+    packed: attach::PackedRefsCache,
+    unknown_refreshed_at: HashMap<CompactString, std::time::Instant>,
+}
+
+/// Outcome of probing one local branch ref against its recorded oid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalRefProbeOutcome {
+    should_refresh: bool,
+    unknown: bool,
+}
+
+impl LocalRefCache {
+    fn evaluate_probe(
+        &mut self,
+        reference: &str,
+        state: &attach::LocalRefState,
+        recorded: Option<&CompactString>,
+        now: std::time::Instant,
+        retry_interval: Duration,
+    ) -> LocalRefProbeOutcome {
+        match state {
+            attach::LocalRefState::Present(oid) => {
+                let was_unknown = self.unknown_refreshed_at.remove(reference).is_some();
+                LocalRefProbeOutcome {
+                    should_refresh: was_unknown || recorded != Some(oid),
+                    unknown: false,
+                }
+            }
+            attach::LocalRefState::Absent => {
+                let was_unknown = self.unknown_refreshed_at.remove(reference).is_some();
+                LocalRefProbeOutcome {
+                    should_refresh: was_unknown || recorded.is_some(),
+                    unknown: false,
+                }
+            }
+            attach::LocalRefState::Unknown => {
+                let due = self
+                    .unknown_refreshed_at
+                    .get(reference)
+                    .is_none_or(|&last| now.saturating_duration_since(last) >= retry_interval);
+                if due {
+                    self.unknown_refreshed_at
+                        .insert(CompactString::from(reference), now);
+                }
+                LocalRefProbeOutcome {
+                    should_refresh: due,
+                    unknown: true,
+                }
+            }
+        }
+    }
+}
+
+const fn diff_is_current(
+    diff_failed: bool,
+    committed_current: bool,
+    local_ref_unknown: bool,
+) -> bool {
+    !diff_failed && committed_current && !local_ref_unknown
+}
+
 fn local_ref_probe_changed(
     common: &Path,
     reference: &str,
     recorded: Option<&CompactString>,
-    cache: &mut attach::PackedRefsCache,
-) -> bool {
-    match attach::read_local_ref_state(common, reference, cache) {
-        attach::LocalRefState::Present(oid) => recorded != Some(&oid),
-        attach::LocalRefState::Absent => recorded.is_some(),
-        attach::LocalRefState::Unknown => true,
-    }
+    cache: &mut LocalRefCache,
+    now: std::time::Instant,
+    retry_interval: Duration,
+) -> LocalRefProbeOutcome {
+    let state = attach::read_local_ref_state(common, reference, &mut cache.packed);
+    cache.evaluate_probe(reference, &state, recorded, now, retry_interval)
 }
 
 /// Reacts to project lifecycle events: a removed project's watcher goes away.
@@ -2354,6 +2437,100 @@ mod tracking_tests {
         assert_eq!(choices.iter().filter(|choice| **choice == main).count(), 1);
     }
 
+    #[test]
+    fn unknown_local_ref_throttles_refreshes_until_interval_or_state_change() {
+        let mut cache = LocalRefCache::default();
+        let retry = Duration::from_secs(60);
+        let t0 = std::time::Instant::now();
+        let oid = CompactString::from("f".repeat(40));
+        let mut refreshes = 0usize;
+        let mut step = |state: &attach::LocalRefState,
+                        recorded: Option<&CompactString>,
+                        at: std::time::Instant| {
+            let outcome = cache.evaluate_probe("refs/heads/main", state, recorded, at, retry);
+            refreshes += usize::from(outcome.should_refresh);
+            (outcome, refreshes)
+        };
+
+        // First Unknown triggers one refresh and never marks diff current.
+        let (first, count) = step(&attach::LocalRefState::Unknown, None, t0);
+        assert_eq!(count, 1);
+        assert!(first.unknown);
+        assert!(!diff_is_current(false, true, first.unknown));
+
+        // Second Unknown inside retry interval does not trigger another refresh,
+        // while still refusing to treat the diff result as current/unchanged.
+        let (second, count) = step(
+            &attach::LocalRefState::Unknown,
+            None,
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(count, 1);
+        assert!(second.unknown);
+        assert!(!diff_is_current(false, true, second.unknown));
+
+        // Advancing past the retry interval triggers the next bounded refresh.
+        let (after_retry, count) = step(&attach::LocalRefState::Unknown, None, t0 + retry);
+        assert_eq!(count, 2);
+        assert!(after_retry.unknown);
+        assert!(!diff_is_current(false, true, after_retry.unknown));
+
+        // Another Unknown inside the new window stays throttled.
+        let (inside_next, count) = step(
+            &attach::LocalRefState::Unknown,
+            None,
+            t0 + retry + Duration::from_secs(1),
+        );
+        assert_eq!(count, 2);
+        assert!(inside_next.unknown);
+
+        // Transitioning out of Unknown to Absent triggers a refresh and clears
+        // the throttle so steady-state Absent no longer refreshes.
+        let (recovered_absent, count) = step(
+            &attach::LocalRefState::Absent,
+            None,
+            t0 + retry + Duration::from_secs(2),
+        );
+        assert_eq!(count, 3);
+        assert!(!recovered_absent.unknown);
+        assert!(diff_is_current(false, true, recovered_absent.unknown));
+
+        let (steady_absent, count) = step(
+            &attach::LocalRefState::Absent,
+            None,
+            t0 + retry + Duration::from_secs(3),
+        );
+        assert_eq!(count, 3);
+        assert!(!steady_absent.unknown);
+
+        // Transitioning from Unknown to Present triggers a refresh even when
+        // the oid matches the previously recorded value.
+        let (unknown_again, count) = step(
+            &attach::LocalRefState::Unknown,
+            Some(&oid),
+            t0 + retry + Duration::from_secs(4),
+        );
+        assert_eq!(count, 4);
+        assert!(unknown_again.unknown);
+
+        let (recovered_present, count) = step(
+            &attach::LocalRefState::Present(oid.clone()),
+            Some(&oid),
+            t0 + retry + Duration::from_secs(5),
+        );
+        assert_eq!(count, 5);
+        assert!(!recovered_present.unknown);
+        assert!(diff_is_current(false, true, recovered_present.unknown));
+
+        let (steady_present, count) = step(
+            &attach::LocalRefState::Present(oid.clone()),
+            Some(&oid),
+            t0 + retry + Duration::from_secs(6),
+        );
+        assert_eq!(count, 5);
+        assert!(!steady_present.unknown);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_unknown_packed_refs_triggers_refresh_when_recorded_absent() -> std::io::Result<()> {
@@ -2363,48 +2540,74 @@ mod tracking_tests {
         let common = tmp.path().join("common");
         std::fs::create_dir_all(&common)?;
         let packed = common.join("packed-refs");
-        let mut cache = attach::PackedRefsCache::default();
+        let mut cache = LocalRefCache::default();
+        let retry = Duration::from_secs(60);
+        let now = std::time::Instant::now();
         let oid = CompactString::from("e".repeat(40));
 
         // Absent packed-refs does not trigger refresh when recorded oid is None.
-        assert!(!local_ref_probe_changed(
-            &common,
-            "refs/heads/main",
-            None,
-            &mut cache
-        ));
-        assert!(local_ref_probe_changed(
-            &common,
-            "refs/heads/main",
-            Some(&oid),
-            &mut cache
-        ));
+        assert_eq!(
+            local_ref_probe_changed(&common, "refs/heads/main", None, &mut cache, now, retry),
+            LocalRefProbeOutcome {
+                should_refresh: false,
+                unknown: false,
+            }
+        );
+        assert!(
+            local_ref_probe_changed(
+                &common,
+                "refs/heads/main",
+                Some(&oid),
+                &mut cache,
+                now,
+                retry
+            )
+            .should_refresh
+        );
 
         // Verified regular packed-refs matches recorded oid without refresh.
         std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
-        assert!(!local_ref_probe_changed(
-            &common,
-            "refs/heads/main",
-            Some(&oid),
-            &mut cache
-        ));
-        assert!(local_ref_probe_changed(
-            &common,
-            "refs/heads/main",
-            None,
-            &mut cache
-        ));
+        assert!(
+            !local_ref_probe_changed(
+                &common,
+                "refs/heads/main",
+                Some(&oid),
+                &mut cache,
+                now,
+                retry
+            )
+            .should_refresh
+        );
+        assert!(
+            local_ref_probe_changed(&common, "refs/heads/main", None, &mut cache, now, retry)
+                .should_refresh
+        );
 
-        // Unverifiable packed-refs (directory) returns Unknown and triggers
-        // refresh even when recorded oid is None.
+        // Unverifiable packed-refs (directory) returns Unknown, triggers the
+        // first refresh even when recorded oid is None, and throttles repeats.
         std::fs::remove_file(&packed)?;
         std::fs::create_dir(&packed)?;
-        assert!(local_ref_probe_changed(
-            &common,
-            "refs/heads/main",
-            None,
-            &mut cache
-        ));
+        assert_eq!(
+            local_ref_probe_changed(&common, "refs/heads/main", None, &mut cache, now, retry),
+            LocalRefProbeOutcome {
+                should_refresh: true,
+                unknown: true,
+            }
+        );
+        assert_eq!(
+            local_ref_probe_changed(
+                &common,
+                "refs/heads/main",
+                None,
+                &mut cache,
+                now + Duration::from_secs(1),
+                retry
+            ),
+            LocalRefProbeOutcome {
+                should_refresh: false,
+                unknown: true,
+            }
+        );
         std::fs::remove_dir(&packed)?;
 
         // Ordinary directory at a former loose ref (`refs/heads/release` with
@@ -2413,12 +2616,13 @@ mod tracking_tests {
         let nested_dir = common.join("refs").join("heads").join("release");
         std::fs::create_dir_all(&nested_dir)?;
         std::fs::write(nested_dir.join("v2"), format!("{oid}\n"))?;
-        assert!(!local_ref_probe_changed(
-            &common,
-            "refs/heads/release",
-            None,
-            &mut cache
-        ));
+        assert_eq!(
+            local_ref_probe_changed(&common, "refs/heads/release", None, &mut cache, now, retry),
+            LocalRefProbeOutcome {
+                should_refresh: false,
+                unknown: false,
+            }
+        );
 
         // Reparse point (junction) at the loose-ref path resolves as Unknown
         // and triggers a refresh when recorded oid is None.
@@ -2440,12 +2644,13 @@ mod tracking_tests {
             .creation_flags(0x0800_0000)
             .status()?;
         assert!(status.success(), "loose junction creation failed: {status}");
-        assert!(local_ref_probe_changed(
-            &common,
-            "refs/heads/release",
-            None,
-            &mut cache
-        ));
+        assert_eq!(
+            local_ref_probe_changed(&common, "refs/heads/release", None, &mut cache, now, retry),
+            LocalRefProbeOutcome {
+                should_refresh: true,
+                unknown: true,
+            }
+        );
         std::fs::remove_dir(&nested_dir)?;
         Ok(())
     }
