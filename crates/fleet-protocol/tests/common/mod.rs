@@ -715,6 +715,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             scope: StopScope::Tree,
         },
         RequestBody::RespondApproval {
+            unanswered_only: false,
             session: session_id(),
             request: request_id(),
             decision: decision(),

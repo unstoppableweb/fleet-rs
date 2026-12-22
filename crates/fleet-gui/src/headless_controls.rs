@@ -600,7 +600,7 @@ fn check_codex_approval_is_answerable(dir: &Path) -> Result<()> {
     expect(
         matches!(
             sent.as_slice(),
-            [Action::RespondApproval { session, request: r, decision: fleet_core::event::Decision::Selected { option, effect, .. } }]
+            [Action::RespondApproval { session, request: r, decision: fleet_core::event::Decision::Selected { option, effect, .. }, .. }]
                 if *session == id && *r == request.id && option == "allow"
                     && *effect == fleet_core::event::DecisionEffect::AllowOnce
         ),

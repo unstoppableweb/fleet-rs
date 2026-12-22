@@ -3659,6 +3659,7 @@ fn structured_questions_are_new_shapes_with_a_downgrade_for_older_clients() {
         }),
     };
     let respond = RequestBody::RespondApproval {
+        unanswered_only: false,
         session: session_id(),
         request: request.id,
         decision: answers,
@@ -3764,6 +3765,26 @@ fn structured_questions_are_new_shapes_with_a_downgrade_for_older_clients() {
 }
 
 #[test]
+fn unanswered_only_is_opt_in() {
+    let mut body = serde_json::json!({
+        "method": "respond_approval",
+        "params": {
+            "session": session_id(), "request": request_id(),
+            "decision": fleet_core::event::Decision::Cancelled
+        }
+    });
+    let decode = |value| serde_json::from_value::<RequestBody>(value).unwrap();
+    let old = decode(body.clone());
+    assert_eq!(serde_json::to_value(&old).unwrap(), body);
+    body["params"]["unanswered_only"] = false.into();
+    assert_eq!(decode(body.clone()), old);
+    body["params"]["unanswered_only"] = true.into();
+    let guarded = decode(body.clone());
+    assert_eq!(serde_json::to_value(&guarded).unwrap(), body);
+    round_trip(&guarded);
+}
+
+#[test]
 fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
     use fleet_core::event::{ApprovalRequest, ApprovalShapes, ApprovalSubject, Decision};
     use fleet_core::plan;
@@ -3795,6 +3816,7 @@ fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
         }),
     };
     let feedback = RequestBody::RespondApproval {
+        unanswered_only: false,
         session: session_id(),
         request: request.id,
         decision: Decision::Selected {

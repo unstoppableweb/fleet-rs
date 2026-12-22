@@ -1298,6 +1298,7 @@ impl ConfirmDismissPlan {
             {
                 state.act(
                     Action::RespondApproval {
+                        unanswered_only: true,
                         session: plan.session,
                         request: plan.request,
                         decision: fleet_core::event::Decision::Cancelled,
@@ -1345,7 +1346,7 @@ impl Render for ConfirmDismissPlan {
                     .track_focus(&self.focus)
                     .on_action(
                         cx.listener(|this, _: &crate::ui::text_input::Enter, _, cx| {
-                            this.confirm(cx)
+                            this.confirm(cx);
                         }),
                     )
                     .child(dialog),

@@ -486,6 +486,7 @@ impl QuestionView {
             if accepted {
                 s.act(
                     Action::RespondApproval {
+                        unanswered_only: false,
                         session,
                         request,
                         decision,

@@ -348,6 +348,7 @@ async fn run_tool_refusal(case: &str) {
                 matches!(reply, ResponseBody::ToolResult { is_error: true, text } if text.contains("not available through run tool yet"))
             );
             let request = RequestBody::RespondApproval {
+                unanswered_only: false,
                 session,
                 request: fleet_core::RequestId::new(),
                 decision: fleet_core::event::Decision::Cancelled,

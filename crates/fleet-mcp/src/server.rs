@@ -2718,6 +2718,7 @@ impl FleetMcp {
             None
         };
         let body = RequestBody::RespondApproval {
+            unanswered_only: false,
             session,
             request,
             decision,
@@ -2753,6 +2754,7 @@ impl FleetMcp {
             None
         };
         let body = RequestBody::RespondApproval {
+            unanswered_only: false,
             session,
             request,
             decision,

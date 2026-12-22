@@ -660,11 +660,12 @@ fn a_daemon_without_fork_shows_no_fork_row(cx: &mut TestAppContext) {
     );
 }
 
-#[cfg(feature = "headless")]
 #[gpui::test]
 fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
     use fleet_core::event::Decision;
     use fleet_core::{RequestId, TurnId, plan::PendingPlan};
+
+    const DISMISS_PLAN: &str = "approval-choice-3";
 
     let mut gui = Gui::boot(cx);
     let id = gui.session;
@@ -706,6 +707,7 @@ fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
     assert_eq!(gui.sent(cx), [] as [Action; 0]);
     gui.keys(cx, "enter");
     let expected = Action::RespondApproval {
+        unanswered_only: true,
         session: id,
         request: plan.request,
         decision: Decision::Cancelled,
@@ -728,15 +730,8 @@ fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
     gui.open_menu(cx);
     assert_eq!(fallback(&gui, cx), None);
     gui.keys(cx, "escape");
-    let window = gui.window;
-    let dismiss = |cx: &mut TestAppContext| {
-        window
-            .update(cx, |ws, _, cx| ws.answer_plan("dismiss-plan", cx))
-            .unwrap()
-    };
     gui.sent(cx);
-    assert!(dismiss(cx));
-    gui.settle(cx);
+    gui.click_control(cx, DISMISS_PLAN);
     assert!(gui.overlay_open(cx));
     gui.set_state(cx, SessionState::Idle);
     assert!(!gui.overlay_open(cx));
@@ -747,12 +742,15 @@ fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
         SessionState::Running { turn: plan.turn },
     ] {
         gui.set_state(cx, state);
-        assert!(!dismiss(cx));
+        assert!(
+            VisualTestContext::from_window(gui.window.into(), cx)
+                .debug_bounds(DISMISS_PLAN)
+                .is_none()
+        );
     }
     gui.set_state(cx, SessionState::Stopped);
-    assert!(dismiss(cx));
-    gui.settle(cx);
-    gui.keys(cx, "enter");
+    gui.click_control(cx, DISMISS_PLAN);
+    gui.click_control(cx, "confirm-dismiss-plan");
     assert_eq!(gui.sent(cx), [expected]);
     gui.state.update(cx, |state, _| {
         let slot = state.session.as_mut().unwrap();

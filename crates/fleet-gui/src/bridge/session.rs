@@ -468,7 +468,12 @@ async fn run(
             session,
             request,
             decision,
-        } => client.respond_approval(session, request, decision).await?,
+            unanswered_only,
+        } => {
+            client
+                .respond_approval(session, request, decision, unanswered_only)
+                .await?;
+        }
         Action::CreateWorktree {
             project,
             branch,

@@ -766,6 +766,8 @@ pub enum Action {
         request: RequestId,
         /// The decision.
         decision: Decision,
+        /// Do not withdraw an approval made elsewhere.
+        unanswered_only: bool,
     },
     /// Create a worktree of a project.
     CreateWorktree {
@@ -1646,6 +1648,7 @@ mod tests {
     fn failed_actions_name_their_target() {
         let (session, request) = (SessionId::new(), RequestId::new());
         let answer = Action::RespondApproval {
+            unanswered_only: false,
             session,
             request,
             decision: Decision::Cancelled,

@@ -2326,11 +2326,12 @@ impl Kernel {
                 session,
                 request,
                 decision,
+                unanswered_only,
             } => {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_approval(&auth, session).await?;
                 self.sessions
-                    .respond_from(session, request, decision, &ctx.caller)
+                    .respond_from(session, request, decision, unanswered_only, &ctx.caller)
                     .await
                     .map(|()| S::Ok)
             }

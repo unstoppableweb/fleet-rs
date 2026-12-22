@@ -1836,6 +1836,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
+        unanswered_only: bool,
         answer: (bool, OpenOrigin),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
@@ -1875,7 +1876,7 @@ impl Env {
                 return self.open_to_implement(id, request, attempt, answer.1).await;
             }
             return self
-                .answer_kept_plan(id, request, decision, true, answer)
+                .answer_kept_plan(id, request, decision, !unanswered_only, answer)
                 .await;
         }
         // A proposed plan outlives its session's process: the one a parked or

@@ -420,21 +420,6 @@ impl SessionView {
     /// headless harness). `false` when no plan is waiting.
     #[cfg(feature = "headless")]
     pub fn answer_plan(&mut self, option: &str, cx: &mut Context<'_, Self>) -> bool {
-        if option == "dismiss-plan" {
-            let state = self.state.read(cx);
-            let Some(slot) = state.session.as_ref() else {
-                return false;
-            };
-            let Some(request) = card_requests(slot.approvals()).next() else {
-                return false;
-            };
-            let Some(plan) = self.card_dismissal(slot.id(), request.id, cx) else {
-                return false;
-            };
-            self.state
-                .update(cx, |state, cx| state.request_plan_dismissal(plan, cx));
-            return true;
-        }
         let found = self.state.read(cx).session.as_ref().and_then(|slot| {
             let request = slot
                 .approvals()
@@ -1260,6 +1245,7 @@ impl SessionView {
             if accepted {
                 s.act(
                     Action::RespondApproval {
+                        unanswered_only: false,
                         session,
                         request,
                         decision,
@@ -1300,6 +1286,7 @@ impl SessionView {
             if accepted {
                 s.act(
                     Action::RespondApproval {
+                        unanswered_only: false,
                         session,
                         request,
                         decision,

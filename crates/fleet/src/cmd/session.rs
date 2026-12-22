@@ -1964,7 +1964,7 @@ async fn respond(ctx: &Ctx, client: &Client, args: Respond, allow: bool) -> Resu
     let found = find_approval(client, session, request).await?;
     let decision = decide(allow, found.as_ref(), &args, request)?;
     client
-        .respond_approval(session, request, decision)
+        .respond_approval(session, request, decision, false)
         .await
         .context("respond to the approval")?;
     done(ctx, session, if allow { "approved" } else { "denied" })?;
@@ -2005,7 +2005,7 @@ async fn answer(ctx: &Ctx, client: &Client, args: &AnswerArgs) -> Result<()> {
     };
     let answers = answers_of(questions, args, &mut read_stdin_answer)?;
     client
-        .respond_approval(session, request, Decision::Answers { answers })
+        .respond_approval(session, request, Decision::Answers { answers }, false)
         .await
         .context("answer the questions")?;
     done(

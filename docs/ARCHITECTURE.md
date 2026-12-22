@@ -2514,6 +2514,8 @@ approval.
     opens it, and that open implements once. Keeping planning or a
     dismissal drops the record with the plan (plan mode back). A cold
     answer that read the row before the record was written is refused.
+    The app's Dismiss plan sets `unanswered_only` to refuse even a later
+    dismissal of an approved plan. Older daemons ignore it and drop the record.
   - A failed park or a failed claim write drops the record, so the plan
     waits for an answer again.
   - If the agent cannot restart (live delegates, background work), the

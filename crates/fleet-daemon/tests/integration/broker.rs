@@ -2036,6 +2036,7 @@ async fn assert_antigravity_live_plan_refusal(feedback: Option<&str>) {
     rig.wait_idle(row.id).await;
     let before = rig.kernel.sessions.detail(row.id).await.unwrap();
     let respond = |decision| RequestBody::RespondApproval {
+        unanswered_only: false,
         session: row.id,
         request,
         decision,
@@ -2116,6 +2117,7 @@ async fn antigravity_opt_out_blocks_agent_plan_feedback_that_would_reopen_it() {
     .await;
     rig.kernel.sessions.park(row.id).await.unwrap();
     let respond = || RequestBody::RespondApproval {
+        unanswered_only: false,
         session: row.id,
         request,
         decision: Decision::Answered {
