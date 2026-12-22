@@ -596,6 +596,43 @@ pub(super) struct Emitter {
     seq: u64,
 }
 
+#[cfg(test)]
+type StateCommittedPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+static STATE_COMMITTED_PAUSE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<SessionId, StateCommittedPause>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn arm_state_committed_pause_for_test(
+    session: SessionId,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let ((hit_tx, hit_rx), (go_tx, go_rx)) = (
+        tokio::sync::oneshot::channel(),
+        tokio::sync::oneshot::channel(),
+    );
+    STATE_COMMITTED_PAUSE
+        .lock()
+        .insert(session, (hit_tx, go_rx));
+    (hit_rx, go_tx)
+}
+
+#[cfg(test)]
+pub(super) async fn pause_state_committed_for_test(session: SessionId) {
+    let pause = STATE_COMMITTED_PAUSE.lock().remove(&session);
+    if let Some((hit, go)) = pause {
+        let _ = hit.send(());
+        let _ = go.await;
+    }
+}
+
 impl Emitter {
     /// An emitter whose first event is numbered above `floor` and above the
     /// microsecond count of `now`.
@@ -654,7 +691,7 @@ impl Emitter {
             session,
             lead,
             turn_signal_tap,
-            (None, || {}),
+            (None, None, || {}),
         )
         .await
     }
@@ -671,7 +708,11 @@ impl Emitter {
         session: &Session,
         lead: Option<EventKind>,
         turn_signal_tap: &TurnSignalTap,
-        (settlement, committed): (Option<(&Env, TurnId)>, impl FnOnce()),
+        (settlement, on_write, committed): (
+            Option<(&Env, TurnId)>,
+            Option<super::checkpoint::WriteHook>,
+            impl FnOnce(),
+        ),
     ) -> fleet_store::Result<()> {
         let lead_count = u64::from(lead.is_some());
         let mut item = self.state_item(previous, session);
@@ -688,10 +729,27 @@ impl Emitter {
             },
         ]);
         if let Some((env, turn)) = settlement {
-            super::checkpoint::write_settlement(env, self.session, turn, true, command).await?;
+            super::checkpoint::write_settlement_with_hook(
+                env,
+                self.session,
+                turn,
+                true,
+                command,
+                on_write,
+            )
+            .await?;
+        } else if let Some(hook) = on_write {
+            store
+                .write_if(command, move || {
+                    hook();
+                    true
+                })
+                .await?;
         } else {
             store.write(command).await?;
         }
+        #[cfg(test)]
+        pause_state_committed_for_test(self.session).await;
         committed();
         if let Some(kind) = lead {
             self.emit_with_turn_signal(kind, turn_signal_tap);
@@ -12030,6 +12088,11 @@ impl Actor {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
         let mut holds = Some((history, dispatch, compact));
+        let mut stop_commit = (snapshot.state == SessionState::Stopped)
+            .then(|| self.env.attachments.begin_stop_commit(self.id));
+        let on_write = stop_commit
+            .as_ref()
+            .map(crate::attachments::StopCommitGuard::capture_hook);
         let write = self.emitter.state_committed(
             self.env.store(),
             cmd,
@@ -12037,12 +12100,16 @@ impl Actor {
             &snapshot,
             lead.clone(),
             &self.env.turn_signal_tap,
-            (settle.map(|turn| (self.env.as_ref(), turn)), || {
-                if snapshot.state == SessionState::Stopped {
-                    *self.live.stop_ticket.lock() = Some(self.env.attachments.stop_ticket(self.id));
-                }
-                drop(holds.take());
-            }),
+            (
+                settle.map(|turn| (self.env.as_ref(), turn)),
+                on_write,
+                || {
+                    if let Some(commit) = stop_commit.take() {
+                        *self.live.stop_ticket.lock() = Some(commit.into_ticket());
+                    }
+                    drop(holds.take());
+                },
+            ),
         );
         let result = if let Some((committed, orphan)) = committed {
             let deadline = Instant::now() + Duration::from_secs(5);

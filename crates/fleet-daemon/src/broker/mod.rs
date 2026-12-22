@@ -1023,23 +1023,6 @@ impl Broker {
             .is_some_and(|batch| !batch.is_empty() && !batch.delivering)
     }
 
-    #[cfg(test)]
-    pub(crate) fn queue_wake_for_test(&self, tree: SessionId, parent: SessionId) {
-        self.inner
-            .state
-            .lock()
-            .push_job(tree, state::Job::Wake { parent }, false);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_queued_wake_for_test(&self, tree: SessionId, parent: SessionId) -> bool {
-        self.inner.state.lock().trees.get(&tree).is_some_and(|t| {
-            t.queue
-                .iter()
-                .any(|j| matches!(j, state::Job::Wake { parent: p } if *p == parent))
-        })
-    }
-
     /// Creates the broker and, if delegation is enabled, registers its hooks
     /// with `sessions`. Call [`Broker::start`] once afterwards.
     #[must_use]

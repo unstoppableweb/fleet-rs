@@ -419,23 +419,6 @@ async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> Se
 }
 
 impl Env {
-    pub(super) async fn check_session_admission(
-        &self,
-        id: SessionId,
-        reach: &Reach,
-        caller: &Caller,
-    ) -> ServiceResult<()> {
-        if let Some(live) = self.index.live(id) {
-            return check_live_admission(reach, caller, &live).await;
-        }
-        let session = self.load(id).await?;
-        let auth = reach.authority(caller).await;
-        let ceiling = super::settings::Autonomy::settled(session.permission_mode).ceiling;
-        Reach::check_target_mode(&auth, id, ceiling)
-    }
-}
-
-impl Env {
     /// Starts a turn, resuming the session first if it is parked, or stopped
     /// and able to resume (a message from a person reopens it).
     ///
@@ -2533,10 +2516,9 @@ impl Env {
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
-    pub(super) async fn stop_as_descendant_with_admission(
+    pub(super) async fn stop_as_descendant(
         self: &Arc<Self>,
         id: SessionId,
-        admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
         self.close_session(
             id,
@@ -2544,7 +2526,7 @@ impl Env {
             ClosePolicy::Stop,
             true,
             None,
-            admission,
+            None,
             None,
         )
         .await

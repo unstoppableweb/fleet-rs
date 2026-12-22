@@ -1788,7 +1788,7 @@ impl SessionManager {
                         .stop_with_admission(id, admission)
                         .await
                         .map(|ticket| ticket.into_iter().collect()),
-                    StopScope::Tree => self.env.stop_tree_with_admission(id, admission).await,
+                    StopScope::Tree => self.env.stop_tree(id).await,
                 },
             }
         };

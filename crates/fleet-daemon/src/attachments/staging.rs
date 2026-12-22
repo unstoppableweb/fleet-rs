@@ -1,13 +1,14 @@
 //! Per-session staging epoch coordination and bounded cleanup retries.
 //!
-//! Lock order: `creates` (`try_lock` in sweeps) -> `cleanup_slots` (detached
-//! workers only, released before waiting) -> `L_fs` (non-blocking `try_lock` /
-//! `try_lock_shared`) -> `StagingCoordinator::inner` (leaf mutex, no I/O, no `.await`).
+//! Lock order: SQLite write txn / `creates` (`try_lock` in sweeps) ->
+//! `cleanup_slots` (detached workers only, released before waiting) -> `L_fs`
+//! (non-blocking `try_lock` / `try_lock_shared`) -> `StagingCoordinator::inner`
+//! (leaf mutex, no I/O, no `.await`, no spawns).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -24,6 +25,7 @@ use super::directory::{self, StagedEntryId};
 
 pub(super) const MAX_CONCURRENT_CLEANUP_WORKERS: usize = 8;
 pub(super) const MAX_DETACHED_RETRIES: usize = 256;
+pub(super) const MAX_QUEUED_DETACHED_RETRIES: usize = 8192;
 pub(super) const STOP_INLINE_BUDGET: Duration = Duration::from_millis(250);
 pub(super) const STOP_DETACHED_BUDGET: Duration = Duration::from_secs(30);
 const INLINE_BACKOFF_MS: &[u64] = &[5, 10, 25];
@@ -39,6 +41,7 @@ pub(super) struct TestConfig {
     pub(super) inline_budget: Duration,
     pub(super) detached_budget: Duration,
     pub(super) max_detached_retries: usize,
+    pub(super) max_queued_retries: usize,
     pub(super) cleanup_slots: Arc<Semaphore>,
     pub(super) stop_hook: Option<StopAttemptHook>,
     pub(super) detached_spawns: Arc<AtomicUsize>,
@@ -62,6 +65,7 @@ struct StagingState {
     clock: u64,
     sessions: HashMap<SessionId, SessionStaging>,
     detached_count: usize,
+    detached_queue: VecDeque<SessionId>,
     runtime: Option<tokio::runtime::Handle>,
 }
 impl StagingState {
@@ -97,6 +101,10 @@ enum RetryOwner {
     #[default]
     Idle,
     Inline(u64),
+    Queued {
+        target_cutoff: Option<u64>,
+        task: CleanupTaskGuard,
+    },
     Detached {
         target_cutoff: Option<u64>,
         wake: Arc<Notify>,
@@ -202,6 +210,78 @@ impl Drop for CleanupTaskGuard {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
+/// Pins per-session staging state across a stop write and captures the
+/// cutoff epoch on the store writer thread before `COMMIT`.
+#[derive(Debug)]
+pub(crate) struct StopCommitGuard {
+    store: Attachments,
+    session: SessionId,
+    epoch: Arc<AtomicU64>,
+    armed: bool,
+}
+impl StopCommitGuard {
+    pub(crate) fn new(store: Attachments, session: SessionId) -> Self {
+        {
+            let mut st = store.staging.inner.lock();
+            st.capture_runtime();
+            st.sessions.entry(session).or_default().pending_stops += 1;
+        }
+        Self {
+            store,
+            session,
+            epoch: Arc::new(AtomicU64::new(0)),
+            armed: true,
+        }
+    }
+    /// Returns a `Store::write_if` hook that runs on the store writer thread
+    /// inside the write transaction before `COMMIT`.
+    ///
+    /// Leaf mutex only: this hook only increments the logical clock under
+    /// `StagingCoordinator::inner` with no I/O, no `.await`, and no other lock
+    /// (keeping `SQLite write txn -> StagingCoordinator::inner`).
+    pub(crate) fn capture_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let staging = Arc::clone(&self.store.staging);
+        let epoch = Arc::clone(&self.epoch);
+        Arc::new(move || {
+            let mut st = staging.inner.lock();
+            st.clock += 1;
+            epoch.store(st.clock, Ordering::Release);
+        })
+    }
+    pub(crate) fn into_ticket(mut self) -> DaemonCleanupTicket {
+        self.armed = false;
+        let staging = Arc::clone(&self.store.staging);
+        let epoch = {
+            let mut st = staging.inner.lock();
+            st.capture_runtime();
+            let c = match self.epoch.load(Ordering::Acquire) {
+                0 => {
+                    st.clock += 1;
+                    st.clock
+                }
+                captured => captured,
+            };
+            let e = st.sessions.entry(self.session).or_default();
+            e.stop_cutoff = Some(e.stop_cutoff.map_or(c, |p| p.max(c)));
+            c
+        };
+        let cutoff = StopCutoff {
+            staging,
+            session: self.session,
+            epoch,
+        };
+        DaemonCleanupTicket::new(self.store.clone(), cutoff)
+    }
+}
+impl Drop for StopCommitGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.staging.with_prune(self.session, |s| {
+                s.pending_stops = s.pending_stops.saturating_sub(1);
+            });
+        }
+    }
+}
 /// Armed stop-cleanup handoff token; dropping it without running inline
 /// cleanup enqueues detached cleanup synchronously under the leaf mutex.
 #[derive(Debug)]
@@ -267,9 +347,9 @@ impl CleanupGuard {
             task: Some(task),
         }
     }
-    fn finish_detached_locked(&mut self, st: &mut StagingState) {
+    fn finish_detached_locked(&mut self, st: &mut StagingState) -> Option<DetachedSpawn> {
         if !self.armed {
-            return;
+            return None;
         }
         self.armed = false;
         st.detached_count = st.detached_count.saturating_sub(1);
@@ -278,6 +358,7 @@ impl CleanupGuard {
             s.cleanup_done.notify_waiters();
         }
         prune_if_idle(st, self.session);
+        self.store.staging.drain_next_queued_locked(st, &self.store)
     }
 }
 impl Drop for CleanupGuard {
@@ -291,8 +372,7 @@ impl Drop for CleanupGuard {
         let staging = Arc::clone(&self.store.staging);
         staging.lock_and_spawn(|st| {
             if self.detached {
-                self.finish_detached_locked(st);
-                None
+                self.finish_detached_locked(st)
             } else if st
                 .sessions
                 .get(&self.session)
@@ -365,7 +445,9 @@ fn mark_cutoff_complete(s: &mut SessionStaging, completed: u64) {
     if s.active_scans == 0 {
         s.entries.retain(|_, &mut ep| ep > done);
     }
-    if let RetryOwner::Detached { target_cutoff, .. } = &mut s.retry {
+    if let RetryOwner::Detached { target_cutoff, .. } | RetryOwner::Queued { target_cutoff, .. } =
+        &mut s.retry
+    {
         *target_cutoff = target_cutoff.filter(|&c| c > done);
     }
     s.cleanup_done.notify_waiters();
@@ -380,6 +462,7 @@ impl StagingCoordinator {
                 inline_budget: STOP_INLINE_BUDGET,
                 detached_budget: STOP_DETACHED_BUDGET,
                 max_detached_retries: MAX_DETACHED_RETRIES,
+                max_queued_retries: MAX_QUEUED_DETACHED_RETRIES,
                 cleanup_slots,
                 stop_hook: None,
                 detached_spawns: Arc::new(AtomicUsize::new(0)),
@@ -392,6 +475,16 @@ impl StagingCoordinator {
     }
     pub(super) fn begin_shutdown(&self) {
         self.shutdown.cancel();
+        let mut st = self.inner.lock();
+        while let Some(id) = st.detached_queue.pop_front() {
+            if let Some(s) = st.sessions.get_mut(&id)
+                && matches!(s.retry, RetryOwner::Queued { .. })
+            {
+                (s.pending_orphan, s.retry) = (None, RetryOwner::Idle);
+                s.cleanup_done.notify_waiters();
+            }
+            prune_if_idle(&mut st, id);
+        }
     }
     pub(super) fn active_cleanup_count(&self) -> usize {
         self.active_cleanup_tasks.load(Ordering::Acquire)
@@ -411,7 +504,7 @@ impl StagingCoordinator {
         }
         prune_if_idle(&mut st, id);
     }
-    fn budgets(&self) -> (Duration, Duration, usize, Arc<Semaphore>) {
+    fn budgets(&self) -> (Duration, Duration, usize, usize, Arc<Semaphore>) {
         #[cfg(test)]
         {
             let c = self.config.read();
@@ -419,6 +512,7 @@ impl StagingCoordinator {
                 c.inline_budget,
                 c.detached_budget,
                 c.max_detached_retries,
+                c.max_queued_retries,
                 Arc::clone(&c.cleanup_slots),
             )
         }
@@ -427,6 +521,7 @@ impl StagingCoordinator {
             STOP_INLINE_BUDGET,
             STOP_DETACHED_BUDGET,
             MAX_DETACHED_RETRIES,
+            MAX_QUEUED_DETACHED_RETRIES,
             Arc::clone(&self.cleanup_slots),
         )
     }
@@ -677,7 +772,7 @@ impl StagingCoordinator {
             e.pending_orphan = Some(target);
             match &e.retry {
                 RetryOwner::Idle => self.promote_to_detached_locked(st, store, id, true),
-                RetryOwner::Inline(_) => None,
+                RetryOwner::Inline(_) | RetryOwner::Queued { .. } => None,
                 RetryOwner::Detached { wake, .. } => {
                     wake.notify_one();
                     None
@@ -698,6 +793,10 @@ impl StagingCoordinator {
             RetryOwner::Idle => self.promote_to_detached_locked(st, store, id, false),
             RetryOwner::Inline(target) => {
                 *target = (*target).max(c);
+                None
+            }
+            RetryOwner::Queued { target_cutoff, .. } => {
+                *target_cutoff = Some(target_cutoff.map_or(c, |p| p.max(c)));
                 None
             }
             RetryOwner::Detached {
@@ -726,21 +825,48 @@ impl StagingCoordinator {
             finish_idle_locked(st, id);
             return None;
         }
-        let at_cap = st.detached_count >= self.budgets().2;
+        let (_, _, max_detached, max_queued, _) = self.budgets();
         let handle = tokio::runtime::Handle::try_current()
             .ok()
             .or_else(|| st.runtime.clone());
-        let Some(handle) = handle.filter(|_| !self.shutdown.is_cancelled() && !at_cap) else {
-            if at_cap && !self.shutdown.is_cancelled() {
-                tracing::warn!(session = %id, kind = ?io::ErrorKind::WouldBlock, "detached attachment cleanup limit reached");
-            }
+        let Some(handle) = handle.filter(|_| !self.shutdown.is_cancelled() && max_detached > 0)
+        else {
             e.pending_orphan = None;
             finish_idle_locked(st, id);
             return None;
         };
+        if st.detached_count < max_detached {
+            return self.start_detached_locked(st, store, id, target, handle, None);
+        }
+        if st.detached_queue.len() < max_queued {
+            let task = CleanupTaskGuard::acquire(&self.active_cleanup_tasks);
+            e.retry = RetryOwner::Queued {
+                target_cutoff: target,
+                task,
+            };
+            st.detached_queue.push_back(id);
+            return None;
+        }
+        tracing::warn!(session = %id, kind = ?io::ErrorKind::WouldBlock, "detached attachment cleanup limit reached");
+        e.pending_orphan = None;
+        finish_idle_locked(st, id);
+        None
+    }
+    #[must_use]
+    fn start_detached_locked(
+        &self,
+        st: &mut StagingState,
+        store: &Attachments,
+        id: SessionId,
+        target: Option<u64>,
+        handle: tokio::runtime::Handle,
+        existing_task: Option<CleanupTaskGuard>,
+    ) -> Option<DetachedSpawn> {
+        let e = st.sessions.get_mut(&id)?;
         let wake = Arc::new(Notify::new());
         st.detached_count += 1;
-        let task = CleanupTaskGuard::acquire(&self.active_cleanup_tasks);
+        let task =
+            existing_task.unwrap_or_else(|| CleanupTaskGuard::acquire(&self.active_cleanup_tasks));
         #[cfg(test)]
         self.config
             .read()
@@ -759,6 +885,44 @@ impl StagingCoordinator {
             wake,
             guard,
         ))
+    }
+    #[must_use]
+    fn drain_next_queued_locked(
+        &self,
+        st: &mut StagingState,
+        store: &Attachments,
+    ) -> Option<DetachedSpawn> {
+        let max_detached = self.budgets().2;
+        if self.shutdown.is_cancelled() || st.detached_count >= max_detached {
+            return None;
+        }
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| st.runtime.clone())?;
+        while let Some(next_id) = st.detached_queue.pop_front() {
+            let Some(e) = st.sessions.get_mut(&next_id) else {
+                continue;
+            };
+            if !matches!(e.retry, RetryOwner::Queued { .. }) {
+                continue;
+            }
+            let old = std::mem::replace(&mut e.retry, RetryOwner::Idle);
+            let RetryOwner::Queued {
+                target_cutoff,
+                task,
+            } = old
+            else {
+                continue;
+            };
+            let target = target_cutoff.filter(|&c| c > e.completed_cutoff);
+            if target.is_none() && e.pending_orphan.is_none() {
+                drop(task);
+                finish_idle_locked(st, next_id);
+                continue;
+            }
+            return self.start_detached_locked(st, store, next_id, target, handle, Some(task));
+        }
+        None
     }
     pub(super) async fn discard_staged_batch(
         &self,
@@ -806,6 +970,11 @@ impl StagingCoordinator {
                     }
                     RetryOwner::Inline(target) => {
                         *target = (*target).max(target_epoch);
+                        EntryOutcome::WaitExisting(Arc::clone(&e.cleanup_done))
+                    }
+                    RetryOwner::Queued { target_cutoff, .. } => {
+                        *target_cutoff =
+                            Some(target_cutoff.map_or(target_epoch, |p| p.max(target_epoch)));
                         EntryOutcome::WaitExisting(Arc::clone(&e.cleanup_done))
                     }
                     RetryOwner::Detached {
@@ -868,8 +1037,12 @@ impl StagingCoordinator {
         deadline: Instant,
     ) {
         let mut guard = CleanupGuard::new(store.clone(), id, false, task);
+        let race_deadline = !self.budgets().0.is_zero();
         let (mut target, mut idx) = (initial, 0usize);
         loop {
+            if race_deadline && (self.shutdown.is_cancelled() || Instant::now() >= deadline) {
+                return;
+            }
             let lock_notified = lock_released.notified();
             tokio::pin!(lock_notified);
             lock_notified.as_mut().enable();
@@ -879,14 +1052,23 @@ impl StagingCoordinator {
                 .staging
                 .begin_scan(id, Some(cancel), guard.task.take());
             let st_try = store.clone();
-            let (res, returned) = tokio::task::spawn_blocking(move || {
+            let mut join = tokio::task::spawn_blocking(move || {
                 (
                     run_stop_attempt(&st_try, id, target, &scan),
                     scan.task.take(),
                 )
-            })
-            .await
-            .unwrap_or_else(|_| {
+            });
+            let joined = if race_deadline {
+                tokio::select! {
+                    biased;
+                    res = &mut join => res,
+                    () = self.shutdown.cancelled() => return,
+                    () = tokio::time::sleep_until(deadline) => return,
+                }
+            } else {
+                join.await
+            };
+            let (res, returned) = joined.unwrap_or_else(|_| {
                 (
                     Err(io::Error::other("attachment cleanup task failed")),
                     None,
@@ -1045,14 +1227,14 @@ async fn acquire_detached_slot(
     deadline: Instant,
     shutting_down: bool,
 ) -> Option<OwnedSemaphorePermit> {
-    let slots = staging.budgets().3;
+    let slots = staging.budgets().4;
     if shutting_down {
         return slots.try_acquire_owned().ok();
     }
     let acquire = slots.acquire_owned();
     tokio::select! {
         biased;
-        () = staging.shutdown.cancelled() => staging.budgets().3.try_acquire_owned().ok(),
+        () = staging.shutdown.cancelled() => staging.budgets().4.try_acquire_owned().ok(),
         () = tokio::time::sleep_until(deadline) => { warn_timeout(id); None }
         acquired = acquire => acquired.ok(),
     }
@@ -1071,7 +1253,9 @@ async fn run_detached_retry(
         let (work, lock_released) = {
             let mut st = store.staging.inner.lock();
             let Some(s) = st.sessions.get_mut(&id) else {
-                guard.finish_detached_locked(&mut st);
+                let next = guard.finish_detached_locked(&mut st);
+                drop(st);
+                launch_detached(next);
                 return;
             };
             let target = match &s.retry {
@@ -1094,7 +1278,9 @@ async fn run_detached_retry(
                 (Some(orphan), _) => DetachedWork::Orphan(orphan),
                 (None, Some(cutoff)) => DetachedWork::Stop(cutoff),
                 (None, None) => {
-                    guard.finish_detached_locked(&mut st);
+                    let next = guard.finish_detached_locked(&mut st);
+                    drop(st);
+                    launch_detached(next);
                     return;
                 }
             };

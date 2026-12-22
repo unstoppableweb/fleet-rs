@@ -136,16 +136,8 @@ impl Env {
                 // refuses.
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
-                Some(Slot::Opening(_)) if mode == CloseMode::Stop => {
-                    if self.has_queued_open(id) {
-                        if let Some((reach, caller)) = admission {
-                            self.check_session_admission(id, reach, caller).await?;
-                        }
-                        let _ = self.cancel_queued_open(id);
-                    } else if !ancestor {
-                        return Err(ServiceError::conflict(format!("session {id} is starting")));
-                    }
-                }
+                Some(Slot::Opening(_))
+                    if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
                 Some(Slot::Opening(_)) if !ancestor => {
                     return Err(ServiceError::conflict(format!("session {id} is starting")));
                 }
@@ -158,7 +150,7 @@ impl Env {
                             None
                         };
                         let stop_ticket = self
-                            .close_cold(claim, id, mode, ancestor, tree_stop.as_deref(), admission)
+                            .close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
                             .await?;
                         self.supersede_usage_resume(id, usage).await;
                         return Ok(CloseOutcome {
@@ -186,15 +178,8 @@ impl Env {
         mode: CloseMode,
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
-        admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<Option<DaemonCleanupTicket>> {
         let mut session = self.load(id).await?;
-        if let Some((reach, caller)) = admission {
-            let auth = reach.authority(caller).await;
-            let ceiling =
-                super::super::settings::Autonomy::settled(session.permission_mode).ceiling;
-            Reach::check_target_mode(&auth, id, ceiling)?;
-        }
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
             != Some(fleet_core::model::ModelChoicePhase::Orphaned)
@@ -220,13 +205,12 @@ impl Env {
                     })??
             {
                 let env = Arc::clone(self);
-                tokio::spawn(async move {
+                return tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close(session, key, record).await
+                    env.retry_cold_acp_close_ticket(session, key, record).await
                 })
                 .await
-                .map_err(|_| ServiceError::internal("ACP close recovery task failed"))??;
-                return Ok(None);
+                .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
             }
         }
         if mode == CloseMode::Stop {
@@ -243,10 +227,21 @@ impl Env {
             // Already terminal: nothing to do. (A `Failed` session keeps its
             // reason; stopping it must not turn it into a plain `Stopped`.)
             (CloseMode::Stop, SessionState::Failed { .. }) => {
+                if !ancestor {
+                    let commit = self.attachments.begin_stop_commit(id);
+                    let hook = commit.capture_hook();
+                    self.store()
+                        .write_if(WriteCmd::SetDispatchFailure(id, None), move || {
+                            hook();
+                            true
+                        })
+                        .await?;
+                    return Ok(Some(commit.into_ticket()));
+                }
                 self.store()
                     .write(WriteCmd::SetDispatchFailure(id, None))
                     .await?;
-                return Ok((!ancestor).then(|| self.attachments.stop_ticket(id)));
+                return Ok(None);
             }
             (CloseMode::Park, SessionState::Parked) => {
                 return Ok(None);
@@ -281,6 +276,11 @@ impl Env {
         let env = Arc::clone(self);
         tokio::spawn(async move {
             let _claim = claim;
+            let mut commit =
+                (target == SessionState::Stopped).then(|| env.attachments.begin_stop_commit(id));
+            let on_write = commit
+                .as_ref()
+                .map(crate::attachments::StopCommitGuard::capture_hook);
             let mut stop_ticket = None;
             emitter
                 .state_committed(
@@ -290,10 +290,10 @@ impl Env {
                     &session,
                     None,
                     &env.turn_signal_tap,
-                    (None, || {
-                        if target == SessionState::Stopped {
-                            stop_ticket = Some(env.attachments.stop_ticket(id));
-                        }
+                    (None, on_write, || {
+                        stop_ticket = commit
+                            .take()
+                            .map(crate::attachments::StopCommitGuard::into_ticket);
                     }),
                 )
                 .await?;

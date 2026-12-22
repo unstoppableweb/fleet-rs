@@ -80,6 +80,10 @@ impl EntryToken {
         Ok(Self(Arc::new(file.try_clone()?)))
     }
 
+    pub(super) fn from_owned(file: File) -> io::Result<Self> {
+        Ok(Self(Arc::new(file)))
+    }
+
     pub(super) fn from_arc(file: &Arc<File>) -> Self {
         Self(Arc::clone(file))
     }
@@ -112,6 +116,13 @@ impl EntryToken {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn from_owned(file: File) -> io::Result<Self> {
+        let token = Self::from_file(&file)?;
+        drop(file);
+        Ok(token)
+    }
+
     pub(super) fn matches(&self, file: &File) -> io::Result<bool> {
         let actual = w::file_identity(file)?;
         Ok(actual.is_dir() == self.is_dir && actual.stable_id()? == self.id)
@@ -129,6 +140,11 @@ pub(super) struct EntryToken;
 )]
 impl EntryToken {
     pub(super) fn from_file(_file: &File) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_owned(_file: File) -> io::Result<Self> {
         Err(unsupported())
     }
 
