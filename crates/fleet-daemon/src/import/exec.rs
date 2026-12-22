@@ -345,6 +345,7 @@ impl ImportService {
     /// the group. Results are in the order of `group`.
     pub(super) async fn add_skills(
         &self,
+        run: &RunCtx,
         view: &FleetView,
         plugin: &str,
         group: &[&Judged<'_>],
@@ -378,7 +379,8 @@ impl ImportService {
             Err(error) => return refuse(error.message),
         };
         let home = self.deps.paths.home.clone();
-        let expected_home = view.home.clone();
+        let expected_home = run.home.clone();
+        let source = run.source;
         let name = plugin.to_owned();
         let description = first.plugin_description.clone();
         let store = plugins.store().clone();
@@ -394,7 +396,8 @@ impl ImportService {
                     Target::Owned(store.read_root(&reference).map_err(|err| err.to_string())?)
                 }
             };
-            let staged = wrapper::stage_skills(&home, &name, &description, &inputs, target)?;
+            let staged =
+                wrapper::stage_skills(&home, source, &name, &description, &inputs, target)?;
             Ok::<_, String>((staged, guard))
         })
         .await;
@@ -405,7 +408,7 @@ impl ImportService {
         };
         let any_staged = staged.results.iter().any(Result::is_ok);
         let ingested = if any_staged {
-            let tree = view.staging.join(plugin).join("plugin");
+            let tree = run.staging.join(plugin).join("plugin");
             Some(
                 self.ingest_wrapper(staged.tree, (plugin, &tree), staged.created, guard)
                     .await,

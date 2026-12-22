@@ -1127,7 +1127,9 @@ fn retry_sharing_until<T>(
     }
 }
 
-fn verify_trusted_parent_dir(parent_dir: &File) -> io::Result<()> {
+/// Verifies `parent_dir` is a regular non-reparse directory owned by the current user with no
+/// untrusted write or permission ACEs, leaving its DACL unchanged.
+pub fn verify_trusted_parent_dir(parent_dir: &File) -> io::Result<()> {
     verify_trusted_parent_step(parent_dir, &|| Ok(()))
 }
 fn verify_trusted_parent_step(parent_dir: &File, step: Step<'_>) -> io::Result<()> {
@@ -1614,6 +1616,89 @@ fn open_private_existing_checked(
     .map_err(map_dir_as_denied)?;
     verify_private_handle_step(&file, false, &chk)?;
     drop(parent);
+    Ok(file)
+}
+
+/// Creates or opens a strict private child directory relative to `parent` with `SHARE_NO_DELETE`,
+/// refusing non-private existing directories without altering their DACL.
+pub fn create_private_child_dir_pinned(
+    parent: &File,
+    name: &OsStr,
+    deadline: Instant,
+) -> io::Result<File> {
+    verify_trusted_parent_dir(parent)?;
+    create_private_child_dir(parent, name, ExistingDirPolicy::RequirePrivate, deadline)
+}
+
+/// Atomically creates a new private file inside `parent` (`O:{sid}D:P(A;;FA;;;{sid})`) and
+/// returns a `DELETE`-free handle reopened directly from the created object.
+pub fn create_private_child_file_in(
+    parent: &File,
+    leaf: &OsStr,
+    access: u32,
+    share: u32,
+) -> io::Result<File> {
+    if (access & win_fs::DELETE) != 0 || (share & !win_fs::SHARE_ALL) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid child access or share",
+        ));
+    }
+    let created = create_private_file_new_in(parent, leaf)?;
+    let initial = win_fs::file_identity(&created)?.stable_id()?;
+    let inv = ptr::without_provenance_mut(usize::MAX);
+    let macc = win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE;
+    // SAFETY: `created` is valid (`0x0020_0000` = `FILE_FLAG_OPEN_REPARSE_POINT`).
+    let mraw = unsafe {
+        ReOpenFile(
+            created.as_raw_handle(),
+            macc,
+            win_fs::SHARE_ALL,
+            0x0020_0000,
+        )
+    };
+    if mraw == inv || mraw.is_null() {
+        return Err(win_fs::delete_handle_on_error(
+            &created,
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `ReOpenFile` returned an owned handle.
+    let meta = unsafe { File::from_raw_handle(mraw) };
+    drop(created);
+    let cleanup = |err: io::Error| -> io::Error {
+        let dacc = win_fs::DELETE | macc;
+        // SAFETY: `meta` pins the created object; reopen with `DELETE` to unlink on failure.
+        let draw =
+            unsafe { ReOpenFile(meta.as_raw_handle(), dacc, win_fs::SHARE_ALL, 0x0020_0000) };
+        if draw == inv || draw.is_null() {
+            return err;
+        }
+        // SAFETY: `ReOpenFile` returned an owned handle.
+        let del = unsafe { File::from_raw_handle(draw) };
+        win_fs::delete_handle_on_error(&del, err)
+    };
+    let racc = access | win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+    // SAFETY: `meta` pins the created object without a second name lookup.
+    let rraw = unsafe { ReOpenFile(meta.as_raw_handle(), racc, share, 0x0020_0000) };
+    if rraw == inv || rraw.is_null() {
+        return Err(cleanup(io::Error::last_os_error()));
+    }
+    // SAFETY: `ReOpenFile` returned an owned handle.
+    let file = unsafe { File::from_raw_handle(rraw) };
+    let checked = win_fs::file_identity(&file)
+        .and_then(|id| id.stable_id())
+        .and_then(|sid| {
+            if sid != initial {
+                return Err(denied("file id changed after creation"));
+            }
+            verify_private_handle(&file, false)
+        });
+    if let Err(err) = checked {
+        drop(file);
+        return Err(cleanup(err));
+    }
+    drop(meta);
     Ok(file)
 }
 

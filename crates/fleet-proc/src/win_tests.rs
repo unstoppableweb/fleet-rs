@@ -127,10 +127,33 @@ fn win_helper() {
             std::io::stdout().flush().expect("flush stdout");
             std::process::exit(0);
         }
+        "write-marker" => {
+            if let Ok(path) = std::env::var("FLEET_PROC_WIN_MARKER_FILE") {
+                std::fs::write(path, b"RAN\n").expect("write marker file");
+            }
+            std::process::exit(0);
+        }
         "print-env" => {
             for key in ["FLEET_KEEP", "FLEET_DROP", "FLEET_PROTECTED"] {
                 let val = std::env::var(key).unwrap_or_else(|_| "<missing>".to_owned());
                 println!("ENV:{key}={val}");
+            }
+            std::io::stdout().flush().expect("flush stdout");
+            std::process::exit(0);
+        }
+        "print-unicode-env" => {
+            for (tag, key) in [
+                ("RM_1F80", "FLEET_UNI_RM_\u{1f80}"),
+                ("RM_1F88", "FLEET_UNI_RM_\u{1f88}"),
+                ("OVR_1F80", "FLEET_UNI_OVR_\u{1f80}"),
+                ("OVR_1F88", "FLEET_UNI_OVR_\u{1f88}"),
+                ("SS", "FLEET_UNI_SS"),
+                ("SHARP_S", "FLEET_UNI_\u{00df}"),
+                ("DROP_SS", "FLEET_UNI_DROP_SS"),
+                ("DROP_SHARP_S", "FLEET_UNI_DROP_\u{00df}"),
+            ] {
+                let val = std::env::var(key).unwrap_or_else(|_| "<missing>".to_owned());
+                println!("UENV:{tag}={val}");
             }
             std::io::stdout().flush().expect("flush stdout");
             std::process::exit(0);
@@ -484,6 +507,47 @@ async fn env_policy_and_case_insensitive_removals_apply_to_spawned_child() {
 }
 
 #[tokio::test]
+async fn unicode_ordinal_case_env_override_and_removal_apply_to_spawned_child() {
+    let sup = Supervisor::new();
+    let removals = RwLock::new(BTreeSet::from([
+        "FLEET_UNI_RM_\u{1f88}".to_owned(),
+        "FLEET_UNI_DROP_SS".to_owned(),
+    ]));
+    let spec = helper_spec("print-unicode-env")
+        .env(
+            EnvPolicy::inherit()
+                .set(HELPER_ENV, "print-unicode-env")
+                .set("FLEET_UNI_RM_\u{1f80}", "removed-val")
+                .set("FLEET_UNI_OVR_\u{1f88}", "first")
+                .set("FLEET_UNI_OVR_\u{1f80}", "second")
+                .set("FLEET_UNI_SS", "ss-val")
+                .set("FLEET_UNI_\u{00df}", "sharp-s-val")
+                .set("FLEET_UNI_DROP_SS", "drop-ss")
+                .set("FLEET_UNI_DROP_\u{00df}", "keep-sharp-s"),
+        )
+        .stdin(StdioMode::Null);
+    let mut child = sup
+        .spawn_with_env_removals(spec, Some(&removals), &[])
+        .expect("spawn print-unicode-env");
+
+    let mut reader = BufReader::new(child.take_stdout().expect("stdout"));
+    for expected in [
+        "RM_1F80=<missing>",
+        "RM_1F88=<missing>",
+        "OVR_1F80=second",
+        "OVR_1F88=second",
+        "SS=ss-val",
+        "SHARP_S=sharp-s-val",
+        "DROP_SS=<missing>",
+        "DROP_SHARP_S=keep-sharp-s",
+    ] {
+        assert_eq!(read_tagged_line(&mut reader, "UENV:").await, expected);
+    }
+    let status = child.wait().await.expect("wait");
+    assert_eq!(ExitKind::from_status(status), ExitKind::Success);
+}
+
+#[tokio::test]
 async fn bare_program_resolves_only_against_effective_child_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     let custom_bin = dir.path().join("custom_where.exe");
@@ -768,4 +832,69 @@ fn leader_reap_sweeps_grandchild_under_saturated_blocking_pool() {
         let _ = release_tx.send(());
         blocker.await.expect("join blocker");
     });
+}
+
+#[tokio::test]
+async fn suspended_registration_failure_terminates_child_before_execution() {
+    use crate::win_job::{RegisterFailStage, last_register_fail_pid, set_register_fail_stage};
+
+    struct ResetFailStage;
+    impl Drop for ResetFailStage {
+        fn drop(&mut self) {
+            set_register_fail_stage(None);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sup = Supervisor::new();
+
+    // Baseline: without injected failure, the child runs and writes the marker.
+    let ok_marker = dir.path().join("ok.marker");
+    let child = sup
+        .spawn(
+            helper_spec("write-marker")
+                .set_env("FLEET_PROC_WIN_MARKER_FILE", &ok_marker)
+                .stdin(StdioMode::Null)
+                .stdout(StdioMode::Null),
+        )
+        .expect("baseline spawn");
+    let status = child.wait().await.expect("baseline wait");
+    assert_eq!(ExitKind::from_status(status), ExitKind::Success);
+    assert!(ok_marker.exists(), "baseline helper must create marker");
+
+    // Injected registration failure at each pre-resume stage terminates the
+    // suspended child before any child code can execute.
+    for (idx, stage) in [
+        RegisterFailStage::PipeWrap,
+        RegisterFailStage::LeaderNew,
+        RegisterFailStage::Resume,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = dir.path().join(format!("fail-{idx}.marker"));
+        let reset = ResetFailStage;
+        set_register_fail_stage(Some(stage));
+        let err = sup
+            .spawn(
+                helper_spec("write-marker")
+                    .set_env("FLEET_PROC_WIN_MARKER_FILE", &marker)
+                    .stdin(StdioMode::Null)
+                    .stdout(StdioMode::Null),
+            )
+            .expect_err("injected register error must fail spawn");
+        let pid = last_register_fail_pid().expect("injected stage must record pid");
+        drop(reset);
+        assert!(
+            matches!(err, crate::ProcError::Io { .. }),
+            "stage {stage:?}: expected Io error, got {err:?}"
+        );
+        wait_for_pid_gone("suspended-child", pid, Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !marker.exists(),
+            "stage {stage:?}: suspended child executed before registration completed"
+        );
+        assert_eq!(sup.live_count(), 0, "stage {stage:?}: live count not zero");
+    }
 }

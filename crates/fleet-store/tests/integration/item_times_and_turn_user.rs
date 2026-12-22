@@ -416,14 +416,11 @@ async fn a_fork_copies_the_names_of_its_turns() {
         .write(WriteCmd::UpsertSession(child.clone()))
         .await
         .unwrap();
-    store
-        .write(WriteCmd::CopyTranscript {
-            from: sid,
-            to: child.id,
-            through: None,
-        })
+    let copy = store
+        .prepare_transcript_copy(sid, child.id, None, None)
         .await
         .unwrap();
+    store.write(copy).await.unwrap();
     assert_eq!(named(&store, child.id, turn), Some(prompt.id));
 }
 

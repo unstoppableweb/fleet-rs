@@ -110,6 +110,18 @@ impl Drop for Pending<'_> {
 }
 
 impl HostEnv for Env {
+    fn read_slack(
+        &self,
+        _owner: &str,
+        _chat: &str,
+        _message: &str,
+        _open: impl Fn() -> bool + Send + Sync,
+    ) -> impl Future<Output = Result<fleet_remote::env::SlackReply, &'static str>> + Send {
+        let reply = Value::object([("state", Value::from("not_found"))]);
+        let access: fleet_remote::env::SlackAccess = Arc::new(|| true);
+        std::future::ready(Ok((reply, access)))
+    }
+
     fn identity(&self) -> Arc<Identity> {
         Arc::clone(&self.identity)
     }
@@ -1097,13 +1109,16 @@ async fn a_v1_signature_cannot_authorize_a_first_party_client() {
 }
 
 #[tokio::test]
-async fn first_party_sessions_only_answer_messaging_commands() {
+async fn first_party_sessions_scope_messaging_calls() {
     use serde_json::json;
     let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
     pair(&env, &root).await;
     let child = Controller::new(&env.stub, DeviceKind::Hosted)
         .await
         .unwrap();
+    let limit = "🦀".repeat(256);
+    let too_long = format!("{limit}x");
+    let mut refused = Vec::new();
     for (name, subject) in [
         ("slack", Some("Slack mentions")),
         ("telegram", Some("Telegram messages")),
@@ -1127,6 +1142,46 @@ async fn first_party_sessions_only_answer_messaging_commands() {
                 .await
                 .unwrap(),
         );
+        for alias in [
+            "app-advisor:slack-turn-status",
+            "app-advisor:messaging-turn-status",
+        ] {
+            let request = |fields| json!({"channel":alias,"args":[fields]});
+            let status = json!({"chatId":"c","userMessageId":"m"});
+            let result = ask(&rpc, "ipc.invoke", request(status.clone()).into()).await;
+            if name != "slack" {
+                assert!(result.is_err(), "Status client {name}");
+                error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+                continue;
+            }
+            let reply = result.unwrap();
+            assert_eq!(reply.to_json(), json!({"state":"not_found"}));
+            for fields in [
+                json!({"chatId":"c","userMessageId":"m","extra":true}),
+                json!({"chatId":too_long,"userMessageId":"m"}),
+                json!({"chatId":"c","userMessageId":too_long}),
+                json!({"chatId":"","userMessageId":"m"}),
+                json!({"chatId":"c","userMessageId":""}),
+                json!({"wrongKey":"c","userMessageId":"m"}),
+                json!({"chatId":"c","wrongKey":"m"}),
+            ] {
+                let result = ask(&rpc, "ipc.invoke", request(fields).into()).await;
+                error_code(result, rpc::codes::CHANNEL_UNAVAILABLE);
+            }
+            for key in ["chatId", "userMessageId"] {
+                let mut fields = status.clone();
+                fields[key] = json!(limit);
+                match ask(&rpc, "ipc.invoke", request(fields).into()).await {
+                    Ok(reply) => assert_eq!(reply.to_json(), json!({"state":"not_found"})),
+                    Err(error) => {
+                        error_code(Err(error), rpc::codes::CHANNEL_UNAVAILABLE);
+                        refused.push(format!(
+                            "Status read refused {key} at 1024 bytes on {alias}"
+                        ));
+                    }
+                }
+            }
+        }
         let command_id = "é".repeat(256);
         let mut command = json!({"channel":"chat:command", "args":[{
             "schemaVersion":1, "commandId":command_id, "projectId":"app-advisor",
@@ -1196,6 +1251,7 @@ async fn first_party_sessions_only_answer_messaging_commands() {
     );
     assert_eq!(env.daemon_calls.load(Ordering::SeqCst), 0);
     finish(host, root).await;
+    assert!(refused.is_empty(), "\n{}", refused.join("\n"));
 }
 
 #[tokio::test]

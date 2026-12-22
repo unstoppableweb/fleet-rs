@@ -282,9 +282,12 @@ daemon restart without a persisted counter or deleted-child records.
   The map has at most four keys and 512 value bytes.
   Create stores a nonempty map with one timed `session_labels` item in the same
   transaction. The daemon publishes the item and the session row. Empty creates
-  and retries of the same request do not add a label item. A client requires
-  `session.labels` to send a nonempty map. A client without this feature reads
-  each label item as a system message with the same ID and position.
+  and retries of the same request do not add a label item. A history-copying
+  fork inherits the source's current `labels` map on its session row. The
+  fork omits every source `session_labels` item and creates no item for the
+  inherited map. A client requires `session.labels` to send a nonempty map.
+  A client without this feature reads each label item as a system message with
+  the same ID and position.
   `last_active_at` moves with every state change and, during a running turn,
   with anything the harness reports (items, deltas, usage, notices), stamped
   at most once a second in memory only (no store write or row event; the
@@ -671,9 +674,13 @@ daemon restart without a persisted counter or deleted-child records.
     never the source's. After the native fork opens and before it is
     registered, fleet copies the source's ended turns (through the captured
     point on Claude and ACP), their items and input records, and the persisted
-    turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The source is checked after
-    admission and again after route validation. The fork takes its last turn
-    from the source after validation.
+    turnless items (`WriteCmd::CopyTranscript`, ids and order kept). The copy
+    excludes the source creation item and all `session_labels` items. A read
+    under the source history hold finds the label item IDs among the items
+    eligible for the copy. The writer skips those IDs without decoding item
+    payloads. The source is checked after admission and again after route
+    validation. The fork takes its last turn and `labels` map from the source
+    after validation.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.
@@ -4521,8 +4528,22 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   when occupied) using an atomic no-replace rename, so hard-link support is not
   required. Generation xattrs, directory fsync and atomic
   no-replace rename must be supported; capability failures refuse before SQL
-  migration. Linux/macOS provide these identity-dependent operations; unsupported
-  platforms fail closed.
+  migration. Linux and macOS provide these operations via POSIX xattrs,
+  directory `flock`, and `fsync(dirfd)`. On Windows local NTFS volumes
+  advertising `FILE_NAMED_STREAMS`, backup ownership pins the parent and
+  owner-only private namespace directory with `SHARE_NO_DELETE`, serializes
+  mutable operations through a private `SHARE_NO_DELETE` `namespace.lock`
+  handle locked via `LockFileEx`, stores 17-byte generation tokens in
+  handle-bound `:fleet-backup-generation:$DATA` alternate data streams (falling
+  back to a private single-link `.generation` file only when directory streams
+  explicitly return `Unsupported`, while refusing stray `.generation` files on
+  stream-capable directories), and performs handle-relative no-replace renames
+  and `FileDispositionInfoEx` unlinks. Volumes without named streams (FAT32,
+  exFAT) and 128-bit file IDs exceeding 64 bits fail closed with `Unsupported`.
+  Unprivileged Win32 cannot call `FlushFileBuffers` on directory handles, so
+  Windows flushes writable file, stream, and `namespace.lock` handles instead;
+  Microsoft does not document this as strict POSIX `fsync(dirfd)` equivalence.
+  Other unsupported platforms fail closed.
 - Recovery runs under the store-open lock even for an already-current database.
   Recognized bootstrap state resumes when a backup copy is required, under the
   directory flock: reuse a verified private directory, stamp a missing directory generation only while it is unbound,
@@ -5152,15 +5173,29 @@ updates instead:
   symlinks. Files do not count toward depth. Repair adds owner permissions
   (`0o700`) on open directories. For unreadable directories Linux uses
   a pinned handle and macOS uses a no-follow name relative to the parent.
-  On Windows, moves, scans and deletion use paths. Deletion retries transient
-  sharing or lock violations (`32`/`33`). Repair keeps at most 4,096 pending
-  paths, skips symlinks and reparse points, unlinks multiply-linked
-  read-only regular files via
-  `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS |
-  IGNORE_READONLY_ATTRIBUTE`) so surviving hard links stay read-only, and
-  clears `readonly` on single-link files and directories before retrying.
-  On Windows, renaming a checkout into the trash directory also retries
-  transient sharing or access errors (`32`/`5`). Sessions hold a **lease** on
+  On Windows, a blocking thread opens the configured trash directory once
+  (recording whether per-directory case sensitivity is enabled), and shared
+  reaper lookups reconcile case-variant aliases by directory identity while
+  keeping case-only siblings on case-sensitive directories separate. Moves,
+  scans, repair and deletion work through that pinned handle rather than
+  re-resolving paths, and enqueue checks parent handle identity before
+  accepting a case-variant alias. Moves refuse a handle with zero links or a
+  pending delete, rename via `FileRenameInformationEx` into the pinned handle,
+  and retry transient sharing or access errors (`32`/`5`). Standalone cleanup
+  pins the parent directory and rejects a regular-file root (`NotADirectory`).
+  Deletion and repair traverse relative to open directory handles with
+  `FILE_OPEN_REPARSE_POINT` (at most 128 open directories, releasing suspended
+  sibling batches on descent during deletion and streaming single entries
+  during repair so large trees make monotonic progress within the 4,096-entry
+  pending budget), never follow symlinks or junctions, skip
+  `STATUS_DELETE_PENDING` children so later siblings are removed before
+  bounded `DirectoryNotEmpty` retries on the parent, unlink regular files and
+  reparse points through verified handles via `FileDispositionInfoEx`
+  (`DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`, with
+  `FileDispositionInfo` fallback) so surviving hard links stay read-only,
+  clear `readonly` by handle (`FileBasicInfo`) on single-link files and
+  directories during repair, and retry transient sharing or lock violations
+  (`32`/`33`). Sessions hold a **lease** on
   their worktree
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
@@ -5216,18 +5251,25 @@ updates instead:
      errors, other enumeration failures, and surviving holders also
      stop reuse and leave the old row unchanged. On Windows, the sweep detects
      active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target and walking handle-relative
-     components without following reparse points, matching 128-bit directory
-     file identity), reports each PID, executable image name, and static
-     refusal reason for unverified processes, and returns conflict without
-     terminating processes. Only processes proven to have exited, proven to
-     belong to a different user, or proven to have both executable and working
-     directory outside the checkout clear; any unreadable or unproven process
-     (access denied on process open, unavailable token or start-time identity,
-     cross-logon session, unreadable working directory, denied handle-relative
-     path traversal, or network or directory-mounted volume working directory)
-     is classified as `Unknown` and refuses reuse. An incomplete ancestor walk
-     (for example, a recycled launcher PID) also refuses reuse.
+     their validated `HarddiskVolume` target, inspecting each process's live
+     duplicated working-directory handle and 128-bit directory file identity,
+     and walking handle-relative components without following reparse points),
+     reports each PID, executable image name, and static refusal reason for
+     unverified processes, and returns conflict without terminating processes.
+     Only processes proven to have exited, proven to belong to a different
+     account, excluded by verified `(pid, start_time)` ancestor identity
+     (confirmed across a post-open snapshot when limited-open is denied) plus
+     kernel PIDs `0` and `4`, or proven across a converged process-set rescan
+     to have both executable and bound live working-directory object outside
+     the checkout (with no cross-volume directory mount) clear; any other
+     access-denied, unreadable, or unproven process (access denied on process
+     open, unavailable token or start-time identity, cross-logon session,
+     empty, drifted, or unverified live working-directory handle, denied
+     handle-relative path traversal, or network or directory-mounted volume
+     working directory) is classified as `Unknown` and refuses reuse. An
+     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
+     incomplete ancestor walk (for example, a recycled launcher PID) also
+     refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -6323,18 +6365,28 @@ Gateway credentials and both account-proxy keys (client and management) cannot
 use an `env:` reference to a reserved process name. The reserved names are `FLEET_SESSION_HOME`,
 `FLEET_SESSION_CREDENTIAL`, `FLEET_ENDPOINT_API_KEY`, `PATH`, `HOME`, `CODEX_HOME`,
 `USER`, `SHELL`, `TMPDIR`, and `LANG`. On Unix, matching is exact and the removal
-policy leaves every reserved name alone. On Windows, reserved-name matching folds
-names with Unicode uppercase, so case variants such as `path` or `Codex_Home` are
-also rejected. On Windows only, when startup skips or ignores a rejected configured
-or stored gateway endpoint or account-proxy entry, the daemon still records valid
-ASCII identifier `env:` names from that rejected entry in the removal set, except
-exact reserved spellings and case-folded essential process names (`PATH`,
-`FLEET_SESSION_HOME`, `FLEET_SESSION_CREDENTIAL`, and `FLEET_ENDPOINT_API_KEY`).
-Interactive rejections on save do not record names. In Windows Codex launches,
-exact reserved spellings and those four case-folded essential names stay protected
-from removal, while recorded mixed-case variants of the other reserved names are
-excluded from the `Minimal` allowlist and suppressed from inheritance unless set
-explicitly by the session.
+policy leaves every reserved name alone. On Windows, reserved-name matching uses
+ASCII case-insensitive comparison across `RESERVED_CODEX_ENV_NAMES`,
+`WINDOWS_ESSENTIAL_ENV_NAMES`, and `WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES`, so
+case variants such as `path`, `Codex_Home`, `home`, `logname`, or `systemroot`
+are also rejected. On Windows only, when startup skips or ignores a rejected
+configured or stored gateway endpoint or account-proxy entry, the daemon records
+valid ASCII identifier `env:` names from that rejected entry (both ordinary
+credential names and rejected `WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES` such as
+`LOGNAME`) in the shared removal set across Codex, Claude, and ACP drivers,
+excluding essential OS, runtime, and Fleet-owned variables
+(`WINDOWS_ESSENTIAL_ENV_NAMES`). When no rejected entry names a variable in
+`WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES`, normal `SAFE_ENV_ALLOWLIST` inheritance
+keeps that variable in child processes. Every spelling of `CODEX_HOME` (exact or
+mixed case) from a rejected Codex-compatible startup entry (`OpenAiResponses`,
+`OpenAiChat`, `Unknown`, a stored account proxy, or a configured account proxy
+that provides `codex` or unshadowed `-chat`) is recorded only in the native
+Codex driver's removal set. Interactive rejections on save do not record names. In Windows Codex launches, all essential variables stay protected from
+removal, while any recorded spelling of `CODEX_HOME` excludes ambient
+`CODEX_HOME` from the `Minimal` allowlist and suppresses inheritance unless set
+explicitly by the session. `GatewayEnvBinding::spawn_session` also protects
+`WINDOWS_ESSENTIAL_ENV_NAMES` at OS spawn, and `fleet-harness-codex` and
+`fleet-proc` share `fleet_proc::WinEnvKey` for Windows environment-key folding.
 Codex, Claude (including model discovery), and ACP processes do not inherit
 variables named by a gateway credential or a proxy client or management key,
 even for sessions with no endpoint. The filter leaves explicit session values
@@ -6374,7 +6426,7 @@ On Unix, Fleet appends missing `/opt/homebrew/bin` and `/usr/local/bin` entries 
 | ACP custom agent `env`, registry package/target `env`, and built-in preset values (`crates/fleetd/src/config.rs:362`, `crates/fleet-harness-acp/src/registry.rs:88`, `crates/fleet-harness-acp/src/registry.rs:384`, `crates/fleet-harness-acp/src/agents.rs:246`) | No. These assign configured values, not values fetched by name. | ACP spawn keeps agent values then applies launch edits. This also applies to fork cleanup; a literal is not an inherited value. | D(n) for the ambient name; explicit ACP values need not match the preset. | in 259 |
 | ACP inheritance selectors in the Rust driver API (`crates/fleet-harness-acp/src/agents.rs:252`, `crates/fleet-harness-acp/src/env.rs:42`) | No. Selecting names to inherit does not enroll them or exempt them from removal. | No explicit injection. Operator `[[acp.custom]]` accepts literal `env`, not `env_inherit` (`crates/fleetd/src/config.rs:353`). Registry npm conversion derives selectors from the preset ID (`crates/fleet-harness-acp/src/registry.rs:377`); binary-target conversion does not (`crates/fleet-harness-acp/src/registry.rs:398`). Child reuse requires the generation applied at successful OS start (`crates/fleet-proc/src/supervisor.rs:76`, `crates/fleet-harness-acp/src/connection.rs:507`). | ACP uses the common list plus applicable preset or Rust API selectors. | in 259 |
 | Resolved endpoint destination names: Claude mapping, Codex process env/thread header, ACP preset or `Vars.{base_url,bearer,api_key}` (`crates/fleet-harness/src/endpoint.rs:152`, `crates/fleet-harness-codex/src/driver.rs:948`, `crates/fleet-harness-acp/src/agents.rs:109`) | No for a destination. Enrollment depends on the upstream **source**. | Selected sessions receive direct endpoint values or gateway-local values via these mappings. Gemini routing applies its required edits last (`crates/fleet-harness-acp/src/driver.rs:399`). These are not lookup keys for daemon env. | D(n) for any same-name ambient variable; explicit route delivery is independent. | in 259 |
-| Fleet session home/credential and endpoint credential destination; reserved process names (`crates/fleet-core/src/session_credential.rs:12`, `crates/fleet-harness/src/endpoint.rs:306`, `crates/fleet-daemon/src/sessions/open.rs:1359`) | No on Unix; reserved names cannot serve as gateway/proxy env sources. On Windows, reserved matching folds Unicode uppercase; exact reserved names and case-folded essential names (`PATH`, `FLEET_SESSION_HOME`, `FLEET_SESSION_CREDENTIAL`, `FLEET_ENDPOINT_API_KEY`) stay excluded from removal, while valid non-essential mixed-case names from rejected startup profiles are recorded and suppressed in Codex launches unless set by the session. | Open replaces the home chain and drops the ancestor credential; Claude sets its own session credential (`crates/fleet-harness-claude/src/launch.rs:378`); Codex sets it on the thread's shell, not the shared app-server (`crates/fleet-harness-codex/src/driver.rs:1155`). The MCP session-route bearer and daemon HTTP MCP token file are separately minted, not env references (`crates/fleetd/src/mcp.rs:73`). | Common safe names: all. Codex home: Codex and Codex ACP. Fleet-specific names: none by default. | in 259 |
+| Fleet session home/credential and endpoint credential destination; reserved process names (`crates/fleet-core/src/session_credential.rs:12`, `crates/fleet-harness/src/endpoint.rs:312`, `crates/fleet-daemon/src/sessions/open.rs:1359`) | No on Unix; reserved names cannot serve as gateway/proxy env sources. On Windows, reserved matching uses ASCII case-insensitive comparison across `RESERVED_CODEX_ENV_NAMES`, `WINDOWS_ESSENTIAL_ENV_NAMES`, and `WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES`. Essential OS, runtime, and Fleet-owned names (`WINDOWS_ESSENTIAL_ENV_NAMES`) stay excluded from removal across every driver; ordinary credential names and rejected `WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES` references (such as `LOGNAME`) from rejected startup profiles enter the shared removal set across Codex, Claude, and ACP drivers (while ordinary runs without such a reference still inherit allowlist names); and every spelling of `CODEX_HOME` from a rejected Codex-compatible startup entry is recorded only in the native Codex driver's removal set so ambient values are suppressed unless set by the session. | Open replaces the home chain and drops the ancestor credential; Claude sets its own session credential (`crates/fleet-harness-claude/src/launch.rs:378`); Codex sets it on the thread's shell, not the shared app-server (`crates/fleet-harness-codex/src/driver.rs:1155`). The MCP session-route bearer and daemon HTTP MCP token file are separately minted, not env references (`crates/fleetd/src/mcp.rs:73`). | Common safe names: all. Codex home: Codex and Codex ACP. Fleet-specific names: none by default. | in 259 |
 | Standalone MCP client configuration, including a native client's `bearer_token_env_var` (`crates/fleet/src/cli.rs:2290`), versus managed MCP catalog input (`crates/fleet/src/cmd/mcp_server.rs:929`) | No. A native client can name a variable in its own configuration; Fleet does not import it into the bound set. Catalog add/edit parses references into the four managed slots above. | A standalone client supplies its own auth. Fleet does not inject an external client's environment when serving its HTTP/stdio endpoint. | No daemon inheritance for an external client. For a Fleet-spawned provider, any ambient name is subject to D(n). | in 259 |
 | Claude launch metadata, entrypoint, working directory, generated MCP env (`crates/fleet-harness-claude/src/launch.rs:351`) | No. They are generated or assigned by the launch builder. | Claude session applies endpoint edits, generated MCP edits, session edits and its credential in order. The help probe receives no launch edits. | D(n) for same-name ambient values; generated MCP names match no default. | in 259 |
 | Build configuration `[agents.build]` (`crates/fleetd/src/build_guard.rs`) | No. These settings control builds. | Fleet passes ferric's build environment to sessions and Codex model discovery. The Claude Bash environment file restores those settings. Claude help does not get the build edits. | The provider removes inherited gateway and proxy secrets. The build guard also removes stale build variables. See [Agent build guard](#agent-build-guard-agentsbuild-fleetdbuild_guard). | updated for ferric |
@@ -12009,6 +12061,19 @@ three active sessions, 4,000 characters per message and one attempt per two seco
 Retries of accepted commands do not consume another attempt. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
+Signed Slack sessions can call `app-advisor:slack-turn-status` or
+`app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
+Slack sends and status reads require 1 to 1,024 UTF-8 bytes in each of these IDs.
+This limit lets status reads use IDs that earlier sends accepted.
+The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
+It contains no agent text. An unknown thread or message gives only `state: not_found`.
+The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps
+the last 256 accepted account, session, turn and message tuples across starts.
+If the index cannot be read or decoded, startup logs a warning and uses an empty index.
+Each change to the Slack thread map withdraws all queued Slack status replies.
+The host checks access and the checkout again after I/O. At relay admission,
+status needs a live grant, both switches, the same target and an open tab.
+The checkout must still match. A busy checkout index refuses the reply.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.

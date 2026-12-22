@@ -25,20 +25,185 @@ pub mod watch;
 mod win_job;
 pub mod worktree;
 
+#[cfg(windows)]
+pub(crate) mod win_path {
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::{Path, PathBuf};
+
+    const FILE_CASE_SENSITIVE_INFO_CLASS: i32 = 23;
+    const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
+
+    #[expect(
+        unsafe_code,
+        reason = "Win32 ordinal uppercase mapping matching CompareStringOrdinal"
+    )]
+    pub(crate) fn fold_ordinal_unit(unit: u16) -> u16 {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlUpcaseUnicodeChar(source_character: u16) -> u16;
+        }
+        // SAFETY: `RtlUpcaseUnicodeChar` is a total, pure UTF-16 code-unit map.
+        unsafe { RtlUpcaseUnicodeChar(unit) }
+    }
+
+    pub(crate) fn fold_ordinal_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().map(fold_ordinal_unit).collect()
+    }
+
+    /// Queries whether an open directory handle has NTFS per-directory case sensitivity enabled.
+    #[expect(
+        unsafe_code,
+        reason = "Win32 GetFileInformationByHandleEx(FileCaseSensitiveInfo) query"
+    )]
+    pub(crate) fn dir_is_case_sensitive(dir: &File) -> io::Result<bool> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                h_file: *mut c_void,
+                file_information_class: i32,
+                lp_file_information: *mut c_void,
+                dw_buffer_size: u32,
+            ) -> i32;
+        }
+        let mut flags = 0u32;
+        let len = u32::try_from(size_of::<u32>()).unwrap_or(4);
+        // SAFETY: `dir` owns a valid handle and `flags` matches `FILE_CASE_SENSITIVE_INFO` (4 bytes).
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FILE_CASE_SENSITIVE_INFO_CLASS,
+                (&raw mut flags).cast(),
+                len,
+            )
+        };
+        if ok != 0 {
+            return Ok((flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error().map(i32::cast_unsigned),
+            Some(1 | 50 | 87)
+        ) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    fn eq_ascii_w(a: &[u16], b: &[u8]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(&x, &y)| u8::try_from(x).is_ok_and(|c| c.eq_ignore_ascii_case(&y)))
+    }
+
+    fn is_drive_prefix(s: &[u16]) -> bool {
+        s.len() >= 2
+            && u8::try_from(s[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+            && s[1] == u16::from(b':')
+    }
+
+    fn is_valid_unc_tail(rest: &[u16]) -> bool {
+        let sep = u16::from(b'\\');
+        let Some(pos) = rest.iter().position(|&u| u == sep) else {
+            return false;
+        };
+        let host = &rest[..pos];
+        let after = &rest[pos + 1..];
+        let share = after
+            .iter()
+            .position(|&u| u == sep)
+            .map_or(after, |j| &after[..j]);
+        let (dot, q, colon) = (u16::from(b'.'), u16::from(b'?'), u16::from(b':'));
+        let is_dots = |s: &[u16]| s.is_empty() || s == [dot] || s == [dot, dot];
+        !is_dots(host)
+            && host != [q]
+            && !host.iter().any(|&u| u == colon || u <= 0x20)
+            && !is_dots(share)
+            && !share.iter().any(|&u| u == colon || u < 0x20)
+    }
+
+    /// Strips `\\?\` for drive paths (`\\?\C:\...`) and `\\?\UNC\` for valid UNC paths
+    /// losslessly in UTF-16. Leaves volume-GUID, device, and unsupported verbatim paths intact.
+    pub(crate) fn strip_verbatim_wide(raw: &[u16]) -> Option<Vec<u16>> {
+        if raw.len() < 4 || !eq_ascii_w(&raw[..4], br"\\?\") || raw.contains(&u16::from(b'/')) {
+            return None;
+        }
+        if raw.len() > 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") && is_valid_unc_tail(&raw[8..]) {
+            let mut out = Vec::with_capacity(raw.len() - 6);
+            out.extend_from_slice(&[u16::from(b'\\'), u16::from(b'\\')]);
+            out.extend_from_slice(&raw[8..]);
+            return Some(out);
+        }
+        let rest = &raw[4..];
+        if rest.len() >= 3 && is_drive_prefix(rest) && rest[2] == u16::from(b'\\') {
+            return Some(rest.to_vec());
+        }
+        None
+    }
+
+    fn trim_norm_wide(s: &[u16], keep_verbatim_root: bool) -> &[u16] {
+        let sep = u16::from(b'\\');
+        if keep_verbatim_root {
+            // Keep `\\?\Volume{...}\` root separator intact; trim trailing `\` only after a subpath.
+            let Some(first_after) = s[4..].iter().position(|&u| u == sep).map(|p| p + 4) else {
+                return s;
+            };
+            let mut end = s.len();
+            while end > first_after + 1 && s[end - 1] == sep {
+                end -= 1;
+            }
+            return &s[..end];
+        }
+        let mut end = s.len();
+        while end > 0 && s[end - 1] == sep {
+            end -= 1;
+        }
+        let t = &s[..end];
+        if t.is_empty() && s.first() == Some(&sep) {
+            return &s[..1];
+        }
+        let drv = t.len() == 2 && is_drive_prefix(t);
+        if drv && s.len() > 2 { &s[..3] } else { t }
+    }
+
+    pub(crate) fn normalize_key_wide(path: &Path) -> Vec<u16> {
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let (buf, unstripped_verbatim) = if let Some(stripped) = strip_verbatim_wide(&raw) {
+            (stripped, false)
+        } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+            (raw, true)
+        } else {
+            let mut out = raw;
+            for u in &mut out {
+                if *u == u16::from(b'/') {
+                    *u = u16::from(b'\\');
+                }
+            }
+            (out, false)
+        };
+        trim_norm_wide(&buf, unstripped_verbatim).to_vec()
+    }
+
+    pub(crate) fn path_key_exact(path: &Path) -> PathBuf {
+        PathBuf::from(OsString::from_wide(&normalize_key_wide(path)))
+    }
+}
+
 pub(crate) fn path_key(path: &std::path::Path) -> std::path::PathBuf {
     #[cfg(windows)]
     {
-        let stripped =
-            fleet_core::win_fs::strip_verbatim(&path.to_string_lossy()).replace('/', r"\");
-        let trimmed = stripped.trim_end_matches('\\');
-        let normalized = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-            format!(r"{trimmed}\")
-        } else if trimmed.is_empty() && !stripped.is_empty() {
-            r"\".to_owned()
-        } else {
-            trimmed.to_owned()
-        };
-        std::path::PathBuf::from(normalized.to_lowercase())
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let mut units = win_path::normalize_key_wide(path);
+        for u in &mut units {
+            *u = win_path::fold_ordinal_unit(*u);
+        }
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&units))
     }
     #[cfg(not(windows))]
     {
@@ -48,10 +213,12 @@ pub(crate) fn path_key(path: &std::path::Path) -> std::path::PathBuf {
 
 #[cfg(windows)]
 pub(crate) fn strip_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
-    if let Some(s) = path.to_str() {
-        std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(s))
-    } else {
-        path.to_owned()
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    match win_path::strip_verbatim_wide(&raw) {
+        Some(stripped) => std::path::PathBuf::from(std::ffi::OsString::from_wide(&stripped)),
+        None => path.to_owned(),
     }
 }
 
@@ -69,3 +236,256 @@ pub use status::{
     tracking,
 };
 pub use watch::{MAIN_CHECKOUT, MirrorWatcher, ProbeStop, Roots, WatchConfig, WatchEvent};
+
+#[cfg(all(test, windows))]
+#[expect(
+    unsafe_code,
+    reason = "test fixtures for NTFS junctions and per-directory case sensitivity"
+)]
+pub(crate) mod win_test_util {
+    use std::ffi::{OsStr, c_void};
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::path::Path;
+    use std::ptr::{self, null_mut};
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_CASE_SENSITIVE_INFO_CLASS: i32 = 23;
+    const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
+    const INVALID_H: *mut c_void = ptr::without_provenance_mut(usize::MAX);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            n: *const u16,
+            a: u32,
+            s: u32,
+            sa: *const c_void,
+            d: u32,
+            f: u32,
+            t: *mut c_void,
+        ) -> *mut c_void;
+        fn DeviceIoControl(
+            h: *mut c_void,
+            code: u32,
+            ib: *const u8,
+            il: u32,
+            ob: *mut c_void,
+            ol: u32,
+            br: *mut u32,
+            ov: *mut c_void,
+        ) -> i32;
+        fn SetFileInformationByHandle(
+            h: *mut c_void,
+            class: i32,
+            buf: *const c_void,
+            len: u32,
+        ) -> i32;
+    }
+
+    pub(crate) fn set_dir_case_sensitive(dir: &Path) -> io::Result<()> {
+        let f = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)?;
+        let flags = FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+        let len = u32::try_from(size_of::<u32>()).unwrap_or(4);
+        // SAFETY: `f` owns a valid directory handle with `FILE_WRITE_ATTRIBUTES`.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                f.as_raw_handle(),
+                FILE_CASE_SENSITIVE_INFO_CLASS,
+                (&raw const flags).cast(),
+                len,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+        std::fs::create_dir(junction)?;
+        let print = crate::strip_verbatim_path(&target.canonicalize()?)
+            .to_string_lossy()
+            .into_owned();
+        let sub = format!(r"\??\{print}");
+        let sw: Vec<u16> = OsStr::new(&sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(&print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let pb = u16::try_from(pw.len() * 2)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut buf = Vec::with_capacity(8 + usize::from(dlen));
+        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
+        let len =
+            u32::try_from(buf.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut ret = 0u32;
+        // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
+        unsafe {
+            let raw = CreateFileW(
+                jw.as_ptr(),
+                0x4000_0000,
+                fleet_core::win_fs::SHARE_ALL,
+                ptr::null(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            if raw == INVALID_H {
+                return Err(io::Error::last_os_error());
+            }
+            let h = OwnedHandle::from_raw_handle(raw);
+            let ok = DeviceIoControl(
+                h.as_raw_handle(),
+                0x0009_00A4,
+                buf.as_ptr(),
+                len,
+                null_mut(),
+                0,
+                &raw mut ret,
+                null_mut(),
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_path_tests {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::{Path, PathBuf};
+
+    use super::{path_key, strip_verbatim_path};
+
+    fn wide_path(pre: &str, code: u16, tail: &str) -> PathBuf {
+        let units: Vec<u16> = OsStr::new(pre)
+            .encode_wide()
+            .chain(Some(code))
+            .chain(OsStr::new(tail).encode_wide())
+            .collect();
+        PathBuf::from(OsString::from_wide(&units))
+    }
+
+    #[test]
+    fn windows_path_key_matches_ordinal_case_folding_and_distinguishes_surrogates() {
+        let samples = [
+            PathBuf::from("C:\\wt\\\u{039F}\u{0394}\u{039F}\u{03A3}"),
+            PathBuf::from("c:/WT/\u{03BF}\u{03B4}\u{03BF}\u{03C3}/"),
+            PathBuf::from("\\\\?\\C:\\wt\\\u{039F}\u{0394}\u{039F}\u{03A3}"),
+            PathBuf::from("C:\\wt\\\u{03BF}\u{03B4}\u{03BF}\u{03C2}"),
+            PathBuf::from("C:\\wt\\caf\u{00E9}"),
+            PathBuf::from("c:/WT/CAF\u{00C9}"),
+            PathBuf::from("C:\\wt\\\u{00DF}"),
+            PathBuf::from(r"C:\wt\ss"),
+            PathBuf::from("C:\\wt\\\u{0130}"),
+            PathBuf::from("C:\\wt\\\u{212A}"),
+            PathBuf::from(r"C:\wt\k"),
+            PathBuf::from(r"C:\"),
+            PathBuf::from("C:"),
+            PathBuf::from(r"\\server\share\repo\"),
+            PathBuf::from(r"\\?\UNC\SERVER\SHARE\REPO"),
+            wide_path(r"C:\wt\", 0xD800, ""),
+            wide_path(r"c:/WT/", 0xD800, r"\"),
+            wide_path(r"C:\wt\", 0xD801, ""),
+            wide_path(r"C:\wt\", 0xFFFD, ""),
+        ];
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(
+                    path_key(a) == path_key(b),
+                    fleet_core::win_fs::path_eq_ci(a, b),
+                    "mismatch for {a:?} vs {b:?}"
+                );
+            }
+        }
+        assert_eq!(
+            path_key(Path::new("C:\\wt\\\u{039F}\u{0394}\u{039F}\u{03A3}")),
+            path_key(Path::new("C:\\wt\\\u{03BF}\u{03B4}\u{03BF}\u{03C3}"))
+        );
+        assert_ne!(path_key(Path::new("C:")), path_key(Path::new(r"C:\")));
+        assert_ne!(
+            path_key(&wide_path(r"C:\wt\", 0xD800, "")),
+            path_key(&wide_path(r"C:\wt\", 0xD801, ""))
+        );
+        assert_ne!(
+            path_key(&wide_path(r"C:\wt\", 0xD800, "")),
+            path_key(&wide_path(r"C:\wt\", 0xFFFD, ""))
+        );
+        assert_ne!(
+            path_key(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo"
+            )),
+            path_key(Path::new(
+                r"Volume{01234567-89ab-cdef-0123-456789abcdef}\repo"
+            ))
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_path_handles_supported_namespaces_and_keeps_device_paths() {
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\C:\work\repo")),
+            PathBuf::from(r"C:\work\repo")
+        );
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\unc\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_path(&wide_path(r"\\?\C:\work\", 0xD800, r"\repo")),
+            wide_path(r"C:\work\", 0xD800, r"\repo")
+        );
+        assert_eq!(
+            strip_verbatim_path(&wide_path(r"\\?\UNC\srv\sh\", 0xD800, "")),
+            wide_path(r"\\srv\sh\", 0xD800, "")
+        );
+        for keep in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\repo",
+            r"\\?\PhysicalDrive0",
+            r"\\?\C:",
+            r"\\?\C:/work/repo",
+            r"\\?\UNC\",
+            r"\\?\UNC\server\",
+            r"\\.\pipe\fleet",
+            r"\\.\C:\work\repo",
+            r"C:\work\repo",
+        ] {
+            assert_eq!(
+                strip_verbatim_path(Path::new(keep)),
+                PathBuf::from(keep),
+                "{keep}"
+            );
+        }
+    }
+}
