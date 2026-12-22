@@ -241,7 +241,7 @@ pub(crate) struct ConnParams {
     pub(crate) key: PoolKey,
     pub(crate) agent: Arc<AcpAgentConfig>,
     #[cfg(windows)]
-    pub(crate) launch_command: Option<std::path::PathBuf>,
+    pub(crate) launch_command: Option<crate::agents::VerifiedLaunch>,
     /// Final canonicalized environment edits (`None` = remove), already merged
     /// with `agent.env`.
     pub(crate) env: CanonicalEnvEdits,
@@ -532,12 +532,12 @@ impl Connection {
             Secret::new(value)
         });
         #[cfg(windows)]
-        let command = match launch_command {
-            Some(command) => command,
-            None => agent.launch_command()?.to_path_buf(),
+        let launch = match launch_command {
+            Some(launch) => launch,
+            None => agent.launch_command()?,
         };
         #[cfg(windows)]
-        let spec = spawn_spec_canonical(&agent, &command, &inherited, &env);
+        let spec = spawn_spec_canonical(&agent, &launch.path, &inherited, &env);
         #[cfg(not(windows))]
         let spec = spawn_spec_canonical(&agent, agent.launch_command()?, &inherited, &env);
         let spec = if key.routed {
@@ -554,6 +554,8 @@ impl Connection {
                 program: agent.command.display().to_string(),
                 message: e.to_string(),
             })?;
+        #[cfg(windows)]
+        drop(launch);
         let (stdin, stdout) = (child.take_stdin(), child.take_stdout());
         let pid = child.pid();
 

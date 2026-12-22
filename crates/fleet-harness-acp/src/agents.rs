@@ -656,13 +656,35 @@ impl AcpAgentConfig {
         agent
     }
 
+    #[cfg(windows)]
+    pub(crate) fn launch_command(&self) -> Result<VerifiedLaunch, HarnessError> {
+        if self.ri_fleet_home.is_none() {
+            return Ok(VerifiedLaunch {
+                path: self.command.clone(),
+                pin: None,
+            });
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.launch_check_gate {
+            hook();
+        }
+        let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
+        let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
+        let (final_path, identity, parent, file) =
+            pin_windows_executable(&self.command).map_err(|_| changed())?;
+        if (&final_path, &identity) != (&expected.0, &expected.1) {
+            return Err(changed());
+        }
+        Ok(VerifiedLaunch {
+            path: final_path,
+            pin: Some((parent, file)),
+        })
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn launch_command(&self) -> Result<&Path, HarnessError> {
         if self.ri_fleet_home.is_none() {
             return Ok(&self.command);
-        }
-        #[cfg(all(windows, test))]
-        if let Some(gate) = &self.launch_check_gate {
-            gate();
         }
         let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
         let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
@@ -988,26 +1010,59 @@ fn validate_windows_local_drive_path(path: &Path) -> std::io::Result<u8> {
     Ok(drive)
 }
 
+#[cfg(windows)]
+pub(crate) struct VerifiedLaunch {
+    pub(crate) path: PathBuf,
+    pin: Option<(fleet_core::win_fs::PinnedParent, std::fs::File)>,
+}
+
+#[cfg(windows)]
+impl fmt::Debug for VerifiedLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedLaunch")
+            .field("path", &self.path)
+            .field("pinned", &self.pin.is_some())
+            .finish()
+    }
+}
+
+#[cfg(windows)]
+fn pin_windows_executable(
+    path: &Path,
+) -> std::io::Result<(
+    PathBuf,
+    ExecutableId,
+    fleet_core::win_fs::PinnedParent,
+    std::fs::File,
+)> {
+    let drive = validate_windows_local_drive_path(path)?;
+    fleet_core::win_fs::ensure_local_drive_letter(drive)?;
+    let (parent, leaf) = fleet_core::win_fs::open_parent_and_leaf_no_follow(path)?;
+    let file = fleet_core::win_fs::open_child_no_follow(
+        parent.dir(),
+        &leaf,
+        fleet_core::win_fs::FILE_READ_DATA | fleet_core::win_fs::FILE_READ_ATTRIBUTES,
+        fleet_core::win_fs::SHARE_READ,
+        fleet_core::win_fs::ChildDisposition::OpenExisting,
+        fleet_core::win_fs::ChildKind::File,
+    )?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+    let info = fleet_core::win_fs::file_identity(&file)?;
+    if info.is_dir() || info.is_reparse_point() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let identity = info.stable_id()?;
+    let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+    if !has_exe_extension(&final_path) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok((final_path, identity, parent, file))
+}
+
 fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, ExecutableId)> {
     #[cfg(windows)]
     {
-        let drive = validate_windows_local_drive_path(path)?;
-        fleet_core::win_fs::ensure_local_drive_letter(drive)?;
-        let file = fleet_core::win_fs::open_file_walk_no_follow(
-            path,
-            fleet_core::win_fs::FILE_READ_ATTRIBUTES,
-            fleet_core::win_fs::SHARE_ALL,
-        )?;
-        fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
-        let info = fleet_core::win_fs::file_identity(&file)?;
-        if info.is_dir() || info.is_reparse_point() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        let identity = info.stable_id()?;
-        let final_path = fleet_core::win_fs::handle_final_path(&file)?;
-        if !has_exe_extension(&final_path) {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
+        let (final_path, identity, _parent, _file) = pin_windows_executable(path)?;
         Ok((final_path, identity))
     }
     #[cfg(not(windows))]
@@ -1419,14 +1474,15 @@ mod tests {
             "local .exe must be available: {:?}",
             exe_agent.unavailable_reason
         );
-        let cmd = exe_agent.launch_command().unwrap().to_path_buf();
+        let launch = exe_agent.launch_command().unwrap();
         let supervisor = fleet_proc::Supervisor::new();
-        let spec = fleet_proc::SpawnSpec::new(&cmd)
+        let spec = fleet_proc::SpawnSpec::new(&launch.path)
             .args(["--exact", "__nonexistent_probe__"])
             .stdin(fleet_proc::StdioMode::Null)
             .stdout(fleet_proc::StdioMode::Piped)
             .stderr(fleet_proc::StdioMode::Null);
         let child = supervisor.spawn(spec).unwrap();
+        drop(launch);
         let status = child.wait().await.unwrap();
         assert!(status.success(), "verified exe exited with {status:?}");
     }

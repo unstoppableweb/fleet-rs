@@ -199,11 +199,10 @@ async fn checked_fork(
                 attempt,
                 target: target.clone(),
             },
-            WriteCmd::CopyTranscript {
-                from: source,
-                to: child,
-                through: None,
-            },
+            env.store()
+                .prepare_transcript_copy(source, child, None, None)
+                .await
+                .unwrap(),
             WriteCmd::RecordAcpForkCommit {
                 child,
                 source: key.clone(),

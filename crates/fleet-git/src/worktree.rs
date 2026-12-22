@@ -594,7 +594,21 @@ pub fn admin_dir(mirror: &Path, name: &str) -> PathBuf {
 }
 
 fn valid_admin_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+    #[cfg(windows)]
+    {
+        if fleet_core::file_uri::is_invalid_windows_component(name) {
+            return false;
+        }
+        let mut comps = Path::new(name).components();
+        matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+    }
 }
 
 /// Reads `<mirror>/worktrees/<name>/gitdir` and returns the checkout path
@@ -634,7 +648,7 @@ async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_ACCESS_DENIED: i32 = 5;
         for attempt in 0..10 {
-            match tokio::fs::rename(src, dst).await {
+            match crate::reaper::rename_into_trash(src, dst).await {
                 Ok(()) => return Ok(()),
                 Err(e)
                     if attempt < 9
@@ -652,24 +666,118 @@ async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-async fn same_path(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    if fleet_core::win_fs::path_eq_ci(a, b) {
-        return true;
+#[cfg(windows)]
+fn open_windows_entry(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(fleet_core::win_fs::FILE_READ_ATTRIBUTES)
+        .share_mode(fleet_core::win_fs::SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn same_windows_open_entries(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| {
+        open_windows_entry(p)
+            .and_then(|f| fleet_core::win_fs::file_identity(&f))
+            .and_then(|info| info.stable_id())
+    };
+    match (id(a), id(b)) {
+        (Ok(id_a), Ok(id_b)) => id_a == id_b,
+        _ => match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        },
     }
-    #[cfg(not(windows))]
+}
+
+#[cfg(windows)]
+fn split_existing_ancestor(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = cur.parent()?;
+        if !parent.as_os_str().is_empty() && std::fs::metadata(parent).is_ok() {
+            tail.reverse();
+            return Some((parent.to_path_buf(), tail));
+        }
+        cur = parent;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn same_missing_windows_path(a: &Path, b: &Path) -> bool {
+    let (Some((anc_a, tail_a)), Some((anc_b, tail_b))) =
+        (split_existing_ancestor(a), split_existing_ancestor(b))
+    else {
+        return matches!(
+            (std::path::absolute(a), std::path::absolute(b)),
+            (Ok(aa), Ok(ab)) if fleet_core::win_fs::path_eq_ci(&aa, &ab)
+        );
+    };
+    if tail_a.len() != tail_b.len() || !same_windows_open_entries(&anc_a, &anc_b) {
+        return false;
+    }
+    let case_sensitive = open_windows_entry(&anc_a)
+        .and_then(|f| crate::win_path::dir_is_case_sensitive(&f))
+        .unwrap_or(false);
+    if case_sensitive {
+        tail_a == tail_b
+    } else {
+        tail_a.iter().zip(&tail_b).all(|(x, y)| {
+            crate::win_path::fold_ordinal_wide(x) == crate::win_path::fold_ordinal_wide(y)
+        })
+    }
+}
+
+#[cfg(windows)]
+fn same_path_windows(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (
-        tokio::fs::canonicalize(a).await,
-        tokio::fs::canonicalize(b).await,
-    ) {
-        #[cfg(windows)]
-        (Ok(a), Ok(b)) => fleet_core::win_fs::path_eq_ci(&a, &b),
-        #[cfg(not(windows))]
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(_), Ok(_)) => same_windows_open_entries(a, b),
+        (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => false,
+        (Err(ea), Err(eb))
+            if ea.kind() == io::ErrorKind::NotFound && eb.kind() == io::ErrorKind::NotFound =>
+        {
+            same_missing_windows_path(a, b)
+        }
+        _ => match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        },
+    }
+}
+
+async fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if a == b {
+            return true;
+        }
+        let (a, b) = (a.to_owned(), b.to_owned());
+        tokio::task::spawn_blocking(move || same_path_windows(&a, &b))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        if a == b {
+            return true;
+        }
+        match (
+            tokio::fs::canonicalize(a).await,
+            tokio::fs::canonicalize(b).await,
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -693,11 +801,12 @@ pub async fn admin_for_path(mirror: &Path, path: &Path) -> io::Result<Option<Com
         Err(e) => return Err(e),
     };
     #[cfg(windows)]
-    let base_lower = base.to_lowercase();
+    let base_folded = crate::win_path::fold_ordinal_wide(std::ffi::OsStr::new(&base));
     while let Some(entry) = dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
         #[cfg(windows)]
-        let matches_prefix = name.to_lowercase().starts_with(&base_lower);
+        let matches_prefix = crate::win_path::fold_ordinal_wide(std::ffi::OsStr::new(&name))
+            .starts_with(&base_folded);
         #[cfg(not(windows))]
         let matches_prefix = name.starts_with(&base);
         if name != base
@@ -1132,6 +1241,120 @@ mod tests {
         assert!(!valid_admin_name("../x"));
         assert!(!valid_admin_name(".."));
         assert!(!valid_admin_name(""));
+        #[cfg(windows)]
+        {
+            for bad in [
+                "C:",
+                "C:outside",
+                r"C:\outside",
+                "foo:stream",
+                "CON",
+                "con",
+                "NUL",
+                "NUL.txt",
+                "AUX",
+                "PRN",
+                "CONIN$",
+                "CONOUT$",
+                "COM1",
+                "COM9",
+                "com\u{00B2}",
+                "LPT0",
+                "LPT1",
+                "LPT9",
+                "lpt\u{00B3}",
+                "trail.",
+                "trail ",
+                "a\nb",
+                "a<b",
+            ] {
+                assert!(!valid_admin_name(bad), "expected rejection for {bad:?}");
+            }
+            for ok in ["otter-k3vq", "wt.1", "console", "null", "com0", "com10"] {
+                assert!(valid_admin_name(ok), "expected acceptance for {ok:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_path_for_admin_rejects_drive_prefixed_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        std::fs::create_dir_all(mirror.join("worktrees")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("gitdir"), b"C:/escaped/checkout/.git\r\n").unwrap();
+        let drive_name = outside.to_str().unwrap();
+        assert_eq!(path_for_admin(&mirror, drive_name).await.unwrap(), None);
+        assert_eq!(path_for_admin(&mirror, "C:outside").await.unwrap(), None);
+        assert_eq!(path_for_admin(&mirror, "NUL").await.unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_same_path_and_admin_for_path_respect_case_sensitive_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let norm_dir = tmp.path().join("norm");
+        std::fs::create_dir(&norm_dir).unwrap();
+        let norm_wt = norm_dir.join("Checkout");
+        std::fs::create_dir(&norm_wt).unwrap();
+        let alt_case = norm_dir.join("checkout");
+        let slash_spell = PathBuf::from(norm_wt.to_string_lossy().replace('\\', "/"));
+        assert!(same_path(&norm_wt, &alt_case).await);
+        assert!(same_path(&norm_wt, &slash_spell).await);
+
+        let missing_a = norm_dir.join("MissingWt");
+        let missing_b = norm_dir.join("missingwt");
+        assert!(same_path(&missing_a, &missing_b).await);
+
+        let cs_dir = tmp.path().join("cs");
+        std::fs::create_dir(&cs_dir).unwrap();
+        if crate::win_test_util::set_dir_case_sensitive(&cs_dir).is_err() {
+            return;
+        }
+        let wt_lower = cs_dir.join("wt");
+        let wt_upper = cs_dir.join("WT");
+        std::fs::create_dir(&wt_lower).unwrap();
+        std::fs::create_dir(&wt_upper).unwrap();
+
+        assert!(!same_path(&wt_lower, &wt_upper).await);
+        let wt_lower_slash = PathBuf::from(wt_lower.to_string_lossy().replace('\\', "/"));
+        assert!(same_path(&wt_lower, &wt_lower_slash).await);
+
+        let cs_existing = cs_dir.join("only");
+        let cs_missing_sibling = cs_dir.join("ONLY");
+        std::fs::create_dir(&cs_existing).unwrap();
+        assert!(!same_path(&cs_existing, &cs_missing_sibling).await);
+
+        let cs_miss_a = cs_dir.join("gone");
+        let cs_miss_b = cs_dir.join("GONE");
+        assert!(!same_path(&cs_miss_a, &cs_miss_b).await);
+        let cs_miss_a_slash = PathBuf::from(cs_miss_a.to_string_lossy().replace('\\', "/"));
+        assert!(same_path(&cs_miss_a, &cs_miss_a_slash).await);
+
+        let mirror = tmp.path().join("mirror");
+        std::fs::create_dir_all(mirror.join("worktrees/wt")).unwrap();
+        std::fs::create_dir_all(mirror.join("worktrees/wt1")).unwrap();
+        std::fs::write(
+            mirror.join("worktrees/wt/gitdir"),
+            format!("{}/.git\r\n", wt_lower.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+        std::fs::write(
+            mirror.join("worktrees/wt1/gitdir"),
+            format!("{}/.git\r\n", wt_upper.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            admin_for_path(&mirror, &wt_lower).await.unwrap().as_deref(),
+            Some("wt")
+        );
+        assert_eq!(
+            admin_for_path(&mirror, &wt_upper).await.unwrap().as_deref(),
+            Some("wt1")
+        );
     }
 
     #[test]

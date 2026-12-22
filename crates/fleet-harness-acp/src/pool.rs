@@ -621,7 +621,7 @@ impl Pool {
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
         #[cfg(windows)]
-        let mut verified_command: Option<PathBuf> = None;
+        let mut verified_command: Option<crate::agents::VerifiedLaunch> = None;
         loop {
             let reaped = inner.reaped.notified();
             tokio::pin!(reaped);
@@ -744,7 +744,6 @@ impl Pool {
                         }
                         None
                     } else if verify_now {
-                        check_admission(build_check)?;
                         #[cfg(windows)]
                         {
                             verify_launch = true;
@@ -800,9 +799,7 @@ impl Pool {
                 let verify = Arc::clone(agent);
                 let resolved = tokio::time::timeout_at(
                     deadline,
-                    tokio::task::spawn_blocking(move || {
-                        verify.launch_command().map(std::path::Path::to_path_buf)
-                    }),
+                    tokio::task::spawn_blocking(move || verify.launch_command()),
                 )
                 .await
                 .map_err(|_| HarnessError::Timeout("checking ri executable"))?
@@ -2277,6 +2274,174 @@ mod tests {
                     if msg.contains("Check [ri].binary and restart fleetd")
             ),
             "replaced executable must fail identity check; got {replaced:?}"
+        );
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_ri_launch_pins_executable_and_ancestors_across_spawn() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let grandparent = dir.path().join("grandparent");
+        let parent = grandparent.join("parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let ri_exe = parent.join("ri.exe");
+        let other_exe = dir.path().join("other.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &ri_exe).unwrap();
+        std::fs::write(&other_exe, b"replacement").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let mut ri = AcpAgentConfig::ri(&ri_exe, &home);
+        ri.args = vec!["--exact".into(), "__nonexistent_probe__".into()];
+        let ri = Arc::new(ri);
+
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_hook = Arc::clone(&checked);
+        let ri_check = ri_exe.clone();
+        let other_check = other_exe.clone();
+        let parent_check = parent.clone();
+        let grandparent_check = grandparent.clone();
+        let parent_moved = grandparent.join("parent-moved");
+        let grandparent_moved = dir.path().join("grandparent-moved");
+        let gp_moved_hook = grandparent_moved.clone();
+        *pool.inner.before_spawn.lock() = Some(Box::new(move || {
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&ri_check)
+                    .is_err(),
+                "pinned executable must deny write opens"
+            );
+            assert!(
+                std::fs::remove_file(&ri_check).is_err(),
+                "pinned executable must deny delete"
+            );
+            assert!(
+                std::fs::rename(&other_check, &ri_check).is_err(),
+                "pinned executable must deny replace"
+            );
+            assert!(
+                std::fs::rename(&parent_check, &parent_moved).is_err(),
+                "pinned parent directory must deny rename"
+            );
+            assert!(
+                std::fs::rename(&grandparent_check, &gp_moved_hook).is_err(),
+                "pinned grandparent directory must deny rename"
+            );
+            checked_hook.store(true, Ordering::SeqCst);
+        }));
+
+        let slot = pool.acquire(test_placement(&ri, None)).await.unwrap();
+        assert!(checked.load(Ordering::SeqCst));
+        assert_eq!(supervisor.spawned_total(), 1);
+        drop(slot);
+        pool.shutdown().await;
+
+        // After spawn returns and the child exits, handles are dropped so
+        // writing the binary and renaming the grandparent succeed again.
+        let unlock_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .open(&ri_exe)
+                .is_ok()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < unlock_deadline,
+                "executable must unlock after spawn completes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            if std::fs::rename(&grandparent, &grandparent_moved).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < unlock_deadline,
+                "grandparent must unlock after spawn completes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_ri_authority_change_during_launch_check_leaves_uncommitted() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ri_exe = dir.path().join("ri.exe");
+        std::fs::write(&ri_exe, b"ri-v1").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = Arc::new(test_pool(supervisor.clone()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let mut ri = AcpAgentConfig::ri(&ri_exe, &home);
+        ri.launch_check_gate = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
+        }));
+        let ri = Arc::new(ri);
+        let release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let epoch = Arc::new(AtomicU64::new(1));
+        let committed = Arc::new(AtomicBool::new(false));
+        let check: OpenCheck = {
+            let epoch = Arc::clone(&epoch);
+            let committed = Arc::clone(&committed);
+            Arc::new(move || {
+                if epoch.load(Ordering::Acquire) != 1 {
+                    return Err(HarnessError::AuthorityChanged);
+                }
+                committed.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        };
+
+        let task = {
+            let pool = Arc::clone(&pool);
+            let ri = Arc::clone(&ri);
+            tokio::spawn(async move {
+                pool.acquire_checked(test_placement(&ri, None), Some(&check))
+                    .await
+                    .err()
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ri launch check should enter blocking worker");
+        assert!(
+            !committed.load(Ordering::Relaxed),
+            "committed must stay false during out-of-lock launch check"
+        );
+        epoch.store(2, Ordering::Release);
+        drop(release_guard);
+
+        let err = task.await.unwrap();
+        assert!(
+            matches!(err, Some(HarnessError::AuthorityChanged)),
+            "expected AuthorityChanged, got {err:?}"
+        );
+        assert!(
+            !committed.load(Ordering::Relaxed),
+            "authority change before spawn must leave committed false"
         );
         assert_eq!(supervisor.spawned_total(), 0);
         pool.shutdown().await;

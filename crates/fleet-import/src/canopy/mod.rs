@@ -29,6 +29,8 @@ use self::files::{Loaded, Notes, read_versioned};
 use self::model::{McpIndex, WorkspaceIndex, WorkspaceKind};
 use crate::source::{DetectEnv, ImportSource, ScanError, SourceItem, SourceScan, WorktreeLabels};
 
+pub use mcp::MAX_WRAPPER_LEDGER_BYTES;
+
 /// Reads importer-owned `canopy-mcp-*` wrappers from fleet's staging area and
 /// pairs each with the authentication metadata from a fresh Canopy scan.
 ///

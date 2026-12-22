@@ -86,3 +86,74 @@ impl Drop for Lease {
         // `_permit` is released after this body, once the connection is back.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test setup and assertions")]
+
+    use super::*;
+    use crate::forks::CommitFence;
+    use fleet_core::SessionId;
+    use std::time::Duration;
+    use tokio::time::{Instant, timeout};
+
+    #[tokio::test]
+    async fn cancelled_transcript_scan_releases_the_read_connection() {
+        let wait = Duration::from_secs(5);
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in [
+            include_str!("migrations/0001_init.sql"),
+            include_str!("migrations/0026_native_turn_end.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        let from = SessionId::new();
+        conn.execute(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1024) \
+             INSERT INTO items(session_id, item_id, seq, data, updated_at) \
+             SELECT ?1, CAST(printf('%016d', n) AS BLOB), n, \
+                    CASE WHEN n=1024 THEN X'02' ELSE X'01' END, 0 FROM seq",
+            [from.as_bytes()],
+        )
+        .unwrap();
+
+        let (entered, scanning) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let mut entered = Some(entered);
+        conn.progress_handler(
+            64,
+            Some(move || {
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(());
+                    let _ = paused.recv_timeout(wait);
+                }
+                false
+            }),
+        )
+        .unwrap();
+        let pool = ReadPool::new(vec![conn]);
+        let fence = Arc::new(CommitFence::new(Instant::now() + wait));
+        let lease = pool.acquire().await.unwrap();
+        let scan_fence = Arc::clone(&fence);
+        let scan = tokio::task::spawn_blocking(move || {
+            crate::ops::prepare_transcript_copy(
+                lease.conn()?,
+                from,
+                SessionId::new(),
+                None,
+                Some(&scan_fence),
+            )
+        });
+
+        timeout(wait, scanning).await.unwrap().unwrap();
+        assert!(fence.abort());
+        resume.send(()).unwrap();
+        let result = timeout(wait, scan).await.unwrap().unwrap();
+        let lease = timeout(wait, pool.acquire()).await.unwrap().unwrap();
+        assert!(lease.conn().unwrap().is_autocommit());
+        assert!(
+            matches!(result, Err(StoreError::Refused(ref reason)) if reason == "fork copy was cancelled"),
+            "expected cancellation before decoding the last row, got {result:?}"
+        );
+    }
+}

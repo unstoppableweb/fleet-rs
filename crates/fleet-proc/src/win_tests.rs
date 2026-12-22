@@ -127,6 +127,12 @@ fn win_helper() {
             std::io::stdout().flush().expect("flush stdout");
             std::process::exit(0);
         }
+        "write-marker" => {
+            if let Ok(path) = std::env::var("FLEET_PROC_WIN_MARKER_FILE") {
+                std::fs::write(path, b"RAN\n").expect("write marker file");
+            }
+            std::process::exit(0);
+        }
         "print-env" => {
             for key in ["FLEET_KEEP", "FLEET_DROP", "FLEET_PROTECTED"] {
                 let val = std::env::var(key).unwrap_or_else(|_| "<missing>".to_owned());
@@ -826,4 +832,69 @@ fn leader_reap_sweeps_grandchild_under_saturated_blocking_pool() {
         let _ = release_tx.send(());
         blocker.await.expect("join blocker");
     });
+}
+
+#[tokio::test]
+async fn suspended_registration_failure_terminates_child_before_execution() {
+    use crate::win_job::{RegisterFailStage, last_register_fail_pid, set_register_fail_stage};
+
+    struct ResetFailStage;
+    impl Drop for ResetFailStage {
+        fn drop(&mut self) {
+            set_register_fail_stage(None);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sup = Supervisor::new();
+
+    // Baseline: without injected failure, the child runs and writes the marker.
+    let ok_marker = dir.path().join("ok.marker");
+    let child = sup
+        .spawn(
+            helper_spec("write-marker")
+                .set_env("FLEET_PROC_WIN_MARKER_FILE", &ok_marker)
+                .stdin(StdioMode::Null)
+                .stdout(StdioMode::Null),
+        )
+        .expect("baseline spawn");
+    let status = child.wait().await.expect("baseline wait");
+    assert_eq!(ExitKind::from_status(status), ExitKind::Success);
+    assert!(ok_marker.exists(), "baseline helper must create marker");
+
+    // Injected registration failure at each pre-resume stage terminates the
+    // suspended child before any child code can execute.
+    for (idx, stage) in [
+        RegisterFailStage::PipeWrap,
+        RegisterFailStage::LeaderNew,
+        RegisterFailStage::Resume,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = dir.path().join(format!("fail-{idx}.marker"));
+        let reset = ResetFailStage;
+        set_register_fail_stage(Some(stage));
+        let err = sup
+            .spawn(
+                helper_spec("write-marker")
+                    .set_env("FLEET_PROC_WIN_MARKER_FILE", &marker)
+                    .stdin(StdioMode::Null)
+                    .stdout(StdioMode::Null),
+            )
+            .expect_err("injected register error must fail spawn");
+        let pid = last_register_fail_pid().expect("injected stage must record pid");
+        drop(reset);
+        assert!(
+            matches!(err, crate::ProcError::Io { .. }),
+            "stage {stage:?}: expected Io error, got {err:?}"
+        );
+        wait_for_pid_gone("suspended-child", pid, Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !marker.exists(),
+            "stage {stage:?}: suspended child executed before registration completed"
+        );
+        assert_eq!(sup.live_count(), 0, "stage {stage:?}: live count not zero");
+    }
 }
