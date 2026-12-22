@@ -3911,16 +3911,20 @@ mod platform {
             }
         }
 
-        let post_set = if pending_denied.is_empty() {
+        let post_set = if pending_denied.is_empty() && !holders.is_empty() {
             None
         } else {
             let post_snapshot = ops.snapshot()?;
             validate_snapshot_with(&post_snapshot, excluded.self_id(), ops)?;
             let post_ids = snapshot_identity_set(&post_snapshot);
-            let post_map: HashMap<u32, (Option<u64>, Option<u32>)> = post_snapshot
-                .iter()
-                .map(|p| (p.pid, (p.create_time, p.session_id)))
-                .collect();
+            let post_map: HashMap<u32, (Option<u64>, Option<u32>)> = if pending_denied.is_empty() {
+                HashMap::new()
+            } else {
+                post_snapshot
+                    .iter()
+                    .map(|p| (p.pid, (p.create_time, p.session_id)))
+                    .collect()
+            };
             for cand in pending_denied {
                 let bound = post_map.get(&cand.pid).copied()
                     == Some((Some(cand.create_time), Some(cand.session_id)));
@@ -3952,14 +3956,14 @@ mod platform {
                 });
             }
             let start_matches_prev = prev_set.as_ref() == Some(&result.start_set);
-            let (post_stable, end_set) = match result.post_set {
-                Some(post) => (post == result.start_set, post),
-                None => (true, result.start_set),
+            let Some(post) = result.post_set else {
+                prev_set = Some(result.start_set);
+                continue;
             };
-            if pass >= 2 && start_matches_prev && post_stable {
+            if pass >= 2 && start_matches_prev && post == result.start_set {
                 return Ok(());
             }
-            prev_set = Some(end_set);
+            prev_set = Some(post);
         }
         Err(ProcError::Io {
             context: "scanning Windows process holders",
@@ -5902,21 +5906,30 @@ mod platform {
         #[test]
         fn rescan_converges_on_stable_process_set_and_refuses_churn() {
             let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            // Pass 1 and pass 2 opening snapshots match with no denied ancestors, but a
+            // new holder first appears in pass 2's closing snapshot -> pass 3 detects it.
             let (fs, wt_id) = mock_fs_with_checkout();
             let mut h = MockProcessEntry::base(7201, "late.exe");
             h.image_path = Some(PathBuf::from(r"C:\wt\late.exe"));
             let ops = MockProcessOps::with_fs(vec![h], fs);
+            let s_only_self = vec![mock_self_snapshot_entry()];
+            let s_with_late = vec![
+                mock_self_snapshot_entry(),
+                mock_snap(7201, "late.exe", 2, 200),
+            ];
             ops.snapshot_queue.borrow_mut().extend([
-                vec![mock_self_snapshot_entry()],
-                vec![
-                    mock_self_snapshot_entry(),
-                    mock_snap(7201, "late.exe", 2, 200),
-                ],
+                s_only_self.clone(),
+                s_only_self.clone(),
+                s_only_self,
+                s_with_late.clone(),
+                s_with_late,
             ]);
             assert!(matches!(
                 sweep_mock(wt_id, &excl, &cur, &ops),
-                Err(ProcError::HoldersDetected { .. })
+                Err(ProcError::HoldersDetected { holders })
+                    if holders.len() == 1 && holders[0].pid == 7201 && holders[0].reason.is_none()
             ));
+            assert!(ops.snapshot_queue.borrow().is_empty());
 
             // Pass 2 post_snapshot observes a new process -> requires pass 3 stability.
             let (fs2, wt_id2) = mock_fs_with_checkout();
@@ -5951,7 +5964,7 @@ mod platform {
             // Continuous churn across MAX_SCAN_PASSES refuses with ProcError::Io.
             let (fs3, wt_id3) = mock_fs_with_checkout();
             let n = u32::try_from(MAX_SCAN_PASSES).unwrap_or(5);
-            let entries = (0..n)
+            let entries = (0..(2 * n))
                 .map(|i| {
                     let mut e = MockProcessEntry::base(7300 + i, "c.exe");
                     e.open = MockOpenBehavior::Exited;
@@ -5959,12 +5972,14 @@ mod platform {
                 })
                 .collect();
             let ops3 = MockProcessOps::with_fs(entries, fs3);
-            ops3.snapshot_queue.borrow_mut().extend((0..n).map(|i| {
-                vec![
-                    mock_self_snapshot_entry(),
-                    mock_snap(7300 + i, "c.exe", 2, u64::from(i + 1)),
-                ]
-            }));
+            ops3.snapshot_queue
+                .borrow_mut()
+                .extend((0..(2 * n)).map(|i| {
+                    vec![
+                        mock_self_snapshot_entry(),
+                        mock_snap(7300 + i, "c.exe", 2, u64::from(i + 1)),
+                    ]
+                }));
             assert!(matches!(
                 sweep_mock(wt_id3, &excl, &cur, &ops3),
                 Err(ProcError::Io { .. })
