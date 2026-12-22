@@ -39,10 +39,10 @@ use data_encoding::HEXLOWER;
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
-    CatalogEffect, EXTENSION_WARNING_PREFIX, MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS,
-    MarketplacePreview, PluginEntry, PluginExtension, PluginInventory, PluginLayoutKind,
-    PluginMcpServer, PluginMember, PluginPatch, PluginPreview, PluginSelection, PluginSource,
-    PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
+    CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MAX_ENABLED_PLUGINS,
+    MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry, PluginExtension,
+    PluginInventory, PluginLayoutKind, PluginMcpServer, PluginMember, PluginPatch, PluginPreview,
+    PluginSelection, PluginSource, PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
 };
 use fleet_core::{ProjectId, SessionId, Timestamp};
 use fleet_git::{GitCall, GitRunner, Priority};
@@ -183,6 +183,7 @@ impl SelectionChange {
     pub fn apply(self, current: &PluginSelection) -> PluginSelection {
         match self {
             Self::Replace(mut selection) => {
+                selection.extensions.clone_from(&current.extensions);
                 selection.normalize();
                 selection
             }
@@ -191,6 +192,7 @@ impl SelectionChange {
                 mcp_servers,
             } => {
                 selection.mcp_servers = mcp_servers.unwrap_or_else(|| current.mcp_servers.clone());
+                selection.extensions.clone_from(&current.extensions);
                 selection.normalize();
                 selection
             }
@@ -553,9 +555,19 @@ impl PluginService {
         let change = batched(&self.catalogs, async {
             let mut change = CatalogChange::default();
             for entry in &entries {
-                change
-                    .affected_sessions
-                    .extend(self.record(entry).await?.affected_sessions);
+                match self.record(entry).await {
+                    Ok(saved) => change.affected_sessions.extend(saved.affected_sessions),
+                    Err(error) => {
+                        if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+                            change.affected_sessions.sort_unstable();
+                            change.affected_sessions.dedup();
+                            sessions
+                                .plugins_catalog_changed(change.affected_sessions)
+                                .await;
+                        }
+                        return Err(error);
+                    }
+                }
             }
             Ok::<_, ServiceError>(change)
         })
@@ -576,20 +588,14 @@ impl PluginService {
                 "built-in fleet-tools ships with fleetd; disable it in the session or project selection instead",
             ));
         }
-        self.db
-            .write(WriteCmd::DeletePlugin(name.to_owned()))
-            .await?;
+        let change = self.publish_catalog_change(name, None, true).await?;
         if let Ok(root) = plugin_ref(&entry) {
             let store = self.store.clone();
             let owner = catalog_owner(name);
             let _ = tokio::task::spawn_blocking(move || store.unpin(&root, &owner)).await;
         }
-        // Announced once the selections no longer name it either, so a
-        // client that re-reads finds a consistent state; the plugin is gone
-        // even if the scrub failed.
-        let scrubbed = self.scrub(name).await;
         self.catalogs.announce(Catalog::Plugins);
-        scrubbed
+        Ok(change)
     }
 
     async fn ensure_catalog_names_available(&self, entries: &[PluginEntry]) -> ServiceResult<()> {
@@ -611,7 +617,11 @@ impl PluginService {
         notice: CatalogNotice,
     ) -> ServiceResult<CatalogChange> {
         ensure_replaceable(entry)?;
-        let previous = self.get(&entry.name).await.ok();
+        let name = entry.name.clone();
+        let previous = self
+            .db
+            .read(move |conn| fleet_store::plugins::get(conn, &name))
+            .await?;
         // Pin the new root before it can be the only thing referencing it.
         let new_root = plugin_ref(entry)?;
         let store = self.store.clone();
@@ -620,76 +630,80 @@ impl PluginService {
             .await
             .map_err(|e| ServiceError::internal(format!("pin task failed: {e}")))?
             .map_err(|e| ServiceError::internal(format!("pinning the plugin root: {e}")))?;
-        self.db.write(WriteCmd::UpsertPlugin(entry.clone())).await?;
+        let changed = previous.as_ref().is_some_and(|old| {
+            old.root != entry.root || old.inventory.extension != entry.inventory.extension
+        });
+        let change = self
+            .publish_catalog_change(&entry.name, Some(entry), changed)
+            .await?;
         if matches!(notice, CatalogNotice::Announce) {
             self.catalogs.announce(Catalog::Plugins);
         }
-        let mut change = CatalogChange::default();
-        if previous.as_ref().is_some_and(|p| p.root != entry.root) {
-            if let Some(old) = previous.as_ref().and_then(|p| plugin_ref(p).ok()) {
-                let store = self.store.clone();
-                let owner = catalog_owner(&entry.name);
-                // Same owner on a different root: drop only the old root's pin.
-                let _ = tokio::task::spawn_blocking(move || store.unpin(&old, &owner)).await;
-            }
-            // The content changed under a name sessions may have enabled.
-            change.affected_sessions = self.sessions_enabling(&entry.name).await?;
+        if let Some(old) = previous.filter(|old| old.root != entry.root)
+            && let Ok(old_root) = plugin_ref(&old)
+        {
+            let store = self.store.clone();
+            let owner = catalog_owner(&entry.name);
+            let _ = tokio::task::spawn_blocking(move || store.unpin(&old_root, &owner)).await;
         }
         Ok(change)
     }
 
-    /// Sessions whose stored selection enables `name`; their generation is
-    /// bumped so a live harness notices at its next turn.
-    async fn sessions_enabling(&self, name: &str) -> ServiceResult<Vec<SessionId>> {
+    /// Publish the entry and dependent choices together. The caller serializes catalog changes.
+    async fn publish_catalog_change(
+        &self,
+        name: &str,
+        replacement: Option<&PluginEntry>,
+        refresh: bool,
+    ) -> ServiceResult<CatalogChange> {
         let _guard = self.selection_lock.lock().await;
-        let rows = self.db.read(fleet_store::plugins::selections).await?;
-        let mut affected = Vec::new();
-        let mut writes = Vec::new();
-        for (scope, id, mut record) in rows {
-            if scope != "session" || !record.selection.is_enabled(name) {
-                continue;
-            }
-            record.generation += 1;
-            let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
-            self.invalidate_mcp_list(session);
-            affected.push(session);
-            writes.push(WriteCmd::PutPluginSelection {
-                scope: SelectionScope::Session(session),
-                record,
-            });
-        }
-        if !writes.is_empty() {
-            self.db.write(WriteCmd::Batch(writes)).await?;
-        }
-        Ok(affected)
-    }
-
-    /// Removes `name` from every stored selection (enabled and disabled
-    /// skills). Sessions get a new generation.
-    async fn scrub(&self, name: &str) -> ServiceResult<CatalogChange> {
-        let _guard = self.selection_lock.lock().await;
-        let rows = self.db.read(fleet_store::plugins::selections).await?;
         let mut change = CatalogChange::default();
-        let mut writes = Vec::new();
+        let write = match replacement {
+            Some(entry) => WriteCmd::UpsertPlugin(entry.clone()),
+            None => WriteCmd::DeletePlugin(name.to_owned()),
+        };
+        if !refresh {
+            self.db.write(write).await?;
+            return Ok(change);
+        }
+        let rows = self.db.read(fleet_store::plugins::selections).await?;
+        let mut writes = vec![write];
         let mut projects = Vec::new();
         for (scope, id, mut record) in rows {
-            let mentions = record.selection.is_enabled(name)
-                || record
-                    .selection
+            let selection = &mut record.selection;
+            if let Some(entry) = replacement {
+                let mut changed = scope == "session" && selection.is_enabled(name);
+                for approval in &mut selection.extensions {
+                    if approval.id == name && !approval.stale && !approval.matches(entry) {
+                        approval.stale = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    continue;
+                }
+            } else {
+                if !selection.is_enabled(name)
+                    && selection.consent(name).is_none()
+                    && !selection
+                        .disabled_skills
+                        .iter()
+                        .any(|skill| skill.plugin == name)
+                {
+                    continue;
+                }
+                selection.enabled.retain(|plugin| plugin != name);
+                selection
                     .disabled_skills
-                    .iter()
-                    .any(|s| s.plugin == name);
-            if !mentions {
-                continue;
+                    .retain(|skill| skill.plugin != name);
+                selection.extensions.retain(|approval| approval.id != name);
             }
-            record.selection.enabled.retain(|p| p != name);
-            record
-                .selection
-                .disabled_skills
-                .retain(|s| s.plugin != name);
+            record.generation = record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| ServiceError::conflict("plugin selection generation exhausted"))?;
             let scope = match scope.as_str() {
                 "session" => {
-                    record.generation += 1;
                     let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
                     self.invalidate_mcp_list(session);
                     change.affected_sessions.push(session);
@@ -702,12 +716,9 @@ impl PluginService {
                 }
                 _ => continue,
             };
-            writes.push(WriteCmd::PutPluginSelection { scope, record });
+            writes.push(WriteCmd::UpdatePluginSelection { scope, record });
         }
-        if !writes.is_empty() {
-            self.db.write(WriteCmd::Batch(writes)).await?;
-        }
-        // The defaults of these projects lost the plugin.
+        self.db.write(WriteCmd::Batch(writes)).await?;
         for project in projects {
             self.catalogs.announce(Catalog::ProjectPlugins { project });
         }
@@ -1109,8 +1120,8 @@ impl PluginService {
     /// selections: the projects whose default enables it and the sessions
     /// that enable it (newest first, at most [`MAX_USAGE_SESSIONS`] ids; the
     /// totals are exact). `is_live` says whether a session has a live
-    /// harness. Plugins nothing enables are not listed; a skill switched off
-    /// in a selection that does not enable its plugin is not usage.
+    /// harness. Neither an extension approval nor a disabled skill counts as
+    /// usage when the selection does not enable its plugin.
     pub async fn usage(
         &self,
         is_live: impl Fn(SessionId) -> bool,
@@ -1224,25 +1235,126 @@ impl PluginService {
             .await?)
     }
 
-    /// Stores a session's selection (durable on return).
+    /// A session open uses only its stored decisions, never current project defaults.
+    pub(crate) async fn selection_for_open(
+        &self,
+        session: SessionId,
+    ) -> ServiceResult<Option<SelectionRecord>> {
+        let Some(mut record) = self.session_selection(session).await? else {
+            return Ok(None);
+        };
+        let selection = &mut record.selection;
+        if !selection
+            .extensions
+            .iter()
+            .any(|approval| !approval.stale && selection.is_enabled(&approval.id))
+        {
+            selection.extensions.clear();
+            return Ok(Some(record));
+        }
+        let _guard = self.selection_lock.lock().await;
+        self.checked_selection_locked(SelectionScope::Session(session))
+            .await
+    }
+
+    async fn checked_selection_locked(
+        &self,
+        scope: SelectionScope,
+    ) -> ServiceResult<Option<SelectionRecord>> {
+        Ok(self
+            .db
+            .read(move |conn| {
+                let Some(mut record) = fleet_store::plugins::selection(conn, scope)? else {
+                    return Ok(None);
+                };
+                let selection = &mut record.selection;
+                for approval in std::mem::take(&mut selection.extensions) {
+                    if approval.stale
+                        || (matches!(scope, SelectionScope::Session(_))
+                            && !selection.is_enabled(&approval.id))
+                    {
+                        continue;
+                    }
+                    if let Some(entry) = fleet_store::plugins::get(conn, &approval.id)?
+                        && approval.matches(&entry)
+                    {
+                        selection.extensions.push(approval);
+                    }
+                }
+                Ok(Some(record))
+            })
+            .await?)
+    }
+
+    pub(crate) async fn discard_unregistered_selection(
+        &self,
+        session: SessionId,
+    ) -> ServiceResult<()> {
+        self.db.flush().await?;
+        let _guard = self.selection_lock.lock().await;
+        if self
+            .db
+            .read(move |conn| fleet_store::sessions::get(conn, session))
+            .await?
+            .is_none()
+        {
+            let scope = SelectionScope::Session(session);
+            self.db
+                .write(WriteCmd::DeletePluginSelection(scope))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Stores ordinary choices without replacing a person's approvals.
     pub async fn put_session_selection(
         &self,
         session: SessionId,
-        record: SelectionRecord,
+        mut record: SelectionRecord,
     ) -> ServiceResult<()> {
         let _guard = self.selection_lock.lock().await;
+        record.selection.extensions = self
+            .session_selection(session)
+            .await?
+            .unwrap_or_default()
+            .selection
+            .extensions;
         self.validate(&record.selection).await?;
         self.put_session_selection_locked(session, record).await
     }
 
-    /// Stores a session's selection after validating it for `target`.
+    /// Snapshot the current project approvals after admission, in the same critical
+    /// section as the first selection write. Empty ordinary choices still inherit.
     pub(crate) async fn put_session_selection_for_target(
         &self,
         session: SessionId,
+        project: Option<ProjectId>,
         target: Target,
-        record: SelectionRecord,
+        mut record: SelectionRecord,
     ) -> ServiceResult<()> {
+        if record.selection == PluginSelection::none() {
+            let Some(project) = project else {
+                return Ok(());
+            };
+            let defaults = self.project_selection(project).await?;
+            if defaults.selection.extensions.is_empty() {
+                return Ok(());
+            }
+        }
         let _guard = self.selection_lock.lock().await;
+        record.selection.extensions = match project {
+            Some(project) => {
+                self.checked_selection_locked(SelectionScope::Project(project))
+                    .await?
+                    .unwrap_or_default()
+                    .selection
+                    .extensions
+            }
+            None => Vec::new(),
+        };
+        if record.selection == PluginSelection::none() {
+            return Ok(());
+        }
         self.validate_for_target(&record.selection, target).await?;
         self.put_session_selection_locked(session, record).await
     }
@@ -1273,6 +1385,100 @@ impl PluginService {
             .unwrap_or_default())
     }
 
+    async fn checked_change(
+        &self,
+        current: &PluginSelection,
+        mut change: SelectionChange,
+        target: Option<Target>,
+    ) -> ServiceResult<PluginSelection> {
+        if let SelectionChange::Patch(patch) = &mut change {
+            self.validate_mcp_patch(patch).await?;
+            if !patch.extensions.is_empty() {
+                self.check_extension_changes(current, &mut patch.extensions)
+                    .await?;
+            }
+        }
+        let next = change.apply(current);
+        if next.enabled == current.enabled
+            && next.disabled_skills == current.disabled_skills
+            && next.mcp_servers == current.mcp_servers
+        {
+            next.validate_extensions().map_err(ServiceError::invalid)?;
+        } else if let Some(target) = target {
+            self.validate_for_target(&next, target).await?;
+        } else {
+            self.validate(&next).await?;
+        }
+        Ok(next)
+    }
+
+    async fn check_extension_changes(
+        &self,
+        current: &PluginSelection,
+        changes: &mut [ExtensionChange],
+    ) -> ServiceResult<()> {
+        if changes.len() > MAX_ENABLED_PLUGINS {
+            return Err(ServiceError::invalid("too many extension changes"));
+        }
+        let mut seen = HashSet::new();
+        let mut reviews = Vec::new();
+        for change in changes {
+            let id = change.id();
+            if id.is_empty()
+                || id.len() > 20
+                || id.starts_with('-')
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                return Err(ServiceError::invalid("invalid extension ID"));
+            }
+            if !seen.insert(CompactString::from(id)) {
+                return Err(ServiceError::invalid(
+                    "specify only one change per extension",
+                ));
+            }
+            let mode_only = matches!(change, ExtensionChange::SetMode(_));
+            let (ExtensionChange::Enable(review) | ExtensionChange::SetMode(review)) = change
+            else {
+                continue;
+            };
+            if review.stale || review.grants.len() > 2 || review.digest.len() != 64 {
+                return Err(ServiceError::invalid("invalid extension review"));
+            }
+            review.grants.sort_unstable();
+            if mode_only
+                && !current.consent(&review.id).is_some_and(|saved| {
+                    !saved.stale && saved.digest == review.digest && saved.grants == review.grants
+                })
+            {
+                return Err(ServiceError::invalid(
+                    "enable the current extension before changing its mode",
+                ));
+            }
+            reviews.push(review.clone());
+        }
+        if !reviews.is_empty()
+            && !self
+                .db
+                .read(move |conn| {
+                    for review in reviews {
+                        let entry = fleet_store::plugins::get(conn, &review.id)?;
+                        if !entry.as_ref().is_some_and(|entry| review.matches(entry)) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })
+                .await?
+        {
+            return Err(ServiceError::invalid(
+                "check the extension digest, grants and mode with `fleet plugin skills`, then enable the current member",
+            ));
+        }
+        Ok(())
+    }
+
     /// Applies `change` to a project's default selection (validated; the
     /// generation moves, and the change is announced, only when the
     /// selection does).
@@ -1282,15 +1488,13 @@ impl PluginService {
         change: SelectionChange,
     ) -> ServiceResult<SelectionRecord> {
         let _guard = self.selection_lock.lock().await;
-        if let SelectionChange::Patch(patch) = &change {
-            self.validate_mcp_patch(patch).await?;
-        }
         let current = self.project_selection(project).await?;
-        let next = change.apply(&current.selection);
+        let next = self
+            .checked_change(&current.selection, change, None)
+            .await?;
         if next == current.selection {
             return Ok(current);
         }
-        self.validate(&next).await?;
         let record = SelectionRecord {
             selection: next,
             generation: current.generation + 1,
@@ -1314,15 +1518,13 @@ impl PluginService {
         change: SelectionChange,
     ) -> ServiceResult<(SelectionRecord, bool)> {
         let _guard = self.selection_lock.lock().await;
-        if let SelectionChange::Patch(patch) = &change {
-            self.validate_mcp_patch(patch).await?;
-        }
         let current = self.session_selection(session).await?.unwrap_or_default();
-        let next = change.apply(&current.selection);
+        let next = self
+            .checked_change(&current.selection, change, Some(target))
+            .await?;
         if next == current.selection {
             return Ok((current, false));
         }
-        self.validate_for_target(&next, target).await?;
         let record = SelectionRecord {
             selection: next,
             generation: current.generation + 1,
@@ -1526,6 +1728,11 @@ impl PluginService {
             // `${CLAUDE_PLUGIN_ROOT}` is the stored root: stable across skill
             // choices, which keeps a skill toggle from looking like a change
             // of the plugin's MCP servers.
+            if selection.consent(name).is_some() && selection.active_extension(entry).is_none() {
+                warnings.push(format!(
+                    "extension `{name}` changed during preparation and needs new consent"
+                ));
+            }
             built.push((name, effective, self.store.root_path(&source)));
         }
 
@@ -2059,7 +2266,7 @@ struct Inspected {
     files: FileMap,
     parsed: Plugin,
     mcp: Vec<McpServer>,
-    extension: bool,
+    extension: Option<Vec<String>>,
     warnings: Vec<String>,
 }
 
@@ -2096,7 +2303,7 @@ fn inspect_blocking(dir: &Path, label: &str) -> ServiceResult<Inspected> {
         Err(error) => {
             strip_extension_files(&mut files);
             warnings.push(format!("{EXTENSION_WARNING_PREFIX}{error}"));
-            false
+            None
         }
     };
     let mcp = match declared_mcp_servers(&files, layout) {
@@ -2195,9 +2402,10 @@ fn entry_of(inspected: &Inspected, source: PluginSource, plugin: &PluginRef) -> 
             })
             .collect(),
         hooks: u32::try_from(parsed.hooks.len()).unwrap_or(u32::MAX),
-        extension: inspected.extension.then(|| PluginExtension {
+        extension: inspected.extension.as_ref().map(|grants| PluginExtension {
             id: parsed.manifest.name.as_str().into(),
             executable: true,
+            grants: Some(grants.clone()),
         }),
     };
     PluginEntry {
@@ -2575,6 +2783,66 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn empty_open_does_not_wait_for_selection_writes() {
+        use fleet_core::plugins::{ExtensionConsent, ExtensionMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let drivers =
+            crate::DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::default()));
+        let kernel = crate::test_support::open(
+            Paths::new(tmp.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            drivers,
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let service = &kernel.deps.plugins;
+        let inactive = SessionId::new();
+        let mut record = SelectionRecord::default();
+        record.selection.extensions.push(ExtensionConsent {
+            id: "notes".into(),
+            digest: "1".repeat(64),
+            grants: vec![],
+            mode: ExtensionMode::Declared,
+            stale: false,
+        });
+        service
+            .db
+            .write(WriteCmd::PutPluginSelection {
+                scope: SelectionScope::Session(inactive),
+                record: record.clone(),
+            })
+            .await
+            .unwrap();
+        let lock = service.selection_lock();
+        let held = lock.lock().await;
+        let ctx = crate::ctx::RequestCtx::internal();
+        let args = serde_json::json!({"harness":{"kind":"fake"}, "cwd":tmp.path()});
+        let request = serde_json::from_value(args).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = kernel.sessions.create(&ctx, request).await.unwrap();
+            let stored = service.selection_for_open(session.id).await.unwrap();
+            assert!(stored.is_none());
+            let opened = service.selection_for_open(inactive).await.unwrap().unwrap();
+            assert_eq!(opened.selection.extensions.len(), 0);
+            let saved = service.session_selection(inactive).await.unwrap();
+            assert_eq!(saved, Some(record));
+            let project = Some(ProjectId::new());
+            let target = Target::for_kind(HarnessKind::Fake);
+            let empty = SelectionRecord::default();
+            service
+                .put_session_selection_for_target(SessionId::new(), project, target, empty)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        drop(held);
+        kernel.shutdown().await;
+    }
+
     mod extension {
         use super::*;
 
@@ -2621,6 +2889,73 @@ mod tests {
                 path: dir.to_path_buf(),
                 root: None,
             }
+        }
+
+        #[tokio::test]
+        async fn consent_binding() {
+            use serde_json::{json, to_value};
+            let (tmp, dir, _store) = fixture();
+            let paths = Paths::new(tmp.path().join("fleet"));
+            let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+            let kernel = crate::Kernel::open_after_sweep(
+                paths,
+                crate::DaemonConfig {
+                    vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                    ..Default::default()
+                },
+                crate::DriverRegistry::new(),
+                fleet_proc::Supervisor::new(),
+                crate::endpoints::RoutingConfig::default(),
+                &fleet_proc::SweepReport::default(),
+                &lock,
+            )
+            .await
+            .unwrap();
+            let service = &kernel.deps.plugins;
+            manifest(&dir, "api='0.1'\ngrants=['tools']");
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let root = service.add(source(&dir)).await.unwrap().0.root;
+            let project = ProjectId::new();
+            let change = |op: &str, digest: &str, grants: &[&str], mode: &str| {
+                let patch = serde_json::from_value(json!({"extensions":[{
+                    "op":op,"id":"checklist","mode":mode,"digest":digest,"grants":grants
+                }]}))
+                .unwrap();
+                service.change_project_selection(project, SelectionChange::Patch(patch))
+            };
+            let tools = &["tools"][..];
+            let valid = || change("enable", &root, tools, "declared");
+            let approved = valid().await.unwrap();
+            for bad in [
+                change("enable", &"0".repeat(64), tools, "declared"),
+                change("enable", &root, &[], "declared"),
+                change("enable", &root, &["tools", "ui.session_panel"], "declared"),
+                change("enable", &root, &["tools", "tools"], "declared"),
+                change("set_mode", &root, tools, "panel_only"),
+            ] {
+                assert!(
+                    bad.await.is_err(),
+                    "approval must match the reviewed member"
+                );
+            }
+            service.update("checklist").await.unwrap();
+            assert_eq!(service.project_selection(project).await.unwrap(), approved);
+            manifest(&dir, "api='0.1'\ngrants=[]");
+            service.update("checklist").await.unwrap();
+            manifest(&dir, "api='0.1'\ngrants=['tools']");
+            service.update("checklist").await.unwrap();
+            let stale = service.project_selection(project).await.unwrap();
+            assert_eq!(
+                to_value(stale.selection).unwrap()["extensions"][0]["stale"],
+                true
+            );
+            assert!(
+                change("set_mode", &root, tools, "tools_only")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(valid().await.unwrap().selection, approved.selection);
+            kernel.shutdown().await;
         }
 
         fn assert_omitted(files: &FileMap) {
@@ -2722,7 +3057,7 @@ mod tests {
             assert_eq!(&files["extension.wasm"][..], COMPONENT);
             assert_eq!(
                 serde_json::to_value(&entry.inventory).unwrap()["extension"],
-                serde_json::json!({"id": "checklist", "executable": true}),
+                serde_json::json!({"id": "checklist", "executable": true, "grants": ["tools", "ui.session_panel"]}),
             );
         }
 
@@ -2773,7 +3108,10 @@ mod tests {
             manifest(&dir, &body);
             let (files, problem) = read_catalog_dir(&dir).unwrap();
             assert!(problem.is_none());
-            assert!(validate_extension(&files, "checklist").unwrap());
+            assert_eq!(
+                validate_extension(&files, "checklist").unwrap(),
+                Some(vec![])
+            );
 
             body.push(' ');
             manifest(&dir, &body);
@@ -3412,7 +3750,7 @@ mod tests {
         let target = Target::for_kind(HarnessKind::Claude);
         let codex_target = Target::for_kind(HarnessKind::Codex);
         service
-            .put_session_selection_for_target(sid, target, initial.clone())
+            .put_session_selection_for_target(sid, None, target, initial.clone())
             .await
             .unwrap();
         let patch_err = service
@@ -3440,6 +3778,7 @@ mod tests {
         service
             .put_session_selection_for_target(
                 codex_sid,
+                None,
                 codex_target,
                 SelectionRecord {
                     selection: codex_sel.clone(),
@@ -3557,6 +3896,7 @@ mod tests {
         service
             .put_session_selection_for_target(
                 codex_sid,
+                None,
                 codex,
                 SelectionRecord {
                     selection: PluginSelection::of(["aux"]),
@@ -3583,6 +3923,7 @@ mod tests {
         let err = service
             .put_session_selection_for_target(
                 claude_sid,
+                None,
                 claude,
                 SelectionRecord {
                     selection: pair,
@@ -3677,6 +4018,7 @@ mod tests {
         service
             .put_session_selection_for_target(
                 sid,
+                None,
                 claude,
                 SelectionRecord {
                     selection: PluginSelection::of(["aux"]),
@@ -3723,6 +4065,7 @@ mod tests {
         let err = service
             .put_session_selection_for_target(
                 claude_sid2,
+                None,
                 claude,
                 SelectionRecord {
                     selection: both_claude,

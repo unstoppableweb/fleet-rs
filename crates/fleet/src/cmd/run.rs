@@ -10,10 +10,28 @@ use crate::{cli::RunCommand, ctx::Ctx, out};
 
 #[cfg(windows)]
 async fn connect_tool_client(ctx: &Ctx) -> Result<fleet_client::Client> {
+    connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+}
+
+#[cfg(windows)]
+async fn connect_tool_client_with_clock<C: crate::ctx::ProbeClock>(
+    ctx: &Ctx,
+    clock: &C,
+    budget: std::time::Duration,
+) -> Result<fleet_client::Client> {
     let res = ctx
-        .running_client_with(&Ctx::connect_options(), ctx.spawn.timeout)
+        .running_client_with_clock_for(clock, &Ctx::connect_options(), budget)
         .await;
     tool_connect_result(ctx, res).await
+}
+
+#[cfg(all(test, windows))]
+async fn connect_tool_client_with_virtual_clock(
+    ctx: &Ctx,
+    budget: std::time::Duration,
+) -> Result<fleet_client::Client> {
+    let clock = crate::ctx::VirtualClock::with_io_timeout(std::time::Duration::from_secs(3));
+    connect_tool_client_with_clock(ctx, &clock, budget).await
 }
 
 #[cfg(windows)]
@@ -185,7 +203,7 @@ mod tests {
             json: false,
             spawn: SpawnOptions {
                 fleetd_bin: Some(home.path().join("missing-fleetd")),
-                timeout: Duration::from_millis(200),
+                timeout: Duration::from_secs(3),
                 ..SpawnOptions::default()
             },
         };
@@ -195,7 +213,10 @@ mod tests {
         let mut f = fleet_core::win_ipc_acl::create_private_file_new(&ctx.paths.discovery).unwrap();
         f.write_all(disc.to_string().as_bytes()).unwrap();
         drop(f);
-        let starting_err = connect_tool_client(&ctx).await.unwrap_err();
+        let virtual_budget = Duration::from_millis(200);
+        let starting_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
         let msg = starting_err.to_string();
         assert!(
             msg.contains("still starting") && msg.contains(&cur.to_string()),
@@ -212,7 +233,9 @@ mod tests {
             Some(ClientError::ServerIdentity(_))
         ));
         std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let raw_err = connect_tool_client(&ctx).await.unwrap_err();
+        let raw_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
         assert!(Ctx::is_outdated_discovery_error(&raw_err));
         drop(lock);
         let not_run = connect_tool_client(&ctx).await.unwrap_err();

@@ -481,8 +481,13 @@ impl ProjectService {
     /// consulted here: whether live sessions block a project removal is the
     /// kernel's call (Gate 2a #17 tracks a `live_in_project` check there).
     pub async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
+        self.remove_as(id, &Caller::Internal).await
+    }
+
+    pub(crate) async fn remove_as(&self, id: ProjectId, caller: &Caller) -> ServiceResult<()> {
         let inner = Arc::clone(&self.inner);
-        ledger::detached(async move { inner.remove(id).await }).await
+        let person = matches!(caller, Caller::Person);
+        ledger::detached(async move { inner.remove(id, person).await }).await
     }
 }
 
@@ -1699,7 +1704,7 @@ impl Inner {
 
     // ---- remove ---------------------------------------------------------
 
-    async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
+    async fn remove(&self, id: ProjectId, person: bool) -> ServiceResult<()> {
         // Its last step takes the same lock as the removal below, so one of
         // them goes first.
         let _serial = self.locks.lock(prepare_lock_key(id)).await;
@@ -1746,7 +1751,11 @@ impl Inner {
                 project.slug
             )));
         }
-        let mut cmds: Vec<WriteCmd> = archived.into_iter().map(WriteCmd::DeleteWorktree).collect();
+        let mut cmds = Vec::new();
+        if !person {
+            cmds.push(WriteCmd::RequireNoProjectApprovals(id));
+        }
+        cmds.extend(archived.into_iter().map(WriteCmd::DeleteWorktree));
         cmds.push(WriteCmd::DeleteProject(id));
         cmds.push(WriteCmd::DeleteKv(fetch_key(id)));
         cmds.push(WriteCmd::DeleteKv(crate::worktrees::status_snapshot_key(
@@ -1754,6 +1763,12 @@ impl Inner {
         )));
         match self.deps.store.write(WriteCmd::Batch(cmds)).await {
             Ok(_) => {}
+            Err(StoreError::GuardRefused) => {
+                return Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    "Only a person can remove a project with extension approvals.",
+                ));
+            }
             // A worktree was created between the check and the delete.
             Err(StoreError::Constraint(_)) => {
                 return Err(ServiceError::conflict(format!(

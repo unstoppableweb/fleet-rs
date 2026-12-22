@@ -2304,7 +2304,7 @@ async fn windows_starting_marker_sharing_violation_returns_timeout() {
 }
 
 #[cfg(windows)]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn windows_lock_payload_error_33_and_permission_denied_keep_error_contract() {
     use crate::paths::read_live_lock_holder_with_reader as read_r;
     use std::io::{Error, ErrorKind};
@@ -2408,7 +2408,7 @@ async fn windows_lock_payload_error_33_and_permission_denied_keep_error_contract
         .unwrap();
     let pm_share = crate::client::pipe_mismatch_error(
         &bad_paths,
-        tokio::time::Instant::now() + Duration::from_millis(80),
+        tokio::time::Instant::now() + Duration::from_millis(250),
         &holder,
         "mismatch",
         false,
@@ -2616,7 +2616,7 @@ async fn windows_status_probe_rechecks_discovery_after_unlocked_lock() {
 }
 
 #[cfg(windows)]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn windows_starting_pid_until_rejects_verification_past_deadline() {
     use crate::paths::LiveLockHolder;
     use std::sync::{Arc, Mutex, mpsc};
@@ -2634,38 +2634,52 @@ async fn windows_starting_pid_until_rejects_verification_past_deadline() {
     let marker_bytes = format!(r#"{{"pid":{pid},"state":"starting"}}"#).into_bytes();
 
     // Verification that completes past the shared deadline returns Timeout, not Ok(Some(pid)).
-    let (entered_tx, entered_rx) = mpsc::channel();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
     let release_rx = Arc::new(Mutex::new(release_rx));
     let marker_slow = marker_bytes.clone();
     let holder_slow = holder.clone();
-    let dl = tokio::time::Instant::now() + Duration::from_millis(40);
-    let started = tokio::time::Instant::now();
-    let res = tokio::time::timeout_at(
+    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut fut = Box::pin(tokio::time::timeout_at(
         dl,
         paths.starting_pid_until_with(
             dl,
             move |_, _| Ok(marker_slow.clone()),
             move |_, _| Ok(LiveLockHolder::Bound(holder_slow.clone())),
             move |_| {
-                let _ = entered_tx.send(());
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
                 let rx = release_rx.lock().unwrap();
-                let _ = rx.recv_timeout(Duration::from_millis(200));
-                let _ = done_tx.send(());
+                let _ = rx.recv();
+                if let Some(tx) = done_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
                 true
             },
         ),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    let _ = release_tx.send(());
-    let _ = done_rx.recv_timeout(Duration::from_secs(1));
-    assert!(entered_rx.try_recv().is_ok());
+    ));
+    let entered_wait = tokio::time::timeout(Duration::from_secs(5), entered_rx);
+    tokio::select! {
+        res = &mut fut => panic!("verification finished before deadline advance: {res:?}"),
+        entered = entered_wait => entered.expect("verifier did not enter within watchdog").unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let res = fut.await;
+    tokio::time::resume();
     assert!(
-        elapsed < Duration::from_millis(160),
-        "slow verification overran deadline: {elapsed:?}"
+        done_rx.try_recv().is_err(),
+        "worker must stay blocked until release"
     );
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("worker did not exit after release")
+        .unwrap();
     assert!(
         matches!(
             res,
@@ -2697,11 +2711,11 @@ async fn windows_starting_pid_until_rejects_verification_past_deadline() {
 }
 
 #[cfg(windows)]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
     use crate::paths::{LiveLockHolder, read_live_lock_holder_checked};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
 
     // Replacement daemon publishes a distinct discovery record between an unlocked lock
     // observation and the discovery reread; probe retries within the same deadline and connects.
@@ -2783,17 +2797,16 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
     // Repeating discovery changes stop when the shared deadline expires.
     let churn_calls = Arc::new(AtomicUsize::new(0));
     let churn_calls_in_lock = Arc::clone(&churn_calls);
-    let churn_stopped = Arc::new(std::sync::Mutex::new(false));
-    let churn_stopped_in_lock = Arc::clone(&churn_stopped);
+    let (step2_tx, step2_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let step2_tx = Arc::new(Mutex::new(Some(step2_tx)));
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
     let churn_disc = paths.discovery.clone();
-    let short_dl = tokio::time::Instant::now() + Duration::from_millis(50);
-    let started = tokio::time::Instant::now();
-    let churn_res = tmp_conn
-        .probe_status_until_with_lock(short_dl, move |_, active| {
-            let stopped = churn_stopped_in_lock.lock().unwrap();
-            if *stopped || !active() {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
-            }
+    let churn_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut churn_fut = Box::pin(
+        tmp_conn.probe_status_until_with_lock(churn_dl, move |_, _| {
             let n = churn_calls_in_lock.fetch_add(1, Ordering::AcqRel);
             let next_pid = u32::try_from(10_000 + n).unwrap();
             write_discovery_atomic(
@@ -2801,16 +2814,38 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
                 next_pid,
                 PathBuf::from(format!(r"\\.\pipe\fleetd-{next_pid:016x}")),
             );
+            if n == 1 {
+                if let Some(tx) = step2_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = gate_rx.lock().unwrap();
+                let _ = rx.recv();
+                if let Some(tx) = done_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
             Ok(LiveLockHolder::Unlocked)
-        })
-        .await;
-    let elapsed = started.elapsed();
-    *churn_stopped.lock().unwrap() = true;
-    assert!(churn_calls.load(Ordering::Acquire) >= 1);
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "discovery replacement retry exceeded deadline: {elapsed:?}"
+        }),
     );
+    let step2_wait = tokio::time::timeout(Duration::from_secs(5), step2_rx);
+    tokio::select! {
+        res = &mut churn_fut => panic!("churn finished before deadline advance: {res:?}"),
+        step2 = step2_wait => step2.expect("worker did not reach second probe").unwrap(),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let churn_res = churn_fut.await;
+    tokio::time::resume();
+    assert!(
+        done_rx.try_recv().is_err(),
+        "worker must stay blocked until gate release"
+    );
+    let _ = gate_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("worker did not exit after gate release")
+        .unwrap();
+    assert_eq!(churn_calls.load(Ordering::Acquire), 2);
     assert!(
         matches!(
             churn_res,

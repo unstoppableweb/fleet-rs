@@ -655,7 +655,9 @@ daemon restart without a persisted counter or deleted-child records.
   - *Fork* (`fork_session`, `fleet session fork`, `fleet_session_fork`, the
     GUI's **Fork** in the session's `…` menu) makes a **new top-level session
     in the same worktree** (or cwd) from a settled one, with the source's
-    harness, model, effort, permission mode, endpoint and plugin selection.
+    harness, model, effort, permission mode, endpoint and ordinary plugin selection.
+    The fork gets current project extension approvals at admission, not the
+    source session's approvals (§10).
     An explicit native sign-in choice takes precedence over a stored profile.
     A fork never picks up a daemon default endpoint that its source did not use.
     After admission, the fork reads the source's route under the source tree's
@@ -3351,6 +3353,13 @@ that harness is gone or at its usage limit and costs no model call.
     refusal is logged at `warn` (`fleet::audit`). The person and the daemon
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
+  - *Extension consent.* `update_session_plugins` normally requires `Change`.
+    A nonempty `patch.extensions` makes the entire request `Person(Code)`.
+    Both project writes remain `Person(Code)`. Explicit consent requires a
+    local person, not an internal request. `set_session_plugins` stays `Change`.
+    Both replacement methods preserve approvals, even when a project selection
+    includes an `extensions` list. Clients check `extensions.consent` before
+    sending extension changes. The existing selection events apply (§10).
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -10917,7 +10926,42 @@ manifest, so a client only calls what the daemon serves):
 Clone failures are reported as `cloning <url without credentials>: <git's own
 message>`; the scratch path and the command line never reach a client.
 
-**Selection model.** A selection is *enabled managed MCP servers* + *enabled
+**Extension consent.** The default is off. `inventory.extension.grants` lists
+the sorted manifest grants. An empty list means none. For older catalog entries
+without that field, update the plugin before review. The digest is the complete
+stored `PluginEntry.root`, not the projected root. Consent does not run code or
+change tool permissions. Extension tools use the session's existing tool grants.
+
+`PluginSelection.extensions` stores one approval per ID. Each approval has the
+digest, full grants and mode. `PluginPatch.extensions` accepts `enable`, `set_mode`
+and `disable` operations. Enable and mode changes require the exact reviewed
+values. `declared` uses the manifest grants. `tools_only` requires `tools`.
+`panel_only` requires `ui.session_panel`. Disable needs only the ID. A mixed
+patch changes all choices together or none. Empty lists have no wire cost.
+Clients ignore new fields and treat unknown modes as inactive. Requests
+reject unknown modes and restrictions. A new restriction on an approval must
+be a new mode, never only a new field: an older daemon then reads the
+approval as `Unknown` and permits nothing, instead of ignoring the field and
+treating the approval as its wider mode. Only a person can remove a project
+with approvals. The store checks this in the transaction that removes it.
+
+Ordinary choices never grant or remove consent. Only an effective plugin can
+use a current approval. Removing the plugin from the selection leaves that
+approval inactive. Catalog removal clears it. A changed root or grant set, or
+loss of the executable member, marks it stale until the person approves again.
+This includes changes outside the extension files and a return to old content.
+Fleet publishes the catalog and affected selections in one store batch under
+the selection lock. Each changed selection advances one generation. Sessions
+publish `session_plugins`. Projects publish `catalog_changed` for `project_plugins`.
+
+New sessions, forks and delegated children copy only valid project approvals
+under the selection lock after admission, before opening the harness. This also
+applies to an empty ordinary selection. A leased checkout alone does not give
+project membership. Later project changes do not affect existing sessions.
+Resume, handoff and turn preparation check the session snapshot against the
+current catalog. They never renew consent or read a new project default.
+
+**Selection model.** A selection is *extension approvals* + *enabled managed MCP servers* + *enabled
 plugins* + *per-plugin disabled skills* (`fleet_core::plugins::PluginSelection`;
 skills default on when their plugin is on; the `skill` part of `plugin:skill`
 names a skill, command or agent, which Codex's layout turns into skills anyway).
