@@ -54,29 +54,161 @@ pub(super) fn source_dir(home: &Path, source: &str) -> PathBuf {
     home.join(IMPORTS).join(source)
 }
 
-fn read_regular_file_bounded(file: fs::File, max_bytes: u64) -> io::Result<Vec<u8>> {
+const DETAIL_LINK: &str = "symbolic link or reparse point";
+const DETAIL_NOT_DIR: &str = "not a directory";
+const DETAIL_NOT_REGULAR: &str = "not a regular file";
+const DETAIL_SIZE_LIMIT: &str = "exceeds 1 MiB size limit";
+const DETAIL_PERMISSION: &str = "permission denied";
+const DETAIL_UNSUPPORTED_LEDGER: &str = "unsupported staging ledger version or source";
+
+/// Which ancestor of the staging hierarchy could not be opened safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StagingLevel {
+    Home,
+    Imports,
+    Source,
+}
+
+impl StagingLevel {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Home => "fleet home directory",
+            Self::Imports => "imports staging directory",
+            Self::Source => "source staging directory",
+        }
+    }
+}
+
+/// Staging directory error preventing verification of any wrapper ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StagingDirError {
+    pub(super) level: StagingLevel,
+    pub(super) detail: String,
+}
+
+/// Classification of why a staged wrapper directory or its ledger was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WrapperRejectKind {
+    /// The wrapper directory or its ledger is a symbolic link, reparse point,
+    /// or non-regular file.
+    RefusedLink,
+    /// The `import.json` ledger is oversized, malformed, unsupported, or unreadable.
+    RejectedLedger,
+}
+
+/// Rejection record for one staged wrapper plugin directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WrapperRejection {
+    pub(super) kind: WrapperRejectKind,
+    pub(super) detail: String,
+}
+
+/// Classified error returned when opening or reading a staging ledger file.
+#[derive(Debug)]
+enum LedgerReadError {
+    NotFound,
+    RefusedLink(String),
+    RejectedLedger(String),
+}
+
+fn is_link_io_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    if err.kind() == io::ErrorKind::PermissionDenied
+        && err
+            .get_ref()
+            .is_some_and(|src| src.to_string() == "reparse point")
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error().is_some_and(|code| {
+        code == rustix::io::Errno::LOOP.raw_os_error()
+            || code == rustix::io::Errno::MLINK.raw_os_error()
+    }) {
+        return true;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = err;
+    false
+}
+
+/// Maps an `io::Error` to a fixed, value-free diagnostic category (`<= 128`
+/// bytes) with no raw OS message strings or filesystem paths.
+fn format_io_error(err: &io::Error) -> String {
+    if is_link_io_error(err) {
+        return DETAIL_LINK.to_owned();
+    }
+    match err.kind() {
+        io::ErrorKind::NotADirectory => DETAIL_NOT_DIR.to_owned(),
+        io::ErrorKind::IsADirectory => DETAIL_NOT_REGULAR.to_owned(),
+        io::ErrorKind::PermissionDenied => DETAIL_PERMISSION.to_owned(),
+        io::ErrorKind::InvalidData => {
+            if let Some(src) = err.get_ref() {
+                let text = src.to_string();
+                if text == DETAIL_SIZE_LIMIT
+                    || text == DETAIL_NOT_REGULAR
+                    || text == DETAIL_NOT_DIR
+                    || text == DETAIL_LINK
+                    || text == DETAIL_UNSUPPORTED_LEDGER
+                    || text.starts_with("invalid staging ledger (")
+                {
+                    return text;
+                }
+            }
+            "invalid staging data".to_owned()
+        }
+        kind => format!("I/O error ({kind:?})"),
+    }
+}
+
+/// Formats a `serde_json::Error` using only its category and position so raw
+/// input strings from a ledger file never appear in diagnostics.
+fn format_ledger_parse_error(err: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match err.classify() {
+        Category::Io => "io",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "eof",
+    };
+    format!(
+        "invalid staging ledger ({kind} at line {}, column {})",
+        err.line(),
+        err.column()
+    )
+}
+
+#[cfg(any(test, not(any(unix, windows))))]
+fn ledger_read_error_to_io(err: LedgerReadError) -> io::Error {
+    match err {
+        LedgerReadError::NotFound => io::Error::from(io::ErrorKind::NotFound),
+        LedgerReadError::RefusedLink(detail) | LedgerReadError::RejectedLedger(detail) => {
+            io::Error::new(io::ErrorKind::InvalidData, detail)
+        }
+    }
+}
+
+fn read_regular_file_bounded(file: fs::File, max_bytes: u64) -> Result<Vec<u8>, LedgerReadError> {
     use std::io::Read as _;
 
-    let meta = file.metadata()?;
+    let meta = file
+        .metadata()
+        .map_err(|e| LedgerReadError::RejectedLedger(format_io_error(&e)))?;
     if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "staging ledger is not a regular file",
-        ));
+        return Err(LedgerReadError::RefusedLink(DETAIL_NOT_REGULAR.to_owned()));
     }
     if meta.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "staging ledger exceeds size limit",
+        return Err(LedgerReadError::RejectedLedger(
+            DETAIL_SIZE_LIMIT.to_owned(),
         ));
     }
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|e| LedgerReadError::RejectedLedger(format_io_error(&e)))?;
     if !u64::try_from(bytes.len()).is_ok_and(|n| n <= max_bytes) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "staging ledger exceeds size limit",
+        return Err(LedgerReadError::RejectedLedger(
+            DETAIL_SIZE_LIMIT.to_owned(),
         ));
     }
     Ok(bytes)
@@ -123,27 +255,76 @@ fn open_child_file_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File>
     .map_err(io::Error::from)
 }
 
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildHint {
+    Directory,
+    Link,
+    #[cfg(unix)]
+    Unknown,
+}
+
 #[cfg(unix)]
-fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<String>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnixNonDirKind {
+    Absent,
+    RegularFile,
+    RefusedLink(String),
+    Rejected(String),
+}
+
+#[cfg(unix)]
+fn classify_unix_not_a_dir(parent: &fs::File, name: &str) -> UnixNonDirKind {
+    use rustix::fs::{AtFlags, FileType, statat};
+
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Symlink => UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned()),
+            FileType::RegularFile => UnixNonDirKind::RegularFile,
+            FileType::Directory => UnixNonDirKind::Rejected(DETAIL_NOT_DIR.to_owned()),
+            _ => UnixNonDirKind::RefusedLink(DETAIL_NOT_DIR.to_owned()),
+        },
+        Err(rustix::io::Errno::NOENT) => UnixNonDirKind::Absent,
+        Err(errno) => UnixNonDirKind::Rejected(format_io_error(&io::Error::from(errno))),
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn classify_staging_child_error(parent: &fs::File, name: &str, err: &io::Error) -> String {
+    #[cfg(unix)]
+    if err.kind() == io::ErrorKind::NotADirectory {
+        return match classify_unix_not_a_dir(parent, name) {
+            UnixNonDirKind::RefusedLink(detail) | UnixNonDirKind::Rejected(detail) => detail,
+            UnixNonDirKind::RegularFile => DETAIL_NOT_DIR.to_owned(),
+            UnixNonDirKind::Absent => format_io_error(err),
+        };
+    }
+    #[cfg(windows)]
+    let _ = (parent, name);
+    format_io_error(err)
+}
+
+#[cfg(unix)]
+fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<(String, ChildHint)>> {
     use rustix::fs::{Dir, FileType};
 
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     for entry in Dir::read_from(dir).map_err(io::Error::from)? {
         let entry = entry.map_err(io::Error::from)?;
-        if !matches!(
-            entry.file_type(),
-            FileType::Directory | FileType::Symlink | FileType::Unknown
-        ) {
-            continue;
-        }
+        let hint = match entry.file_type() {
+            FileType::Directory => ChildHint::Directory,
+            FileType::Symlink => ChildHint::Link,
+            FileType::Unknown => ChildHint::Unknown,
+            _ => continue,
+        };
         if let Ok(name) = entry.file_name().to_str()
             && name != "."
             && name != ".."
         {
-            names.push(name.to_owned());
+            entries.push((name.to_owned(), hint));
         }
     }
-    Ok(names)
+    Ok(entries)
 }
 
 #[cfg(windows)]
@@ -184,36 +365,54 @@ fn open_child_file_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File>
     )?;
     fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
     let id = fleet_core::win_fs::file_identity(&file)?;
-    if id.is_dir() || id.is_reparse_point() {
+    if id.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::IsADirectory));
+    }
+    if id.is_reparse_point() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "staging ledger is not a regular file",
+            io::ErrorKind::PermissionDenied,
+            "reparse point",
         ));
     }
     Ok(file)
 }
 
 #[cfg(windows)]
-fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
+fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<(String, ChildHint)>> {
+    let mut entries = Vec::new();
     fleet_core::win_fs::visit_dir_entries(dir, |name, attrs| {
-        let is_dir_or_reparse = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
-            || (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        if is_dir_or_reparse
+        let hint = if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            Some(ChildHint::Link)
+        } else if (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            Some(ChildHint::Directory)
+        } else {
+            None
+        };
+        if let Some(hint) = hint
             && let Some(text) = name.to_str()
             && text != "."
             && text != ".."
         {
-            names.push(text.to_owned());
+            entries.push((text.to_owned(), hint));
         }
         true
     })?;
-    Ok(names)
+    Ok(entries)
 }
 
 #[cfg(any(unix, windows))]
-fn read_ledger_in_open_dir(wrapper: &fs::File) -> io::Result<Vec<u8>> {
-    let file = open_child_file_no_follow(wrapper, LEDGER)?;
+fn read_ledger_in_open_dir(wrapper: &fs::File) -> Result<Vec<u8>, LedgerReadError> {
+    let file = match open_child_file_no_follow(wrapper, LEDGER) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(LedgerReadError::NotFound),
+        Err(e) if is_link_io_error(&e) => {
+            return Err(LedgerReadError::RefusedLink(DETAIL_LINK.to_owned()));
+        }
+        Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
+            return Err(LedgerReadError::RefusedLink(DETAIL_NOT_REGULAR.to_owned()));
+        }
+        Err(e) => return Err(LedgerReadError::RejectedLedger(format_io_error(&e))),
+    };
     read_regular_file_bounded(file, MAX_LEDGER_BYTES)
 }
 
@@ -222,25 +421,20 @@ fn read_ledger_bytes(wrapper: &Path) -> io::Result<Vec<u8>> {
     #[cfg(any(unix, windows))]
     {
         let dir = open_dir_no_follow(wrapper)?;
-        read_ledger_in_open_dir(&dir)
+        read_ledger_in_open_dir(&dir).map_err(ledger_read_error_to_io)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let dir_meta = fs::symlink_metadata(wrapper)?;
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "staging wrapper is not a directory",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, DETAIL_LINK));
         }
         let path = wrapper.join(LEDGER);
         if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "staging ledger is a symbolic link",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, DETAIL_LINK));
         }
         read_regular_file_bounded(fs::File::open(&path)?, MAX_LEDGER_BYTES)
+            .map_err(ledger_read_error_to_io)
     }
 }
 
@@ -338,12 +532,31 @@ fn validate_existing_wrapper_no_follow(
 pub(super) struct LedgerIndex {
     /// `item id -> wrapper plugin` from every valid, bounded staging ledger.
     pub(super) items: HashMap<String, String>,
-    /// Wrapper directories whose staging ledger (`import.json`) was rejected
-    /// (`wrapper plugin -> reason`).
-    pub(super) rejected: BTreeMap<String, String>,
-    /// Set when the staging hierarchy could not be opened safely (excluding
-    /// `NotFound`).
-    pub(super) staging_error: Option<String>,
+    /// Wrapper directories whose directory or `import.json` ledger was rejected
+    /// (`wrapper plugin -> rejection`).
+    pub(super) rejected: BTreeMap<String, WrapperRejection>,
+    /// Set when `<home>`, `<home>/imports`, or `<home>/imports/<source>` could
+    /// not be opened safely (excluding `NotFound`).
+    pub(super) staging_error: Option<StagingDirError>,
+}
+
+fn insert_parsed_ledger(out: &mut LedgerIndex, plugin: String, bytes: &[u8], source: &str) {
+    match parse_ledger(bytes, source) {
+        Ok(ledger) => {
+            for item in ledger.items {
+                out.items.insert(item, plugin.clone());
+            }
+        }
+        Err(e) => {
+            out.rejected.insert(
+                plugin,
+                WrapperRejection {
+                    kind: WrapperRejectKind::RejectedLedger,
+                    detail: format_io_error(&e),
+                },
+            );
+        }
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -352,52 +565,77 @@ fn read_ledger_index_in_open_dir(source_dir: &fs::File, source: &str) -> LedgerI
     let plugins = match list_child_dir_names(source_dir) {
         Ok(plugins) => plugins,
         Err(e) => {
-            out.staging_error = Some(e.to_string());
+            out.staging_error = Some(StagingDirError {
+                level: StagingLevel::Source,
+                detail: format_io_error(&e),
+            });
             return out;
         }
     };
-    for plugin in plugins {
+    let reject =
+        |out: &mut LedgerIndex, plugin: String, kind: WrapperRejectKind, detail: String| {
+            out.rejected
+                .insert(plugin, WrapperRejection { kind, detail });
+        };
+    for (plugin, hint) in plugins {
         if plugin.starts_with(SCRATCH) {
+            continue;
+        }
+        if hint == ChildHint::Link {
+            reject(
+                &mut out,
+                plugin,
+                WrapperRejectKind::RefusedLink,
+                DETAIL_LINK.to_owned(),
+            );
             continue;
         }
         let wrapper = match open_child_dir_no_follow(source_dir, &plugin) {
             Ok(wrapper) => wrapper,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => {
-                out.rejected.insert(plugin, e.to_string());
-                continue;
-            }
-        };
-        let bytes = match read_ledger_in_open_dir(&wrapper) {
-            Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                #[cfg(unix)]
+                match classify_unix_not_a_dir(source_dir, &plugin) {
+                    UnixNonDirKind::Absent | UnixNonDirKind::RegularFile => continue,
+                    UnixNonDirKind::RefusedLink(d) => {
+                        reject(&mut out, plugin, WrapperRejectKind::RefusedLink, d);
+                        continue;
+                    }
+                    UnixNonDirKind::Rejected(d) => {
+                        reject(&mut out, plugin, WrapperRejectKind::RejectedLedger, d);
+                        continue;
+                    }
+                }
+                #[cfg(windows)]
+                continue;
+            }
+            Err(e) if is_link_io_error(&e) => {
+                reject(
+                    &mut out,
+                    plugin,
+                    WrapperRejectKind::RefusedLink,
+                    DETAIL_LINK.to_owned(),
+                );
+                continue;
+            }
             Err(e) => {
-                out.rejected.insert(plugin, e.to_string());
+                reject(
+                    &mut out,
+                    plugin,
+                    WrapperRejectKind::RejectedLedger,
+                    format_io_error(&e),
+                );
                 continue;
             }
         };
-        match serde_json::from_slice::<Ledger>(&bytes) {
-            Ok(ledger) if ledger.version == 1 && ledger.source == source => {
-                for item in ledger.items {
-                    out.items.insert(item, plugin.clone());
-                }
+        match read_ledger_in_open_dir(&wrapper) {
+            Ok(bytes) => insert_parsed_ledger(&mut out, plugin, &bytes, source),
+            Err(LedgerReadError::NotFound) => {}
+            Err(LedgerReadError::RefusedLink(d)) => {
+                reject(&mut out, plugin, WrapperRejectKind::RefusedLink, d);
             }
-            Ok(_) => {
-                out.rejected.insert(
-                    plugin,
-                    "unsupported staging ledger version or source".to_owned(),
-                );
-            }
-            Err(e) => {
-                out.rejected
-                    .insert(plugin, format!("invalid staging ledger: {e}"));
+            Err(LedgerReadError::RejectedLedger(d)) => {
+                reject(&mut out, plugin, WrapperRejectKind::RejectedLedger, d);
             }
         }
     }
@@ -410,34 +648,33 @@ fn read_ledger_index_in_open_dir(source_dir: &fs::File, source: &str) -> LedgerI
 pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerIndex {
     #[cfg(any(unix, windows))]
     {
+        let fail = |level, detail| LedgerIndex {
+            staging_error: Some(StagingDirError { level, detail }),
+            ..LedgerIndex::default()
+        };
         let home_dir = match open_dir_no_follow(home) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
-            Err(e) => {
-                return LedgerIndex {
-                    staging_error: Some(e.to_string()),
-                    ..LedgerIndex::default()
-                };
-            }
+            Err(e) => return fail(StagingLevel::Home, format_io_error(&e)),
         };
         let imports_dir = match open_child_dir_no_follow(&home_dir, IMPORTS) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
             Err(e) => {
-                return LedgerIndex {
-                    staging_error: Some(e.to_string()),
-                    ..LedgerIndex::default()
-                };
+                return fail(
+                    StagingLevel::Imports,
+                    classify_staging_child_error(&home_dir, IMPORTS, &e),
+                );
             }
         };
         let source_dir = match open_child_dir_no_follow(&imports_dir, source) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
             Err(e) => {
-                return LedgerIndex {
-                    staging_error: Some(e.to_string()),
-                    ..LedgerIndex::default()
-                };
+                return fail(
+                    StagingLevel::Source,
+                    classify_staging_child_error(&imports_dir, source, &e),
+                );
             }
         };
         read_ledger_index_in_open_dir(&source_dir, source)
@@ -451,22 +688,36 @@ pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerInde
 #[cfg(not(any(unix, windows)))]
 fn read_ledger_index(source_dir: &Path, source: &str) -> LedgerIndex {
     let mut out = LedgerIndex::default();
+    let fail = |out: &mut LedgerIndex, detail: String| {
+        out.staging_error = Some(StagingDirError {
+            level: StagingLevel::Source,
+            detail,
+        });
+    };
     let meta = match fs::symlink_metadata(source_dir) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return out,
         Err(e) => {
-            out.staging_error = Some(e.to_string());
+            fail(&mut out, format_io_error(&e));
             return out;
         }
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        out.staging_error = Some("staging path component is not a directory".to_owned());
+        fail(
+            &mut out,
+            if meta.file_type().is_symlink() {
+                DETAIL_LINK
+            } else {
+                DETAIL_NOT_DIR
+            }
+            .to_owned(),
+        );
         return out;
     }
     let entries = match fs::read_dir(source_dir) {
         Ok(entries) => entries,
         Err(e) => {
-            out.staging_error = Some(e.to_string());
+            fail(&mut out, format_io_error(&e));
             return out;
         }
     };
@@ -477,29 +728,34 @@ fn read_ledger_index(source_dir: &Path, source: &str) -> LedgerIndex {
         if plugin.starts_with(SCRATCH) {
             continue;
         }
-        let bytes = match read_ledger_bytes(&entry.path()) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                out.rejected.insert(plugin, e.to_string());
-                continue;
-            }
-        };
-        match serde_json::from_slice::<Ledger>(&bytes) {
-            Ok(ledger) if ledger.version == 1 && ledger.source == source => {
-                for item in ledger.items {
-                    out.items.insert(item, plugin.clone());
-                }
-            }
-            Ok(_) => {
+        let path = entry.path();
+        if let Ok(m) = fs::symlink_metadata(&path) {
+            if m.file_type().is_symlink() {
                 out.rejected.insert(
                     plugin,
-                    "unsupported staging ledger version or source".to_owned(),
+                    WrapperRejection {
+                        kind: WrapperRejectKind::RefusedLink,
+                        detail: DETAIL_LINK.to_owned(),
+                    },
                 );
+                continue;
             }
+            if !m.is_dir() {
+                continue;
+            }
+        }
+        match read_ledger_bytes(&path) {
+            Ok(bytes) => insert_parsed_ledger(&mut out, plugin, &bytes, source),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
+                let detail = format_io_error(&e);
+                let kind = if detail == DETAIL_LINK || detail == DETAIL_NOT_REGULAR {
+                    WrapperRejectKind::RefusedLink
+                } else {
+                    WrapperRejectKind::RejectedLedger
+                };
                 out.rejected
-                    .insert(plugin, format!("invalid staging ledger: {e}"));
+                    .insert(plugin, WrapperRejection { kind, detail });
             }
         }
     }
@@ -640,17 +896,18 @@ fn stage_skills_with_limits(
     let mut ledger = {
         let existing = open_existing_wrapper_no_follow(home, source, plugin)
             .map_err(io_text("validating the staging path"))?;
-        read_ledger_from_open_wrapper(existing.as_ref()).map_err(io_text("reading the ledger"))?
+        read_ledger_from_open_wrapper(existing.as_ref(), source)
+            .map_err(io_text("reading the ledger"))?
     };
     #[cfg(not(any(unix, windows)))]
     let mut ledger = {
         let exists = validate_existing_wrapper_no_follow(home, source, plugin)
             .map_err(io_text("validating the staging path"))?;
         if exists {
-            read_ledger(&source_dir(home, source).join(plugin))
+            read_ledger_for_source(&source_dir(home, source).join(plugin), source)
                 .map_err(io_text("reading the ledger"))?
         } else {
-            empty_ledger()
+            empty_ledger(source)
         }
     };
 
@@ -723,7 +980,7 @@ fn stage_skills_with_limits(
 }
 
 fn io_text(what: &'static str) -> impl FnOnce(io::Error) -> String {
-    move |e| format!("{what}: {} ({})", e.kind(), e)
+    move |e| format!("{what}: {}", format_io_error(&e))
 }
 
 fn manifest_json(plugin: &str, description: &str) -> String {
@@ -820,54 +1077,62 @@ fn sweep_scratch(wrapper: &Path) {
     }
 }
 
-fn empty_ledger() -> Ledger {
+fn empty_ledger(source: &str) -> Ledger {
     Ledger {
         version: 1,
-        source: "canopy".to_owned(),
+        source: source.to_owned(),
         items: BTreeSet::new(),
     }
 }
 
-fn parse_ledger(bytes: &[u8]) -> io::Result<Ledger> {
-    let mut ledger = serde_json::from_slice::<Ledger>(bytes).map_err(|e| {
-        io::Error::new(
+fn parse_ledger(bytes: &[u8], expected_source: &str) -> io::Result<Ledger> {
+    let ledger = serde_json::from_slice::<Ledger>(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format_ledger_parse_error(&e)))?;
+    if ledger.version != 1 || ledger.source != expected_source {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid staging ledger: {e}"),
-        )
-    })?;
-    ledger.version = 1;
-    "canopy".clone_into(&mut ledger.source);
+            DETAIL_UNSUPPORTED_LEDGER,
+        ));
+    }
     Ok(ledger)
 }
 
 #[cfg(any(unix, windows))]
-fn read_ledger_from_open_wrapper(wrapper: Option<&fs::File>) -> io::Result<Ledger> {
+fn read_ledger_from_open_wrapper(wrapper: Option<&fs::File>, source: &str) -> io::Result<Ledger> {
     let Some(dir) = wrapper else {
-        return Ok(empty_ledger());
+        return Ok(empty_ledger(source));
     };
     match read_ledger_in_open_dir(dir) {
-        Ok(bytes) => parse_ledger(&bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(empty_ledger()),
-        Err(e) => Err(e),
+        Ok(bytes) => parse_ledger(&bytes, source),
+        Err(LedgerReadError::NotFound) => Ok(empty_ledger(source)),
+        Err(LedgerReadError::RefusedLink(detail) | LedgerReadError::RejectedLedger(detail)) => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, detail))
+        }
     }
 }
 
 #[cfg(any(test, not(any(unix, windows))))]
-fn read_ledger(wrapper: &Path) -> io::Result<Ledger> {
+fn read_ledger_for_source(wrapper: &Path, source: &str) -> io::Result<Ledger> {
     match read_ledger_bytes(wrapper) {
-        Ok(bytes) => parse_ledger(&bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(empty_ledger()),
+        Ok(bytes) => parse_ledger(&bytes, source),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(empty_ledger(source)),
         Err(e) => Err(e),
     }
 }
 
+#[cfg(test)]
+fn read_ledger(wrapper: &Path) -> io::Result<Ledger> {
+    read_ledger_for_source(wrapper, "canopy")
+}
+
 fn serialize_ledger(ledger: &Ledger) -> io::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec_pretty(ledger).map_err(io::Error::other)?;
+    let mut bytes = serde_json::to_vec_pretty(ledger)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format_ledger_parse_error(&e)))?;
     bytes.push(b'\n');
     if !u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_LEDGER_BYTES) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "staging ledger exceeds size limit",
+            DETAIL_SIZE_LIMIT,
         ));
     }
     Ok(bytes)
@@ -1421,137 +1686,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn stage_skills_refuses_symlink_at_staging_ancestors_without_writes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "demo")]);
-
-        // Symlink at <home>/imports.
-        let home_a = tmp.path().join("home-a");
-        let outside_a = tmp.path().join("outside-a");
-        fs::create_dir_all(&home_a).unwrap();
-        fs::create_dir_all(&outside_a).unwrap();
-        std::os::unix::fs::symlink(&outside_a, home_a.join(IMPORTS)).unwrap();
-        let before_a = snapshot_tree(&outside_a);
-        let err = stage_skills(
-            &home_a,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill.clone(), "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_a), before_a);
-
-        // Symlink at <home>/imports/canopy.
-        let home_b = tmp.path().join("home-b");
-        let outside_b = tmp.path().join("outside-b");
-        fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
-        fs::create_dir_all(&outside_b).unwrap();
-        std::os::unix::fs::symlink(&outside_b, source_dir(&home_b, "canopy")).unwrap();
-        let before_b = snapshot_tree(&outside_b);
-        let err = stage_skills(
-            &home_b,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill.clone(), "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_b), before_b);
-
-        // Symlink at <home>/imports/canopy/wrap.
-        let home_c = tmp.path().join("home-c");
-        let outside_c = tmp.path().join("outside-c");
-        fs::create_dir_all(source_dir(&home_c, "canopy")).unwrap();
-        fs::create_dir_all(&outside_c).unwrap();
-        std::os::unix::fs::symlink(&outside_c, source_dir(&home_c, "canopy").join("wrap")).unwrap();
-        let before_c = snapshot_tree(&outside_c);
-        let err = stage_skills(
-            &home_c,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill.clone(), "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_c), before_c);
-
-        // Symlink at <home>/imports/canopy/wrap/plugin.
-        let home_d = tmp.path().join("home-d");
-        let outside_d = tmp.path().join("outside-d");
-        let wrap_d = source_dir(&home_d, "canopy").join("wrap");
-        fs::create_dir_all(&wrap_d).unwrap();
-        fs::create_dir_all(&outside_d).unwrap();
-        std::os::unix::fs::symlink(&outside_d, wrap_d.join(TREE)).unwrap();
-        let before_d = snapshot_tree(&outside_d);
-        let err = stage_skills(
-            &home_d,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill, "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_d), before_d);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn staging_ledger_refuses_symlinks_across_staging_hierarchy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(outside.join("ext-wrap")).unwrap();
-        let ext_ledger = outside.join("ext-wrap").join(LEDGER);
-        fs::write(&ext_ledger, padded_ledger("skill:custom:app/ext", 128)).unwrap();
-
-        // File symlink at import.json inside a real wrapper directory.
-        let home_a = tmp.path().join("home-a");
-        let wrap_a = source_dir(&home_a, "canopy").join("wrap-a");
-        fs::create_dir_all(&wrap_a).unwrap();
-        std::os::unix::fs::symlink(&ext_ledger, wrap_a.join(LEDGER)).unwrap();
-        assert!(read_ledger_bytes(&wrap_a).is_err());
-        assert!(read_ledger(&wrap_a).is_err());
-        assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
-
-        // Directory symlink at the wrapper plugin directory.
-        let home_b = tmp.path().join("home-b");
-        let src_b = source_dir(&home_b, "canopy");
-        fs::create_dir_all(&src_b).unwrap();
-        std::os::unix::fs::symlink(outside.join("ext-wrap"), src_b.join("linked")).unwrap();
-        assert!(read_ledger_bytes(&src_b.join("linked")).is_err());
-        assert!(read_ledgers_in_home(&home_b, "canopy").is_empty());
-
-        // Directory symlink at <home>/imports/canopy.
-        let home_c = tmp.path().join("home-c");
-        fs::create_dir_all(home_c.join(IMPORTS)).unwrap();
-        std::os::unix::fs::symlink(&outside, source_dir(&home_c, "canopy")).unwrap();
-        assert!(read_ledgers_in_home(&home_c, "canopy").is_empty());
-
-        // Directory symlink at <home>/imports.
-        let home_d = tmp.path().join("home-d");
-        let outside_imports = tmp.path().join("outside-imports");
-        fs::create_dir_all(outside_imports.join("canopy").join("ext-wrap")).unwrap();
-        fs::write(
-            outside_imports.join("canopy").join("ext-wrap").join(LEDGER),
-            padded_ledger("skill:custom:app/ext", 128),
-        )
-        .unwrap();
-        fs::create_dir_all(&home_d).unwrap();
-        std::os::unix::fs::symlink(&outside_imports, home_d.join(IMPORTS)).unwrap();
-        assert!(read_ledgers_in_home(&home_d, "canopy").is_empty());
+    fn create_dir_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     #[cfg(windows)]
-    fn create_junction(link: &Path, target: &Path) {
+    fn create_dir_link(link: &Path, target: &Path) {
         let status = std::os::windows::process::CommandExt::creation_flags(
             std::process::Command::new("cmd.exe")
                 .args(["/C", "mklink", "/J"])
@@ -1566,32 +1706,109 @@ mod tests {
         assert!(status.success());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn staging_ledger_refuses_junctions_and_reparse_points() {
+    fn stage_skills_refuses_links_at_staging_ancestors_without_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "demo")]);
+        for (idx, label) in ["imports", "source", "wrapper", "plugin"]
+            .into_iter()
+            .enumerate()
+        {
+            let home = tmp.path().join(format!("home-{label}"));
+            let outside = tmp.path().join(format!("outside-{label}"));
+            fs::create_dir_all(&outside).unwrap();
+            let link = match idx {
+                0 => {
+                    fs::create_dir_all(&home).unwrap();
+                    home.join(IMPORTS)
+                }
+                1 => {
+                    fs::create_dir_all(home.join(IMPORTS)).unwrap();
+                    source_dir(&home, "canopy")
+                }
+                2 => {
+                    fs::create_dir_all(source_dir(&home, "canopy")).unwrap();
+                    source_dir(&home, "canopy").join("wrap")
+                }
+                _ => {
+                    let wrap = source_dir(&home, "canopy").join("wrap");
+                    fs::create_dir_all(&wrap).unwrap();
+                    wrap.join(TREE)
+                }
+            };
+            create_dir_link(&link, &outside);
+            let before = snapshot_tree(&outside);
+            let err = stage_skills(
+                &home,
+                "canopy",
+                "wrap",
+                "d",
+                &[input(skill.clone(), "demo")],
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("validating the staging path"),
+                "{label}: {err}"
+            );
+            assert_eq!(snapshot_tree(&outside), before, "{label}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn staging_ledger_and_index_refuse_links_across_hierarchy() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("outside");
-        fs::create_dir_all(outside.join("ext-wrap")).unwrap();
-        let ext_ledger = outside.join("ext-wrap").join(LEDGER);
+        let ext_wrap = outside.join("ext-wrap");
+        fs::create_dir_all(&ext_wrap).unwrap();
+        let ext_ledger = ext_wrap.join(LEDGER);
         fs::write(&ext_ledger, padded_ledger("skill:custom:app/ext", 128)).unwrap();
 
-        // Junction at the wrapper plugin directory.
+        // Linked wrapper directory + stray regular file + non-regular ledger directory.
         let home_a = tmp.path().join("home-a");
         let src_a = source_dir(&home_a, "canopy");
         fs::create_dir_all(&src_a).unwrap();
-        let linked_wrap = src_a.join("linked");
-        create_junction(&linked_wrap, &outside.join("ext-wrap"));
+        fs::write(src_a.join("stray.txt"), b"ignore").unwrap();
+        let linked_wrap = src_a.join("canopy-mcp-linked");
+        create_dir_link(&linked_wrap, &ext_wrap);
+        fs::create_dir_all(src_a.join("canopy-mcp-dir-ledger").join(LEDGER)).unwrap();
         assert!(read_ledger_bytes(&linked_wrap).is_err());
         assert!(read_ledger(&linked_wrap).is_err());
         assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
+        let idx_a = read_ledger_index_in_home(&home_a, "canopy");
+        assert!(idx_a.staging_error.is_none());
+        assert_eq!(idx_a.items.len(), 0);
+        assert!(!idx_a.rejected.contains_key("stray.txt"));
+        assert_eq!(
+            idx_a.rejected["canopy-mcp-linked"],
+            WrapperRejection {
+                kind: WrapperRejectKind::RefusedLink,
+                detail: DETAIL_LINK.to_owned(),
+            }
+        );
+        assert_eq!(
+            idx_a.rejected["canopy-mcp-dir-ledger"],
+            WrapperRejection {
+                kind: WrapperRejectKind::RefusedLink,
+                detail: DETAIL_NOT_REGULAR.to_owned(),
+            }
+        );
 
-        // Junction at <home>/imports/canopy.
+        // Linked <home>/imports/canopy, linked <home>/imports, and regular file at source dir.
         let home_b = tmp.path().join("home-b");
         fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
-        create_junction(&source_dir(&home_b, "canopy"), &outside);
+        create_dir_link(&source_dir(&home_b, "canopy"), &outside);
         assert!(read_ledgers_in_home(&home_b, "canopy").is_empty());
+        assert_eq!(
+            read_ledger_index_in_home(&home_b, "canopy").staging_error,
+            Some(StagingDirError {
+                level: StagingLevel::Source,
+                detail: DETAIL_LINK.to_owned(),
+            })
+        );
 
-        // Junction at <home>/imports.
         let home_c = tmp.path().join("home-c");
         let outside_imports = tmp.path().join("outside-imports");
         fs::create_dir_all(outside_imports.join("canopy").join("ext-wrap")).unwrap();
@@ -1601,110 +1818,110 @@ mod tests {
         )
         .unwrap();
         fs::create_dir_all(&home_c).unwrap();
-        create_junction(&home_c.join(IMPORTS), &outside_imports);
+        create_dir_link(&home_c.join(IMPORTS), &outside_imports);
         assert!(read_ledgers_in_home(&home_c, "canopy").is_empty());
+        assert_eq!(
+            read_ledger_index_in_home(&home_c, "canopy").staging_error,
+            Some(StagingDirError {
+                level: StagingLevel::Imports,
+                detail: DETAIL_LINK.to_owned(),
+            })
+        );
 
-        // Junction at import.json inside a real wrapper directory.
-        let home_d = tmp.path().join("home-d");
-        let wrap_d = source_dir(&home_d, "canopy").join("wrap-d");
-        fs::create_dir_all(&wrap_d).unwrap();
-        create_junction(&wrap_d.join(LEDGER), &outside.join("ext-wrap"));
-        assert!(read_ledger_bytes(&wrap_d).is_err());
-        assert!(read_ledgers_in_home(&home_d, "canopy").is_empty());
+        let home_file = tmp.path().join("home-source-file");
+        fs::create_dir_all(home_file.join(IMPORTS)).unwrap();
+        fs::write(source_dir(&home_file, "canopy"), b"not-a-dir").unwrap();
+        assert_eq!(
+            read_ledger_index_in_home(&home_file, "canopy").staging_error,
+            Some(StagingDirError {
+                level: StagingLevel::Source,
+                detail: DETAIL_NOT_DIR.to_owned(),
+            })
+        );
 
-        // File symlink at import.json when symlink creation is permitted.
-        let home_e = tmp.path().join("home-e");
-        let wrap_e = source_dir(&home_e, "canopy").join("wrap-e");
-        fs::create_dir_all(&wrap_e).unwrap();
-        if std::os::windows::fs::symlink_file(&ext_ledger, wrap_e.join(LEDGER)).is_ok() {
-            assert!(read_ledger_bytes(&wrap_e).is_err());
-            assert!(read_ledger(&wrap_e).is_err());
-            assert!(read_ledgers_in_home(&home_e, "canopy").is_empty());
+        // Platform-specific link checks at import.json and Unix statat ENOTDIR classification.
+        #[cfg(unix)]
+        {
+            let outside_file = tmp.path().join("outside-file.txt");
+            fs::write(&outside_file, b"plain").unwrap();
+            let wrap_f = source_dir(&tmp.path().join("home-f"), "canopy").join("wrap-f");
+            fs::create_dir_all(&wrap_f).unwrap();
+            std::os::unix::fs::symlink(&ext_ledger, wrap_f.join(LEDGER)).unwrap();
+            assert!(read_ledger_bytes(&wrap_f).is_err());
+            assert!(read_ledger(&wrap_f).is_err());
+            assert!(read_ledgers_in_home(&tmp.path().join("home-f"), "canopy").is_empty());
+
+            std::os::unix::fs::symlink(&outside_file, src_a.join("canopy-mcp-file-link")).unwrap();
+            let source_fd = open_dir_no_follow(&src_a).unwrap();
+            assert_eq!(
+                classify_unix_not_a_dir(&source_fd, "canopy-mcp-file-link"),
+                UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned())
+            );
+            assert_eq!(
+                classify_unix_not_a_dir(&source_fd, "canopy-mcp-linked"),
+                UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned())
+            );
+            assert_eq!(
+                classify_unix_not_a_dir(&source_fd, "stray.txt"),
+                UnixNonDirKind::RegularFile
+            );
+            assert_eq!(
+                classify_unix_not_a_dir(&source_fd, "absent"),
+                UnixNonDirKind::Absent
+            );
+            assert_eq!(
+                classify_staging_child_error(
+                    &source_fd,
+                    "canopy-mcp-file-link",
+                    &io::Error::from(io::ErrorKind::NotADirectory),
+                ),
+                DETAIL_LINK
+            );
+            assert_eq!(
+                classify_staging_child_error(
+                    &source_fd,
+                    "stray.txt",
+                    &io::Error::from(io::ErrorKind::NotADirectory),
+                ),
+                DETAIL_NOT_DIR
+            );
+            assert_eq!(
+                read_ledger_index_in_home(&home_a, "canopy").rejected["canopy-mcp-file-link"],
+                WrapperRejection {
+                    kind: WrapperRejectKind::RefusedLink,
+                    detail: DETAIL_LINK.to_owned(),
+                }
+            );
+
+            let home_sl = tmp.path().join("home-source-file-link");
+            fs::create_dir_all(home_sl.join(IMPORTS)).unwrap();
+            std::os::unix::fs::symlink(&outside_file, source_dir(&home_sl, "canopy")).unwrap();
+            assert_eq!(
+                read_ledger_index_in_home(&home_sl, "canopy").staging_error,
+                Some(StagingDirError {
+                    level: StagingLevel::Source,
+                    detail: DETAIL_LINK.to_owned(),
+                })
+            );
         }
-    }
+        #[cfg(windows)]
+        {
+            let home_d = tmp.path().join("home-d");
+            let wrap_d = source_dir(&home_d, "canopy").join("wrap-d");
+            fs::create_dir_all(&wrap_d).unwrap();
+            create_dir_link(&wrap_d.join(LEDGER), &ext_wrap);
+            assert!(read_ledger_bytes(&wrap_d).is_err());
+            assert!(read_ledgers_in_home(&home_d, "canopy").is_empty());
 
-    #[cfg(windows)]
-    #[test]
-    fn stage_skills_refuses_junction_at_staging_ancestors_without_writes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "demo")]);
-
-        // Junction at <home>/imports.
-        let home_a = tmp.path().join("home-a");
-        let outside_a = tmp.path().join("outside-a");
-        fs::create_dir_all(&home_a).unwrap();
-        fs::create_dir_all(&outside_a).unwrap();
-        create_junction(&home_a.join(IMPORTS), &outside_a);
-        let before_a = snapshot_tree(&outside_a);
-        let err = stage_skills(
-            &home_a,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill.clone(), "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_a), before_a);
-
-        // Junction at <home>/imports/canopy.
-        let home_b = tmp.path().join("home-b");
-        let outside_b = tmp.path().join("outside-b");
-        fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
-        fs::create_dir_all(&outside_b).unwrap();
-        create_junction(&source_dir(&home_b, "canopy"), &outside_b);
-        let before_b = snapshot_tree(&outside_b);
-        let err = stage_skills(
-            &home_b,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill.clone(), "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_b), before_b);
-
-        // Junction at <home>/imports/canopy/wrap.
-        let home_c = tmp.path().join("home-c");
-        let outside_c = tmp.path().join("outside-c");
-        fs::create_dir_all(source_dir(&home_c, "canopy")).unwrap();
-        fs::create_dir_all(&outside_c).unwrap();
-        create_junction(&source_dir(&home_c, "canopy").join("wrap"), &outside_c);
-        let before_c = snapshot_tree(&outside_c);
-        let err = stage_skills(
-            &home_c,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill.clone(), "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_c), before_c);
-
-        // Junction at <home>/imports/canopy/wrap/plugin.
-        let home_d = tmp.path().join("home-d");
-        let outside_d = tmp.path().join("outside-d");
-        let wrap_d = source_dir(&home_d, "canopy").join("wrap");
-        fs::create_dir_all(&wrap_d).unwrap();
-        fs::create_dir_all(&outside_d).unwrap();
-        create_junction(&wrap_d.join(TREE), &outside_d);
-        let before_d = snapshot_tree(&outside_d);
-        let err = stage_skills(
-            &home_d,
-            "canopy",
-            "wrap",
-            "d",
-            &[input(skill, "demo")],
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("validating the staging path"), "{err}");
-        assert_eq!(snapshot_tree(&outside_d), before_d);
+            let home_e = tmp.path().join("home-e");
+            let wrap_e = source_dir(&home_e, "canopy").join("wrap-e");
+            fs::create_dir_all(&wrap_e).unwrap();
+            if std::os::windows::fs::symlink_file(&ext_ledger, wrap_e.join(LEDGER)).is_ok() {
+                assert!(read_ledger_bytes(&wrap_e).is_err());
+                assert!(read_ledger(&wrap_e).is_err());
+                assert!(read_ledgers_in_home(&home_e, "canopy").is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1874,8 +2091,46 @@ mod tests {
         assert!(!index.rejected.contains_key("canopy-mcp-exact"));
         assert!(!index.rejected.contains_key("canopy-mcp-missing"));
         assert!(!index.rejected.contains_key(&format!("{SCRATCH}leftover")));
-        assert!(index.rejected["canopy-mcp-over"].contains("size limit"));
-        assert!(index.rejected["canopy-mcp-malformed"].contains("invalid staging ledger"));
-        assert!(index.rejected["canopy-mcp-v2"].contains("unsupported staging ledger"));
+        assert_eq!(
+            index.rejected["canopy-mcp-over"].kind,
+            WrapperRejectKind::RejectedLedger
+        );
+        assert!(
+            index.rejected["canopy-mcp-over"]
+                .detail
+                .contains("size limit")
+        );
+        assert_eq!(
+            index.rejected["canopy-mcp-malformed"].kind,
+            WrapperRejectKind::RejectedLedger
+        );
+        assert!(
+            index.rejected["canopy-mcp-malformed"]
+                .detail
+                .contains("invalid staging ledger (syntax at line 1, column 2)")
+        );
+        assert_eq!(
+            index.rejected["canopy-mcp-v2"].kind,
+            WrapperRejectKind::RejectedLedger
+        );
+        assert_eq!(
+            index.rejected["canopy-mcp-v2"].detail,
+            DETAIL_UNSUPPORTED_LEDGER
+        );
+
+        // A wrong version or source also fails closed in stage_skills before writes.
+        let before = snapshot_tree(&wrong_version);
+        let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "ok")]);
+        let err = stage_skills(
+            tmp.path(),
+            "canopy",
+            "canopy-mcp-v2",
+            "d",
+            &[input(skill, "demo")],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains(DETAIL_UNSUPPORTED_LEDGER), "{err}");
+        assert_eq!(snapshot_tree(&wrong_version), before);
     }
 }

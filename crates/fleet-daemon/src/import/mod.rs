@@ -621,37 +621,58 @@ mod tests {
         drop((kernel, lock));
     }
 
+    async fn scan_canopy(kernel: &Kernel, canopy: &Path) -> ImportPlan {
+        kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, canopy)
+            .await
+            .unwrap()
+    }
+
+    async fn apply_ids(
+        kernel: &Kernel,
+        canopy: &Path,
+        ids: &[ImportItemId],
+        dry_run: bool,
+    ) -> ImportReport {
+        kernel
+            .imports
+            .apply(
+                &RequestCtx::internal(),
+                ImportSourceKind::Canopy,
+                canopy,
+                ids.to_vec(),
+                ImportOptions {
+                    dry_run,
+                    ..ImportOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    fn write_ledger_json(path: &Path, item: &str, pad_to: Option<usize>) {
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "source": "canopy", "items": [item],
+        }))
+        .unwrap();
+        if let Some(len) = pad_to {
+            bytes.resize(len, b' ');
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn apply_refuses_linked_staging_ancestor_without_writing_target() {
         let base = crate::test_tempdir::tempdir().unwrap();
         let home = base.path().join("fleet");
         let canopy = base.path().join("canopy");
-        let skill_dir = canopy.join("skills/custom%3Aapp/demo");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            canopy.join("skills/skills-lock.json"),
-            r#"{"version":2,"skills":{}}"#,
-        )
-        .unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\nbody\n").unwrap();
+        write_sample_canopy(&canopy, &[]);
 
         let (kernel, lock) = open_test_kernel(&home).await;
         let id = ImportItemId::from("skill:custom:app/demo");
-
-        // Initial apply ingests the wrapper plugin into the catalog.
-        let initial = kernel
-            .imports
-            .apply(
-                &RequestCtx::internal(),
-                ImportSourceKind::Canopy,
-                &canopy,
-                vec![id.clone()],
-                ImportOptions::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(initial.results.len(), 1);
+        let initial = apply_ids(&kernel, &canopy, std::slice::from_ref(&id), false).await;
         assert_eq!(initial.results[0].outcome, ImportOutcome::Imported);
 
         // Replace <home>/imports with a link to an outside directory and retry apply.
@@ -665,19 +686,11 @@ mod tests {
         assert_eq!(view.staging, view.home.join("imports").join("canopy"));
         assert!(view.ledgers.is_empty());
 
-        let report = kernel
-            .imports
-            .apply(
-                &RequestCtx::internal(),
-                ImportSourceKind::Canopy,
-                &canopy,
-                vec![id.clone()],
-                ImportOptions::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(report.results.len(), 1);
-        assert_eq!(report.results[0].outcome, ImportOutcome::Failed);
+        let report = apply_ids(&kernel, &canopy, std::slice::from_ref(&id), false).await;
+        assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
+        let msg_a = report.results[0].message.as_deref().unwrap_or_default();
+        assert!(msg_a.contains("imports staging directory"), "{msg_a}");
+        assert!(!msg_a.contains("1 MiB") && !msg_a.contains("import.json"));
         assert_eq!(std::fs::read_dir(&outside_imports).unwrap().count(), 0);
 
         // Replace <home>/imports/canopy with a link to another outside directory and retry apply.
@@ -692,19 +705,11 @@ mod tests {
         assert_eq!(view.staging, view.home.join("imports").join("canopy"));
         assert!(view.ledgers.is_empty());
 
-        let report = kernel
-            .imports
-            .apply(
-                &RequestCtx::internal(),
-                ImportSourceKind::Canopy,
-                &canopy,
-                vec![id],
-                ImportOptions::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(report.results.len(), 1);
-        assert_eq!(report.results[0].outcome, ImportOutcome::Failed);
+        let report = apply_ids(&kernel, &canopy, &[id], false).await;
+        assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
+        let msg_b = report.results[0].message.as_deref().unwrap_or_default();
+        assert!(msg_b.contains("source staging directory"), "{msg_b}");
+        assert!(!msg_b.contains("1 MiB") && !msg_b.contains("import.json"));
         assert_eq!(std::fs::read_dir(&outside_source).unwrap().count(), 0);
 
         let _ =
@@ -715,146 +720,48 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_legacy_wrapper_ledger_conflicts_instead_of_offering_fresh_import() {
-        use fleet_core::plugins::PluginSource;
-        use serde_json::json;
-
         let base = crate::test_tempdir::tempdir().unwrap();
         let home = base.path().join("fleet");
         let canopy = base.path().join("canopy");
-        let servers = canopy.join("mcp-servers");
-        std::fs::create_dir_all(&servers).unwrap();
-        std::fs::write(
-            servers.join("index.json"),
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "servers": [{"id": "search-tool"}],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            servers.join("server-search-tool.json"),
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "server": {
-                    "definition": {
-                        "id": "search-tool",
-                        "name": "Search",
-                        "description": "Search fixture",
-                        "type": "command",
-                        "command": "npx",
-                        "args": ["-y", "search-mcp"]
-                    },
-                    "configs": [{
-                        "id": "default",
-                        "name": "default",
-                        "enabled": true,
-                        "envVars": {},
-                        "extraArgs": [],
-                        "extraHeaders": {}
-                    }]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        write_sample_canopy(&canopy, &[("search-tool", "Search")]);
 
         let (kernel, lock) = open_test_kernel(&home).await;
         let plugin = "canopy-mcp-search";
         let source_item = "mcp:search-tool/default";
         let migration_id = ImportItemId::new("mcp_migration:canopy-mcp-search");
         let server_id = ImportItemId::new(source_item);
-        let wrapper = home.join("imports/canopy").join(plugin);
-        let tree = wrapper.join("plugin");
-        std::fs::create_dir_all(tree.join(".claude-plugin")).unwrap();
-        std::fs::write(
-            tree.join(".claude-plugin/plugin.json"),
-            serde_json::to_vec(&json!({"name": plugin, "description": "legacy wrapper"})).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            tree.join(".mcp.json"),
-            serde_json::to_vec(&json!({
-                "mcpServers": {
-                    "search": {
-                        "command": "npx",
-                        "args": ["-y", "search-mcp"]
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let wrapper = stage_sample_mcp_wrapper(&kernel, &home, plugin, "search", source_item).await;
         let ledger_path = wrapper.join("import.json");
         let cap = usize::try_from(fleet_import::canopy::MAX_WRAPPER_LEDGER_BYTES).unwrap();
-        let mut exact = serde_json::to_vec(&json!({
-            "version": 1,
-            "source": "canopy",
-            "items": [source_item],
-        }))
-        .unwrap();
-        exact.resize(cap, b' ');
-        std::fs::write(&ledger_path, &exact).unwrap();
-
-        kernel
-            .deps
-            .plugins
-            .add(PluginSource::Path {
-                path: tree,
-                root: None,
-            })
-            .await
-            .unwrap();
+        write_ledger_json(&ledger_path, source_item, Some(cap));
 
         // At the exact 1 MiB cap, migration discovery and import planning agree.
-        let at_cap = kernel
-            .imports
-            .scan(ImportSourceKind::Canopy, &canopy)
-            .await
-            .unwrap();
+        let at_cap = scan_canopy(&kernel, &canopy).await;
         assert_eq!(at_cap.item(&migration_id).unwrap().state, ImportState::New);
         assert_eq!(
             at_cap.item(&server_id).unwrap().state,
             ImportState::Conflict
         );
 
-        // One byte over the 1 MiB cap (still well below 16 MiB), migration discovery
-        // and import planning both reject the ledger and surface a conflict with
-        // repair guidance instead of permitting a fresh import.
-        let mut oversized = exact;
-        oversized.push(b' ');
-        std::fs::write(&ledger_path, &oversized).unwrap();
-
-        let over_cap = kernel
-            .imports
-            .scan(ImportSourceKind::Canopy, &canopy)
-            .await
-            .unwrap();
-        assert!(
-            over_cap.item(&migration_id).is_none(),
-            "oversized ledger must not produce a migration item"
+        // One byte over the 1 MiB cap, both reject and surface conflict guidance.
+        write_ledger_json(&ledger_path, source_item, Some(cap + 1));
+        let over_cap = scan_canopy(&kernel, &canopy).await;
+        assert!(over_cap.item(&migration_id).is_none());
+        let reason = over_cap
+            .item(&server_id)
+            .unwrap()
+            .reason
+            .as_deref()
+            .unwrap_or_default();
+        assert_eq!(
+            over_cap.item(&server_id).unwrap().state,
+            ImportState::Conflict
         );
-        let search = over_cap.item(&server_id).unwrap();
-        assert_eq!(search.state, ImportState::Conflict);
-        let reason = search.reason.as_deref().unwrap_or_default();
-        assert!(reason.contains(plugin), "{reason}");
-        assert!(reason.contains("size limit"), "{reason}");
-        assert!(reason.contains("import.json"), "{reason}");
-        assert!(reason.contains("1 MiB"), "{reason}");
-        assert!(reason.contains("rescan"), "{reason}");
+        for expected in [plugin, "size limit", "import.json", "1 MiB", "rescan"] {
+            assert!(reason.contains(expected), "missing {expected}: {reason}");
+        }
 
-        let report = kernel
-            .imports
-            .apply(
-                &RequestCtx::internal(),
-                ImportSourceKind::Canopy,
-                &canopy,
-                vec![server_id.clone()],
-                ImportOptions::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(report.results.len(), 1);
+        let report = apply_ids(&kernel, &canopy, std::slice::from_ref(&server_id), false).await;
         assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
         assert!(
             report.results[0]
@@ -870,21 +777,8 @@ mod tests {
         assert!(kernel.deps.plugins.get(plugin).await.is_ok());
 
         // Repairing the ledger restores migration discovery.
-        std::fs::write(
-            &ledger_path,
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "source": "canopy",
-                "items": [source_item],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let repaired = kernel
-            .imports
-            .scan(ImportSourceKind::Canopy, &canopy)
-            .await
-            .unwrap();
+        write_ledger_json(&ledger_path, source_item, None);
+        let repaired = scan_canopy(&kernel, &canopy).await;
         assert_eq!(
             repaired.item(&migration_id).unwrap().state,
             ImportState::New
@@ -893,6 +787,353 @@ mod tests {
             repaired.item(&server_id).unwrap().state,
             ImportState::Conflict
         );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    fn write_sample_canopy(root: &Path, server_ids: &[(&str, &str)]) {
+        use serde_json::json;
+
+        let skill_dir = root.join("skills/custom%3Aapp/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            root.join("skills/skills-lock.json"),
+            r#"{"version":2,"skills":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\nbody\n").unwrap();
+
+        let servers = root.join("mcp-servers");
+        std::fs::create_dir_all(&servers).unwrap();
+        let index_entries: Vec<_> = server_ids.iter().map(|(id, _)| json!({"id": id})).collect();
+        std::fs::write(
+            servers.join("index.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "servers": index_entries,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (id, name) in server_ids {
+            std::fs::write(
+                servers.join(format!("server-{id}.json")),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "server": {
+                        "definition": {
+                            "id": id,
+                            "name": name,
+                            "description": "Sample server",
+                            "type": "command",
+                            "command": "npx",
+                            "args": ["-y", "sample-mcp"]
+                        },
+                        "configs": [{
+                            "id": "default",
+                            "name": "default",
+                            "enabled": true,
+                            "envVars": {},
+                            "extraArgs": [],
+                            "extraHeaders": {}
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    async fn stage_sample_mcp_wrapper(
+        kernel: &Kernel,
+        home: &Path,
+        plugin: &str,
+        server_key: &str,
+        source_item: &str,
+    ) -> PathBuf {
+        use fleet_core::plugins::PluginSource;
+        use serde_json::json;
+
+        let wrapper = home.join("imports").join("canopy").join(plugin);
+        let tree = wrapper.join("plugin");
+        std::fs::create_dir_all(tree.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            tree.join(".claude-plugin/plugin.json"),
+            serde_json::to_vec(&json!({"name": plugin, "description": "legacy wrapper"})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tree.join(".mcp.json"),
+            serde_json::to_vec(&json!({
+                "mcpServers": {
+                    server_key: {
+                        "command": "npx",
+                        "args": ["-y", "sample-mcp"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            wrapper.join("import.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "source": "canopy",
+                "items": [source_item],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path {
+                path: tree,
+                root: None,
+            })
+            .await
+            .unwrap();
+        wrapper
+    }
+
+    async fn assert_conflict_and_skipped(
+        kernel: &Kernel,
+        canopy: &Path,
+        ids: &[ImportItemId],
+        must_contain: &[&str],
+        must_omit: &[&str],
+    ) {
+        let plan = scan_canopy(kernel, canopy).await;
+        let report = apply_ids(kernel, canopy, ids, false).await;
+        for (id, res) in ids.iter().zip(&report.results) {
+            let entry = plan.item(id).unwrap();
+            assert_eq!(entry.state, ImportState::Conflict);
+            assert_eq!(res.outcome, ImportOutcome::Skipped);
+            for text in [
+                entry.reason.as_deref().unwrap_or_default(),
+                res.message.as_deref().unwrap_or_default(),
+            ] {
+                for want in must_contain {
+                    assert!(text.contains(want), "missing {want}: {text}");
+                }
+                for forbid in must_omit {
+                    assert!(!text.contains(forbid), "unexpected {forbid}: {text}");
+                }
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn all_five_staging_states_scan_and_apply_with_distinct_guidance() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let canopy = base.path().join("canopy");
+        write_sample_canopy(&canopy, &[("search-tool", "Search")]);
+
+        let (kernel, lock) = open_test_kernel(&home).await;
+        let skill_id = ImportItemId::from("skill:custom:app/demo");
+        let mcp_id = ImportItemId::from("mcp:search-tool/default");
+        let mig_id = ImportItemId::from("mcp_migration:canopy-mcp-search");
+        let both = [skill_id.clone(), mcp_id.clone()];
+
+        // 1. Absent.
+        let absent_scan = scan_canopy(&kernel, &canopy).await;
+        assert_eq!(absent_scan.item(&skill_id).unwrap().state, ImportState::New);
+        assert_eq!(absent_scan.item(&mcp_id).unwrap().state, ImportState::New);
+        let absent_apply = apply_ids(&kernel, &canopy, &both, true).await;
+        assert_eq!(absent_apply.results[0].outcome, ImportOutcome::WouldImport);
+        assert_eq!(absent_apply.results[1].outcome, ImportOutcome::WouldImport);
+
+        // 2. Staged.
+        let stage_skill = apply_ids(&kernel, &canopy, std::slice::from_ref(&skill_id), false).await;
+        assert_eq!(stage_skill.results[0].outcome, ImportOutcome::Imported);
+        let mcp_wrapper = stage_sample_mcp_wrapper(
+            &kernel,
+            &home,
+            "canopy-mcp-search",
+            "search",
+            mcp_id.as_str(),
+        )
+        .await;
+        let staged_scan = scan_canopy(&kernel, &canopy).await;
+        assert_eq!(
+            staged_scan.item(&skill_id).unwrap().state,
+            ImportState::AlreadyImported
+        );
+        assert_eq!(
+            staged_scan.item(&mcp_id).unwrap().state,
+            ImportState::Conflict
+        );
+        assert_eq!(staged_scan.item(&mig_id).unwrap().state, ImportState::New);
+        let staged_apply = apply_ids(&kernel, &canopy, &both, false).await;
+        assert_eq!(
+            staged_apply.results[0].outcome,
+            ImportOutcome::AlreadyImported
+        );
+        assert_eq!(staged_apply.results[1].outcome, ImportOutcome::Skipped);
+
+        // 3. RejectedLedger.
+        let cap = usize::try_from(fleet_import::canopy::MAX_WRAPPER_LEDGER_BYTES).unwrap();
+        let skill_plugin = staged_scan
+            .item(&skill_id)
+            .unwrap()
+            .fleet_ref
+            .clone()
+            .unwrap();
+        let skill_wrapper = home.join("imports").join("canopy").join(&skill_plugin);
+        write_ledger_json(
+            &mcp_wrapper.join("import.json"),
+            mcp_id.as_str(),
+            Some(cap + 1),
+        );
+        write_ledger_json(
+            &skill_wrapper.join("import.json"),
+            mcp_id.as_str(),
+            Some(cap + 1),
+        );
+        assert_conflict_and_skipped(&kernel, &canopy, &both, &["import.json", "1 MiB"], &[]).await;
+
+        // 4. RefusedLink.
+        let outside_a = base.path().join("outside-mcp-wrap");
+        let outside_b = base.path().join("outside-skill-wrap");
+        std::fs::create_dir_all(&outside_a).unwrap();
+        std::fs::create_dir_all(&outside_b).unwrap();
+        std::fs::remove_dir_all(&mcp_wrapper).unwrap();
+        std::fs::remove_dir_all(&skill_wrapper).unwrap();
+        create_dir_link(&mcp_wrapper, &outside_a);
+        create_dir_link(&skill_wrapper, &outside_b);
+        assert_conflict_and_skipped(
+            &kernel,
+            &canopy,
+            &both,
+            &["symbolic link or reparse point"],
+            &["1 MiB", "import.json"],
+        )
+        .await;
+        assert_eq!(std::fs::read_dir(&outside_a).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&outside_b).unwrap().count(), 0);
+
+        // 5. StagingDirUnreadable.
+        let _ = std::fs::remove_dir(&mcp_wrapper).or_else(|_| std::fs::remove_file(&mcp_wrapper));
+        let _ =
+            std::fs::remove_dir(&skill_wrapper).or_else(|_| std::fs::remove_file(&skill_wrapper));
+        let staging_dir = home.join("imports").join("canopy");
+        std::fs::remove_dir_all(&staging_dir).unwrap();
+        let outside_staging = base.path().join("outside-staging");
+        std::fs::create_dir_all(&outside_staging).unwrap();
+        create_dir_link(&staging_dir, &outside_staging);
+        assert_conflict_and_skipped(
+            &kernel,
+            &canopy,
+            &both,
+            &["source staging directory"],
+            &["1 MiB", "import.json"],
+        )
+        .await;
+        assert_eq!(std::fs::read_dir(&outside_staging).unwrap().count(), 0);
+        assert_eq!(
+            kernel.deps.mcp_servers.list().await.unwrap(),
+            Vec::<fleet_core::mcp_servers::McpServerEntry>::new()
+        );
+
+        let _ = std::fs::remove_dir(&staging_dir).or_else(|_| std::fs::remove_file(&staging_dir));
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[tokio::test]
+    async fn malformed_ledger_values_never_appear_in_scan_apply_or_stage_errors() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let canopy = base.path().join("canopy");
+        write_sample_canopy(
+            &canopy,
+            &[("search-tool", "Search"), ("other-tool", "Other")],
+        );
+
+        let (kernel, lock) = open_test_kernel(&home).await;
+        let skill_id = ImportItemId::from("skill:custom:app/demo");
+        let search_id = ImportItemId::from("mcp:search-tool/default");
+        let other_id = ImportItemId::from("mcp:other-tool/default");
+
+        let mcp_wrapper = stage_sample_mcp_wrapper(
+            &kernel,
+            &home,
+            "canopy-mcp-search",
+            "search",
+            search_id.as_str(),
+        )
+        .await;
+        let marker_typed = "DISTINCTIVE_TYPED_MARKER_91827";
+        let marker_syntax = "DISTINCTIVE_SYNTAX_MARKER_64532";
+        let typed_json = format!(r#"{{"version":1,"source":"canopy","items":"{marker_typed}"}}"#);
+
+        std::fs::write(mcp_wrapper.join("import.json"), &typed_json).unwrap();
+        let plan = scan_canopy(&kernel, &canopy).await;
+        assert_eq!(plan.item(&search_id).unwrap().state, ImportState::Conflict);
+        assert_eq!(plan.item(&other_id).unwrap().state, ImportState::Conflict);
+        assert!(
+            plan.item(&search_id)
+                .unwrap()
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("invalid staging ledger (data at line")
+        );
+        let plan_debug = format!("{plan:?}");
+        assert!(!plan_debug.contains(marker_typed), "{plan_debug}");
+
+        let report = apply_ids(&kernel, &canopy, &[search_id, other_id], false).await;
+        assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
+        assert_eq!(report.results[1].outcome, ImportOutcome::Skipped);
+        let report_debug = format!("{report:?}");
+        assert!(!report_debug.contains(marker_typed), "{report_debug}");
+
+        // Direct post-scan stage_skills failure also uses the bounded formatter.
+        let initial_skill =
+            apply_ids(&kernel, &canopy, std::slice::from_ref(&skill_id), false).await;
+        assert_eq!(initial_skill.results[0].outcome, ImportOutcome::Imported);
+        let skill_plugin = initial_skill.results[0].fleet_ref.clone().unwrap();
+        let skill_wrapper = home.join("imports").join("canopy").join(&skill_plugin);
+        let skill_input = wrapper::SkillInput {
+            item: skill_id.to_string(),
+            skill: "demo".to_owned(),
+            dir: canopy.join("skills/custom%3Aapp/demo"),
+        };
+
+        std::fs::write(skill_wrapper.join("import.json"), &typed_json).unwrap();
+        let err_typed = wrapper::stage_skills(
+            &home,
+            "canopy",
+            &skill_plugin,
+            "desc",
+            std::slice::from_ref(&skill_input),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_typed.contains("invalid staging ledger (data at line"),
+            "{err_typed}"
+        );
+        assert!(!err_typed.contains(marker_typed), "{err_typed}");
+
+        std::fs::write(
+            skill_wrapper.join("import.json"),
+            format!(r#"{{"version":1,"source":"canopy","items":["{marker_syntax}"#),
+        )
+        .unwrap();
+        let err_eof =
+            wrapper::stage_skills(&home, "canopy", &skill_plugin, "desc", &[skill_input], None)
+                .unwrap_err();
+        assert!(
+            err_eof.contains("invalid staging ledger (eof at line"),
+            "{err_eof}"
+        );
+        assert!(!err_eof.contains(marker_syntax), "{err_eof}");
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
