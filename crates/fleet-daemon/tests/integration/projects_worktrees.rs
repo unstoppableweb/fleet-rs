@@ -1499,7 +1499,35 @@ async fn remove_refuses_failed_worktree_with_unreadable_status() -> TestResult {
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(err.message.contains("could not read git status"));
     assert!(err.message.contains("--force"));
+    assert!(err.message.contains(wt.path.to_string_lossy().as_ref()));
     assert!(wt.path.join("README").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_refuses_ready_worktree_without_git_metadata() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let admin = fleet_git::worktree::admin_for_path(&project.mirror_path, &wt.path)
+        .await?
+        .expect("registered worktree");
+    std::fs::remove_file(wt.path.join(".git"))?;
+    std::fs::remove_file(
+        fleet_git::worktree::admin_dir(&project.mirror_path, &admin).join("gitdir"),
+    )?;
+    let precious = wt.path.join("precious.txt");
+    std::fs::write(&precious, "work in progress")?;
+
+    let err = env
+        .kernel
+        .worktrees
+        .remove(wt.id, false)
+        .await
+        .expect_err("checkout must survive");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("--force"));
+    assert_eq!(std::fs::read_to_string(precious)?, "work in progress");
     Ok(())
 }
 
@@ -1777,27 +1805,41 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
 async fn recovery_refuses_worktree_edited_after_removal_started() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
-    let mut wt = env.create_wt(project.id).await?.worktree;
-    wt.state = WorktreeState::Removing {
-        op: fleet_core::OperationId::new(),
-    };
-    env.kernel
-        .deps
-        .store
-        .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
-        .await?;
-    let precious = wt.path.join("precious.txt");
+    let mut worktrees = [
+        env.create_wt(project.id).await?.worktree,
+        env.create_wt(project.id).await?.worktree,
+    ];
+    for wt in &mut worktrees {
+        wt.state = WorktreeState::Removing {
+            op: fleet_core::OperationId::new(),
+        };
+        env.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
+            .await?;
+    }
+    let [changed, unreadable] = worktrees;
+    let precious = changed.path.join("precious.txt");
     std::fs::write(&precious, "edited after the removal started")?;
+    let index = git(&unreadable.path, &["rev-parse", "--git-path", "index"])?;
+    std::fs::write(unreadable.path.join(index), "corrupt index")?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
-    eventually("removal recovery settled", || async {
-        !matches!(kernel.worktrees.get(wt.id).await, Ok(w) if matches!(w.state, WorktreeState::Removing { .. }))
-    })
-    .await?;
-    assert!(matches!(
-        kernel.worktrees.get(wt.id).await?.state,
-        WorktreeState::Failed { .. }
-    ));
+    for (wt, expected) in [
+        (changed, "has uncommitted changes"),
+        (unreadable, "could not read git status"),
+    ] {
+        eventually("removal recovery settled", || async {
+            !matches!(kernel.worktrees.get(wt.id).await, Ok(w) if matches!(w.state, WorktreeState::Removing { .. }))
+        })
+        .await?;
+        assert!(matches!(
+            kernel.worktrees.get(wt.id).await?.state,
+            WorktreeState::Failed { reason } if reason.contains(expected)
+        ));
+        assert!(wt.path.join("README").exists());
+    }
     assert_eq!(
         std::fs::read_to_string(precious)?,
         "edited after the removal started"
@@ -2798,11 +2840,19 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
         },
         ..keep.clone()
     };
-    env.kernel
-        .deps
-        .store
-        .write(fleet_store::WriteCmd::UpsertWorktree(failed.clone()))
-        .await?;
+    let empty = Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("empty").expect("slug"),
+        path: dir.join("empty"),
+        ..failed.clone()
+    };
+    for row in [&failed, &empty] {
+        env.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertWorktree(row.clone()))
+            .await?;
+    }
     let (kernel, paths, _tmp) = restart(env).await?;
     let ctx = Env::ctx(None);
     let create = |slug| {
@@ -2845,12 +2895,33 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
     );
 
     std::fs::create_dir_all(failed.path.join("sub"))?;
-    std::fs::write(failed.path.join("sub/leftover.txt"), "x")?;
+    let leftover = failed.path.join("sub/leftover.txt");
+    std::fs::write(&leftover, "x")?;
     let leftovers = create(failed.slug.clone()).await.expect_err("leftovers");
     assert_eq!(leftovers, blocked);
-    assert!(failed.path.join("sub/leftover.txt").exists());
-    kernel.worktrees.remove(failed.id, false).await?;
+    let err = kernel
+        .worktrees
+        .remove(failed.id, false)
+        .await
+        .expect_err("leftovers contain files");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("--force"));
+    assert_eq!(std::fs::read_to_string(leftover)?, "x");
+    kernel.worktrees.remove(failed.id, true).await?;
     assert!(!failed.path.exists(), "leftovers moved to the trash");
+
+    std::fs::write(&empty.path, "a file in place of the directory")?;
+    let err = kernel
+        .worktrees
+        .remove(empty.id, false)
+        .await
+        .expect_err("directory read error requires force");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(empty.path.is_file());
+    std::fs::remove_file(&empty.path)?;
+    std::fs::create_dir_all(&empty.path)?;
+    kernel.worktrees.remove(empty.id, false).await?;
+    assert!(!empty.path.exists(), "the empty directory is removed");
     eventually("trash reaped", || async { dir_is_empty(&paths.trash) }).await?;
     let again = create(failed.slug).await?;
     assert_eq!(again.worktree.path, failed.path);

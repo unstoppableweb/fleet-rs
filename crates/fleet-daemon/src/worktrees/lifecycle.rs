@@ -800,8 +800,8 @@ impl Inner {
         self.finish_removal(&project, &removing).await
     }
 
-    /// Check fresh Git status. For removal, only the allocated directory is
-    /// at risk, and unregistered leftovers from a failed create can be cleared.
+    /// Check fresh Git status. When it fails, a removal can go on only if the
+    /// checkout directory is missing, or empty: then it is removed here.
     pub(super) async fn refuse_if_dirty(
         &self,
         row: &Worktree,
@@ -821,25 +821,19 @@ impl Inner {
             Ok(_) => Ok(()),
             // A checkout that is already gone has nothing to lose.
             Err(_) if !tokio::fs::try_exists(&row.path).await.unwrap_or(true) => Ok(()),
-            Err(e) => {
-                let Some(project) = removal else {
-                    return Err(map_git(e));
-                };
-                if tokio::fs::symlink_metadata(row.path.join(".git"))
-                    .await
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    && matches!(
-                        worktree::admin_for_path(&project.mirror_path, &row.path).await,
-                        Ok(None)
-                    )
-                {
+            Err(e) if removal.is_some() => {
+                // Not recursive: it fails if the directory has any entry, so a
+                // file written at the last moment stays on disk.
+                if tokio::fs::remove_dir(&row.path).await.is_ok() {
                     return Ok(());
                 }
                 Err(ServiceError::conflict(format!(
-                    "could not read git status for worktree {} ({e}). Use --force to remove it anyway",
-                    row.slug
+                    "could not read git status for worktree {} at {} ({e}). Use --force to remove it anyway",
+                    row.slug,
+                    row.path.display()
                 )))
             }
+            Err(e) => Err(map_git(e)),
         }
     }
 
