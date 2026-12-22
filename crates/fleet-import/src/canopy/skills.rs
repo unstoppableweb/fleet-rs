@@ -126,6 +126,9 @@ fn escape_note_segment(text: &str) -> String {
 }
 
 #[cfg(windows)]
+const MAX_DESCRIPTOR_SCAN_ENTRIES: usize = 4_096;
+
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SkillDescriptor {
     Missing,
@@ -135,24 +138,58 @@ enum SkillDescriptor {
 
 #[cfg(windows)]
 fn find_skill_descriptor(dir: &fs::File) -> std::io::Result<SkillDescriptor> {
+    find_skill_descriptor_with_limit(dir, MAX_DESCRIPTOR_SCAN_ENTRIES, None)
+}
+
+#[cfg(windows)]
+fn find_skill_descriptor_with_limit(
+    dir: &fs::File,
+    max_entries: usize,
+    mut visited: Option<&mut usize>,
+) -> std::io::Result<SkillDescriptor> {
+    use fleet_core::win_fs as w;
+    match w::open_child_metadata_allow_reparse(dir, std::ffi::OsStr::new("SKILL.md")) {
+        Ok(file) => {
+            if let Ok(id) = w::file_identity(&file) {
+                return Ok(if id.is_reparse_point() {
+                    SkillDescriptor::Reparse
+                } else if !id.is_dir() {
+                    SkillDescriptor::Regular
+                } else {
+                    SkillDescriptor::Missing
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SkillDescriptor::Missing);
+        }
+        Err(_) => {}
+    }
     let mut found = SkillDescriptor::Missing;
-    fleet_core::win_fs::visit_dir_entries(dir, |name, attrs| {
+    let mut seen = 0usize;
+    w::visit_dir_entries(dir, |name, attrs| {
+        if seen >= max_entries {
+            return false;
+        }
+        seen += 1;
+        if let Some(count) = visited.as_deref_mut() {
+            *count = seen;
+        }
         let Some(name_str) = name.to_str() else {
             return true;
         };
         if !name_str.eq_ignore_ascii_case("SKILL.md") {
             return true;
         }
-        let is_reparse = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        let is_entry_dir = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0;
-        let candidate = if is_reparse {
+        let is_reparse = (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let is_entry_dir = (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0;
+        found = if is_reparse {
             SkillDescriptor::Reparse
         } else if !is_entry_dir {
             SkillDescriptor::Regular
         } else {
             return true;
         };
-        found = candidate;
         name_str != "SKILL.md"
     })?;
     Ok(found)
@@ -720,8 +757,8 @@ fn skill_item(
             )
         })
         .filter(|d| !d.is_empty());
-    let (files, truncated, nested_link, too_deep) = if linked {
-        (0, false, false, false)
+    let (files, truncated, nested_link, limit_reason) = if linked {
+        (0, false, false, None)
     } else {
         count_files(dir)
     };
@@ -767,14 +804,8 @@ fn skill_item(
         Some("The skill is (or sits in) a symbolic link, which fleet does not follow".to_owned())
     } else if nested_link {
         Some("The skill contains a symbolic link, which fleet does not follow".to_owned())
-    } else if too_deep {
-        Some(format!(
-            "The skill exceeds the maximum directory depth ({MAX_WALK_DEPTH})"
-        ))
-    } else if truncated {
-        Some(format!(
-            "The skill exceeds the maximum entry count ({MAX_WALK_ENTRIES})"
-        ))
+    } else if let Some(reason) = limit_reason {
+        Some(reason)
     } else {
         descriptor_error.map(|kind| format!("SKILL.md could not be read ({kind})"))
     };
@@ -807,34 +838,51 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Regular files under `dir`, using the staging reader's exclusion list and walk bounds;
-/// returns `(files, truncated, nested_link, too_deep)`.
-fn count_files(dir: &Path) -> (usize, bool, bool, bool) {
-    let exclude = &ReadDirOptions::default().exclude_names;
-    let mut count = 0usize;
-    let mut seen = 0usize;
-    let mut nested_link = false;
-    let mut too_deep = false;
+/// returns `(files, truncated, nested_link, limit_reason)`.
+fn count_files(dir: &Path) -> (usize, bool, bool, Option<String>) {
     #[cfg(windows)]
     {
-        use fleet_core::win_fs as w;
-        let Ok(root_h) = super::files::open_dir_no_follow(dir) else {
-            return (0, false, false, false);
-        };
-        let mut stack = vec![(root_h, 0usize)];
-        while let Some((current_h, depth)) = stack.pop() {
+        count_files_windows(dir, MAX_WALK_ENTRIES, None)
+    }
+    #[cfg(not(windows))]
+    {
+        count_files_posix(dir)
+    }
+}
+
+#[cfg(windows)]
+fn count_files_windows(
+    dir: &Path,
+    max_entries: usize,
+    mut max_open: Option<&mut usize>,
+) -> (usize, bool, bool, Option<String>) {
+    use fleet_core::win_fs as w;
+    let exclude = &ReadDirOptions::default().exclude_names;
+    let Ok(root_h) = super::files::open_dir_no_follow(dir) else {
+        return (0, false, false, None);
+    };
+    let (mut count, mut seen, mut nested_link, mut too_deep) = (0usize, 0usize, false, false);
+    let mut stack: Vec<(fs::File, Option<Vec<String>>)> = vec![(root_h, None)];
+    while !stack.is_empty() {
+        if let Some(peak) = max_open.as_deref_mut() {
+            *peak = (*peak).max(stack.len());
+        }
+        let depth = stack.len() - 1;
+        let frame = &mut stack[depth];
+        if frame.1.is_none() {
             let mut subdirs = Vec::new();
             let mut truncated = false;
-            let _ = w::visit_dir_entries(&current_h, |name, attrs| {
+            let _ = w::visit_dir_entries(&frame.0, |name, attrs| {
+                seen = seen.saturating_add(1);
+                if seen > max_entries {
+                    truncated = true;
+                    return false;
+                }
                 if name
                     .to_str()
                     .is_some_and(|n| exclude.iter().any(|ex| ex == n))
                 {
                     return true;
-                }
-                seen += 1;
-                if seen > MAX_WALK_ENTRIES {
-                    truncated = true;
-                    return false;
                 }
                 if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & 0x0040) != 0 {
                     nested_link = true;
@@ -850,59 +898,75 @@ fn count_files(dir: &Path) -> (usize, bool, bool, bool) {
                 true
             });
             if truncated {
-                return (count, true, nested_link, too_deep);
+                return (
+                    count,
+                    true,
+                    nested_link,
+                    Some(format!(
+                        "The skill exceeds the maximum entry count ({max_entries})"
+                    )),
+                );
             }
-            for name in subdirs {
-                match super::files::open_child_dir_no_follow(&current_h, &name) {
-                    Ok(child_h) => stack.push((child_h, depth + 1)),
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::PermissionDenied
-                            && err
-                                .get_ref()
-                                .is_some_and(|src| src.to_string() == "reparse point") =>
-                    {
-                        nested_link = true;
-                    }
-                    Err(_) => {}
-                }
+            frame.1 = Some(subdirs);
+        }
+        let Some(name) = frame.1.as_mut().and_then(Vec::pop) else {
+            stack.pop();
+            continue;
+        };
+        match super::files::open_child_dir_no_follow(&frame.0, &name) {
+            Ok(child_h) => stack.push((child_h, None)),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && err
+                        .get_ref()
+                        .is_some_and(|src| src.to_string() == "reparse point") =>
+            {
+                nested_link = true;
             }
+            Err(_) => {}
         }
     }
-    #[cfg(not(windows))]
-    {
-        let mut stack = vec![(dir.to_path_buf(), 0usize)];
-        while let Some((current, depth)) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&current) else {
+    let limit = too_deep
+        .then(|| format!("The skill exceeds the maximum directory depth ({MAX_WALK_DEPTH})"));
+    (count, false, nested_link, limit)
+}
+
+#[cfg(any(not(windows), test))]
+fn count_files_posix(dir: &Path) -> (usize, bool, bool, Option<String>) {
+    let exclude = &ReadDirOptions::default().exclude_names;
+    let (mut count, mut seen, mut truncated, mut nested_link) = (0usize, 0usize, false, false);
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| exclude.iter().any(|ex| ex == name))
+            {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_WALK_ENTRIES {
+                return (count, true, nested_link, None);
+            }
+            let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            for entry in entries.filter_map(Result::ok) {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| exclude.iter().any(|ex| ex == name))
-                {
-                    continue;
-                }
-                seen += 1;
-                if seen > MAX_WALK_ENTRIES {
-                    return (count, true, nested_link, too_deep);
-                }
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) {
-                    nested_link = true;
-                } else if kind.is_file() {
-                    count += 1;
-                } else if depth >= MAX_WALK_DEPTH {
-                    too_deep = true;
-                } else {
-                    stack.push((entry.path(), depth + 1));
-                }
+            if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) {
+                nested_link = true;
+            } else if kind.is_file() {
+                count += 1;
+            } else if depth >= MAX_WALK_DEPTH {
+                truncated = true;
+            } else {
+                stack.push((entry.path(), depth + 1));
             }
         }
     }
-    (count, false, nested_link, too_deep)
+    (count, truncated, nested_link, None)
 }
 
 #[cfg(test)]
@@ -991,24 +1055,43 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn make_test_junction(link: &Path, target: &Path) {
+    fn warn_texts(notes: Notes) -> Vec<String> {
+        notes.into_vec().into_iter().map(|n| n.text).collect()
+    }
+
+    fn write_skill(dir: &Path, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn run_hidden(exe: &str, args: &[&str], envs: &[(&str, &Path)]) -> std::process::ExitStatus {
         use std::os::windows::process::CommandExt as _;
         use std::process::{Command, Stdio};
-        let status = Command::new("powershell.exe")
-            .args([
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.status().unwrap()
+    }
+
+    #[cfg(windows)]
+    fn make_test_junction(link: &Path, target: &Path) {
+        let status = run_hidden(
+            "powershell.exe",
+            &[
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
-            ])
-            .env("FLEET_TEST_LINK", link)
-            .env("FLEET_TEST_TARGET", target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .status()
-            .unwrap();
+            ],
+            &[("FLEET_TEST_LINK", link), ("FLEET_TEST_TARGET", target)],
+        );
         assert!(status.success(), "junction creation failed: {status}");
     }
 
@@ -1118,24 +1201,20 @@ mod tests {
     fn windows_refused_skills_root_and_nested_links_emit_warnings() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // Missing skills directory produces no warning.
         let empty_root = tmp.path().join("empty-root");
         fs::create_dir_all(&empty_root).unwrap();
         let mut empty_notes = Notes::default();
         assert!(scan(&empty_root, &mut empty_notes).is_empty());
         assert_eq!(empty_notes.into_vec(), Vec::<ImportNote>::new());
 
-        // Refused top-level skills junction emits a path-free warning.
         let root_junc = tmp.path().join("junc-root");
         fs::create_dir_all(&root_junc).unwrap();
         let outside = tmp.path().join("outside-skills");
-        fs::create_dir_all(outside.join("custom%3Aapp/other")).unwrap();
-        fs::write(outside.join("custom%3Aapp/other/SKILL.md"), "body").unwrap();
+        write_skill(&outside.join("custom%3Aapp/other"), "body");
         make_test_junction(&root_junc.join("skills"), &outside);
         let mut root_notes = Notes::default();
         assert!(scan(&root_junc, &mut root_notes).is_empty());
-        let root_warnings: Vec<String> =
-            root_notes.into_vec().into_iter().map(|n| n.text).collect();
+        let root_warnings = warn_texts(root_notes);
         assert!(
             root_warnings
                 .iter()
@@ -1147,52 +1226,31 @@ mod tests {
             "{root_warnings:?}"
         );
 
-        // Nested skill junction, skipped invalid-name junction, and nested link inside a skill
-        // all emit warnings.
         let nested_root = tmp.path().join("nested-root");
         let source = nested_root.join("skills/custom%3Aapp");
         let plain = source.join("plain");
-        fs::create_dir_all(&plain).unwrap();
-        fs::write(plain.join("SKILL.md"), "body").unwrap();
+        write_skill(&plain, "body");
         make_test_junction(&plain.join("nested-link"), &outside);
         make_test_junction(&source.join("linked"), &outside);
         make_test_junction(&source.join("invalid link name"), &outside);
 
         let mut nested_notes = Notes::default();
         let items = scan(&nested_root, &mut nested_notes);
-        assert!(
-            items
-                .iter()
-                .any(|i| i.name == "plain" && i.unavailable.is_some())
-        );
-        assert!(
-            items
-                .iter()
-                .any(|i| i.name == "linked" && i.unavailable.is_some())
-        );
-        let warnings: Vec<String> = nested_notes
-            .into_vec()
-            .into_iter()
-            .map(|n| n.text)
-            .collect();
-        assert!(
-            warnings.iter().any(|w| {
-                w == "skills/custom%3Aapp/linked: is a symbolic link, which fleet does not follow; skipped"
-            }),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings.iter().any(|w| {
-                w == "skills/custom%3Aapp/invalid link name: is a symbolic link, which fleet does not follow; skipped"
-            }),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings.iter().any(|w| {
-                w == "skills/custom%3Aapp/plain: contains a symbolic link, which fleet does not follow; unavailable"
-            }),
-            "{warnings:?}"
-        );
+        for name in ["plain", "linked"] {
+            assert!(
+                items
+                    .iter()
+                    .any(|i| i.name == name && i.unavailable.is_some())
+            );
+        }
+        let warnings = warn_texts(nested_notes);
+        for expected in [
+            "skills/custom%3Aapp/linked: is a symbolic link, which fleet does not follow; skipped",
+            "skills/custom%3Aapp/invalid link name: is a symbolic link, which fleet does not follow; skipped",
+            "skills/custom%3Aapp/plain: contains a symbolic link, which fleet does not follow; unavailable",
+        ] {
+            assert!(warnings.iter().any(|w| w == expected), "{warnings:?}");
+        }
     }
 
     #[cfg(windows)]
@@ -1204,14 +1262,12 @@ mod tests {
         let root = tmp.path().join("canopy");
         let source = root.join("skills").join("custom%3Aapp");
         let lock_skill = |dir: &Path| {
-            fs::create_dir_all(dir).unwrap();
-            let md = dir.join("SKILL.md");
-            fs::write(&md, "body\n").unwrap();
+            write_skill(dir, "body\n");
             fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .share_mode(0)
-                .open(&md)
+                .open(dir.join("SKILL.md"))
                 .unwrap()
         };
         let _lock_v2 = lock_skill(&source.join("locked-v2"));
@@ -1228,14 +1284,16 @@ mod tests {
                     .is_some_and(|w| w.contains("SKILL.md could not be read"))
             );
         }
-        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
-        assert!(warnings.iter().any(|w| w.starts_with("skills/custom%3Aapp/locked-v2/SKILL.md: could not be read")), "{warnings:?}");
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.starts_with("skills/locked-v1/SKILL.md: could not be read")),
-            "{warnings:?}"
-        );
+        let warnings = warn_texts(notes);
+        for prefix in [
+            "skills/custom%3Aapp/locked-v2/SKILL.md: could not be read",
+            "skills/locked-v1/SKILL.md: could not be read",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.starts_with(prefix)),
+                "{warnings:?}"
+            );
+        }
 
         // Large unreadable source caps descriptor warnings with one summary note.
         let cap_root = tmp.path().join("cap");
@@ -1251,7 +1309,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|w| w.contains("SKILL.md could not be read"))
         }));
-        let cap_warnings: Vec<String> = cap_notes.into_vec().into_iter().map(|n| n.text).collect();
+        let cap_warnings = warn_texts(cap_notes);
         assert_eq!(cap_warnings.len(), 33, "{cap_warnings:?}");
         assert_eq!(
             cap_warnings.last().map(String::as_str),
@@ -1263,41 +1321,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_skill_descriptor_denying_read_attributes_is_listed_and_reported() {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         struct DenyGuard(PathBuf);
         impl Drop for DenyGuard {
             fn drop(&mut self) {
-                let _ = Command::new("icacls.exe")
-                    .arg(&self.0)
-                    .arg("/reset")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
+                let _ = run_hidden("icacls.exe", &[&self.0.to_string_lossy(), "/reset"], &[]);
             }
         }
-
         let deny_descriptor_open = |path: &Path| {
-            let status = Command::new("icacls.exe")
-                .arg(path)
-                .args([
+            let s = path.to_string_lossy();
+            let status = run_hidden(
+                "icacls.exe",
+                &[
+                    &s,
                     "/inheritance:r",
                     "/grant:r",
                     "*S-1-1-0:(RD,D,WDAC,WO)",
                     "/deny",
                     "*S-1-1-0:(RA,S)",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .unwrap();
+                ],
+                &[],
+            );
             assert!(status.success(), "icacls /deny failed: {status}");
             DenyGuard(path.to_path_buf())
         };
@@ -1306,12 +1349,12 @@ mod tests {
         let root = tmp.path().join("canopy");
         let v2_skill = root.join("skills").join("custom%3Aapp").join("no-attrs-v2");
         let v1_skill = root.join("skills").join("no-attrs-v1");
-        fs::create_dir_all(&v2_skill).unwrap();
-        fs::create_dir_all(&v1_skill).unwrap();
-        let (v2_md, v1_md) = (v2_skill.join("SKILL.md"), v1_skill.join("SKILL.md"));
-        fs::write(&v2_md, "body\n").unwrap();
-        fs::write(&v1_md, "body\n").unwrap();
-        let (_guard_v2, _guard_v1) = (deny_descriptor_open(&v2_md), deny_descriptor_open(&v1_md));
+        write_skill(&v2_skill, "body\n");
+        write_skill(&v1_skill, "body\n");
+        let (_g2, _g1) = (
+            deny_descriptor_open(&v2_skill.join("SKILL.md")),
+            deny_descriptor_open(&v1_skill.join("SKILL.md")),
+        );
 
         assert_eq!(count(&root), 2);
         let mut notes = Notes::default();
@@ -1324,48 +1367,37 @@ mod tests {
                     .is_some_and(|w| w.contains("SKILL.md could not be read"))
             );
         }
-        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w
-                    .starts_with("skills/custom%3Aapp/no-attrs-v2/SKILL.md: could not be read")),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.starts_with("skills/no-attrs-v1/SKILL.md: could not be read")),
-            "{warnings:?}"
-        );
+        let warnings = warn_texts(notes);
+        for prefix in [
+            "skills/custom%3Aapp/no-attrs-v2/SKILL.md: could not be read",
+            "skills/no-attrs-v1/SKILL.md: could not be read",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.starts_with(prefix)),
+                "{warnings:?}"
+            );
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_skipped_skill_link_warnings_are_capped_with_summary() {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
         let tmp = tempfile::tempdir().unwrap();
         let (root, outside) = (tmp.path().join("canopy"), tmp.path().join("outside"));
         let source = root.join("skills").join("custom%3Aapp");
         fs::create_dir_all(&source).unwrap();
         fs::create_dir_all(&outside).unwrap();
         let script = "for ($i = 0; $i -lt 40; $i++) { $n = 'link-{0:D2}' -f $i; New-Item -ItemType Junction -Path (Join-Path $env:FLEET_TEST_SRC $n) -Target $env:FLEET_TEST_TARGET | Out-Null }";
-        let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .envs([("FLEET_TEST_SRC", &source), ("FLEET_TEST_TARGET", &outside)])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .status()
-            .unwrap();
+        let status = run_hidden(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", script],
+            &[("FLEET_TEST_SRC", &source), ("FLEET_TEST_TARGET", &outside)],
+        );
         assert!(status.success(), "junction batch creation failed: {status}");
 
         let mut notes = Notes::default();
         let _ = scan(&root, &mut notes);
-        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        let warnings = warn_texts(notes);
         assert_eq!(
             warnings.len(),
             MAX_SKIPPED_LINK_WARNINGS + 1,
@@ -1387,18 +1419,15 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let has_link = source.join("has-link");
-        fs::create_dir_all(&has_link).unwrap();
-        fs::write(has_link.join("SKILL.md"), "body").unwrap();
+        write_skill(&has_link, "body");
         make_test_junction(&has_link.join("refs-link"), &outside);
 
         let excluded_link = source.join("excluded-link");
-        fs::create_dir_all(&excluded_link).unwrap();
-        fs::write(excluded_link.join("SKILL.md"), "body").unwrap();
+        write_skill(&excluded_link, "body");
         make_test_junction(&excluded_link.join(".git"), &outside);
         fs::create_dir_all(excluded_link.join("__pycache__")).unwrap();
         make_test_junction(&excluded_link.join("__pycache__").join("inner"), &outside);
 
-        // A nested link deeper than 8 levels (up to staging's depth limit) is also rejected.
         let deep = source.join("d");
         let mut deep_dir = deep.clone();
         for _ in 0..64 {
@@ -1408,7 +1437,7 @@ mod tests {
         fs::write(deep.join("SKILL.md"), "body").unwrap();
         make_test_junction(&deep_dir.join("l"), &outside);
         assert!(
-            fleet_plugins::read_dir(&deep, &fleet_plugins::ReadDirOptions::default()).is_err(),
+            fleet_plugins::read_dir(&deep, &ReadDirOptions::default()).is_err(),
             "staging rejects a nested link at depth 64"
         );
 
@@ -1439,7 +1468,7 @@ mod tests {
                 .selected
         );
 
-        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+        let warnings = warn_texts(notes);
         assert!(
             warnings.iter().any(|w| {
                 w == "skills/custom%3Aapp/has-link: contains a symbolic link, which fleet does not follow; unavailable"
@@ -1478,7 +1507,7 @@ mod tests {
 
             let mut notes = Notes::default();
             let _ = scan(&root, &mut notes);
-            let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
+            let warnings = warn_texts(notes);
             assert!(
                 warnings.iter().any(|w| {
                     w == r"skills/custom%3Aapp/bad-\u{9b}-link: is a symbolic link, which fleet does not follow; skipped"
@@ -1487,5 +1516,109 @@ mod tests {
             );
             assert!(warnings.iter().all(|w| !w.chars().any(char::is_control)));
         }
+    }
+
+    #[test]
+    fn unix_scan_keeps_deep_empty_dir_skill_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("c");
+        let skill = root.join("skills").join("s").join("d");
+        write_skill(&skill, "body");
+        let mut deep = skill.clone();
+        for _ in 0..65 {
+            deep.push("a");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let (files, truncated, nested_link, limit_reason) = count_files_posix(&skill);
+        assert_eq!(
+            (files, truncated, nested_link, limit_reason),
+            (1, true, false, None)
+        );
+        #[cfg(not(windows))]
+        {
+            assert!(fleet_plugins::read_dir(&skill, &ReadDirOptions::default()).is_ok());
+            let mut notes = Notes::default();
+            let items = scan(&root, &mut notes);
+            let item = items.iter().find(|i| i.name == "d").unwrap();
+            assert_eq!(item.unavailable, None);
+            assert!(
+                item.facts
+                    .iter()
+                    .any(|f| f.label == "Files" && f.value == "1+")
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_counts_excluded_entries_toward_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = tmp.path().join("skill");
+        write_skill(&skill, "body");
+        fs::create_dir_all(skill.join(".git")).unwrap();
+        fs::write(skill.join(".git").join("config"), "ignored").unwrap();
+        fs::create_dir_all(skill.join("__pycache__")).unwrap();
+        fs::write(skill.join(".DS_Store"), "ignored").unwrap();
+
+        let (files, truncated, nested_link, limit) = count_files_windows(&skill, 4, None);
+        assert_eq!(
+            (files, truncated, nested_link, limit),
+            (1, false, false, None)
+        );
+        let (_, truncated, _, limit) = count_files_windows(&skill, 3, None);
+        assert!(truncated);
+        assert!(
+            limit
+                .as_deref()
+                .is_some_and(|r| r.contains("maximum entry count"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_descriptor_lookup_avoids_enumerating_unrelated_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cand");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            fs::write(dir.join(format!("f{i:02}.txt")), "x").unwrap();
+        }
+        let h = super::super::files::open_dir_no_follow(&dir).unwrap();
+        let mut visited = 0usize;
+        assert_eq!(
+            find_skill_descriptor_with_limit(&h, 8, Some(&mut visited)).unwrap(),
+            SkillDescriptor::Missing
+        );
+        assert_eq!(visited, 0);
+        fs::write(dir.join("SKILL.md"), "body").unwrap();
+        assert_eq!(
+            find_skill_descriptor_with_limit(&h, 8, Some(&mut visited)).unwrap(),
+            SkillDescriptor::Regular
+        );
+        assert_eq!(visited, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_bounds_concurrent_directory_handles_by_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = tmp.path().join("wide");
+        write_skill(&skill, "body");
+        for i in 0..20 {
+            let sub = skill.join(format!("d{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("a.txt"), "x").unwrap();
+        }
+        let mut peak_open = 0usize;
+        let (files, truncated, nested_link, limit) =
+            count_files_windows(&skill, MAX_WALK_ENTRIES, Some(&mut peak_open));
+        assert_eq!(
+            (files, truncated, nested_link, limit),
+            (21, false, false, None)
+        );
+        assert!(
+            peak_open <= 2,
+            "peak open dir handles {peak_open} exceeded depth bound"
+        );
     }
 }

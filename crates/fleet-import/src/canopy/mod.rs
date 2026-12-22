@@ -1136,6 +1136,11 @@ mod win_tests {
 
     #[test]
     fn windows_install_dirs_cross_checks_id_and_path_fallback_dedup() {
+        let real_id = |h: &std::fs::File| {
+            fleet_core::win_fs::file_identity(h)
+                .and_then(|i| i.stable_id())
+                .ok()
+        };
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("home");
         let install = base.join(".canopy");
@@ -1143,9 +1148,7 @@ mod win_tests {
         let upper_base = PathBuf::from(base.to_string_lossy().to_ascii_uppercase());
         let upper_install = PathBuf::from(install.to_string_lossy().to_ascii_uppercase());
 
-        // Base dedup: first visit has stable ID, second visit falls back to final path.
-        let mut base_calls = 0usize;
-        let mut opened = Vec::new();
+        let (mut base_calls, mut opened) = (0usize, Vec::new());
         let env_base = DetectEnv {
             home: Some(base),
             user_profile: Some(upper_base),
@@ -1155,15 +1158,9 @@ mod win_tests {
             &env_base,
             &mut WinInstallHooks {
                 on_child_open: Box::new(|name| opened.push(name.to_os_string())),
-                stable_id: Box::new(|handle| {
+                stable_id: Box::new(|h| {
                     base_calls += 1;
-                    if base_calls == 1 {
-                        fleet_core::win_fs::file_identity(handle)
-                            .and_then(|info| info.stable_id())
-                            .ok()
-                    } else {
-                        None
-                    }
+                    (base_calls == 1).then(|| real_id(h)).flatten()
                 }),
                 ..WinInstallHooks::default()
             },
@@ -1171,56 +1168,26 @@ mod win_tests {
         assert_eq!(opened, vec![std::ffi::OsString::from(".canopy")]);
         assert_eq!(found, vec![(install.clone(), "Canopy".to_owned())]);
 
-        // Install dedup: first entry uses stable ID, alias falls back to final path.
-        let mut record_calls = 0usize;
         let env_record = DetectEnv {
             data_dir_override: Some(install.clone()),
             extra_roots: vec![upper_install],
             ..DetectEnv::default()
         };
-        let found_id_first = install_dirs_windows_core(
-            &env_record,
-            &mut WinInstallHooks {
-                stable_id: Box::new(|handle| {
-                    record_calls += 1;
-                    if record_calls == 1 {
-                        fleet_core::win_fs::file_identity(handle)
-                            .and_then(|info| info.stable_id())
-                            .ok()
-                    } else {
-                        None
-                    }
-                }),
-                ..WinInstallHooks::default()
-            },
-        );
-        assert_eq!(
-            found_id_first,
-            vec![(install.clone(), "Canopy (CANOPY_DATA_DIR)".to_owned())]
-        );
-
-        // Reverse direction: first entry falls back to path, alias resolves stable ID.
-        let mut reverse_calls = 0usize;
-        let found_path_first = install_dirs_windows_core(
-            &env_record,
-            &mut WinInstallHooks {
-                stable_id: Box::new(|handle| {
-                    reverse_calls += 1;
-                    if reverse_calls == 1 {
-                        None
-                    } else {
-                        fleet_core::win_fs::file_identity(handle)
-                            .and_then(|info| info.stable_id())
-                            .ok()
-                    }
-                }),
-                ..WinInstallHooks::default()
-            },
-        );
-        assert_eq!(
-            found_path_first,
-            vec![(install, "Canopy (CANOPY_DATA_DIR)".to_owned())]
-        );
+        let expected = vec![(install, "Canopy (CANOPY_DATA_DIR)".to_owned())];
+        for id_on_first in [true, false] {
+            let mut calls = 0usize;
+            let got = install_dirs_windows_core(
+                &env_record,
+                &mut WinInstallHooks {
+                    stable_id: Box::new(|h| {
+                        calls += 1;
+                        ((calls == 1) == id_on_first).then(|| real_id(h)).flatten()
+                    }),
+                    ..WinInstallHooks::default()
+                },
+            );
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
@@ -1245,21 +1212,20 @@ mod win_tests {
         assert_eq!(opened, vec![std::ffi::OsString::from("CANOPY")]);
         assert_eq!(found, vec![(upper_dir, "Canopy".to_owned())]);
 
-        // Matching keeps all distinct case-differing entries rather than collapsing them.
-        let entries = vec![
-            std::ffi::OsString::from(".CANOPY"),
-            std::ffi::OsString::from(".canopy"),
-            std::ffi::OsString::from("other"),
-        ];
+        let entries: Vec<_> = [".CANOPY", ".canopy", "other"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
         assert_eq!(
             matching_dir_entries(&entries, ".canopy"),
             vec![&entries[0], &entries[1]]
         );
 
-        // SeenDirs keeps two distinct stable IDs whose paths differ only in case.
         let mut seen = SeenDirs::default();
-        let p_upper = PathBuf::from(r"C:\cs\.CANOPY");
-        let p_lower = PathBuf::from(r"C:\cs\.canopy");
+        let (p_upper, p_lower) = (
+            PathBuf::from(r"C:\cs\.CANOPY"),
+            PathBuf::from(r"C:\cs\.canopy"),
+        );
         seen.insert(Some((1, 100)), p_upper.clone());
         assert!(!seen.contains(Some((1, 200)), &p_lower));
         seen.insert(Some((1, 200)), p_lower.clone());
@@ -1276,7 +1242,6 @@ mod win_tests {
         write_marker(&install).unwrap();
         let upper_home = PathBuf::from(home.to_string_lossy().to_ascii_uppercase());
 
-        // Failed listing on first base alias must not block listing the later alias.
         let mut list_attempts = 0usize;
         let env_base = DetectEnv {
             home: Some(home),
@@ -1286,12 +1251,12 @@ mod win_tests {
         let found_base = install_dirs_windows_core(
             &env_base,
             &mut WinInstallHooks {
-                list_subdirs: Box::new(|handle| {
+                list_subdirs: Box::new(|h| {
                     list_attempts += 1;
                     if list_attempts == 1 {
                         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
                     } else {
-                        list_base_subdirs(handle)
+                        list_base_subdirs(h)
                     }
                 }),
                 ..WinInstallHooks::default()
@@ -1303,7 +1268,6 @@ mod win_tests {
             vec![(upper_home.join(".canopy"), "Canopy".to_owned())]
         );
 
-        // Failed install marker check on first alias must not block a later alias.
         let upper_install = PathBuf::from(install.to_string_lossy().to_ascii_uppercase());
         let mut marker_attempts = 0usize;
         let env_install = DetectEnv {
@@ -1314,13 +1278,9 @@ mod win_tests {
         let found_install = install_dirs_windows_core(
             &env_install,
             &mut WinInstallHooks {
-                has_install_data: Box::new(|handle| {
+                has_install_data: Box::new(|h| {
                     marker_attempts += 1;
-                    if marker_attempts == 1 {
-                        false
-                    } else {
-                        has_install_data_handle(handle)
-                    }
+                    marker_attempts != 1 && has_install_data_handle(h)
                 }),
                 ..WinInstallHooks::default()
             },

@@ -930,12 +930,16 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn test_label(s: &str) -> WorktreeLabel {
+        WorktreeLabel::fit(s).unwrap()
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_worktree_labels_key_existing_dirs_by_identity_and_keep_case_sensitive_siblings_separate()
      {
         let tmp = tempfile::tempdir().unwrap();
-        let dir_a = tmp.path().join("RepoA");
-        let dir_b = tmp.path().join("RepoB");
+        let (dir_a, dir_b) = (tmp.path().join("RepoA"), tmp.path().join("RepoB"));
         std::fs::create_dir(&dir_a).unwrap();
         std::fs::create_dir(&dir_b).unwrap();
 
@@ -947,24 +951,20 @@ mod tests {
             None
         );
 
-        let l1 = WorktreeLabel::fit("alpha").unwrap();
-        let l2 = WorktreeLabel::fit("beta").unwrap();
+        let (l1, l2) = (test_label("alpha"), test_label("beta"));
         let mut real_labels = WorktreeLabels::default();
-        let verbatim_trailing = PathBuf::from(format!(r"\\?\{}\", dir_a.display()));
-        real_labels.insert(verbatim_trailing, l1.clone());
+        real_labels.insert(
+            PathBuf::from(format!(r"\\?\{}\", dir_a.display())),
+            l1.clone(),
+        );
         real_labels.insert(dir_b.clone(), l2.clone());
         assert_eq!(real_labels.len(), 2);
-        assert!(real_labels.by_id.contains_key(&id_a));
-        assert!(real_labels.by_id.contains_key(&id_b));
+        assert!(real_labels.by_id.contains_key(&id_a) && real_labels.by_id.contains_key(&id_b));
         assert_eq!(real_labels.get(&dir_a), Some(&l1));
-        assert_eq!(
-            real_labels.get(Path::new(&dir_a.to_string_lossy().to_ascii_uppercase())),
-            Some(&l1)
-        );
-        assert_eq!(
-            real_labels.get(Path::new(&dir_a.to_string_lossy().replace('\\', "/"))),
-            Some(&l1)
-        );
+        let upper = dir_a.to_string_lossy().to_ascii_uppercase();
+        let slash = dir_a.to_string_lossy().replace('\\', "/");
+        assert_eq!(real_labels.get(Path::new(&upper)), Some(&l1));
+        assert_eq!(real_labels.get(Path::new(&slash)), Some(&l1));
         assert_eq!(real_labels.get(&dir_b), Some(&l2));
 
         let lookup = |p: &Path| match p.to_str() {
@@ -976,23 +976,17 @@ mod tests {
         cs_labels.insert_with(PathBuf::from(r"C:\cs\Repo"), l1.clone(), lookup);
         cs_labels.insert_with(PathBuf::from(r"C:\cs\repo"), l2.clone(), lookup);
         assert_eq!(cs_labels.len(), 2);
-        assert_eq!(
-            cs_labels.get_with(Path::new(r"C:\cs\Repo"), lookup),
-            Some(&l1)
-        );
-        assert_eq!(
-            cs_labels.get_with(Path::new(r"c:/cs/Repo"), lookup),
-            Some(&l1)
-        );
-        assert_eq!(
-            cs_labels.get_with(Path::new(r"C:\cs\repo"), lookup),
-            Some(&l2)
-        );
-        assert_eq!(cs_labels.get_with(Path::new(r"C:\cs\REPO"), lookup), None);
+        for (p, exp) in [
+            (r"C:\cs\Repo", Some(&l1)),
+            (r"c:/cs/Repo", Some(&l1)),
+            (r"C:\cs\repo", Some(&l2)),
+            (r"C:\cs\REPO", None),
+        ] {
+            assert_eq!(cs_labels.get_with(Path::new(p), lookup), exp);
+        }
 
         let mut other = WorktreeLabels::default();
-        let l3 = WorktreeLabel::fit("gamma").unwrap();
-        other.insert_with(PathBuf::from(r"c:/cs/Repo"), l3, lookup);
+        other.insert_with(PathBuf::from(r"c:/cs/Repo"), test_label("gamma"), lookup);
         cs_labels.merge(other);
         assert_eq!(cs_labels.len(), 2);
         assert_eq!(
@@ -1011,22 +1005,15 @@ mod tests {
         use std::os::windows::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         let make_junction = |link: &Path, target: &Path| {
+            let cmd = "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null";
             let status = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
-                ])
-                .env("FLEET_TEST_LINK", link)
-                .env("FLEET_TEST_TARGET", target)
+                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                .envs([("FLEET_TEST_LINK", link), ("FLEET_TEST_TARGET", target)])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
+                .creation_flags(0x0800_0000)
                 .status()
                 .unwrap();
             assert!(
@@ -1050,7 +1037,7 @@ mod tests {
         let under_ancestor = ancestor_junction.join("RepoA");
         assert_eq!(local_path_stable_id(&under_ancestor), None);
 
-        let label = WorktreeLabel::fit("alpha").unwrap();
+        let label = test_label("alpha");
         let mut labels = WorktreeLabels::default();
         labels.insert(real_target.clone(), label.clone());
         assert!(labels.by_id.contains_key(&real_id));
@@ -1068,15 +1055,13 @@ mod tests {
             probes += 1;
             Some((1, 1))
         });
-        assert_eq!(got, None);
-        assert_eq!(probes, 0);
+        assert_eq!((got, probes), (None, 0));
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_worktree_labels_skip_identity_probe_for_unrelated_paths() {
-        let l_alpha = WorktreeLabel::fit("alpha").unwrap();
-        let l_offline = WorktreeLabel::fit("offline").unwrap();
+        let (l_alpha, l_offline) = (test_label("alpha"), test_label("offline"));
         let alpha_path = PathBuf::from(r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha");
         let offline_path = PathBuf::from(r"C:\Offline\absent");
 
@@ -1084,48 +1069,35 @@ mod tests {
         labels.insert_with(alpha_path, l_alpha.clone(), |_| Some((1, 100)));
         labels.insert_with(offline_path.clone(), l_offline.clone(), |_| None);
 
-        // Unrelated canonical paths miss without probing filesystem identity.
+        let check =
+            |path: &Path, id: (u64, u128), expected: Option<&WorktreeLabel>, want_probes| {
+                let mut probes = 0usize;
+                let got = labels.get_with(path, |_| {
+                    probes += 1;
+                    Some(id)
+                });
+                assert_eq!((got, probes), (expected, want_probes), "{path:?}");
+            };
+
         for unrelated in [
-            Path::new(r"C:\Dev\OtherRepo\wt-new"),
-            Path::new(r"\\?\C:\Dev\OtherRepo\wt-new"),
-            Path::new(r"D:\Projects\app"),
+            r"C:\Dev\OtherRepo\wt-new",
+            r"\\?\C:\Dev\OtherRepo\wt-new",
+            r"D:\Projects\app",
         ] {
-            let mut probes = 0usize;
-            let got = labels.get_with(unrelated, |_| {
-                probes += 1;
-                Some((1, 999))
-            });
-            assert_eq!(got, None, "{unrelated:?}");
-            assert_eq!(probes, 0, "unrelated path must not probe: {unrelated:?}");
+            check(Path::new(unrelated), (1, 999), None, 0);
         }
+        check(&offline_path, (1, 999), Some(&l_offline), 0);
 
-        // Unrelated path-keyed entries resolve directly without probing identity.
-        let mut offline_probes = 0usize;
-        let got_offline = labels.get_with(&offline_path, |_| {
-            offline_probes += 1;
-            Some((1, 999))
-        });
-        assert_eq!(got_offline, Some(&l_offline));
-        assert_eq!(offline_probes, 0);
-
-        // Casing, slash, verbatim, 8.3 short-name, and dot-segment aliases still probe and resolve.
         for alias in [
-            Path::new(r"c:/users/alice/.canopy/workspaces/ws1/worktrees/WT-ALPHA/"),
-            Path::new(r"\\?\C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha"),
-            Path::new(r"C:\Users\alice\.canopy\WORKSP~1\ws1\WORKTR~1\WT-ALP~1"),
-            Path::new(r"C:\Users\alice\.canopy\workspaces\ws1\other\..\worktrees\wt-alpha"),
+            r"c:/users/alice/.canopy/workspaces/ws1/worktrees/WT-ALPHA/",
+            r"\\?\C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha",
+            r"C:\Users\alice\.canopy\WORKSP~1\ws1\WORKTR~1\WT-ALP~1",
+            r"C:\Users\alice\.canopy\workspaces\ws1\other\..\worktrees\wt-alpha",
         ] {
-            let mut probes = 0usize;
-            let got = labels.get_with(alias, |_| {
-                probes += 1;
-                Some((1, 100))
-            });
-            assert_eq!(got, Some(&l_alpha), "{alias:?}");
-            assert_eq!(probes, 1, "alias must probe identity: {alias:?}");
+            check(Path::new(alias), (1, 100), Some(&l_alpha), 1);
         }
 
-        // Sibling paths under a known parent still probe identity.
-        for (path, resolved, expected) in [
+        for (p, id, exp) in [
             (
                 r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-beta",
                 (1, 200),
@@ -1137,23 +1109,14 @@ mod tests {
                 Some(&l_alpha),
             ),
         ] {
-            let mut probes = 0usize;
-            let got = labels.get_with(Path::new(path), |_| {
-                probes += 1;
-                Some(resolved)
-            });
-            assert_eq!(got, expected, "{path}");
-            assert_eq!(probes, 1, "{path}");
+            check(Path::new(p), id, exp, 1);
         }
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_worktree_labels_merge_keeps_distinct_missing_case_sibling() {
-        let (l_missing, l_live) = (
-            WorktreeLabel::fit("missing-upper").unwrap(),
-            WorktreeLabel::fit("live-lower").unwrap(),
-        );
+        let (l_missing, l_live) = (test_label("missing-upper"), test_label("live-lower"));
         let (missing_upper, live_lower) =
             (PathBuf::from(r"C:\cs\Repo"), PathBuf::from(r"C:\cs\repo"));
         let cs = |p: &Path| (p == Path::new(r"C:\cs\repo")).then_some((1u64, 200u128));
@@ -1171,7 +1134,6 @@ mod tests {
             assert_eq!(first.get_with(&missing_upper, cs), Some(&l_missing));
         }
 
-        // Same real checkout in a case-insensitive directory still folds with `self` winning.
         let tmp = tempfile::tempdir().unwrap();
         let (real_dir, upper_alias) = (tmp.path().join("Repo"), tmp.path().join("REPO"));
         let (mut ci_first, mut ci_second) = (WorktreeLabels::default(), WorktreeLabels::default());
@@ -1191,37 +1153,33 @@ mod tests {
         let other_live = tmp.path().join("OtherLive");
         std::fs::create_dir(&other_live).unwrap();
         let recreated = tmp.path().join("Recreated");
+        let (l_other, l_first, l_second) = (
+            test_label("other"),
+            test_label("first"),
+            test_label("second"),
+        );
 
-        let l_other = WorktreeLabel::fit("other").unwrap();
-        let l_first = WorktreeLabel::fit("first").unwrap();
-        let l_second = WorktreeLabel::fit("second").unwrap();
-
-        // (a) Absent checkout cached by path remains findable after creation on disk,
-        // even when other live identity-keyed entries are present.
         let mut labels = WorktreeLabels::default();
         labels.insert(other_live, l_other);
         labels.insert(recreated.clone(), l_first.clone());
-        assert_eq!(labels.len(), 2);
-        assert_eq!(labels.by_id.len(), 1);
-        assert_eq!(labels.by_path.len(), 1);
+        assert_eq!(
+            (labels.len(), labels.by_id.len(), labels.by_path.len()),
+            (2, 1, 1)
+        );
 
         std::fs::create_dir(&recreated).unwrap();
         let id_first = local_path_stable_id(&recreated).expect("recreated dir has stable id");
         assert_eq!(labels.get(&recreated), Some(&l_first));
-        assert_eq!(
-            labels.get(Path::new(&recreated.to_string_lossy().to_ascii_uppercase())),
-            Some(&l_first)
-        );
+        let upper = recreated.to_string_lossy().to_ascii_uppercase();
+        assert_eq!(labels.get(Path::new(&upper)), Some(&l_first));
 
-        // Re-inserting after creation migrates from path-keyed to identity-keyed without duplicating.
         labels.insert(recreated.clone(), l_first.clone());
-        assert_eq!(labels.len(), 2);
-        assert_eq!(labels.by_id.len(), 2);
-        assert_eq!(labels.by_path.len(), 0);
+        assert_eq!(
+            (labels.len(), labels.by_id.len(), labels.by_path.len()),
+            (2, 2, 0)
+        );
         assert!(labels.by_id.contains_key(&id_first));
 
-        // (b) Replacing a live checkout at the same path keeps lookup working and
-        // evicts the replaced identity on re-insert.
         std::fs::remove_dir(&recreated).unwrap();
         std::fs::create_dir(&recreated).unwrap();
         let id_second = local_path_stable_id(&recreated).expect("replacement dir has stable id");
@@ -1230,8 +1188,7 @@ mod tests {
 
         labels.insert(recreated.clone(), l_second.clone());
         assert_eq!(labels.len(), 2);
-        assert!(!labels.by_id.contains_key(&id_first));
-        assert!(labels.by_id.contains_key(&id_second));
+        assert!(!labels.by_id.contains_key(&id_first) && labels.by_id.contains_key(&id_second));
         assert_eq!(labels.get(&recreated), Some(&l_second));
     }
 
