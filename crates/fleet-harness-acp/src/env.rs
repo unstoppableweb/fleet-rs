@@ -7,13 +7,18 @@
 //! process pool key (two sessions with different effective environments never
 //! share a process).
 
+use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
 #[cfg(windows)]
-use fleet_proc::{WinEnvKey, windows_env_key_cmp, windows_env_key_eq, windows_env_key_fold};
+use fleet_proc::{WinEnvKey, windows_env_key_eq, windows_env_key_fold};
 use sha2::{Digest as _, Sha256};
 
 #[cfg(windows)]
@@ -102,10 +107,19 @@ fn hash_env_key(hasher: &mut Sha256, key: &OsStr) {
 /// session edits in order with last-edit-wins semantics under the process
 /// launcher's case-equivalence rule (Windows ordinal case-folding on Windows,
 /// exact on Unix).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct CanonicalEnvEdits {
-    entries: Vec<(FoldedKey, String, Option<String>)>,
+    slots: Vec<Option<(FoldedKey, String, Option<String>)>>,
+    index: HashMap<FoldedKey, usize>,
 }
+
+impl PartialEq for CanonicalEnvEdits {
+    fn eq(&self, other: &Self) -> bool {
+        self.active_entries().eq(other.active_entries())
+    }
+}
+
+impl Eq for CanonicalEnvEdits {}
 
 impl CanonicalEnvEdits {
     /// Canonicalizes `agent_env` followed by `edits` using the active platform
@@ -114,8 +128,10 @@ impl CanonicalEnvEdits {
         agent_env: &[(String, String)],
         edits: &[(String, Option<String>)],
     ) -> Self {
+        let cap = agent_env.len() + edits.len();
         let mut out = Self {
-            entries: Vec::with_capacity(agent_env.len() + edits.len()),
+            slots: Vec::with_capacity(cap),
+            index: HashMap::with_capacity(cap),
         };
         for (key, value) in agent_env {
             out.set(key.clone(), value.clone());
@@ -139,26 +155,27 @@ impl CanonicalEnvEdits {
 
     fn apply_edit(&mut self, key: String, value: Option<String>) {
         let folded = fold_key_str(&key);
-        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &folded) {
-            self.entries.remove(pos);
+        let pos = self.slots.len();
+        if let Some(prev) = self.index.insert(folded.clone(), pos) {
+            self.slots[prev] = None;
         }
-        self.entries.push((folded, key, value));
+        self.slots.push(Some((folded, key, value)));
+    }
+
+    fn active_entries(&self) -> impl Iterator<Item = &(FoldedKey, String, Option<String>)> {
+        self.slots.iter().flatten()
     }
 
     /// Feeds the canonical effective edits into `hasher` in sorted folded-key
     /// order so independent variables do not depend on input order.
     pub(crate) fn hash_into(&self, hasher: &mut Sha256) {
-        let mut sorted: Vec<(&str, Option<&str>)> = self
-            .entries
-            .iter()
+        let mut sorted: Vec<(&FoldedKey, &str, Option<&str>)> = self
+            .active_entries()
             .filter(|(_, key, _)| !session_identity(OsStr::new(key)))
-            .map(|(_, key, value)| (key.as_str(), value.as_deref()))
+            .map(|(folded, key, value)| (folded, key.as_str(), value.as_deref()))
             .collect();
-        #[cfg(windows)]
-        sorted.sort_unstable_by(|a, b| windows_env_key_cmp(OsStr::new(a.0), OsStr::new(b.0)));
-        #[cfg(not(windows))]
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (key, value) in sorted {
+        for (_, key, value) in sorted {
             hash_env_key(hasher, OsStr::new(key));
             hasher.update([0]);
             match value {
@@ -174,7 +191,7 @@ impl CanonicalEnvEdits {
 
     /// Applies each canonical final edit to `policy`.
     pub(crate) fn apply_to(&self, mut policy: EnvPolicy) -> EnvPolicy {
-        for (_, key, value) in &self.entries {
+        for (_, key, value) in self.active_entries() {
             policy = match value {
                 Some(value) => policy.set(key, value),
                 None => policy.remove(key),
@@ -184,37 +201,73 @@ impl CanonicalEnvEdits {
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|(_, key, _)| key.as_str())
+        self.active_entries().map(|(_, key, _)| key.as_str())
     }
 
     pub(crate) fn is_removed_os(&self, name: &OsStr) -> bool {
         #[cfg(windows)]
         {
             let folded = WinEnvKey::from_os(name);
-            self.entries
-                .iter()
-                .find(|(k, _, _)| k == &folded)
+            self.index
+                .get(&folded)
+                .and_then(|&idx| self.slots[idx].as_ref())
                 .is_some_and(|(_, _, value)| value.is_none())
         }
         #[cfg(not(windows))]
         {
-            self.entries
-                .iter()
-                .find(|(k, _, _)| k.as_bytes() == name.as_encoded_bytes())
+            name.to_str()
+                .and_then(|key| self.index.get(key))
+                .and_then(|&idx| self.slots[idx].as_ref())
                 .is_some_and(|(_, _, value)| value.is_none())
         }
     }
 
     pub(crate) fn to_edits(&self) -> Vec<(String, Option<String>)> {
-        self.entries
-            .iter()
+        self.active_entries()
             .map(|(_, key, value)| (key.clone(), value.clone()))
             .collect()
     }
 }
 
+#[cfg(windows)]
+struct WindowsPatternSet {
+    exact: HashSet<WinEnvKey>,
+    prefixes: Vec<WinEnvKey>,
+}
+
+#[cfg(windows)]
+impl WindowsPatternSet {
+    fn from_patterns<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut exact = HashSet::new();
+        let mut prefixes = Vec::new();
+        for pattern in patterns {
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                prefixes.push(WinEnvKey::from_name(prefix));
+            } else {
+                exact.insert(WinEnvKey::from_name(pattern));
+            }
+        }
+        Self { exact, prefixes }
+    }
+
+    fn matches(&self, folded: &WinEnvKey) -> bool {
+        self.exact.contains(folded)
+            || self
+                .prefixes
+                .iter()
+                .any(|prefix| folded.starts_with(prefix))
+    }
+}
+
+#[cfg(windows)]
+fn windows_safe_env_patterns() -> &'static WindowsPatternSet {
+    static SAFE: OnceLock<WindowsPatternSet> = OnceLock::new();
+    SAFE.get_or_init(|| WindowsPatternSet::from_patterns(safe_env_allowlist()))
+}
+
 /// Whether `name` is selected by `pattern`: an exact name, or a prefix when
 /// the pattern ends in `*` (`ANTHROPIC_*`).
+#[cfg(any(not(windows), test))]
 fn selects(pattern: &str, name: &OsStr) -> bool {
     #[cfg(windows)]
     {
@@ -261,22 +314,48 @@ impl InheritedEnv {
             EnvInherit::MinimalPlus(names) => names,
             _ => &[],
         };
-        let mut picked: Vec<(OsString, OsString)> = match policy {
-            EnvInherit::All => vars.collect(),
-            EnvInherit::Minimal | EnvInherit::MinimalPlus(_) => vars
-                .filter(|(name, _)| {
-                    safe_env_allowlist().any(|safe| selects(safe, name))
-                        || agent_extra
-                            .iter()
-                            .chain(user_extra)
-                            .any(|pattern| selects(pattern, name))
-                })
-                .collect(),
-        };
         #[cfg(windows)]
-        picked.sort_unstable_by(|a, b| windows_env_key_cmp(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
+        let picked: Vec<(OsString, OsString)> = {
+            let mut keyed: Vec<(WinEnvKey, OsString, OsString)> = match policy {
+                EnvInherit::All => vars
+                    .map(|(name, value)| (WinEnvKey::from_os(&name), name, value))
+                    .collect(),
+                EnvInherit::Minimal | EnvInherit::MinimalPlus(_) => {
+                    let safe = windows_safe_env_patterns();
+                    let extra = WindowsPatternSet::from_patterns(
+                        agent_extra.iter().chain(user_extra).map(String::as_str),
+                    );
+                    vars.filter_map(|(name, value)| {
+                        let folded = WinEnvKey::from_os(&name);
+                        (safe.matches(&folded) || extra.matches(&folded))
+                            .then_some((folded, name, value))
+                    })
+                    .collect()
+                }
+            };
+            keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            keyed
+                .into_iter()
+                .map(|(_, name, value)| (name, value))
+                .collect()
+        };
         #[cfg(not(windows))]
-        picked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let picked: Vec<(OsString, OsString)> = {
+            let mut picked: Vec<(OsString, OsString)> = match policy {
+                EnvInherit::All => vars.collect(),
+                EnvInherit::Minimal | EnvInherit::MinimalPlus(_) => vars
+                    .filter(|(name, _)| {
+                        safe_env_allowlist().any(|safe| selects(safe, name))
+                            || agent_extra
+                                .iter()
+                                .chain(user_extra)
+                                .any(|pattern| selects(pattern, name))
+                    })
+                    .collect(),
+            };
+            picked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            picked
+        };
         if matches!(policy, EnvInherit::All) {
             let mut hasher = Sha256::new();
             update(&mut hasher, &picked);
@@ -587,5 +666,192 @@ mod tests {
             hasher.finalize()
         };
         assert_eq!(hash_of("Path"), hash_of("PATH"));
+    }
+
+    #[test]
+    fn canonical_env_edits_indexed_last_edit_wins_matches_linear_reference() {
+        let agent_env: Vec<(String, String)> = vec![
+            ("FOO".into(), "1".into()),
+            ("KEEP".into(), "0".into()),
+            ("STRA\u{00df}E".into(), "sharp".into()),
+            ("STRASSE".into(), "double".into()),
+            ("APP_\u{1f80}".into(), "first".into()),
+        ];
+        let mut edits: Vec<(String, Option<String>)> = vec![
+            ("foo".into(), Some("2".into())),
+            ("STRASSE".into(), None),
+            ("APP_\u{1f88}".into(), Some("second".into())),
+            ("Foo".into(), None),
+            ("FOO".into(), Some("3".into())),
+            ("APP_\u{1f80}".into(), None),
+            ("STRA\u{00df}E".into(), Some("sharp-final".into())),
+        ];
+        for i in 0..128 {
+            edits.push((format!("BATCH_{i}"), Some(format!("v{i}"))));
+        }
+        for i in (0..128).step_by(2) {
+            edits.push((format!("batch_{i}"), Some(format!("override-{i}"))));
+        }
+
+        let canonical = CanonicalEnvEdits::from_edits(&agent_env, &edits);
+
+        // Linear reference using `env_key_eq` with remove-then-push order.
+        let mut expected: Vec<(String, Option<String>)> = Vec::new();
+        for (key, value) in &agent_env {
+            if let Some(pos) = expected.iter().position(|(k, _)| env_key_eq(k, key)) {
+                expected.remove(pos);
+            }
+            expected.push((key.clone(), Some(value.clone())));
+        }
+        for (key, value) in &edits {
+            if let Some(pos) = expected.iter().position(|(k, _)| env_key_eq(k, key)) {
+                expected.remove(pos);
+            }
+            expected.push((key.clone(), value.clone()));
+        }
+
+        assert_eq!(canonical.to_edits(), expected);
+        assert_eq!(
+            canonical,
+            CanonicalEnvEdits::from_edits(&[], &expected),
+            "compacted edits must equal indexed edits with tombstones"
+        );
+        assert!(!canonical.is_removed_os(OsStr::new("FOO")));
+        assert!(!canonical.is_removed_os(OsStr::new("STRA\u{00df}E")));
+        assert!(canonical.is_removed_os(OsStr::new("STRASSE")));
+        assert!(canonical.is_removed_os(OsStr::new("APP_\u{1f80}")));
+        #[cfg(windows)]
+        {
+            assert!(!canonical.is_removed_os(OsStr::new("foo")));
+            assert!(canonical.is_removed_os(OsStr::new("APP_\u{1f88}")));
+            assert!(
+                canonical
+                    .to_edits()
+                    .iter()
+                    .any(|(k, v)| k == "STRA\u{00df}E" && v.as_deref() == Some("sharp-final"))
+            );
+            assert!(
+                canonical
+                    .to_edits()
+                    .iter()
+                    .any(|(k, v)| k == "STRASSE" && v.is_none())
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!canonical.is_removed_os(OsStr::new("APP_\u{1f88}")));
+            assert!(
+                canonical
+                    .to_edits()
+                    .iter()
+                    .any(|(k, v)| k == "APP_\u{1f88}" && v.as_deref() == Some("second"))
+            );
+        }
+
+        let mut h1 = Sha256::new();
+        canonical.hash_into(&mut h1);
+        let mut h2 = Sha256::new();
+        CanonicalEnvEdits::from_edits(&[], &expected).hash_into(&mut h2);
+        assert_eq!(h1.finalize(), h2.finalize());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pre_folded_allowlist_and_patterns_match_selects() {
+        let agent_extra = vec![
+            "ANTHROPIC_*".to_owned(),
+            "APP_\u{1f80}*".to_owned(),
+            "STRA\u{00df}E".to_owned(),
+        ];
+        let user_extra = vec![
+            "APP_\u{1f80}_EXACT".to_owned(),
+            "STRA\u{00df}E_*".to_owned(),
+        ];
+        let policy = EnvInherit::MinimalPlus(user_extra.clone());
+        let candidates = [
+            ("Path", r"C:\Windows\System32"),
+            ("SystemRoot", r"C:\Windows"),
+            ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+            ("UserProfile", r"C:\Users\u"),
+            ("Home", r"C:\Users\u"),
+            ("anthropic_api_key", "a"),
+            ("APP_\u{1f88}_TOKEN", "g1"),
+            ("APP_\u{1f88}_EXACT", "g2"),
+            ("STRA\u{00df}E", "sharp"),
+            ("STRA\u{00df}E_SUB", "sharp-sub"),
+            ("STRASSE", "double-unmatched"),
+            ("STRASSE_SUB", "double-sub-unmatched"),
+            ("UNLISTED_SECRET", "no"),
+        ];
+
+        let resolved = InheritedEnv::resolve_from(
+            &policy,
+            &agent_extra,
+            candidates
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        let kept = resolved.names();
+
+        let expected: Vec<String> = candidates
+            .iter()
+            .filter(|(name, _)| {
+                let os = OsStr::new(name);
+                safe_env_allowlist().any(|safe| selects(safe, os))
+                    || agent_extra
+                        .iter()
+                        .chain(user_extra.iter())
+                        .any(|pattern| selects(pattern, os))
+            })
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+
+        let mut kept_sorted = kept.clone();
+        let mut expected_sorted = expected;
+        kept_sorted.sort();
+        expected_sorted.sort();
+        assert_eq!(kept_sorted, expected_sorted);
+
+        assert!(kept.iter().any(|k| k == "APP_\u{1f88}_TOKEN"));
+        assert!(kept.iter().any(|k| k == "APP_\u{1f88}_EXACT"));
+        assert!(kept.iter().any(|k| k == "STRA\u{00df}E"));
+        assert!(kept.iter().any(|k| k == "STRA\u{00df}E_SUB"));
+        assert!(!kept.iter().any(|k| k == "STRASSE"));
+        assert!(!kept.iter().any(|k| k == "STRASSE_SUB"));
+        assert!(!kept.iter().any(|k| k == "UNLISTED_SECRET"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_allowlist_and_patterns_match_exact_case() {
+        let agent_extra = vec!["APP_\u{1f80}*".to_owned(), "STRA\u{00df}E".to_owned()];
+        let policy = EnvInherit::MinimalPlus(vec!["APP_\u{1f80}_EXACT".to_owned()]);
+        let candidates = [
+            ("PATH", "/bin"),
+            ("Path", "/wrong"),
+            ("APP_\u{1f80}_TOKEN", "ok"),
+            ("APP_\u{1f88}_TOKEN", "no"),
+            ("APP_\u{1f80}_EXACT", "ok"),
+            ("APP_\u{1f88}_EXACT", "no"),
+            ("STRA\u{00df}E", "ok"),
+            ("STRASSE", "no"),
+        ];
+        let kept = InheritedEnv::resolve_from(
+            &policy,
+            &agent_extra,
+            candidates
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        )
+        .names();
+        assert_eq!(
+            kept,
+            [
+                "APP_\u{1f80}_EXACT",
+                "APP_\u{1f80}_TOKEN",
+                "PATH",
+                "STRA\u{00df}E"
+            ]
+        );
     }
 }
