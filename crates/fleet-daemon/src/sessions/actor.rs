@@ -10290,7 +10290,7 @@ impl Actor {
         } else {
             (self.env.is_closing(), None)
         };
-        let mut outcome = if !shutting_down
+        let outcome = if !shutting_down
             && routed_limit.is_some()
             && matches!(outcome, TurnOutcome::Completed)
         {
@@ -10326,23 +10326,6 @@ impl Actor {
             && let (Some(hit), Some(scheduled)) = (hit, self.env.scheduled())
         {
             let mark = scheduled.mark_usage_limit(hit);
-            if let TurnOutcome::Failed { message, .. } = &mut outcome
-                && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
-                && hit.resets_at.is_some()
-                && self.env.deps.config.antigravity_auto_resume
-            {
-                let due = crate::scheduled::usage_resume_due(
-                    hit.stop_at,
-                    hit.session,
-                    hit.resets_at,
-                    hit.limit_kind,
-                    1,
-                    hit.short_retry_after,
-                );
-                if let Ok(time) = jiff::Timestamp::from_millisecond(due.as_millis()) {
-                    *message = format!("{message}; estimated resume: {time}");
-                }
-            }
             if self.interrupted_turn == Some(turn)
                 && hit.short_retry_after
                 && hit.resets_at.is_none()

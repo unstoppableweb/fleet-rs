@@ -2415,6 +2415,40 @@ async fn failing_turn(kernel: &Kernel, session: SessionId, text: &str) {
     crate::wait::turn_ended(kernel, session, turn).await;
 }
 
+async fn assert_resume_display(kernel: &Kernel, id: SessionId, due: Option<Timestamp>) {
+    for request in [
+        RequestBody::GetSessionDetail { id },
+        RequestBody::ListSessions {
+            filter: fleet_protocol::SessionFilter::default(),
+            page: fleet_protocol::PageRequest::default(),
+        },
+    ] {
+        let response = kernel
+            .handle(&RequestCtx::internal(), request)
+            .await
+            .unwrap();
+        let row = match response {
+            ResponseBody::SessionDetail(detail) => detail.session,
+            ResponseBody::Sessions(page) => {
+                page.items.into_iter().find(|row| row.id == id).unwrap()
+            }
+            _ => panic!("expected a session"),
+        };
+        let label = row.last_turn.unwrap().outcome.describe();
+        if let Some(due) = due {
+            let time = jiff::Timestamp::from_millisecond(due.as_millis()).unwrap();
+            assert_eq!(
+                label,
+                format!(
+                    "failed: Usage-limit stop detected from assistant text; estimated resume: {time}"
+                )
+            );
+        } else {
+            assert!(!label.contains("estimated resume"), "{label}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_usage_limit_schedules_one_resume_that_a_person_s_send_cancels() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -2432,11 +2466,28 @@ async fn a_usage_limit_schedules_one_resume_that_a_person_s_send_cancels() {
     assert_eq!(first.state, ScheduledState::Pending);
     let row = kernel.sessions.get(id).await.unwrap();
     let stopped_at = row.interrupted.unwrap().at;
-    let due = jiff::Timestamp::from_millisecond(first.due_at.as_millis()).unwrap();
+    assert_resume_display(&kernel, id, Some(first.due_at)).await;
+    let edited = kernel
+        .scheduled
+        .update(
+            first.id,
+            ScheduledUpdate {
+                due_at: Some(Timestamp(T0.0 + 600_000)),
+                text: None,
+                expected_revision: Some(first.revision),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(edited.due_at, first.due_at);
+    assert_resume_display(&kernel, id, Some(edited.due_at)).await;
     assert_eq!(
         row.last_turn.unwrap().outcome.describe(),
-        format!("failed: {marker}; estimated resume: {due}")
+        format!("failed: {marker}")
     );
+    kernel.deps.usage_resume.set(Some(false)).await.unwrap();
+    assert_resume_display(&kernel, id, None).await;
+    kernel.deps.usage_resume.set(Some(true)).await.unwrap();
     assert!(matches!(
         &first.created_by,
         ScheduledBy::UsageLimit {
@@ -2456,15 +2507,16 @@ async fn a_usage_limit_schedules_one_resume_that_a_person_s_send_cancels() {
 
     // A later independent failure moves the same record onto the first
     // unknown-reset ladder step.
-    failing_turn(&kernel, id, "!limit 100\n!fail limit").await;
+    failing_turn(&kernel, id, &format!("!limit 100\n!fail {marker}")).await;
     let moved = wait_for("the resume moved", || async {
         usage_resumes(&kernel, id)
             .await
             .into_iter()
-            .find(|s| s.revision > first.revision)
+            .find(|s| s.revision > edited.revision)
     })
     .await;
     assert_eq!(moved.id, first.id, "one resume per session");
+    assert_resume_display(&kernel, id, Some(moved.due_at)).await;
     assert!((T0.0 + 5 * 60_000..T0.0 + 5 * 60_000 + 30_000).contains(&moved.due_at.as_millis()));
     assert_eq!(usage_resumes(&kernel, id).await.len(), 1);
 
@@ -2490,11 +2542,12 @@ async fn a_usage_limit_schedules_one_resume_that_a_person_s_send_cancels() {
     assert_eq!(cancelled.error.expect("why").code, "superseded");
     assert!(kernel.sessions.get(id).await.unwrap().interrupted.is_none());
     crate::wait::turn_ended(&kernel, id, turn).await;
+    assert_resume_display(&kernel, id, None).await;
 
     // A send whose own turn hits the limit before the send is done keeps
     // the resume that hit made: only one older than the send is cancelled.
     let before = kernel.scheduled.usage_mark(id);
-    failing_turn(&kernel, id, "!limit 100\n!fail limit").await;
+    failing_turn(&kernel, id, &format!("!limit 100\n!fail {marker}")).await;
     let own = wait_for("the send's own resume", || async {
         usage_resumes(&kernel, id)
             .await
@@ -2507,7 +2560,9 @@ async fn a_usage_limit_schedules_one_resume_that_a_person_s_send_cancels() {
         kernel.scheduled.get(own.id).await.unwrap().state,
         ScheduledState::Pending
     );
+    assert_resume_display(&kernel, id, Some(own.due_at)).await;
     kernel.scheduled.cancel(own.id).await.unwrap();
+    assert_resume_display(&kernel, id, None).await;
 
     // Off: a failure schedules nothing.
     kernel.deps.usage_resume.set(Some(false)).await.unwrap();
