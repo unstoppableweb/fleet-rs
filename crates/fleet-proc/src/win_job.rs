@@ -739,25 +739,122 @@ impl Drop for WindowsLeader {
     }
 }
 
-/// Folds a character for Windows environment-key comparison.
+const LOCALE_NAME_INVARIANT: [u16; 1] = [0];
+const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+const CSTR_LESS_THAN: i32 = 1;
+const CSTR_EQUAL: i32 = 2;
+const CSTR_GREATER_THAN: i32 = 3;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CompareStringOrdinal(
+        lp_string1: *const u16,
+        cch_count1: i32,
+        lp_string2: *const u16,
+        cch_count2: i32,
+        b_ignore_case: i32,
+    ) -> i32;
+
+    fn LCMapStringEx(
+        lp_locale_name: *const u16,
+        dw_map_flags: u32,
+        lp_src_str: *const u16,
+        cch_src: i32,
+        lp_dest_str: *mut u16,
+        cch_dest: i32,
+        lp_version_information: *const c_void,
+        lp_reserved: *const c_void,
+        sort_handle: isize,
+    ) -> i32;
+}
+
+/// Folds one UTF-16 code unit using the Windows invariant uppercase table.
 ///
-/// Matches Windows ordinal case-insensitive lookup: ASCII letters fold to
-/// uppercase, single-unit BMP case pairs stay distinct from ASCII, and
-/// multi-character expansions (such as sharp-s) or cross-ASCII folds
-/// (Kelvin K, long-s, dotless i) remain distinct.
-fn fold_win_env_char(ch: char) -> char {
-    if ch.is_ascii() {
-        return ch.to_ascii_uppercase();
+/// Matches Windows ordinal environment-key lookup (`CompareStringOrdinal` with
+/// `bIgnoreCase = TRUE` and `GetEnvironmentVariableW`): ASCII letters fold to
+/// uppercase, surrogates stay unchanged, and non-ASCII BMP code units use the
+/// OS single-unit uppercase mapping.
+fn fold_win_env_unit(unit: u16) -> u16 {
+    if let Ok(byte) = u8::try_from(unit)
+        && byte.is_ascii()
+    {
+        return u16::from(byte.to_ascii_uppercase());
     }
-    let mut upper = ch.to_uppercase();
-    match (upper.next(), upper.next()) {
-        (Some(single), None)
-            if ch.len_utf16() == 1 && single.len_utf16() == 1 && !single.is_ascii() =>
-        {
-            single
+    if (0xD800..=0xDFFF).contains(&unit) {
+        return unit;
+    }
+    let mut out = 0u16;
+    // SAFETY: `LOCALE_NAME_INVARIANT` is NUL-terminated (`L""`), `&raw const unit`
+    // and `&raw mut out` each point to one valid UTF-16 code unit, and the
+    // optional version, reserved, and sort-handle parameters are null or zero.
+    let written = unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT.as_ptr(),
+            LCMAP_UPPERCASE,
+            &raw const unit,
+            1,
+            &raw mut out,
+            1,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if written == 1 { out } else { unit }
+}
+
+fn fold_win_env_wide(units: &[u16]) -> Vec<u16> {
+    units.iter().copied().map(fold_win_env_unit).collect()
+}
+
+fn compare_win_env_wide(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    if let (Ok(len_a), Ok(len_b)) = (i32::try_from(a.len()), i32::try_from(b.len())) {
+        let ptr_a = if a.is_empty() {
+            LOCALE_NAME_INVARIANT.as_ptr()
+        } else {
+            a.as_ptr()
+        };
+        let ptr_b = if b.is_empty() {
+            LOCALE_NAME_INVARIANT.as_ptr()
+        } else {
+            b.as_ptr()
+        };
+        // SAFETY: `ptr_a` and `ptr_b` point to at least `len_a` and `len_b`
+        // readable UTF-16 code units respectively (using a valid static pointer
+        // when a slice is empty).
+        match unsafe { CompareStringOrdinal(ptr_a, len_a, ptr_b, len_b, 1) } {
+            CSTR_LESS_THAN => return std::cmp::Ordering::Less,
+            CSTR_EQUAL => return std::cmp::Ordering::Equal,
+            CSTR_GREATER_THAN => return std::cmp::Ordering::Greater,
+            _ => {}
         }
-        _ => ch,
     }
+    fold_win_env_wide(a).cmp(&fold_win_env_wide(b))
+}
+
+/// Compares two Windows environment variable names using ordinal
+/// case-insensitive matching (`CompareStringOrdinal` with `bIgnoreCase = TRUE`).
+#[must_use]
+pub fn windows_env_key_cmp(a: &OsStr, b: &OsStr) -> std::cmp::Ordering {
+    let a_units: Vec<u16> = a.encode_wide().collect();
+    let b_units: Vec<u16> = b.encode_wide().collect();
+    compare_win_env_wide(&a_units, &b_units)
+}
+
+/// Reports whether two Windows environment variable names are equal under
+/// ordinal case-insensitive matching (`CompareStringOrdinal` with
+/// `bIgnoreCase = TRUE`).
+#[must_use]
+pub fn windows_env_key_eq(a: &OsStr, b: &OsStr) -> bool {
+    windows_env_key_cmp(a, b) == std::cmp::Ordering::Equal
+}
+
+/// Folds a Windows environment variable name into canonical UTF-16 code units
+/// matching ordinal case-insensitive comparison.
+#[must_use]
+pub fn windows_env_key_fold(name: &OsStr) -> Vec<u16> {
+    let units: Vec<u16> = name.encode_wide().collect();
+    fold_win_env_wide(&units)
 }
 
 /// Case-insensitive Windows environment key shared across launch policy
@@ -766,27 +863,16 @@ fn fold_win_env_char(ch: char) -> char {
 pub struct WinEnvKey(Vec<u16>);
 
 impl WinEnvKey {
-    /// Builds a folded key from UTF-16 code units, retaining unpaired surrogates.
+    /// Builds a folded key from UTF-16 code units, retaining surrogates verbatim.
     #[must_use]
     pub fn from_wide(units: &[u16]) -> Self {
-        let mut folded = Vec::with_capacity(units.len());
-        for decoded in std::char::decode_utf16(units.iter().copied()) {
-            match decoded {
-                Ok(ch) => {
-                    let mut buf = [0u16; 2];
-                    folded.extend_from_slice(fold_win_env_char(ch).encode_utf16(&mut buf));
-                }
-                Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
-            }
-        }
-        Self(folded)
+        Self(fold_win_env_wide(units))
     }
 
     /// Builds a folded key from an OS string.
     #[must_use]
     pub fn from_os(s: &OsStr) -> Self {
-        let units: Vec<u16> = s.encode_wide().collect();
-        Self::from_wide(&units)
+        Self(windows_env_key_fold(s))
     }
 
     /// Builds a folded key from a UTF-8 variable name.
@@ -1171,6 +1257,64 @@ mod tests {
             WinEnvKey::from_name("WINDIR"),
             WinEnvKey::from_name("W\u{0131}NDIR")
         );
+        assert_eq!(
+            WinEnvKey::from_name("APP_\u{1f80}"),
+            WinEnvKey::from_name("APP_\u{1f88}")
+        );
+        assert_ne!(
+            WinEnvKey::from_name("APP_\u{00b5}"),
+            WinEnvKey::from_name("APP_\u{039c}")
+        );
+        assert_ne!(
+            WinEnvKey::from_name("APP_\u{10428}"),
+            WinEnvKey::from_name("APP_\u{10400}")
+        );
+    }
+
+    #[test]
+    fn windows_env_key_helpers_match_compare_string_ordinal_across_all_u16() {
+        for unit in 0u16..=u16::MAX {
+            let folded = fold_win_env_unit(unit);
+            assert_eq!(
+                compare_win_env_wide(&[unit], &[folded]),
+                std::cmp::Ordering::Equal,
+                "unit {unit:#06x} folded to {folded:#06x}"
+            );
+            assert_eq!(
+                fold_win_env_unit(folded),
+                folded,
+                "fold_win_env_unit must be idempotent for {unit:#06x}"
+            );
+        }
+
+        for (a, b, expected_eq) in [
+            ("", "", true),
+            ("", "a", false),
+            ("a", "", false),
+            ("Path", "PATH", true),
+            ("APP_\u{1f80}", "APP_\u{1f88}", true),
+            ("APP_\u{00e9}", "app_\u{00c9}", true),
+            ("APP_\u{01c6}", "APP_\u{01c4}", true),
+            ("APP_SS", "APP_\u{00df}", false),
+            ("APP_\u{00b5}", "APP_\u{039c}", false),
+            ("APP_\u{01c5}", "APP_\u{01c4}", false),
+            ("OPENAI_KEY", "OPENAI_\u{212a}EY", false),
+            ("SHELL", "\u{017f}hell", false),
+            ("WINDIR", "W\u{0131}NDIR", false),
+            ("APP_\u{10428}", "APP_\u{10400}", false),
+        ] {
+            let oa = OsStr::new(a);
+            let ob = OsStr::new(b);
+            let fa = windows_env_key_fold(oa);
+            let fb = windows_env_key_fold(ob);
+            assert_eq!(windows_env_key_eq(oa, ob), expected_eq, "{a:?} vs {b:?}");
+            assert_eq!(fa == fb, expected_eq, "fold eq for {a:?} vs {b:?}");
+            assert_eq!(
+                windows_env_key_cmp(oa, ob),
+                fa.cmp(&fb),
+                "cmp vs fold order for {a:?} vs {b:?}"
+            );
+        }
     }
 
     #[test]

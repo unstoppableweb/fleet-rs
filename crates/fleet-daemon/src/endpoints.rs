@@ -482,6 +482,14 @@ pub(super) struct RejectedEnvScope {
 
 #[cfg(windows)]
 impl RejectedEnvScope {
+    fn all() -> Self {
+        Self {
+            codex: true,
+            claude: true,
+            acp: true,
+        }
+    }
+
     fn union(self, other: Self) -> Self {
         Self {
             codex: self.codex || other.codex,
@@ -507,7 +515,7 @@ impl RejectedEnvScope {
                 claude: false,
                 acp: true,
             },
-            EndpointApi::Unknown => Self::default(),
+            EndpointApi::Unknown => Self::all(),
         }
     }
 
@@ -5031,6 +5039,96 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                 .read()
                 .is_empty()
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_rejected_unknown_api_stored_endpoint_scopes_all_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("fleet.db"),
+            fleet_store::StoreConfig::default(),
+        )
+        .unwrap();
+
+        let mut stored_unknown_token = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        stored_unknown_token.name = "stored-unknown-token".into();
+        stored_unknown_token.api = EndpointApi::Unknown;
+        stored_unknown_token.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:UNKNOWN_STORED_TOKEN_KEY".into()),
+        };
+        let stored_unknown_token_id = stored_unknown_token.id;
+
+        let mut stored_unknown_essential = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        stored_unknown_essential.name = "stored-unknown-essential".into();
+        stored_unknown_essential.api = EndpointApi::Unknown;
+        stored_unknown_essential.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:windir".into()),
+        };
+
+        let mut stored_unknown_codex_home = profile("http://127.0.0.1:8317", EndpointVia::Gateway);
+        stored_unknown_codex_home.name = "stored-unknown-codex-home".into();
+        stored_unknown_codex_home.api = EndpointApi::Unknown;
+        stored_unknown_codex_home.auth = EndpointAuth::Bearer {
+            secret: SecretRef("env:codex_home".into()),
+        };
+
+        store
+            .write(WriteCmd::Batch(vec![
+                WriteCmd::UpsertEndpointProfile(stored_unknown_token),
+                WriteCmd::UpsertEndpointProfile(stored_unknown_essential),
+                WriteCmd::UpsertEndpointProfile(stored_unknown_codex_home),
+            ]))
+            .await
+            .unwrap();
+
+        let bus = crate::bus::EventBus::new(
+            fleet_protocol::event::Epoch(1),
+            crate::bus::BusConfig::default(),
+        );
+        let catalogs = CatalogEvents::new(bus, Duration::ZERO, Duration::ZERO);
+        let service = EndpointService::new(
+            store,
+            Arc::new(SecretStore::with_ttl(Duration::ZERO)),
+            RoutingConfig::default(),
+            catalogs,
+        )
+        .await
+        .unwrap();
+
+        let err = service
+            .get_for_use(stored_unknown_token_id)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::error::ErrorCode::InvalidRequest);
+
+        let shared_names = service.gateway_env_names().read().clone();
+        let codex_names = service
+            .gateway_env_names_for(HarnessKind::Codex)
+            .read()
+            .clone();
+        let claude_names = service
+            .gateway_env_names_for(HarnessKind::Claude)
+            .read()
+            .clone();
+        let acp_names = service
+            .gateway_env_names_for(HarnessKind::Acp)
+            .read()
+            .clone();
+
+        assert!(!shared_names.contains("UNKNOWN_STORED_TOKEN_KEY"));
+        assert!(codex_names.contains("UNKNOWN_STORED_TOKEN_KEY"));
+        assert!(claude_names.contains("UNKNOWN_STORED_TOKEN_KEY"));
+        assert!(acp_names.contains("UNKNOWN_STORED_TOKEN_KEY"));
+
+        for set in [&shared_names, &codex_names, &claude_names, &acp_names] {
+            assert!(!set.contains("windir"));
+        }
+
+        assert!(codex_names.contains("codex_home"));
+        assert!(!claude_names.contains("codex_home"));
+        assert!(!acp_names.contains("codex_home"));
+        assert!(!shared_names.contains("codex_home"));
     }
 
     #[cfg(windows)]

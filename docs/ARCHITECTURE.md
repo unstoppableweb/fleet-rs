@@ -6220,7 +6220,8 @@ or ignores a rejected configured or stored gateway endpoint or account-proxy
 entry, the daemon records valid ASCII identifier `env:` names from that rejected
 entry only in the removal set(s) of the matching driver(s) and ACP presets for
 that entry's API(s) (using the same derived `-chat` availability and shadowing
-rules for configured account proxies), never in the shared set or unrelated
+rules for configured account proxies, or all three driver sets when a stored
+entry has an unrecognized `Unknown` API), never in the shared set or unrelated
 drivers, and never for essential OS, runtime, or Fleet-owned variables
 (`WINDOWS_ESSENTIAL_ENV_NAMES`). Every spelling of `CODEX_HOME` (exact or mixed
 case) from a rejected Codex-compatible startup entry is recorded only in the
