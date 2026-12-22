@@ -746,6 +746,7 @@ fn bounded_file_identity(
 ) -> io::Result<crate::win_fs::FileIdentity> {
     budget.check()?;
     let lane = classify_no_follow_lane(path);
+    budget.check()?;
     let cloned = clone_probe_handle(file)?;
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
@@ -815,6 +816,9 @@ fn windows_lookup_ancestors_probe(
         return Err(probe_timed_out());
     }
     let lane = classify_no_follow_lane(anchor);
+    if std::time::Instant::now() >= deadline {
+        return Err(probe_timed_out());
+    }
     let owned = anchor.to_path_buf();
     let cloned = candidate_handle.map(clone_probe_handle).transpose()?;
     run_cancellable_probe_until(lane, deadline, move |cancelled, deadline| {
@@ -1110,13 +1114,14 @@ impl<'a> SourceLocation<'a> {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(probe_timed_out()),
             Err(error) if unresolved(&error) => {
                 let (base, name) =
-                    missing_location_windows_bounded(path, budget).map_err(|err| {
-                        if err.kind() == io::ErrorKind::TimedOut {
-                            probe_timed_out()
-                        } else {
-                            protected()
-                        }
-                    })?;
+                    missing_location_windows_bounded(path, ProbeLane::RemoteCandidate, budget)
+                        .map_err(|err| {
+                            if err.kind() == io::ErrorKind::TimedOut {
+                                probe_timed_out()
+                            } else {
+                                protected()
+                            }
+                        })?;
                 (name, Some((base, error)))
             }
             Err(error) => return Err(error),
@@ -1882,10 +1887,11 @@ fn missing_location_windows_checked(
 #[cfg(windows)]
 fn missing_location_windows_bounded(
     path: &Path,
+    remote_lane: ProbeLane,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(PathBuf, PathBuf)> {
     budget.check()?;
-    let lane = classify_no_follow_lane(path);
+    let lane = classify_no_follow_lane_with_remote(path, remote_lane);
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
@@ -2758,14 +2764,17 @@ fn check_against_with_ops_impl(
                         .ok_or_else(protected)?;
                     if existing.is_some() {
                         if needs_cross_authority_handle_check(real, &missing_root) {
-                            let missing_base =
-                                match missing_location_windows_bounded(&missing_root, budget) {
-                                    Ok((base, _)) => base,
-                                    Err(err) if is_timed_out(&err) => {
-                                        return Err(probe_timed_out());
-                                    }
-                                    Err(_) => missing_root.clone(),
-                                };
+                            let missing_base = match missing_location_windows_bounded(
+                                &missing_root,
+                                remote_lane,
+                                budget,
+                            ) {
+                                Ok((base, _)) => base,
+                                Err(err) if is_timed_out(&err) => {
+                                    return Err(probe_timed_out());
+                                }
+                                Err(_) => missing_root.clone(),
+                            };
                             if windows_matches_protected_handle_bounded(
                                 real,
                                 existing,
@@ -3472,9 +3481,9 @@ impl PreparedAttachment {
         let lane = classify_no_follow_lane(&self.path);
         let file = Arc::clone(&self.file);
         let bytes = budget.run_cancellable_in(lane, move |cancelled, deadline| {
-            probe_step_check(cancelled, deadline)?;
+            let chk = || probe_step_check(cancelled, deadline);
             let mut buf = vec![0; cap];
-            crate::win_fs::read_exact_at(file.as_ref(), &mut buf, 0)?;
+            crate::win_fs::read_exact_at_checked(file.as_ref(), &mut buf, 0, &chk)?;
             Ok(buf)
         })?;
         budget.check()?;
@@ -7549,7 +7558,17 @@ mod tests {
         loc_verify.deadline = expired;
         assert_timeout(loc_verify.verify_existing().unwrap_err());
 
-        let mut admitted = SourceLocation::resolve(&note)?.admit_attachment(&fleet, sid)?;
+        let resolved = SourceLocation::resolve(&note)?;
+        let resolution_deadline = resolved.deadline;
+        let mut admitted = resolved.admit_attachment(&fleet, sid)?;
+        assert_eq!(admitted.deadline, resolution_deadline);
+
+        let resolved_ref = SourceLocation::resolve(&note)?;
+        let ref_deadline = resolved_ref.deadline;
+        let admitted_ref = resolved_ref
+            .admit_reference(&fleet, None)?
+            .expect("existing reference");
+        assert_eq!(admitted_ref.deadline, ref_deadline);
         let opened = fs::File::open(&note)?;
 
         // Confirm counters observe real drive classification and handle duplication before expiry.
@@ -7603,6 +7622,145 @@ mod tests {
         );
         assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
         assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
+
+        // Expiring after drive classification skips handle duplication in bounded_file_identity.
+        let now_base = Instant::now();
+        let clock_calls = std::sync::atomic::AtomicUsize::new(0);
+        let clock_after_classify = || {
+            if clock_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                now_base
+            } else {
+                now_base + Duration::from_secs(5)
+            }
+        };
+        let expiring_budget = ProbeBudget {
+            now: &clock_after_classify,
+            deadline: now_base + Duration::from_secs(1),
+        };
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
+        assert_timeout(bounded_file_identity(&opened, &note, &expiring_budget).unwrap_err());
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 1);
+        assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
+
+        // Prefix read stops before seek_read when the step check reports TimedOut.
+        let id_checks = std::sync::atomic::AtomicUsize::new(0);
+        let _ = crate::win_fs::file_identity_checked(&opened, &|| {
+            id_checks.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(())
+        })?;
+        let reopen_checks = std::sync::atomic::AtomicUsize::new(0);
+        let _ = crate::win_fs::reopen_read_handle_checked(&opened, &|| {
+            reopen_checks.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(())
+        })?;
+        let pre_read_checks = id_checks.load(std::sync::atomic::Ordering::Acquire)
+            + reopen_checks.load(std::sync::atomic::Ordering::Acquire);
+
+        let total_checks = std::sync::atomic::AtomicUsize::new(0);
+        let mut full_buf = [0u8; 2];
+        crate::win_fs::read_exact_at_checked(&opened, &mut full_buf, 0, &|| {
+            total_checks.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(())
+        })?;
+        assert_eq!(&full_buf, b"ok");
+        assert!(total_checks.load(std::sync::atomic::Ordering::Acquire) > pre_read_checks);
+
+        let seen_before_read = std::sync::atomic::AtomicUsize::new(0);
+        let mut cancelled_buf = [0u8; 2];
+        let read_err =
+            crate::win_fs::read_exact_at_checked(&opened, &mut cancelled_buf, 0, &|| {
+                if seen_before_read.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    == pre_read_checks
+                {
+                    Err(probe_timed_out())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_timeout(read_err);
+        assert_eq!(&cancelled_buf, &[0u8; 2]);
+
+        // Absent remote protected-root missing-location check uses caller protected-root lane.
+        let non_local_drive = (b'D'..=b'Z')
+            .rev()
+            .find(|&d| crate::win_fs::ensure_local_drive_letter(d).is_err())
+            .expect("Windows host has at least one unused drive letter");
+        {
+            let _lane_lock = GLOBAL_LANE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let missing_cand = work.join("missing.txt");
+            let missing_loc = SourceLocation::resolve(&missing_cand)?;
+            let missing_base = missing_loc.missing.as_ref().map(|(b, _)| b.as_path());
+            assert!(missing_base.is_some());
+            let absent_remote_root = PathBuf::from(format!(
+                "{}:\\absent_store\\secret",
+                char::from(non_local_drive)
+            ));
+            let remote_root_ops = PolicyOps {
+                env_var: &|_| None,
+                canonicalize: &|p| {
+                    if p == absent_remote_root {
+                        Err(io::Error::from(io::ErrorKind::NotFound))
+                    } else {
+                        windows_canonicalize_probe(p)
+                    }
+                },
+                plainly_absent: &|p| {
+                    if p == absent_remote_root {
+                        Ok(Some(p.to_path_buf()))
+                    } else {
+                        windows_plainly_absent_probe(p)
+                    }
+                },
+                probe_timeout: Duration::from_millis(150),
+                ..PolicyOps::system()
+            };
+            std::thread::scope(|scope| {
+                let mut started_rxs = Vec::with_capacity(MAX_WINDOWS_PROBE_WORKERS);
+                let mut release_txs = Vec::with_capacity(MAX_WINDOWS_PROBE_WORKERS);
+                let mut holders = Vec::with_capacity(MAX_WINDOWS_PROBE_WORKERS);
+                for _ in 0..MAX_WINDOWS_PROBE_WORKERS {
+                    let (st_tx, st_rx) = std::sync::mpsc::channel::<()>();
+                    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+                    started_rxs.push(st_rx);
+                    release_txs.push(rel_tx);
+                    holders.push(scope.spawn(move || {
+                        run_cancellable_probe_until(
+                            ProbeLane::RemoteCandidate,
+                            Instant::now() + Duration::from_secs(5),
+                            move |_, _| {
+                                let _ = st_tx.send(());
+                                let _ = rel_rx.recv();
+                                Ok(())
+                            },
+                        )
+                    }));
+                }
+                for rx in started_rxs {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("remote candidate worker must start");
+                }
+                let check_res = check_against_with_ops(
+                    missing_loc.original,
+                    &missing_loc.real,
+                    missing_base,
+                    missing_loc.handle.as_ref(),
+                    [absent_remote_root.clone()].into_iter(),
+                    &remote_root_ops,
+                );
+                for tx in release_txs {
+                    let _ = tx.send(());
+                }
+                for h in holders {
+                    h.join().unwrap().unwrap();
+                }
+                let err = check_res.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+            });
+        }
         Ok(())
     }
 

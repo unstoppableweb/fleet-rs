@@ -1735,10 +1735,6 @@ pub fn pin_within_dir_handle(target: &File, root: &File) -> io::Result<Option<Co
 
 /// Reopens `file` as an independent read-only handle (`FILE_GENERIC_READ`, `SHARE_ALL`) and
 /// checks its 128-bit `StableFileId` matches the source handle.
-pub(crate) fn reopen_read_handle(file: &File) -> io::Result<File> {
-    reopen_read_handle_checked(file, NOOP)
-}
-
 pub(crate) fn reopen_read_handle_checked(file: &File, chk: Step<'_>) -> io::Result<File> {
     let expected = file_identity_checked(file, chk)?.stable_id()?;
     chk()?;
@@ -1761,13 +1757,23 @@ pub(crate) fn reopen_read_handle_checked(file: &File, chk: Step<'_>) -> io::Resu
 ///
 /// # Errors
 /// Returns `PermissionDenied` on identity mismatch, `UnexpectedEof` on short read, or OS error.
-pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    let _ = file_identity(file)?.stable_id()?;
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    read_exact_at_checked(file, buf, offset, NOOP)
+}
+
+pub(crate) fn read_exact_at_checked(
+    file: &File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+    chk: Step<'_>,
+) -> io::Result<()> {
+    let _ = file_identity_checked(file, chk)?.stable_id()?;
     if buf.is_empty() {
         return Ok(());
     }
-    let reopened = reopen_read_handle(file)?;
+    let reopened = reopen_read_handle_checked(file, chk)?;
     while !buf.is_empty() {
+        chk()?;
         let n = reopened.seek_read(buf, offset)?;
         if n == 0 {
             return Err(err_k(ErrorKind::UnexpectedEof, "short read"));
