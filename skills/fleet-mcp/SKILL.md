@@ -562,9 +562,13 @@ Destructive (confirm with the user first):
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
   and branch). The reset discards uncommitted and ignored files, except `target/` and the
-  project's kept paths. A named checkout can also be clean and idle without being recycled;
-  `force` stops its sessions and permits discarding uncommitted work. Without `worktree` it takes the most recently recycled one.
-  Requires the `worktree.reuse` daemon feature.
+  project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
+  before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. A named checkout can also be clean and idle without being
+  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
+  feature.
 
 Parameter lists, defaults and limits: [references/tools.md](references/tools.md).
 

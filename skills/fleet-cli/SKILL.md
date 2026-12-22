@@ -1057,9 +1057,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   changes. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
-- Before the reset, every process whose working directory or executable is inside the checkout
-  is stopped (TERM, then KILL): a shell `cd`'d there, a dev server, a stale `fleetd` from
-  `target/`. Leave the directory before recycling.
+- On Unix, every process whose working directory or executable is inside the checkout is stopped
+  (TERM, then KILL) before the reset: a shell `cd`'d there, a dev server, or an older `fleetd`
+  from `target/`. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. Leave the directory before recycling.
 - The reset discards tracked changes and deletes untracked and ignored files, except `target/`
   and the project's `reuse.keep` paths (which must not be tracked by git, in any letter case).
   It also clears per-worktree git config and a sparse checkout. Commit or push what you need
@@ -1782,6 +1784,12 @@ fleet session interrupt <ses> --tree   # interrupt the whole subtree
 fleet session stop <ses> --tree        # stop the whole subtree
 ```
 
+`fleet session tree <ses> --json` (also `fleet session delegates <ses> --tree --json`)
+returns an array of direct delegates with nested `children` arrays. Each top-level
+row carries the same tree-wide `count` (delegates shown at all depths, excluding
+the root), `limit` (2000), and `truncated` (true only if the limit omitted a
+delegate). An empty tree is still `[]`: zero delegates, not truncated.
+
 The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 No interrupt or close is sent to the actor that failed admission.
@@ -2289,9 +2297,12 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
   heavy load. Do not run them as part of ordinary agent work. When a benchmark stops
   its daemon, it does not signal the processes that daemon left behind: it prints how
   many of the groups in the daemon's child registry still run (`not signalled`).
-  The fake harness's `proc=1` child is `cat`, which exits when its daemon's stdin
-  pipe closes. `fleet bench` runs on Unix only and returns an unsupported-platform
-  error on other platforms.
+  The fake harness's `proc=1` child is `cat` on Unix (`findstr.exe` on Windows),
+  which exits when its daemon's stdin pipe closes. On Windows, `fleet bench`
+  reports process handles rather than Unix file descriptors, stops its daemon
+  over the `Shutdown` RPC, and runs `fleet bench procs` once under the
+  `windows job` backend regardless of `--reaper`. `fleet bench` runs on Unix
+  and Windows and returns an unsupported-platform error on other platforms.
 
 ## Practising safely (no tokens, no network)
 
