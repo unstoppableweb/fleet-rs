@@ -26,6 +26,7 @@
 {"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n"}}}}}
 {"dir":"out","msg":{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":20,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":120}},"id":10}}
 {"dir":"in","msg":{"id":11,"method":"session/prompt"}}
+{"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}}
 {"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 116h17m6s.\n"}}}}}
 {"dir":"out","msg":{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":11}}
 {"dir":"in","msg":{"id":12,"method":"session/prompt"}}
@@ -57,3 +58,12 @@
 {"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual q"}}}}}
 {"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"uota reached. Please upgrade your subscription to increase your limits. Resets in 192h0m0s.\n"}}}}}
 {"dir":"out","msg":{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":20}}
+{"dir":"in","msg":{"id":21,"method":"session/prompt"}}
+{"dir":"in","msg":{"method":"session/cancel"}}
+{"dir":"in","msg":{"id":22,"method":"session/prompt"}}
+{"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 116h17m6s.\n"}}}}}
+{"dir":"out","msg":{"jsonrpc":"2.0","result":{"stopReason":"cancelled"},"id":21}}
+{"dir":"out","msg":{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":22}}
+{"dir":"in","msg":{"id":23,"method":"session/prompt"}}
+{"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 116h17m6s.\n"}}}}}
+{"dir":"out","msg":{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":23}}

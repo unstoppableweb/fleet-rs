@@ -348,13 +348,22 @@ pub(crate) fn outcome(outcome: &TurnOutcome) -> String {
     outcome.describe()
 }
 
-/// One word for a session's last turn, for a table: `-` before any turn ended.
-pub(crate) fn last_turn_word(last: Option<&LastTurn>) -> &'static str {
+/// Last turn label, including the resume estimate for inferred quota stops.
+pub(crate) fn last_turn_word(last: Option<&LastTurn>) -> &str {
     match last.map(|l| &l.outcome) {
         None => "-",
         Some(TurnOutcome::Completed) => "completed",
         Some(TurnOutcome::Interrupted) => "interrupted",
         Some(TurnOutcome::LimitReached { .. }) => "limit",
+        Some(TurnOutcome::Failed { message, .. })
+            if message == TurnOutcome::ASSISTANT_TEXT_LIMIT
+                || message
+                    .strip_prefix(TurnOutcome::ASSISTANT_TEXT_LIMIT)
+                    .and_then(|suffix| suffix.strip_prefix("; estimated resume: "))
+                    .is_some_and(|time| time.parse::<jiff::Timestamp>().is_ok()) =>
+        {
+            message
+        }
         Some(TurnOutcome::Failed { .. }) => "failed",
     }
 }

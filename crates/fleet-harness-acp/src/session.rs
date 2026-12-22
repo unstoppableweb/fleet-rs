@@ -987,13 +987,14 @@ impl TurnState {
     fn begin(&mut self, compacting: bool) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.activate(TurnId::new(), sequence, compacting);
+        self.activate(TurnId::new(), sequence, compacting, false);
         sequence
     }
 
-    fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool) {
+    fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool, overlapping: bool) {
         self.active = Some(ActiveTurn {
             id,
+            overlapping,
             steered: false,
             first_sequence: sequence,
             compacting,
@@ -1010,6 +1011,7 @@ impl TurnState {
 
 struct ActiveTurn {
     id: TurnId,
+    overlapping: bool,
     steered: bool,
     first_sequence: u64,
     compacting: bool,
@@ -1171,6 +1173,11 @@ impl CheckedPrompt {
             {
                 return Err(HarnessError::AuthorityChanged);
             }
+            let overlapping = shared.agent.limit_stops
+                && shared
+                    .guard
+                    .as_ref()
+                    .is_none_or(|guard| guard.sole_prompt(session, key.route, key.turn).is_none());
             shared.sink.enqueue_turn(pending.turn, || {
                 pending.refused.with_generation(|generation| {
                     claims.commit_prompt(id, session, key.route, None, || {
@@ -1182,7 +1189,7 @@ impl CheckedPrompt {
                         }
                         enqueue()?;
                         let accepted = pending.compact_deadline.as_ref().map(|_| Instant::now());
-                        turns.activate(pending.turn, key.turn, pending.compacting);
+                        turns.activate(pending.turn, key.turn, pending.compacting, overlapping);
                         *generation = Some(key.turn);
                         if let Cmd::StartTurn { attribution, .. } = &start {
                             options.applied_turn_model =
@@ -8526,9 +8533,9 @@ impl Actor {
         let limit = self.prompt_limit(&result, &active, last_sequence);
         let (outcome, usage) = match result {
             Ok(response) => (
-                if let Some(limit) = &limit {
+                if limit.is_some() {
                     TurnOutcome::Failed {
-                        message: crate::limits::describe(limit).to_owned(),
+                        message: TurnOutcome::ASSISTANT_TEXT_LIMIT.to_owned(),
                         retryable: false,
                     }
                 } else if active.cancelled
@@ -8630,6 +8637,7 @@ impl Actor {
             Ok(reply)
                 if self.shared.agent.antigravity_preset.is_some()
                     && !self.shared.conn.key.routed
+                    && !active.overlapping
                     && !active.steered
                     && active.first_sequence == last_sequence
                     && reply.stop_reason == acp::StopReason::EndTurn

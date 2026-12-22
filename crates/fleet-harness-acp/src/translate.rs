@@ -430,12 +430,13 @@ impl Normalizer {
 
     /// Normalizes one update.
     pub(crate) fn update(&mut self, update: SessionUpdate, out: &mut Output) {
-        self.other_output |= !matches!(
-            &update,
+        self.other_output |= match &update {
             SessionUpdate::AgentMessageChunk(_)
-                | SessionUpdate::UserMessageChunk(_)
-                | SessionUpdate::AvailableCommandsUpdate(_)
-        );
+            | SessionUpdate::UserMessageChunk(_)
+            | SessionUpdate::AvailableCommandsUpdate(_) => false,
+            SessionUpdate::UsageUpdate(usage) => usage.used != 0 || usage.cost.is_some(),
+            _ => true,
+        };
         match update {
             SessionUpdate::UserMessageChunk(chunk) => self.chunk(TextKind::User, chunk, out),
             SessionUpdate::AgentMessageChunk(chunk) => self.chunk(TextKind::Assistant, chunk, out),

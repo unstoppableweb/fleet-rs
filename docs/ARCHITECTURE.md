@@ -1973,13 +1973,18 @@ the harness gives one:
   agent's own structured error: a `session/prompt` error (its message and
   `error.data`; string data as its decoded text, other data as JSON).
   Native `agy` sometimes sends no error. For a single unsteered prompt with
-  `end_turn`, no usage and no other output, the adapter accepts exactly
+  no earlier prompt outstanding at dispatch, `end_turn`, no prompt usage
+  and no other output, the adapter accepts exactly
   `\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in HhMmSs.\n`
   as an account limit. The line feeds are literal; the fields are unpadded
   decimal integers with positive hours, minutes and seconds each below 60,
   and a total of at most eight days. A model could copy the warning, so even
-  a zero usage report, prior work or surrounding prose rules it out. Generic
-  `⚠ <error>` text never triggers a retry. Routed sessions use gateway evidence.
+  a zero prompt usage report, prior work or surrounding prose rules it out.
+  A context snapshot with zero used tokens and no cost does not count as
+  prompt usage or output. The failed turn names assistant text as the source.
+  When automatic retry is enabled the daemon adds its estimated due time
+  before publishing the outcome. Generic `⚠ <error>` text never triggers a
+  retry. Routed sessions use gateway evidence.
   `fleet_harness_acp::limits::classify_error` reads the structured error.
   The structured outer status of `error.data` decides first (a top-level
   `code` or `status`, else that of an `error` object; also when `data` is a

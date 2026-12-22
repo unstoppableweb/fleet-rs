@@ -8793,7 +8793,9 @@ async fn agy_limit_stops_require_a_structured_error_or_a_standalone_quota_notice
     // The recorded limit turns carry no model request: the limit mechanics
     // run without the model guard (which confirms the model per prompt).
     agent.require_model = false;
-    let (driver, _sup) = driver(vec![agent]);
+    let (driver, _sup) = driver_with(vec![agent], |config| {
+        config.cancel_grace(Duration::from_millis(50))
+    });
     let (session, mut stream) = open_spec(&driver, agy_spec(PermissionMode::Ask))
         .await
         .expect("open");
@@ -8849,7 +8851,10 @@ async fn agy_limit_stops_require_a_structured_error_or_a_standalone_quota_notice
                 continue;
             }
         };
-        assert!(matches!(outcome(&events), TurnOutcome::Failed { .. }));
+        assert_eq!(
+            outcome(&events).describe(),
+            "failed: Usage-limit stop detected from assistant text"
+        );
         let (window, kind, reset) = limit_of(&events).expect("quota notice");
         assert_eq!(window, "usage");
         assert_eq!(kind, Some(UsageLimitKind::Account));
@@ -8862,6 +8867,13 @@ async fn agy_limit_stops_require_a_structured_error_or_a_standalone_quota_notice
             1
         );
     }
+    phase04_leave_prompts_unanswered(&session, &mut stream, 1).await;
+    let overlapping = run_turn(&session, &mut stream, "hi").await;
+    assert_eq!(*outcome(&overlapping), TurnOutcome::Completed);
+    assert_eq!(limit_of(&overlapping), None);
+    let isolated = run_turn(&session, &mut stream, "hi").await;
+    assert!(matches!(outcome(&isolated), TurnOutcome::Failed { .. }));
+    assert!(limit_of(&isolated).is_some());
     agy_log(&log);
     driver.shutdown().await;
 }

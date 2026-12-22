@@ -2423,20 +2423,20 @@ async fn a_usage_limit_schedules_one_resume_that_a_person_s_send_cancels() {
     let id = session(&kernel, cwd.path()).await;
     let resets = T0.0 / 1000 + 3600;
 
-    failing_turn(&kernel, id, &format!("!limit 100 {resets}\n!fail limit")).await;
+    let marker = "Usage-limit stop detected from assistant text";
+    failing_turn(&kernel, id, &format!("!limit 100 {resets}\n!fail {marker}")).await;
     let first = wait_for("a usage-limit resume", || async {
         usage_resumes(&kernel, id).await.into_iter().next()
     })
     .await;
     assert_eq!(first.state, ScheduledState::Pending);
-    let stopped_at = kernel
-        .sessions
-        .get(id)
-        .await
-        .unwrap()
-        .interrupted
-        .unwrap()
-        .at;
+    let row = kernel.sessions.get(id).await.unwrap();
+    let stopped_at = row.interrupted.unwrap().at;
+    let due = jiff::Timestamp::from_millisecond(first.due_at.as_millis()).unwrap();
+    assert_eq!(
+        row.last_turn.unwrap().outcome.describe(),
+        format!("failed: {marker}; estimated resume: {due}")
+    );
     assert!(matches!(
         &first.created_by,
         ScheduledBy::UsageLimit {

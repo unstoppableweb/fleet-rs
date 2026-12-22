@@ -3680,7 +3680,7 @@ impl ScheduledSendService {
 }
 
 /// When a usage-limit retry is sent, with a stable session stagger.
-fn usage_resume_due(
+pub(crate) fn usage_resume_due(
     now: Timestamp,
     session: SessionId,
     resets_at: Option<i64>,
