@@ -440,8 +440,8 @@ impl ImportService {
         let staging = wrapper::source_dir(&canonical_home, kind.as_str());
         let ledger_home = canonical_home.clone();
         let source = kind.as_str();
-        let ledgers = tokio::task::spawn_blocking(move || {
-            wrapper::read_ledgers_in_home(&ledger_home, source)
+        let ledger_index = tokio::task::spawn_blocking(move || {
+            wrapper::read_ledger_index_in_home(&ledger_home, source)
         })
         .await
         .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
@@ -452,7 +452,9 @@ impl ImportService {
             mcp_servers,
             staging,
             configured_staging,
-            ledgers,
+            ledgers: ledger_index.items,
+            rejected_ledgers: ledger_index.rejected,
+            staging_ledger_error: ledger_index.staging_error,
             home: canonical_home,
             seeding: Self::seeding_supported(),
         })
@@ -707,6 +709,191 @@ mod tests {
 
         let _ =
             std::fs::remove_dir(&canopy_staging).or_else(|_| std::fs::remove_file(&canopy_staging));
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[tokio::test]
+    async fn oversized_legacy_wrapper_ledger_conflicts_instead_of_offering_fresh_import() {
+        use fleet_core::plugins::PluginSource;
+        use serde_json::json;
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let canopy = base.path().join("canopy");
+        let servers = canopy.join("mcp-servers");
+        std::fs::create_dir_all(&servers).unwrap();
+        std::fs::write(
+            servers.join("index.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "servers": [{"id": "search-tool"}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            servers.join("server-search-tool.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "server": {
+                    "definition": {
+                        "id": "search-tool",
+                        "name": "Search",
+                        "description": "Search fixture",
+                        "type": "command",
+                        "command": "npx",
+                        "args": ["-y", "search-mcp"]
+                    },
+                    "configs": [{
+                        "id": "default",
+                        "name": "default",
+                        "enabled": true,
+                        "envVars": {},
+                        "extraArgs": [],
+                        "extraHeaders": {}
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (kernel, lock) = open_test_kernel(&home).await;
+        let plugin = "canopy-mcp-search";
+        let source_item = "mcp:search-tool/default";
+        let migration_id = ImportItemId::new("mcp_migration:canopy-mcp-search");
+        let server_id = ImportItemId::new(source_item);
+        let wrapper = home.join("imports/canopy").join(plugin);
+        let tree = wrapper.join("plugin");
+        std::fs::create_dir_all(tree.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            tree.join(".claude-plugin/plugin.json"),
+            serde_json::to_vec(&json!({"name": plugin, "description": "legacy wrapper"})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tree.join(".mcp.json"),
+            serde_json::to_vec(&json!({
+                "mcpServers": {
+                    "search": {
+                        "command": "npx",
+                        "args": ["-y", "search-mcp"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ledger_path = wrapper.join("import.json");
+        let cap = usize::try_from(fleet_import::canopy::MAX_WRAPPER_LEDGER_BYTES).unwrap();
+        let mut exact = serde_json::to_vec(&json!({
+            "version": 1,
+            "source": "canopy",
+            "items": [source_item],
+        }))
+        .unwrap();
+        exact.resize(cap, b' ');
+        std::fs::write(&ledger_path, &exact).unwrap();
+
+        kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path {
+                path: tree,
+                root: None,
+            })
+            .await
+            .unwrap();
+
+        // At the exact 1 MiB cap, migration discovery and import planning agree.
+        let at_cap = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy)
+            .await
+            .unwrap();
+        assert_eq!(at_cap.item(&migration_id).unwrap().state, ImportState::New);
+        assert_eq!(
+            at_cap.item(&server_id).unwrap().state,
+            ImportState::Conflict
+        );
+
+        // One byte over the 1 MiB cap (still well below 16 MiB), migration discovery
+        // and import planning both reject the ledger and surface a conflict with
+        // repair guidance instead of permitting a fresh import.
+        let mut oversized = exact;
+        oversized.push(b' ');
+        std::fs::write(&ledger_path, &oversized).unwrap();
+
+        let over_cap = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy)
+            .await
+            .unwrap();
+        assert!(
+            over_cap.item(&migration_id).is_none(),
+            "oversized ledger must not produce a migration item"
+        );
+        let search = over_cap.item(&server_id).unwrap();
+        assert_eq!(search.state, ImportState::Conflict);
+        let reason = search.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains(plugin), "{reason}");
+        assert!(reason.contains("size limit"), "{reason}");
+        assert!(reason.contains("import.json"), "{reason}");
+        assert!(reason.contains("1 MiB"), "{reason}");
+        assert!(reason.contains("rescan"), "{reason}");
+
+        let report = kernel
+            .imports
+            .apply(
+                &RequestCtx::internal(),
+                ImportSourceKind::Canopy,
+                &canopy,
+                vec![server_id.clone()],
+                ImportOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].outcome, ImportOutcome::Skipped);
+        assert!(
+            report.results[0]
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("import.json")
+        );
+        assert_eq!(
+            kernel.deps.mcp_servers.list().await.unwrap(),
+            Vec::<fleet_core::mcp_servers::McpServerEntry>::new()
+        );
+        assert!(kernel.deps.plugins.get(plugin).await.is_ok());
+
+        // Repairing the ledger restores migration discovery.
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "source": "canopy",
+                "items": [source_item],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let repaired = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy)
+            .await
+            .unwrap();
+        assert_eq!(
+            repaired.item(&migration_id).unwrap().state,
+            ImportState::New
+        );
+        assert_eq!(
+            repaired.item(&server_id).unwrap().state,
+            ImportState::Conflict
+        );
+
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
     }

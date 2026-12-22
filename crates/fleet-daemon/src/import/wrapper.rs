@@ -20,12 +20,12 @@
 //! without trusting names: an item is *already imported* when a ledger lists it
 //! and the catalog still has the plugin.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use fleet_plugins::{FileMap, ReadDirOptions, read_dir};
+use fleet_plugins::{FileMap, FileMapLimits, ReadDirOptions, read_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -34,7 +34,7 @@ const IMPORTS: &str = "imports";
 /// File name of the ledger beside a wrapper plugin's tree.
 const LEDGER: &str = "import.json";
 /// Upper byte limit for reading and writing a staging ledger (`1 MiB`).
-const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
+const MAX_LEDGER_BYTES: u64 = fleet_import::canopy::MAX_WRAPPER_LEDGER_BYTES;
 /// Directory name of the plugin tree inside its wrapper directory.
 const TREE: &str = "plugin";
 /// Prefix of scratch directories, removed on the next staging.
@@ -130,7 +130,10 @@ fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in Dir::read_from(dir).map_err(io::Error::from)? {
         let entry = entry.map_err(io::Error::from)?;
-        if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+        if !matches!(
+            entry.file_type(),
+            FileType::Directory | FileType::Symlink | FileType::Unknown
+        ) {
             continue;
         }
         if let Ok(name) = entry.file_name().to_str()
@@ -193,8 +196,11 @@ fn open_child_file_no_follow(dir: &fs::File, name: &str) -> io::Result<fs::File>
 #[cfg(windows)]
 fn list_child_dir_names(dir: &fs::File) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    fleet_core::win_fs::visit_dir_entries(dir, |name, _attrs| {
-        if let Some(text) = name.to_str()
+    fleet_core::win_fs::visit_dir_entries(dir, |name, attrs| {
+        let is_dir_or_reparse = (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (attrs & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if is_dir_or_reparse
+            && let Some(text) = name.to_str()
             && text != "."
             && text != ".."
         {
@@ -327,22 +333,173 @@ fn validate_existing_wrapper_no_follow(
     Ok(wrapper_exists)
 }
 
+/// Ownership and rejected-ledger state read from `<home>/imports/<source>`.
+#[derive(Debug, Default)]
+pub(super) struct LedgerIndex {
+    /// `item id -> wrapper plugin` from every valid, bounded staging ledger.
+    pub(super) items: HashMap<String, String>,
+    /// Wrapper directories whose staging ledger (`import.json`) was rejected
+    /// (`wrapper plugin -> reason`).
+    pub(super) rejected: BTreeMap<String, String>,
+    /// Set when the staging hierarchy could not be opened safely (excluding
+    /// `NotFound`).
+    pub(super) staging_error: Option<String>,
+}
+
 #[cfg(any(unix, windows))]
-fn read_ledgers_in_open_dir(source_dir: &fs::File) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Ok(plugins) = list_child_dir_names(source_dir) else {
-        return out;
+fn read_ledger_index_in_open_dir(source_dir: &fs::File, source: &str) -> LedgerIndex {
+    let mut out = LedgerIndex::default();
+    let plugins = match list_child_dir_names(source_dir) {
+        Ok(plugins) => plugins,
+        Err(e) => {
+            out.staging_error = Some(e.to_string());
+            return out;
+        }
     };
     for plugin in plugins {
-        let Ok(wrapper) = open_child_dir_no_follow(source_dir, &plugin) else {
+        if plugin.starts_with(SCRATCH) {
+            continue;
+        }
+        let wrapper = match open_child_dir_no_follow(source_dir, &plugin) {
+            Ok(wrapper) => wrapper,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                out.rejected.insert(plugin, e.to_string());
+                continue;
+            }
+        };
+        let bytes = match read_ledger_in_open_dir(&wrapper) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                out.rejected.insert(plugin, e.to_string());
+                continue;
+            }
+        };
+        match serde_json::from_slice::<Ledger>(&bytes) {
+            Ok(ledger) if ledger.version == 1 && ledger.source == source => {
+                for item in ledger.items {
+                    out.items.insert(item, plugin.clone());
+                }
+            }
+            Ok(_) => {
+                out.rejected.insert(
+                    plugin,
+                    "unsupported staging ledger version or source".to_owned(),
+                );
+            }
+            Err(e) => {
+                out.rejected
+                    .insert(plugin, format!("invalid staging ledger: {e}"));
+            }
+        }
+    }
+    out
+}
+
+/// Ownership and rejected-ledger state for every ledger under
+/// `<home>/imports/<source>`.
+#[must_use]
+pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerIndex {
+    #[cfg(any(unix, windows))]
+    {
+        let home_dir = match open_dir_no_follow(home) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
+            Err(e) => {
+                return LedgerIndex {
+                    staging_error: Some(e.to_string()),
+                    ..LedgerIndex::default()
+                };
+            }
+        };
+        let imports_dir = match open_child_dir_no_follow(&home_dir, IMPORTS) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
+            Err(e) => {
+                return LedgerIndex {
+                    staging_error: Some(e.to_string()),
+                    ..LedgerIndex::default()
+                };
+            }
+        };
+        let source_dir = match open_child_dir_no_follow(&imports_dir, source) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
+            Err(e) => {
+                return LedgerIndex {
+                    staging_error: Some(e.to_string()),
+                    ..LedgerIndex::default()
+                };
+            }
+        };
+        read_ledger_index_in_open_dir(&source_dir, source)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        read_ledger_index(&source_dir(home, source), source)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_ledger_index(source_dir: &Path, source: &str) -> LedgerIndex {
+    let mut out = LedgerIndex::default();
+    let meta = match fs::symlink_metadata(source_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return out,
+        Err(e) => {
+            out.staging_error = Some(e.to_string());
+            return out;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        out.staging_error = Some("staging path component is not a directory".to_owned());
+        return out;
+    }
+    let entries = match fs::read_dir(source_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.staging_error = Some(e.to_string());
+            return out;
+        }
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Some(plugin) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let Ok(bytes) = read_ledger_in_open_dir(&wrapper) else {
+        if plugin.starts_with(SCRATCH) {
             continue;
+        }
+        let bytes = match read_ledger_bytes(&entry.path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                out.rejected.insert(plugin, e.to_string());
+                continue;
+            }
         };
-        if let Ok(ledger) = serde_json::from_slice::<Ledger>(&bytes) {
-            for item in ledger.items {
-                out.insert(item, plugin.clone());
+        match serde_json::from_slice::<Ledger>(&bytes) {
+            Ok(ledger) if ledger.version == 1 && ledger.source == source => {
+                for item in ledger.items {
+                    out.items.insert(item, plugin.clone());
+                }
+            }
+            Ok(_) => {
+                out.rejected.insert(
+                    plugin,
+                    "unsupported staging ledger version or source".to_owned(),
+                );
+            }
+            Err(e) => {
+                out.rejected
+                    .insert(plugin, format!("invalid staging ledger: {e}"));
             }
         }
     }
@@ -351,63 +508,29 @@ fn read_ledgers_in_open_dir(source_dir: &fs::File) -> HashMap<String, String> {
 
 /// `item id -> wrapper plugin` for every ledger under `<home>/imports/<source>`.
 #[must_use]
+#[cfg(test)]
 pub(super) fn read_ledgers_in_home(home: &Path, source: &str) -> HashMap<String, String> {
-    #[cfg(any(unix, windows))]
-    {
-        let Ok(home_dir) = open_dir_no_follow(home) else {
-            return HashMap::new();
-        };
-        let Ok(imports_dir) = open_child_dir_no_follow(&home_dir, IMPORTS) else {
-            return HashMap::new();
-        };
-        let Ok(source_dir) = open_child_dir_no_follow(&imports_dir, source) else {
-            return HashMap::new();
-        };
-        read_ledgers_in_open_dir(&source_dir)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        read_ledgers(&source_dir(home, source))
-    }
+    read_ledger_index_in_home(home, source).items
 }
 
 /// `item id -> wrapper plugin` for every ledger under `source_dir`.
 #[must_use]
-#[cfg(any(test, not(any(unix, windows))))]
+#[cfg(test)]
 pub(super) fn read_ledgers(source_dir: &Path) -> HashMap<String, String> {
+    let source = source_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("canopy");
     #[cfg(any(unix, windows))]
     {
         let Ok(dir) = open_dir_no_follow(source_dir) else {
             return HashMap::new();
         };
-        read_ledgers_in_open_dir(&dir)
+        read_ledger_index_in_open_dir(&dir, source).items
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let mut out = HashMap::new();
-        let Ok(meta) = fs::symlink_metadata(source_dir) else {
-            return out;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return out;
-        }
-        let Ok(entries) = fs::read_dir(source_dir) else {
-            return out;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let Some(plugin) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(bytes) = read_ledger_bytes(&entry.path()) else {
-                continue;
-            };
-            if let Ok(ledger) = serde_json::from_slice::<Ledger>(&bytes) {
-                for item in ledger.items {
-                    out.insert(item, plugin.clone());
-                }
-            }
-        }
-        out
+        read_ledger_index(source_dir, source).items
     }
 }
 
@@ -444,6 +567,43 @@ pub(super) struct Staged {
     pub(super) results: Vec<Result<(), String>>,
 }
 
+/// Aggregate byte and file budget shared across all skills in one staging batch.
+#[derive(Debug, Clone, Copy)]
+struct SkillBudget {
+    max_file_bytes: u64,
+    remaining_bytes: u64,
+    remaining_files: usize,
+}
+
+impl SkillBudget {
+    fn new(limits: FileMapLimits) -> Self {
+        Self {
+            max_file_bytes: limits.max_file_bytes,
+            remaining_bytes: limits.max_total_bytes,
+            remaining_files: limits.max_files,
+        }
+    }
+
+    fn options(self) -> ReadDirOptions {
+        ReadDirOptions {
+            limits: FileMapLimits {
+                max_file_bytes: self.max_file_bytes,
+                max_total_bytes: self.remaining_bytes,
+                max_files: self.remaining_files,
+            },
+            ..ReadDirOptions::default()
+        }
+    }
+
+    fn consume(&mut self, files: &FileMap) {
+        let bytes = files.values().fold(0_u64, |acc, content| {
+            acc.saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX))
+        });
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(bytes);
+        self.remaining_files = self.remaining_files.saturating_sub(files.len());
+    }
+}
+
 /// Puts `skills` into the wrapper plugin `plugin` under `<home>/imports/<source>`,
 /// creating it if need be and keeping the skills that are already there. A skill
 /// that cannot be read (a symbolic link, a file over the size cap) fails alone.
@@ -455,6 +615,26 @@ pub(super) fn stage_skills(
     description: &str,
     skills: &[SkillInput],
     seed: Option<FileMap>,
+) -> Result<Staged, String> {
+    stage_skills_with_limits(
+        home,
+        source,
+        plugin,
+        description,
+        skills,
+        seed,
+        FileMapLimits::default(),
+    )
+}
+
+fn stage_skills_with_limits(
+    home: &Path,
+    source: &str,
+    plugin: &str,
+    description: &str,
+    skills: &[SkillInput],
+    seed: Option<FileMap>,
+    limits: FileMapLimits,
 ) -> Result<Staged, String> {
     #[cfg(any(unix, windows))]
     let mut ledger = {
@@ -473,29 +653,65 @@ pub(super) fn stage_skills(
             empty_ledger()
         }
     };
-    let prepared: Vec<Result<FileMap, String>> = skills.iter().map(read_skill).collect();
-    let mut projected = ledger.clone();
-    for (skill, read) in skills.iter().zip(&prepared) {
-        if read.is_ok() {
-            projected.items.insert(skill.item.clone());
-        }
+
+    // Fast path: when adding every requested item stays within the ledger cap,
+    // any subset of readable skills also fits, so we skip the preflight read
+    // pass and stream each skill straight to staging one at a time.
+    let mut all_projected = ledger.clone();
+    for skill in skills {
+        all_projected.items.insert(skill.item.clone());
     }
-    serialize_ledger(&projected).map_err(io_text("writing the ledger"))?;
+    let preflight = if serialize_ledger(&all_projected).is_ok() {
+        None
+    } else {
+        serialize_ledger(&ledger).map_err(io_text("writing the ledger"))?;
+        let mut projected = ledger.clone();
+        let mut budget = SkillBudget::new(limits);
+        let mut checked = Vec::with_capacity(skills.len());
+        for skill in skills {
+            match read_skill(skill, &budget.options()) {
+                Ok(files) => {
+                    budget.consume(&files);
+                    drop(files);
+                    if projected.items.insert(skill.item.clone()) {
+                        serialize_ledger(&projected).map_err(io_text("writing the ledger"))?;
+                    }
+                    checked.push(Ok(()));
+                }
+                Err(message) => checked.push(Err(message)),
+            }
+        }
+        serialize_ledger(&projected).map_err(io_text("writing the ledger"))?;
+        Some(checked)
+    };
+
     let wrapper = source_dir(home, source).join(plugin);
     let tree = wrapper.join(TREE);
     fs::create_dir_all(&wrapper).map_err(io_text("creating the wrapper directory"))?;
     sweep_scratch(&wrapper);
-    if !tree.is_dir()
-        && let Some(files) = seed
+    if let Some(files) = seed
+        && !tree.is_dir()
     {
         write_tree(&wrapper, &tree, &files).map_err(io_text("restoring the plugin"))?;
     }
     write_manifest(&tree, plugin, description).map_err(io_text("writing the manifest"))?;
+
+    let mut budget = SkillBudget::new(limits);
     let mut results = Vec::with_capacity(skills.len());
-    for (skill, read) in skills.iter().zip(prepared) {
-        let outcome = match read {
-            Ok(files) => write_skill(&wrapper, &tree, &skill.skill, &files),
-            Err(message) => Err(message),
+    for (idx, skill) in skills.iter().enumerate() {
+        let outcome = match preflight.as_ref().and_then(|list| list.get(idx)) {
+            Some(Err(message)) => Err(message.clone()),
+            _ => match read_skill(skill, &budget.options()) {
+                Ok(files) => {
+                    let written = write_skill(&wrapper, &tree, &skill.skill, &files);
+                    if written.is_ok() {
+                        budget.consume(&files);
+                    }
+                    drop(files);
+                    written
+                }
+                Err(message) => Err(message),
+            },
         };
         if outcome.is_ok() {
             ledger.items.insert(skill.item.clone());
@@ -527,14 +743,13 @@ fn write_manifest(tree: &Path, plugin: &str, description: &str) -> io::Result<()
 }
 
 /// Reads and validates one skill directory without modifying staging files.
-fn read_skill(skill: &SkillInput) -> Result<FileMap, String> {
+fn read_skill(skill: &SkillInput, options: &ReadDirOptions) -> Result<FileMap, String> {
     // The folder itself must not be a link either (links inside it are
     // refused by the reader), or the copy would follow it out of the source.
     if fs::symlink_metadata(&skill.dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("the skill folder is a symbolic link".to_owned());
     }
-    let files = read_dir(&skill.dir, &ReadDirOptions::default())
-        .map_err(|e| format!("reading the skill: {e}"))?;
+    let files = read_dir(&skill.dir, options).map_err(|e| format!("reading the skill: {e}"))?;
     if !files.keys().any(|p| p.as_str() == "SKILL.md") {
         return Err("the folder has no SKILL.md".to_owned());
     }
@@ -673,8 +888,6 @@ fn write_ledger(wrapper: &Path, ledger: &Ledger) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     /// Skill directory names under a staged tree.
@@ -1492,5 +1705,177 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("validating the staging path"), "{err}");
         assert_eq!(snapshot_tree(&outside_d), before_d);
+    }
+
+    #[test]
+    fn stage_skills_enforces_aggregate_budget_and_streams_near_cap_preflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = source_dir(tmp.path(), "canopy");
+
+        let body_600 = "a".repeat(600);
+        let body_200 = "b".repeat(200);
+        let first = skill_dir(tmp.path(), "first", &[("SKILL.md", &body_600)]);
+        let second = skill_dir(tmp.path(), "second", &[("SKILL.md", &body_600)]);
+        let third = skill_dir(tmp.path(), "third", &[("SKILL.md", &body_200)]);
+
+        let byte_limits = FileMapLimits {
+            max_file_bytes: 1024,
+            max_total_bytes: 1024,
+            max_files: 16,
+        };
+        let staged = stage_skills_with_limits(
+            tmp.path(),
+            "canopy",
+            "byte-wrap",
+            "d",
+            &[
+                input(first.clone(), "first"),
+                input(second.clone(), "second"),
+                input(third.clone(), "third"),
+            ],
+            None,
+            byte_limits,
+        )
+        .unwrap();
+        assert!(staged.results[0].is_ok());
+        assert!(staged.results[1].is_err());
+        assert!(staged.results[2].is_ok());
+        let ledger = read_ledger(&sources.join("byte-wrap")).unwrap();
+        assert!(ledger.items.contains("skill:custom:app/first"));
+        assert!(!ledger.items.contains("skill:custom:app/second"));
+        assert!(ledger.items.contains("skill:custom:app/third"));
+
+        // Aggregate file count budget also bounds multi-skill batches.
+        let two_files_a = skill_dir(tmp.path(), "fa", &[("SKILL.md", "a"), ("ref.md", "1")]);
+        let two_files_b = skill_dir(tmp.path(), "fb", &[("SKILL.md", "b"), ("ref.md", "2")]);
+        let one_file_c = skill_dir(tmp.path(), "fc", &[("SKILL.md", "c")]);
+        let file_limits = FileMapLimits {
+            max_file_bytes: 1024,
+            max_total_bytes: 1024,
+            max_files: 3,
+        };
+        let staged_files = stage_skills_with_limits(
+            tmp.path(),
+            "canopy",
+            "file-wrap",
+            "d",
+            &[
+                input(two_files_a, "fa"),
+                input(two_files_b, "fb"),
+                input(one_file_c, "fc"),
+            ],
+            None,
+            file_limits,
+        )
+        .unwrap();
+        assert!(staged_files.results[0].is_ok());
+        assert!(staged_files.results[1].is_err());
+        assert!(staged_files.results[2].is_ok());
+
+        // Near-cap preflight excludes an over-budget sibling with a long id so the
+        // within-budget sibling still stages cleanly.
+        let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+        let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "k")]);
+        stage_skills(
+            tmp.path(),
+            "canopy",
+            "near-cap",
+            "initial",
+            &[input(kept, "kept")],
+            None,
+        )
+        .unwrap();
+        let near_wrapper = sources.join("near-cap");
+        let near_cap = ledger_with_serialized_len(&["skill:custom:app/kept"], cap - 64);
+        write_ledger(&near_wrapper, &near_cap).unwrap();
+        let over_budget_long = SkillInput {
+            item: format!("skill:custom:app/{}", "z".repeat(120)),
+            skill: "second".to_owned(),
+            dir: second,
+        };
+        let near_staged = stage_skills_with_limits(
+            tmp.path(),
+            "canopy",
+            "near-cap",
+            "updated",
+            &[input(first, "first"), over_budget_long.clone()],
+            None,
+            byte_limits,
+        )
+        .unwrap();
+        assert!(near_staged.results[0].is_ok());
+        assert!(near_staged.results[1].is_err());
+        let near_ledger = read_ledger(&near_wrapper).unwrap();
+        assert!(near_ledger.items.contains("skill:custom:app/first"));
+        assert!(!near_ledger.items.contains(&over_budget_long.item));
+
+        // When a within-budget readable skill would push the ledger over the cap,
+        // streaming preflight rejects before touching staging files.
+        let exact = ledger_with_serialized_len(&["skill:custom:app/kept"], cap);
+        write_ledger(&near_wrapper, &exact).unwrap();
+        fs::write(near_wrapper.join(format!("{SCRATCH}keep")), b"untouched").unwrap();
+        let before = snapshot_tree(&near_wrapper);
+        let err = stage_skills_with_limits(
+            tmp.path(),
+            "canopy",
+            "near-cap",
+            "overflow",
+            &[input(third, "third")],
+            None,
+            byte_limits,
+        )
+        .unwrap_err();
+        assert!(err.contains("writing the ledger"), "{err}");
+        assert!(err.contains("size limit"), "{err}");
+        assert_eq!(snapshot_tree(&near_wrapper), before);
+    }
+
+    #[test]
+    fn read_ledger_index_records_rejected_ledgers_and_ignores_missing_or_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = source_dir(tmp.path(), "canopy");
+        let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
+
+        let exact = sources.join("canopy-mcp-exact");
+        fs::create_dir_all(&exact).unwrap();
+        fs::write(exact.join(LEDGER), padded_ledger("mcp:exact/default", cap)).unwrap();
+
+        let over = sources.join("canopy-mcp-over");
+        fs::create_dir_all(&over).unwrap();
+        fs::write(
+            over.join(LEDGER),
+            padded_ledger("mcp:over/default", cap + 1),
+        )
+        .unwrap();
+
+        let malformed = sources.join("canopy-mcp-malformed");
+        fs::create_dir_all(&malformed).unwrap();
+        fs::write(malformed.join(LEDGER), b"{not-json").unwrap();
+
+        let wrong_version = sources.join("canopy-mcp-v2");
+        fs::create_dir_all(&wrong_version).unwrap();
+        fs::write(
+            wrong_version.join(LEDGER),
+            r#"{"version":2,"source":"canopy","items":["mcp:v2/default"]}"#,
+        )
+        .unwrap();
+
+        let missing = sources.join("canopy-mcp-missing");
+        fs::create_dir_all(&missing).unwrap();
+
+        let scratch = sources.join(format!("{SCRATCH}leftover"));
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join(LEDGER), b"{not-json").unwrap();
+
+        let index = read_ledger_index_in_home(tmp.path(), "canopy");
+        assert!(index.staging_error.is_none());
+        assert_eq!(index.items.len(), 1);
+        assert_eq!(index.items["mcp:exact/default"], "canopy-mcp-exact");
+        assert!(!index.rejected.contains_key("canopy-mcp-exact"));
+        assert!(!index.rejected.contains_key("canopy-mcp-missing"));
+        assert!(!index.rejected.contains_key(&format!("{SCRATCH}leftover")));
+        assert!(index.rejected["canopy-mcp-over"].contains("size limit"));
+        assert!(index.rejected["canopy-mcp-malformed"].contains("invalid staging ledger"));
+        assert!(index.rejected["canopy-mcp-v2"].contains("unsupported staging ledger"));
     }
 }

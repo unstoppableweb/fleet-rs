@@ -6,7 +6,7 @@
 //! The same judgement produces the plan an interface shows and the work
 //! `apply` does, so the two cannot disagree about a name or a source.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use fleet_core::ProjectId;
@@ -38,6 +38,10 @@ pub(super) struct FleetView {
     pub(super) configured_staging: PathBuf,
     /// `item id -> wrapper plugin` from the staging ledgers.
     pub(super) ledgers: HashMap<String, String>,
+    /// Wrapper plugins whose staging ledger was rejected (`plugin -> reason`).
+    pub(super) rejected_ledgers: BTreeMap<String, String>,
+    /// Set when the staging directory itself could not be opened safely.
+    pub(super) staging_ledger_error: Option<String>,
     /// Fleet's own data directory (never a project's checkout).
     pub(super) home: PathBuf,
     /// Whether `AddProject` can seed a remote project from a local clone.
@@ -49,6 +53,43 @@ impl FleetView {
         matches!(&entry.source, PluginSource::Path { path, .. }
             if path == &self.staging.join(name).join("plugin")
                 || path == &self.configured_staging.join(name).join("plugin"))
+    }
+
+    /// Legacy MCP wrapper plugin whose staging ledger was rejected, preferring
+    /// a direct name/inventory match for `intent` and falling back to any owned
+    /// legacy wrapper whose ownership could not be verified.
+    pub(super) fn rejected_mcp_wrapper(&self, intent: &McpIntent) -> Option<(&str, &str, bool)> {
+        let mut direct: Option<(&str, &str)> = None;
+        let mut fallback: Option<(&str, &str)> = None;
+        for (plugin, entry) in &self.plugins {
+            if !plugin.starts_with("canopy-mcp-") {
+                continue;
+            }
+            let owned = self.is_owned(entry, plugin);
+            let reason = if let Some(reason) = self.rejected_ledgers.get(plugin) {
+                reason.as_str()
+            } else if owned && let Some(reason) = self.staging_ledger_error.as_deref() {
+                reason
+            } else {
+                continue;
+            };
+            let matches_server = entry
+                .inventory
+                .mcp_servers
+                .iter()
+                .any(|server| server.name == intent.name)
+                || plugin.strip_prefix("canopy-mcp-") == Some(intent.name.as_str());
+            if matches_server {
+                if direct.is_none_or(|(best, _)| plugin.as_str() < best) {
+                    direct = Some((plugin.as_str(), reason));
+                }
+            } else if owned && fallback.is_none_or(|(best, _)| plugin.as_str() < best) {
+                fallback = Some((plugin.as_str(), reason));
+            }
+        }
+        direct
+            .map(|(plugin, reason)| (plugin, reason, true))
+            .or_else(|| fallback.map(|(plugin, reason)| (plugin, reason, false)))
     }
 }
 
@@ -531,6 +572,24 @@ fn judge_mcp<'a>(
         return Judged::settled(item, ImportState::Conflict, reason);
     }
 
+    if let Some((plugin, problem, direct_match)) = view.rejected_mcp_wrapper(intent) {
+        let reason = if direct_match {
+            format!(
+                "Legacy wrapper `{plugin}` has a rejected importer ledger ({problem}); \
+                 repair or remove its `import.json` ledger (at most 1 MiB) and rescan before importing `{}`",
+                intent.name
+            )
+        } else {
+            format!(
+                "Cannot verify whether `{}` is already wrapped because legacy wrapper `{plugin}` \
+                 has a rejected importer ledger ({problem}); repair or remove its `import.json` \
+                 ledger (at most 1 MiB) and rescan before importing",
+                intent.name
+            )
+        };
+        return Judged::settled(item, ImportState::Conflict, reason);
+    }
+
     let Some(Some(name)) = name else {
         return Judged::settled(
             item,
@@ -591,11 +650,15 @@ fn judge_mcp_migration<'a>(
         .get(source_item)
         .is_none_or(|ledger_plugin| ledger_plugin != plugin)
     {
-        return Judged::settled(
-            item,
-            ImportState::Conflict,
-            format!("The original MCP item is not recorded in `{plugin}`'s importer ledger"),
-        );
+        let reason = if let Some(problem) = view.rejected_ledgers.get(plugin) {
+            format!(
+                "Legacy wrapper `{plugin}` has a rejected importer ledger ({problem}); \
+                 repair or remove its `import.json` ledger (at most 1 MiB) and rescan before migrating"
+            )
+        } else {
+            format!("The original MCP item is not recorded in `{plugin}`'s importer ledger")
+        };
+        return Judged::settled(item, ImportState::Conflict, reason);
     }
     if let Some(existing) = imported_mcp(view, source_item) {
         return Judged::already(
@@ -686,6 +749,10 @@ fn assign_mcp_names(view: &FleetView, items: &[SourceItem]) -> HashMap<usize, Op
             assigned.insert(*index, None);
             continue;
         }
+        if view.rejected_mcp_wrapper(intent).is_some() {
+            assigned.insert(*index, None);
+            continue;
+        }
         if view.mcp_servers.contains_key(&intent.name) {
             assigned.insert(*index, Some(intent.name.clone()));
             continue;
@@ -750,6 +817,8 @@ mod tests {
                 .iter()
                 .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
                 .collect(),
+            rejected_ledgers: BTreeMap::new(),
+            staging_ledger_error: None,
             home: PathBuf::from("/fleet"),
             seeding: false,
         }
@@ -925,5 +994,97 @@ mod tests {
             "git@github.test:o/r.git"
         );
         assert_eq!(strip_credentials("/local/path"), "/local/path");
+    }
+
+    fn owned_mcp_wrapper(view: &FleetView, plugin: &str, server_name: &str) -> PluginEntry {
+        PluginEntry {
+            builtin: false,
+            name: plugin.into(),
+            version: None,
+            description: None,
+            source: PluginSource::Path {
+                path: view.staging.join(plugin).join("plugin"),
+                root: None,
+            },
+            root: "root".into(),
+            layouts: Vec::new(),
+            agy_layout: false,
+            inventory: fleet_core::plugins::PluginInventory {
+                mcp_servers: vec![fleet_core::plugins::PluginMcpServer {
+                    name: server_name.into(),
+                    transport: "stdio".into(),
+                }],
+                ..fleet_core::plugins::PluginInventory::default()
+            },
+            warnings: Vec::new(),
+            added_at: fleet_core::Timestamp::now(),
+        }
+    }
+
+    #[test]
+    fn rejected_legacy_mcp_wrapper_ledger_produces_conflict_with_repair_guidance() {
+        let items = [
+            mcp_item("mcp:search-tool/default", "search"),
+            mcp_item("mcp:other-tool/default", "other"),
+        ];
+
+        // Direct match and fallback for an owned legacy wrapper whose ledger exceeded 1 MiB.
+        let mut fleet_view = view(&[]);
+        let entry = owned_mcp_wrapper(&fleet_view, "canopy-mcp-search", "search");
+        fleet_view
+            .plugins
+            .insert("canopy-mcp-search".to_owned(), entry);
+        fleet_view.rejected_ledgers.insert(
+            "canopy-mcp-search".to_owned(),
+            "staging ledger exceeds size limit".to_owned(),
+        );
+
+        let judged = judge(&fleet_view, &items, &HashMap::new());
+        assert_eq!(judged[0].state, ImportState::Conflict);
+        assert!(matches!(judged[0].action, Action::None));
+        let reason_direct = judged[0].reason.as_deref().unwrap();
+        assert!(
+            reason_direct.contains("canopy-mcp-search"),
+            "{reason_direct}"
+        );
+        assert!(reason_direct.contains("size limit"), "{reason_direct}");
+        assert!(reason_direct.contains("import.json"), "{reason_direct}");
+        assert!(reason_direct.contains("1 MiB"), "{reason_direct}");
+
+        assert_eq!(judged[1].state, ImportState::Conflict);
+        assert!(matches!(judged[1].action, Action::None));
+        let reason_fallback = judged[1].reason.as_deref().unwrap();
+        assert!(
+            reason_fallback.contains("canopy-mcp-search"),
+            "{reason_fallback}"
+        );
+        assert!(reason_fallback.contains("import.json"), "{reason_fallback}");
+
+        // Staging directory error with an owned legacy wrapper also produces a conflict.
+        let mut staging_err_view = view(&[]);
+        let entry = owned_mcp_wrapper(&staging_err_view, "canopy-mcp-search", "search");
+        staging_err_view
+            .plugins
+            .insert("canopy-mcp-search".to_owned(), entry);
+        staging_err_view.staging_ledger_error = Some("reparse point".to_owned());
+        let judged_staging_err = judge(&staging_err_view, &items[..1], &HashMap::new());
+        assert_eq!(judged_staging_err[0].state, ImportState::Conflict);
+        assert!(
+            judged_staging_err[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("reparse point")
+        );
+
+        // Once the legacy wrapper plugin is no longer in the catalog, a fresh import is allowed.
+        let mut removed_view = view(&[]);
+        removed_view.rejected_ledgers.insert(
+            "canopy-mcp-search".to_owned(),
+            "staging ledger exceeds size limit".to_owned(),
+        );
+        let judged_removed = judge(&removed_view, &items[..1], &HashMap::new());
+        assert_eq!(judged_removed[0].state, ImportState::New);
+        assert!(matches!(judged_removed[0].action, Action::AddMcp { .. }));
     }
 }
