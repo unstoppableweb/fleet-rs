@@ -2636,13 +2636,13 @@ async fn windows_starting_pid_until_rejects_verification_past_deadline() {
     // Verification that completes past the shared deadline returns Timeout, not Ok(Some(pid)).
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
     let release_rx = Arc::new(Mutex::new(release_rx));
     let marker_slow = marker_bytes.clone();
     let holder_slow = holder.clone();
-    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut fut = Box::pin(tokio::time::timeout_at(
         dl,
         paths.starting_pid_until_with(
@@ -2654,7 +2654,7 @@ async fn windows_starting_pid_until_rejects_verification_past_deadline() {
                     let _ = tx.send(());
                 }
                 let rx = release_rx.lock().unwrap();
-                let _ = rx.recv_timeout(Duration::from_secs(1));
+                let _ = rx.recv();
                 if let Some(tx) = done_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
@@ -2662,16 +2662,24 @@ async fn windows_starting_pid_until_rejects_verification_past_deadline() {
             },
         ),
     ));
+    let entered_wait = tokio::time::timeout(Duration::from_secs(5), entered_rx);
     tokio::select! {
         res = &mut fut => panic!("verification finished before deadline advance: {res:?}"),
-        entered = entered_rx => entered.unwrap(),
+        entered = entered_wait => entered.expect("verifier did not enter within watchdog").unwrap(),
     }
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
     let res = fut.await;
     tokio::time::resume();
+    assert!(
+        done_rx.try_recv().is_err(),
+        "worker must stay blocked until release"
+    );
     let _ = release_tx.send(());
-    done_rx.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("worker did not exit after release")
+        .unwrap();
     assert!(
         matches!(
             res,
@@ -2791,12 +2799,12 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
     let churn_calls_in_lock = Arc::clone(&churn_calls);
     let (step2_tx, step2_rx) = tokio::sync::oneshot::channel();
     let (gate_tx, gate_rx) = mpsc::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
     let step2_tx = Arc::new(Mutex::new(Some(step2_tx)));
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
     let gate_rx = Arc::new(Mutex::new(gate_rx));
     let churn_disc = paths.discovery.clone();
-    let churn_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let churn_dl = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut churn_fut = Box::pin(
         tmp_conn.probe_status_until_with_lock(churn_dl, move |_, _| {
             let n = churn_calls_in_lock.fetch_add(1, Ordering::AcqRel);
@@ -2811,7 +2819,7 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
                     let _ = tx.send(());
                 }
                 let rx = gate_rx.lock().unwrap();
-                let _ = rx.recv_timeout(Duration::from_secs(1));
+                let _ = rx.recv();
                 if let Some(tx) = done_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
@@ -2819,16 +2827,24 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
             Ok(LiveLockHolder::Unlocked)
         }),
     );
+    let step2_wait = tokio::time::timeout(Duration::from_secs(5), step2_rx);
     tokio::select! {
         res = &mut churn_fut => panic!("churn finished before deadline advance: {res:?}"),
-        step2 = step2_rx => step2.unwrap(),
+        step2 = step2_wait => step2.expect("worker did not reach second probe").unwrap(),
     }
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
     let churn_res = churn_fut.await;
     tokio::time::resume();
+    assert!(
+        done_rx.try_recv().is_err(),
+        "worker must stay blocked until gate release"
+    );
     let _ = gate_tx.send(());
-    done_rx.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("worker did not exit after gate release")
+        .unwrap();
     assert_eq!(churn_calls.load(Ordering::Acquire), 2);
     assert!(
         matches!(

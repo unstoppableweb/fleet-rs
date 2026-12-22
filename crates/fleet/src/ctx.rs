@@ -130,10 +130,22 @@ impl Ctx {
         options: &ConnectOptions,
         budget: std::time::Duration,
     ) -> Result<Option<Client>> {
+        self.running_client_with_clock_for(&RealClock, options, budget)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn running_client_with_clock_for<C: ProbeClock>(
+        &self,
+        clock: &C,
+        options: &ConnectOptions,
+        budget: std::time::Duration,
+    ) -> Result<Option<Client>> {
         let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
-        self.running_client_with_op(budget, move |dl| {
+        self.running_client_with_clock(clock, budget, move |dl| {
             let conn = conn.clone();
-            async move { conn.connect_until(dl).await }
+            let io_dl = clock.op_deadline(dl);
+            async move { conn.connect_until(io_dl).await }
         })
         .await
     }
@@ -144,29 +156,8 @@ impl Ctx {
         options: &ConnectOptions,
         budget: std::time::Duration,
     ) -> Result<Option<Client>> {
-        let conn = fleet_client::Connector::new(self.paths.clone(), options.clone());
-        let io_limit = std::time::Duration::from_secs(3);
-        let clock = VirtualClock::with_io_timeout(io_limit);
-        self.running_client_with_clock(&clock, budget, move |_| {
-            let conn = conn.clone();
-            async move {
-                conn.connect_until(tokio::time::Instant::now() + io_limit)
-                    .await
-            }
-        })
-        .await
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn running_client_with_op<F>(
-        &self,
-        budget: std::time::Duration,
-        connect_op: impl FnMut(tokio::time::Instant) -> F,
-    ) -> Result<Option<Client>>
-    where
-        F: std::future::Future<Output = fleet_client::Result<Client>>,
-    {
-        self.running_client_with_clock(&RealClock, budget, connect_op)
+        let clock = VirtualClock::with_io_timeout(std::time::Duration::from_secs(3));
+        self.running_client_with_clock_for(&clock, options, budget)
             .await
     }
 
@@ -440,12 +431,13 @@ impl Ctx {
 }
 
 #[cfg(windows)]
-trait ProbeClock {
+pub(crate) trait ProbeClock {
     type Instant: Copy + Ord;
     fn now(&self) -> Self::Instant;
     fn add(at: Self::Instant, dur: std::time::Duration) -> Self::Instant;
     fn checked_sub(at: Self::Instant, dur: std::time::Duration) -> Option<Self::Instant>;
     fn saturating_since(end: Self::Instant, start: Self::Instant) -> std::time::Duration;
+    fn op_deadline(&self, dl: Self::Instant) -> tokio::time::Instant;
     fn sleep_until(&self, at: Self::Instant) -> impl std::future::Future<Output = ()>;
     fn timeout_at<F: std::future::Future>(
         &self,
@@ -455,7 +447,7 @@ trait ProbeClock {
 }
 
 #[cfg(windows)]
-struct RealClock;
+pub(crate) struct RealClock;
 
 #[cfg(windows)]
 impl ProbeClock for RealClock {
@@ -477,6 +469,10 @@ impl ProbeClock for RealClock {
         end.saturating_duration_since(start)
     }
 
+    fn op_deadline(&self, dl: Self::Instant) -> tokio::time::Instant {
+        dl
+    }
+
     fn sleep_until(&self, at: Self::Instant) -> impl std::future::Future<Output = ()> {
         tokio::time::sleep_until(at)
     }
@@ -491,7 +487,7 @@ impl ProbeClock for RealClock {
 }
 
 #[cfg(all(windows, test))]
-struct VirtualClock {
+pub(crate) struct VirtualClock {
     now_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     io_timeout: Option<std::time::Duration>,
 }
@@ -505,7 +501,7 @@ impl VirtualClock {
         }
     }
 
-    fn with_io_timeout(io_timeout: std::time::Duration) -> Self {
+    pub(crate) fn with_io_timeout(io_timeout: std::time::Duration) -> Self {
         Self {
             now_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             io_timeout: Some(io_timeout),
@@ -537,6 +533,10 @@ impl ProbeClock for VirtualClock {
 
     fn saturating_since(end: Self::Instant, start: Self::Instant) -> std::time::Duration {
         end.saturating_sub(start)
+    }
+
+    fn op_deadline(&self, _dl: Self::Instant) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.io_timeout.unwrap_or(std::time::Duration::ZERO)
     }
 
     async fn sleep_until(&self, at: Self::Instant) {

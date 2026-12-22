@@ -151,10 +151,25 @@ struct StopReport {
 
 #[cfg(windows)]
 async fn stop_connect(ctx: &Ctx, timeout: Duration) -> Result<Option<Client>> {
+    stop_connect_with_clock(ctx, &crate::ctx::RealClock, timeout).await
+}
+
+#[cfg(windows)]
+async fn stop_connect_with_clock<C: crate::ctx::ProbeClock>(
+    ctx: &Ctx,
+    clock: &C,
+    timeout: Duration,
+) -> Result<Option<Client>> {
     let res = ctx
-        .running_client_with(&Ctx::connect_options(), timeout)
+        .running_client_with_clock_for(clock, &Ctx::connect_options(), timeout)
         .await;
     stop_connect_result(ctx, res).await
+}
+
+#[cfg(all(test, windows))]
+async fn stop_connect_with_virtual_clock(ctx: &Ctx, timeout: Duration) -> Result<Option<Client>> {
+    let clock = crate::ctx::VirtualClock::with_io_timeout(Duration::from_secs(3));
+    stop_connect_with_clock(ctx, &clock, timeout).await
 }
 
 #[cfg(windows)]
@@ -1110,10 +1125,7 @@ mod tests {
                 .downcast_ref::<ClientError>(),
             Some(ClientError::ServerIdentity(_))
         ));
-        let stop_err =
-            stop_connect_result(&ctx, ctx.running_client_with_virtual_clock(&opts, dt).await)
-                .await
-                .unwrap_err();
+        let stop_err = stop_connect_with_virtual_clock(&ctx, dt).await.unwrap_err();
         let msg = stop_err.to_string();
         assert!(
             msg.contains("still starting") && msg.contains(&cur.to_string()),
@@ -1130,10 +1142,7 @@ mod tests {
             Some(ClientError::ServerIdentity(_))
         ));
         std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let stop_raw =
-            stop_connect_result(&ctx, ctx.running_client_with_virtual_clock(&opts, dt).await)
-                .await
-                .unwrap_err();
+        let stop_raw = stop_connect_with_virtual_clock(&ctx, dt).await.unwrap_err();
         assert!(Ctx::is_outdated_discovery_error(&stop_raw));
         drop(lock);
     }
