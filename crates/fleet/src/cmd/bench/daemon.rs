@@ -96,12 +96,87 @@ fn ensure_windows_shutdown_authorized(status: &DaemonStatus) -> Result<()> {
 const SHUTDOWN_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(windows)]
+const KILL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+fn accept_shutdown_completion(
+    rpc_start: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    completed_at: tokio::time::Instant,
+    shutdown_limit: Duration,
+) -> Result<Duration> {
+    if completed_at > deadline {
+        bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+    }
+    Ok(completed_at.saturating_duration_since(rpc_start))
+}
+
+#[cfg(windows)]
+trait TerminateTarget {
+    fn try_reap(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+    fn request_kill(&mut self) -> std::io::Result<()>;
+    fn wait_after_kill(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>;
+}
+
+#[cfg(windows)]
+impl TerminateTarget for Child {
+    fn try_reap(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait()
+    }
+
+    fn request_kill(&mut self) -> std::io::Result<()> {
+        self.start_kill()
+    }
+
+    async fn wait_after_kill(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.wait().await
+    }
+}
+
+#[cfg(windows)]
+async fn terminate_and_confirm<T: TerminateTarget>(
+    target: &mut T,
+    confirm_limit: Duration,
+) -> Option<String> {
+    if matches!(target.try_reap(), Ok(Some(_))) {
+        return None;
+    }
+    let kill_err = target.request_kill().err();
+    match tokio::time::timeout(confirm_limit, target.wait_after_kill()).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(wait_err)) => Some(match kill_err {
+            Some(ke) => format!("termination failed ({ke}); exit wait failed ({wait_err})"),
+            None => format!("exit wait failed after termination ({wait_err})"),
+        }),
+        Err(_) => Some(match kill_err {
+            Some(ke) => format!(
+                "termination failed ({ke}); child exit not confirmed within {confirm_limit:?}"
+            ),
+            None => format!("child exit not confirmed within {confirm_limit:?} after termination"),
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn with_unconfirmed_exit(err: anyhow::Error, unconfirmed: Option<String>) -> anyhow::Error {
+    match unconfirmed {
+        Some(detail) => {
+            note(&format!("fleet bench: {detail}"));
+            anyhow::anyhow!("{err} ({detail})")
+        }
+        None => err,
+    }
+}
+
+#[cfg(windows)]
 trait ShutdownTarget {
     fn wait_exit(
         &mut self,
     ) -> impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>;
 
-    fn reap_or_kill(&mut self) -> impl std::future::Future<Output = ()>;
+    fn reap_or_kill(&mut self) -> impl std::future::Future<Output = Option<String>>;
 }
 
 #[cfg(windows)]
@@ -110,10 +185,8 @@ impl ShutdownTarget for Child {
         self.wait().await
     }
 
-    async fn reap_or_kill(&mut self) {
-        if !matches!(self.try_wait(), Ok(Some(_))) {
-            let _ = self.kill().await;
-        }
+    async fn reap_or_kill(&mut self) -> Option<String> {
+        terminate_and_confirm(self, KILL_CONFIRM_TIMEOUT).await
     }
 }
 
@@ -137,44 +210,67 @@ where
     let client = match tokio::time::timeout(connect_limit, connect()).await {
         Ok(Ok(client)) => client,
         Ok(Err(err)) => {
-            target.reap_or_kill().await;
-            return Err(err);
+            let unconfirmed = target.reap_or_kill().await;
+            return Err(with_unconfirmed_exit(err, unconfirmed));
         }
         Err(_) => {
-            target.reap_or_kill().await;
-            bail!("timed out after {connect_limit:?} connecting to fleetd for shutdown");
+            let unconfirmed = target.reap_or_kill().await;
+            return Err(with_unconfirmed_exit(
+                anyhow::anyhow!(
+                    "timed out after {connect_limit:?} connecting to fleetd for shutdown"
+                ),
+                unconfirmed,
+            ));
         }
     };
     if let Err(err) = ensure_expected_pid(connected_pid(&client), expected_pid) {
-        target.reap_or_kill().await;
-        return Err(err);
+        let unconfirmed = target.reap_or_kill().await;
+        return Err(with_unconfirmed_exit(err, unconfirmed));
     }
     let rpc_start = tokio::time::Instant::now();
     let deadline = rpc_start + shutdown_limit;
     match tokio::time::timeout_at(deadline, send_shutdown(client)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            target.reap_or_kill().await;
-            return Err(err);
+            let unconfirmed = target.reap_or_kill().await;
+            return Err(with_unconfirmed_exit(err, unconfirmed));
         }
         Err(_) => {
-            target.reap_or_kill().await;
-            bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+            let unconfirmed = target.reap_or_kill().await;
+            return Err(with_unconfirmed_exit(
+                anyhow::anyhow!(
+                    "fleetd did not exit within {shutdown_limit:?} of shutdown request"
+                ),
+                unconfirmed,
+            ));
         }
     }
     if tokio::time::Instant::now() >= deadline {
-        target.reap_or_kill().await;
-        bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+        let unconfirmed = target.reap_or_kill().await;
+        return Err(with_unconfirmed_exit(
+            anyhow::anyhow!("fleetd did not exit within {shutdown_limit:?} of shutdown request"),
+            unconfirmed,
+        ));
     }
     match tokio::time::timeout_at(deadline, target.wait_exit()).await {
-        Ok(Ok(status)) => Ok((rpc_start.elapsed(), status)),
+        Ok(Ok(status)) => {
+            let completed_at = tokio::time::Instant::now();
+            let took =
+                accept_shutdown_completion(rpc_start, deadline, completed_at, shutdown_limit)?;
+            Ok((took, status))
+        }
         Ok(Err(err)) => {
-            target.reap_or_kill().await;
-            Err(err.into())
+            let unconfirmed = target.reap_or_kill().await;
+            Err(with_unconfirmed_exit(err.into(), unconfirmed))
         }
         Err(_) => {
-            target.reap_or_kill().await;
-            bail!("fleetd did not exit within {shutdown_limit:?} of shutdown request");
+            let unconfirmed = target.reap_or_kill().await;
+            Err(with_unconfirmed_exit(
+                anyhow::anyhow!(
+                    "fleetd did not exit within {shutdown_limit:?} of shutdown request"
+                ),
+                unconfirmed,
+            ))
         }
     }
 }
@@ -257,6 +353,28 @@ pub(super) fn connect_options(name: &str) -> ConnectOptions {
         .request_timeout(Some(Duration::from_secs(120)))
 }
 
+#[cfg(windows)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "standalone fleet bench is not a test fixture"
+)]
+fn create_windows_temp_bench_dir(temp_parent: &Path) -> Result<(TempDir, PathBuf)> {
+    fleet_core::win_ipc_acl::ensure_local_existing_dir(temp_parent).with_context(|| {
+        format!(
+            "verify local benchmark temporary parent {}",
+            temp_parent.display()
+        )
+    })?;
+    let tmp = tempfile::Builder::new()
+        .prefix("flb")
+        .tempdir_in(temp_parent)?;
+    let home = tmp.path().to_owned();
+    fleet_core::win_ipc_acl::ensure_private_empty_dir(&home)
+        .with_context(|| format!("prepare private benchmark directory {}", home.display()))?;
+    Ok((tmp, home))
+}
+
 /// Prepares a new or empty benchmark data root and writes `config.toml`.
 #[allow(
     clippy::disallowed_types,
@@ -294,16 +412,21 @@ fn prepare_bench_home(opts: &DaemonOpts) -> Result<(Option<TempDir>, PathBuf)> {
         }
         (None, dir.clone())
     } else {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "standalone fleet bench is not a test fixture"
-        )]
-        let tmp = tempfile::Builder::new().prefix("flb").tempdir()?;
-        let home = tmp.path().to_owned();
         #[cfg(windows)]
-        fleet_core::win_ipc_acl::ensure_private_empty_dir(&home)
-            .with_context(|| format!("prepare private benchmark directory {}", home.display()))?;
-        (Some(tmp), home)
+        {
+            let (tmp, home) = create_windows_temp_bench_dir(&std::env::temp_dir())?;
+            (Some(tmp), home)
+        }
+        #[cfg(not(windows))]
+        {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "standalone fleet bench is not a test fixture"
+            )]
+            let tmp = tempfile::Builder::new().prefix("flb").tempdir()?;
+            let home = tmp.path().to_owned();
+            (Some(tmp), home)
+        }
     };
     #[cfg(windows)]
     {
@@ -861,7 +984,21 @@ mod tests {
     #[cfg(windows)]
     struct FakeShutdownTarget {
         exit_delay: Duration,
+        sync_delay: Duration,
         reaped: bool,
+        unconfirmed: Option<String>,
+    }
+
+    #[cfg(windows)]
+    impl FakeShutdownTarget {
+        fn new(exit_delay: Duration) -> Self {
+            Self {
+                exit_delay,
+                sync_delay: Duration::ZERO,
+                reaped: false,
+                unconfirmed: None,
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -869,14 +1006,18 @@ mod tests {
         async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
             use std::os::windows::process::ExitStatusExt as _;
 
+            if !self.sync_delay.is_zero() {
+                std::thread::sleep(self.sync_delay);
+            }
             if !self.exit_delay.is_zero() {
                 tokio::time::sleep(self.exit_delay).await;
             }
             Ok(std::process::ExitStatus::from_raw(0))
         }
 
-        async fn reap_or_kill(&mut self) {
+        fn reap_or_kill(&mut self) -> impl std::future::Future<Output = Option<String>> {
             self.reaped = true;
+            std::future::ready(self.unconfirmed.clone())
         }
     }
 
@@ -886,10 +1027,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let shutdown_sent = AtomicBool::new(false);
-        let mut target = FakeShutdownTarget {
-            exit_delay: Duration::ZERO,
-            reaped: false,
-        };
+        let mut target = FakeShutdownTarget::new(Duration::ZERO);
         let mismatch = shutdown_windows_daemon(
             4242,
             Duration::from_secs(1),
@@ -917,10 +1055,7 @@ mod tests {
 
         // Slow connect longer than shutdown_limit still succeeds under its own connect budget,
         // and the reported duration excludes connect setup.
-        let mut slow_connect_target = FakeShutdownTarget {
-            exit_delay: Duration::from_millis(15),
-            reaped: false,
-        };
+        let mut slow_connect_target = FakeShutdownTarget::new(Duration::from_millis(15));
         let (took, status) = shutdown_windows_daemon(
             4242,
             Duration::from_millis(400),
@@ -947,10 +1082,7 @@ mod tests {
         assert!(!slow_connect_target.reaped);
 
         // Post-ack exit wait shares the single absolute deadline with RPC ack.
-        let mut shared_deadline_target = FakeShutdownTarget {
-            exit_delay: Duration::from_millis(100),
-            reaped: false,
-        };
+        let mut shared_deadline_target = FakeShutdownTarget::new(Duration::from_millis(100));
         let err = shutdown_windows_daemon(
             4242,
             Duration::from_millis(400),
@@ -982,7 +1114,107 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn windows_shutdown_rejects_completion_past_deadline_and_uses_single_timestamp() {
+        let start = tokio::time::Instant::now();
+        let limit = Duration::from_millis(100);
+        let deadline = start + limit;
+        let at_35ms = start + Duration::from_millis(35);
+        assert_eq!(
+            accept_shutdown_completion(start, deadline, at_35ms, limit).expect("within deadline"),
+            Duration::from_millis(35)
+        );
+        assert_eq!(
+            accept_shutdown_completion(start, deadline, deadline, limit).expect("at deadline"),
+            limit
+        );
+        let past = deadline + Duration::from_nanos(1);
+        let err = accept_shutdown_completion(start, deadline, past, limit)
+            .expect_err("completion past deadline must be rejected");
+        assert!(err.to_string().contains("did not exit within"), "{err}");
+
+        // A synchronous wait_exit completing past deadline inside its first poll must still fail.
+        let mut overrun_target = FakeShutdownTarget {
+            exit_delay: Duration::ZERO,
+            sync_delay: Duration::from_millis(60),
+            reaped: false,
+            unconfirmed: None,
+        };
+        let err = shutdown_windows_daemon(
+            4242,
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+            &mut overrun_target,
+            || async { Ok(4242u32) },
+            |pid| *pid,
+            |_pid| async { Ok(()) },
+        )
+        .await
+        .expect_err("synchronous completion past deadline must be rejected");
+        assert!(err.to_string().contains("did not exit within"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shutdown_bounds_termination_confirm_wait_and_reports_unconfirmed() {
+        struct StuckTerminateTarget {
+            killed: bool,
+        }
+
+        impl TerminateTarget for StuckTerminateTarget {
+            fn try_reap(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok(None)
+            }
+
+            fn request_kill(&mut self) -> std::io::Result<()> {
+                self.killed = true;
+                Ok(())
+            }
+
+            async fn wait_after_kill(&mut self) -> std::io::Result<std::process::ExitStatus> {
+                std::future::pending().await
+            }
+        }
+
+        let mut stuck = StuckTerminateTarget { killed: false };
+        let unconfirmed = tokio::time::timeout(
+            Duration::from_millis(500),
+            terminate_and_confirm(&mut stuck, Duration::from_millis(40)),
+        )
+        .await
+        .expect("terminate_and_confirm must bound exit wait")
+        .expect("unconfirmed exit must be reported");
+        assert!(stuck.killed, "termination must be requested");
+        assert!(
+            unconfirmed.contains("not confirmed"),
+            "unexpected detail: {unconfirmed}"
+        );
+
+        let mut target = FakeShutdownTarget {
+            exit_delay: Duration::ZERO,
+            sync_delay: Duration::ZERO,
+            reaped: false,
+            unconfirmed: Some(unconfirmed.clone()),
+        };
+        let err = shutdown_windows_daemon(
+            4242,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &mut target,
+            || async { Err::<u32, _>(anyhow::anyhow!("connect refused")) },
+            |p| *p,
+            |_p| async { Ok(()) },
+        )
+        .await
+        .expect_err("shutdown must fail and report unconfirmed exit");
+        assert!(err.to_string().contains("connect refused"), "{err}");
+        assert!(err.to_string().contains("not confirmed"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn windows_shutdown_returns_connect_error_and_reaps_exited_child() {
+        use std::os::windows::io::AsHandle as _;
+
         let sort = fleet_core::win_fs::system_executable("sort.exe").expect("resolve sort.exe");
         let mut child = Command::new(sort)
             .stdin(Stdio::null())
@@ -993,8 +1225,20 @@ mod tests {
             .spawn()
             .expect("spawn short-lived child");
         let pid = child.id().expect("child pid before reap");
-        // Wait briefly so the child exits with status 0 before connect runs, while still unreaped.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Wait on the OS process handle with a deadline while leaving Tokio's Child unreaped.
+        let proc_handle =
+            fleet_core::win_ipc_acl::verify_process_same_user_access(pid, 0x0010_0000)
+                .expect("open child process handle for exit wait");
+        let exited = tokio::task::spawn_blocking(move || {
+            fleet_core::win_ipc_acl::wait_process_handle_exit(
+                proc_handle.as_handle(),
+                Duration::from_secs(5),
+            )
+        })
+        .await
+        .expect("join process handle wait")
+        .expect("wait on child process handle");
+        assert!(exited, "short-lived child handle did not signal exit");
         assert_eq!(child.id(), Some(pid));
 
         let err = shutdown_windows_daemon(
@@ -1014,6 +1258,51 @@ mod tests {
             None,
             "already-exited child must still be reaped on connect failure"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bench_root_and_temp_parent_refuse_non_local_paths() {
+        for unc in [
+            PathBuf::from(r"\\127.0.0.1\nonexistent_fleet_share\bench"),
+            PathBuf::from(r"\\?\UNC\127.0.0.1\nonexistent_fleet_share\bench"),
+        ] {
+            let root_err = prepare_bench_home(&DaemonOpts {
+                dir: Some(unc.clone()),
+                ..DaemonOpts::default()
+            })
+            .expect_err("non-local --dir must be refused");
+            let root_io = root_err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .expect("expected io::Error cause");
+            assert_eq!(
+                root_io.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "case {unc:?}: {root_err}"
+            );
+
+            let temp_err = create_windows_temp_bench_dir(&unc)
+                .expect_err("non-local temp parent must be refused");
+            let temp_io = temp_err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .expect("expected io::Error cause");
+            assert_eq!(
+                temp_io.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "case {unc:?}: {temp_err}"
+            );
+        }
+
+        // Default local temp parent succeeds and produces a private data root.
+        let (tmp, home) =
+            prepare_bench_home(&DaemonOpts::default()).expect("local temp parent succeeds");
+        assert!(tmp.is_some());
+        assert!(home.join("config.toml").is_file());
+        fleet_daemon::config::Paths::new(&home)
+            .create_private_dirs()
+            .expect("fleetd accepts prepared temp bench root");
     }
 
     #[cfg(windows)]

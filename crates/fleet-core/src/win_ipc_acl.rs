@@ -396,6 +396,21 @@ pub fn is_process_handle_alive(proc_handle: BorrowedHandle<'_>) -> bool {
     unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }
 
+/// Waits up to `timeout` for `proc_handle` to signal exit (`Ok(true)` if exited, `Ok(false)` on timeout).
+pub fn wait_process_handle_exit(
+    proc_handle: BorrowedHandle<'_>,
+    timeout: std::time::Duration,
+) -> io::Result<bool> {
+    const WAIT_OBJECT_0: u32 = 0;
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: `proc_handle` is a valid process handle with `SYNCHRONIZE` access.
+    match unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Verifies `pid` runs under the current user's `TokenUser` SID, opening it with `access | 0x1000`.
 pub fn verify_process_same_user_access(pid: u32, access: u32) -> io::Result<OwnedHandle> {
     if pid == 0 {
@@ -1158,11 +1173,52 @@ fn create_private_empty_child_dir(
     Ok(listed)
 }
 
-/// Ensures `dir` is a new or empty non-reparse owner-only directory (`O:{sid}D:P(A;OICI;FA;;;{sid})`).
+fn ensure_local_drive_path(abs: &Path) -> io::Result<()> {
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or NUL path",
+        ));
+    }
+    let is_sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
+    let rest = if raw.len() >= 4
+        && raw[0] == u16::from(b'\\')
+        && raw[1] == u16::from(b'\\')
+        && raw[2] == u16::from(b'?')
+        && raw[3] == u16::from(b'\\')
+    {
+        &raw[4..]
+    } else {
+        &raw[..]
+    };
+    if rest.len() >= 3
+        && let Ok(drive) = u8::try_from(rest[0])
+        && drive.is_ascii_alphabetic()
+        && rest[1] == u16::from(b':')
+        && is_sep(rest[2])
+    {
+        return win_fs::ensure_local_drive_letter(drive);
+    }
+    Err(denied("non-local path"))
+}
+
+/// Verifies `dir` resolves to an existing non-reparse directory on a local disk volume.
+pub fn ensure_local_existing_dir(dir: &Path) -> io::Result<()> {
+    let abs = resolve_walk_path(dir)?;
+    ensure_local_drive_path(&abs)?;
+    let pinned = win_fs::open_dir_walk_pinned_no_follow(&abs)?;
+    win_fs::ensure_handle_on_local_disk(pinned.dir())?;
+    Ok(())
+}
+
+/// Ensures `dir` is a new or empty non-reparse owner-only directory (`O:{sid}D:P(A;OICI;FA;;;{sid})`)
+/// on a local disk volume.
 ///
-/// Walks existing ancestors without following reparse points, creates missing components with
-/// a protected owner-only DACL, and narrows an existing empty user-owned leaf directory that
-/// grants no deny ACEs and no foreign write or permission rights.
+/// Rejects non-local drives and UNC paths before opening handles, walks existing ancestors
+/// without following reparse points, creates missing components with a protected owner-only DACL,
+/// and narrows an existing empty user-owned leaf directory that grants no deny ACEs and no
+/// foreign write or permission rights.
 pub fn ensure_private_empty_dir(dir: &Path) -> io::Result<()> {
     ensure_private_empty_dir_until(dir, std::time::Instant::now() + SHARING_RETRY_BUDGET)
 }
@@ -1170,9 +1226,13 @@ pub fn ensure_private_empty_dir(dir: &Path) -> io::Result<()> {
 /// Like [`ensure_private_empty_dir`], sharing `deadline` across internal sharing retries.
 pub fn ensure_private_empty_dir_until(dir: &Path, deadline: std::time::Instant) -> io::Result<()> {
     let abs = resolve_walk_path(dir)?;
+    ensure_local_drive_path(&abs)?;
     let (mut pinned, tail) = retry_sharing_until(deadline, || {
         win_fs::walk_existing_prefix_pinned_no_follow_no_retry(&abs)
     })?;
+    for ancestor in &pinned {
+        win_fs::ensure_handle_on_local_disk(ancestor)?;
+    }
     let Some((leaf, intermediates)) = tail.split_last() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1181,10 +1241,13 @@ pub fn ensure_private_empty_dir_until(dir: &Path, deadline: std::time::Instant) 
     };
     for comp in intermediates {
         let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-        pinned.push(create_private_child_dir(parent, comp, false, deadline)?);
+        let created = create_private_child_dir(parent, comp, false, deadline)?;
+        win_fs::ensure_handle_on_local_disk(&created)?;
+        pinned.push(created);
     }
     let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
-    let _leaf = create_private_empty_child_dir(parent, leaf, deadline)?;
+    let leaf_h = create_private_empty_child_dir(parent, leaf, deadline)?;
+    win_fs::ensure_handle_on_local_disk(&leaf_h)?;
     drop(pinned);
     Ok(())
 }
@@ -2238,5 +2301,23 @@ mod tests {
             assert_eq!(handle_sddl(&h), before, "case {nm} DACL changed");
             win_fs::delete_handle(&h).unwrap();
         }
+
+        // Non-local UNC paths are refused before opening handles or creating directories.
+        for unc in [
+            Path::new(r"\\127.0.0.1\nonexistent_fleet_share\bench"),
+            Path::new(r"\\?\UNC\127.0.0.1\nonexistent_fleet_share\bench"),
+        ] {
+            assert_eq!(
+                ensure_private_empty_dir(unc).unwrap_err().kind(),
+                K::PermissionDenied,
+                "case {unc:?} should be refused as non-local"
+            );
+            assert_eq!(
+                ensure_local_existing_dir(unc).unwrap_err().kind(),
+                K::PermissionDenied,
+                "case {unc:?} should be refused as non-local temp parent"
+            );
+        }
+        ensure_local_existing_dir(base).unwrap();
     }
 }
