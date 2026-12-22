@@ -5111,13 +5111,27 @@ fn log_text(log: &tempfile::NamedTempFile) -> String {
     std::fs::read_to_string(log.path()).unwrap()
 }
 
-#[cfg(unix)]
+fn ri_test_home() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        let home = dir.path().join("fleet-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&home).unwrap();
+        (dir, home)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = dir.path().to_path_buf();
+        (dir, home)
+    }
+}
+
 #[tokio::test]
 async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
     let log = tempfile::NamedTempFile::new().unwrap();
-    let home = tempfile::tempdir().unwrap();
+    let (_home_guard, home) = ri_test_home();
     let workspace = tempfile::tempdir().unwrap();
-    let agent = AcpAgentConfig::ri(MOCK, home.path())
+    let agent = AcpAgentConfig::ri(MOCK, &home)
         .env("MOCK_LOG", log.path().display().to_string())
         .env("MOCK_RI_ENDPOINT", "1")
         .env("MOCK_MODES", "1")
@@ -5144,12 +5158,11 @@ async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
     ));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn ri_rejects_a_non_chat_endpoint_before_mapping() {
-    let home = tempfile::tempdir().unwrap();
+    let (_home_guard, home) = ri_test_home();
     let workspace = tempfile::tempdir().unwrap();
-    let agent = AcpAgentConfig::ri(MOCK, home.path());
+    let agent = AcpAgentConfig::ri(MOCK, &home);
     let (driver, supervisor) = driver(vec![agent]);
     let mut request = spec("ri");
     request.cwd = workspace.path().to_owned();
@@ -5281,15 +5294,14 @@ fn routed_spec(id: &str) -> SessionSpec {
     request
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn ri_uses_typed_endpoint_env_without_setting_mode() {
     let log = tempfile::NamedTempFile::new().unwrap();
-    let home = tempfile::tempdir().unwrap();
+    let (_home_guard, home) = ri_test_home();
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().join("a workspace");
     std::fs::create_dir(&cwd).unwrap();
-    let agent = AcpAgentConfig::ri(MOCK, home.path())
+    let agent = AcpAgentConfig::ri(MOCK, &home)
         .env("MOCK_LOG", log.path().display().to_string())
         .env("MOCK_RI_ENDPOINT", "1")
         .env("MOCK_MODES", "1")
@@ -5326,10 +5338,15 @@ async fn ri_uses_typed_endpoint_env_without_setting_mode() {
         2
     );
     assert!(!trace.contains("set_mode"));
-    let mut states = std::fs::read_dir(home.path().join("acp/ri")).unwrap();
+    let mut states = std::fs::read_dir(home.join("acp").join("ri")).unwrap();
     let state = states.next().unwrap().unwrap();
     assert!(states.next().is_none());
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let dir = fleet_core::win_fs::open_dir_walk_no_follow(&state.path()).unwrap();
+        fleet_core::win_ipc_acl::verify_private_handle(&dir, true).unwrap();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = state;
     #[cfg(unix)]
     {
