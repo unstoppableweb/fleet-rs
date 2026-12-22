@@ -59,6 +59,22 @@ use crate::setting_sources::SettingSourcesService;
 use crate::watch_source::{FsWatchSource, WatchSource};
 use crate::worktrees::WorktreeService;
 
+#[cfg(any(windows, test))]
+const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(any(windows, test))]
+async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
+where
+    F: Future<Output = fleet_git::Reaper>,
+{
+    tokio::time::timeout(timeout, probe).await.map_err(|_| {
+        ServiceError::new(
+            fleet_protocol::ErrorCode::Timeout,
+            "trash directory identity probe timed out",
+        )
+    })
+}
+
 /// Harness drivers by family. Built by the binary (which knows the concrete
 /// adapters) so the kernel stays adapter-agnostic and testable with the fake
 /// harness.
@@ -1383,6 +1399,25 @@ impl Kernel {
             watch_source,
         };
         let saved_models = crate::model_catalog::load(&deps.store, &drivers).await;
+        #[cfg(windows)]
+        let reaper = match open_shared_reaper_with(
+            fleet_git::Reaper::shared_async(
+                deps.paths.trash.clone(),
+                crate::worktrees::REAPER_CONCURRENCY,
+            ),
+            REAPER_STARTUP_PROBE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(reaper) => reaper,
+            Err(error) => {
+                deps.stop_before_sessions().await;
+                deps.endpoints.shutdown();
+                close_store(&deps.store).await;
+                return Err(error);
+            }
+        };
+        #[cfg(not(windows))]
         let reaper = fleet_git::Reaper::shared_async(
             deps.paths.trash.clone(),
             crate::worktrees::REAPER_CONCURRENCY,
@@ -3368,6 +3403,37 @@ impl Kernel {
             .await
             .map(ResponseBody::Session)
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn reaper_startup_probe_enforces_deadline() {
+    use fleet_protocol::ErrorCode::Timeout;
+    use std::pin::pin;
+
+    let mut pending = pin!(open_shared_reaper_with(
+        std::future::pending(),
+        REAPER_STARTUP_PROBE_TIMEOUT,
+    ));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    tokio::time::advance(REAPER_STARTUP_PROBE_TIMEOUT.saturating_sub(Duration::from_millis(1)))
+        .await;
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let Poll::Ready(Err(err)) = futures::poll!(pending.as_mut()) else {
+        panic!("expected startup probe timeout at deadline");
+    };
+    assert_eq!(err.code, Timeout);
+    assert!(err.message.contains("trash"));
+    assert!(!err.message.contains('\\') && !err.message.contains('/'));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ready = open_shared_reaper_with(
+        fleet_git::Reaper::shared_async(tmp.path().join("trash"), 1),
+        REAPER_STARTUP_PROBE_TIMEOUT,
+    )
+    .await;
+    assert!(ready.is_ok());
 }
 
 #[cfg(test)]
