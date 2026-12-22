@@ -49,6 +49,85 @@ pub(super) struct FleetView {
     pub(super) seeding: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PLUGIN_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pre-indexed legacy MCP wrapper lookups built once per [`FleetView`].
+#[derive(Debug, Default)]
+pub(super) struct McpWrapperIndex {
+    /// Set when a staging error prevents verifying an owned legacy MCP wrapper.
+    staging_blocks_all: bool,
+    /// Server names matched by catalog `canopy-mcp-*` wrappers during a staging error.
+    staging_matched_servers: HashSet<String>,
+    /// Server name -> lexicographically smallest rejected `canopy-mcp-*` plugin matching it.
+    direct_rejected: HashMap<String, String>,
+    /// Lexicographically smallest owned rejected `canopy-mcp-*` plugin for fallback conflicts.
+    fallback_rejected: Option<String>,
+}
+
+impl McpWrapperIndex {
+    pub(super) fn build(view: &FleetView) -> Self {
+        if view.staging_ledger_error.is_none() && view.rejected_ledgers.is_empty() {
+            return Self::default();
+        }
+        let mut index = Self::default();
+        let has_staging_error = view.staging_ledger_error.is_some();
+        for (plugin, entry) in &view.plugins {
+            #[cfg(test)]
+            PLUGIN_SCAN_VISITS.with(|count| count.set(count.get() + 1));
+
+            let Some(suffix) = plugin.strip_prefix("canopy-mcp-") else {
+                continue;
+            };
+            let owned = view.is_owned(entry, plugin);
+            if has_staging_error {
+                if owned {
+                    index.staging_blocks_all = true;
+                }
+                if !suffix.is_empty() {
+                    index.staging_matched_servers.insert(suffix.to_owned());
+                }
+                for server in &entry.inventory.mcp_servers {
+                    index
+                        .staging_matched_servers
+                        .insert(server.name.to_string());
+                }
+            } else if view.rejected_ledgers.contains_key(plugin) {
+                if !suffix.is_empty() {
+                    insert_smallest(&mut index.direct_rejected, suffix, plugin);
+                }
+                for server in &entry.inventory.mcp_servers {
+                    insert_smallest(&mut index.direct_rejected, &server.name, plugin);
+                }
+                if owned
+                    && index
+                        .fallback_rejected
+                        .as_deref()
+                        .is_none_or(|best| plugin.as_str() < best)
+                {
+                    index.fallback_rejected = Some(plugin.clone());
+                }
+            }
+        }
+        index
+    }
+}
+
+fn insert_smallest(map: &mut HashMap<String, String>, key: &str, plugin: &str) {
+    match map.get_mut(key) {
+        Some(best) if plugin < best.as_str() => {
+            best.clear();
+            best.push_str(plugin);
+        }
+        Some(_) => {}
+        None => {
+            map.insert(key.to_owned(), plugin.to_owned());
+        }
+    }
+}
+
 impl FleetView {
     pub(super) fn is_owned(&self, entry: &PluginEntry, name: &str) -> bool {
         matches!(&entry.source, PluginSource::Path { path, .. }
@@ -58,43 +137,28 @@ impl FleetView {
 
     /// Returns a conflict message if a staging-directory error or rejected
     /// legacy MCP wrapper ledger prevents verifying ownership for `intent`.
-    pub(super) fn mcp_ledger_conflict(&self, intent: &McpIntent) -> Option<String> {
+    pub(super) fn mcp_ledger_conflict(
+        &self,
+        index: &McpWrapperIndex,
+        intent: &McpIntent,
+    ) -> Option<String> {
         let action = format!("importing `{}`", intent.name);
         if let Some(error) = &self.staging_ledger_error {
-            let has_owned_legacy = self.plugins.iter().any(|(plugin, entry)| {
-                plugin.starts_with("canopy-mcp-") && self.is_owned(entry, plugin)
-            });
-            return has_owned_legacy.then(|| staging_dir_conflict_reason(error, &action));
+            let blocked =
+                index.staging_blocks_all || index.staging_matched_servers.contains(&intent.name);
+            return blocked.then(|| staging_dir_conflict_reason(error, &action));
         }
-        let mut direct: Option<(&str, &WrapperRejection)> = None;
-        let mut fallback: Option<(&str, &WrapperRejection)> = None;
-        for (plugin, entry) in &self.plugins {
-            if !plugin.starts_with("canopy-mcp-") {
-                continue;
-            }
-            let Some(rejection) = self.rejected_ledgers.get(plugin) else {
-                continue;
-            };
-            let owned = self.is_owned(entry, plugin);
-            let matches_server = entry
-                .inventory
-                .mcp_servers
-                .iter()
-                .any(|server| server.name == intent.name)
-                || plugin.strip_prefix("canopy-mcp-") == Some(intent.name.as_str());
-            if matches_server {
-                if direct.is_none_or(|(best, _)| plugin.as_str() < best) {
-                    direct = Some((plugin.as_str(), rejection));
-                }
-            } else if owned && fallback.is_none_or(|(best, _)| plugin.as_str() < best) {
-                fallback = Some((plugin.as_str(), rejection));
-            }
+        if let Some(plugin) = index.direct_rejected.get(&intent.name)
+            && let Some(rejection) = self.rejected_ledgers.get(plugin)
+        {
+            return Some(wrapper_rejection_reason(plugin, rejection, &action, true));
         }
-        direct
-            .map(|(plugin, rej)| wrapper_rejection_reason(plugin, rej, &action, true))
-            .or_else(|| {
-                fallback.map(|(plugin, rej)| wrapper_rejection_reason(plugin, rej, &action, false))
-            })
+        if let Some(plugin) = index.fallback_rejected.as_deref()
+            && let Some(rejection) = self.rejected_ledgers.get(plugin)
+        {
+            return Some(wrapper_rejection_reason(plugin, rejection, &action, false));
+        }
+        None
     }
 }
 
@@ -305,7 +369,8 @@ pub(super) fn judge<'a>(
     items: &'a [SourceItem],
     probes: &HashMap<usize, Probe>,
 ) -> Vec<Judged<'a>> {
-    let mcp_names = assign_mcp_names(view, items);
+    let mcp_wrappers = McpWrapperIndex::build(view);
+    let mcp_names = assign_mcp_names(view, &mcp_wrappers, items);
     items
         .iter()
         .enumerate()
@@ -318,7 +383,9 @@ pub(super) fn judge<'a>(
                 Intent::Marketplace(m) => judge_marketplace(view, item, &m.url),
                 Intent::Plugin(p) => judge_plugin(view, item, &p.name, &p.origin),
                 Intent::Skill(s) => judge_skill(view, item, s),
-                Intent::McpServer(m) => judge_mcp(view, item, m, mcp_names.get(&index)),
+                Intent::McpServer(m) => {
+                    judge_mcp(view, &mcp_wrappers, item, m, mcp_names.get(&index))
+                }
                 Intent::McpMigration { plugin, server } => {
                     judge_mcp_migration(view, items, item, plugin, server)
                 }
@@ -614,6 +681,7 @@ fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent)
 
 fn judge_mcp<'a>(
     view: &FleetView,
+    mcp_wrappers: &McpWrapperIndex,
     item: &'a SourceItem,
     intent: &McpIntent,
     name: Option<&Option<String>>,
@@ -644,7 +712,7 @@ fn judge_mcp<'a>(
         return Judged::settled(item, ImportState::Conflict, reason);
     }
 
-    if let Some(reason) = view.mcp_ledger_conflict(intent) {
+    if let Some(reason) = view.mcp_ledger_conflict(mcp_wrappers, intent) {
         return Judged::settled(item, ImportState::Conflict, reason);
     }
 
@@ -789,7 +857,11 @@ fn imported_mcp<'a>(view: &'a FleetView, item: &str) -> Option<&'a McpServerEntr
 /// Assign managed-server names in source order. Distinct source items with a
 /// repeated candidate get a stable four-hex suffix; an existing catalog name
 /// remains a conflict so a user's server is never silently renamed around.
-fn assign_mcp_names(view: &FleetView, items: &[SourceItem]) -> HashMap<usize, Option<String>> {
+fn assign_mcp_names(
+    view: &FleetView,
+    mcp_wrappers: &McpWrapperIndex,
+    items: &[SourceItem],
+) -> HashMap<usize, Option<String>> {
     let mut assigned: HashMap<usize, Option<String>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let mcp: Vec<(usize, &McpIntent, &SourceItem)> = items
@@ -811,7 +883,7 @@ fn assign_mcp_names(view: &FleetView, items: &[SourceItem]) -> HashMap<usize, Op
             assigned.insert(*index, None);
             continue;
         }
-        if view.mcp_ledger_conflict(intent).is_some() {
+        if view.mcp_ledger_conflict(mcp_wrappers, intent).is_some() {
             assigned.insert(*index, None);
             continue;
         }
@@ -1000,12 +1072,12 @@ mod tests {
             mcp_item("mcp:a/default", "search"),
             mcp_item("mcp:b/default", "search"),
         ];
-        let fresh = assign_mcp_names(&view(&[]), &items);
+        let fresh = assign_mcp_names(&view(&[]), &McpWrapperIndex::default(), &items);
         let first = fresh[&0].clone().unwrap();
         let second = fresh[&1].clone().unwrap();
         assert_eq!(first, "search");
         assert!(second.starts_with("search-") && second.len() == first.len() + 5);
-        let later = assign_mcp_names(&view(&[]), &items);
+        let later = assign_mcp_names(&view(&[]), &McpWrapperIndex::default(), &items);
         assert_eq!(later[&0].as_deref(), Some(first.as_str()));
         assert_eq!(later[&1].as_deref(), Some(second.as_str()));
     }
@@ -1321,5 +1393,84 @@ mod tests {
             &["source staging directory"],
             &["1 MiB", "import.json"],
         );
+    }
+
+    #[test]
+    fn staging_error_conflicts_matching_legacy_mcp_wrappers_under_link_target() {
+        use super::super::wrapper::StagingLevel;
+
+        let mut link_target_view = reject_view(
+            None,
+            None,
+            Some((StagingLevel::Imports, "symbolic link or reparse point")),
+        );
+        let mut by_inventory = owned_mcp_wrapper(&link_target_view, "canopy-mcp-alias", "search");
+        by_inventory.source = PluginSource::Path {
+            path: PathBuf::from("/link-target/canopy/canopy-mcp-alias/plugin"),
+            root: None,
+        };
+        link_target_view
+            .plugins
+            .insert("canopy-mcp-alias".into(), by_inventory);
+
+        let items = [
+            mcp_item("mcp:search-tool/default", "search"),
+            mcp_item("mcp:alias-tool/default", "alias"),
+            mcp_item("mcp:other-tool/default", "other"),
+        ];
+        let judged = judge(&link_target_view, &items, &HashMap::new());
+        assert_conflict_reason(
+            &judged[0],
+            &[
+                "imports staging directory",
+                "symbolic link or reparse point",
+            ],
+            &["1 MiB", "import.json"],
+        );
+        assert_conflict_reason(
+            &judged[1],
+            &[
+                "imports staging directory",
+                "symbolic link or reparse point",
+            ],
+            &["1 MiB", "import.json"],
+        );
+        assert_eq!(judged[2].state, ImportState::New);
+        assert!(matches!(judged[2].action, Action::AddMcp { .. }));
+    }
+
+    #[test]
+    fn mcp_wrapper_index_traverses_catalog_at_most_once_per_view() {
+        let items: Vec<_> = (0..10)
+            .map(|i| mcp_item(&format!("mcp:srv-{i}/default"), &format!("srv-{i}")))
+            .collect();
+        let mut clean = view(&[]);
+        for i in 0..12 {
+            let name = format!("plugin-{i}");
+            let entry = owned_mcp_wrapper(&clean, &name, &format!("s-{i}"));
+            clean.plugins.insert(name, entry);
+        }
+
+        PLUGIN_SCAN_VISITS.with(|c| c.set(0));
+        let judged_clean = judge(&clean, &items, &HashMap::new());
+        assert_eq!(judged_clean.len(), 10);
+        assert_eq!(PLUGIN_SCAN_VISITS.with(std::cell::Cell::get), 0);
+
+        let mut rejected = clean;
+        let wrapper = owned_mcp_wrapper(&rejected, "canopy-mcp-srv-0", "srv-0");
+        rejected.plugins.insert("canopy-mcp-srv-0".into(), wrapper);
+        rejected.rejected_ledgers.insert(
+            "canopy-mcp-srv-0".into(),
+            WrapperRejection {
+                kind: WrapperRejectKind::RejectedLedger,
+                detail: "exceeds 1 MiB size limit".into(),
+            },
+        );
+        let plugin_count = rejected.plugins.len();
+
+        PLUGIN_SCAN_VISITS.with(|c| c.set(0));
+        let judged_rejected = judge(&rejected, &items, &HashMap::new());
+        assert_eq!(judged_rejected[0].state, ImportState::Conflict);
+        assert_eq!(PLUGIN_SCAN_VISITS.with(std::cell::Cell::get), plugin_count);
     }
 }

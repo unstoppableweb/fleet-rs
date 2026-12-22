@@ -538,6 +538,9 @@ pub(super) struct LedgerIndex {
     /// Set when `<home>`, `<home>/imports`, or `<home>/imports/<source>` could
     /// not be opened safely (excluding `NotFound`).
     pub(super) staging_error: Option<StagingDirError>,
+    /// Verified final path of `<home>/imports/<source>` when opened safely on
+    /// Windows (captures actual NTFS directory casing such as `Imports`).
+    pub(super) staging_path: Option<PathBuf>,
 }
 
 fn insert_parsed_ledger(out: &mut LedgerIndex, plugin: String, bytes: &[u8], source: &str) {
@@ -677,7 +680,16 @@ pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerInde
                 );
             }
         };
-        read_ledger_index_in_open_dir(&source_dir, source)
+        #[cfg(windows)]
+        {
+            let mut out = read_ledger_index_in_open_dir(&source_dir, source);
+            out.staging_path = fleet_core::win_fs::handle_final_path(&source_dir).ok();
+            out
+        }
+        #[cfg(not(windows))]
+        {
+            read_ledger_index_in_open_dir(&source_dir, source)
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1152,7 +1164,7 @@ fn write_ledger(wrapper: &Path, ledger: &Ledger) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Skill directory names under a staged tree.
@@ -1353,31 +1365,31 @@ mod tests {
         bytes
     }
 
+    fn write_wrapper_ledger(sources: &Path, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let dir = sources.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LEDGER), bytes).unwrap();
+        dir
+    }
+
     #[test]
     fn staging_ledger_accepts_up_to_cap_and_rejects_oversized_or_non_regular() {
         let tmp = tempfile::tempdir().unwrap();
         let sources = source_dir(tmp.path(), "canopy");
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
-        let exact_dir = sources.join("exact");
-        fs::create_dir_all(&exact_dir).unwrap();
-        fs::write(
-            exact_dir.join(LEDGER),
+        let exact_dir = write_wrapper_ledger(
+            &sources,
+            "exact",
             padded_ledger("skill:custom:app/exact", cap),
-        )
-        .unwrap();
-
-        let over_dir = sources.join("oversized");
-        fs::create_dir_all(&over_dir).unwrap();
-        fs::write(
-            over_dir.join(LEDGER),
+        );
+        let over_dir = write_wrapper_ledger(
+            &sources,
+            "oversized",
             padded_ledger("skill:custom:app/over", cap + 1),
-        )
-        .unwrap();
-
+        );
         let missing_dir = sources.join("missing");
         fs::create_dir_all(&missing_dir).unwrap();
-
         let dir_ledger = sources.join("dir-ledger");
         fs::create_dir_all(dir_ledger.join(LEDGER)).unwrap();
 
@@ -1451,6 +1463,15 @@ mod tests {
         ledger
     }
 
+    fn stage_canopy(
+        home: &Path,
+        plugin: &str,
+        skills: &[SkillInput],
+        seed: Option<FileMap>,
+    ) -> Result<Staged, String> {
+        stage_skills(home, "canopy", plugin, "desc", skills, seed)
+    }
+
     #[test]
     fn stage_skills_rejects_oversized_or_malformed_ledger_before_writes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1458,15 +1479,7 @@ mod tests {
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
         let existing = skill_dir(tmp.path(), "existing", &[("SKILL.md", "original")]);
-        stage_skills(
-            tmp.path(),
-            "canopy",
-            "wrap",
-            "initial-desc",
-            &[input(existing, "existing")],
-            None,
-        )
-        .unwrap();
+        stage_canopy(tmp.path(), "wrap", &[input(existing, "existing")], None).unwrap();
 
         let wrapper = sources.join("wrap");
         let oversized = padded_ledger("skill:custom:app/existing", cap + 1);
@@ -1476,65 +1489,43 @@ mod tests {
 
         let updated = skill_dir(tmp.path(), "existing-v2", &[("SKILL.md", "updated")]);
         let added = skill_dir(tmp.path(), "added", &[("SKILL.md", "added")]);
-        let err = stage_skills(
+        let err = stage_canopy(
             tmp.path(),
-            "canopy",
             "wrap",
-            "new-desc",
             &[input(updated, "existing"), input(added.clone(), "added")],
             None,
         )
         .unwrap_err();
         assert!(
-            err.contains("reading the ledger"),
-            "unexpected error: {err}"
+            err.contains("reading the ledger") && err.contains("size limit"),
+            "{err}"
         );
-        assert!(err.contains("size limit"), "unexpected error: {err}");
         assert_eq!(snapshot_tree(&wrapper), before);
 
         // A missing tree with a seed and an oversized ledger also fails before writes.
-        let seeded_wrap = sources.join("seeded");
-        fs::create_dir_all(&seeded_wrap).unwrap();
-        fs::write(seeded_wrap.join(LEDGER), &oversized).unwrap();
+        let seeded_wrap = write_wrapper_ledger(&sources, "seeded", &oversized);
         let seeded_before = snapshot_tree(&seeded_wrap);
         let mut seed = FileMap::new();
         seed.insert(
             fleet_plugins::RelPath::new("skills/kept/SKILL.md").unwrap(),
             "kept".into(),
         );
-        let err = stage_skills(
+        let err = stage_canopy(
             tmp.path(),
-            "canopy",
             "seeded",
-            "desc",
             &[input(added.clone(), "added")],
             Some(seed),
         )
         .unwrap_err();
-        assert!(
-            err.contains("reading the ledger"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("reading the ledger"), "{err}");
         assert_eq!(snapshot_tree(&seeded_wrap), seeded_before);
 
         // Malformed JSON in an existing ledger fails before touching disk.
-        let malformed_wrap = sources.join("malformed");
-        fs::create_dir_all(&malformed_wrap).unwrap();
-        fs::write(malformed_wrap.join(LEDGER), b"{not-json").unwrap();
+        let malformed_wrap = write_wrapper_ledger(&sources, "malformed", b"{not-json");
         let malformed_before = snapshot_tree(&malformed_wrap);
-        let err = stage_skills(
-            tmp.path(),
-            "canopy",
-            "malformed",
-            "desc",
-            &[input(added, "added")],
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("reading the ledger"),
-            "unexpected error: {err}"
-        );
+        let err =
+            stage_canopy(tmp.path(), "malformed", &[input(added, "added")], None).unwrap_err();
+        assert!(err.contains("reading the ledger"), "{err}");
         assert_eq!(snapshot_tree(&malformed_wrap), malformed_before);
     }
 
@@ -1545,30 +1536,14 @@ mod tests {
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
         let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "kept")]);
-        stage_skills(
-            tmp.path(),
-            "canopy",
-            "wrap",
-            "initial-desc",
-            &[input(kept.clone(), "kept")],
-            None,
-        )
-        .unwrap();
+        stage_canopy(tmp.path(), "wrap", &[input(kept.clone(), "kept")], None).unwrap();
         let wrapper = sources.join("wrap");
 
         // Writing a ledger right below the cap succeeds, and merging one more skill within cap succeeds.
         let near_cap = ledger_with_serialized_len(&["skill:custom:app/kept"], cap - 64);
         write_ledger(&wrapper, &near_cap).unwrap();
         let merged = skill_dir(tmp.path(), "fit", &[("SKILL.md", "fit")]);
-        let staged = stage_skills(
-            tmp.path(),
-            "canopy",
-            "wrap",
-            "merged-desc",
-            &[input(merged, "fit")],
-            None,
-        )
-        .unwrap();
+        let staged = stage_canopy(tmp.path(), "wrap", &[input(merged, "fit")], None).unwrap();
         assert!(staged.results.iter().all(Result::is_ok));
         let after_merge = read_ledger(&wrapper).unwrap();
         assert!(after_merge.items.contains("skill:custom:app/kept"));
@@ -1579,15 +1554,7 @@ mod tests {
         write_ledger(&wrapper, &exact).unwrap();
         let exact_bytes = fs::read(wrapper.join(LEDGER)).unwrap();
         assert_eq!(exact_bytes.len(), cap);
-        let restaged = stage_skills(
-            tmp.path(),
-            "canopy",
-            "wrap",
-            "exact-desc",
-            &[input(kept, "kept")],
-            None,
-        )
-        .unwrap();
+        let restaged = stage_canopy(tmp.path(), "wrap", &[input(kept, "kept")], None).unwrap();
         assert!(restaged.results[0].is_ok());
         assert_eq!(fs::read(wrapper.join(LEDGER)).unwrap(), exact_bytes);
 
@@ -1604,20 +1571,12 @@ mod tests {
         fs::write(wrapper.join(format!("{SCRATCH}keep")), b"untouched").unwrap();
         let before = snapshot_tree(&wrapper);
         let overflow = skill_dir(tmp.path(), "overflow", &[("SKILL.md", "overflow")]);
-        let err = stage_skills(
-            tmp.path(),
-            "canopy",
-            "wrap",
-            "overflow-desc",
-            &[input(overflow, "overflow")],
-            None,
-        )
-        .unwrap_err();
+        let err =
+            stage_canopy(tmp.path(), "wrap", &[input(overflow, "overflow")], None).unwrap_err();
         assert!(
-            err.contains("writing the ledger"),
-            "unexpected error: {err}"
+            err.contains("writing the ledger") && err.contains("size limit"),
+            "{err}"
         );
-        assert!(err.contains("size limit"), "unexpected error: {err}");
         assert_eq!(snapshot_tree(&wrapper), before);
     }
 
@@ -1628,18 +1587,9 @@ mod tests {
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
         let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "kept")]);
-        stage_skills(
-            tmp.path(),
-            "canopy",
-            "wrap",
-            "initial-desc",
-            &[input(kept, "kept")],
-            None,
-        )
-        .unwrap();
+        stage_canopy(tmp.path(), "wrap", &[input(kept, "kept")], None).unwrap();
         let wrapper = sources.join("wrap");
 
-        // Leave enough room for the readable sibling, but not for the unreadable sibling's long id.
         let near_cap = ledger_with_serialized_len(&["skill:custom:app/kept"], cap - 64);
         write_ledger(&wrapper, &near_cap).unwrap();
 
@@ -1655,11 +1605,9 @@ mod tests {
             dir: skill_dir(tmp.path(), "empty", &[("notes.md", "no skill")]),
         };
 
-        let staged = stage_skills(
+        let staged = stage_canopy(
             tmp.path(),
-            "canopy",
             "wrap",
-            "merged-desc",
             &[
                 unreadable_missing.clone(),
                 input(valid_fit, "fit"),
@@ -1686,12 +1634,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn create_dir_link(link: &Path, target: &Path) {
+    pub(in crate::import) fn create_dir_link(link: &Path, target: &Path) {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     #[cfg(windows)]
-    fn create_dir_link(link: &Path, target: &Path) {
+    pub(in crate::import) fn create_dir_link(link: &Path, target: &Path) {
         let status = std::os::windows::process::CommandExt::creation_flags(
             std::process::Command::new("cmd.exe")
                 .args(["/C", "mklink", "/J"])
@@ -1739,15 +1687,8 @@ mod tests {
             };
             create_dir_link(&link, &outside);
             let before = snapshot_tree(&outside);
-            let err = stage_skills(
-                &home,
-                "canopy",
-                "wrap",
-                "d",
-                &[input(skill.clone(), "demo")],
-                None,
-            )
-            .unwrap_err();
+            let err =
+                stage_canopy(&home, "wrap", &[input(skill.clone(), "demo")], None).unwrap_err();
             assert!(
                 err.contains("validating the staging path"),
                 "{label}: {err}"
@@ -1757,14 +1698,35 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
+    fn assert_staging_err(home: &Path, level: StagingLevel, detail: &str) {
+        assert_eq!(
+            read_ledger_index_in_home(home, "canopy").staging_error,
+            Some(StagingDirError {
+                level,
+                detail: detail.to_owned(),
+            })
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    fn rejection(kind: WrapperRejectKind, detail: &str) -> WrapperRejection {
+        WrapperRejection {
+            kind,
+            detail: detail.to_owned(),
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn staging_ledger_and_index_refuse_links_across_hierarchy() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("outside");
-        let ext_wrap = outside.join("ext-wrap");
-        fs::create_dir_all(&ext_wrap).unwrap();
+        let ext_wrap = write_wrapper_ledger(
+            &outside,
+            "ext-wrap",
+            padded_ledger("skill:custom:app/ext", 128),
+        );
         let ext_ledger = ext_wrap.join(LEDGER);
-        fs::write(&ext_ledger, padded_ledger("skill:custom:app/ext", 128)).unwrap();
 
         // Linked wrapper directory + stray regular file + non-regular ledger directory.
         let home_a = tmp.path().join("home-a");
@@ -1774,26 +1736,18 @@ mod tests {
         let linked_wrap = src_a.join("canopy-mcp-linked");
         create_dir_link(&linked_wrap, &ext_wrap);
         fs::create_dir_all(src_a.join("canopy-mcp-dir-ledger").join(LEDGER)).unwrap();
-        assert!(read_ledger_bytes(&linked_wrap).is_err());
-        assert!(read_ledger(&linked_wrap).is_err());
+        assert!(read_ledger_bytes(&linked_wrap).is_err() && read_ledger(&linked_wrap).is_err());
         assert!(read_ledgers_in_home(&home_a, "canopy").is_empty());
         let idx_a = read_ledger_index_in_home(&home_a, "canopy");
-        assert!(idx_a.staging_error.is_none());
-        assert_eq!(idx_a.items.len(), 0);
+        assert!(idx_a.staging_error.is_none() && idx_a.items.is_empty());
         assert!(!idx_a.rejected.contains_key("stray.txt"));
         assert_eq!(
             idx_a.rejected["canopy-mcp-linked"],
-            WrapperRejection {
-                kind: WrapperRejectKind::RefusedLink,
-                detail: DETAIL_LINK.to_owned(),
-            }
+            rejection(WrapperRejectKind::RefusedLink, DETAIL_LINK)
         );
         assert_eq!(
             idx_a.rejected["canopy-mcp-dir-ledger"],
-            WrapperRejection {
-                kind: WrapperRejectKind::RefusedLink,
-                detail: DETAIL_NOT_REGULAR.to_owned(),
-            }
+            rejection(WrapperRejectKind::RefusedLink, DETAIL_NOT_REGULAR)
         );
 
         // Linked <home>/imports/canopy, linked <home>/imports, and regular file at source dir.
@@ -1801,43 +1755,24 @@ mod tests {
         fs::create_dir_all(home_b.join(IMPORTS)).unwrap();
         create_dir_link(&source_dir(&home_b, "canopy"), &outside);
         assert!(read_ledgers_in_home(&home_b, "canopy").is_empty());
-        assert_eq!(
-            read_ledger_index_in_home(&home_b, "canopy").staging_error,
-            Some(StagingDirError {
-                level: StagingLevel::Source,
-                detail: DETAIL_LINK.to_owned(),
-            })
-        );
+        assert_staging_err(&home_b, StagingLevel::Source, DETAIL_LINK);
 
         let home_c = tmp.path().join("home-c");
         let outside_imports = tmp.path().join("outside-imports");
-        fs::create_dir_all(outside_imports.join("canopy").join("ext-wrap")).unwrap();
-        fs::write(
-            outside_imports.join("canopy").join("ext-wrap").join(LEDGER),
+        write_wrapper_ledger(
+            &outside_imports.join("canopy"),
+            "ext-wrap",
             padded_ledger("skill:custom:app/ext", 128),
-        )
-        .unwrap();
+        );
         fs::create_dir_all(&home_c).unwrap();
         create_dir_link(&home_c.join(IMPORTS), &outside_imports);
         assert!(read_ledgers_in_home(&home_c, "canopy").is_empty());
-        assert_eq!(
-            read_ledger_index_in_home(&home_c, "canopy").staging_error,
-            Some(StagingDirError {
-                level: StagingLevel::Imports,
-                detail: DETAIL_LINK.to_owned(),
-            })
-        );
+        assert_staging_err(&home_c, StagingLevel::Imports, DETAIL_LINK);
 
         let home_file = tmp.path().join("home-source-file");
         fs::create_dir_all(home_file.join(IMPORTS)).unwrap();
         fs::write(source_dir(&home_file, "canopy"), b"not-a-dir").unwrap();
-        assert_eq!(
-            read_ledger_index_in_home(&home_file, "canopy").staging_error,
-            Some(StagingDirError {
-                level: StagingLevel::Source,
-                detail: DETAIL_NOT_DIR.to_owned(),
-            })
-        );
+        assert_staging_err(&home_file, StagingLevel::Source, DETAIL_NOT_DIR);
 
         // Platform-specific link checks at import.json and Unix statat ENOTDIR classification.
         #[cfg(unix)]
@@ -1847,62 +1782,43 @@ mod tests {
             let wrap_f = source_dir(&tmp.path().join("home-f"), "canopy").join("wrap-f");
             fs::create_dir_all(&wrap_f).unwrap();
             std::os::unix::fs::symlink(&ext_ledger, wrap_f.join(LEDGER)).unwrap();
-            assert!(read_ledger_bytes(&wrap_f).is_err());
-            assert!(read_ledger(&wrap_f).is_err());
+            assert!(read_ledger_bytes(&wrap_f).is_err() && read_ledger(&wrap_f).is_err());
             assert!(read_ledgers_in_home(&tmp.path().join("home-f"), "canopy").is_empty());
 
             std::os::unix::fs::symlink(&outside_file, src_a.join("canopy-mcp-file-link")).unwrap();
             let source_fd = open_dir_no_follow(&src_a).unwrap();
-            assert_eq!(
-                classify_unix_not_a_dir(&source_fd, "canopy-mcp-file-link"),
-                UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned())
-            );
-            assert_eq!(
-                classify_unix_not_a_dir(&source_fd, "canopy-mcp-linked"),
-                UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned())
-            );
-            assert_eq!(
-                classify_unix_not_a_dir(&source_fd, "stray.txt"),
-                UnixNonDirKind::RegularFile
-            );
-            assert_eq!(
-                classify_unix_not_a_dir(&source_fd, "absent"),
-                UnixNonDirKind::Absent
-            );
-            assert_eq!(
-                classify_staging_child_error(
-                    &source_fd,
+            let not_dir = io::Error::from(io::ErrorKind::NotADirectory);
+            for (name, want) in [
+                (
                     "canopy-mcp-file-link",
-                    &io::Error::from(io::ErrorKind::NotADirectory),
+                    UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned()),
                 ),
+                (
+                    "canopy-mcp-linked",
+                    UnixNonDirKind::RefusedLink(DETAIL_LINK.to_owned()),
+                ),
+                ("stray.txt", UnixNonDirKind::RegularFile),
+                ("absent", UnixNonDirKind::Absent),
+            ] {
+                assert_eq!(classify_unix_not_a_dir(&source_fd, name), want);
+            }
+            assert_eq!(
+                classify_staging_child_error(&source_fd, "canopy-mcp-file-link", &not_dir),
                 DETAIL_LINK
             );
             assert_eq!(
-                classify_staging_child_error(
-                    &source_fd,
-                    "stray.txt",
-                    &io::Error::from(io::ErrorKind::NotADirectory),
-                ),
+                classify_staging_child_error(&source_fd, "stray.txt", &not_dir),
                 DETAIL_NOT_DIR
             );
             assert_eq!(
                 read_ledger_index_in_home(&home_a, "canopy").rejected["canopy-mcp-file-link"],
-                WrapperRejection {
-                    kind: WrapperRejectKind::RefusedLink,
-                    detail: DETAIL_LINK.to_owned(),
-                }
+                rejection(WrapperRejectKind::RefusedLink, DETAIL_LINK)
             );
 
             let home_sl = tmp.path().join("home-source-file-link");
             fs::create_dir_all(home_sl.join(IMPORTS)).unwrap();
             std::os::unix::fs::symlink(&outside_file, source_dir(&home_sl, "canopy")).unwrap();
-            assert_eq!(
-                read_ledger_index_in_home(&home_sl, "canopy").staging_error,
-                Some(StagingDirError {
-                    level: StagingLevel::Source,
-                    detail: DETAIL_LINK.to_owned(),
-                })
-            );
+            assert_staging_err(&home_sl, StagingLevel::Source, DETAIL_LINK);
         }
         #[cfg(windows)]
         {
@@ -1917,11 +1833,19 @@ mod tests {
             let wrap_e = source_dir(&home_e, "canopy").join("wrap-e");
             fs::create_dir_all(&wrap_e).unwrap();
             if std::os::windows::fs::symlink_file(&ext_ledger, wrap_e.join(LEDGER)).is_ok() {
-                assert!(read_ledger_bytes(&wrap_e).is_err());
-                assert!(read_ledger(&wrap_e).is_err());
+                assert!(read_ledger_bytes(&wrap_e).is_err() && read_ledger(&wrap_e).is_err());
                 assert!(read_ledgers_in_home(&home_e, "canopy").is_empty());
             }
         }
+    }
+
+    fn stage_canopy_limited(
+        home: &Path,
+        plugin: &str,
+        skills: &[SkillInput],
+        limits: FileMapLimits,
+    ) -> Result<Staged, String> {
+        stage_skills_with_limits(home, "canopy", plugin, "d", skills, None, limits)
     }
 
     #[test]
@@ -1940,17 +1864,14 @@ mod tests {
             max_total_bytes: 1024,
             max_files: 16,
         };
-        let staged = stage_skills_with_limits(
+        let staged = stage_canopy_limited(
             tmp.path(),
-            "canopy",
             "byte-wrap",
-            "d",
             &[
                 input(first.clone(), "first"),
                 input(second.clone(), "second"),
                 input(third.clone(), "third"),
             ],
-            None,
             byte_limits,
         )
         .unwrap();
@@ -1971,17 +1892,14 @@ mod tests {
             max_total_bytes: 1024,
             max_files: 3,
         };
-        let staged_files = stage_skills_with_limits(
+        let staged_files = stage_canopy_limited(
             tmp.path(),
-            "canopy",
             "file-wrap",
-            "d",
             &[
                 input(two_files_a, "fa"),
                 input(two_files_b, "fb"),
                 input(one_file_c, "fc"),
             ],
-            None,
             file_limits,
         )
         .unwrap();
@@ -1993,15 +1911,7 @@ mod tests {
         // within-budget sibling still stages cleanly.
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
         let kept = skill_dir(tmp.path(), "kept", &[("SKILL.md", "k")]);
-        stage_skills(
-            tmp.path(),
-            "canopy",
-            "near-cap",
-            "initial",
-            &[input(kept, "kept")],
-            None,
-        )
-        .unwrap();
+        stage_canopy(tmp.path(), "near-cap", &[input(kept, "kept")], None).unwrap();
         let near_wrapper = sources.join("near-cap");
         let near_cap = ledger_with_serialized_len(&["skill:custom:app/kept"], cap - 64);
         write_ledger(&near_wrapper, &near_cap).unwrap();
@@ -2010,13 +1920,10 @@ mod tests {
             skill: "second".to_owned(),
             dir: second,
         };
-        let near_staged = stage_skills_with_limits(
+        let near_staged = stage_canopy_limited(
             tmp.path(),
-            "canopy",
             "near-cap",
-            "updated",
             &[input(first, "first"), over_budget_long.clone()],
-            None,
             byte_limits,
         )
         .unwrap();
@@ -2032,18 +1939,17 @@ mod tests {
         write_ledger(&near_wrapper, &exact).unwrap();
         fs::write(near_wrapper.join(format!("{SCRATCH}keep")), b"untouched").unwrap();
         let before = snapshot_tree(&near_wrapper);
-        let err = stage_skills_with_limits(
+        let err = stage_canopy_limited(
             tmp.path(),
-            "canopy",
             "near-cap",
-            "overflow",
             &[input(third, "third")],
-            None,
             byte_limits,
         )
         .unwrap_err();
-        assert!(err.contains("writing the ledger"), "{err}");
-        assert!(err.contains("size limit"), "{err}");
+        assert!(
+            err.contains("writing the ledger") && err.contains("size limit"),
+            "{err}"
+        );
         assert_eq!(snapshot_tree(&near_wrapper), before);
     }
 
@@ -2053,36 +1959,24 @@ mod tests {
         let sources = source_dir(tmp.path(), "canopy");
         let cap = usize::try_from(MAX_LEDGER_BYTES).unwrap();
 
-        let exact = sources.join("canopy-mcp-exact");
-        fs::create_dir_all(&exact).unwrap();
-        fs::write(exact.join(LEDGER), padded_ledger("mcp:exact/default", cap)).unwrap();
-
-        let over = sources.join("canopy-mcp-over");
-        fs::create_dir_all(&over).unwrap();
-        fs::write(
-            over.join(LEDGER),
+        write_wrapper_ledger(
+            &sources,
+            "canopy-mcp-exact",
+            padded_ledger("mcp:exact/default", cap),
+        );
+        write_wrapper_ledger(
+            &sources,
+            "canopy-mcp-over",
             padded_ledger("mcp:over/default", cap + 1),
-        )
-        .unwrap();
-
-        let malformed = sources.join("canopy-mcp-malformed");
-        fs::create_dir_all(&malformed).unwrap();
-        fs::write(malformed.join(LEDGER), b"{not-json").unwrap();
-
-        let wrong_version = sources.join("canopy-mcp-v2");
-        fs::create_dir_all(&wrong_version).unwrap();
-        fs::write(
-            wrong_version.join(LEDGER),
+        );
+        write_wrapper_ledger(&sources, "canopy-mcp-malformed", b"{not-json");
+        let wrong_version = write_wrapper_ledger(
+            &sources,
+            "canopy-mcp-v2",
             r#"{"version":2,"source":"canopy","items":["mcp:v2/default"]}"#,
-        )
-        .unwrap();
-
-        let missing = sources.join("canopy-mcp-missing");
-        fs::create_dir_all(&missing).unwrap();
-
-        let scratch = sources.join(format!("{SCRATCH}leftover"));
-        fs::create_dir_all(&scratch).unwrap();
-        fs::write(scratch.join(LEDGER), b"{not-json").unwrap();
+        );
+        fs::create_dir_all(sources.join("canopy-mcp-missing")).unwrap();
+        write_wrapper_ledger(&sources, &format!("{SCRATCH}leftover"), b"{not-json");
 
         let index = read_ledger_index_in_home(tmp.path(), "canopy");
         assert!(index.staging_error.is_none());
@@ -2091,45 +1985,24 @@ mod tests {
         assert!(!index.rejected.contains_key("canopy-mcp-exact"));
         assert!(!index.rejected.contains_key("canopy-mcp-missing"));
         assert!(!index.rejected.contains_key(&format!("{SCRATCH}leftover")));
-        assert_eq!(
-            index.rejected["canopy-mcp-over"].kind,
-            WrapperRejectKind::RejectedLedger
-        );
-        assert!(
-            index.rejected["canopy-mcp-over"]
-                .detail
-                .contains("size limit")
-        );
-        assert_eq!(
-            index.rejected["canopy-mcp-malformed"].kind,
-            WrapperRejectKind::RejectedLedger
-        );
-        assert!(
-            index.rejected["canopy-mcp-malformed"]
-                .detail
-                .contains("invalid staging ledger (syntax at line 1, column 2)")
-        );
-        assert_eq!(
-            index.rejected["canopy-mcp-v2"].kind,
-            WrapperRejectKind::RejectedLedger
-        );
-        assert_eq!(
-            index.rejected["canopy-mcp-v2"].detail,
-            DETAIL_UNSUPPORTED_LEDGER
-        );
+        for (name, needle) in [
+            ("canopy-mcp-over", "size limit"),
+            (
+                "canopy-mcp-malformed",
+                "invalid staging ledger (syntax at line 1, column 2)",
+            ),
+            ("canopy-mcp-v2", DETAIL_UNSUPPORTED_LEDGER),
+        ] {
+            let entry = &index.rejected[name];
+            assert_eq!(entry.kind, WrapperRejectKind::RejectedLedger);
+            assert!(entry.detail.contains(needle), "{name}: {}", entry.detail);
+        }
 
         // A wrong version or source also fails closed in stage_skills before writes.
         let before = snapshot_tree(&wrong_version);
         let skill = skill_dir(tmp.path(), "demo", &[("SKILL.md", "ok")]);
-        let err = stage_skills(
-            tmp.path(),
-            "canopy",
-            "canopy-mcp-v2",
-            "d",
-            &[input(skill, "demo")],
-            None,
-        )
-        .unwrap_err();
+        let err =
+            stage_canopy(tmp.path(), "canopy-mcp-v2", &[input(skill, "demo")], None).unwrap_err();
         assert!(err.contains(DETAIL_UNSUPPORTED_LEDGER), "{err}");
         assert_eq!(snapshot_tree(&wrong_version), before);
     }
