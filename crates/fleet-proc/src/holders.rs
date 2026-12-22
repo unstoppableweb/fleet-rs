@@ -116,13 +116,15 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
 /// are excluded. On Unix, paths are canonicalized before component-wise
 /// comparison, and matching processes receive SIGTERM, up to two seconds to
 /// exit, then SIGKILL, returning [`ProcError::HoldersRemain`] if any remain.
-/// On Windows, this function detects active or unverifiable same-user processes
-/// holding `path` by walking local disk paths component by component and
-/// matching 128-bit directory file identity without terminating processes,
-/// returning [`ProcError::HoldersDetected`] with each process ID and executable
-/// image name (Fleet-owned children inside Job Objects are stopped through
-/// their Job Object). The call fails if enumeration or ancestor verification
-/// fails.
+/// On Windows, this function detects active or unverifiable processes holding
+/// `path` by resolving validated local volume roots, walking handle-relative
+/// components without following reparse points, and matching 128-bit directory
+/// file identity without terminating processes, returning
+/// [`ProcError::HoldersDetected`] with each process ID, executable image name,
+/// and static refusal reason when unverified (Fleet-owned children inside Job
+/// Objects are stopped through their Job Object). Any unreadable or unproven
+/// process, network or directory-mounted volume path, or failed enumeration or
+/// ancestor verification refuses reuse.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn sweep(path: &Path) -> crate::Result<()> {
     let path = path.to_path_buf();
@@ -161,8 +163,10 @@ fn sweep_windows_with(
         holders.sort_by(|a, b| {
             a.pid
                 .cmp(&b.pid)
+                .then_with(|| a.reason.is_some().cmp(&b.reason.is_some()))
                 .then_with(|| a.image.is_none().cmp(&b.image.is_none()))
                 .then_with(|| a.image.cmp(&b.image))
+                .then_with(|| a.reason.cmp(&b.reason))
         });
         holders.dedup_by_key(|holder| holder.pid);
         return Err(ProcError::HoldersDetected { holders });
@@ -996,7 +1000,7 @@ mod platform {
     use std::collections::HashSet;
     use std::ffi::{OsString, c_void};
     use std::io;
-    use std::mem::{MaybeUninit, align_of, offset_of, size_of};
+    use std::mem::{MaybeUninit, offset_of, size_of};
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::io::{
         AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
@@ -1007,13 +1011,13 @@ mod platform {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA,
         ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-        LUID, STILL_ACTIVE,
+        LUID, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     #[cfg(test)]
     use windows_sys::Win32::Security::{CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinWorldSid};
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, IsValidSid, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
-        TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenStatistics, TokenUIAccess, TokenUser,
+        EqualSid, GetTokenInformation, IsValidSid, PSID, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+        TokenStatistics, TokenUser,
     };
     #[cfg(test)]
     use windows_sys::Win32::Storage::FileSystem::FILE_ID_128;
@@ -1034,7 +1038,7 @@ mod platform {
     use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
     };
 
     use crate::error::{HolderProcess, ProcError, Result};
@@ -1055,17 +1059,14 @@ mod platform {
     const DRIVE_REMOTE: u32 = 4;
     const DRIVE_RAMDISK: u32 = 6;
 
-    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
     const FILE_TRAVERSE: u32 = 0x0000_0020;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_OPEN: u32 = 0x0000_0001;
-    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 
     const FILE_FS_DEVICE_INFORMATION_CLASS: u32 = 4;
-    const FILE_ID_EXTD_DIRECTORY_INFORMATION_CLASS: u32 = 60;
     const FILE_DEVICE_DISK: u32 = 0x0000_0007;
     const FILE_REMOTE_DEVICE: u32 = 0x0000_0010;
 
@@ -1076,13 +1077,20 @@ mod platform {
     const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
     const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
 
-    const STATUS_SUCCESS: i32 = 0;
     const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32.cast_signed();
+    const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32.cast_signed();
     const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32.cast_signed();
     const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32.cast_signed();
     const STATUS_NAME_TOO_LONG: i32 = 0xC000_0106_u32.cast_signed();
 
-    const PROCESS_PROTECTION_INFORMATION_CLASS: u32 = 61;
+    const REASON_PROCESS_ACCESS_DENIED: &str = "process access denied";
+    const REASON_PROCESS_IDENTITY_UNAVAILABLE: &str = "process identity unavailable";
+    const REASON_TOKEN_IDENTITY_UNAVAILABLE: &str = "process token unavailable";
+    const REASON_EXECUTABLE_UNVERIFIED: &str = "process executable unverified";
+    const REASON_CROSS_LOGON_PROCESS: &str = "cross-logon process";
+    const REASON_CWD_ACCESS_DENIED: &str = "process working directory access denied";
+    const REASON_CWD_UNREADABLE: &str = "process working directory unreadable";
+    const REASON_CWD_UNVERIFIED: &str = "process working directory unverified";
 
     #[cfg(target_pointer_width = "64")]
     const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
@@ -1137,28 +1145,6 @@ mod platform {
     const _: () = assert!(size_of::<FileFsDeviceInformation>() == 8);
 
     #[repr(C)]
-    struct FileIdExtdDirInfoHeader {
-        next_entry_offset: u32,
-        file_index: u32,
-        creation_time: i64,
-        last_access_time: i64,
-        last_write_time: i64,
-        change_time: i64,
-        end_of_file: i64,
-        allocation_size: i64,
-        file_attributes: u32,
-        file_name_length: u32,
-        ea_size: u32,
-        reparse_point_tag: u32,
-        file_id: [u8; 16],
-    }
-    const _: () = assert!(size_of::<FileIdExtdDirInfoHeader>() == 88);
-    const _: () = assert!(offset_of!(FileIdExtdDirInfoHeader, file_attributes) == 56);
-    const _: () = assert!(offset_of!(FileIdExtdDirInfoHeader, file_name_length) == 60);
-    const _: () = assert!(offset_of!(FileIdExtdDirInfoHeader, reparse_point_tag) == 68);
-    const _: () = assert!(offset_of!(FileIdExtdDirInfoHeader, file_id) == 72);
-
-    #[repr(C)]
     struct ReparseDataHeader {
         reparse_tag: u32,
         reparse_data_length: u16,
@@ -1188,11 +1174,6 @@ mod platform {
     }
     const _: () = assert!(size_of::<MountPointReparseHeader>() == 8);
     const _: () = assert!(offset_of!(MountPointReparseHeader, substitute_name_length) == 2);
-
-    #[repr(transparent)]
-    struct PsProtection(u8);
-    const _: () = assert!(size_of::<PsProtection>() == 1);
-    const _: () = assert!(align_of::<PsProtection>() == 1);
 
     #[cfg(target_pointer_width = "64")]
     #[repr(C)]
@@ -1252,20 +1233,7 @@ mod platform {
             fs_information_class: u32,
         ) -> i32;
 
-        fn NtQueryDirectoryFile(
-            file_handle: HANDLE,
-            event: HANDLE,
-            apc_routine: *mut c_void,
-            apc_context: *mut c_void,
-            io_status_block: *mut IoStatusBlock,
-            file_information: *mut c_void,
-            length: u32,
-            file_information_class: u32,
-            return_single_entry: u8,
-            file_name: *mut NtUnicodeString,
-            restart_scan: u8,
-        ) -> i32;
-
+        #[cfg(target_pointer_width = "64")]
         fn NtQueryInformationProcess(
             process_handle: HANDLE,
             process_information_class: u32,
@@ -1299,32 +1267,14 @@ mod platform {
     enum HolderState {
         Clear,
         Holder,
-        Unknown,
+        Unknown(&'static str),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct ProtectedHelperTraits {
-        same_logon: bool,
-        elevated: bool,
-        exe_outside: bool,
-        kernel_protected: bool,
-        ui_access: bool,
-    }
-
-    /// Returns `true` only for a non-elevated, same-logon Windows OS helper
-    /// whose executable is verified outside the checkout and whose kernel
-    /// protection (`ProcessProtectionInformation`) or `TokenUIAccess` denies
-    /// `PROCESS_VM_READ`.
-    ///
-    /// Elevated processes (`TokenElevation != 0`), cross-logon processes,
-    /// processes without an outside executable, and non-protected processes
-    /// return `false` so unreadable working directories stay
-    /// [`HolderState::Unknown`].
-    const fn is_non_elevated_os_protected_helper(traits: ProtectedHelperTraits) -> bool {
-        traits.same_logon
-            && !traits.elevated
-            && traits.exe_outside
-            && (traits.kernel_protected || traits.ui_access)
+    enum ProcessLiveness {
+        Running,
+        Exited,
+        Unknown,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1382,15 +1332,17 @@ mod platform {
     enum CwdRead {
         Path(PathBuf),
         Exited,
+        DifferentUser,
         AccessDenied,
+        TokenUnavailable,
+        IdentityUnproven,
+        CrossLogon,
         Unverified,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct CwdDecisionContext {
-        pid: u32,
         same_logon: bool,
-        still_running_other_logon: bool,
         exe_state: Containment,
     }
 
@@ -1439,29 +1391,18 @@ mod platform {
         HarddiskVolume(Vec<u16>),
     }
 
-    impl LocalRoot {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ValidatedVolumeRoot(Vec<u16>);
+
+    impl ValidatedVolumeRoot {
         fn root_wide_nul(&self) -> Vec<u16> {
-            match self {
-                Self::Drive(drive) => vec![
-                    u16::from(b'\\'),
-                    u16::from(b'\\'),
-                    u16::from(b'?'),
-                    u16::from(b'\\'),
-                    u16::from(*drive),
-                    u16::from(b':'),
-                    u16::from(b'\\'),
-                    0,
-                ],
-                Self::HarddiskVolume(digits) => {
-                    const PREFIX: &[u8] = br"\\?\GLOBALROOT\Device\HarddiskVolume";
-                    let mut out = Vec::with_capacity(PREFIX.len() + digits.len() + 2);
-                    out.extend(PREFIX.iter().map(|&b| u16::from(b)));
-                    out.extend_from_slice(digits);
-                    out.push(u16::from(b'\\'));
-                    out.push(0);
-                    out
-                }
-            }
+            const PREFIX: &[u8] = br"\\?\GLOBALROOT\Device\HarddiskVolume";
+            let mut out = Vec::with_capacity(PREFIX.len() + self.0.len() + 2);
+            out.extend(PREFIX.iter().map(|&b| u16::from(b)));
+            out.extend_from_slice(&self.0);
+            out.push(u16::from(b'\\'));
+            out.push(0);
+            out
         }
     }
 
@@ -1471,16 +1412,16 @@ mod platform {
         comps: Vec<Vec<u16>>,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ValidatedLocalPath {
+        root: ValidatedVolumeRoot,
+        comps: Vec<Vec<u16>>,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct HandleAttrTag {
         file_attributes: u32,
         reparse_tag: u32,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct DirEntryIdentity {
-        file_attributes: u32,
-        file_id: [u8; 16],
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1494,7 +1435,7 @@ mod platform {
 
         fn drive_type(&self, drive: u8) -> u32;
         fn query_dos_device(&self, drive: u8) -> Option<Vec<u16>>;
-        fn open_root(&self, root: &LocalRoot) -> std::result::Result<Self::Handle, u32>;
+        fn open_root(&self, root: &ValidatedVolumeRoot) -> std::result::Result<Self::Handle, u32>;
         fn is_local_disk_volume(&self, handle: &Self::Handle) -> bool;
         fn open_relative(
             &self,
@@ -1503,11 +1444,6 @@ mod platform {
             desired_access: u32,
             create_options: u32,
         ) -> std::result::Result<Self::Handle, i32>;
-        fn query_dir_entry(
-            &self,
-            list_handle: &Self::Handle,
-            comp: &[u16],
-        ) -> std::result::Result<DirEntryIdentity, i32>;
         fn attr_tag(&self, handle: &Self::Handle) -> std::result::Result<HandleAttrTag, u32>;
         fn file_id(&self, handle: &Self::Handle) -> std::result::Result<FileId, u32>;
         fn read_reparse_target(
@@ -1530,19 +1466,6 @@ mod platform {
 
     fn is_dot_or_dotdot(seg: &[u16]) -> bool {
         seg == [u16::from(b'.')] || seg == [u16::from(b'.'), u16::from(b'.')]
-    }
-
-    fn contains_wildcard(seg: &[u16]) -> bool {
-        seg.iter().any(|&u| {
-            matches!(
-                u,
-                0x002A /* '*' */
-                    | 0x003F /* '?' */
-                    | 0x003C /* '<' */
-                    | 0x003E /* '>' */
-                    | 0x0022 /* '"' */
-            )
-        })
     }
 
     fn split_strict_components(tail: &[u16], allow_forward_slash: bool) -> Option<Vec<Vec<u16>>> {
@@ -1726,17 +1649,25 @@ mod platform {
         mut parsed: ParsedLocalPath,
         hops: &mut usize,
         ops: &O,
-    ) -> Option<ParsedLocalPath> {
+    ) -> Option<ValidatedLocalPath> {
         loop {
             match parsed.root {
-                LocalRoot::HarddiskVolume(_) => return Some(parsed),
+                LocalRoot::HarddiskVolume(digits) => {
+                    return Some(ValidatedLocalPath {
+                        root: ValidatedVolumeRoot(digits),
+                        comps: parsed.comps,
+                    });
+                }
                 LocalRoot::Drive(drive) => {
                     if !is_local_drive_type(ops.drive_type(drive)) {
                         return None;
                     }
                     let dos_target = ops.query_dos_device(drive)?;
-                    if parse_dos_device_harddisk_volume(&dos_target).is_some() {
-                        return Some(parsed);
+                    if let Some(digits) = parse_dos_device_harddisk_volume(&dos_target) {
+                        return Some(ValidatedLocalPath {
+                            root: ValidatedVolumeRoot(digits),
+                            comps: parsed.comps,
+                        });
                     }
                     let (target_drive, mut base_comps) = parse_subst_dos_target(&dos_target)?;
                     *hops = hops.saturating_add(1);
@@ -1819,12 +1750,12 @@ mod platform {
     }
 
     fn resolve_reparse_path<O: WalkOps>(
-        current: &ParsedLocalPath,
+        current: &ValidatedLocalPath,
         idx: usize,
         target: ReparseTarget,
         hops: &mut usize,
         ops: &O,
-    ) -> Option<ParsedLocalPath> {
+    ) -> Option<ValidatedLocalPath> {
         let remaining_tail = &current.comps[idx + 1..];
         match target {
             ReparseTarget::RelativeSymlink(sub_wide) => {
@@ -1849,7 +1780,7 @@ mod platform {
                     stack.push(seg.to_vec());
                 }
                 stack.extend(remaining_tail.iter().cloned());
-                Some(ParsedLocalPath {
+                Some(ValidatedLocalPath {
                     root: current.root.clone(),
                     comps: stack,
                 })
@@ -1926,46 +1857,6 @@ mod platform {
         file_id_from_file_id_info(&info)
     }
 
-    #[repr(C, align(8))]
-    struct AlignedDirBuf([u8; 2048]);
-
-    fn parse_file_id_extd_dir_info(buf: &[u8]) -> Option<DirEntryIdentity> {
-        let header_len = size_of::<FileIdExtdDirInfoHeader>();
-        if buf.len() < header_len {
-            return None;
-        }
-        let attr_off = offset_of!(FileIdExtdDirInfoHeader, file_attributes);
-        let name_len_off = offset_of!(FileIdExtdDirInfoHeader, file_name_length);
-        let file_id_off = offset_of!(FileIdExtdDirInfoHeader, file_id);
-
-        let file_attributes = u32::from_ne_bytes(buf[attr_off..attr_off + 4].try_into().ok()?);
-        let file_name_len = usize::try_from(u32::from_ne_bytes(
-            buf[name_len_off..name_len_off + 4].try_into().ok()?,
-        ))
-        .ok()?;
-        let file_id: [u8; 16] = buf[file_id_off..file_id_off + 16].try_into().ok()?;
-        if file_id == [0u8; 16] || file_name_len == 0 || !file_name_len.is_multiple_of(2) {
-            return None;
-        }
-        let name_end = header_len.checked_add(file_name_len)?;
-        if name_end > buf.len() {
-            return None;
-        }
-        let returned_name: Vec<u16> = buf[header_len..name_end]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_ne_bytes(pair))
-            .collect();
-        if returned_name.contains(&0) || is_dot_or_dotdot(&returned_name) {
-            return None;
-        }
-        Some(DirEntryIdentity {
-            file_attributes,
-            file_id,
-        })
-    }
-
     struct WinFsOps;
 
     impl WalkOps for WinFsOps {
@@ -1979,7 +1870,7 @@ mod platform {
             query_dos_device_first(drive)
         }
 
-        fn open_root(&self, root: &LocalRoot) -> std::result::Result<Self::Handle, u32> {
+        fn open_root(&self, root: &ValidatedVolumeRoot) -> std::result::Result<Self::Handle, u32> {
             let wide = root.root_wide_nul();
             let access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
             let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -2038,6 +1929,13 @@ mod platform {
             desired_access: u32,
             create_options: u32,
         ) -> std::result::Result<Self::Handle, i32> {
+            if name.is_empty()
+                || name.contains(&0)
+                || name.contains(&u16::from(b'\\'))
+                || name.contains(&u16::from(b'/'))
+            {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
             let Some(byte_len) = name
                 .len()
                 .checked_mul(2)
@@ -2049,11 +1947,7 @@ mod platform {
             let mut us = NtUnicodeString {
                 length: byte_len,
                 maximum_length: byte_len,
-                buffer: if name_buf.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    name_buf.as_mut_ptr()
-                },
+                buffer: name_buf.as_mut_ptr(),
             };
             let Ok(oa_len) = u32::try_from(size_of::<ObjectAttributes>()) else {
                 return Err(STATUS_ACCESS_DENIED);
@@ -2097,64 +1991,6 @@ mod platform {
             }
             // SAFETY: `NtCreateFile` succeeded and returned an owned kernel handle.
             Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
-        }
-
-        fn query_dir_entry(
-            &self,
-            list_handle: &Self::Handle,
-            comp: &[u16],
-        ) -> std::result::Result<DirEntryIdentity, i32> {
-            if comp.is_empty() || comp.contains(&0) || contains_wildcard(comp) {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
-            }
-            let Some(byte_len) = comp
-                .len()
-                .checked_mul(2)
-                .and_then(|n| u16::try_from(n).ok())
-            else {
-                return Err(STATUS_NAME_TOO_LONG);
-            };
-            let mut name_buf = comp.to_vec();
-            let mut us = NtUnicodeString {
-                length: byte_len,
-                maximum_length: byte_len,
-                buffer: name_buf.as_mut_ptr(),
-            };
-            let mut iosb = IoStatusBlock {
-                status_or_pointer: 0,
-                information: 0,
-            };
-            let mut raw_buf = AlignedDirBuf([0u8; 2048]);
-            let buf_bytes = raw_buf.0.len();
-            let Ok(buf_len) = u32::try_from(buf_bytes) else {
-                return Err(STATUS_ACCESS_DENIED);
-            };
-            // SAFETY: `list_handle` is a valid directory handle with `FILE_LIST_DIRECTORY`,
-            // `raw_buf` is 8-byte aligned and writable for `buf_len` bytes, and `us` points
-            // to live `name_buf`.
-            let status = unsafe {
-                NtQueryDirectoryFile(
-                    list_handle.as_raw_handle().cast(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &raw mut iosb,
-                    raw_buf.0.as_mut_ptr().cast(),
-                    buf_len,
-                    FILE_ID_EXTD_DIRECTORY_INFORMATION_CLASS,
-                    1,
-                    &raw mut us,
-                    1,
-                )
-            };
-            if status != STATUS_SUCCESS {
-                return Err(status);
-            }
-            if iosb.information > buf_bytes {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
-            }
-            parse_file_id_extd_dir_info(&raw_buf.0[..iosb.information])
-                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
         }
 
         fn attr_tag(&self, handle: &Self::Handle) -> std::result::Result<HandleAttrTag, u32> {
@@ -2400,7 +2236,6 @@ mod platform {
             if current.comps.is_empty() {
                 return Containment::Outside;
             }
-            let mut cur_vol_serial = root_id.volume_serial;
 
             let mut idx = 0usize;
             while idx < current.comps.len() {
@@ -2411,89 +2246,9 @@ mod platform {
                         Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                             return Containment::Outside;
                         }
-                        Err(STATUS_ACCESS_DENIED) if is_leaf => return Containment::Unknown,
-                        Err(STATUS_ACCESS_DENIED) => {
-                            let Ok(list_handle) = ops.open_relative(
-                                &cur_handle,
-                                &[],
-                                FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                                FILE_DIRECTORY_FILE
-                                    | FILE_OPEN_REPARSE_POINT
-                                    | FILE_SYNCHRONOUS_IO_NONALERT,
-                            ) else {
-                                return Containment::Unknown;
-                            };
-                            let comp = &current.comps[idx];
-                            let Ok(dir_entry) = ops.query_dir_entry(&list_handle, comp) else {
-                                return Containment::Unknown;
-                            };
-                            if (dir_entry.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                                || (dir_entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-                                || cur_vol_serial == 0
-                                || dir_entry.file_id == [0u8; 16]
-                            {
-                                return Containment::Unknown;
-                            }
-                            let dir_id = FileId {
-                                volume_serial: cur_vol_serial,
-                                file_id: dir_entry.file_id,
-                            };
-                            if dir_id == checkout_id {
-                                return Containment::Inside;
-                            }
-
-                            let next_idx = idx + 1;
-                            let next_is_leaf = next_idx + 1 == current.comps.len();
-                            let mut combined =
-                                Vec::with_capacity(comp.len() + 1 + current.comps[next_idx].len());
-                            combined.extend_from_slice(comp);
-                            combined.push(u16::from(b'\\'));
-                            combined.extend_from_slice(&current.comps[next_idx]);
-
-                            let child_handle =
-                                match open_relative_step(ops, &cur_handle, &combined, next_is_leaf)
-                                {
-                                    Ok(handle) => handle,
-                                    Err(
-                                        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND,
-                                    ) => {
-                                        let Ok(rechecked) = ops.query_dir_entry(&list_handle, comp)
-                                        else {
-                                            return Containment::Unknown;
-                                        };
-                                        if (rechecked.file_attributes
-                                            & FILE_ATTRIBUTE_REPARSE_POINT)
-                                            == 0
-                                            && (rechecked.file_attributes
-                                                & FILE_ATTRIBUTE_DIRECTORY)
-                                                != 0
-                                            && rechecked.file_id == dir_entry.file_id
-                                        {
-                                            return Containment::Outside;
-                                        }
-                                        return Containment::Unknown;
-                                    }
-                                    Err(_) => return Containment::Unknown,
-                                };
-                            if !ops.is_local_disk_volume(&child_handle) {
-                                return Containment::Unknown;
-                            }
-                            let Ok(rechecked) = ops.query_dir_entry(&list_handle, comp) else {
-                                return Containment::Unknown;
-                            };
-                            if (rechecked.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                                || (rechecked.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-                                || rechecked.file_id != dir_entry.file_id
-                            {
-                                return Containment::Unknown;
-                            }
-                            idx = next_idx;
-                            child_handle
-                        }
                         Err(_) => return Containment::Unknown,
                     };
 
-                let step_is_leaf = idx + 1 == current.comps.len();
                 let Ok(attr_tag) = ops.attr_tag(&step_handle) else {
                     return Containment::Unknown;
                 };
@@ -2504,11 +2259,10 @@ mod platform {
                     if id == checkout_id {
                         return Containment::Inside;
                     }
-                    if !step_is_leaf {
+                    if !is_leaf {
                         if (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
                             return Containment::Unknown;
                         }
-                        cur_vol_serial = id.volume_serial;
                         cur_handle = step_handle;
                         idx += 1;
                         continue;
@@ -2518,9 +2272,7 @@ mod platform {
 
                 match attr_tag.reparse_tag {
                     IO_REPARSE_TAG_WOF => {
-                        if !step_is_leaf
-                            || (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-                        {
+                        if !is_leaf || (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                             return Containment::Unknown;
                         }
                         let Ok(id) = ops.file_id(&step_handle) else {
@@ -2585,19 +2337,28 @@ mod platform {
         }
     }
 
-    fn handle_is_running(handle: BorrowedHandle<'_>, has_sync: bool) -> bool {
-        if has_sync && !identity::handle_is_alive(handle) {
-            return false;
+    fn handle_liveness(handle: BorrowedHandle<'_>, has_sync: bool) -> ProcessLiveness {
+        if has_sync {
+            // SAFETY: `handle` is a valid process handle opened with `SYNCHRONIZE`.
+            return match unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) } {
+                WAIT_TIMEOUT => ProcessLiveness::Running,
+                WAIT_OBJECT_0 => ProcessLiveness::Exited,
+                _ => ProcessLiveness::Unknown,
+            };
         }
         let mut code: u32 = 0;
         // SAFETY: `handle` is a valid process handle with
         // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid stack local.
         let ok = unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut code) };
         if ok == 0 {
-            return false;
+            return ProcessLiveness::Unknown;
         }
         let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
-        code == still_active
+        if code == still_active {
+            ProcessLiveness::Running
+        } else {
+            ProcessLiveness::Exited
+        }
     }
 
     fn token_logon_id(token: BorrowedHandle<'_>) -> std::result::Result<LogonId, u32> {
@@ -2626,103 +2387,6 @@ mod platform {
         // SAFETY: `GetTokenInformation` succeeded and initialized `TOKEN_STATISTICS`.
         let stats = unsafe { stats.assume_init() };
         Ok(LogonId::from_luid(stats.AuthenticationId))
-    }
-
-    fn token_is_elevated(token: BorrowedHandle<'_>) -> Option<bool> {
-        let mut elev = MaybeUninit::<TOKEN_ELEVATION>::zeroed();
-        let elev_len = u32::try_from(size_of::<TOKEN_ELEVATION>()).ok()?;
-        let mut ret = 0u32;
-        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `elev` is writable.
-        let ok = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle().cast(),
-                TokenElevation,
-                elev.as_mut_ptr().cast(),
-                elev_len,
-                &raw mut ret,
-            )
-        };
-        if ok == 0 || usize::try_from(ret).ok()? < size_of::<TOKEN_ELEVATION>() {
-            return None;
-        }
-        // SAFETY: `GetTokenInformation(TokenElevation)` succeeded and initialized `elev`.
-        let elev = unsafe { elev.assume_init() };
-        Some(elev.TokenIsElevated != 0)
-    }
-
-    fn token_has_ui_access(token: BorrowedHandle<'_>) -> Option<bool> {
-        let mut ui_access: u32 = 0;
-        let len = u32::try_from(size_of::<u32>()).ok()?;
-        let mut ret = 0u32;
-        // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `ui_access` is writable `u32`.
-        let ok = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle().cast(),
-                TokenUIAccess,
-                (&raw mut ui_access).cast(),
-                len,
-                &raw mut ret,
-            )
-        };
-        if ok == 0 || usize::try_from(ret).ok()? < size_of::<u32>() {
-            return None;
-        }
-        Some(ui_access != 0)
-    }
-
-    fn process_is_kernel_protected(handle: BorrowedHandle<'_>) -> Option<bool> {
-        let mut protection = PsProtection(0);
-        let len = u32::try_from(size_of::<PsProtection>()).ok()?;
-        let mut ret = 0u32;
-        // SAFETY: `handle` is a valid process handle with
-        // `PROCESS_QUERY_LIMITED_INFORMATION`, class 61 is
-        // `ProcessProtectionInformation`, and `protection` is a 1-byte `PS_PROTECTION`.
-        let status = unsafe {
-            NtQueryInformationProcess(
-                handle.as_raw_handle().cast(),
-                PROCESS_PROTECTION_INFORMATION_CLASS,
-                (&raw mut protection).cast(),
-                len,
-                &raw mut ret,
-            )
-        };
-        if status < 0 || usize::try_from(ret).ok()? != size_of::<PsProtection>() {
-            return None;
-        }
-        Some(protection.0 != 0)
-    }
-
-    fn query_protected_helper_traits(
-        handle: BorrowedHandle<'_>,
-        same_logon: bool,
-        exe_outside: bool,
-    ) -> Option<ProtectedHelperTraits> {
-        let mut raw_token: HANDLE = ptr::null_mut();
-        // SAFETY: `handle` is a valid process handle and `raw_token` receives an owned token handle.
-        let ok = unsafe {
-            OpenProcessToken(
-                handle.as_raw_handle().cast(),
-                TOKEN_QUERY,
-                &raw mut raw_token,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        // SAFETY: `OpenProcessToken` succeeded and returned a valid owned token handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(raw_token.cast()) };
-
-        let elevated = token_is_elevated(token.as_handle())?;
-        let ui_access = token_has_ui_access(token.as_handle())?;
-        let kernel_protected = process_is_kernel_protected(handle)?;
-
-        Some(ProtectedHelperTraits {
-            same_logon,
-            elevated,
-            exe_outside,
-            kernel_protected,
-            ui_access,
-        })
     }
 
     fn query_token_identity(process: HANDLE) -> std::result::Result<TokenIdentity, u32> {
@@ -2894,8 +2558,7 @@ mod platform {
         Ok(processes)
     }
 
-    fn query_process_image_path(handle: BorrowedHandle<'_>, native: bool) -> Option<PathBuf> {
-        let flags = if native { PROCESS_NAME_NATIVE } else { 0 };
+    fn query_process_image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
         let mut cap = INITIAL_IMAGE_NAME_CAP;
         while cap <= MAX_IMAGE_NAME_CAP {
             let mut buf = vec![0u16; cap];
@@ -2906,7 +2569,7 @@ mod platform {
             let ok = unsafe {
                 QueryFullProcessImageNameW(
                     handle.as_raw_handle().cast(),
-                    flags,
+                    PROCESS_NAME_NATIVE,
                     buf.as_mut_ptr(),
                     &raw mut len,
                 )
@@ -2917,12 +2580,9 @@ mod platform {
                     return None;
                 }
                 let raw = OsString::from_wide(&buf[..written]);
-                if native {
-                    let mut global = OsString::from(r"\\?\GLOBALROOT");
-                    global.push(raw);
-                    return Some(PathBuf::from(global));
-                }
-                return Some(PathBuf::from(raw));
+                let mut global = OsString::from(r"\\?\GLOBALROOT");
+                global.push(raw);
+                return Some(PathBuf::from(global));
             }
             // SAFETY: Reads the thread-local Win32 error set by `QueryFullProcessImageNameW`.
             let err = unsafe { GetLastError() };
@@ -3127,14 +2787,17 @@ mod platform {
                 });
             }
         };
-        if !handle_is_running(handle.as_handle(), has_sync)
-            || win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start)
-        {
-            return Ok(CwdRead::Exited);
+        match handle_liveness(handle.as_handle(), has_sync) {
+            ProcessLiveness::Exited => return Ok(CwdRead::Exited),
+            ProcessLiveness::Unknown => return Ok(CwdRead::IdentityUnproven),
+            ProcessLiveness::Running => {}
+        }
+        if win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start) {
+            return Ok(CwdRead::IdentityUnproven);
         }
         let proc_identity = match process_token_identity(handle.as_handle()) {
             Ok(Some(identity)) => identity,
-            Ok(None) => return Ok(CwdRead::AccessDenied),
+            Ok(None) => return Ok(CwdRead::TokenUnavailable),
             Err(code) => {
                 return Err(ProcError::Io {
                     context: "querying Windows process token identity",
@@ -3143,10 +2806,10 @@ mod platform {
             }
         };
         if !proc_identity.user_sid.equals(&current_identity.user_sid) {
-            return Ok(CwdRead::Exited);
+            return Ok(CwdRead::DifferentUser);
         }
         if proc_identity.logon_id != current_identity.logon_id {
-            return Ok(CwdRead::Unverified);
+            return Ok(CwdRead::CrossLogon);
         }
 
         let mut wow64_peb: usize = 0;
@@ -3177,10 +2840,13 @@ mod platform {
             read_native64_peb_cwd(handle.as_handle())
         };
 
-        if !handle_is_running(handle.as_handle(), has_sync)
-            || win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start)
-        {
-            return Ok(CwdRead::Exited);
+        match handle_liveness(handle.as_handle(), has_sync) {
+            ProcessLiveness::Exited => return Ok(CwdRead::Exited),
+            ProcessLiveness::Unknown => return Ok(CwdRead::IdentityUnproven),
+            ProcessLiveness::Running => {}
+        }
+        if win_job::process_creation_time(handle.as_handle()).ok() != Some(expected_start) {
+            return Ok(CwdRead::IdentityUnproven);
         }
         Ok(match cwd {
             Some(path) => CwdRead::Path(path),
@@ -3200,85 +2866,212 @@ mod platform {
     fn decide_cwd_holder(
         ctx: CwdDecisionContext,
         read_cwd: impl FnOnce() -> Result<CwdRead>,
-        query_helper_traits: impl FnOnce() -> Option<ProtectedHelperTraits>,
-        still_running_after_denied: impl FnOnce() -> bool,
+        pinned_exited: impl FnOnce() -> bool,
         classify_cwd: impl FnOnce(&Path) -> Containment,
     ) -> Result<HolderState> {
         match ctx.exe_state {
-            Containment::Inside => return Ok(HolderState::Holder),
-            Containment::Unknown => return Ok(HolderState::Unknown),
+            Containment::Inside => {
+                return Ok(if pinned_exited() {
+                    HolderState::Clear
+                } else {
+                    HolderState::Holder
+                });
+            }
+            Containment::Unknown => {
+                return Ok(if pinned_exited() {
+                    HolderState::Clear
+                } else {
+                    HolderState::Unknown(REASON_EXECUTABLE_UNVERIFIED)
+                });
+            }
             Containment::Outside => {}
         }
         if !ctx.same_logon {
-            // A same-user process in another logon session cannot be cleared by
-            // reading its CWD and returns `Unknown` before attempting `PROCESS_VM_READ`.
-            return Ok(if ctx.still_running_other_logon {
-                HolderState::Unknown
-            } else {
+            return Ok(if pinned_exited() {
                 HolderState::Clear
+            } else {
+                HolderState::Unknown(REASON_CROSS_LOGON_PROCESS)
             });
         }
         match read_cwd()? {
-            CwdRead::Exited => Ok(HolderState::Clear),
-            CwdRead::AccessDenied => {
-                if !still_running_after_denied() {
-                    return Ok(HolderState::Clear);
-                }
-                if query_helper_traits().is_some_and(is_non_elevated_os_protected_helper) {
-                    tracing::debug!(pid = ctx.pid, "non-elevated OS-protected helper skipped");
-                    Ok(HolderState::Clear)
-                } else {
-                    Ok(HolderState::Unknown)
-                }
-            }
-            CwdRead::Unverified => Ok(HolderState::Unknown),
+            CwdRead::Exited | CwdRead::DifferentUser => Ok(HolderState::Clear),
+            CwdRead::AccessDenied => Ok(if pinned_exited() {
+                HolderState::Clear
+            } else {
+                HolderState::Unknown(REASON_CWD_ACCESS_DENIED)
+            }),
+            CwdRead::TokenUnavailable => Ok(if pinned_exited() {
+                HolderState::Clear
+            } else {
+                HolderState::Unknown(REASON_TOKEN_IDENTITY_UNAVAILABLE)
+            }),
+            CwdRead::IdentityUnproven => Ok(if pinned_exited() {
+                HolderState::Clear
+            } else {
+                HolderState::Unknown(REASON_PROCESS_IDENTITY_UNAVAILABLE)
+            }),
+            CwdRead::CrossLogon => Ok(if pinned_exited() {
+                HolderState::Clear
+            } else {
+                HolderState::Unknown(REASON_CROSS_LOGON_PROCESS)
+            }),
+            CwdRead::Unverified => Ok(if pinned_exited() {
+                HolderState::Clear
+            } else {
+                HolderState::Unknown(REASON_CWD_UNREADABLE)
+            }),
             CwdRead::Path(cwd) => Ok(match classify_cwd(&cwd) {
                 Containment::Inside => HolderState::Holder,
-                Containment::Unknown => HolderState::Unknown,
+                Containment::Unknown => HolderState::Unknown(REASON_CWD_UNVERIFIED),
                 Containment::Outside => HolderState::Clear,
             }),
         }
     }
 
-    pub(super) fn scan_holders(
+    enum LimitedOpen<H> {
+        Opened(H),
+        Exited,
+        AccessDenied,
+    }
+
+    enum TokenLookup {
+        Identity(TokenIdentity),
+        Unavailable,
+    }
+
+    trait ProcessScanOps {
+        type Handle;
+
+        fn snapshot(&self) -> Result<Vec<(u32, Option<String>)>>;
+        fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>>;
+        fn liveness(&self, handle: &Self::Handle) -> ProcessLiveness;
+        fn creation_time(&self, handle: &Self::Handle) -> Option<StartTime>;
+        fn token_identity(&self, handle: &Self::Handle) -> Result<TokenLookup>;
+        fn image_path(&self, handle: &Self::Handle) -> Option<PathBuf>;
+        fn read_cwd(
+            &self,
+            pid: u32,
+            expected_start: StartTime,
+            current_identity: &TokenIdentity,
+        ) -> Result<CwdRead>;
+        fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment;
+    }
+
+    struct WinProcessOps;
+
+    impl ProcessScanOps for WinProcessOps {
+        type Handle = (OwnedHandle, bool);
+
+        fn snapshot(&self) -> Result<Vec<(u32, Option<String>)>> {
+            snapshot_processes()
+        }
+
+        fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>> {
+            match open_process_with_sync_fallback(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                Ok(opened) => Ok(LimitedOpen::Opened(opened)),
+                Err(ERROR_INVALID_PARAMETER) => Ok(LimitedOpen::Exited),
+                Err(ERROR_ACCESS_DENIED) => Ok(LimitedOpen::AccessDenied),
+                Err(code) => Err(ProcError::Io {
+                    context: "opening Windows process for holder scan",
+                    source: io::Error::from_raw_os_error(code.cast_signed()),
+                }),
+            }
+        }
+
+        fn liveness(&self, handle: &Self::Handle) -> ProcessLiveness {
+            handle_liveness(handle.0.as_handle(), handle.1)
+        }
+
+        fn creation_time(&self, handle: &Self::Handle) -> Option<StartTime> {
+            win_job::process_creation_time(handle.0.as_handle()).ok()
+        }
+
+        fn token_identity(&self, handle: &Self::Handle) -> Result<TokenLookup> {
+            match process_token_identity(handle.0.as_handle()) {
+                Ok(Some(identity)) => Ok(TokenLookup::Identity(identity)),
+                Ok(None) => Ok(TokenLookup::Unavailable),
+                Err(code) => Err(ProcError::Io {
+                    context: "querying Windows process token identity",
+                    source: io::Error::from_raw_os_error(code.cast_signed()),
+                }),
+            }
+        }
+
+        fn image_path(&self, handle: &Self::Handle) -> Option<PathBuf> {
+            query_process_image_path(handle.0.as_handle())
+        }
+
+        fn read_cwd(
+            &self,
+            pid: u32,
+            expected_start: StartTime,
+            current_identity: &TokenIdentity,
+        ) -> Result<CwdRead> {
+            read_process_cwd(pid, expected_start, current_identity)
+        }
+
+        fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment {
+            classify_path_against_checkout(path, checkout_id)
+        }
+    }
+
+    fn scan_holders_with<O: ProcessScanOps>(
         checkout_id: FileId,
         excluded: &HashSet<u32>,
         current_identity: &TokenIdentity,
+        ops: &O,
     ) -> Result<Vec<HolderProcess>> {
-        let processes = snapshot_processes()?;
+        let processes = ops.snapshot()?;
         let mut holders = Vec::new();
         for (pid, snapshot_image) in processes {
             if excluded.contains(&pid) {
                 continue;
             }
-            let (handle, has_sync) =
-                match open_process_with_sync_fallback(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
-                    Ok(opened) => opened,
-                    Err(ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED) => continue,
-                    Err(code) => {
-                        return Err(ProcError::Io {
-                            context: "opening Windows process for holder scan",
-                            source: io::Error::from_raw_os_error(code.cast_signed()),
-                        });
-                    }
-                };
-            if !handle_is_running(handle.as_handle(), has_sync) {
-                continue;
+            let handle = match ops.open_limited(pid)? {
+                LimitedOpen::Opened(handle) => handle,
+                LimitedOpen::Exited => continue,
+                LimitedOpen::AccessDenied => {
+                    holders.push(HolderProcess {
+                        pid,
+                        image: snapshot_image,
+                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                    });
+                    continue;
+                }
+            };
+            match ops.liveness(&handle) {
+                ProcessLiveness::Exited => continue,
+                ProcessLiveness::Unknown => {
+                    holders.push(HolderProcess {
+                        pid,
+                        image: snapshot_image,
+                        reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                    });
+                    continue;
+                }
+                ProcessLiveness::Running => {}
             }
-            let Ok(start_time) = win_job::process_creation_time(handle.as_handle()) else {
+            let Some(start_time) = ops.creation_time(&handle).filter(|&t| t != 0) else {
+                if ops.liveness(&handle) != ProcessLiveness::Exited {
+                    holders.push(HolderProcess {
+                        pid,
+                        image: snapshot_image,
+                        reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                    });
+                }
                 continue;
             };
-            if start_time == 0 {
-                continue;
-            }
-            let proc_identity = match process_token_identity(handle.as_handle()) {
-                Ok(Some(identity)) => identity,
-                Ok(None) => continue,
-                Err(code) => {
-                    return Err(ProcError::Io {
-                        context: "querying Windows process token identity",
-                        source: io::Error::from_raw_os_error(code.cast_signed()),
-                    });
+            let proc_identity = match ops.token_identity(&handle)? {
+                TokenLookup::Identity(identity) => identity,
+                TokenLookup::Unavailable => {
+                    if ops.liveness(&handle) != ProcessLiveness::Exited {
+                        holders.push(HolderProcess {
+                            pid,
+                            image: snapshot_image,
+                            reason: Some(REASON_TOKEN_IDENTITY_UNAVAILABLE),
+                        });
+                    }
+                    continue;
                 }
             };
             if !proc_identity.user_sid.equals(&current_identity.user_sid) {
@@ -3286,54 +3079,50 @@ mod platform {
             }
 
             let same_logon = proc_identity.logon_id == current_identity.logon_id;
-            let exe_path = query_process_image_path(handle.as_handle(), !same_logon);
+            let exe_path = ops.image_path(&handle);
             let image = exe_path
                 .as_deref()
                 .and_then(image_basename)
                 .or(snapshot_image);
             let exe_state = exe_path.as_deref().map_or(Containment::Unknown, |exe| {
-                classify_path_against_checkout(exe, checkout_id)
+                ops.classify_path(exe, checkout_id)
             });
-            let is_pinned_running = || {
-                handle_is_running(handle.as_handle(), has_sync)
-                    && win_job::process_creation_time(handle.as_handle()).ok() == Some(start_time)
-            };
-            if matches!(exe_state, Containment::Inside | Containment::Unknown) {
-                if is_pinned_running() {
-                    holders.push(HolderProcess { pid, image });
-                }
-                continue;
-            }
+            let pinned_exited = || ops.liveness(&handle) == ProcessLiveness::Exited;
 
-            let still_running_other_logon = !same_logon && is_pinned_running();
             let state = decide_cwd_holder(
                 CwdDecisionContext {
-                    pid,
                     same_logon,
-                    still_running_other_logon,
                     exe_state,
                 },
-                || read_process_cwd(pid, start_time, current_identity),
-                || {
-                    query_protected_helper_traits(
-                        handle.as_handle(),
-                        same_logon,
-                        exe_state == Containment::Outside,
-                    )
-                },
-                is_pinned_running,
-                |cwd| classify_path_against_checkout(cwd, checkout_id),
+                || ops.read_cwd(pid, start_time, current_identity),
+                pinned_exited,
+                |cwd| ops.classify_path(cwd, checkout_id),
             )?;
             drop(handle);
 
             match state {
-                HolderState::Holder | HolderState::Unknown => {
-                    holders.push(HolderProcess { pid, image });
-                }
+                HolderState::Holder => holders.push(HolderProcess {
+                    pid,
+                    image,
+                    reason: None,
+                }),
+                HolderState::Unknown(reason) => holders.push(HolderProcess {
+                    pid,
+                    image,
+                    reason: Some(reason),
+                }),
                 HolderState::Clear => {}
             }
         }
         Ok(holders)
+    }
+
+    pub(super) fn scan_holders(
+        checkout_id: FileId,
+        excluded: &HashSet<u32>,
+        current_identity: &TokenIdentity,
+    ) -> Result<Vec<HolderProcess>> {
+        scan_holders_with(checkout_id, excluded, current_identity, &WinProcessOps)
     }
 
     #[cfg(test)]
@@ -3503,60 +3292,10 @@ mod platform {
             UserSid::Raw(buf)
         }
 
-        fn is_os_service_or_protected_helper_image(image: Option<&str>) -> bool {
-            let Some(name) = image else {
-                return false;
-            };
-            [
-                "system",
-                "svchost.exe",
-                "lsass.exe",
-                "csrss.exe",
-                "services.exe",
-                "ctfmon.exe",
-                "defendersessionhelper.exe",
-            ]
-            .iter()
-            .any(|expected| name.eq_ignore_ascii_case(expected))
-        }
-
-        fn assert_os_and_protected_helpers_absent(holders: &[HolderProcess]) {
-            for entry in holders {
-                assert!(
-                    !is_os_service_or_protected_helper_image(entry.image.as_deref()),
-                    "OS service or protected OS helper must not appear in holders: {entry:?}"
-                );
-            }
-        }
-
-        fn pid_is_elevated_or_other_logon(pid: u32, current: &TokenIdentity) -> bool {
-            let Ok((handle, _)) =
-                open_process_with_sync_fallback(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-            else {
-                return false;
-            };
-            let Ok(Some(identity)) = process_token_identity(handle.as_handle()) else {
-                return false;
-            };
-            if !identity.user_sid.equals(&current.user_sid) {
-                return false;
-            }
-            if identity.logon_id != current.logon_id {
-                return true;
-            }
-            query_protected_helper_traits(handle.as_handle(), true, true)
-                .is_some_and(|traits| traits.elevated)
-        }
-
-        async fn assert_sweep_clear_of_test_and_standard_processes(
-            checkout: &Path,
-            forbidden_pids: &[u32],
-        ) {
-            let current = current_token_identity().expect("current token identity");
+        async fn assert_sweep_clear_of_test_processes(checkout: &Path, forbidden_pids: &[u32]) {
             match super::super::sweep(checkout).await {
                 Ok(()) => {}
                 Err(ProcError::HoldersDetected { holders }) => {
-                    assert_os_and_protected_helpers_absent(&holders);
                     for entry in &holders {
                         assert!(
                             !forbidden_pids.contains(&entry.pid),
@@ -3564,8 +3303,8 @@ mod platform {
                             entry.pid
                         );
                         assert!(
-                            pid_is_elevated_or_other_logon(entry.pid, &current),
-                            "unexpected non-elevated same-logon process in holders after stopping test holders: {entry:?}"
+                            entry.reason.is_some(),
+                            "unexpected confirmed holder for temp checkout after stopping test holders: {entry:?}"
                         );
                     }
                 }
@@ -3596,7 +3335,10 @@ mod platform {
                 WinFsOps.query_dos_device(drive)
             }
 
-            fn open_root(&self, root: &LocalRoot) -> std::result::Result<Self::Handle, u32> {
+            fn open_root(
+                &self,
+                root: &ValidatedVolumeRoot,
+            ) -> std::result::Result<Self::Handle, u32> {
                 self.root_opens.set(self.root_opens.get() + 1);
                 WinFsOps.open_root(root)
             }
@@ -3613,14 +3355,6 @@ mod platform {
                 create_options: u32,
             ) -> std::result::Result<Self::Handle, i32> {
                 WinFsOps.open_relative(parent, name, desired_access, create_options)
-            }
-
-            fn query_dir_entry(
-                &self,
-                list_handle: &Self::Handle,
-                comp: &[u16],
-            ) -> std::result::Result<DirEntryIdentity, i32> {
-                WinFsOps.query_dir_entry(list_handle, comp)
             }
 
             fn attr_tag(&self, handle: &Self::Handle) -> std::result::Result<HandleAttrTag, u32> {
@@ -3649,8 +3383,6 @@ mod platform {
             local_volume: bool,
             open_err: Option<i32>,
             deny_traverse_access: bool,
-            dir_entry_override: Option<DirEntryIdentity>,
-            dir_entry_second_override: Option<DirEntryIdentity>,
         }
 
         impl MockNode {
@@ -3666,8 +3398,6 @@ mod platform {
                     local_volume: true,
                     open_err: None,
                     deny_traverse_access: false,
-                    dir_entry_override: None,
-                    dir_entry_second_override: None,
                 }
             }
 
@@ -3693,9 +3423,10 @@ mod platform {
             dos_devices: HashMap<u8, Vec<u16>>,
             nodes: HashMap<String, MockNode>,
             root_opens: Cell<usize>,
+            opened_roots: std::cell::RefCell<Vec<String>>,
             relative_opens: Cell<usize>,
+            multi_component_opens: Cell<usize>,
             reparse_reads: Cell<usize>,
-            dir_queries: Cell<usize>,
         }
 
         impl MockFsOps {
@@ -3705,34 +3436,36 @@ mod platform {
                 let mut dos_devices = HashMap::new();
                 dos_devices.insert(b'C', wide(r"\Device\HarddiskVolume3"));
                 let mut nodes = HashMap::new();
-                nodes.insert("C:".to_owned(), MockNode::dir(1));
+                nodes.insert("HV:3".to_owned(), MockNode::dir(1));
                 Self {
                     drive_types,
                     dos_devices,
                     nodes,
                     root_opens: Cell::new(0),
+                    opened_roots: std::cell::RefCell::new(Vec::new()),
                     relative_opens: Cell::new(0),
+                    multi_component_opens: Cell::new(0),
                     reparse_reads: Cell::new(0),
-                    dir_queries: Cell::new(0),
                 }
             }
 
             fn add_node(&mut self, key: &str, node: MockNode) {
-                self.nodes.insert(key.to_ascii_uppercase(), node);
+                let upper = key.to_ascii_uppercase();
+                let normalized = if let Some(rest) = upper.strip_prefix("C:") {
+                    format!("HV:3{rest}")
+                } else {
+                    upper
+                };
+                self.nodes.insert(normalized, node);
             }
 
-            fn root_key(root: &LocalRoot) -> String {
-                match root {
-                    LocalRoot::Drive(d) => format!("{}:", char::from(*d)),
-                    LocalRoot::HarddiskVolume(digits) => {
-                        format!(
-                            "HV:{}",
-                            OsString::from_wide(digits)
-                                .to_string_lossy()
-                                .to_ascii_uppercase()
-                        )
-                    }
-                }
+            fn root_key(root: &ValidatedVolumeRoot) -> String {
+                format!(
+                    "HV:{}",
+                    OsString::from_wide(&root.0)
+                        .to_string_lossy()
+                        .to_ascii_uppercase()
+                )
             }
         }
 
@@ -3747,9 +3480,13 @@ mod platform {
                 self.dos_devices.get(&drive).cloned()
             }
 
-            fn open_root(&self, root: &LocalRoot) -> std::result::Result<Self::Handle, u32> {
+            fn open_root(
+                &self,
+                root: &ValidatedVolumeRoot,
+            ) -> std::result::Result<Self::Handle, u32> {
                 self.root_opens.set(self.root_opens.get() + 1);
                 let key = Self::root_key(root);
+                self.opened_roots.borrow_mut().push(key.clone());
                 if self.nodes.contains_key(&key) {
                     Ok(key)
                 } else {
@@ -3769,8 +3506,13 @@ mod platform {
                 _create_options: u32,
             ) -> std::result::Result<Self::Handle, i32> {
                 self.relative_opens.set(self.relative_opens.get() + 1);
-                if name.is_empty() {
-                    return Ok(parent.clone());
+                if name.is_empty()
+                    || name.contains(&u16::from(b'\\'))
+                    || name.contains(&u16::from(b'/'))
+                {
+                    self.multi_component_opens
+                        .set(self.multi_component_opens.get() + 1);
+                    return Err(STATUS_OBJECT_NAME_INVALID);
                 }
                 let name_str = OsString::from_wide(name)
                     .to_string_lossy()
@@ -3786,34 +3528,6 @@ mod platform {
                     return Err(err);
                 }
                 Ok(key)
-            }
-
-            fn query_dir_entry(
-                &self,
-                list_handle: &Self::Handle,
-                comp: &[u16],
-            ) -> std::result::Result<DirEntryIdentity, i32> {
-                let count = self.dir_queries.get() + 1;
-                self.dir_queries.set(count);
-                let comp_str = OsString::from_wide(comp)
-                    .to_string_lossy()
-                    .to_ascii_uppercase();
-                let key = format!("{list_handle}\\{comp_str}");
-                let Some(node) = self.nodes.get(&key) else {
-                    return Err(STATUS_OBJECT_NAME_NOT_FOUND);
-                };
-                if count >= 2
-                    && let Some(second) = node.dir_entry_second_override
-                {
-                    return Ok(second);
-                }
-                if let Some(first) = node.dir_entry_override {
-                    return Ok(first);
-                }
-                Ok(DirEntryIdentity {
-                    file_attributes: node.attrs,
-                    file_id: node.id.file_id,
-                })
             }
 
             fn attr_tag(&self, handle: &Self::Handle) -> std::result::Result<HandleAttrTag, u32> {
@@ -4248,7 +3962,7 @@ mod platform {
         }
 
         #[test]
-        fn wof_leaf_vs_dir_and_traverse_only_intermediate_dir_walk() {
+        fn wof_leaf_vs_dir_and_denied_intermediate_dir_returns_unknown_without_fallback() {
             let mut ops = MockFsOps::new();
             let wt_node = MockNode::dir(10);
             let wt_id = wt_node.id;
@@ -4280,329 +3994,652 @@ mod platform {
                 Containment::Unknown
             );
 
-            // Traverse-only intermediate directory (WindowsApps-style) with a package
-            // directory that denies `FILE_TRAVERSE` while allowing `FILE_READ_ATTRIBUTES`.
+            // Intermediate directory denying open returns Unknown with zero multi-component opens.
             ops.add_node("C:\\PF", MockNode::dir(20));
-            let mut winapps = MockNode::dir(21);
-            winapps.open_err = Some(STATUS_ACCESS_DENIED);
-            ops.add_node("C:\\PF\\WINAPPS", winapps);
-            let mut pkg = MockNode::dir(22);
-            pkg.deny_traverse_access = true;
-            ops.add_node("C:\\PF\\WINAPPS\\PKG", pkg);
-            ops.add_node("C:\\PF\\WINAPPS\\PKG\\APP.EXE", MockNode::file(23));
+            let mut restricted = MockNode::dir(21);
+            restricted.open_err = Some(STATUS_ACCESS_DENIED);
+            ops.add_node("C:\\PF\\RESTRICTED", restricted);
+            ops.add_node("C:\\PF\\RESTRICTED\\PKG", MockNode::dir(22));
+            ops.add_node("C:\\PF\\RESTRICTED\\PKG\\APP.EXE", MockNode::file(23));
 
+            ops.multi_component_opens.set(0);
             assert_eq!(
                 classify_path_against_checkout_with(
-                    Path::new(r"C:\pf\winapps\pkg\app.exe"),
+                    Path::new(r"C:\pf\restricted\pkg\app.exe"),
+                    wt_id,
+                    &ops,
+                ),
+                Containment::Unknown
+            );
+            assert_eq!(
+                classify_path_against_checkout_with(
+                    Path::new(r"C:\pf\restricted\missing_pkg"),
+                    wt_id,
+                    &ops,
+                ),
+                Containment::Unknown
+            );
+            assert_eq!(
+                ops.multi_component_opens.get(),
+                0,
+                "must never perform multi-component fallback opens"
+            );
+
+            // Single-component open with FILE_READ_ATTRIBUTES succeeds when only FILE_TRAVERSE is denied.
+            let mut attr_only = MockNode::dir(24);
+            attr_only.deny_traverse_access = true;
+            ops.add_node("C:\\PF\\ATTRONLY", attr_only);
+            ops.add_node("C:\\PF\\ATTRONLY\\APP.EXE", MockNode::file(25));
+            assert_eq!(
+                classify_path_against_checkout_with(
+                    Path::new(r"C:\pf\attronly\app.exe"),
                     wt_id,
                     &ops,
                 ),
                 Containment::Outside
             );
-            assert_eq!(
-                classify_path_against_checkout_with(
-                    Path::new(r"C:\pf\winapps\missing_pkg"),
-                    wt_id,
-                    &ops,
-                ),
-                Containment::Outside
-            );
-            // Traverse-only dir matching checkout_id itself returns Inside.
-            let winapps_id = FileId {
-                volume_serial: 0x1122_3344_5566_7788,
-                file_id: [21; 16],
-            };
-            assert_eq!(
-                classify_path_against_checkout_with(
-                    Path::new(r"C:\pf\winapps\pkg\app.exe"),
-                    winapps_id,
-                    &ops,
-                ),
-                Containment::Inside
+            assert_eq!(ops.multi_component_opens.get(), 0);
+        }
+
+        struct MockProcessEntry {
+            pid: u32,
+            snapshot_image: Option<String>,
+            open: MockOpenBehavior,
+            liveness: ProcessLiveness,
+            liveness_after: Option<ProcessLiveness>,
+            creation_time: Option<StartTime>,
+            token: MockTokenBehavior,
+            image_path: Option<PathBuf>,
+            cwd: MockCwdBehavior,
+        }
+
+        enum MockOpenBehavior {
+            Opened,
+            Exited,
+            AccessDenied,
+        }
+
+        enum MockTokenBehavior {
+            SameUserSameLogon,
+            SameUserOtherLogon,
+            DifferentUser,
+            Unavailable,
+        }
+
+        enum MockCwdBehavior {
+            Path(PathBuf),
+            Exited,
+            DifferentUser,
+            AccessDenied,
+            TokenUnavailable,
+            IdentityUnproven,
+            CrossLogon,
+            Unverified,
+        }
+
+        impl MockProcessEntry {
+            fn base(pid: u32, image: &str) -> Self {
+                Self {
+                    pid,
+                    snapshot_image: Some(image.to_owned()),
+                    open: MockOpenBehavior::Opened,
+                    liveness: ProcessLiveness::Running,
+                    liveness_after: None,
+                    creation_time: Some(100),
+                    token: MockTokenBehavior::SameUserSameLogon,
+                    image_path: Some(PathBuf::from(r"C:\out\tool.exe")),
+                    cwd: MockCwdBehavior::Path(PathBuf::from(r"C:\out")),
+                }
+            }
+        }
+
+        struct MockProcessOps {
+            entries: Vec<MockProcessEntry>,
+            fs: MockFsOps,
+            liveness_calls: std::cell::RefCell<HashMap<u32, usize>>,
+        }
+
+        impl MockProcessOps {
+            fn with_fs(entries: Vec<MockProcessEntry>, fs: MockFsOps) -> Self {
+                Self {
+                    entries,
+                    fs,
+                    liveness_calls: std::cell::RefCell::new(HashMap::new()),
+                }
+            }
+
+            fn find(&self, pid: u32) -> &MockProcessEntry {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.pid == pid)
+                    .expect("mock process entry present")
+            }
+        }
+
+        fn mock_current_identity() -> TokenIdentity {
+            current_token_identity().expect("current token identity")
+        }
+
+        impl ProcessScanOps for MockProcessOps {
+            type Handle = u32;
+
+            fn snapshot(&self) -> Result<Vec<(u32, Option<String>)>> {
+                Ok(self
+                    .entries
+                    .iter()
+                    .map(|e| (e.pid, e.snapshot_image.clone()))
+                    .collect())
+            }
+
+            fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>> {
+                Ok(match self.find(pid).open {
+                    MockOpenBehavior::Opened => LimitedOpen::Opened(pid),
+                    MockOpenBehavior::Exited => LimitedOpen::Exited,
+                    MockOpenBehavior::AccessDenied => LimitedOpen::AccessDenied,
+                })
+            }
+
+            fn liveness(&self, handle: &Self::Handle) -> ProcessLiveness {
+                let entry = self.find(*handle);
+                let mut calls = self.liveness_calls.borrow_mut();
+                let count = calls.entry(*handle).or_insert(0);
+                let current_call = *count;
+                *count += 1;
+                if current_call > 0
+                    && let Some(after) = entry.liveness_after
+                {
+                    return after;
+                }
+                entry.liveness
+            }
+
+            fn creation_time(&self, handle: &Self::Handle) -> Option<StartTime> {
+                self.find(*handle).creation_time
+            }
+
+            fn token_identity(&self, handle: &Self::Handle) -> Result<TokenLookup> {
+                let current = mock_current_identity();
+                Ok(match self.find(*handle).token {
+                    MockTokenBehavior::SameUserSameLogon => TokenLookup::Identity(current),
+                    MockTokenBehavior::SameUserOtherLogon => TokenLookup::Identity(TokenIdentity {
+                        user_sid: current.user_sid,
+                        logon_id: LogonId {
+                            low: current.logon_id.low.wrapping_add(1),
+                            high: current.logon_id.high,
+                        },
+                    }),
+                    MockTokenBehavior::DifferentUser => TokenLookup::Identity(TokenIdentity {
+                        user_sid: world_sid(),
+                        logon_id: current.logon_id,
+                    }),
+                    MockTokenBehavior::Unavailable => TokenLookup::Unavailable,
+                })
+            }
+
+            fn image_path(&self, handle: &Self::Handle) -> Option<PathBuf> {
+                self.find(*handle).image_path.clone()
+            }
+
+            fn read_cwd(
+                &self,
+                pid: u32,
+                _expected_start: StartTime,
+                _current_identity: &TokenIdentity,
+            ) -> Result<CwdRead> {
+                Ok(match &self.find(pid).cwd {
+                    MockCwdBehavior::Path(p) => CwdRead::Path(p.clone()),
+                    MockCwdBehavior::Exited => CwdRead::Exited,
+                    MockCwdBehavior::DifferentUser => CwdRead::DifferentUser,
+                    MockCwdBehavior::AccessDenied => CwdRead::AccessDenied,
+                    MockCwdBehavior::TokenUnavailable => CwdRead::TokenUnavailable,
+                    MockCwdBehavior::IdentityUnproven => CwdRead::IdentityUnproven,
+                    MockCwdBehavior::CrossLogon => CwdRead::CrossLogon,
+                    MockCwdBehavior::Unverified => CwdRead::Unverified,
+                })
+            }
+
+            fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment {
+                classify_path_against_checkout_with(path, checkout_id, &self.fs)
+            }
+        }
+
+        fn mock_fs_with_checkout() -> (MockFsOps, FileId) {
+            let mut fs = MockFsOps::new();
+            let wt_node = MockNode::dir(10);
+            let wt_id = wt_node.id;
+            fs.add_node("C:\\WT", wt_node);
+            fs.add_node("C:\\OUT", MockNode::dir(11));
+            fs.add_node("C:\\OUT\\TOOL.EXE", MockNode::file(12));
+            (fs, wt_id)
+        }
+
+        #[test]
+        fn unknown_access_denied_on_process_open_refuses_reuse_with_static_reason() {
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let current = mock_current_identity();
+            let excluded = HashSet::new();
+
+            let mut denied = MockProcessEntry::base(6001, "protected.exe");
+            denied.open = MockOpenBehavior::AccessDenied;
+            let mut exited = MockProcessEntry::base(6002, "gone.exe");
+            exited.open = MockOpenBehavior::Exited;
+            let ops = MockProcessOps::with_fs(vec![denied, exited], fs);
+
+            let err = super::super::sweep_windows_with(|| {
+                scan_holders_with(wt_id, &excluded, &current, &ops)
+            })
+            .expect_err("ERROR_ACCESS_DENIED on process open must refuse reuse");
+            assert!(err.to_string().contains(REASON_PROCESS_ACCESS_DENIED));
+            match err {
+                ProcError::HoldersDetected { holders } => {
+                    assert_eq!(
+                        holders,
+                        vec![HolderProcess {
+                            pid: 6001,
+                            image: Some("protected.exe".to_owned()),
+                            reason: Some(REASON_PROCESS_ACCESS_DENIED),
+                        }]
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn unknown_token_identity_unavailable_refuses_reuse_with_static_reason() {
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let current = mock_current_identity();
+            let excluded = HashSet::new();
+
+            let mut no_token = MockProcessEntry::base(6101, "service.exe");
+            no_token.token = MockTokenBehavior::Unavailable;
+            let mut cwd_no_token = MockProcessEntry::base(6102, "helper.exe");
+            cwd_no_token.cwd = MockCwdBehavior::TokenUnavailable;
+            let mut other_user = MockProcessEntry::base(6103, "other.exe");
+            other_user.token = MockTokenBehavior::DifferentUser;
+            let ops = MockProcessOps::with_fs(vec![no_token, cwd_no_token, other_user], fs);
+
+            let err = super::super::sweep_windows_with(|| {
+                scan_holders_with(wt_id, &excluded, &current, &ops)
+            })
+            .expect_err("unavailable token identity must refuse reuse");
+            assert!(err.to_string().contains(REASON_TOKEN_IDENTITY_UNAVAILABLE));
+            match err {
+                ProcError::HoldersDetected { holders } => {
+                    assert_eq!(
+                        holders,
+                        vec![
+                            HolderProcess {
+                                pid: 6101,
+                                image: Some("service.exe".to_owned()),
+                                reason: Some(REASON_TOKEN_IDENTITY_UNAVAILABLE),
+                            },
+                            HolderProcess {
+                                pid: 6102,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_TOKEN_IDENTITY_UNAVAILABLE),
+                            },
+                        ]
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn unknown_unreadable_cwd_including_protected_and_ui_access_refuses_with_static_reason() {
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let current = mock_current_identity();
+            let excluded = HashSet::new();
+
+            // Previously-cleared non-elevated/protected/UIAccess helper with exe outside and
+            // CWD AccessDenied must now refuse reuse as Unknown with static reason.
+            let mut cwd_denied = MockProcessEntry::base(6201, "ctfmon.exe");
+            cwd_denied.cwd = MockCwdBehavior::AccessDenied;
+            let mut cwd_unverified = MockProcessEntry::base(6202, "unreadable.exe");
+            cwd_unverified.cwd = MockCwdBehavior::Unverified;
+            let mut other_logon = MockProcessEntry::base(6203, "elevated.exe");
+            other_logon.token = MockTokenBehavior::SameUserOtherLogon;
+            let mut exited_after_denied = MockProcessEntry::base(6204, "exiting.exe");
+            exited_after_denied.cwd = MockCwdBehavior::AccessDenied;
+            exited_after_denied.liveness_after = Some(ProcessLiveness::Exited);
+            let mut cwd_exited = MockProcessEntry::base(6205, "done.exe");
+            cwd_exited.cwd = MockCwdBehavior::Exited;
+            let mut cwd_other_user = MockProcessEntry::base(6206, "other_user.exe");
+            cwd_other_user.cwd = MockCwdBehavior::DifferentUser;
+            let mut cwd_cross_logon = MockProcessEntry::base(6207, "cross_logon.exe");
+            cwd_cross_logon.cwd = MockCwdBehavior::CrossLogon;
+            let ops = MockProcessOps::with_fs(
+                vec![
+                    cwd_denied,
+                    cwd_unverified,
+                    other_logon,
+                    exited_after_denied,
+                    cwd_exited,
+                    cwd_other_user,
+                    cwd_cross_logon,
+                ],
+                fs,
             );
 
-            // Swap TOCTOU on second query_dir_entry fails closed to Unknown.
-            let mut swapped = MockNode::dir(40);
-            swapped.open_err = Some(STATUS_ACCESS_DENIED);
-            swapped.dir_entry_second_override = Some(DirEntryIdentity {
-                file_attributes: FILE_ATTRIBUTE_DIRECTORY,
-                file_id: [41; 16],
-            });
-            ops.add_node("C:\\PF\\SWAP", swapped);
-            ops.add_node("C:\\PF\\SWAP\\PKG", MockNode::dir(42));
-            ops.dir_queries.set(0);
+            let err = super::super::sweep_windows_with(|| {
+                scan_holders_with(wt_id, &excluded, &current, &ops)
+            })
+            .expect_err("unreadable CWD must refuse reuse");
+            let rendered = err.to_string();
+            assert!(rendered.contains(REASON_CWD_ACCESS_DENIED));
+            assert!(rendered.contains(REASON_CWD_UNREADABLE));
+            assert!(rendered.contains(REASON_CROSS_LOGON_PROCESS));
+            match err {
+                ProcError::HoldersDetected { holders } => {
+                    assert_eq!(
+                        holders,
+                        vec![
+                            HolderProcess {
+                                pid: 6201,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_CWD_ACCESS_DENIED),
+                            },
+                            HolderProcess {
+                                pid: 6202,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_CWD_UNREADABLE),
+                            },
+                            HolderProcess {
+                                pid: 6203,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_CROSS_LOGON_PROCESS),
+                            },
+                            HolderProcess {
+                                pid: 6207,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_CROSS_LOGON_PROCESS),
+                            },
+                        ]
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+
+            // Direct unit check on decide_cwd_holder: every unreadable state refuses unless exited.
             assert_eq!(
-                classify_path_against_checkout_with(Path::new(r"C:\pf\swap\pkg"), wt_id, &ops),
-                Containment::Unknown
+                decide_cwd_holder(
+                    CwdDecisionContext {
+                        same_logon: true,
+                        exe_state: Containment::Outside,
+                    },
+                    || Ok(CwdRead::AccessDenied),
+                    || false,
+                    |_| Containment::Outside,
+                )
+                .unwrap(),
+                HolderState::Unknown(REASON_CWD_ACCESS_DENIED)
+            );
+            assert_eq!(
+                decide_cwd_holder(
+                    CwdDecisionContext {
+                        same_logon: false,
+                        exe_state: Containment::Outside,
+                    },
+                    || panic!("cross-logon must fail closed before PROCESS_VM_READ"),
+                    || false,
+                    |_| Containment::Outside,
+                )
+                .unwrap(),
+                HolderState::Unknown(REASON_CROSS_LOGON_PROCESS)
+            );
+            assert_eq!(
+                decide_cwd_holder(
+                    CwdDecisionContext {
+                        same_logon: true,
+                        exe_state: Containment::Outside,
+                    },
+                    || Ok(CwdRead::DifferentUser),
+                    || false,
+                    |_| Containment::Outside,
+                )
+                .unwrap(),
+                HolderState::Clear
+            );
+            assert_eq!(
+                decide_cwd_holder(
+                    CwdDecisionContext {
+                        same_logon: true,
+                        exe_state: Containment::Inside,
+                    },
+                    || panic!("inside exe must return Holder before reading CWD"),
+                    || false,
+                    |_| Containment::Outside,
+                )
+                .unwrap(),
+                HolderState::Holder
+            );
+        }
+
+        #[test]
+        fn unknown_unproven_pid_start_time_and_recycled_launcher_pid_refuse_reuse() {
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let current = mock_current_identity();
+            let excluded = HashSet::new();
+
+            let mut no_start = MockProcessEntry::base(6301, "nostart.exe");
+            no_start.creation_time = None;
+            let mut zero_start = MockProcessEntry::base(6302, "zerostart.exe");
+            zero_start.creation_time = Some(0);
+            let mut unknown_liveness = MockProcessEntry::base(6303, "unproven.exe");
+            unknown_liveness.liveness = ProcessLiveness::Unknown;
+            let mut recycled_during_cwd = MockProcessEntry::base(6304, "recycled.exe");
+            recycled_during_cwd.cwd = MockCwdBehavior::IdentityUnproven;
+            let ops = MockProcessOps::with_fs(
+                vec![no_start, zero_start, unknown_liveness, recycled_during_cwd],
+                fs,
             );
 
-            // Two traverse-only dirs in a row fail closed to Unknown.
-            let mut inner_denied = MockNode::dir(43);
-            inner_denied.open_err = Some(STATUS_ACCESS_DENIED);
-            ops.add_node("C:\\PF\\WINAPPS\\DENIED2", inner_denied);
-            assert_eq!(
-                classify_path_against_checkout_with(
-                    Path::new(r"C:\pf\winapps\denied2\app.exe"),
-                    wt_id,
-                    &ops,
-                ),
-                Containment::Unknown
+            let err = super::super::sweep_windows_with(|| {
+                scan_holders_with(wt_id, &excluded, &current, &ops)
+            })
+            .expect_err("unproven PID start time or liveness must refuse reuse");
+            assert!(
+                err.to_string()
+                    .contains(REASON_PROCESS_IDENTITY_UNAVAILABLE)
             );
+            match err {
+                ProcError::HoldersDetected { holders } => {
+                    assert_eq!(
+                        holders,
+                        vec![
+                            HolderProcess {
+                                pid: 6301,
+                                image: Some("nostart.exe".to_owned()),
+                                reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                            },
+                            HolderProcess {
+                                pid: 6302,
+                                image: Some("zerostart.exe".to_owned()),
+                                reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                            },
+                            HolderProcess {
+                                pid: 6303,
+                                image: Some("unproven.exe".to_owned()),
+                                reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                            },
+                            HolderProcess {
+                                pid: 6304,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_PROCESS_IDENTITY_UNAVAILABLE),
+                            },
+                        ]
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
 
-            // Traverse-only dir that is a reparse point fails closed to Unknown.
-            let mut rep_denied = MockNode::reparse(
-                44,
-                FILE_ATTRIBUTE_DIRECTORY,
-                IO_REPARSE_TAG_MOUNT_POINT,
-                None,
-            );
-            rep_denied.open_err = Some(STATUS_ACCESS_DENIED);
-            ops.add_node("C:\\PF\\REPDENIED", rep_denied);
-            ops.add_node("C:\\PF\\REPDENIED\\PKG", MockNode::dir(45));
-            assert_eq!(
-                classify_path_against_checkout_with(Path::new(r"C:\pf\repdenied\pkg"), wt_id, &ops,),
-                Containment::Unknown
-            );
+            // Recycled launcher PID produces `ParentChainStop::Incomplete` and refuses reuse.
+            let incomplete_err = excluded_pids_from(
+                std::process::id(),
+                Some((
+                    100,
+                    ParentChain {
+                        chain: vec![(999, 50)],
+                        stop: ParentChainStop::Incomplete,
+                    },
+                )),
+            )
+            .expect_err("incomplete ancestor chain from recycled launcher PID must refuse reuse");
+            assert!(matches!(incomplete_err, ProcError::Io { .. }));
+        }
 
-            // Live NTFS verification of `NtQueryDirectoryFile(FileIdExtdDirectoryInformation)`
-            // including repeated `RestartScan = 1` queries and 128-bit ID equality.
+        #[test]
+        fn unknown_pinned_handle_unavailable_refuses_reuse_without_fallback_or_drive_reopen() {
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.add_node("C:\\PF", MockNode::dir(20));
+            let mut denied_mid = MockNode::dir(21);
+            denied_mid.open_err = Some(STATUS_ACCESS_DENIED);
+            fs.add_node("C:\\PF\\LOCKED", denied_mid);
+            fs.add_node("C:\\PF\\LOCKED\\SUB", MockNode::dir(22));
+            fs.add_node("C:\\PF\\LOCKED\\SUB\\APP.EXE", MockNode::file(23));
+
+            let current = mock_current_identity();
+            let excluded = HashSet::new();
+
+            let mut denied_exe = MockProcessEntry::base(6401, "app.exe");
+            denied_exe.image_path = Some(PathBuf::from(r"C:\pf\locked\sub\app.exe"));
+            let mut denied_cwd = MockProcessEntry::base(6402, "shell.exe");
+            denied_cwd.cwd = MockCwdBehavior::Path(PathBuf::from(r"C:\pf\locked\sub"));
+            let ops = MockProcessOps::with_fs(vec![denied_exe, denied_cwd], fs);
+
+            let err = super::super::sweep_windows_with(|| {
+                scan_holders_with(wt_id, &excluded, &current, &ops)
+            })
+            .expect_err("denied intermediate handle open must refuse reuse without fallback");
+            assert_eq!(
+                ops.fs.multi_component_opens.get(),
+                0,
+                "zero multi-component fallback opens allowed"
+            );
+            assert!(
+                ops.fs.opened_roots.borrow().iter().all(|r| r == "HV:3"),
+                "open_root must only open validated HarddiskVolume targets, never drive letters: {:?}",
+                ops.fs.opened_roots.borrow()
+            );
+            match err {
+                ProcError::HoldersDetected { holders } => {
+                    assert_eq!(
+                        holders,
+                        vec![
+                            HolderProcess {
+                                pid: 6401,
+                                image: Some("app.exe".to_owned()),
+                                reason: Some(REASON_EXECUTABLE_UNVERIFIED),
+                            },
+                            HolderProcess {
+                                pid: 6402,
+                                image: Some("tool.exe".to_owned()),
+                                reason: Some(REASON_CWD_UNVERIFIED),
+                            },
+                        ]
+                    );
+                }
+                other => panic!("expected HoldersDetected, got {other:?}"),
+            }
+
+            // Live WinFsOps::open_relative rejects multi-component and empty names outright.
             let parent = tempfile::tempdir().expect("tempdir");
-            let child = parent.path().join("entry_dir");
-            std::fs::create_dir(&child).expect("create child dir");
-            let expected_id = checkout_file_id(&child).expect("child file id");
-            let mut parent_wide: Vec<u16> = parent.path().as_os_str().encode_wide().collect();
-            parent_wide.push(0);
-            // SAFETY: `parent_wide` is null-terminated UTF-16 for the live tempdir.
-            let raw_parent = unsafe {
-                CreateFileW(
-                    parent_wide.as_ptr(),
-                    FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                    ptr::null_mut(),
-                )
-            };
-            assert!(!raw_parent.is_null() && raw_parent != INVALID_HANDLE_VALUE);
-            // SAFETY: `CreateFileW` succeeded.
-            let parent_handle = unsafe { OwnedHandle::from_raw_handle(raw_parent.cast()) };
-            let list_handle = WinFsOps
-                .open_relative(
-                    &parent_handle,
-                    &[],
-                    FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                    FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-                )
-                .expect("reopen parent with FILE_LIST_DIRECTORY");
-            let comp = wide("entry_dir");
-            let first = WinFsOps
-                .query_dir_entry(&list_handle, &comp)
-                .expect("first NtQueryDirectoryFile");
-            let second = WinFsOps
-                .query_dir_entry(&list_handle, &comp)
-                .expect("second NtQueryDirectoryFile with RestartScan");
-            assert_eq!(first, second);
-            assert_eq!(first.file_id, expected_id.file_id);
-            assert_ne!(first.file_attributes & FILE_ATTRIBUTE_DIRECTORY, 0);
-            assert_eq!(first.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
-
-            // Live `WindowsApps` traversal check when present on Windows 11.
-            let winapps_dir = Path::new(r"C:\Program Files\WindowsApps");
-            if winapps_dir.exists() {
+            let mut hops = 0usize;
+            let validated = parse_input_local_path(parent.path())
+                .and_then(|p| validate_and_resolve_local_root(p, &mut hops, &WinFsOps))
+                .expect("validated local root");
+            let root_handle = WinFsOps.open_root(&validated.root).expect("open root");
+            for bad_name in ["", r"a\b", "a/b"] {
                 assert_eq!(
-                    classify_path_against_checkout(
-                        &winapps_dir.join("nonexistent_pkg_probe").join("app.exe"),
-                        expected_id,
-                    ),
-                    Containment::Outside
+                    WinFsOps
+                        .open_relative(
+                            &root_handle,
+                            &wide(bad_name),
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                        )
+                        .unwrap_err(),
+                    STATUS_OBJECT_NAME_INVALID,
+                    "bad relative name {bad_name:?} must fail closed"
                 );
             }
         }
 
         #[test]
-        fn holder_state_and_protected_helper_matrix_fails_closed_for_elevated_and_non_protected() {
-            // Exhaustive 32-row truth table for `is_non_elevated_os_protected_helper`.
-            for same_logon in [false, true] {
-                for elevated in [false, true] {
-                    for exe_outside in [false, true] {
-                        for kernel_protected in [false, true] {
-                            for ui_access in [false, true] {
-                                let traits = ProtectedHelperTraits {
-                                    same_logon,
-                                    elevated,
-                                    exe_outside,
-                                    kernel_protected,
-                                    ui_access,
-                                };
-                                let expected_clear = same_logon
-                                    && !elevated
-                                    && exe_outside
-                                    && (kernel_protected || ui_access);
-                                assert_eq!(
-                                    is_non_elevated_os_protected_helper(traits),
-                                    expected_clear,
-                                    "traits={traits:?}"
-                                );
-                                let exe_state = if exe_outside {
-                                    Containment::Outside
-                                } else {
-                                    Containment::Unknown
-                                };
-                                let decision = decide_cwd_holder(
-                                    CwdDecisionContext {
-                                        pid: 4242,
-                                        same_logon,
-                                        still_running_other_logon: !same_logon,
-                                        exe_state,
-                                    },
-                                    || Ok(CwdRead::AccessDenied),
-                                    || Some(traits),
-                                    || true,
-                                    |_| Containment::Outside,
-                                )
-                                .unwrap();
-                                assert_eq!(
-                                    decision,
-                                    if expected_clear {
-                                        HolderState::Clear
-                                    } else {
-                                        HolderState::Unknown
-                                    },
-                                    "decide_cwd_holder mismatch for traits={traits:?}"
-                                );
-                            }
-                        }
-                    }
+        fn unknown_network_and_directory_mounted_volume_cwd_refuse_reuse() {
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            fs.drive_types.insert(b'Z', DRIVE_REMOTE);
+            fs.drive_types.insert(b'R', DRIVE_FIXED);
+            fs.dos_devices
+                .insert(b'R', wide(r"\Device\LanmanRedirector\;R:0000\srv\share"));
+            fs.add_node("C:\\MNT", MockNode::dir(30));
+            fs.add_node(
+                "C:\\MNT\\VOL",
+                MockNode::reparse(
+                    31,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    IO_REPARSE_TAG_MOUNT_POINT,
+                    Some(ReparseTarget::Absolute(wide(
+                        r"\??\Volume{11111111-2222-3333-4444-555555555555}\",
+                    ))),
+                ),
+            );
+            fs.add_node(
+                "C:\\MNT\\NET",
+                MockNode::reparse(
+                    32,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    IO_REPARSE_TAG_MOUNT_POINT,
+                    Some(ReparseTarget::Absolute(wide(r"\??\UNC\192.0.2.1\share"))),
+                ),
+            );
+
+            let current = mock_current_identity();
+            let excluded = HashSet::new();
+
+            let cases = [
+                (6501, r"\\192.0.2.1\share\dir"),
+                (6502, r"\\?\UNC\192.0.2.1\share\dir"),
+                (6503, r"Z:\mapped\dir"),
+                (6504, r"R:\redirector\dir"),
+                (
+                    6505,
+                    r"\\?\Volume{11111111-2222-3333-4444-555555555555}\dir",
+                ),
+                (6506, r"C:\mnt\vol"),
+                (6507, r"C:\mnt\vol\subdir"),
+                (6508, r"C:\mnt\net\subdir"),
+            ];
+            let entries: Vec<MockProcessEntry> = cases
+                .iter()
+                .map(|(pid, cwd)| {
+                    let mut entry = MockProcessEntry::base(*pid, "shell.exe");
+                    entry.cwd = MockCwdBehavior::Path(PathBuf::from(cwd));
+                    entry
+                })
+                .collect();
+            let ops = MockProcessOps::with_fs(entries, fs);
+
+            let err = super::super::sweep_windows_with(|| {
+                scan_holders_with(wt_id, &excluded, &current, &ops)
+            })
+            .expect_err("network and directory-mounted volume CWDs must refuse reuse");
+            assert!(err.to_string().contains(REASON_CWD_UNVERIFIED));
+            match err {
+                ProcError::HoldersDetected { holders } => {
+                    let expected: Vec<HolderProcess> = cases
+                        .iter()
+                        .map(|(pid, _)| HolderProcess {
+                            pid: *pid,
+                            image: Some("tool.exe".to_owned()),
+                            reason: Some(REASON_CWD_UNVERIFIED),
+                        })
+                        .collect();
+                    assert_eq!(holders, expected);
                 }
+                other => panic!("expected HoldersDetected, got {other:?}"),
             }
-
-            // Elevated processes with kernel protection or UIAccess return Unknown.
-            let elevated_protected = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5001,
-                    same_logon: true,
-                    still_running_other_logon: false,
-                    exe_state: Containment::Outside,
-                },
-                || Ok(CwdRead::AccessDenied),
-                || {
-                    Some(ProtectedHelperTraits {
-                        same_logon: true,
-                        elevated: true,
-                        exe_outside: true,
-                        kernel_protected: true,
-                        ui_access: true,
-                    })
-                },
-                || true,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(elevated_protected, HolderState::Unknown);
-
-            // Non-elevated, non-protected process denying PROCESS_VM_READ -> Unknown.
-            let ordinary_denied = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5002,
-                    same_logon: true,
-                    still_running_other_logon: false,
-                    exe_state: Containment::Outside,
-                },
-                || Ok(CwdRead::AccessDenied),
-                || {
-                    Some(ProtectedHelperTraits {
-                        same_logon: true,
-                        elevated: false,
-                        exe_outside: true,
-                        kernel_protected: false,
-                        ui_access: false,
-                    })
-                },
-                || true,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(ordinary_denied, HolderState::Unknown);
-
-            // Failed token/protection query fails closed -> Unknown.
-            let query_failed = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5003,
-                    same_logon: true,
-                    still_running_other_logon: false,
-                    exe_state: Containment::Outside,
-                },
-                || Ok(CwdRead::AccessDenied),
-                || None,
-                || true,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(query_failed, HolderState::Unknown);
-
-            // Cross-logon running skips PROCESS_VM_READ and returns Unknown; exited returns Clear.
-            let cross_logon_running = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5004,
-                    same_logon: false,
-                    still_running_other_logon: true,
-                    exe_state: Containment::Outside,
-                },
-                || panic!("cross-logon holder must fail closed before PROCESS_VM_READ"),
-                || None,
-                || true,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(cross_logon_running, HolderState::Unknown);
-
-            let cross_logon_exited = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5005,
-                    same_logon: false,
-                    still_running_other_logon: false,
-                    exe_state: Containment::Outside,
-                },
-                || panic!("exited cross-logon process must not attempt PROCESS_VM_READ"),
-                || None,
-                || false,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(cross_logon_exited, HolderState::Clear);
-
-            // Exited after AccessDenied returns Clear.
-            let denied_after_exit = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5006,
-                    same_logon: true,
-                    still_running_other_logon: false,
-                    exe_state: Containment::Outside,
-                },
-                || Ok(CwdRead::AccessDenied),
-                || None,
-                || false,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(denied_after_exit, HolderState::Clear);
-
-            // Executable inside checkout yields Holder even with protected traits.
-            let exe_inside = decide_cwd_holder(
-                CwdDecisionContext {
-                    pid: 5007,
-                    same_logon: true,
-                    still_running_other_logon: false,
-                    exe_state: Containment::Inside,
-                },
-                || panic!("inside executable must return Holder before reading CWD"),
-                || None,
-                || true,
-                |_| Containment::Outside,
-            )
-            .unwrap();
-            assert_eq!(exe_inside, HolderState::Holder);
         }
 
         #[test]
@@ -4647,10 +4684,11 @@ mod platform {
 
             let oversized = "a".repeat(32_768);
             let oversized_wide = wide(&oversized);
-            let root = parse_input_local_path(parent.path())
-                .expect("parse tempdir")
-                .root;
-            let root_handle = WinFsOps.open_root(&root).expect("open root");
+            let mut hops = 0usize;
+            let validated = parse_input_local_path(parent.path())
+                .and_then(|p| validate_and_resolve_local_root(p, &mut hops, &WinFsOps))
+                .expect("validate tempdir root");
+            let root_handle = WinFsOps.open_root(&validated.root).expect("open root");
             assert_eq!(
                 WinFsOps
                     .open_relative(
@@ -4666,72 +4704,6 @@ mod platform {
                 classify_path_against_checkout(&parent.path().join(&oversized), checkout_id),
                 Containment::Unknown
             );
-        }
-
-        #[test]
-        fn parse_file_id_extd_dir_info_rejects_empty_and_dot_names_and_keeps_short_names() {
-            fn make_dir_info_buf(attrs: u32, file_id: [u8; 16], name_units: &[u16]) -> Vec<u8> {
-                let header_len = size_of::<FileIdExtdDirInfoHeader>();
-                let name_bytes = name_units.len() * 2;
-                let mut buf = vec![0u8; header_len + name_bytes];
-                let attr_off = offset_of!(FileIdExtdDirInfoHeader, file_attributes);
-                let name_len_off = offset_of!(FileIdExtdDirInfoHeader, file_name_length);
-                let file_id_off = offset_of!(FileIdExtdDirInfoHeader, file_id);
-                buf[attr_off..attr_off + 4].copy_from_slice(&attrs.to_ne_bytes());
-                buf[name_len_off..name_len_off + 4]
-                    .copy_from_slice(&u32::try_from(name_bytes).expect("fits u32").to_ne_bytes());
-                buf[file_id_off..file_id_off + 16].copy_from_slice(&file_id);
-                for (i, &unit) in name_units.iter().enumerate() {
-                    let off = header_len + i * 2;
-                    buf[off..off + 2].copy_from_slice(&unit.to_ne_bytes());
-                }
-                buf
-            }
-
-            let valid_id = [7u8; 16];
-            let expected = DirEntryIdentity {
-                file_attributes: FILE_ATTRIBUTE_DIRECTORY,
-                file_id: valid_id,
-            };
-
-            assert_eq!(
-                parse_file_id_extd_dir_info(&make_dir_info_buf(
-                    FILE_ATTRIBUTE_DIRECTORY,
-                    valid_id,
-                    &wide("WindowsApps"),
-                )),
-                Some(expected)
-            );
-            assert_eq!(
-                parse_file_id_extd_dir_info(&make_dir_info_buf(
-                    FILE_ATTRIBUTE_DIRECTORY,
-                    valid_id,
-                    &wide("PROGRA~1"),
-                )),
-                Some(expected)
-            );
-            for rejected in [&[][..], &wide("."), &wide(".."), &wide("a\0b")] {
-                assert_eq!(
-                    parse_file_id_extd_dir_info(&make_dir_info_buf(
-                        FILE_ATTRIBUTE_DIRECTORY,
-                        valid_id,
-                        rejected,
-                    )),
-                    None
-                );
-            }
-            assert_eq!(
-                parse_file_id_extd_dir_info(&make_dir_info_buf(
-                    FILE_ATTRIBUTE_DIRECTORY,
-                    [0u8; 16],
-                    &wide("WindowsApps"),
-                )),
-                None
-            );
-            let mut truncated =
-                make_dir_info_buf(FILE_ATTRIBUTE_DIRECTORY, valid_id, &wide("WindowsApps"));
-            truncated.pop();
-            assert_eq!(parse_file_id_extd_dir_info(&truncated), None);
         }
 
         #[cfg(target_pointer_width = "64")]
@@ -4784,10 +4756,10 @@ mod platform {
             let rendered = err.to_string();
             match &err {
                 ProcError::HoldersDetected { holders } => {
-                    assert_os_and_protected_helpers_absent(holders);
                     assert!(
                         holders.iter().any(|entry| {
                             entry.pid == holder_pid
+                                && entry.reason.is_none()
                                 && entry
                                     .image
                                     .as_deref()
@@ -4799,6 +4771,7 @@ mod platform {
                         assert!(
                             holders.iter().any(|entry| {
                                 entry.pid == pid
+                                    && entry.reason.is_none()
                                     && entry.image.as_deref().is_some_and(|name| {
                                         name.eq_ignore_ascii_case("findstr.exe")
                                     })
@@ -4865,8 +4838,7 @@ mod platform {
             if let Some(pid) = wow64_bystander_pid {
                 forbidden.push(pid);
             }
-            assert_sweep_clear_of_test_and_standard_processes(checkout_dir.path(), &forbidden)
-                .await;
+            assert_sweep_clear_of_test_processes(checkout_dir.path(), &forbidden).await;
             assert!(
                 bystander
                     .try_wait()
@@ -4933,10 +4905,10 @@ mod platform {
                 .expect_err("executable inside checkout must refuse removal");
             match &err {
                 ProcError::HoldersDetected { holders } => {
-                    assert_os_and_protected_helpers_absent(holders);
                     assert!(
                         holders.iter().any(|entry| {
                             entry.pid == exe_pid
+                                && entry.reason.is_none()
                                 && entry
                                     .image
                                     .as_deref()
@@ -4961,11 +4933,8 @@ mod platform {
             );
 
             exe_holder.stop();
-            assert_sweep_clear_of_test_and_standard_processes(
-                checkout_dir.path(),
-                &[exe_pid, bystander_pid],
-            )
-            .await;
+            assert_sweep_clear_of_test_processes(checkout_dir.path(), &[exe_pid, bystander_pid])
+                .await;
         }
 
         #[test]
@@ -5101,14 +5070,17 @@ mod platform {
                     HolderProcess {
                         pid: 420,
                         image: None,
+                        reason: None,
                     },
                     HolderProcess {
                         pid: 105,
                         image: None,
+                        reason: Some(REASON_PROCESS_ACCESS_DENIED),
                     },
                     HolderProcess {
                         pid: 420,
                         image: Some("tool.exe".to_owned()),
+                        reason: None,
                     },
                 ])
             })
@@ -5117,7 +5089,7 @@ mod platform {
             assert_eq!(scans, 1);
             assert_eq!(
                 err.to_string(),
-                "worktree has active process holders: 105 (unknown), 420 (tool.exe)"
+                "worktree has active process holders: 105 (unknown: process access denied), 420 (tool.exe)"
             );
             match err {
                 ProcError::HoldersDetected { holders } => {
@@ -5127,10 +5099,12 @@ mod platform {
                             HolderProcess {
                                 pid: 105,
                                 image: None,
+                                reason: Some(REASON_PROCESS_ACCESS_DENIED),
                             },
                             HolderProcess {
                                 pid: 420,
                                 image: Some("tool.exe".to_owned()),
+                                reason: None,
                             },
                         ]
                     );

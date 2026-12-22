@@ -3,21 +3,30 @@
 use std::io;
 use std::path::PathBuf;
 
-/// A process holding a checkout directory or executable.
+/// A process holding a checkout directory or executable, or an unverified
+/// process that prevents checkout reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HolderProcess {
     /// Process identifier.
     pub pid: u32,
     /// Executable image basename when available.
     pub image: Option<String>,
+    /// Static refusal reason when the process could not be verified clear.
+    pub reason: Option<&'static str>,
 }
 
 fn format_holders(holders: &[HolderProcess]) -> String {
     holders
         .iter()
-        .map(|holder| match holder.image.as_deref() {
-            Some(image) if !image.is_empty() => format!("{} ({image})", holder.pid),
-            _ => format!("{} (unknown)", holder.pid),
+        .map(|holder| {
+            let image = match holder.image.as_deref() {
+                Some(image) if !image.is_empty() => image,
+                _ => "unknown",
+            };
+            match holder.reason {
+                Some(reason) => format!("{} ({image}: {reason})", holder.pid),
+                None => format!("{} ({image})", holder.pid),
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")
