@@ -286,6 +286,7 @@ impl Output {
 pub(crate) struct Normalizer {
     turn: Option<TurnId>,
     open: Option<OpenText>,
+    other_output: bool,
     tools: HashMap<String, ToolEntry>,
     /// Keys of tool calls in the order they reached a terminal status: the
     /// eviction queue once [`MAX_TOOLS`] entries are tracked (O(1) per new
@@ -361,7 +362,18 @@ impl Normalizer {
     /// echo the user's message back as `user_message_chunk`.
     pub(crate) fn begin_turn(&mut self, turn: TurnId, echo: String) {
         self.turn = Some(turn);
+        self.other_output = false;
         self.expect_echo(echo);
+    }
+
+    pub(crate) fn note_other_output(&mut self) {
+        self.other_output = true;
+    }
+
+    pub(crate) fn sole_assistant_text(&self) -> Option<&str> {
+        let open = self.open.as_ref()?;
+        (!self.other_output && open.kind == TextKind::Assistant && !open.truncated)
+            .then_some(open.text.as_str())
     }
 
     pub(crate) fn expect_echo(&mut self, echo: String) {
@@ -418,6 +430,12 @@ impl Normalizer {
 
     /// Normalizes one update.
     pub(crate) fn update(&mut self, update: SessionUpdate, out: &mut Output) {
+        self.other_output |= !matches!(
+            &update,
+            SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::UserMessageChunk(_)
+                | SessionUpdate::AvailableCommandsUpdate(_)
+        );
         match update {
             SessionUpdate::UserMessageChunk(chunk) => self.chunk(TextKind::User, chunk, out),
             SessionUpdate::AgentMessageChunk(chunk) => self.chunk(TextKind::Assistant, chunk, out),
@@ -491,6 +509,7 @@ impl Normalizer {
 
     fn chunk(&mut self, kind: TextKind, chunk: acp::ContentChunk, out: &mut Output) {
         let AcpContent::Text(text) = chunk.content else {
+            self.other_output = true;
             debug_notice(
                 out,
                 "unsupported_content",
@@ -621,6 +640,7 @@ impl Normalizer {
         if open.kind == TextKind::User && open.text.is_empty() {
             return;
         }
+        self.other_output = true;
         out.push(self.text_item(&open));
     }
 

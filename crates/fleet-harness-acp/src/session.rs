@@ -7255,6 +7255,7 @@ impl Actor {
             self.norm.update(update, &mut self.out);
         } else {
             tracing::debug!("undecodable session update");
+            self.norm.note_other_output();
             unknown(&mut self.out, "undecodable session update");
         }
     }
@@ -7287,7 +7288,10 @@ impl Actor {
                 self.account_refusal(refusal);
                 self.then_flush().await
             }
-            Inbound::Form(form, responder) => self.on_form(*form, responder).await,
+            Inbound::Form(form, responder) => {
+                self.norm.note_other_output();
+                self.on_form(*form, responder).await
+            }
             Inbound::PromptDone {
                 origin_route,
                 first_sequence,
@@ -7835,6 +7839,7 @@ impl Actor {
             self.account_refusal(refusal);
         }
         if refused.without_details > 0 {
+            self.norm.note_other_output();
             Self::count_permissions(
                 &mut self.shared.turns.lock(),
                 refused.without_details,
@@ -7926,6 +7931,7 @@ impl Actor {
         if self.norm.turn().is_none() {
             return false;
         }
+        self.norm.note_other_output();
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
         let agy = turns.agy_permissions;
@@ -8517,15 +8523,15 @@ impl Actor {
             return Flow::Continue;
         };
         let confirmed_point = result.is_ok();
-        // A usage-limit stop is read only from the agent's own structured
-        // error, never from assistant text (a model can write any text).
-        let limit = match &result {
-            Err(error) if !active.cancelled && !active.compacting => self.limit_of_error(error),
-            _ => None,
-        };
+        let limit = self.prompt_limit(&result, &active, last_sequence);
         let (outcome, usage) = match result {
             Ok(response) => (
-                if active.cancelled
+                if let Some(limit) = &limit {
+                    TurnOutcome::Failed {
+                        message: crate::limits::describe(limit).to_owned(),
+                        retryable: false,
+                    }
+                } else if active.cancelled
                     && (active.steered
                         || active.interrupted_on_form
                         || last_sequence != first_sequence)
@@ -8604,23 +8610,38 @@ impl Actor {
             .await
     }
 
-    /// The usage limit a `session/prompt` error reports, for an agent with
-    /// [`limit_stops`](AcpAgentConfig::limit_stops): read from the error's own
-    /// message and `data` ([`limits::classify_error`](crate::limits::classify_error)),
-    /// never from assistant text. `None` for a sign-in error.
-    fn limit_of_error(
+    fn prompt_limit(
         &self,
-        error: &agent_client_protocol::Error,
+        result: &PromptResult,
+        active: &ActiveTurn,
+        last_sequence: u64,
     ) -> Option<fleet_core::event::LimitNotice> {
-        if !self.shared.agent.limit_stops
-            || error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-        {
+        if !self.shared.agent.limit_stops || active.cancelled || active.compacting {
             return None;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        crate::limits::classify_error(&error.message, error.data.as_ref(), now)
+        match result {
+            Err(error) if error.code != agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                crate::limits::classify_error(
+                    &error.message,
+                    error.data.as_ref(),
+                    jiff::Timestamp::now().as_second(),
+                )
+            }
+            Ok(reply)
+                if self.shared.agent.antigravity_preset.is_some()
+                    && !self.shared.conn.key.routed
+                    && !active.steered
+                    && active.first_sequence == last_sequence
+                    && reply.stop_reason == acp::StopReason::EndTurn
+                    && reply.usage.is_none() =>
+            {
+                crate::limits::standalone_quota(
+                    self.norm.sole_assistant_text()?,
+                    jiff::Timestamp::now().as_second(),
+                )
+            }
+            _ => None,
+        }
     }
 
     async fn on_cancel_timeout(&mut self) -> Flow {
