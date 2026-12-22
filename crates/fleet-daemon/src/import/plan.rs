@@ -6,7 +6,7 @@
 //! The same judgement produces the plan an interface shows and the work
 //! `apply` does, so the two cannot disagree about a name or a source.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use fleet_core::ProjectId;
@@ -17,8 +17,9 @@ use fleet_core::plugins::{PluginEntry, PluginSource};
 use fleet_git::{Priority, attach};
 use fleet_import::{GitOrigin, Intent, McpIntent, ProjectIntent, SkillIntent, SourceItem};
 
+use super::wrapper::{StagingDirError, WrapperRejectKind, WrapperRejection};
 use crate::kernel::Deps;
-use crate::projects::checkout_key;
+use crate::projects::{CheckoutKey, checkout_key};
 
 /// What fleet has, read once per scan or apply.
 #[derive(Debug)]
@@ -38,10 +39,93 @@ pub(super) struct FleetView {
     pub(super) configured_staging: PathBuf,
     /// `item id -> wrapper plugin` from the staging ledgers.
     pub(super) ledgers: HashMap<String, String>,
+    /// Wrapper plugins whose directory or staging ledger was rejected.
+    pub(super) rejected_ledgers: BTreeMap<String, WrapperRejection>,
+    /// Set when the staging directory itself could not be opened safely.
+    pub(super) staging_ledger_error: Option<StagingDirError>,
     /// Fleet's own data directory (never a project's checkout).
     pub(super) home: PathBuf,
     /// Whether `AddProject` can seed a remote project from a local clone.
     pub(super) seeding: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLUGIN_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pre-indexed legacy MCP wrapper lookups built once per [`FleetView`].
+#[derive(Debug, Default)]
+pub(super) struct McpWrapperIndex {
+    /// Set when a staging error prevents verifying an owned legacy MCP wrapper.
+    staging_blocks_all: bool,
+    /// Server names matched by catalog `canopy-mcp-*` wrappers during a staging error.
+    staging_matched_servers: HashSet<String>,
+    /// Server name -> lexicographically smallest rejected `canopy-mcp-*` plugin matching it.
+    direct_rejected: HashMap<String, String>,
+    /// Lexicographically smallest owned rejected `canopy-mcp-*` plugin for fallback conflicts.
+    fallback_rejected: Option<String>,
+}
+
+impl McpWrapperIndex {
+    pub(super) fn build(view: &FleetView) -> Self {
+        if view.staging_ledger_error.is_none() && view.rejected_ledgers.is_empty() {
+            return Self::default();
+        }
+        let mut index = Self::default();
+        let has_staging_error = view.staging_ledger_error.is_some();
+        for (plugin, entry) in &view.plugins {
+            #[cfg(test)]
+            PLUGIN_SCAN_VISITS.with(|count| count.set(count.get() + 1));
+
+            let Some(suffix) = plugin.strip_prefix("canopy-mcp-") else {
+                continue;
+            };
+            let owned = view.is_owned(entry, plugin);
+            if has_staging_error {
+                if owned {
+                    index.staging_blocks_all = true;
+                }
+                if !suffix.is_empty() {
+                    index.staging_matched_servers.insert(suffix.to_owned());
+                }
+                for server in &entry.inventory.mcp_servers {
+                    index
+                        .staging_matched_servers
+                        .insert(server.name.to_string());
+                }
+            } else if view.rejected_ledgers.contains_key(plugin) {
+                if !suffix.is_empty() {
+                    insert_smallest(&mut index.direct_rejected, suffix, plugin);
+                }
+                for server in &entry.inventory.mcp_servers {
+                    insert_smallest(&mut index.direct_rejected, &server.name, plugin);
+                }
+                if owned
+                    && index
+                        .fallback_rejected
+                        .as_deref()
+                        .is_none_or(|best| plugin.as_str() < best)
+                {
+                    index.fallback_rejected = Some(plugin.clone());
+                }
+            }
+        }
+        index
+    }
+}
+
+fn insert_smallest(map: &mut HashMap<String, String>, key: &str, plugin: &str) {
+    match map.get_mut(key) {
+        Some(best) if plugin < best.as_str() => {
+            best.clear();
+            best.push_str(plugin);
+        }
+        Some(_) => {}
+        None => {
+            map.insert(key.to_owned(), plugin.to_owned());
+        }
+    }
 }
 
 impl FleetView {
@@ -50,6 +134,83 @@ impl FleetView {
             if path == &self.staging.join(name).join("plugin")
                 || path == &self.configured_staging.join(name).join("plugin"))
     }
+
+    /// Returns a conflict message if a staging-directory error or rejected
+    /// legacy MCP wrapper ledger prevents verifying ownership for `intent`.
+    pub(super) fn mcp_ledger_conflict(
+        &self,
+        index: &McpWrapperIndex,
+        intent: &McpIntent,
+    ) -> Option<String> {
+        let action = format!("importing `{}`", intent.name);
+        if let Some(error) = &self.staging_ledger_error {
+            let blocked =
+                index.staging_blocks_all || index.staging_matched_servers.contains(&intent.name);
+            return blocked.then(|| staging_dir_conflict_reason(error, &action));
+        }
+        if let Some(plugin) = index.direct_rejected.get(&intent.name)
+            && let Some(rejection) = self.rejected_ledgers.get(plugin)
+        {
+            return Some(wrapper_rejection_reason(plugin, rejection, &action, true));
+        }
+        if let Some(plugin) = index.fallback_rejected.as_deref()
+            && let Some(rejection) = self.rejected_ledgers.get(plugin)
+        {
+            return Some(wrapper_rejection_reason(plugin, rejection, &action, false));
+        }
+        None
+    }
+}
+
+fn staging_dir_conflict_reason(error: &StagingDirError, action: &str) -> String {
+    format!(
+        "The {} could not be verified ({}); remove any symbolic link or reparse point \
+         and restore directory access, then rescan before {action}",
+        error.level.label(),
+        error.detail
+    )
+}
+
+fn wrapper_rejection_reason(
+    plugin: &str,
+    rejection: &WrapperRejection,
+    action: &str,
+    direct: bool,
+) -> String {
+    match rejection.kind {
+        WrapperRejectKind::RefusedLink => {
+            if direct {
+                format!(
+                    "Staged wrapper `{plugin}` was refused ({}); remove or replace the \
+                     symbolic link or reparse point and rescan before {action}",
+                    rejection.detail
+                )
+            } else {
+                format!(
+                    "Cannot verify wrapper ownership because staged wrapper `{plugin}` was \
+                     refused ({}); remove or replace the symbolic link or reparse point and \
+                     rescan before {action}",
+                    rejection.detail
+                )
+            }
+        }
+        WrapperRejectKind::RejectedLedger => {
+            if direct {
+                format!(
+                    "Wrapper `{plugin}` has a rejected importer ledger ({}); repair or remove \
+                     its `import.json` ledger (at most 1 MiB) and rescan before {action}",
+                    rejection.detail
+                )
+            } else {
+                format!(
+                    "Cannot verify wrapper ownership because legacy wrapper `{plugin}` has a \
+                     rejected importer ledger ({}); repair or remove its `import.json` ledger \
+                     (at most 1 MiB) and rescan before {action}",
+                    rejection.detail
+                )
+            }
+        }
+    }
 }
 
 /// What the git probe of a checkout found.
@@ -57,22 +218,68 @@ impl FleetView {
 pub(super) struct Probe {
     /// The checkout's canonical path.
     pub(super) canonical: Option<PathBuf>,
+    /// Resolved checkout key for `canonical` (computed on a blocking worker).
+    pub(super) checkout_key: Option<CheckoutKey>,
     /// `remote.origin.url`, credentials removed.
     pub(super) origin: Option<String>,
+    /// Why the checkout path cannot be used on this host.
+    pub(super) unavailable: Option<String>,
+}
+
+#[cfg(windows)]
+async fn probe_windows_start(
+    repo: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+    read_origin: impl FnOnce(&Path) -> attach::OriginRead + Send + 'static,
+) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
+    let owned = repo.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || {
+        let (canon, key) = crate::projects::resolve_local_checkout(&owned, override_drive)?;
+        let read = read_origin(&canon);
+        Ok::<_, std::io::Error>((canon, key, read))
+    })
+    .await;
+    match res {
+        Ok(Ok(ok)) => Ok(ok),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Some(
+            "The checkout path must stay on a non-removable local drive".to_owned(),
+        )),
+        Ok(Err(e)) => Err(Some(format!("Cannot inspect checkout path: {e}"))),
+        Err(_) => Err(Some("Cannot inspect checkout path".to_owned())),
+    }
 }
 
 /// Reads a checkout without changing it: its canonical path and `origin`.
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
+    #[cfg(windows)]
+    let (canonical, checkout_key, read) =
+        match probe_windows_start(repo, None, attach::read_origin_url).await {
+            Ok((c, k, r)) => (Some(c), Some(k), r),
+            Err(unavailable) => {
+                return Probe {
+                    unavailable,
+                    ..Probe::default()
+                };
+            }
+        };
+    #[cfg(not(windows))]
     let canonical = tokio::fs::canonicalize(repo).await.ok();
     let target = canonical.as_deref().unwrap_or(repo);
     // The config file answers almost always, at the cost of a few small reads;
     // `git config` (35-60 ms a process, per project) only for what it cannot
     // read with certainty.
-    let read = {
+    #[cfg(not(windows))]
+    let (read, checkout_key) = {
         let target = target.to_owned();
-        tokio::task::spawn_blocking(move || attach::read_origin_url(&target))
-            .await
-            .unwrap_or(attach::OriginRead::NeedsGit)
+        let key_path = canonical.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = attach::read_origin_url(&target);
+            let key = key_path.as_deref().map(checkout_key);
+            (read, key)
+        })
+        .await
+        .unwrap_or((attach::OriginRead::NeedsGit, None))
     };
     let origin = match read {
         attach::OriginRead::Url(url) => Some(url),
@@ -84,7 +291,12 @@ pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     }
     .map(|url| strip_credentials(&url))
     .filter(|url| !url.is_empty());
-    Probe { canonical, origin }
+    Probe {
+        canonical,
+        checkout_key,
+        origin,
+        unavailable: None,
+    }
 }
 
 /// `https://user:pass@host/x` -> `https://host/x`.
@@ -208,7 +420,8 @@ pub(super) fn judge<'a>(
     items: &'a [SourceItem],
     probes: &HashMap<usize, Probe>,
 ) -> Vec<Judged<'a>> {
-    let mcp_names = assign_mcp_names(view, items);
+    let mcp_wrappers = McpWrapperIndex::build(view);
+    let mcp_names = assign_mcp_names(view, &mcp_wrappers, items);
     items
         .iter()
         .enumerate()
@@ -221,7 +434,9 @@ pub(super) fn judge<'a>(
                 Intent::Marketplace(m) => judge_marketplace(view, item, &m.url),
                 Intent::Plugin(p) => judge_plugin(view, item, &p.name, &p.origin),
                 Intent::Skill(s) => judge_skill(view, item, s),
-                Intent::McpServer(m) => judge_mcp(view, item, m, mcp_names.get(&index)),
+                Intent::McpServer(m) => {
+                    judge_mcp(view, &mcp_wrappers, item, m, mcp_names.get(&index))
+                }
                 Intent::McpMigration { plugin, server } => {
                     judge_mcp_migration(view, items, item, plugin, server)
                 }
@@ -239,6 +454,9 @@ fn judge_project<'a>(
     probe: Option<&Probe>,
 ) -> Judged<'a> {
     let probe = probe.cloned().unwrap_or_default();
+    if let Some(reason) = &probe.unavailable {
+        return Judged::settled(item, ImportState::Unavailable, reason.clone());
+    }
     if let Some(repo) = probe.canonical.as_ref().or(intent.repo.as_ref())
         && repo.starts_with(&view.home)
     {
@@ -259,7 +477,12 @@ fn judge_project<'a>(
     if let Some(origin) = &probe.origin {
         facts.push(ImportFact::new("Remote", origin.clone()));
     }
-    if let Some(existing) = find_project(view, probe.canonical.as_deref(), remote.as_deref()) {
+    if let Some(existing) = find_project(
+        view,
+        probe.checkout_key.as_ref(),
+        probe.canonical.as_deref(),
+        remote.as_deref(),
+    ) {
         let mut judged = Judged::already(
             item,
             existing.slug.as_str(),
@@ -378,12 +601,13 @@ fn managed_clone(url: &str, clone: &Path, seeding: bool) -> Mapping {
 /// project with the same (normalized) URL.
 fn find_project<'v>(
     view: &'v FleetView,
+    key: Option<&CheckoutKey>,
     canonical: Option<&Path>,
     remote: Option<&str>,
 ) -> Option<&'v Project> {
     let remote = remote.map(attach::normalize_url);
     view.index
-        .find(canonical, remote.as_deref())
+        .find_key(key, canonical, remote.as_deref())
         .map(|at| &view.projects[at])
 }
 
@@ -394,21 +618,34 @@ fn find_project<'v>(
 pub(super) struct ProjectIndex {
     /// Local path (a project's `local_repo` or `Local` source) -> position of
     /// the first project that has it.
-    by_checkout: HashMap<PathBuf, usize>,
+    by_checkout: HashMap<CheckoutKey, usize>,
     /// Normalised URL of a `Remote` project -> position of the first one.
     by_remote: HashMap<String, usize>,
 }
 
 impl ProjectIndex {
+    #[cfg(test)]
     pub(super) fn build(projects: &[Project]) -> Self {
+        Self::build_with(projects, true, checkout_key)
+    }
+
+    pub(super) fn build_with<'a>(
+        projects: &'a [Project],
+        include_checkouts: bool,
+        mut key_fn: impl FnMut(&Path) -> CheckoutKey,
+    ) -> Self {
         let mut index = Self::default();
+        let mut seen: HashMap<&'a Path, CheckoutKey> = HashMap::new();
+        let mut resolve = |path: &'a Path| seen.entry(path).or_insert_with(|| key_fn(path)).clone();
         for (at, project) in projects.iter().enumerate() {
-            if let Some(repo) = &project.local_repo {
-                index.by_checkout.entry(checkout_key(repo)).or_insert(at);
+            if include_checkouts && let Some(repo) = &project.local_repo {
+                index.by_checkout.entry(resolve(repo)).or_insert(at);
             }
             match &project.source {
                 ProjectSource::Local { path } => {
-                    index.by_checkout.entry(checkout_key(path)).or_insert(at);
+                    if include_checkouts {
+                        index.by_checkout.entry(resolve(path)).or_insert(at);
+                    }
                 }
                 ProjectSource::Remote { url } => {
                     index
@@ -423,10 +660,24 @@ impl ProjectIndex {
 
     /// The earliest project that is the same checkout or the same (already
     /// normalised) remote.
-    fn find(&self, checkout: Option<&Path>, remote: Option<&str>) -> Option<usize> {
-        let by_checkout = checkout.and_then(|c| self.by_checkout.get(&checkout_key(c)));
+    fn find_key(
+        &self,
+        key: Option<&CheckoutKey>,
+        checkout: Option<&Path>,
+        remote: Option<&str>,
+    ) -> Option<usize> {
+        let by_checkout = if let Some(key) = key {
+            self.by_checkout.get(key)
+        } else {
+            checkout.and_then(|c| self.by_checkout.get(&checkout_key(c)))
+        };
         let by_remote = remote.and_then(|r| self.by_remote.get(r));
         by_checkout.into_iter().chain(by_remote).min().copied()
+    }
+
+    #[cfg(all(windows, test))]
+    fn find(&self, checkout: Option<&Path>, remote: Option<&str>) -> Option<usize> {
+        self.find_key(None, checkout, remote)
     }
 }
 
@@ -470,10 +721,9 @@ fn judge_plugin<'a>(
 }
 
 fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent) -> Judged<'a> {
-    let Some(entry) = view.plugins.get(&intent.plugin) else {
-        return Judged::new_item(item, Action::AddSkill);
-    };
-    if !view.is_owned(entry, &intent.plugin) {
+    if let Some(entry) = view.plugins.get(&intent.plugin)
+        && !view.is_owned(entry, &intent.plugin)
+    {
         return Judged::settled(
             item,
             ImportState::Conflict,
@@ -483,24 +733,42 @@ fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent)
             ),
         );
     }
-    let in_catalog = entry
-        .inventory
-        .skills
-        .iter()
-        .any(|s| s.name == intent.member);
-    let ledgered = view.ledgers.get(item.id.as_str()) == Some(&intent.plugin);
-    if in_catalog && ledgered {
-        return Judged::already(
+    let action = format!("importing skill `{}`", intent.skill);
+    if let Some(error) = &view.staging_ledger_error {
+        return Judged::settled(
             item,
-            &intent.plugin,
-            format!("Already in the plugin `{}`", intent.plugin),
+            ImportState::Conflict,
+            staging_dir_conflict_reason(error, &action),
         );
+    }
+    if let Some(rejection) = view.rejected_ledgers.get(&intent.plugin) {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            wrapper_rejection_reason(&intent.plugin, rejection, &action, true),
+        );
+    }
+    if let Some(entry) = view.plugins.get(&intent.plugin) {
+        let in_catalog = entry
+            .inventory
+            .skills
+            .iter()
+            .any(|s| s.name == intent.member);
+        let ledgered = view.ledgers.get(item.id.as_str()) == Some(&intent.plugin);
+        if in_catalog && ledgered {
+            return Judged::already(
+                item,
+                &intent.plugin,
+                format!("Already in the plugin `{}`", intent.plugin),
+            );
+        }
     }
     Judged::new_item(item, Action::AddSkill)
 }
 
 fn judge_mcp<'a>(
     view: &FleetView,
+    mcp_wrappers: &McpWrapperIndex,
     item: &'a SourceItem,
     intent: &McpIntent,
     name: Option<&Option<String>>,
@@ -528,6 +796,10 @@ fn judge_mcp<'a>(
                 "The import ledger points to `{plugin}`, but fleet cannot verify that wrapper's exact staged path"
             )
         };
+        return Judged::settled(item, ImportState::Conflict, reason);
+    }
+
+    if let Some(reason) = view.mcp_ledger_conflict(mcp_wrappers, intent) {
         return Judged::settled(item, ImportState::Conflict, reason);
     }
 
@@ -586,16 +858,24 @@ fn judge_mcp_migration<'a>(
             "The wrapper no longer matches its scanned Canopy server; rescan before migrating",
         );
     }
+    if let Some(error) = &view.staging_ledger_error {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            staging_dir_conflict_reason(error, &format!("migrating `{plugin}`")),
+        );
+    }
     if view
         .ledgers
         .get(source_item)
         .is_none_or(|ledger_plugin| ledger_plugin != plugin)
     {
-        return Judged::settled(
-            item,
-            ImportState::Conflict,
-            format!("The original MCP item is not recorded in `{plugin}`'s importer ledger"),
-        );
+        let reason = if let Some(rejection) = view.rejected_ledgers.get(plugin) {
+            wrapper_rejection_reason(plugin, rejection, &format!("migrating `{plugin}`"), true)
+        } else {
+            format!("The original MCP item is not recorded in `{plugin}`'s importer ledger")
+        };
+        return Judged::settled(item, ImportState::Conflict, reason);
     }
     if let Some(existing) = imported_mcp(view, source_item) {
         return Judged::already(
@@ -664,7 +944,11 @@ fn imported_mcp<'a>(view: &'a FleetView, item: &str) -> Option<&'a McpServerEntr
 /// Assign managed-server names in source order. Distinct source items with a
 /// repeated candidate get a stable four-hex suffix; an existing catalog name
 /// remains a conflict so a user's server is never silently renamed around.
-fn assign_mcp_names(view: &FleetView, items: &[SourceItem]) -> HashMap<usize, Option<String>> {
+fn assign_mcp_names(
+    view: &FleetView,
+    mcp_wrappers: &McpWrapperIndex,
+    items: &[SourceItem],
+) -> HashMap<usize, Option<String>> {
     let mut assigned: HashMap<usize, Option<String>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let mcp: Vec<(usize, &McpIntent, &SourceItem)> = items
@@ -683,6 +967,10 @@ fn assign_mcp_names(view: &FleetView, items: &[SourceItem]) -> HashMap<usize, Op
         if let Some(plugin) = view.ledgers.get(item.id.as_str())
             && view.plugins.contains_key(plugin)
         {
+            assigned.insert(*index, None);
+            continue;
+        }
+        if view.mcp_ledger_conflict(mcp_wrappers, intent).is_some() {
             assigned.insert(*index, None);
             continue;
         }
@@ -750,6 +1038,8 @@ mod tests {
                 .iter()
                 .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
                 .collect(),
+            rejected_ledgers: BTreeMap::new(),
+            staging_ledger_error: None,
             home: PathBuf::from("/fleet"),
             seeding: false,
         }
@@ -822,7 +1112,7 @@ mod tests {
         view.index = ProjectIndex::build(&projects);
         view.projects = projects;
         let at = |checkout: Option<&str>, remote: Option<&str>| {
-            find_project(&view, checkout.map(Path::new), remote)
+            find_project(&view, None, checkout.map(Path::new), remote)
                 .map(|p| view.projects.iter().position(|q| q.id == p.id).unwrap())
         };
         // By the remote in any spelling, and by a checkout, both reaching
@@ -839,16 +1129,57 @@ mod tests {
         assert_eq!(at(None, None), None);
     }
 
+    #[test]
+    fn project_index_skips_checkouts_when_unneeded_and_deduplicates_paths() {
+        let remote = |url: &str| ProjectSource::Remote { url: url.into() };
+        let local = |p: &str| ProjectSource::Local { path: p.into() };
+        let projects = vec![
+            project(local("/work/shared"), Some("/work/shared")),
+            project(remote("https://h.test/o/repo.git"), Some("/work/shared")),
+            project(local("/work/other"), Some("/work/other")),
+        ];
+        let mut calls = 0usize;
+        let remotes_only = ProjectIndex::build_with(&projects, false, |p| {
+            calls += 1;
+            checkout_key(p)
+        });
+        assert_eq!(calls, 0);
+        let norm = attach::normalize_url("https://h.test/o/repo");
+        assert_eq!(remotes_only.find_key(None, None, Some(&norm)), Some(1));
+        assert_eq!(
+            remotes_only.find_key(None, Some(Path::new("/work/shared")), None),
+            None
+        );
+
+        let mut seen_paths = Vec::new();
+        let full = ProjectIndex::build_with(&projects, true, |p| {
+            seen_paths.push(p.to_path_buf());
+            checkout_key(p)
+        });
+        assert_eq!(seen_paths.len(), 2);
+        assert_eq!(
+            full.find_key(None, Some(Path::new("/work/shared")), None),
+            Some(0)
+        );
+        assert_eq!(
+            full.find_key(None, Some(Path::new("/work/other")), None),
+            Some(2)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_project_index_matches_verbatim_and_ordinary_checkouts() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
         let mk = |p: &str| project(ProjectSource::Local { path: p.into() }, Some(p));
         let ps = [r"C:\w\o", r"\\?\C:\w\v", r"\\?\C:\w\d.", r"\\s\sh\r"].map(mk);
         let idx = ProjectIndex::build(&ps);
         let f = |q| idx.find(Some(Path::new(q)), None);
         assert_eq!((f(r"\\?\C:\w\o"), f(r"c:/w/o/")), (Some(0), Some(0)));
         assert_eq!((f(r"C:\w\v"), f(r"\\?\UNC\S\sh\r")), (Some(1), Some(3)));
-        assert_eq!((f(r"C:\w\d"), f(r"\\?\C:\w\O")), (None, None));
+        assert_eq!((f(r"C:\w\d"), f(r"\\?\C:\w\O")), (None, Some(0)));
         let u = ProjectIndex::build(&[
             mk(r"\\con.example\aux\repo"),
             mk(r"\\?\UNC\srv\sh\con"),
@@ -861,6 +1192,92 @@ mod tests {
             (Some(0), None)
         );
         assert_eq!((uf(r"C:\a\.\b"), uf(r"C:\a\..\b")), (None, None));
+
+        // Existing directory matches across ordinary, verbatim, case-changed, and junction aliases by identity.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("MixedCaseDir");
+        std::fs::create_dir(&real).unwrap();
+        let canon = std::fs::canonicalize(&real).unwrap();
+        let plain = fleet_core::win_fs::strip_verbatim(&canon.to_string_lossy());
+        let alias = tmp.path().join("AliasDir");
+        crate::win_fs::tests::create_raw_ntfs_junction(&alias, &format!(r"\??\{plain}"), &plain)
+            .unwrap();
+        let real_proj = project(
+            ProjectSource::Local { path: real.clone() },
+            Some(&real.to_string_lossy()),
+        );
+        let live_idx = ProjectIndex::build(&[real_proj]);
+        assert_eq!(live_idx.find(Some(&canon), None), Some(0));
+        assert_eq!(live_idx.find(Some(&alias), None), Some(0));
+        let renamed = tmp.path().join("MIXEDCASEDIR");
+        let _ = std::fs::rename(&real, &renamed);
+        assert_eq!(live_idx.find(Some(&renamed), None), Some(0));
+
+        // Non-UTF-8 (lone UTF-16 surrogate) paths remain lossless and match across verbatim/case spellings.
+        let mut w_lo: Vec<u16> = r"c:\nonutf8\".encode_utf16().collect();
+        w_lo.push(0xD800);
+        w_lo.extend(r"\repo".encode_utf16());
+        let mut w_hi: Vec<u16> = r"\\?\C:\NONUTF8\".encode_utf16().collect();
+        w_hi.push(0xD800);
+        w_hi.extend(r"\REPO".encode_utf16());
+        let mut w_other: Vec<u16> = r"c:\nonutf8\".encode_utf16().collect();
+        w_other.push(0xD801);
+        w_other.extend(r"\repo".encode_utf16());
+        let p_lo = PathBuf::from(OsString::from_wide(&w_lo));
+        let p_hi = PathBuf::from(OsString::from_wide(&w_hi));
+        let p_other = PathBuf::from(OsString::from_wide(&w_other));
+        let nu_proj = project(ProjectSource::Local { path: p_lo.clone() }, None);
+        let nu_idx = ProjectIndex::build(&[nu_proj]);
+        assert_eq!(nu_idx.find(Some(&p_hi), None), Some(0));
+        assert_eq!(nu_idx.find(Some(&p_other), None), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_probe_rejects_disallowed_reparse_and_non_local_drive_before_git() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let vol_junc = tmp.path().join("vol_junc");
+        let vol = r"\??\Volume{00000000-0000-0000-0000-000000000000}\repo";
+        crate::win_fs::tests::create_raw_ntfs_junction(&vol_junc, vol, vol).unwrap();
+        let v = view(&[]);
+        for (path, drive_fn) in [
+            (&vol_junc, None),
+            (&repo, Some((|_| false) as fn(u8) -> bool)),
+        ] {
+            let hit = Arc::new(AtomicBool::new(false));
+            let h = Arc::clone(&hit);
+            let unavailable = probe_windows_start(path, drive_fn, move |_| {
+                h.store(true, Ordering::Release);
+                attach::OriginRead::NoOrigin
+            })
+            .await
+            .unwrap_err();
+            assert!(unavailable.is_some() && !hit.load(Ordering::Acquire));
+            let res = Probe {
+                unavailable,
+                ..Probe::default()
+            };
+            let mut item = mcp_item("project:x", "x");
+            item.kind = fleet_core::import::ImportItemKind::Project;
+            item.intent = Intent::Project(ProjectIntent {
+                name: "x".to_owned(),
+                repo: Some(path.clone()),
+                managed_by_source: false,
+                remote_hint: None,
+                worktrees: Vec::new(),
+            });
+            let items = [item];
+            let judged = judge(&v, &items, &HashMap::from([(0, res)]));
+            assert_eq!(judged[0].state, ImportState::Unavailable);
+            assert!(matches!(judged[0].action, Action::None));
+        }
     }
 
     #[test]
@@ -869,12 +1286,12 @@ mod tests {
             mcp_item("mcp:a/default", "search"),
             mcp_item("mcp:b/default", "search"),
         ];
-        let fresh = assign_mcp_names(&view(&[]), &items);
+        let fresh = assign_mcp_names(&view(&[]), &McpWrapperIndex::default(), &items);
         let first = fresh[&0].clone().unwrap();
         let second = fresh[&1].clone().unwrap();
         assert_eq!(first, "search");
         assert!(second.starts_with("search-") && second.len() == first.len() + 5);
-        let later = assign_mcp_names(&view(&[]), &items);
+        let later = assign_mcp_names(&view(&[]), &McpWrapperIndex::default(), &items);
         assert_eq!(later[&0].as_deref(), Some(first.as_str()));
         assert_eq!(later[&1].as_deref(), Some(second.as_str()));
     }
@@ -925,5 +1342,349 @@ mod tests {
             "git@github.test:o/r.git"
         );
         assert_eq!(strip_credentials("/local/path"), "/local/path");
+    }
+
+    fn owned_mcp_wrapper(view: &FleetView, plugin: &str, server_name: &str) -> PluginEntry {
+        PluginEntry {
+            builtin: false,
+            name: plugin.into(),
+            version: None,
+            description: None,
+            source: PluginSource::Path {
+                path: view.staging.join(plugin).join("plugin"),
+                root: None,
+            },
+            root: "root".into(),
+            layouts: Vec::new(),
+            agy_layout: false,
+            inventory: fleet_core::plugins::PluginInventory {
+                mcp_servers: vec![fleet_core::plugins::PluginMcpServer {
+                    name: server_name.into(),
+                    transport: "stdio".into(),
+                }],
+                ..fleet_core::plugins::PluginInventory::default()
+            },
+            warnings: Vec::new(),
+            added_at: fleet_core::Timestamp::now(),
+        }
+    }
+
+    fn reject_view(
+        plugin: Option<(&str, &str)>,
+        rejected: Option<(&str, WrapperRejectKind, &str)>,
+        staging: Option<(super::super::wrapper::StagingLevel, &str)>,
+    ) -> FleetView {
+        let mut v = view(&[]);
+        if let Some((name, server)) = plugin {
+            let entry = owned_mcp_wrapper(&v, name, server);
+            v.plugins.insert(name.to_owned(), entry);
+        }
+        if let Some((name, kind, detail)) = rejected {
+            v.rejected_ledgers.insert(
+                name.to_owned(),
+                WrapperRejection {
+                    kind,
+                    detail: detail.to_owned(),
+                },
+            );
+        }
+        if let Some((level, detail)) = staging {
+            v.staging_ledger_error = Some(StagingDirError {
+                level,
+                detail: detail.to_owned(),
+            });
+        }
+        v
+    }
+
+    fn assert_conflict_reason(judged: &Judged<'_>, must_contain: &[&str], must_omit: &[&str]) {
+        assert_eq!(judged.state, ImportState::Conflict);
+        assert!(matches!(judged.action, Action::None));
+        let reason = judged.reason.as_deref().unwrap();
+        for want in must_contain {
+            assert!(reason.contains(want), "missing {want}: {reason}");
+        }
+        for forbid in must_omit {
+            assert!(!reason.contains(forbid), "unexpected {forbid}: {reason}");
+        }
+    }
+
+    #[test]
+    fn rejected_legacy_mcp_wrapper_ledger_produces_conflict_with_repair_guidance() {
+        use super::super::wrapper::StagingLevel;
+
+        let items = [
+            mcp_item("mcp:search-tool/default", "search"),
+            mcp_item("mcp:other-tool/default", "other"),
+        ];
+
+        // Direct match and fallback for an owned legacy wrapper whose ledger exceeded 1 MiB.
+        let fleet_view = reject_view(
+            Some(("canopy-mcp-search", "search")),
+            Some((
+                "canopy-mcp-search",
+                WrapperRejectKind::RejectedLedger,
+                "exceeds 1 MiB size limit",
+            )),
+            None,
+        );
+        let judged = judge(&fleet_view, &items, &HashMap::new());
+        assert_conflict_reason(
+            &judged[0],
+            &["canopy-mcp-search", "size limit", "import.json", "1 MiB"],
+            &[],
+        );
+        assert_conflict_reason(
+            &judged[1],
+            &["canopy-mcp-search", "import.json", "1 MiB"],
+            &[],
+        );
+
+        // RefusedLink guidance asks to remove or replace the link and never mentions 1 MiB.
+        let link_view = reject_view(
+            Some(("canopy-mcp-search", "search")),
+            Some((
+                "canopy-mcp-search",
+                WrapperRejectKind::RefusedLink,
+                "symbolic link or reparse point",
+            )),
+            None,
+        );
+        for entry in &judge(&link_view, &items, &HashMap::new()) {
+            assert_conflict_reason(
+                entry,
+                &["symbolic link or reparse point"],
+                &["1 MiB", "import.json"],
+            );
+        }
+
+        // StagingDirUnreadable with an owned legacy wrapper uses staging-dir guidance.
+        let staging_err_view = reject_view(
+            Some(("canopy-mcp-search", "search")),
+            None,
+            Some((StagingLevel::Source, "symbolic link or reparse point")),
+        );
+        assert_conflict_reason(
+            &judge(&staging_err_view, &items[..1], &HashMap::new())[0],
+            &["source staging directory", "symbolic link or reparse point"],
+            &["1 MiB", "import.json"],
+        );
+
+        // StagingDirUnreadable without any owned legacy MCP wrapper allows fresh MCP import.
+        let no_legacy_view = reject_view(
+            None,
+            None,
+            Some((StagingLevel::Source, "symbolic link or reparse point")),
+        );
+        let judged_no_legacy = judge(&no_legacy_view, &items[..1], &HashMap::new());
+        assert_eq!(judged_no_legacy[0].state, ImportState::New);
+        assert!(matches!(judged_no_legacy[0].action, Action::AddMcp { .. }));
+
+        // Once the legacy wrapper plugin is no longer in the catalog, a fresh import is allowed.
+        let removed_view = reject_view(
+            None,
+            Some((
+                "canopy-mcp-search",
+                WrapperRejectKind::RejectedLedger,
+                "exceeds 1 MiB size limit",
+            )),
+            None,
+        );
+        let judged_removed = judge(&removed_view, &items[..1], &HashMap::new());
+        assert_eq!(judged_removed[0].state, ImportState::New);
+        assert!(matches!(judged_removed[0].action, Action::AddMcp { .. }));
+    }
+
+    #[test]
+    fn skill_and_migration_judgements_follow_state_precedence_and_distinct_guidance() {
+        use super::super::wrapper::StagingLevel;
+        use fleet_core::import::{ImportFact, ImportItemKind};
+
+        let skill = SourceItem {
+            id: "skill:custom:app/demo".into(),
+            kind: ImportItemKind::Skill,
+            name: "demo".to_owned(),
+            group: None,
+            facts: Vec::new(),
+            notes: Vec::new(),
+            selected: true,
+            unavailable: None,
+            intent: Intent::Skill(SkillIntent {
+                plugin: "canopy-custom-skills".to_owned(),
+                plugin_description: "desc".to_owned(),
+                skill: "demo".to_owned(),
+                member: "demo".to_owned(),
+                dir: PathBuf::from("/src/demo"),
+            }),
+        };
+
+        // Non-owned catalog plugin takes precedence over staging errors.
+        let mut foreign_view = reject_view(
+            Some(("canopy-custom-skills", "none")),
+            None,
+            Some((StagingLevel::Imports, "symbolic link or reparse point")),
+        );
+        foreign_view
+            .plugins
+            .get_mut("canopy-custom-skills")
+            .unwrap()
+            .source = PluginSource::Path {
+            path: PathBuf::from("/user/hand-made/canopy-custom-skills"),
+            root: None,
+        };
+        assert_conflict_reason(
+            &judge(&foreign_view, std::slice::from_ref(&skill), &HashMap::new())[0],
+            &["was not made by an import"],
+            &[],
+        );
+
+        // StagingDirUnreadable takes precedence over per-wrapper rejection on skills.
+        let staging_view = reject_view(
+            None,
+            Some((
+                "canopy-custom-skills",
+                WrapperRejectKind::RejectedLedger,
+                "exceeds 1 MiB size limit",
+            )),
+            Some((StagingLevel::Imports, "not a directory")),
+        );
+        assert_conflict_reason(
+            &judge(&staging_view, std::slice::from_ref(&skill), &HashMap::new())[0],
+            &["imports staging directory"],
+            &["1 MiB", "import.json"],
+        );
+
+        // RefusedLink on skills uses link guidance without 1 MiB.
+        let link_view = reject_view(
+            None,
+            Some((
+                "canopy-custom-skills",
+                WrapperRejectKind::RefusedLink,
+                "symbolic link or reparse point",
+            )),
+            None,
+        );
+        assert_conflict_reason(
+            &judge(&link_view, std::slice::from_ref(&skill), &HashMap::new())[0],
+            &["symbolic link or reparse point"],
+            &["1 MiB"],
+        );
+
+        // Migration judgement checks staging_error first, then rejected_ledgers.
+        let scanned_mcp = mcp_item("mcp:search-tool/default", "search");
+        let Intent::McpServer(server_intent) = scanned_mcp.intent.clone() else {
+            unreachable!();
+        };
+        let migration = SourceItem {
+            id: "mcp_migration:canopy-mcp-search".into(),
+            kind: ImportItemKind::McpMigration,
+            name: "canopy-mcp-search".to_owned(),
+            group: None,
+            facts: vec![ImportFact::new("Source item", "mcp:search-tool/default")],
+            notes: Vec::new(),
+            selected: false,
+            unavailable: None,
+            intent: Intent::McpMigration {
+                plugin: "canopy-mcp-search".to_owned(),
+                server: Ok(server_intent),
+            },
+        };
+        let mig_staging_view = reject_view(
+            None,
+            Some((
+                "canopy-mcp-search",
+                WrapperRejectKind::RejectedLedger,
+                "exceeds 1 MiB size limit",
+            )),
+            Some((StagingLevel::Source, "permission denied")),
+        );
+        assert_conflict_reason(
+            &judge(
+                &mig_staging_view,
+                &[scanned_mcp, migration],
+                &HashMap::new(),
+            )[1],
+            &["source staging directory"],
+            &["1 MiB", "import.json"],
+        );
+    }
+
+    #[test]
+    fn staging_error_conflicts_matching_legacy_mcp_wrappers_under_link_target() {
+        use super::super::wrapper::StagingLevel;
+
+        let mut link_target_view = reject_view(
+            None,
+            None,
+            Some((StagingLevel::Imports, "symbolic link or reparse point")),
+        );
+        let mut by_inventory = owned_mcp_wrapper(&link_target_view, "canopy-mcp-alias", "search");
+        by_inventory.source = PluginSource::Path {
+            path: PathBuf::from("/link-target/canopy/canopy-mcp-alias/plugin"),
+            root: None,
+        };
+        link_target_view
+            .plugins
+            .insert("canopy-mcp-alias".into(), by_inventory);
+
+        let items = [
+            mcp_item("mcp:search-tool/default", "search"),
+            mcp_item("mcp:alias-tool/default", "alias"),
+            mcp_item("mcp:other-tool/default", "other"),
+        ];
+        let judged = judge(&link_target_view, &items, &HashMap::new());
+        assert_conflict_reason(
+            &judged[0],
+            &[
+                "imports staging directory",
+                "symbolic link or reparse point",
+            ],
+            &["1 MiB", "import.json"],
+        );
+        assert_conflict_reason(
+            &judged[1],
+            &[
+                "imports staging directory",
+                "symbolic link or reparse point",
+            ],
+            &["1 MiB", "import.json"],
+        );
+        assert_eq!(judged[2].state, ImportState::New);
+        assert!(matches!(judged[2].action, Action::AddMcp { .. }));
+    }
+
+    #[test]
+    fn mcp_wrapper_index_traverses_catalog_at_most_once_per_view() {
+        let items: Vec<_> = (0..10)
+            .map(|i| mcp_item(&format!("mcp:srv-{i}/default"), &format!("srv-{i}")))
+            .collect();
+        let mut clean = view(&[]);
+        for i in 0..12 {
+            let name = format!("plugin-{i}");
+            let entry = owned_mcp_wrapper(&clean, &name, &format!("s-{i}"));
+            clean.plugins.insert(name, entry);
+        }
+
+        PLUGIN_SCAN_VISITS.with(|c| c.set(0));
+        let judged_clean = judge(&clean, &items, &HashMap::new());
+        assert_eq!(judged_clean.len(), 10);
+        assert_eq!(PLUGIN_SCAN_VISITS.with(std::cell::Cell::get), 0);
+
+        let mut rejected = clean;
+        let wrapper = owned_mcp_wrapper(&rejected, "canopy-mcp-srv-0", "srv-0");
+        rejected.plugins.insert("canopy-mcp-srv-0".into(), wrapper);
+        rejected.rejected_ledgers.insert(
+            "canopy-mcp-srv-0".into(),
+            WrapperRejection {
+                kind: WrapperRejectKind::RejectedLedger,
+                detail: "exceeds 1 MiB size limit".into(),
+            },
+        );
+        let plugin_count = rejected.plugins.len();
+
+        PLUGIN_SCAN_VISITS.with(|c| c.set(0));
+        let judged_rejected = judge(&rejected, &items, &HashMap::new());
+        assert_eq!(judged_rejected[0].state, ImportState::Conflict);
+        assert_eq!(PLUGIN_SCAN_VISITS.with(std::cell::Cell::get), plugin_count);
     }
 }

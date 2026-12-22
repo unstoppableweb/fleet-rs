@@ -54,6 +54,10 @@ pub(crate) fn parse_aliases(help: &str) -> Vec<String> {
     aliases
 }
 
+/// Process creation flag suppressing a visible console for Windows `--help` probes.
+#[cfg(windows)]
+const HELP_CREATION_FLAGS: u32 = 0x0800_0000;
+
 /// Runs `binary --help` and reads the aliases it documents; `None` when it
 /// cannot be run, does not finish within `timeout`, or names none.
 ///
@@ -65,16 +69,30 @@ pub(crate) async fn documented_aliases(
     removals: Option<&fleet_harness::endpoint::GatewayEnvNames>,
 ) -> Option<Vec<String>> {
     let mut cmd = Command::new(binary);
-    fleet_proc::EnvPolicy::allowlist(super::launch::minimal_env_names())
-        .with_harness_path()
-        .apply(&mut cmd);
     cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(HELP_CREATION_FLAGS);
+    }
     let mut child = {
         let names = removals.map(|set| set.read());
+        #[cfg(windows)]
+        let base_names = match &names {
+            Some(names) => super::launch::filter_windows_allowlist(
+                super::launch::minimal_env_names(),
+                names.iter().map(String::as_str),
+            ),
+            None => super::launch::minimal_env_names(),
+        };
+        #[cfg(not(windows))]
+        let base_names = super::launch::minimal_env_names();
+        fleet_proc::EnvPolicy::allowlist(base_names)
+            .with_harness_path()
+            .apply(&mut cmd);
         if let Some(names) = &names {
             for name in names.iter() {
                 cmd.env_remove(name);
@@ -251,6 +269,86 @@ Options:
                     .is_none()
             );
             assert!(started.elapsed() < Duration::from_secs(10), "bounded");
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_run {
+        use std::os::windows::process::CommandExt as _;
+
+        use super::*;
+
+        #[tokio::test]
+        async fn missing_or_non_claude_binary_returns_none_without_console() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                documented_aliases(&dir.path().join("absent.exe"), TIMEOUT, None)
+                    .await
+                    .is_none()
+            );
+            let self_exe = std::env::current_exe().unwrap();
+            assert!(documented_aliases(&self_exe, TIMEOUT, None).await.is_none());
+
+            // Compile a small probe executable that reports an alias only when
+            // invoked with `--help` inside a consoleless CREATE_NO_WINDOW group
+            // (null console HWND and isolated process list containing only itself).
+            let src = dir.path().join("help_probe.rs");
+            let exe = dir.path().join("help_probe.exe");
+            std::fs::write(
+                &src,
+                r#"
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetConsoleWindow() -> *mut core::ffi::c_void;
+    fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+}
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--child"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").output().unwrap();
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        return;
+    }
+    if args != ["--help"] {
+        std::process::exit(2);
+    }
+    let mut pids = [0u32; 8];
+    let (hwnd, count) = unsafe {
+        (GetConsoleWindow(), GetConsoleProcessList(pids.as_mut_ptr(), 8))
+    };
+    if hwnd.is_null() && count == 1 && pids[0] == std::process::id() {
+        println!("  --model <model>  Model alias (e.g. 'isolated-no-hwnd')");
+    } else {
+        println!("  --model <model>  Model alias (e.g. 'attached-console')");
+    }
+}
+"#,
+            )
+            .unwrap();
+            let status = std::process::Command::new("rustc")
+                .creation_flags(HELP_CREATION_FLAGS)
+                .args(["--edition=2024"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("compile Windows help probe");
+            assert!(status.success(), "rustc probe exited with {status}");
+            assert_eq!(HELP_CREATION_FLAGS, 0x0800_0000);
+            assert_eq!(
+                documented_aliases(&exe, TIMEOUT, None).await,
+                Some(vec!["isolated-no-hwnd".to_owned()])
+            );
+            let inherited = std::process::Command::new(&exe)
+                .creation_flags(HELP_CREATION_FLAGS)
+                .arg("--child")
+                .output()
+                .unwrap();
+            assert!(inherited.status.success());
+            assert_eq!(
+                parse_aliases(&String::from_utf8_lossy(&inherited.stdout)),
+                ["attached-console"]
+            );
         }
     }
 }

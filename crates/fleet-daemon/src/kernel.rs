@@ -1383,7 +1383,12 @@ impl Kernel {
             watch_source,
         };
         let saved_models = crate::model_catalog::load(&deps.store, &drivers).await;
-        let worktrees = WorktreeService::new(deps.clone());
+        let reaper = fleet_git::Reaper::shared_async(
+            deps.paths.trash.clone(),
+            crate::worktrees::REAPER_CONCURRENCY,
+        )
+        .await;
+        let worktrees = WorktreeService::with_reaper(deps.clone(), reaper.clone());
         #[cfg(feature = "test-support")]
         let start_worktrees = worktree_wait_observer.is_none();
         #[cfg(not(feature = "test-support"))]
@@ -1391,7 +1396,11 @@ impl Kernel {
         #[cfg(feature = "test-support")]
         let worktrees = worktrees.with_ready_wait_observer(worktree_wait_observer);
         let worktrees = Arc::new(worktrees);
-        let projects = Arc::new(ProjectService::new(deps.clone(), Arc::clone(&worktrees)));
+        let projects = Arc::new(ProjectService::new(
+            deps.clone(),
+            Arc::clone(&worktrees),
+            reaper,
+        ));
         let sessions = Arc::new(SessionManager::new(
             deps.clone(),
             drivers.clone(),
@@ -1418,7 +1427,7 @@ impl Kernel {
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
-                    .set_gateway_env_names(deps.endpoints.gateway_env_names())
+                    .set_gateway_env_names(deps.endpoints.gateway_env_names_for(driver.kind()))
                     .map_err(|error| ServiceError::conflict(error.to_string()))?;
             }
             sessions.recover(previous_children_gone).await?;
@@ -1865,6 +1874,15 @@ impl Kernel {
             crate::policy::authority(&body),
             &self.deps.config.agent_grants,
         )?;
+        if let R::UpdateSessionPlugins { patch, .. } | R::UpdateProjectPlugins { patch, .. } = &body
+            && !patch.extensions.is_empty()
+            && !matches!(ctx.caller, Caller::Person)
+        {
+            return Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Unauthorized,
+                "Only the person can change extension consent.",
+            ));
+        }
         if admitted == crate::policy::Admitted::AgentMcpSignIn {
             self.audit_agent_mcp_sign_in(ctx, &body);
         }
@@ -1965,7 +1983,7 @@ impl Kernel {
                         "sessions are live in this project; stop them first",
                     ));
                 }
-                self.projects.remove(id).await?;
+                self.projects.remove_as(id, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)

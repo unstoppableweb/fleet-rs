@@ -1538,6 +1538,8 @@ impl Inner {
             title: Some(plan.title.clone()),
             no_endpoint: plan.no_endpoint,
             disable_native_subagents: None,
+            // Resolve the project's extension approvals in create_inner after
+            // admission, never from the queued plan or the parent's selection.
             plugins: None,
             disabled_skills: Vec::new(),
             // The delegate's task: its requester's words (a handoff replays

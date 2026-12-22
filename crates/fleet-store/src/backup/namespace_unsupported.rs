@@ -42,6 +42,12 @@ pub(super) fn live_generation(_: &Path) -> std::io::Result<Option<uuid::Uuid>> {
         "Unix generation ownership required",
     ))
 }
+pub(super) fn path_identity(_: &Path) -> std::io::Result<Option<Identity>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix generation ownership required",
+    ))
+}
 #[derive(Debug)]
 pub(super) struct Namespace {
     pub(super) path: PathBuf,

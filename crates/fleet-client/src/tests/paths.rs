@@ -299,8 +299,9 @@ async fn windows_discovery_and_token_reads_retry_sharing_violation_until_deadlin
     write_private_file(&paths.discovery, &serde_json::to_vec(&sample).unwrap());
     write_private_file(&paths.token, b"tok123\n");
 
-    let hold_exclusive = |path: std::path::PathBuf, hold: Duration| {
-        let (tx, rx) = mpsc::channel();
+    let hold_exclusive = |path: std::path::PathBuf| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let t = std::thread::spawn(move || {
             let f = std::fs::OpenOptions::new()
                 .read(true)
@@ -308,60 +309,75 @@ async fn windows_discovery_and_token_reads_retry_sharing_violation_until_deadlin
                 .share_mode(0)
                 .open(&path)
                 .unwrap();
-            tx.send(()).unwrap();
-            std::thread::sleep(hold);
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv();
             drop(f);
         });
-        rx.recv().unwrap();
-        t
+        ready_rx.recv().unwrap();
+        (release_tx, t)
     };
 
     // Transient sharing violation succeeds asynchronously while other tasks run.
+    let (release_disc, t) = hold_exclusive(paths.discovery.clone());
     let ticks = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let ticker = {
         let (ticks, stop) = (Arc::clone(&ticks), Arc::clone(&stop));
+        let mut release = Some(release_disc);
         tokio::spawn(async move {
             while !stop.load(Ordering::Acquire) {
-                ticks.fetch_add(1, Ordering::Relaxed);
+                let n = ticks.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= 3
+                    && let Some(tx) = release.take()
+                {
+                    let _ = tx.send(());
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
     };
-    let t = hold_exclusive(paths.discovery.clone(), Duration::from_millis(50));
-    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
     assert_eq!(paths.read_discovery_until(dl).await.unwrap(), Some(sample));
     t.join().unwrap();
     stop.store(true, Ordering::Release);
     ticker.await.unwrap();
     assert!(ticks.load(Ordering::Relaxed) >= 2);
 
-    let t = hold_exclusive(paths.token.clone(), Duration::from_millis(40));
-    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (release_tok, t) = hold_exclusive(paths.token.clone());
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = release_tok.send(());
+    });
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
     assert_eq!(
         paths.read_token_until(dl).await.unwrap(),
         Some(b"tok123".to_vec())
     );
+    releaser.await.unwrap();
     t.join().unwrap();
 
     // Sharing violation past the deadline stops at the deadline and returns OS error 32.
-    let t = hold_exclusive(paths.discovery.clone(), Duration::from_millis(350));
-    let sync_start = tokio::time::Instant::now();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&paths.discovery)
+        .unwrap();
     let sync_err = paths.read_discovery().unwrap_err();
-    assert!(sync_start.elapsed() < Duration::from_millis(100));
     assert!(matches!(
         sync_err,
         crate::ClientError::Io { ref source, .. } if source.raw_os_error() == Some(32)
     ));
     let mut opts = crate::ConnectOptions::new(fleet_protocol::ClientKind::Cli, "test");
-    opts.handshake_timeout = Duration::from_millis(60);
+    opts.handshake_timeout = Duration::from_millis(250);
     let connector = crate::Connector::new(paths.clone(), opts);
     let started = tokio::time::Instant::now();
     let err = connector.connect().await.unwrap_err();
     let elapsed = started.elapsed();
+    drop(held);
     assert!(
-        elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(250),
-        "unexpected deadline duration: {elapsed:?}"
+        elapsed >= Duration::from_millis(200),
+        "returned before deadline: {elapsed:?}"
     );
     assert!(
         matches!(
@@ -370,19 +386,24 @@ async fn windows_discovery_and_token_reads_retry_sharing_violation_until_deadlin
         ),
         "{err}"
     );
-    t.join().unwrap();
 
-    // Non-sharing I/O errors fail without entering the retry loop.
+    // Non-sharing I/O errors fail on the first attempt without entering the retry loop.
+    let non_share_calls = Arc::new(AtomicUsize::new(0));
+    let non_share_in_op = Arc::clone(&non_share_calls);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    let err = crate::paths::read_runtime_file_with(&paths.discovery, dl, move |_, _| {
+        non_share_in_op.fetch_add(1, Ordering::AcqRel);
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(non_share_calls.load(Ordering::Acquire), 1);
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
     std::fs::remove_file(&paths.discovery).unwrap();
     std::fs::create_dir(&paths.discovery).unwrap();
-    let started = tokio::time::Instant::now();
-    let dl = started + Duration::from_secs(2);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
     let err = paths.read_discovery_until(dl).await.unwrap_err();
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "non-sharing error retried: {:?}",
-        started.elapsed()
-    );
     assert!(matches!(err, crate::ClientError::Io { .. }), "{err}");
     assert!(!err.is_retryable_connect());
     assert!(

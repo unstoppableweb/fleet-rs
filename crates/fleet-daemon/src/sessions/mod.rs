@@ -1005,7 +1005,7 @@ impl SessionManager {
         input: TurnInput,
         guard: crate::reach::SendGuard,
         check: crate::reach::CommitCheck,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<TurnId> {
         let provenance = ctx.caller.provenance();
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         let plan = ops::TurnPlan {
@@ -1017,8 +1017,41 @@ impl SessionManager {
         let request = OpenRequest::new(&wait, &ctx.cancel, origin);
         self.env
             .send_turn_inner(id, input, provenance, request, None, plan)
+            .await
+            .map(|(turn, _, _)| turn)
+    }
+
+    pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
+        self.env.tab_closed(id, false)
+    }
+
+    pub(crate) async fn slack_status(
+        &self,
+        row: &Session,
+        turn: TurnId,
+    ) -> ServiceResult<(&'static str, bool)> {
+        use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+        let id = row.id;
+        let entry = self
+            .env
+            .store()
+            .read(move |db| fleet_store::turns::get(db, id, turn))
             .await?;
-        Ok(())
+        let stored = entry.and_then(|entry| entry.outcome);
+        let last = row.last_turn.as_ref().filter(|last| last.turn == turn);
+        let state = match stored.as_ref().or(last.map(|last| &last.outcome)) {
+            Some(Completed) => "completed",
+            Some(Interrupted) => "cancelled",
+            Some(_) => "failed",
+            None => match row.state {
+                SessionState::AwaitingApproval { turn: active } if active == turn => {
+                    "waiting_on_user"
+                }
+                SessionState::Running { turn: active } if active == turn => "running",
+                _ => "queued",
+            },
+        };
+        Ok((state, row.state == SessionState::Stopped))
     }
 
     pub(crate) async fn send_queued_mail(

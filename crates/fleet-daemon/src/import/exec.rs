@@ -364,13 +364,14 @@ impl ImportService {
             })
             .collect();
         let seed = self.catalog_copy(plugin).await;
-        let (staging, name, description) = (
-            run.staging.clone(),
+        let (home, source, name, description) = (
+            run.home.clone(),
+            run.source,
             plugin.to_owned(),
             first.plugin_description.clone(),
         );
         let staged = tokio::task::spawn_blocking(move || {
-            wrapper::stage_skills(&staging, &name, &description, &inputs, seed)
+            wrapper::stage_skills(&home, source, &name, &description, &inputs, seed)
         })
         .await;
         let staged = match staged {
@@ -555,9 +556,13 @@ async fn migrate_mcp_atomic(
             .disabled_skills
             .iter()
             .any(|skill| skill.plugin == plugin);
-        if !enables_plugin && !disables_skill {
+        if !enables_plugin && !disables_skill && record.selection.consent(&plugin).is_none() {
             continue;
         }
+        record
+            .selection
+            .extensions
+            .retain(|approval| approval.id.as_str() != plugin);
         if enables_plugin {
             record
                 .selection

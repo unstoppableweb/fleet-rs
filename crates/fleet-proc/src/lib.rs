@@ -106,7 +106,7 @@ pub fn create_agents_job() -> std::io::Result<std::sync::Arc<std::os::windows::i
     win_job::JobHandle::create().map(|job| std::sync::Arc::new(job.into_owned_handle()))
 }
 
-pub use error::{ProcError, Result};
+pub use error::{HolderProcess, ProcError, Result};
 pub use exit::ExitKind;
 #[cfg(any(target_os = "macos", windows))]
 pub use identity::process_start_time_and_exit;
@@ -128,6 +128,8 @@ pub use spec::{
 pub use supervisor::{
     ChildInfo, DEFAULT_STDERR_TAIL_BYTES, ShutdownAllReport, Supervisor, SupervisorConfig,
 };
+#[cfg(windows)]
+pub use win_job::{WinEnvKey, windows_env_key_cmp, windows_env_key_eq, windows_env_key_fold};
 
 #[cfg(all(test, unix))]
 mod tests;

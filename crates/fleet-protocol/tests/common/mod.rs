@@ -1272,6 +1272,7 @@ pub(crate) fn import_report() -> fleet_core::import::ImportReport {
 
 pub(crate) fn plugin_selection() -> fleet_core::plugins::PluginSelection {
     fleet_core::plugins::PluginSelection {
+        extensions: Vec::new(),
         mcp_servers: Vec::new(),
         enabled: vec!["ud-perf".into()],
         disabled_skills: vec![fleet_core::plugins::SkillRef::new(
@@ -1283,6 +1284,7 @@ pub(crate) fn plugin_selection() -> fleet_core::plugins::PluginSelection {
 
 pub(crate) fn plugin_patch() -> fleet_core::plugins::PluginPatch {
     fleet_core::plugins::PluginPatch {
+        extensions: Vec::new(),
         enable_mcp: Vec::new(),
         disable_mcp: Vec::new(),
         enable: vec!["ud-perf".into()],

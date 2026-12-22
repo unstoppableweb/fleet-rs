@@ -1334,6 +1334,71 @@ fn every_person_only_request() -> Vec<RequestBody> {
     bodies
 }
 
+#[tokio::test]
+async fn consent_person() {
+    use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
+    use fleet_daemon::policy::{Authority, PersonOnly, authority};
+    use serde_json::json;
+
+    let daemon = start().await;
+    let mut bridge = Client::connect_at_as(
+        &daemon.paths.socket,
+        &daemon.paths.token,
+        Codec::MessagePack,
+        Vec::new(),
+        ClientKind::McpHttp,
+    )
+    .await;
+    let session = SessionId::new();
+    let ordinary = RequestBody::UpdateSessionPlugins {
+        session,
+        patch: serde_json::from_value(json!({"enable":["notes"]})).unwrap(),
+    };
+    assert_eq!(authority(&ordinary), Authority::Change);
+    for op in ["enable", "set_mode", "disable"] {
+        let change = if op == "disable" {
+            json!({"op":op,"id":"notes"})
+        } else {
+            json!({"op":op,"id":"notes","mode":"declared","digest":"a".repeat(64),"grants":[]})
+        };
+        let patch: fleet_core::plugins::PluginPatch = serde_json::from_value(json!({
+            "enable":["notes"], "extensions":[change]
+        }))
+        .unwrap();
+        for body in [
+            RequestBody::UpdateSessionPlugins {
+                session,
+                patch: patch.clone(),
+            },
+            RequestBody::UpdateProjectPlugins {
+                project: fleet_core::ProjectId::new(),
+                patch,
+            },
+        ] {
+            assert_eq!(authority(&body), Authority::Person(PersonOnly::Code));
+            let mut ctx = RequestCtx::internal();
+            ctx.caller = Caller::Session(SessionCaller {
+                session: Some(session),
+                harness: None,
+                evidence: Evidence::Tree,
+            });
+            for context in [ctx, RequestCtx::internal()] {
+                let err = daemon
+                    .kernel
+                    .handle(&context, body.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::Unauthorized);
+            }
+            assert_eq!(
+                bridge.call(body).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+    }
+    daemon.finish().await;
+}
+
 #[test]
 fn authority_table_matches_the_plan_for_every_method() {
     use fleet_daemon::policy::{Authority, authority};

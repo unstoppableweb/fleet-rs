@@ -341,6 +341,7 @@ impl Env {
             title: patch.title.map(|t| t.trim().into()),
             ..patch
         };
+        let _closing = (patch.hidden == Some(true)).then(|| self.tab_closed(id, true));
         if patch.hidden == Some(true) {
             // Closing a tab ends its agent, and only then hides the tab: if
             // the stop fails the tab stays visible (and the error is

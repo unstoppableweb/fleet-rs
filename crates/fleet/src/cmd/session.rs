@@ -1650,6 +1650,13 @@ fn reported(d: &Delegation) -> &'static str {
 /// Nodes shown by one `session tree`.
 const MAX_TREE_NODES: usize = 2_000;
 
+#[derive(Clone, Copy, Serialize)]
+struct TreeSummary {
+    truncated: bool,
+    count: usize,
+    limit: usize,
+}
+
 /// One node of the printed tree.
 #[derive(Serialize)]
 struct TreeNode {
@@ -1659,6 +1666,8 @@ struct TreeNode {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     background: Vec<BackgroundTask>,
     children: Vec<TreeNode>,
+    #[serde(flatten)]
+    summary: Option<TreeSummary>,
 }
 
 /// `fleet session tree <id>` (also `session delegates --tree`).
@@ -1675,8 +1684,12 @@ async fn delegation_tree(ctx: &Ctx, client: &Client, root: SessionId) -> Result<
         .iter()
         .map(|session| (session.id, session_order_key(session)))
         .collect();
-    let mut budget = MAX_TREE_NODES;
-    let mut children = tree_level(client, root, &mut budget, &session_order).await?;
+    let mut summary = TreeSummary {
+        truncated: false,
+        count: 0,
+        limit: MAX_TREE_NODES,
+    };
+    let mut children = tree_level(client, root, &mut summary, &session_order).await?;
     let mut background: HashMap<SessionId, Vec<BackgroundTask>> = sessions
         .into_iter()
         .filter(|s| !s.background.is_empty())
@@ -1684,6 +1697,9 @@ async fn delegation_tree(ctx: &Ctx, client: &Client, root: SessionId) -> Result<
         .collect();
     attach_background(&mut children, &mut background);
     if ctx.json {
+        for child in &mut children {
+            child.summary = Some(summary);
+        }
         return Ok(json(&children)?);
     }
     let session = client.get_session(root).await.context("get session")?;
@@ -1698,7 +1714,7 @@ async fn delegation_tree(ctx: &Ctx, client: &Client, root: SessionId) -> Result<
         line(&format!("   bg {task}"))?;
     }
     print_tree(&children, "")?;
-    if budget == 0 {
+    if summary.truncated {
         note(&format!("(showing the first {MAX_TREE_NODES} delegates)"));
     }
     Ok(())
@@ -1709,7 +1725,7 @@ async fn delegation_tree(ctx: &Ctx, client: &Client, root: SessionId) -> Result<
 fn tree_level<'a>(
     client: &'a Client,
     parent: SessionId,
-    budget: &'a mut usize,
+    summary: &'a mut TreeSummary,
     session_order: &'a HashMap<SessionId, (i64, SessionId)>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<TreeNode>>> + 'a>> {
     Box::pin(async move {
@@ -1723,12 +1739,13 @@ fn tree_level<'a>(
                 .copied()
                 .unwrap_or((i64::MAX, row.delegation.child))
         });
-        let mut nodes = Vec::with_capacity(delegations.len());
+        let mut nodes = Vec::with_capacity(delegations.len().min(summary.limit - summary.count));
         for row in delegations {
-            if *budget == 0 {
+            if summary.count == summary.limit {
+                summary.truncated = true;
                 break;
             }
-            *budget -= 1;
+            summary.count += 1;
             let delegation = &row.delegation;
             // A delegation queued for its first run has no session yet, so
             // no delegates. (A later run, or a notice turn, can wait queued
@@ -1737,12 +1754,13 @@ fn tree_level<'a>(
                 if delegation.status == DelegationStatus::Queued && delegation.generation == 1 {
                     Vec::new()
                 } else {
-                    tree_level(client, delegation.child, budget, session_order).await?
+                    tree_level(client, delegation.child, summary, session_order).await?
                 };
             nodes.push(TreeNode {
                 row,
                 background: Vec::new(),
                 children,
+                summary: None,
             });
         }
         Ok(nodes)

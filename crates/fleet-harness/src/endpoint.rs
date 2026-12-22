@@ -13,6 +13,8 @@ use std::sync::{Arc, OnceLock};
 use compact_str::CompactString;
 use fleet_core::SessionId;
 use fleet_core::endpoint::{EndpointApi, EndpointCompat};
+#[cfg(windows)]
+use fleet_core::session_credential::SESSION_ID_ENV;
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
 use parking_lot::RwLock;
 use sha2::{Digest as _, Sha256};
@@ -53,6 +55,10 @@ impl GatewayEnvBinding {
         let Some(names) = self.get() else {
             return supervisor.spawn(spec);
         };
+        #[cfg(windows)]
+        let extra = WINDOWS_ESSENTIAL_ENV_NAMES.iter().copied();
+        #[cfg(not(windows))]
+        let extra = std::iter::empty::<&str>();
         let assigned: Vec<_> = agent_env
             .iter()
             .map(|(name, _)| name.as_str())
@@ -61,6 +67,7 @@ impl GatewayEnvBinding {
                     .iter()
                     .filter_map(|(name, value)| value.as_ref().map(|_| name.as_str())),
             )
+            .chain(extra)
             .collect();
         supervisor.spawn_with_env_removals(spec, Some(names), &assigned)
     }
@@ -297,12 +304,12 @@ pub const CODEX_KEY_ENV: &str = "FLEET_ENDPOINT_API_KEY";
 /// account-proxy keys cannot reference via `env:`.
 ///
 /// On Unix, matching is exact and the Codex removal policy leaves every listed
-/// name alone. On Windows, matching folds with Unicode uppercase; exact listed
-/// spellings and case-folded essential names (`PATH`, `FLEET_SESSION_HOME`,
-/// `FLEET_SESSION_CREDENTIAL`, `FLEET_ENDPOINT_API_KEY`) stay protected from
-/// removal, while valid non-essential mixed-case names from rejected startup
-/// profiles are recorded and suppressed in Codex launches unless set by the
-/// session.
+/// name alone. On Windows, matching uses ASCII case-insensitive comparison
+/// across both this list and [`WINDOWS_ESSENTIAL_ENV_NAMES`]. Essential OS,
+/// runtime, and Fleet-owned names stay protected from removal across every
+/// driver, while rejected Codex startup profiles record every spelling of
+/// `CODEX_HOME` in the Codex driver's removal set so ambient values are
+/// suppressed unless set explicitly by the session.
 pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     SESSION_HOME_ENV,
     SESSION_CREDENTIAL_ENV,
@@ -316,19 +323,88 @@ pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     "LANG",
 ];
 
-/// Whether `name` matches an entry in [`RESERVED_CODEX_ENV_NAMES`].
+/// Environment variable naming Codex's home directory.
+#[cfg(windows)]
+pub const CODEX_HOME_ENV: &str = "CODEX_HOME";
+
+/// Non-essential POSIX allowlist environment variable names that cannot serve
+/// as gateway or account-proxy `env:` references on Windows.
 ///
-/// On Windows, names fold with Unicode uppercase matching to align with
-/// process environment key handling.
+/// Ordinary launches inherit these variables through `SAFE_ENV_ALLOWLIST`.
+/// When startup rejects a stored or configured entry naming one of them, the
+/// daemon records the name in the shared removal set so child processes do not
+/// inherit the rejected credential value.
+#[cfg(windows)]
+pub const WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES: &[&str] =
+    &["LOGNAME", "LC_ALL", "LC_CTYPE", "TERM", "TZ"];
+
+/// Essential OS, runtime, and Fleet-owned environment variable names that
+/// Windows environment suppression never strips from any harness child.
+#[cfg(windows)]
+pub const WINDOWS_ESSENTIAL_ENV_NAMES: &[&str] = &[
+    SESSION_HOME_ENV,
+    SESSION_CREDENTIAL_ENV,
+    SESSION_ID_ENV,
+    CODEX_KEY_ENV,
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "TMPDIR",
+    "SHELL",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Whether `name` matches an entry in [`WINDOWS_ESSENTIAL_ENV_NAMES`] using
+/// ASCII case-insensitive comparison.
+#[cfg(windows)]
+#[must_use]
+pub fn is_essential_windows_env_name(name: &str) -> bool {
+    WINDOWS_ESSENTIAL_ENV_NAMES
+        .iter()
+        .any(|essential| name.eq_ignore_ascii_case(essential))
+}
+
+/// Whether `name` matches `CODEX_HOME` using ASCII case-insensitive comparison.
+#[cfg(windows)]
+#[must_use]
+pub fn is_codex_home_env_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(CODEX_HOME_ENV)
+}
+
+/// Whether `name` matches an entry in [`RESERVED_CODEX_ENV_NAMES`] (or, on
+/// Windows, [`WINDOWS_ESSENTIAL_ENV_NAMES`] or
+/// [`WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES`]).
+///
+/// On Windows, names compare with ASCII case-insensitive matching consistent
+/// with ordinal environment key lookup.
 #[must_use]
 pub fn is_reserved_codex_env_name(name: &str) -> bool {
     #[cfg(windows)]
     {
-        RESERVED_CODEX_ENV_NAMES.iter().any(|reserved| {
-            name.chars()
-                .flat_map(char::to_uppercase)
-                .eq(reserved.chars())
-        })
+        RESERVED_CODEX_ENV_NAMES
+            .iter()
+            .chain(WINDOWS_RESERVED_ALLOWLIST_ENV_NAMES)
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            || is_essential_windows_env_name(name)
     }
     #[cfg(not(windows))]
     {
@@ -529,18 +605,143 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_reserved_codex_env_names_fold_case_and_unicode() {
+    fn windows_reserved_and_essential_env_names_use_ascii_case_matching() {
         for reserved in [
+            "CODEX_HOME",
             "Codex_Home",
+            "codex_home",
             "path",
+            "home",
+            "user",
+            "shell",
+            "tmpdir",
+            "lang",
+            "systemroot",
+            "WinDir",
+            "ComSpec",
+            "PathExt",
+            "UserProfile",
+            "AppData",
+            "LocalAppData",
+            "Temp",
+            "tmp",
             "Fleet_Session_Credential",
-            "\u{017f}hell",
-            "FLEET_SE\u{00df}ION_CREDENTIAL",
+            "Fleet_Session_Id",
         ] {
             assert!(is_reserved_codex_env_name(reserved), "{reserved}");
         }
-        for allowed in ["CUSTOM_GATEWAY_TOKEN", "OPENAI_API_KEY", "Codex_Home_Extra"] {
-            assert!(!is_reserved_codex_env_name(allowed), "{allowed}");
+        assert!(is_codex_home_env_name("CODEX_HOME"));
+        assert!(is_codex_home_env_name("Codex_Home"));
+        assert!(is_codex_home_env_name("codex_home"));
+        assert!(!is_essential_windows_env_name("CODEX_HOME"));
+        assert!(!is_essential_windows_env_name("codex_home"));
+        for reserved_allowlist in ["LOGNAME", "logname", "LC_ALL", "lc_ctype", "TERM", "tz"] {
+            assert!(
+                is_reserved_codex_env_name(reserved_allowlist),
+                "{reserved_allowlist}"
+            );
+            assert!(
+                !is_essential_windows_env_name(reserved_allowlist),
+                "{reserved_allowlist}"
+            );
         }
+        for essential in [
+            "home",
+            "user",
+            "shell",
+            "tmpdir",
+            "lang",
+            "path",
+            "systemroot",
+            "windir",
+            "comspec",
+            "pathext",
+            "userprofile",
+            "appdata",
+            "localappdata",
+            "temp",
+            "tmp",
+            "Fleet_Session_Home",
+            "Fleet_Session_Credential",
+            "Fleet_Session_Id",
+            "Fleet_Endpoint_Api_Key",
+        ] {
+            assert!(is_essential_windows_env_name(essential), "{essential}");
+        }
+        for allowed in [
+            "CUSTOM_GATEWAY_TOKEN",
+            "OPENAI_API_KEY",
+            "Codex_Home_Extra",
+            "\u{017f}hell",
+            "FLEET_SE\u{00df}ION_CREDENTIAL",
+            "FLEET_ENDPOINT_API_\u{212a}EY",
+            "W\u{0131}NDIR",
+        ] {
+            assert!(!is_reserved_codex_env_name(allowed), "{allowed}");
+            assert!(!is_essential_windows_env_name(allowed), "{allowed}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_gateway_binding_spawn_session_keeps_essential_vars() {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+        const HELPER_ENV: &str = "FLEET_HARNESS_BINDING_ESSENTIAL_HELPER";
+        const TEST_NAME: &str =
+            "endpoint::tests::windows_gateway_binding_spawn_session_keeps_essential_vars";
+
+        if std::env::var_os(HELPER_ENV).is_some() {
+            use std::io::Write as _;
+            let read = |k: &str| std::env::var(k).unwrap_or_else(|_| "<missing>".to_owned());
+            let mut out = std::io::stdout();
+            writeln!(out, "ENV_HOME={}", read("HOME")).unwrap();
+            writeln!(out, "ENV_SYSTEMROOT={}", read("SYSTEMROOT")).unwrap();
+            writeln!(out, "ENV_GATEWAY_KEY={}", read("CUSTOM_GATEWAY_TOKEN")).unwrap();
+            out.flush().unwrap();
+            return;
+        }
+
+        let binding = GatewayEnvBinding::default();
+        let names = GatewayEnvNames::default();
+        names.write().extend([
+            "home".to_owned(),
+            "systemroot".to_owned(),
+            "CUSTOM_GATEWAY_TOKEN".to_owned(),
+        ]);
+        binding.bind(&names).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let supervisor = fleet_proc::Supervisor::new();
+        let policy = fleet_proc::EnvPolicy::inherit()
+            .set("HOME", r"C:\fleet\home")
+            .set("CUSTOM_GATEWAY_TOKEN", "should-be-removed");
+        let edits = vec![(HELPER_ENV.to_owned(), Some("1".to_owned()))];
+        let spec = fleet_proc::SpawnSpec::new(&exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(policy.set(HELPER_ENV, "1"))
+            .stdin(fleet_proc::StdioMode::Null);
+        let mut child = binding
+            .spawn_session(&supervisor, spec, &[], &edits)
+            .expect("spawn helper");
+        let stdout = child.take_stdout().expect("stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let (mut home, mut systemroot, mut gateway_key) = (None, None, None);
+        while let Some(line) = lines.next_line().await.expect("read stdout") {
+            if let Some(v) = line.strip_prefix("ENV_HOME=") {
+                home = Some(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("ENV_SYSTEMROOT=") {
+                systemroot = Some(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("ENV_GATEWAY_KEY=") {
+                gateway_key = Some(v.to_owned());
+            }
+        }
+        let status = child.wait().await.expect("wait helper");
+        assert!(status.success(), "helper failed: {status:?}");
+        assert_eq!(home.as_deref(), Some(r"C:\fleet\home"));
+        assert_ne!(systemroot.as_deref(), Some("<missing>"));
+        assert_eq!(gateway_key.as_deref(), Some("<missing>"));
     }
 }

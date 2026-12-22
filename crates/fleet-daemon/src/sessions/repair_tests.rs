@@ -683,7 +683,13 @@ async fn guarded_park_rechecks_authority_under_the_row_lock() {
             false,
             None,
             None,
-            Some((&live.generation, Some(&guard))),
+            Some((
+                &live.generation,
+                Some(&super::super::actor::ParkGuard {
+                    reach: Some(guard),
+                    dispatch_fence: None,
+                }),
+            )),
         )
         .await
         .unwrap_err();
