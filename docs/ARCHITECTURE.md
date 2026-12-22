@@ -2419,7 +2419,7 @@ approval.
   additive). `Session::needs_plan_answer` (pending, and the session `idle`,
   `parked` or `stopped`) is the one rule every client marks: the GUI's
   `NeedsYou` glyph on the sidebar row and the tab, the status bar's
-  "awaiting" count, the CLI's `idle+plan`, MCP's `plan_waiting`.
+  "needs you" count, the CLI's `idle+plan`, MCP's `plan_waiting`.
 - **It survives what the session can come back from.** One rule: kept
   whenever the session's harness can resume it and fleet did not fail it (a
   park, an idle eviction, a stop, a daemon shutdown, a crash that ends

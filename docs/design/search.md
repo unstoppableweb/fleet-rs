@@ -35,9 +35,13 @@ rest; while filters are on it is filled with the primary ink and carries a
 `Count` of how many (its tooltip and label say `Filters: 2 on`).
 
 - **Filter menu.** One `MenuSurface` under the field, one submenu row per
-  filter: Project, Status (Running, Idle, Parked, Awaiting approval, Failed,
+  filter: Project, Status (Running, Idle, Parked, Needs you, Failed,
   Stopped; `Starting` counts as Running), Harness, Model, Pull request,
-  Worktree group. A filter that is on says `N on`. Values are checked rows
+  Worktree group. Needs you matches approvals and unanswered plans, without
+  removing plans from Idle, Parked or Stopped. It shows the project counter
+  sum plus any matches outside projects separately (`4 + 1 other`). A blocked
+  delegate counts once, not again for its parent's glyph.
+  A filter that is on says `N on`. Values are checked rows
   with their session count; a click toggles one and the menu stays open.
   **Clear filters** ends the menu while any filter is on. Values are "any
   of"; filters combine with "and". The keyboard reaches it too: `tab` from

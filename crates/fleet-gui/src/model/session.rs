@@ -299,6 +299,12 @@ impl SessionRow {
         fleet_core::model::plan_needs_answer(self.awaits_plan, &self.state)
     }
 
+    /// This session needs an answer, independent of its delegates.
+    #[must_use]
+    pub const fn needs_you(&self) -> bool {
+        matches!(self.kind(), StateKind::AwaitingApproval) || self.needs_plan_answer()
+    }
+
     /// Whether the session is failed, or idle after a turn that failed: what
     /// the sidebar's "Idle Agents" row flags so a failure folded into it is
     /// still seen.
@@ -389,7 +395,7 @@ impl Counts {
         let state = Self::of(&row.state);
         Self {
             background: u32::from(row.has_background()),
-            attention: state.attention | u32::from(row.needs_plan_answer()),
+            attention: u32::from(row.needs_you()),
             ..state
         }
     }
