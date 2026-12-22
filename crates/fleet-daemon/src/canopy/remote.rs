@@ -90,6 +90,17 @@ struct SlackState {
     pending: Option<Arc<SlackPending>>,
 }
 
+impl SlackState {
+    fn withdraw_status(&mut self) {
+        std::mem::take(&mut self.stale).store(true, Ordering::Release);
+    }
+
+    fn set_threads(&mut self, threads: SlackThreads) {
+        self.withdraw_status();
+        self.threads = threads;
+    }
+}
+
 /// One live host generation. Secret bytes are zeroized and never formatted.
 #[derive(Clone)]
 pub struct RemoteRun {
@@ -341,7 +352,11 @@ impl RemoteService {
             _ => HashMap::new(),
         };
         let turns = load::<SlackTurns>(&store, format!("remote.slack-turns/{}", origin.key()))
-            .await?
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("Could not load Slack turns; starting with an empty index");
+                None
+            })
             .unwrap_or_default();
         let service = Arc::new(Self {
             sessions: OnceLock::new(),
@@ -763,7 +778,7 @@ impl RemoteService {
             accounts.clone_from(&self.inner.lock().slack.threads);
             accounts.retain(prune);
             self.save("slack", &accounts).await.map_err(|_| REFUSED)?;
-            self.inner.lock().slack.threads.clone_from(&accounts);
+            self.inner.lock().slack.set_threads(accounts.clone());
         }
         let threads = accounts.get(&pending.account);
         let thread = format!("{worktree}:{thread}");
@@ -825,7 +840,7 @@ impl RemoteService {
                 sessions.stop_if_unused(id).await;
                 return Err(SLACK_OFF);
             }
-            self.inner.lock().slack.threads = accounts;
+            self.inner.lock().slack.set_threads(accounts);
             created = true;
             id
         };
@@ -881,7 +896,7 @@ impl RemoteService {
                     if self.save("slack", &rows).await.is_err() {
                         tracing::warn!("Could not save Slack chats after refusal");
                     }
-                    self.inner.lock().slack.threads = rows;
+                    self.inner.lock().slack.set_threads(rows);
                 }
                 drop(commit);
                 sessions.stop_if_unused(id).await;
@@ -1010,7 +1025,7 @@ impl RemoteService {
     }
 
     fn cancel_slack(inner: &mut Inner) {
-        std::mem::take(&mut inner.slack.stale).store(true, Ordering::Release);
+        inner.slack.withdraw_status();
         if let Some(pending) = &inner.slack.pending {
             pending.cancel.cancel();
         }

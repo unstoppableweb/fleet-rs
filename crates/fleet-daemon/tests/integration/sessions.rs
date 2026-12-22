@@ -14922,6 +14922,101 @@ mod leases {
         rig.kernel.shutdown().await;
     }
 
+    async fn slack_thread(kernel: &Kernel, target: WorktreeId) -> SessionId {
+        sign_in(&kernel.deps.canopy).await;
+        slack_settings(kernel, target, true, true).await;
+        let remote = kernel.remote_control();
+        let send = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let first = send.await.unwrap();
+        let id = first["entityId"].as_str().unwrap().parse().unwrap();
+        let turn = slack_idle(kernel, &first, None).await;
+        wait::turn_ended(kernel, id, turn).await;
+        id
+    }
+
+    #[tokio::test]
+    async fn slack_status_tracks_thread_changes() {
+        let (rig, _provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let id = slack_thread(kernel, rig.worktree).await;
+        let remote = kernel.remote_control();
+        let prepare = async || {
+            let status = remote.read_slack(None, "thread", "msg", || true);
+            let (reply, access) = status.await.unwrap();
+            assert_eq!(reply.to_json()["state"], "completed");
+            wait_for("Open checkout", || async { access().then_some(()) }).await;
+            access
+        };
+        let before = prepare().await;
+        remote.advance_slack_time();
+        let (ready, resume) = remote.pause_slack();
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let open = active.clone();
+        let send = remote.deliver_slack("two", "other", "msg", "hi", move || {
+            open.load(Ordering::Acquire)
+        });
+        let change = async {
+            tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+            assert!(remote.slack_slots_match(2).await);
+            assert!(!before(), "Thread insert");
+            let during = prepare().await;
+            active.store(false, Ordering::Release);
+            resume.send(()).unwrap();
+            during
+        };
+        let (reply, during) = tokio::join!(send, change);
+        let off = Err("This computer isn't listening for Slack mentions yet.");
+        assert_eq!(reply, off);
+        assert!(remote.slack_slots_match(1).await);
+        assert!(!during(), "Thread rollback");
+        kernel.sessions.stop(id).await.unwrap();
+        let stopped = prepare().await;
+        remote.advance_slack_time();
+        let next = remote.deliver_slack("three", "thread", "msg", "hi", || false);
+        assert_eq!(next.await, off);
+        assert!(remote.slack_slots_match(0).await);
+        assert!(!stopped(), "Thread prune");
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_status_starts_empty_with_invalid_turn_data() {
+        let (rig, provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let id = slack_thread(kernel, rig.worktree).await;
+        let remote = kernel.remote_control();
+        let status = remote.read_slack(None, "thread", "msg", || true);
+        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutKv {
+                key: format!("remote.slack-turns/{}", provider.origin.key()),
+                value: b"[".to_vec(),
+            })
+            .await
+            .unwrap();
+        kernel.shutdown().await;
+        let open = fleet_daemon::test_support::open(
+            Paths::new(&kernel.deps.paths.home),
+            (*kernel.deps.config).clone(),
+            slack_drivers(),
+            Supervisor::new(),
+        );
+        let reopened = tokio::time::timeout(WAIT, open)
+            .await
+            .unwrap()
+            .expect("Local startup with invalid Slack turns");
+        assert_eq!(reopened.sessions.get(id).await.unwrap().id, id);
+        let restored = reopened.remote_control();
+        assert!(restored.slack_slots_match(1).await);
+        let status = restored.read_slack(None, "thread", "msg", || true);
+        let (reply, access) = status.await.unwrap();
+        assert!(access());
+        assert_eq!(reply.to_json(), serde_json::json!({"state":"not_found"}));
+        reopened.shutdown().await;
+    }
+
     #[tokio::test]
     async fn slack_settings_keep_local_authority() {
         let (rig, _provider) = slack_rig().await;
