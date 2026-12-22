@@ -10,18 +10,31 @@ use crate::{cli::RunCommand, ctx::Ctx, out};
 
 #[cfg(windows)]
 async fn connect_tool_client(ctx: &Ctx) -> Result<fleet_client::Client> {
-    connect_tool_client_with(ctx, ctx.spawn.timeout).await
+    connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
 }
 
 #[cfg(windows)]
-async fn connect_tool_client_with(
+async fn connect_tool_client_with_clock<C: crate::ctx::ProbeClock>(
+    ctx: &Ctx,
+    clock: &C,
+    budget: std::time::Duration,
+) -> Result<fleet_client::Client> {
+    let res = ctx
+        .running_client_with_clock_for(clock, &Ctx::connect_options(), budget)
+        .await;
+    tool_connect_result(ctx, res, Ctx::fallback_classify_deadline()).await
+}
+
+#[cfg(all(test, windows))]
+async fn connect_tool_client_with_virtual_clock(
     ctx: &Ctx,
     budget: std::time::Duration,
 ) -> Result<fleet_client::Client> {
-    connect_tool_client_with_hook(ctx, budget, |_| {}).await
+    let clock = crate::ctx::VirtualClock::with_io_timeout(std::time::Duration::from_secs(3));
+    connect_tool_client_with_clock(ctx, &clock, budget).await
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 async fn connect_tool_client_with_hook(
     ctx: &Ctx,
     budget: std::time::Duration,
@@ -199,7 +212,7 @@ mod tests {
             json: false,
             spawn: SpawnOptions {
                 fleetd_bin: Some(home.path().join("missing-fleetd")),
-                timeout: Duration::from_millis(200),
+                timeout: Duration::from_secs(3),
                 ..SpawnOptions::default()
             },
         };
@@ -207,7 +220,10 @@ mod tests {
         let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
             "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
         write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
-        let starting_err = connect_tool_client(&ctx).await.unwrap_err();
+        let virtual_budget = Duration::from_millis(200);
+        let starting_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
         let msg = starting_err.to_string();
         assert!(
             msg.contains("still starting") && msg.contains(&cur.to_string()),
@@ -215,7 +231,9 @@ mod tests {
         );
         // Bound lock reports verified starting PID even without starting.json.
         std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let no_marker_err = connect_tool_client(&ctx).await.unwrap_err();
+        let no_marker_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
         assert!(
             no_marker_err.to_string().contains("still starting")
                 && no_marker_err.to_string().contains(&cur.to_string()),

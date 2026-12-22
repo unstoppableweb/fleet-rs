@@ -1,8 +1,8 @@
 //! Command implementations.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod bench;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod bench {
     use std::process::ExitCode;
 
@@ -13,7 +13,7 @@ mod bench {
 
     #[expect(
         clippy::unused_async,
-        reason = "matches the Unix async signature while fleet bench is Unix-only"
+        reason = "matches the async signature on unsupported platforms"
     )]
     pub(crate) async fn run(_ctx: &Ctx, _args: BenchArgs) -> Result<ExitCode> {
         anyhow::bail!("fleet bench is not implemented on this platform")

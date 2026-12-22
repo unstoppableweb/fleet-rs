@@ -138,6 +138,7 @@ unsafe extern "system" {
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
+    fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
     fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
     fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
     fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
@@ -214,6 +215,64 @@ pub fn ensure_handle_on_local_disk(file: &File) -> io::Result<()> {
     } else {
         Err(err_k(ErrorKind::PermissionDenied, "non-local volume"))
     }
+}
+
+/// Returns the Windows system directory path via `GetSystemDirectoryW`.
+///
+/// # Errors
+/// Fails if `GetSystemDirectoryW` returns an error or a non-absolute path.
+pub fn system_directory() -> io::Result<PathBuf> {
+    let mut cap = 260usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap.max(1)];
+        let size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `buf` holds `size` writable UTF-16 code units.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), size) };
+        match usize::try_from(len).unwrap_or(usize::MAX) {
+            0 => return Err(io::Error::last_os_error()),
+            n if n < buf.len() => {
+                let path = PathBuf::from(OsString::from_wide(&buf[..n]));
+                if path.as_os_str().is_empty() || !path.is_absolute() {
+                    return Err(io::Error::other("system directory is not absolute"));
+                }
+                return Ok(path);
+            }
+            n => cap = n.saturating_add(16),
+        }
+    }
+    Err(io::Error::other("system directory path grew"))
+}
+
+/// Resolves a single executable filename under the Windows system directory.
+///
+/// # Errors
+/// Fails if `name` is not a single filename component or if [`system_directory`] fails.
+pub fn system_executable(name: &str) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    if name.is_empty() || name.contains(['\0', '\\', '/', ':']) {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "invalid system executable name",
+        ));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(err_k(
+                ErrorKind::InvalidInput,
+                "invalid system executable name",
+            ));
+        }
+    }
+    let path = system_directory()?.join(name);
+    if !path.is_absolute() {
+        return Err(io::Error::other(
+            "resolved system executable is not absolute",
+        ));
+    }
+    Ok(path)
 }
 
 /// Handle-level identity backed by 128-bit `FileIdInfo` and `BY_HANDLE_FILE_INFORMATION`.
@@ -3237,5 +3296,34 @@ pub(crate) mod tests {
         over_budget.push("note.txt");
         let err = open_source_walk_pinned_no_follow(&over_budget).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn system_executable_resolves_under_system_directory_and_rejects_paths() {
+        let sys_dir = system_directory().unwrap();
+        assert!(sys_dir.is_absolute());
+        assert!(sys_dir.is_dir());
+
+        for name in ["sort.exe", "findstr.exe"] {
+            let exe = system_executable(name).unwrap();
+            assert!(exe.is_absolute());
+            assert_eq!(exe.parent(), Some(sys_dir.as_path()));
+            assert_eq!(exe.file_name(), Some(OsStr::new(name)));
+            assert!(exe.is_file());
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            r"sub\sort.exe",
+            "sub/sort.exe",
+            r"C:\Windows\System32\sort.exe",
+            "C:sort.exe",
+            "sort.exe\0",
+        ] {
+            let err = system_executable(invalid).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "case {invalid:?}");
+        }
     }
 }

@@ -3,6 +3,35 @@
 use std::io;
 use std::path::PathBuf;
 
+/// A process holding a checkout directory or executable, or an unverified
+/// process that prevents checkout reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderProcess {
+    /// Process identifier.
+    pub pid: u32,
+    /// Executable image basename when available.
+    pub image: Option<String>,
+    /// Static refusal reason when the process could not be verified clear.
+    pub reason: Option<&'static str>,
+}
+
+fn format_holders(holders: &[HolderProcess]) -> String {
+    holders
+        .iter()
+        .map(|holder| {
+            let image = match holder.image.as_deref() {
+                Some(image) if !image.is_empty() => image,
+                _ => "unknown",
+            };
+            match holder.reason {
+                Some(reason) => format!("{} ({image}: {reason})", holder.pid),
+                None => format!("{} ({image})", holder.pid),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Everything that can go wrong supervising a child process.
 #[derive(Debug, thiserror::Error)]
 pub enum ProcError {
@@ -67,6 +96,13 @@ pub enum ProcError {
     HoldersRemain {
         /// Pids whose cwd or executable remains inside the checkout.
         pids: Vec<u32>,
+    },
+    /// Processes hold a checkout and were not terminated.
+    #[error("worktree has active process holders: {}", format_holders(holders))]
+    HoldersDetected {
+        /// Processes whose working directory, executable, or unverified state
+        /// prevents checkout removal.
+        holders: Vec<HolderProcess>,
     },
     /// The supervisor is shutting down and refuses new children.
     #[error("supervisor is shutting down")]
