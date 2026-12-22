@@ -10851,6 +10851,82 @@ async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
     .unwrap();
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn cutover_reserved_restart_ignores_an_unrelated_cold_permission_lowering() {
+    use fleet_core::Change::{Keep, Set};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let sessions = &rig.kernel.sessions;
+        let other = rig
+            .root_with_mode(
+                HarnessKind::Fake,
+                "fake:chunks=1",
+                Some(PermissionMode::FullAccess),
+            )
+            .await;
+        sessions.park(other).await.unwrap();
+        let root = rig.root().await;
+        rig.probe.close_refusal.get_or_init(Arc::default);
+        let receiver = rig.idle_waiting_delegate(root).await;
+        sessions
+            .update_settings(receiver, Set("fake-deep".into()), Keep, None, None)
+            .await
+            .unwrap();
+
+        let (parking, proceed) = sessions.close_pauses().observed.arm(receiver);
+        let (closing, finish) = sessions.close_started_gate().arm(receiver);
+        let (undoing, undo) = rig.inner().gates.before_wake_undo.arm(receiver);
+        let text = "restart during permission change";
+        let send = retry_person_send_input(&rig, receiver, text);
+        parking.await.unwrap();
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let lowering = sessions.update_settings(other, Keep, Keep, Some(PermissionMode::Ask), None);
+        tokio::pin!(lowering);
+        let credentials = &rig.kernel.deps.credentials;
+        tokio::select! {
+            result = &mut lowering => panic!("cold edit did not wait for the writer: {result:?}"),
+            () = async {
+                while credentials.authority_settled(credentials.authority_generation()) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        proceed.send(()).unwrap();
+        let release = tokio::select! {
+            Ok(()) = closing => finish,
+            Ok(()) = undoing => undo,
+        };
+        db.execute_batch("COMMIT").unwrap();
+        lowering.await.unwrap();
+        release.send(()).unwrap();
+
+        let ResponseBody::TurnStarted { turn } = send.await.unwrap().unwrap() else {
+            panic!("the reserved send must start");
+        };
+        rig.turn_ended(receiver, turn).await;
+        let replay = retry_person_send_input(&rig, receiver, text)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(replay, ResponseBody::TurnStarted { turn: same } if same == turn));
+        assert_eq!(
+            rig.user_texts(receiver)
+                .await
+                .iter()
+                .filter(|item| *item == text)
+                .count(),
+            1
+        );
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn cutover_person_send_restarts_an_idle_waiter_and_dispatches_once() {
     use fleet_protocol::{
