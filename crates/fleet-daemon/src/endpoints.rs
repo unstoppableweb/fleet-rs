@@ -4008,7 +4008,10 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         assert!(endpoints.gateway_env_names().read().contains(NAME));
         if case == "cache" {
             assert!(endpoints.account_proxy().unwrap().check.is_none());
-            assert!(endpoints.proxy_models(HarnessKind::Claude).is_empty());
+            assert_eq!(
+                endpoints.proxy_models(HarnessKind::Claude),
+                [] as [fleet_protocol::ProxyModel; 0]
+            );
         } else if case == "required" {
             let harness = HarnessRef {
                 kind: HarnessKind::Acp,
