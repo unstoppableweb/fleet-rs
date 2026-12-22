@@ -3473,13 +3473,6 @@ fn reaper_startup_probe_timeout_does_not_block_runtime_shutdown() {
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-    let watchdog_tx = release_tx.clone();
-    let watchdog = std::thread::spawn(move || {
-        if cancel_rx.recv_timeout(Duration::from_secs(1)).is_err() {
-            let _ = watchdog_tx.send(());
-        }
-    });
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -3508,6 +3501,13 @@ fn reaper_startup_probe_timeout_does_not_block_runtime_shutdown() {
     assert!(!err.message.contains('\\') && !err.message.contains('/'));
     started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_tx = release_tx.clone();
+    let watchdog = std::thread::spawn(move || {
+        if cancel_rx.recv_timeout(Duration::from_secs(1)).is_err() {
+            let _ = watchdog_tx.send(());
+        }
+    });
     let drop_start = Instant::now();
     drop(rt);
     let drop_elapsed = drop_start.elapsed();

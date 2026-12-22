@@ -1780,11 +1780,24 @@ mod win_reaper {
         });
     }
 
+    fn checked_file_identity(file: &File) -> io::Result<fleet_core::win_fs::FileIdentity> {
+        let id = file_identity(file)?;
+        #[cfg(test)]
+        if let Some((vol, fid)) = super::tests::ZERO_ID_OVERRIDE.take() {
+            return Ok(fleet_core::win_fs::FileIdentity {
+                volume_serial: vol,
+                file_id: fid,
+                ..id
+            });
+        }
+        Ok(id)
+    }
+
     enum DeleteOpen {
         Missing,
         DeletePending,
-        Dir(File),
-        Leaf(File),
+        Dir(File, StableFileId),
+        Leaf(File, StableFileId),
     }
 
     fn open_dir_for_delete(
@@ -1815,19 +1828,20 @@ mod win_reaper {
                     Err(e) if is_delete_pending(&e) => return Ok(DeleteOpen::DeletePending),
                     result => result?,
                 };
-                let id = file_identity(&fb)?;
+                let id = checked_file_identity(&fb)?;
                 if id.is_reparse_point() || !id.is_dir() {
-                    return Ok(DeleteOpen::Leaf(fb));
+                    return Ok(DeleteOpen::Leaf(fb, id.stable_id()?));
                 }
                 return Err(orig_err);
             }
             result => result?,
         };
-        let id = file_identity(&opened)?;
+        let id = checked_file_identity(&opened)?;
+        let stable_id = id.stable_id()?;
         if id.is_reparse_point() || !id.is_dir() {
-            Ok(DeleteOpen::Leaf(opened))
+            Ok(DeleteOpen::Leaf(opened, stable_id))
         } else {
-            Ok(DeleteOpen::Dir(opened))
+            Ok(DeleteOpen::Dir(opened, stable_id))
         }
     }
 
@@ -1839,13 +1853,13 @@ mod win_reaper {
                     STATUS_DELETE_PENDING.cast_signed(),
                 ));
             }
-            DeleteOpen::Leaf(entry) => {
+            DeleteOpen::Leaf(entry, _) => {
                 if file_identity(&entry)?.is_reparse_point() {
                     return unlink_handle(&entry);
                 }
                 return Err(io::Error::from(io::ErrorKind::NotADirectory));
             }
-            DeleteOpen::Dir(dir) => dir,
+            DeleteOpen::Dir(dir, _) => dir,
         };
 
         let limit = MAX_OPEN_DIRS;
@@ -1876,6 +1890,8 @@ mod win_reaper {
                 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
             if !is_dir_hint {
                 #[cfg(test)]
+                super::tests::swap_file_to_dir();
+                #[cfg(test)]
                 if super::tests::REMOVE_FIRST.take()
                     && let Ok(vanished) = nt_open_child(
                         &stack[depth - 1].dir,
@@ -1901,7 +1917,7 @@ mod win_reaper {
                     }
                     result => result?,
                 };
-                let cid = file_identity(&child)?;
+                let cid = checked_file_identity(&child)?;
                 if cid.is_reparse_point() || !cid.is_dir() {
                     unlink_handle(&child)?;
                     continue;
@@ -1909,12 +1925,17 @@ mod win_reaper {
                 if depth >= limit {
                     return Err(io::Error::other("directory cleanup depth exceeded"));
                 }
+                let first_id = cid.stable_id()?;
                 drop(child);
+                #[cfg(test)]
+                super::tests::swap_on_reopen();
                 match open_dir_for_delete(&stack[depth - 1].dir, &child_name, true)? {
-                    DeleteOpen::Missing => {}
                     DeleteOpen::DeletePending => stack[depth - 1].saw_delete_pending = true,
-                    DeleteOpen::Leaf(leaf) => unlink_handle(&leaf)?,
-                    DeleteOpen::Dir(sub) => descend_into_dir(&mut stack, &mut total_pending, sub),
+                    DeleteOpen::Leaf(leaf, lid) if lid == first_id => unlink_handle(&leaf)?,
+                    DeleteOpen::Dir(sub, did) if did == first_id => {
+                        descend_into_dir(&mut stack, &mut total_pending, sub);
+                    }
+                    DeleteOpen::Missing | DeleteOpen::Leaf(..) | DeleteOpen::Dir(..) => {}
                 }
                 continue;
             }
@@ -1943,8 +1964,8 @@ mod win_reaper {
             match open_dir_for_delete(&stack[depth - 1].dir, &child_name, true)? {
                 DeleteOpen::Missing => {}
                 DeleteOpen::DeletePending => stack[depth - 1].saw_delete_pending = true,
-                DeleteOpen::Leaf(child) => unlink_handle(&child)?,
-                DeleteOpen::Dir(child) => {
+                DeleteOpen::Leaf(child, _) => unlink_handle(&child)?,
+                DeleteOpen::Dir(child, _) => {
                     #[cfg(test)]
                     super::tests::try_move_open_dir();
                     descend_into_dir(&mut stack, &mut total_pending, child);
@@ -2048,13 +2069,14 @@ mod win_reaper {
             }
             result => result?,
         };
-        let id = file_identity(&root_dir)?;
+        let id = checked_file_identity(&root_dir)?;
         if id.is_reparse_point() {
             return Ok(());
         }
         if !id.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
+        id.stable_id()?;
         clear_dir_readonly(&root_dir, id.attributes);
 
         let limit = MAX_OPEN_DIRS;
@@ -2100,10 +2122,10 @@ mod win_reaper {
                 ) else {
                     continue;
                 };
-                let Ok(cid) = file_identity(&child) else {
+                let Ok(cid) = checked_file_identity(&child) else {
                     continue;
                 };
-                if cid.is_reparse_point() || !cid.is_dir() {
+                if cid.is_reparse_point() || !cid.is_dir() || cid.stable_id().is_err() {
                     continue;
                 }
                 clear_dir_readonly(&child, cid.attributes);
@@ -2253,6 +2275,25 @@ mod tests {
         static WIN_DELETE_MOVE: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
         static WIN_DELETE_MOVE_ERR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
         pub(super) static PENDING_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        static WIN_FILE_TO_DIR: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+        static WIN_REOPEN_SWAP: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
+        pub(super) static ZERO_ID_OVERRIDE: std::cell::Cell<Option<(u64, u128)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(windows)]
+    pub(super) fn swap_file_to_dir() {
+        if let Some(path) = WIN_FILE_TO_DIR.take() {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn swap_on_reopen() {
+        if let Some((victim, replacement)) = WIN_REOPEN_SWAP.take() {
+            std::fs::remove_dir(&victim).unwrap();
+            std::fs::rename(&replacement, &victim).unwrap();
+        }
     }
 
     #[cfg(windows)]
@@ -3182,6 +3223,56 @@ mod tests {
         );
 
         remove_dir_all_repairing(&seed_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reopen_identity_mismatch_skips_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("entry");
+        let victim = entry.join("victim");
+        let replacement = tmp.path().join("replacement");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(&victim, b"file").unwrap();
+        std::fs::create_dir_all(&replacement).unwrap();
+        std::fs::write(replacement.join("keep.txt"), b"keep").unwrap();
+
+        let parent = pin_root(tmp.path()).unwrap();
+        WIN_FILE_TO_DIR.set(Some(victim.clone()));
+        WIN_REOPEN_SWAP.set(Some((victim.clone(), replacement)));
+        let err = win_reaper::delete_at(&parent, std::ffi::OsStr::new("entry"), false).unwrap_err();
+        assert!(WIN_FILE_TO_DIR.take().is_none());
+        assert!(WIN_REOPEN_SWAP.take().is_none());
+        assert!(err.raw_os_error().is_some());
+        assert_eq!(std::fs::read(victim.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_dir_for_delete_and_repair_refuse_zero_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("entry");
+        std::fs::create_dir_all(&entry).unwrap();
+        let ro = entry.join("ro.txt");
+        std::fs::write(&ro, b"ro").unwrap();
+        let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&ro, perm).unwrap();
+        let parent = pin_root(tmp.path()).unwrap();
+
+        for bad_id in [(0, 1), (1, 0)] {
+            ZERO_ID_OVERRIDE.set(Some(bad_id));
+            let err =
+                win_reaper::delete_at(&parent, std::ffi::OsStr::new("entry"), false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            ZERO_ID_OVERRIDE.set(Some(bad_id));
+            let err =
+                win_reaper::repair_at(&parent, std::ffi::OsStr::new("entry"), false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(std::fs::metadata(&ro).unwrap().permissions().readonly());
+        }
+        assert!(ZERO_ID_OVERRIDE.take().is_none());
+        remove_dir_all_repairing(&entry).unwrap();
     }
 
     #[tokio::test]
