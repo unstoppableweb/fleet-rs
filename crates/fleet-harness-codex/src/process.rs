@@ -9,7 +9,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fleet_core::model::PermissionMode;
 use fleet_harness::EnvInherit;
-use fleet_harness::endpoint::{GatewayEnvNames, RESERVED_CODEX_ENV_NAMES};
+use fleet_harness::endpoint::GatewayEnvNames;
+#[cfg(any(not(windows), test))]
+use fleet_harness::endpoint::RESERVED_CODEX_ENV_NAMES;
+#[cfg(windows)]
+use fleet_harness::endpoint::{
+    CODEX_HOME_ENV, WINDOWS_ESSENTIAL_ENV_NAMES, is_essential_windows_env_name,
+};
+#[cfg(windows)]
+use fleet_proc::WinEnvKey;
 use fleet_proc::{Child, EnvPolicy, SAFE_ENV_ALLOWLIST, ShutdownLadder, SpawnSpec, Supervisor};
 
 use crate::connection::{Connection, ConnectionConfig, ExitProbe};
@@ -162,7 +170,7 @@ impl EnvScope {
         #[cfg(windows)]
         let prefixes: Vec<WinEnvKey> = CODEX_ENV_PREFIXES
             .iter()
-            .map(|p| WinEnvKey::from_str(p))
+            .map(|p| WinEnvKey::from_name(p))
             .collect();
         allowed.extend(present.filter(|name| {
             #[cfg(windows)]
@@ -323,13 +331,7 @@ impl SpawnProfile {
             let session_protected: HashSet<WinEnvKey> = self
                 .session_assignments
                 .iter()
-                .map(|name| WinEnvKey::from_str(name))
-                .collect();
-            #[cfg(windows)]
-            let reserved_protected: HashSet<WinEnvKey> = RESERVED_CODEX_ENV_NAMES
-                .iter()
-                .copied()
-                .map(WinEnvKey::from_str)
+                .map(|name| WinEnvKey::from_name(name))
                 .collect();
             #[cfg(not(windows))]
             let protected: HashSet<&str> = RESERVED_CODEX_ENV_NAMES
@@ -344,10 +346,8 @@ impl SpawnProfile {
                         .filter(|name| {
                             #[cfg(windows)]
                             {
-                                let key = WinEnvKey::from_str(name);
-                                !session_protected.contains(&key)
-                                    && (is_mixed_case_reserved(name)
-                                        || !reserved_protected.contains(&key))
+                                !is_essential_windows_env_name(name)
+                                    && !session_protected.contains(&WinEnvKey::from_name(name))
                             }
                             #[cfg(not(windows))]
                             {
@@ -362,64 +362,6 @@ impl SpawnProfile {
     }
 }
 
-/// Process-critical and Fleet-owned names that Windows removal filtering always
-/// leaves intact, even for mixed-case references.
-#[cfg(windows)]
-const WINDOWS_ESSENTIAL_PROTECTED_ENV: &[&str] = &[
-    "PATH",
-    fleet_core::session_credential::SESSION_HOME_ENV,
-    fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
-    fleet_harness::endpoint::CODEX_KEY_ENV,
-];
-
-/// Whether `name` is a non-essential mixed-case spelling of a reserved Codex
-/// env variable recorded from a rejected Windows profile.
-#[cfg(windows)]
-fn is_mixed_case_reserved(name: &str) -> bool {
-    !RESERVED_CODEX_ENV_NAMES.contains(&name)
-        && fleet_harness::endpoint::is_reserved_codex_env_name(name)
-        && !WINDOWS_ESSENTIAL_PROTECTED_ENV
-            .iter()
-            .any(|essential| WinEnvKey::from_str(name) == WinEnvKey::from_str(essential))
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct WinEnvKey(Vec<u16>);
-
-#[cfg(windows)]
-impl WinEnvKey {
-    fn from_wide(units: &[u16]) -> Self {
-        let mut folded = Vec::with_capacity(units.len());
-        for decoded in std::char::decode_utf16(units.iter().copied()) {
-            match decoded {
-                Ok(ch) => {
-                    for upper in ch.to_uppercase() {
-                        let mut buf = [0u16; 2];
-                        folded.extend_from_slice(upper.encode_utf16(&mut buf));
-                    }
-                }
-                Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
-            }
-        }
-        Self(folded)
-    }
-
-    fn from_os(s: &std::ffi::OsStr) -> Self {
-        use std::os::windows::ffi::OsStrExt as _;
-        let units: Vec<u16> = s.encode_wide().collect();
-        Self::from_wide(&units)
-    }
-
-    fn from_str(s: &str) -> Self {
-        Self::from_os(std::ffi::OsStr::new(s))
-    }
-
-    fn starts_with(&self, prefix: &Self) -> bool {
-        self.0.starts_with(&prefix.0)
-    }
-}
-
 /// Sorts by key keeping the last value written for each key.
 fn canonicalize<V>(pairs: impl IntoIterator<Item = (String, V)>) -> Vec<(String, V)> {
     let mut map = std::collections::BTreeMap::new();
@@ -429,9 +371,9 @@ fn canonicalize<V>(pairs: impl IntoIterator<Item = (String, V)>) -> Vec<(String,
     map.into_iter().collect()
 }
 
-/// Canonicalizes environment edits, folding Unicode case variants on Windows
-/// to match `fleet-proc`'s launcher key order so last-write-wins yields one
-/// entry per environment variable name.
+/// Canonicalizes environment edits, folding Windows case variants with
+/// `fleet_proc::WinEnvKey` so canonicalization matches launcher key order and
+/// last-write-wins yields one entry per environment variable name.
 fn canonicalize_env(
     pairs: impl IntoIterator<Item = (String, Option<String>)>,
 ) -> Vec<(String, Option<String>)> {
@@ -439,7 +381,7 @@ fn canonicalize_env(
     {
         let mut map = std::collections::BTreeMap::new();
         for (k, v) in pairs {
-            map.insert(WinEnvKey::from_str(&k), (k, v));
+            map.insert(WinEnvKey::from_name(&k), (k, v));
         }
         map.into_values().collect()
     }
@@ -552,19 +494,19 @@ fn build_spawn_env<'a>(
     removals: Option<&GatewayEnvNames>,
 ) -> (EnvPolicy, Vec<&'a str>) {
     #[cfg(windows)]
-    let mixed_case_suppressed: HashSet<WinEnvKey> = removals
+    let suppressed: HashSet<WinEnvKey> = removals
         .map(|set| {
             set.read()
                 .iter()
-                .filter(|name| is_mixed_case_reserved(name))
-                .map(|name| WinEnvKey::from_str(name))
+                .filter(|name| !is_essential_windows_env_name(name))
+                .map(|name| WinEnvKey::from_name(name))
                 .collect()
         })
         .unwrap_or_default();
     #[cfg(windows)]
     let mut env = profile
         .env_scope()
-        .base_policy_excluding(&mixed_case_suppressed)
+        .base_policy_excluding(&suppressed)
         .with_harness_path();
     #[cfg(not(windows))]
     let mut env = {
@@ -578,10 +520,12 @@ fn build_spawn_env<'a>(
         };
     }
     #[cfg(windows)]
-    let protected: Vec<&'a str> = RESERVED_CODEX_ENV_NAMES
+    let protected: Vec<&'a str> = WINDOWS_ESSENTIAL_ENV_NAMES
         .iter()
         .copied()
-        .filter(|name| !mixed_case_suppressed.contains(&WinEnvKey::from_str(name)))
+        .chain(
+            (!suppressed.contains(&WinEnvKey::from_name(CODEX_HOME_ENV))).then_some(CODEX_HOME_ENV),
+        )
         .chain(profile.session_assignments.iter().map(String::as_str))
         .collect();
     #[cfg(not(windows))]
@@ -1246,6 +1190,20 @@ mod tests {
             );
             let removals: BTreeSet<String> = [
                 "path".to_owned(),
+                "home".to_owned(),
+                "user".to_owned(),
+                "shell".to_owned(),
+                "tmpdir".to_owned(),
+                "lang".to_owned(),
+                "systemroot".to_owned(),
+                "windir".to_owned(),
+                "comspec".to_owned(),
+                "pathext".to_owned(),
+                "userprofile".to_owned(),
+                "appdata".to_owned(),
+                "localappdata".to_owned(),
+                "temp".to_owned(),
+                "tmp".to_owned(),
                 SESSION_CREDENTIAL_ENV.to_ascii_lowercase(),
                 CODEX_KEY_ENV.to_ascii_lowercase(),
                 "fleet_session_only".to_owned(),
@@ -1282,6 +1240,20 @@ mod tests {
             );
             for kept in [
                 "path",
+                "home",
+                "user",
+                "shell",
+                "tmpdir",
+                "lang",
+                "systemroot",
+                "windir",
+                "comspec",
+                "pathext",
+                "userprofile",
+                "appdata",
+                "localappdata",
+                "temp",
+                "tmp",
                 "fleet_session_only",
                 &SESSION_CREDENTIAL_ENV.to_ascii_lowercase(),
                 &CODEX_KEY_ENV.to_ascii_lowercase(),
@@ -1294,6 +1266,22 @@ mod tests {
                     "{kept} must not be cleared by removals"
                 );
             }
+            assert_ne!(
+                WinEnvKey::from_name("OPENAI_KEY"),
+                WinEnvKey::from_name("OPENAI_\u{212a}EY")
+            );
+            assert_ne!(
+                WinEnvKey::from_name("CODEX_SS"),
+                WinEnvKey::from_name("CODEX_\u{00df}")
+            );
+            assert_ne!(
+                WinEnvKey::from_name("SHELL"),
+                WinEnvKey::from_name("\u{017f}hell")
+            );
+            assert_ne!(
+                WinEnvKey::from_name("WINDIR"),
+                WinEnvKey::from_name("W\u{0131}NDIR")
+            );
         }
 
         #[tokio::test]
@@ -1324,134 +1312,256 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn windows_rejected_mixed_case_codex_home_is_suppressed_while_explicit_session_assignment_survives()
-         {
+        async fn windows_codex_home_spellings_and_essential_vars_spawn_policy() {
             use tokio::io::{AsyncBufReadExt as _, BufReader};
 
-            const HELPER_ENV: &str = "FLEET_CODEX_MIXED_CASE_SUPPRESS_HELPER";
+            const HELPER_ENV: &str = "FLEET_CODEX_SPAWN_SUPPRESS_HELPER";
+            const AMBIENT_PARENT_ENV: &str = "FLEET_CODEX_AMBIENT_PARENT_MODE";
+            const TEST_NAME: &str = "process::tests::win_tests::windows_codex_home_spellings_and_essential_vars_spawn_policy";
+
             if std::env::var_os(HELPER_ENV).is_some() {
                 use std::io::Write as _;
-                let codex_home =
-                    std::env::var("CODEX_HOME").unwrap_or_else(|_| "<missing>".to_owned());
-                let rejected_key = std::env::var("OPENAI_REJECTED_TOKEN")
-                    .unwrap_or_else(|_| "<missing>".to_owned());
+                let read = |k: &str| std::env::var(k).unwrap_or_else(|_| "<missing>".to_owned());
                 let mut out = std::io::stdout();
-                writeln!(out, "ENV_CODEX_HOME={codex_home}").unwrap();
-                writeln!(out, "ENV_REJECTED_KEY={rejected_key}").unwrap();
+                writeln!(out, "ENV_CODEX_HOME={}", read("CODEX_HOME")).unwrap();
+                writeln!(out, "ENV_REJECTED_KEY={}", read("OPENAI_REJECTED_TOKEN")).unwrap();
+                writeln!(out, "ENV_HOME={}", read("HOME")).unwrap();
+                writeln!(out, "ENV_SYSTEMROOT={}", read("SYSTEMROOT")).unwrap();
                 out.flush().unwrap();
                 return;
             }
 
-            let suppressed: HashSet<WinEnvKey> = [WinEnvKey::from_str("Codex_Home")].into();
-            let filtered: Vec<String> = EnvScope::Minimal
-                .allowed_names_excluding(
-                    ["Codex_Home", "CODEX_HOME", "CODEX_CA_CERT"]
-                        .into_iter()
-                        .map(OsString::from),
-                    &suppressed,
-                )
-                .unwrap()
-                .into_iter()
-                .map(|n| n.to_string_lossy().into_owned())
-                .collect();
-            assert!(
-                !filtered
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case("CODEX_HOME")),
-                "suppressed mixed-case CODEX_HOME must be omitted from minimal allowlist: {filtered:?}"
-            );
-            assert!(filtered.iter().any(|n| n == "CODEX_CA_CERT"));
+            if let Ok(mode) = std::env::var(AMBIENT_PARENT_ENV) {
+                let removals = GatewayEnvNames::default();
+                match mode.as_str() {
+                    "exact" => {
+                        removals.write().extend([
+                            "CODEX_HOME".to_owned(),
+                            "OPENAI_REJECTED_TOKEN".to_owned(),
+                            "home".to_owned(),
+                            "systemroot".to_owned(),
+                        ]);
+                    }
+                    "mixed" => {
+                        removals.write().extend([
+                            "Codex_Home".to_owned(),
+                            "OPENAI_REJECTED_TOKEN".to_owned(),
+                            "HOME".to_owned(),
+                            "SYSTEMROOT".to_owned(),
+                        ]);
+                    }
+                    "unlisted" => {
+                        removals
+                            .write()
+                            .extend(["OPENAI_REJECTED_TOKEN".to_owned(), "home".to_owned()]);
+                    }
+                    other => panic!("unexpected mode: {other}"),
+                }
+                let exe = std::env::current_exe().unwrap();
+                let supervisor = Supervisor::new();
+                let run_child = |profile: SpawnProfile| {
+                    let removals = Arc::clone(&removals);
+                    let exe = exe.clone();
+                    let supervisor = supervisor.clone();
+                    async move {
+                        let (env, protected) = build_spawn_env(&profile, Some(&removals));
+                        let spec = SpawnSpec::new(&exe)
+                            .arg("--exact")
+                            .arg(TEST_NAME)
+                            .arg("--nocapture")
+                            .env(env)
+                            .stdin(fleet_proc::StdioMode::Null);
+                        let mut child = supervisor
+                            .spawn_with_env_removals(spec, Some(removals.as_ref()), &protected)
+                            .expect("spawn helper");
+                        let stdout = child.take_stdout().expect("stdout");
+                        let mut lines = BufReader::new(stdout).lines();
+                        let (mut codex_home, mut rejected_key, mut home, mut systemroot) =
+                            (None, None, None, None);
+                        while let Some(line) = lines.next_line().await.expect("read stdout") {
+                            if let Some(v) = line.strip_prefix("ENV_CODEX_HOME=") {
+                                codex_home = Some(v.to_owned());
+                            } else if let Some(v) = line.strip_prefix("ENV_REJECTED_KEY=") {
+                                rejected_key = Some(v.to_owned());
+                            } else if let Some(v) = line.strip_prefix("ENV_HOME=") {
+                                home = Some(v.to_owned());
+                            } else if let Some(v) = line.strip_prefix("ENV_SYSTEMROOT=") {
+                                systemroot = Some(v.to_owned());
+                            }
+                        }
+                        let status = child.wait().await.expect("wait helper");
+                        assert!(status.success(), "helper failed: {status:?}");
+                        (
+                            codex_home.expect("ENV_CODEX_HOME"),
+                            rejected_key.expect("ENV_REJECTED_KEY"),
+                            home.expect("ENV_HOME"),
+                            systemroot.expect("ENV_SYSTEMROOT"),
+                        )
+                    }
+                };
 
-            let removals = GatewayEnvNames::default();
-            removals
-                .write()
-                .extend(["Codex_Home".to_owned(), "OPENAI_REJECTED_TOKEN".to_owned()]);
+                // Also verify direct build_spawn_env without pre-applied with_env_removals
+                // (the path hit when removals grow before OS spawn).
+                let live_unrouted = SpawnProfile::new(&exe, PermissionMode::Ask, [], [])
+                    .with_session_env(vec![(HELPER_ENV.to_owned(), Some("1".to_owned()))]);
+                let (codex_home, rejected_key, home, systemroot) = run_child(live_unrouted).await;
+                if mode == "unlisted" {
+                    assert_eq!(codex_home, r"C:\ambient\codex-home");
+                } else {
+                    assert_eq!(codex_home, "<missing>");
+                }
+                assert_eq!(rejected_key, "<missing>");
+                assert_eq!(home, r"C:\ambient\home");
+                assert_ne!(systemroot, "<missing>");
+
+                let unrouted = SpawnProfile::new(&exe, PermissionMode::Ask, [], [])
+                    .with_session_env(vec![(HELPER_ENV.to_owned(), Some("1".to_owned()))])
+                    .with_env_removals(&removals.read());
+                let (codex_home, rejected_key, home, systemroot) = run_child(unrouted).await;
+                if mode == "unlisted" {
+                    assert_eq!(codex_home, r"C:\ambient\codex-home");
+                } else {
+                    assert_eq!(codex_home, "<missing>");
+                }
+                assert_eq!(rejected_key, "<missing>");
+                assert_eq!(home, r"C:\ambient\home");
+                assert_ne!(systemroot, "<missing>");
+
+                let explicit = SpawnProfile::new(&exe, PermissionMode::Ask, [], [])
+                    .with_session_env(vec![
+                        (HELPER_ENV.to_owned(), Some("1".to_owned())),
+                        (
+                            "CODEX_HOME".to_owned(),
+                            Some(r"C:\fleet\explicit-codex".to_owned()),
+                        ),
+                    ])
+                    .with_env_removals(&removals.read());
+                let (codex_home, rejected_key, home, systemroot) = run_child(explicit).await;
+                assert_eq!(codex_home, r"C:\fleet\explicit-codex");
+                assert_eq!(rejected_key, "<missing>");
+                assert_eq!(home, r"C:\ambient\home");
+                assert_ne!(systemroot, "<missing>");
+                return;
+            }
+
+            // Both exact CODEX_HOME and mixed-case Codex_Home exclude ambient CODEX_HOME
+            // from the minimal allowlist while keeping essential vars intact.
+            for spelling in ["CODEX_HOME", "Codex_Home", "codex_home"] {
+                let suppressed: HashSet<WinEnvKey> = [WinEnvKey::from_name(spelling)].into();
+                let filtered: Vec<String> = EnvScope::Minimal
+                    .allowed_names_excluding(
+                        ["Codex_Home", "CODEX_HOME", "CODEX_CA_CERT"]
+                            .into_iter()
+                            .map(OsString::from),
+                        &suppressed,
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    !filtered
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case("CODEX_HOME")),
+                    "suppressed {spelling} must be omitted from minimal allowlist: {filtered:?}"
+                );
+                assert!(filtered.iter().any(|n| n == "CODEX_CA_CERT"));
+            }
+
+            // Drive real ambient env inheritance through a child helper without unsafe set_var.
+            let exe = std::env::current_exe().unwrap();
+            for mode in ["exact", "mixed", "unlisted"] {
+                let output = std::process::Command::new(&exe)
+                    .args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(AMBIENT_PARENT_ENV, mode)
+                    .env("CODEX_HOME", r"C:\ambient\codex-home")
+                    .env("OPENAI_REJECTED_TOKEN", "ambient-rejected-token")
+                    .env("HOME", r"C:\ambient\home")
+                    .output()
+                    .expect("run ambient parent helper");
+                assert!(
+                    output.status.success(),
+                    "mode {mode} failed:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn windows_spawn_env_precedence_matches_fleet_proc_key_folding() {
+            use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+            const HELPER_ENV: &str = "FLEET_CODEX_PRECEDENCE_HELPER";
+            const TEST_NAME: &str = "process::tests::win_tests::windows_spawn_env_precedence_matches_fleet_proc_key_folding";
+
+            if std::env::var_os(HELPER_ENV).is_some() {
+                use std::io::Write as _;
+                let read = |k: &str| std::env::var(k).unwrap_or_else(|_| "<missing>".to_owned());
+                let mut out = std::io::stdout();
+                writeln!(out, "ENV_APP_SS={}", read("APP_SS")).unwrap();
+                writeln!(out, "ENV_APP_SHARP_S={}", read("APP_\u{00df}")).unwrap();
+                writeln!(out, "ENV_APP_ASCII={}", read("APP_ASCII_CASE")).unwrap();
+                writeln!(out, "ENV_APP_EACUTE={}", read("APP_\u{00e9}")).unwrap();
+                out.flush().unwrap();
+                return;
+            }
+
             let exe = std::env::current_exe().unwrap();
             let supervisor = Supervisor::new();
-
-            let run_child = |profile: SpawnProfile| {
-                let removals = Arc::clone(&removals);
-                let exe = exe.clone();
-                let supervisor = supervisor.clone();
-                async move {
-                    let (env, protected) = build_spawn_env(&profile, Some(&removals));
-                    let spec = SpawnSpec::new(&exe)
-                        .arg("--exact")
-                        .arg("process::tests::win_tests::windows_rejected_mixed_case_codex_home_is_suppressed_while_explicit_session_assignment_survives")
-                        .arg("--nocapture")
-                        .env(env)
-                        .stdin(fleet_proc::StdioMode::Null);
-                    let mut child = supervisor
-                        .spawn_with_env_removals(spec, Some(removals.as_ref()), &protected)
-                        .expect("spawn helper");
-                    let stdout = child.take_stdout().expect("stdout");
-                    let mut lines = BufReader::new(stdout).lines();
-                    let mut codex_home = None;
-                    let mut rejected_key = None;
-                    while let Some(line) = lines.next_line().await.expect("read stdout") {
-                        if let Some(v) = line.strip_prefix("ENV_CODEX_HOME=") {
-                            codex_home = Some(v.to_owned());
-                        } else if let Some(v) = line.strip_prefix("ENV_REJECTED_KEY=") {
-                            rejected_key = Some(v.to_owned());
-                        }
-                    }
-                    let status = child.wait().await.expect("wait helper");
-                    assert!(status.success(), "helper failed: {status:?}");
-                    (
-                        codex_home.expect("ENV_CODEX_HOME line"),
-                        rejected_key.expect("ENV_REJECTED_KEY line"),
-                    )
-                }
-            };
-
-            // No explicit session CODEX_HOME: rejected Codex_Home and OPENAI_REJECTED_TOKEN are dropped.
-            let unrouted = SpawnProfile::new(
+            let profile = SpawnProfile::new(
                 &exe,
                 PermissionMode::Ask,
                 [],
                 [
-                    (
-                        "Codex_Home".to_owned(),
-                        Some("sk-upstream-token".to_owned()),
-                    ),
-                    (
-                        "OPENAI_REJECTED_TOKEN".to_owned(),
-                        Some("sk-rejected-token".to_owned()),
-                    ),
+                    ("APP_\u{00df}".to_owned(), Some("config-sharp-s".to_owned())),
+                    ("app_ascii_case".to_owned(), Some("config-ascii".to_owned())),
+                    ("APP_\u{00e9}".to_owned(), Some("config-e-acute".to_owned())),
                 ],
-            )
-            .with_session_env(vec![(HELPER_ENV.to_owned(), Some("1".to_owned()))])
-            .with_env_removals(&removals.read());
-            assert_eq!(
-                run_child(unrouted).await,
-                ("<missing>".to_owned(), "<missing>".to_owned())
-            );
-
-            // Explicit session CODEX_HOME survives while OPENAI_REJECTED_TOKEN stays suppressed.
-            let explicit = SpawnProfile::new(
-                &exe,
-                PermissionMode::Ask,
-                [],
-                [(
-                    "OPENAI_REJECTED_TOKEN".to_owned(),
-                    Some("sk-rejected-token".to_owned()),
-                )],
             )
             .with_session_env(vec![
                 (HELPER_ENV.to_owned(), Some("1".to_owned())),
+                ("APP_SS".to_owned(), Some("session-ss".to_owned())),
                 (
-                    "CODEX_HOME".to_owned(),
-                    Some(r"C:\fleet\explicit-codex".to_owned()),
+                    "APP_ASCII_CASE".to_owned(),
+                    Some("session-ascii".to_owned()),
                 ),
-            ])
-            .with_env_removals(&removals.read());
-            assert_eq!(
-                run_child(explicit).await,
                 (
-                    r"C:\fleet\explicit-codex".to_owned(),
-                    "<missing>".to_owned()
-                )
-            );
+                    "app_\u{00c9}".to_owned(),
+                    Some("session-e-acute".to_owned()),
+                ),
+            ]);
+
+            let (env, protected) = build_spawn_env(&profile, None);
+            let spec = SpawnSpec::new(&exe)
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(env)
+                .stdin(fleet_proc::StdioMode::Null);
+            let mut child = supervisor
+                .spawn_with_env_removals(spec, None, &protected)
+                .expect("spawn precedence helper");
+            let stdout = child.take_stdout().expect("stdout");
+            let mut lines = BufReader::new(stdout).lines();
+            let (mut ss, mut sharp_s, mut ascii, mut eacute) = (None, None, None, None);
+            while let Some(line) = lines.next_line().await.expect("read stdout") {
+                if let Some(v) = line.strip_prefix("ENV_APP_SS=") {
+                    ss = Some(v.to_owned());
+                } else if let Some(v) = line.strip_prefix("ENV_APP_SHARP_S=") {
+                    sharp_s = Some(v.to_owned());
+                } else if let Some(v) = line.strip_prefix("ENV_APP_ASCII=") {
+                    ascii = Some(v.to_owned());
+                } else if let Some(v) = line.strip_prefix("ENV_APP_EACUTE=") {
+                    eacute = Some(v.to_owned());
+                }
+            }
+            let status = child.wait().await.expect("wait helper");
+            assert!(status.success(), "helper failed: {status:?}");
+            assert_eq!(ss.as_deref(), Some("session-ss"));
+            assert_eq!(sharp_s.as_deref(), Some("config-sharp-s"));
+            assert_eq!(ascii.as_deref(), Some("session-ascii"));
+            assert_eq!(eacute.as_deref(), Some("session-e-acute"));
         }
     }
 
@@ -1460,6 +1570,12 @@ mod tests {
         let mut removals: BTreeSet<String> = (0..128).map(|i| format!("GATEWAY_VAR_{i}")).collect();
         for &reserved in RESERVED_CODEX_ENV_NAMES {
             removals.insert(reserved.to_owned());
+        }
+        #[cfg(windows)]
+        {
+            for essential in ["systemroot", "userprofile", "appdata", "temp", "home"] {
+                removals.insert(essential.to_owned());
+            }
         }
         removals.insert("APP_\u{00E9}".to_owned());
         #[cfg(windows)]
@@ -1481,12 +1597,33 @@ mod tests {
                 .any(|(k, v)| k == "APP_\u{00E9}" && v.as_deref() == Some("kept"))
         );
         for &reserved in RESERVED_CODEX_ENV_NAMES {
+            #[cfg(windows)]
+            if reserved.eq_ignore_ascii_case(CODEX_HOME_ENV) {
+                assert!(
+                    updated
+                        .env()
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case(CODEX_HOME_ENV) && v.is_none()),
+                    "exact CODEX_HOME in removals must suppress ambient CODEX_HOME without session assignment"
+                );
+                continue;
+            }
             assert!(
                 !updated
                     .env()
                     .iter()
                     .any(|(k, v)| k == reserved && v.is_none()),
                 "{reserved} must stay protected"
+            );
+        }
+        #[cfg(windows)]
+        for essential in ["systemroot", "userprofile", "appdata", "temp", "home"] {
+            assert!(
+                !updated
+                    .env()
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(essential) && v.is_none()),
+                "{essential} must stay protected"
             );
         }
         let dropped = updated

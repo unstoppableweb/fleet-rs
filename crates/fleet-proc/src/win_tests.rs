@@ -135,6 +135,23 @@ fn win_helper() {
             std::io::stdout().flush().expect("flush stdout");
             std::process::exit(0);
         }
+        "print-unicode-env" => {
+            for (tag, key) in [
+                ("RM_1F80", "FLEET_UNI_RM_\u{1f80}"),
+                ("RM_1F88", "FLEET_UNI_RM_\u{1f88}"),
+                ("OVR_1F80", "FLEET_UNI_OVR_\u{1f80}"),
+                ("OVR_1F88", "FLEET_UNI_OVR_\u{1f88}"),
+                ("SS", "FLEET_UNI_SS"),
+                ("SHARP_S", "FLEET_UNI_\u{00df}"),
+                ("DROP_SS", "FLEET_UNI_DROP_SS"),
+                ("DROP_SHARP_S", "FLEET_UNI_DROP_\u{00df}"),
+            ] {
+                let val = std::env::var(key).unwrap_or_else(|_| "<missing>".to_owned());
+                println!("UENV:{tag}={val}");
+            }
+            std::io::stdout().flush().expect("flush stdout");
+            std::process::exit(0);
+        }
         "supervisor-owner" => {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -479,6 +496,47 @@ async fn env_policy_and_case_insensitive_removals_apply_to_spawned_child() {
         read_tagged_line(&mut reader, "ENV:").await,
         "FLEET_PROTECTED=shielded"
     );
+    let status = child.wait().await.expect("wait");
+    assert_eq!(ExitKind::from_status(status), ExitKind::Success);
+}
+
+#[tokio::test]
+async fn unicode_ordinal_case_env_override_and_removal_apply_to_spawned_child() {
+    let sup = Supervisor::new();
+    let removals = RwLock::new(BTreeSet::from([
+        "FLEET_UNI_RM_\u{1f88}".to_owned(),
+        "FLEET_UNI_DROP_SS".to_owned(),
+    ]));
+    let spec = helper_spec("print-unicode-env")
+        .env(
+            EnvPolicy::inherit()
+                .set(HELPER_ENV, "print-unicode-env")
+                .set("FLEET_UNI_RM_\u{1f80}", "removed-val")
+                .set("FLEET_UNI_OVR_\u{1f88}", "first")
+                .set("FLEET_UNI_OVR_\u{1f80}", "second")
+                .set("FLEET_UNI_SS", "ss-val")
+                .set("FLEET_UNI_\u{00df}", "sharp-s-val")
+                .set("FLEET_UNI_DROP_SS", "drop-ss")
+                .set("FLEET_UNI_DROP_\u{00df}", "keep-sharp-s"),
+        )
+        .stdin(StdioMode::Null);
+    let mut child = sup
+        .spawn_with_env_removals(spec, Some(&removals), &[])
+        .expect("spawn print-unicode-env");
+
+    let mut reader = BufReader::new(child.take_stdout().expect("stdout"));
+    for expected in [
+        "RM_1F80=<missing>",
+        "RM_1F88=<missing>",
+        "OVR_1F80=second",
+        "OVR_1F88=second",
+        "SS=ss-val",
+        "SHARP_S=sharp-s-val",
+        "DROP_SS=<missing>",
+        "DROP_SHARP_S=keep-sharp-s",
+    ] {
+        assert_eq!(read_tagged_line(&mut reader, "UENV:").await, expected);
+    }
     let status = child.wait().await.expect("wait");
     assert_eq!(ExitKind::from_status(status), ExitKind::Success);
 }

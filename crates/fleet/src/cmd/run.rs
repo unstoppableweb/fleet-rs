@@ -22,7 +22,7 @@ async fn connect_tool_client_with_clock<C: crate::ctx::ProbeClock>(
     let res = ctx
         .running_client_with_clock_for(clock, &Ctx::connect_options(), budget)
         .await;
-    tool_connect_result(ctx, res).await
+    tool_connect_result(ctx, res, Ctx::fallback_classify_deadline()).await
 }
 
 #[cfg(all(test, windows))]
@@ -34,22 +34,31 @@ async fn connect_tool_client_with_virtual_clock(
     connect_tool_client_with_clock(ctx, &clock, budget).await
 }
 
+#[cfg(all(test, windows))]
+async fn connect_tool_client_with_hook(
+    ctx: &Ctx,
+    budget: std::time::Duration,
+    on_retryable: impl FnMut(&fleet_client::ClientError),
+) -> Result<fleet_client::Client> {
+    let res = ctx
+        .running_client_with_hook(&Ctx::connect_options(), budget, on_retryable)
+        .await;
+    tool_connect_result(ctx, res, Ctx::fallback_classify_deadline()).await
+}
+
 #[cfg(windows)]
 async fn tool_connect_result(
     ctx: &Ctx,
     running: Result<Option<fleet_client::Client>>,
+    fallback_deadline: tokio::time::Instant,
 ) -> Result<fleet_client::Client> {
     match running {
         Ok(Some(client)) => Ok(client),
         Ok(None) => bail!("fleet daemon is not running"),
-        Err(err) if Ctx::is_outdated_discovery_error(&err) => {
-            if let Some(pid) = ctx.starting_pid_async().await {
-                bail!(
-                    "fleetd is still starting (pid {pid}); retry `fleet run tool` once startup finishes"
-                );
-            }
-            Err(err)
-        }
+        Err(err) if Ctx::is_outdated_discovery_error(&err) => ctx
+            .classify_starting_fallback("fleet run tool", fallback_deadline)
+            .await?
+            .context("fleet daemon is not running"),
         Err(err) => Err(err),
     }
 }
@@ -187,8 +196,8 @@ async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::ctx::tests::{accept_one_mock_pipe, setup_bound_mock_home, write_private};
     use fleet_client::{ClientError, Paths, SpawnOptions};
-    use std::io::Write as _;
     use std::time::Duration;
 
     #[tokio::test(flavor = "current_thread")]
@@ -210,9 +219,7 @@ mod tests {
         let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
         let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
             "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
-        let mut f = fleet_core::win_ipc_acl::create_private_file_new(&ctx.paths.discovery).unwrap();
-        f.write_all(disc.to_string().as_bytes()).unwrap();
-        drop(f);
+        write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
         let virtual_budget = Duration::from_millis(200);
         let starting_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
             .await
@@ -222,9 +229,20 @@ mod tests {
             msg.contains("still starting") && msg.contains(&cur.to_string()),
             "{msg}"
         );
+        // Bound lock reports verified starting PID even without starting.json.
+        std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
+        let no_marker_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
+        assert!(
+            no_marker_err.to_string().contains("still starting")
+                && no_marker_err.to_string().contains(&cur.to_string()),
+            "{no_marker_err}"
+        );
         let id_err = tool_connect_result(
             &ctx,
             Err(anyhow::Error::new(ClientError::ServerIdentity("id".into()))),
+            tokio::time::Instant::now() + Duration::from_secs(1),
         )
         .await
         .unwrap_err();
@@ -232,13 +250,135 @@ mod tests {
             id_err.downcast_ref::<ClientError>(),
             Some(ClientError::ServerIdentity(_))
         ));
-        std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let raw_err = connect_tool_client_with_virtual_clock(&ctx, virtual_budget)
-            .await
-            .unwrap_err();
-        assert!(Ctx::is_outdated_discovery_error(&raw_err));
         drop(lock);
+        // Daemon exiting before fallback maps outdated error to "not running".
+        let exited_err = tool_connect_result(
+            &ctx,
+            Err(anyhow::Error::new(ClientError::Io {
+                context: "verify discovery pid".into(),
+                source: fleet_core::win_ipc_acl::outdated_pipe_server_pid(old, cur),
+            })),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            exited_err.to_string().contains("not running"),
+            "{exited_err}"
+        );
         let not_run = connect_tool_client(&ctx).await.unwrap_err();
         assert!(not_run.to_string().contains("not running"), "{not_run}");
+
+        // Discovery catch-up mid-wait connects cleanly without spawning.
+        let home2 = fleet_test_tempdir::tempdir().unwrap();
+        let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70010002"));
+        let inst = fleet_protocol::Nonce([0x44; 32]);
+        let (ctx2, lf, dir_h) = setup_bound_mock_home(
+            home2.path(),
+            &pipe,
+            b"tok-tool",
+            inst,
+            old,
+            std::path::Path::new(r"\\.\pipe\fleetd-000000000000cafe"),
+        )
+        .unwrap();
+        let good_disc = serde_json::json!({"pid": cur, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": pipe});
+        let srv = tokio::spawn(accept_one_mock_pipe(
+            pipe,
+            b"tok-tool".to_vec(),
+            inst,
+            false,
+        ));
+        let disc_path = ctx2.paths.discovery.clone();
+        let good_bytes = good_disc.to_string().into_bytes();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut seen_tx = Some(seen_tx);
+        let updater = tokio::spawn(async move {
+            seen_rx.await.unwrap();
+            write_private(&disc_path, &good_bytes).unwrap();
+        });
+        let client = connect_tool_client_with_hook(&ctx2, ctx2.spawn.timeout, |err| {
+            if err.is_outdated_discovery()
+                && let Some(tx) = seen_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            seen_tx.is_none(),
+            "retry branch must observe outdated discovery before catch-up"
+        );
+        assert_eq!(client.daemon().pid, cur);
+        drop(client);
+        updater.await.unwrap();
+        srv.await.unwrap().unwrap();
+        drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_tool_client_connects_within_final_500ms_of_budget() {
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let (cur, old) = (std::process::id(), u32::from(std::process::id() == 1) + 1);
+        let pipe = std::path::PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70010003"));
+        let inst = fleet_protocol::Nonce([0x45; 32]);
+        let (ctx, lf, dir_h) = setup_bound_mock_home(
+            home.path(),
+            &pipe,
+            b"tok-tool-late",
+            inst,
+            old,
+            std::path::Path::new(r"\\.\pipe\fleetd-000000000000cafe"),
+        )
+        .unwrap();
+        let good_disc = serde_json::json!({
+            "pid": cur,
+            "started_at": 0,
+            "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": pipe,
+        });
+        let srv = tokio::spawn(accept_one_mock_pipe(
+            pipe,
+            b"tok-tool-late".to_vec(),
+            inst,
+            false,
+        ));
+        let disc_path = ctx.paths.discovery.clone();
+        let good_bytes = good_disc.to_string().into_bytes();
+        let budget = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut seen_tx = Some(seen_tx);
+        let updater = tokio::spawn(async move {
+            seen_rx.await.unwrap();
+            tokio::time::sleep_until(started + Duration::from_millis(1600)).await;
+            write_private(&disc_path, &good_bytes).unwrap();
+        });
+        let client = connect_tool_client_with_hook(&ctx, budget, |err| {
+            if err.is_outdated_discovery()
+                && let Some(tx) = seen_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            seen_tx.is_none(),
+            "retry branch must observe outdated discovery before late readiness"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "connection completed before final 500ms interval: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(client.daemon().pid, cur);
+        drop(client);
+        updater.await.unwrap();
+        srv.await.unwrap().unwrap();
+        drop((lf, dir_h));
     }
 }

@@ -105,8 +105,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
   `interrupted`, `completed`; absent before any turn ended), `fleet session list` a LAST
   TURN column (`failed`, `interrupted`, `limit`, `completed`, `-`), and `--json` carries
-  `last_turn` (`{turn, ended_at, outcome}`). A definite Codex start refusal is also
-  a visible outcome. It does not change the native fork point. A local stop or crash
+  `last_turn` (`{turn, ended_at, outcome}`). For native Antigravity usage-limit
+  stops inferred from assistant text, both commands show that source and the
+  provider reset time in UTC. This is not a retry time. Use `fleet scheduled list`
+  to check for a pending retry. A definite Codex start refusal is also a visible
+  outcome. It does not change the native fork point. A local stop or crash
   does not replace the outcome. The transcript has a line where it happened
   (below). Read these before re-sending a prompt to a session that "ignores" you.
   `fleet session show <ses>` prints `dispatch blocked` with the reason and
@@ -381,7 +384,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   session-credential-only `Unauthorized` rejection fails immediately without
   retrying. `$FLEET_SPAWN_TIMEOUT` (whole seconds,
   1–86400) overrides the budget. `run/starting.json` is advisory startup progress,
-  valid only while `run/fleetd.lock` is held. Only regular, non-symlink
+  valid only while `run/fleetd.lock` is held. On Windows, `fleet daemon stop`
+  connects with a 3-second budget (leaving `--timeout` for the exit wait) and
+  `fleet run tool` connects with up to `$FLEET_SPAWN_TIMEOUT` without spawning;
+  both retry outdated discovery (`run/daemon.json` pointing to an earlier pipe
+  or PID while a new holder is starting or rotating) through the full connect
+  budget and, if the daemon is still initializing at the deadline, report
+  `"fleetd is still starting..."` with a verified PID when bound. When
+  `run/daemon.json` is missing (including during a cold start before discovery
+  is written), neither retries missing discovery: `fleet daemon stop` reports
+  not running (`running: false` with `--json`) and `fleet run tool` reports
+  that the daemon is not running. Only regular, non-symlink
   markers up to 4 KiB are read without blocking; special files, unreadable or
   corrupt progress metadata fall back to generic progress (or down status until
   the socket is ready); progress publication failures warn and do not abort
@@ -822,7 +835,15 @@ fleet project rm app
   A missing pointer target counts as absent. A seed can still supply the mirror.
   A pointer file read error always fails the path check. Fleet ignores a
   `commondir` parse error only outside a `.git` entry in a candidate directory
-  without a Git-like `HEAD`.
+  without a Git-like `HEAD`. On Windows, local project paths, `--seed-from`
+  paths, and local `file://` URLs (`file:///X:/...` or `file://localhost/X:/...`,
+  without percent encoding) require non-removable local drives (`DRIVE_FIXED` or
+  `DRIVE_RAMDISK`) before and after canonicalization, and remote URLs refuse
+  plain drive, UNC, device, and `file:` (without `//`) paths. Before
+  canonicalization on Windows, Fleet walks components without following reparse
+  points and accepts only symlink and mount-point targets that stay on
+  non-removable local drives; UNC, device, volume-GUID, removable, remote, and
+  unknown name-surrogate reparse targets are refused.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
   `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it
@@ -847,7 +868,7 @@ fleet project rm app
   old source. Worktree branches, sessions and settings stay; the old local path stays
   as `local_repo` for scanning/attaching. All owned worktrees immediately use the URL
   for `git push` and `gh`; attached checkouts keep their own git configuration.
-  Repeating the URL is a no-op. SSH aliases (`host:repo.git`) and `git@host:repo.git`
+  Repeating the URL validates the source before returning. SSH aliases (`host:repo.git`) and `git@host:repo.git`
   work. Credentials, query parameters and fragments are refused in URLs; use git's
   credential helper or an SSH agent (SSH usernames are allowed).
   Remote-helper `transport::address` wrappers are refused; use the direct URL.

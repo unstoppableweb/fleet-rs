@@ -135,10 +135,6 @@ unsafe extern "system" {
         f: u32,
         t: H,
     ) -> H;
-    fn GetDriveTypeW(root: *const u16) -> u32;
-    fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
-    fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
-    fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
     fn DeviceIoControl(
         h: H,
         code: u32,
@@ -149,6 +145,12 @@ unsafe extern "system" {
         br: *mut u32,
         ov: H,
     ) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
+    fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
+    fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
+    fn GetFullPathNameW(name: *const u16, cap: u32, buf: *mut u16, file_part: *mut *mut u16)
+    -> u32;
     fn GetLogicalDrives() -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
     fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
@@ -163,6 +165,17 @@ unsafe extern "system" {
         fln: u32,
     ) -> i32;
     fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
+    fn LCMapStringEx(
+        locale: *const u16,
+        flags: u32,
+        src: *const u16,
+        src_len: i32,
+        dst: *mut u16,
+        dst_len: i32,
+        ver: H,
+        res: H,
+        sort: usize,
+    ) -> i32;
     fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
     fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
     fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
@@ -2278,6 +2291,511 @@ fn cmp_wide_ci(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     cmp_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
 
+/// Returns whether a Win32 `GetDriveTypeW` value is `DRIVE_FIXED` or `DRIVE_RAMDISK`.
+#[must_use]
+pub const fn is_fixed_local_drive_type(drive_type: u32) -> bool {
+    matches!(drive_type, DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+/// Checks `drive` via `GetDriveTypeW` and rejects removable, remote, unmounted, or non-disk drives.
+///
+/// # Errors
+/// Returns `InvalidInput` for a non-ASCII drive letter or `PermissionDenied` when `GetDriveTypeW`
+/// does not report `DRIVE_FIXED` or `DRIVE_RAMDISK`.
+pub fn ensure_fixed_local_drive_letter(drive: u8) -> io::Result<()> {
+    if !drive.is_ascii_alphabetic() {
+        return Err(err_k(ErrorKind::InvalidInput, "invalid drive letter"));
+    }
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if is_fixed_local_drive_type(kind) {
+        Ok(())
+    } else {
+        Err(err_k(
+            ErrorKind::PermissionDenied,
+            "non-removable local drive required",
+        ))
+    }
+}
+
+/// Result of inspecting a Windows reparse point handle without traversing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReparseTarget {
+    /// Entry is not a redirecting reparse point.
+    None,
+    /// Relative symlink target resolved against the parent directory.
+    Relative(PathBuf),
+    /// Absolute local-drive target parsed from a symlink or mount-point substitute name.
+    Absolute(PathBuf),
+    /// Non-local, volume-GUID, device, or unrecognized name-surrogate reparse target.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WalkStep {
+    Root,
+    Parent,
+    Name(OsString),
+}
+
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
+const MAX_REPARSE_BUFFER_LEN: usize = 16 * 1024;
+const MAX_REPARSE_HOPS: usize = 32;
+
+fn is_ascii_drive_root_prefix(units: &[u16]) -> bool {
+    units.len() >= 3
+        && u8::try_from(units[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && units[1] == u16::from(b':')
+        && is_sep(units[2])
+}
+
+fn parse_nt_substitute_name(units: &[u16]) -> ReparseTarget {
+    if units.is_empty() || units.contains(&0) {
+        return ReparseTarget::Unsupported;
+    }
+    let stripped = if (units.len() >= 4 && eq_ascii_w(&units[..4], br"\??\"))
+        || (units.len() >= 4 && eq_ascii_w(&units[..4], br"\\?\"))
+    {
+        &units[4..]
+    } else {
+        units
+    };
+    if is_ascii_drive_root_prefix(stripped) {
+        ReparseTarget::Absolute(PathBuf::from(OsString::from_wide(stripped)))
+    } else if stripped.len() == 2
+        && u8::try_from(stripped[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && stripped[1] == u16::from(b':')
+    {
+        let root = [stripped[0], u16::from(b':'), u16::from(b'\\')];
+        ReparseTarget::Absolute(PathBuf::from(OsString::from_wide(&root)))
+    } else {
+        ReparseTarget::Unsupported
+    }
+}
+
+fn extract_reparse_wide(
+    data: &[u8],
+    base: usize,
+    offset: u16,
+    length: u16,
+) -> io::Result<Vec<u16>> {
+    let bad = || err_k(ErrorKind::InvalidData, "malformed reparse buffer");
+    if !usize::from(length).is_multiple_of(2) {
+        return Err(bad());
+    }
+    let start = base.checked_add(usize::from(offset)).ok_or_else(bad)?;
+    let end = start.checked_add(usize::from(length)).ok_or_else(bad)?;
+    let slice = data.get(start..end).ok_or_else(bad)?;
+    Ok(slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
+        .collect())
+}
+
+/// Parses a raw Win32 `REPARSE_DATA_BUFFER` into a [`ReparseTarget`].
+///
+/// # Errors
+/// Returns `InvalidData` when the buffer header or embedded target offsets are truncated or invalid.
+pub fn parse_reparse_data_buffer(buf: &[u8]) -> io::Result<ReparseTarget> {
+    let bad = || err_k(ErrorKind::InvalidData, "malformed reparse buffer");
+    if buf.len() < 8 {
+        return Err(bad());
+    }
+    let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let data_len = usize::from(u16::from_le_bytes([buf[4], buf[5]]));
+    let end = 8usize.checked_add(data_len).ok_or_else(bad)?;
+    let data = buf.get(..end).ok_or_else(bad)?;
+    if tag == IO_REPARSE_TAG_SYMLINK {
+        if data.len() < 20 {
+            return Err(bad());
+        }
+        let sub_off = u16::from_le_bytes([data[8], data[9]]);
+        let sub_len = u16::from_le_bytes([data[10], data[11]]);
+        let flags = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+        let units = extract_reparse_wide(data, 20, sub_off, sub_len)?;
+        if (flags & SYMLINK_FLAG_RELATIVE) != 0 {
+            if units.is_empty() || units.contains(&0) {
+                return Ok(ReparseTarget::Unsupported);
+            }
+            return Ok(ReparseTarget::Relative(PathBuf::from(OsString::from_wide(
+                &units,
+            ))));
+        }
+        Ok(parse_nt_substitute_name(&units))
+    } else if tag == IO_REPARSE_TAG_MOUNT_POINT {
+        if data.len() < 16 {
+            return Err(bad());
+        }
+        let sub_off = u16::from_le_bytes([data[8], data[9]]);
+        let sub_len = u16::from_le_bytes([data[10], data[11]]);
+        let units = extract_reparse_wide(data, 16, sub_off, sub_len)?;
+        Ok(parse_nt_substitute_name(&units))
+    } else if (tag & REPARSE_TAG_NAME_SURROGATE) != 0 {
+        Ok(ReparseTarget::Unsupported)
+    } else {
+        Ok(ReparseTarget::None)
+    }
+}
+
+fn read_reparse_target(file: &File) -> io::Result<ReparseTarget> {
+    if !file_identity(file)?.is_reparse_point() {
+        return Ok(ReparseTarget::None);
+    }
+    let mut buf = vec![0u8; MAX_REPARSE_BUFFER_LEN];
+    let mut returned = 0u32;
+    let buf_len = u32::try_from(buf.len()).unwrap_or(0);
+    // SAFETY: `file` owns a valid handle and `buf` holds `buf_len` writable bytes for `FSCTL_GET_REPARSE_POINT`.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf_len,
+            &raw mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let used = usize::try_from(returned).unwrap_or(0).min(buf.len());
+    parse_reparse_data_buffer(&buf[..used])
+}
+
+fn split_verbatim_drive_steps(raw: &[u16]) -> io::Result<(u8, Vec<WalkStep>)> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty or NUL path"));
+    }
+    if raw.contains(&u16::from(b'/')) {
+        return Err(inv("forward slash in verbatim path"));
+    }
+    if !is_ascii_drive_root_prefix(raw) || raw[2] != u16::from(b'\\') {
+        return Err(inv("path must be on a local drive"));
+    }
+    let drive = u8::try_from(raw[0]).map_err(|_| inv("invalid drive letter"))?;
+    let mut steps = Vec::new();
+    for seg in raw[3..]
+        .split(|&u| u == u16::from(b'\\'))
+        .filter(|s| !s.is_empty())
+    {
+        if seg == [u16::from(b'.')]
+            || seg == [u16::from(b'.'), u16::from(b'.')]
+            || seg.contains(&u16::from(b':'))
+        {
+            return Err(inv("invalid verbatim path component"));
+        }
+        steps.push(WalkStep::Name(OsString::from_wide(seg)));
+    }
+    Ok((drive, steps))
+}
+
+const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+
+/// Folds UTF-16 code units with Windows ordinal 1:1 uppercase mapping.
+///
+/// ASCII letters fold directly, non-surrogate BMP code units fold through
+/// `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE)`, and UTF-16 surrogates remain
+/// unchanged so lone surrogates stay lossless.
+#[must_use]
+pub fn fold_utf16_ordinal(units: &[u16]) -> Vec<u16> {
+    const INVARIANT: [u16; 1] = [0];
+    let mut folded = Vec::with_capacity(units.len());
+    for &u in units {
+        if u < 0x80 {
+            folded.push(if (0x61..=0x7A).contains(&u) {
+                u - 32
+            } else {
+                u
+            });
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            folded.push(u);
+        } else {
+            let mut out = 0u16;
+            // SAFETY: `INVARIANT` is NUL-terminated; `&raw const u` and `&raw mut out` each point
+            // to one valid `u16` code unit for `LCMapStringEx`.
+            let n = unsafe {
+                LCMapStringEx(
+                    INVARIANT.as_ptr(),
+                    LCMAP_UPPERCASE,
+                    &raw const u,
+                    1,
+                    &raw mut out,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    0,
+                )
+            };
+            folded.push(if n == 1 { out } else { u });
+        }
+    }
+    folded
+}
+
+fn full_win32_path_wide(raw: &[u16]) -> io::Result<Vec<u16>> {
+    let mut input = Vec::with_capacity(raw.len() + 1);
+    input.extend_from_slice(raw);
+    input.push(0);
+    let mut buf = vec![0u16; input.len().max(260)];
+    loop {
+        let cap = u32::try_from(buf.len())
+            .map_err(|_| err_k(ErrorKind::InvalidInput, "path too long"))?;
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buf` holds `cap` writable `u16` units.
+        let n = unsafe { GetFullPathNameW(input.as_ptr(), cap, buf.as_mut_ptr(), null_mut()) };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = usize::try_from(n).unwrap_or(0);
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn split_local_drive_steps(path: &Path) -> io::Result<(u8, Vec<WalkStep>, bool)> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty or NUL path"));
+    }
+    if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        let want_dir = raw.last() == Some(&u16::from(b'\\'));
+        let (drive, steps) = split_verbatim_drive_steps(&raw[4..])?;
+        return Ok((drive, steps, want_dir));
+    }
+    if !is_ascii_drive_root_prefix(&raw) {
+        return Err(inv("path must be on a local drive"));
+    }
+    let normalized = full_win32_path_wide(&raw)?;
+    let want_dir = normalized.last() == Some(&u16::from(b'\\'));
+    let (drive, steps) = split_verbatim_drive_steps(&normalized)?;
+    Ok((drive, steps, want_dir))
+}
+
+fn parse_relative_reparse_steps(target: &Path) -> io::Result<Vec<WalkStep>> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let raw: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty relative reparse target"));
+    }
+    if raw.contains(&u16::from(b'/')) {
+        return Err(inv("forward slash in relative reparse target"));
+    }
+    if (raw.len() >= 2 && raw[0] == u16::from(b'\\') && raw[1] == u16::from(b'\\'))
+        || (raw.len() >= 2
+            && u8::try_from(raw[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+            && raw[1] == u16::from(b':'))
+    {
+        return Err(inv("unexpected prefix in relative reparse target"));
+    }
+    let mut steps = Vec::new();
+    let tail = if raw[0] == u16::from(b'\\') {
+        steps.push(WalkStep::Root);
+        &raw[1..]
+    } else {
+        &raw[..]
+    };
+    for seg in tail
+        .split(|&u| u == u16::from(b'\\'))
+        .filter(|s| !s.is_empty())
+    {
+        if seg == [u16::from(b'.')] {
+            continue;
+        }
+        if seg == [u16::from(b'.'), u16::from(b'.')] {
+            steps.push(WalkStep::Parent);
+            continue;
+        }
+        if seg.contains(&u16::from(b':')) {
+            return Err(inv("invalid relative reparse component"));
+        }
+        steps.push(WalkStep::Name(OsString::from_wide(seg)));
+    }
+    Ok(steps)
+}
+
+fn open_child_reparse_inspect(dir: &File, name: &OsStr) -> io::Result<File> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let mut w: Vec<u16> = name.encode_wide().collect();
+    if w.is_empty()
+        || w.len() * 2 > usize::from(u16::MAX) - 2
+        || w == [u16::from(b'.')]
+        || w == [u16::from(b'.'), u16::from(b'.')]
+        || w.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C))
+    {
+        return Err(inv("invalid path component"));
+    }
+    let n = u16::try_from(w.len() * 2).map_err(|_| inv("name long"))?;
+    let mut us = UnicodeString {
+        length: n,
+        maximum_length: n,
+        buffer: w.as_mut_ptr(),
+    };
+    let mut oa = ObjectAttributes {
+        length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
+        root_directory: dir.as_raw_handle(),
+        object_name: &raw mut us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
+    let acc = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let opt = 0x0020_0000 | 0x20; // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+    // SAFETY: `dir`, `oa`, and `us` remain valid across the `NtCreateFile` call.
+    let st = unsafe {
+        NtCreateFile(
+            &raw mut h,
+            acc,
+            &raw mut oa,
+            &raw mut iosb,
+            null_mut(),
+            0x80,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting as u32,
+            opt,
+            n0,
+            0,
+        )
+    };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if h.is_null() || h == INVALID_H {
+        return Err(io::Error::other("NtCreateFile returned invalid handle"));
+    }
+    // SAFETY: `NtCreateFile` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(h) })
+}
+
+/// Walks `path` component by component without following reparse points, verifying that every
+/// encountered symlink or mount point stays on drives accepted by `is_local_drive`, and returns
+/// the opened handle to the final entry.
+///
+/// # Errors
+/// Returns `InvalidInput` when any component or reparse target leaves accepted local drives or
+/// exceeds the hop bound, `NotFound` or `NotADirectory` when traversal cannot continue, or the
+/// underlying OS error.
+pub fn resolve_local_reparse_handle_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> io::Result<File> {
+    use std::collections::VecDeque;
+
+    let (drive, initial_steps, want_dir) = split_local_drive_steps(path)?;
+    if !is_local_drive(drive) {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    }
+    let root_w = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    let mut stack = vec![open_root_no_follow(
+        &root_w,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+        NOOP,
+    )?];
+    let mut pending: VecDeque<WalkStep> = initial_steps.into();
+    let mut hops = 0usize;
+    while let Some(step) = pending.pop_front() {
+        match step {
+            WalkStep::Root => stack.truncate(1),
+            WalkStep::Parent => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            WalkStep::Name(name) => {
+                let cur = stack.last().ok_or_else(|| io::Error::other("no root"))?;
+                let child = open_child_reparse_inspect(cur, &name)?;
+                match read_reparse_target(&child)? {
+                    ReparseTarget::None => {
+                        if pending.is_empty() {
+                            if want_dir && !file_identity(&child)?.is_dir() {
+                                return Err(io::Error::from(ErrorKind::NotADirectory));
+                            }
+                            return Ok(child);
+                        }
+                        if !file_identity(&child)?.is_dir() {
+                            return Err(io::Error::from(ErrorKind::NotADirectory));
+                        }
+                        stack.push(child);
+                    }
+                    ReparseTarget::Unsupported => {
+                        return Err(err_k(
+                            ErrorKind::InvalidInput,
+                            "reparse target must be on a local drive",
+                        ));
+                    }
+                    ReparseTarget::Relative(rel) => {
+                        hops += 1;
+                        if hops > MAX_REPARSE_HOPS {
+                            return Err(err_k(ErrorKind::InvalidInput, "too many reparse hops"));
+                        }
+                        for next in parse_relative_reparse_steps(&rel)?.into_iter().rev() {
+                            pending.push_front(next);
+                        }
+                    }
+                    ReparseTarget::Absolute(abs) => {
+                        hops += 1;
+                        if hops > MAX_REPARSE_HOPS {
+                            return Err(err_k(ErrorKind::InvalidInput, "too many reparse hops"));
+                        }
+                        let raw_abs: Vec<u16> = abs.as_os_str().encode_wide().collect();
+                        let (next_drive, next_steps) = split_verbatim_drive_steps(&raw_abs)?;
+                        if !is_local_drive(next_drive) {
+                            return Err(err_k(
+                                ErrorKind::InvalidInput,
+                                "reparse target must be on a local drive",
+                            ));
+                        }
+                        let next_root =
+                            [u16::from(next_drive), u16::from(b':'), u16::from(b'\\'), 0];
+                        stack.clear();
+                        stack.push(open_root_no_follow(
+                            &next_root,
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            SHARE_ALL,
+                            NOOP,
+                        )?);
+                        for next in next_steps.into_iter().rev() {
+                            pending.push_front(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stack.pop().ok_or_else(|| io::Error::other("no root"))
+}
+
+/// Walks `path` component by component without following reparse points and verifies that every
+/// encountered symlink or mount point stays on drives accepted by `is_local_drive`.
+///
+/// # Errors
+/// Returns `InvalidInput` when any component or reparse target leaves accepted local drives or
+/// exceeds the hop bound, `NotFound` or `NotADirectory` when traversal cannot continue, or the
+/// underlying OS error.
+pub fn verify_local_reparse_chain_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> io::Result<()> {
+    resolve_local_reparse_handle_with(path, is_local_drive).map(|_| ())
+}
+
 #[doc(hidden)]
 pub fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
     std::fs::create_dir(junction)?;
@@ -3210,6 +3728,25 @@ pub(crate) mod tests {
         ] {
             assert_eq!(is_local_drive_type(drive_type), expected, "{drive_type}");
         }
+        for (drive_type, expected) in [
+            (0, false),
+            (1, false),
+            (DRIVE_REMOVABLE, false),
+            (DRIVE_FIXED, true),
+            (DRIVE_REMOTE, false),
+            (5, false),
+            (DRIVE_RAMDISK, true),
+        ] {
+            assert_eq!(
+                is_fixed_local_drive_type(drive_type),
+                expected,
+                "{drive_type}"
+            );
+        }
+        assert_eq!(
+            ensure_fixed_local_drive_letter(b'!').unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
         assert!(is_local_disk_device_info(FILE_DEVICE_DISK, 0));
         assert!(!is_local_disk_device_info(
             FILE_DEVICE_DISK,
@@ -3235,6 +3772,264 @@ pub(crate) mod tests {
         );
         let f = File::open(&file_path).unwrap();
         ensure_handle_on_local_disk(&f).unwrap();
+    }
+
+    fn create_raw_junction(junction: &Path, sub: &str, print: &str) -> io::Result<()> {
+        std::fs::create_dir(junction)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut buf = Vec::with_capacity(8 + usize::from(dlen));
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (jp, bp, len) = (jw.as_ptr(), buf.as_ptr(), u32::try_from(buf.len()).unwrap());
+        let (mut ret, n0) = (0u32, null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
+        unsafe {
+            let raw = CreateFileW(jp, 0x4000_0000, SHARE_ALL, ptr::null(), 3, 0x0220_0000, n0);
+            if raw == INVALID_H {
+                return Err(io::Error::last_os_error());
+            }
+            let h = OwnedHandle::from_raw_handle(raw);
+            let ok = DeviceIoControl(
+                h.as_raw_handle(),
+                0x0009_00A4,
+                bp,
+                len,
+                n0,
+                0,
+                &raw mut ret,
+                n0,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reparse_buffer_parser_and_local_reparse_chain_checks() {
+        struct RemoveVerbatimDir(PathBuf);
+        impl Drop for RemoveVerbatimDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
+        let mk_mp = |sub: &str| {
+            let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+            let sb = u16::try_from(sw.len() * 2).unwrap();
+            let dlen = 8u16 + sb + 2;
+            let mut b = Vec::new();
+            b.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+            for w in [dlen, 0, 0, sb, sb, 0] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            for u in sw.into_iter().chain(Some(0)) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b
+        };
+        let mk_sym = |sub: &str, flags: u32| {
+            let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+            let sb = u16::try_from(sw.len() * 2).unwrap();
+            let dlen = 12u16 + sb + 2;
+            let mut b = Vec::new();
+            b.extend_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+            for w in [dlen, 0, 0, sb, sb, 0] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            b.extend_from_slice(&flags.to_le_bytes());
+            for u in sw.into_iter().chain(Some(0)) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b
+        };
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_mp(r"\??\C:\repos\demo")).unwrap(),
+            ReparseTarget::Absolute(PathBuf::from(r"C:\repos\demo"))
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_mp(r"\??\UNC\192.0.2.1\share\repo")).unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_mp(r"\??\Volume{00000000-0000-0000-0000-000000000000}\"))
+                .unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_sym(r"..\real", SYMLINK_FLAG_RELATIVE)).unwrap(),
+            ReparseTarget::Relative(PathBuf::from(r"..\real"))
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_sym(r"\??\UNC\srv\sh\r", 0)).unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&[0x1D, 0x00, 0x00, 0xA0, 0, 0, 0, 0]).unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&[0x17, 0x00, 0x00, 0x80, 0, 0, 0, 0]).unwrap(),
+            ReparseTarget::None
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&[0; 4]).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let canon_root = std::fs::canonicalize(root.path()).unwrap();
+        let in_drive = split_local_drive_steps(root.path()).unwrap().0;
+        let canon_drive = split_local_drive_steps(&canon_root).unwrap().0;
+        let rejected_drive = (b'A'..=b'Z')
+            .rev()
+            .find(|&d| !d.eq_ignore_ascii_case(&in_drive) && !d.eq_ignore_ascii_case(&canon_drive))
+            .unwrap();
+        let rem_letter = char::from(rejected_drive);
+        let target = root.path().join("real");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let ok_junc = root.path().join("ok_junc");
+        create_ntfs_junction(&ok_junc, &target).unwrap();
+        let unc_junc = root.path().join("unc_junc");
+        create_raw_junction(
+            &unc_junc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let rem_junc = root.path().join("rem_junc");
+        create_raw_junction(
+            &rem_junc,
+            &format!(r"\??\{rem_letter}:\repo"),
+            &format!(r"{rem_letter}:\repo"),
+        )
+        .unwrap();
+        let plain_file = root.path().join("repo.bundle");
+        std::fs::write(&plain_file, b"bundle").unwrap();
+
+        let mut allow_fixed = |d: u8| !d.eq_ignore_ascii_case(&rejected_drive);
+        assert!(allow_fixed(in_drive) && allow_fixed(canon_drive) && !allow_fixed(rejected_drive));
+        verify_local_reparse_chain_with(&ok_junc.join("sub"), &mut allow_fixed).unwrap();
+        assert_eq!(
+            verify_local_reparse_chain_with(&ok_junc.join("missing"), &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            verify_local_reparse_chain_with(&plain_file.join(".git"), &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotADirectory
+        );
+        for bad in [
+            unc_junc.clone(),
+            unc_junc.join("sub"),
+            PathBuf::from(format!("{}.\\sub", unc_junc.display())),
+            rem_junc.join("sub"),
+        ] {
+            assert_eq!(
+                verify_local_reparse_chain_with(&bad, &mut allow_fixed)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+                "{}",
+                bad.display()
+            );
+        }
+
+        // Non-verbatim `..` collapses lexically before walking, matching Win32 path normalization.
+        let dir = root.path().join("dir");
+        let other_sub = root.path().join("other").join("sub");
+        let benign_sibling = root.path().join("other").join("unc_junc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_sub).unwrap();
+        std::fs::create_dir_all(&benign_sibling).unwrap();
+        let dir_ok = dir.join("ok_junc");
+        create_ntfs_junction(&dir_ok, &other_sub).unwrap();
+        let dir_unc = dir.join("unc_junc");
+        create_raw_junction(
+            &dir_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let dotdot_after_junc = dir_ok.join("..").join("unc_junc");
+        assert_eq!(
+            verify_local_reparse_chain_with(&dotdot_after_junc, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // NT-verbatim reparse targets preserve trailing dots without Win32 segment trimming.
+        let plain_root = strip_verbatim(&canon_root.to_string_lossy());
+        std::fs::create_dir_all(root.path().join("junc")).unwrap();
+        let junc_dot = PathBuf::from(format!(r"{}\junc.", canon_root.display()));
+        create_raw_junction(
+            &junc_dot,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_junc_dot = RemoveVerbatimDir(junc_dot);
+        let entry = root.path().join("entry");
+        let sub_dot = format!(r"\??\{plain_root}\junc.");
+        let print_dot = format!(r"{plain_root}\junc.");
+        create_raw_junction(&entry, &sub_dot, &print_dot).unwrap();
+        assert_eq!(
+            verify_local_reparse_chain_with(&entry, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Interior trailing space stays distinct from the trimmed sibling under Win32 rules.
+        std::fs::create_dir_all(root.path().join("spdir").join("unc_junc")).unwrap();
+        let spdir_space = PathBuf::from(format!(r"{}\spdir ", canon_root.display()));
+        std::fs::create_dir(&spdir_space).unwrap();
+        let _cleanup_spdir_space = RemoveVerbatimDir(spdir_space.clone());
+        let spdir_space_unc = spdir_space.join("unc_junc");
+        create_raw_junction(
+            &spdir_space_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_spdir_space_unc = RemoveVerbatimDir(spdir_space_unc);
+        let non_verbatim_space = PathBuf::from(format!(r"{plain_root}\spdir \unc_junc"));
+        assert_eq!(
+            resolve_local_reparse_handle_with(&non_verbatim_space, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Verified leaf handle resolves to the same final path as canonicalize.
+        let ok_handle =
+            resolve_local_reparse_handle_with(&ok_junc.join("sub"), &mut allow_fixed).unwrap();
+        assert_eq!(
+            handle_final_path(&ok_handle).unwrap(),
+            std::fs::canonicalize(target.join("sub")).unwrap()
+        );
+
+        // Ordinal UTF-16 case folding keeps sharp-s distinct from SS and folds BMP case pairs.
+        let fold = |s: &str| fold_utf16_ordinal(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(fold("Foo"), fold("FOO"));
+        assert_ne!(fold("Stra\u{00DF}e"), fold("Strasse"));
+        assert_eq!(fold("\u{1F80}"), fold("\u{1F88}"));
+        assert_eq!(fold_utf16_ordinal(&[0xD800, 0x0061]), vec![0xD800, 0x0041]);
     }
 
     #[test]

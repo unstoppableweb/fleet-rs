@@ -36,7 +36,10 @@ failures retain `resume_error`. Per-session `restart_resumed`, `restart_continue
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
-seconds, absent when the reset is unknown. Fleet schedules a retry shortly after the reset.
+seconds, absent when the reset is unknown. For native Antigravity stops detected from
+assistant text, the last turn's reason names that source and the provider reset time
+in UTC. This is not a retry time. It remains visible even if the retry is cancelled.
+When enabled, Fleet schedules a retry shortly after the reset.
 When the reset is unknown, it retries on a ladder: 5, 10, 20 and 40 minutes, then every 60
 minutes (each with a small per-session offset). At daemon start, fleet does not resume a
 usage-limit stop at once. The pending retry is cancelled (`superseded`) when the session moves
@@ -303,12 +306,21 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
-  A remote `url` can also be a plain absolute path or `host:repo`. Fleet refuses
-  plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms (`~/repo`,
-  `~user/repo`). Every existing local or `file://` candidate must stay outside
-  Fleet's home and run directories, even if Git would not use it. This includes
-  `.git` entries and Git and common directories. A missing pointer target
-  counts as absent. A stored seed can still supply the mirror on retry.
+  On Linux and macOS, a remote `url` can also be a plain absolute path or
+  `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
+  local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows
+  refuses plain drive, UNC, device, and `file:` (without `//`) values in `url`.
+  Fleet refuses plain relative paths (`repo`, `./repo`, `../repo`) and `~` forms
+  (`~/repo`, `~user/repo`). Every existing local or `file://` candidate must
+  stay outside Fleet's home and run directories, even if Git would not use it.
+  This includes `.git` entries and Git and common directories. On Windows, local
+  paths, seeds, and local `file://` targets require non-removable local drives
+  (`DRIVE_FIXED` or `DRIVE_RAMDISK`) before and after canonicalization; Fleet
+  walks components without following reparse points before canonicalizing and
+  accepts only symlink and mount-point targets that stay on non-removable local
+  drives (UNC, device, volume-GUID, removable, remote, and unknown
+  name-surrogate targets are refused). A missing pointer target counts as
+  absent. A stored seed can still supply the mirror on retry.
   A pointer file read error always fails the path check. Fleet ignores a
   `commondir` parse error only outside a `.git` entry in a candidate directory
   without a Git-like `HEAD`. If Fleet refuses a new seed, the add or import
@@ -882,9 +894,14 @@ are refused without changing the selection. Requires daemon feature `session.end
 Gateway and account-proxy profiles cannot use `env:` with these reserved Codex
 process names: `FLEET_SESSION_HOME`, `FLEET_SESSION_CREDENTIAL`,
 `FLEET_ENDPOINT_API_KEY`, `PATH`, `HOME`, `CODEX_HOME`, `USER`, `SHELL`, `TMPDIR`,
-or `LANG`. A switch to a profile with one of these references is refused and
-leaves the current selection unchanged. The endpoint test also refuses direct
-profiles with these references.
+or `LANG`. On Windows, matching ignores ASCII letter case and also reserves
+`FLEET_SESSION_ID`, `LOGNAME`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `SYSTEMROOT`,
+`WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
+`HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`,
+`PROGRAMFILES`, `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `OS`,
+`NUMBER_OF_PROCESSORS`, and `PROCESSOR_ARCHITECTURE`. A switch to a profile with
+one of these references is refused and leaves the current selection unchanged. The
+endpoint test also refuses direct profiles with these references.
 The returned session and session queries expose `endpoint` as a profile id or `null`.
 Endpoint lists report an Antigravity default in `default_for_agents`, not
 as a default for all ACP agents. Antigravity's Gemini endpoint sessions use a separate home. Start a new session
