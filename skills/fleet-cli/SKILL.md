@@ -1780,6 +1780,12 @@ fleet session interrupt <ses> --tree   # interrupt the whole subtree
 fleet session stop <ses> --tree        # stop the whole subtree
 ```
 
+`fleet session tree <ses> --json` (also `fleet session delegates <ses> --tree --json`)
+returns an array of direct delegates with nested `children` arrays. Each top-level
+row carries the same tree-wide `count` (delegates shown at all depths, excluding
+the root), `limit` (2000), and `truncated` (true only if the limit omitted a
+delegate). An empty tree is still `[]`: zero delegates, not truncated.
+
 The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 No interrupt or close is sent to the actor that failed admission.
