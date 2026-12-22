@@ -3053,25 +3053,6 @@ impl ScheduledSendService {
         .await
     }
 
-    pub(crate) async fn show_pending_usage_resumes(
-        &self,
-        mut stops: HashMap<(SessionId, Timestamp), &mut String>,
-    ) {
-        let open = self.open.lock().await;
-        for send in open.by_id.values() {
-            if send.state == ScheduledState::Pending
-                && is_automatic_usage_retry(send)
-                && let ScheduledBy::UsageLimit {
-                    stop_at: Some(at), ..
-                } = &send.created_by
-                && let Some(message) = stops.remove(&(send.session, *at))
-                && let Ok(time) = jiff::Timestamp::from_millisecond(send.due_at.as_millis())
-            {
-                *message = format!("{message}; estimated resume: {time}");
-            }
-        }
-    }
-
     /// Snapshots `session`'s usage-limit mark so superseding the observed
     /// stop does not clear a newer hit.
     #[must_use]

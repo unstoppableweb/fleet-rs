@@ -348,7 +348,7 @@ pub(crate) fn outcome(outcome: &TurnOutcome) -> String {
     outcome.describe()
 }
 
-/// Last turn label, including the resume estimate for inferred quota stops.
+/// Last turn label, including the provider reset for inferred quota stops.
 pub(crate) fn last_turn_word(last: Option<&LastTurn>) -> &str {
     match last.map(|l| &l.outcome) {
         None => "-",
@@ -359,7 +359,7 @@ pub(crate) fn last_turn_word(last: Option<&LastTurn>) -> &str {
             if message == TurnOutcome::ASSISTANT_TEXT_LIMIT
                 || message
                     .strip_prefix(TurnOutcome::ASSISTANT_TEXT_LIMIT)
-                    .and_then(|suffix| suffix.strip_prefix("; estimated resume: "))
+                    .and_then(|suffix| suffix.strip_prefix("; provider reset at "))
                     .is_some_and(|time| time.parse::<jiff::Timestamp>().is_ok()) =>
         {
             message
@@ -787,6 +787,21 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use fleet_core::model::DiffStats;
+
+    #[test]
+    fn quota_label_shows_the_provider_reset() {
+        let label =
+            "Usage-limit stop detected from assistant text; provider reset at 2026-01-01T00:00:00Z";
+        let last = LastTurn::new(
+            fleet_core::TurnId::new(),
+            fleet_core::Timestamp::now(),
+            &TurnOutcome::Failed {
+                message: label.into(),
+                retryable: false,
+            },
+        );
+        assert_eq!(last_turn_word(Some(&last)), label);
+    }
 
     fn pull_request(state: PullRequestState) -> PullRequest {
         PullRequest {

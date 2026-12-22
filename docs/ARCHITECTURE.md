@@ -1981,10 +1981,9 @@ the harness gives one:
   and a total of at most eight days. A model could copy the warning, so even
   a zero prompt usage report, prior work or surrounding prose rules it out.
   A context snapshot with zero used tokens and no cost does not count as
-  prompt usage or output. The failed turn names assistant text as the source.
-  The stored outcome contains no retry time. Session list and detail reads
-  show the current due time only for an enabled, pending automatic retry
-  matching that session and stop. Generic `⚠ <error>` text never triggers a
+  prompt usage or output. The daemon records the assistant-text source and
+  the provider reset time in the failed turn. This time describes the stop,
+  not a scheduled retry. Generic `⚠ <error>` text never triggers a
   retry. Routed sessions use gateway evidence.
   `fleet_harness_acp::limits::classify_error` reads the structured error.
   The structured outer status of `error.data` decides first (a top-level

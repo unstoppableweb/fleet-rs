@@ -10290,7 +10290,7 @@ impl Actor {
         } else {
             (self.env.is_closing(), None)
         };
-        let outcome = if !shutting_down
+        let mut outcome = if !shutting_down
             && routed_limit.is_some()
             && matches!(outcome, TurnOutcome::Completed)
         {
@@ -10318,6 +10318,13 @@ impl Actor {
         if let Some(hit) = hit {
             self.last_usage_stop_at = Some(hit.stop_at);
             self.interruption_binding = Change::Set(hit.turn);
+            if let TurnOutcome::Failed { message, .. } = &mut outcome
+                && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
+                && let Some(reset) = harness_limit.and_then(|limit| limit.resets_at)
+                && let Ok(time) = jiff::Timestamp::from_second(reset)
+            {
+                *message = format!("{message}; provider reset at {time}");
+            }
         }
         // Before the session reads `Idle`: a person's send that follows it
         // must find this hit's mark, so the send cancels this resume.

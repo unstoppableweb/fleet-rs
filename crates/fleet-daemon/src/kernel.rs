@@ -12,8 +12,8 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
-use fleet_core::event::{TurnInput, TurnOutcome};
-use fleet_core::model::{HarnessKind, HarnessRef, InterruptionCause, Session, WorktreeState};
+use fleet_core::event::TurnInput;
+use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
 use fleet_core::plugins::PluginSelection;
 use fleet_core::{SessionId, Timestamp, WorktreeId};
 use fleet_git::{GitRunner, RunnerConfig};
@@ -1833,34 +1833,6 @@ impl Kernel {
         );
     }
 
-    async fn show_usage_resumes(&self, rows: &mut [Session]) {
-        let enabled = self.deps.config.antigravity_auto_resume && self.deps.usage_resume.enabled();
-        let mut stops = HashMap::new();
-        for row in rows {
-            let Some(TurnOutcome::Failed { message, .. }) =
-                row.last_turn.as_mut().map(|last| &mut last.outcome)
-            else {
-                continue;
-            };
-            if message
-                .strip_prefix(TurnOutcome::ASSISTANT_TEXT_LIMIT)
-                .is_some_and(|suffix| suffix.starts_with("; estimated resume: "))
-            {
-                message.truncate(TurnOutcome::ASSISTANT_TEXT_LIMIT.len());
-            }
-            if enabled
-                && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
-                && let Some(stop) = &row.interrupted
-                && stop.cause == InterruptionCause::UsageLimit
-            {
-                stops.insert((row.id, stop.at), message);
-            }
-        }
-        if !stops.is_empty() {
-            self.scheduled.show_pending_usage_resumes(stops).await;
-        }
-    }
-
     /// Dispatches a service request. Connection-level methods (ping, status,
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
@@ -2172,26 +2144,16 @@ impl Kernel {
                 })
             }
             R::ListSessions { filter, page } => {
-                let mut rows = self.sessions.list(filter, page).await?;
-                self.show_usage_resumes(&mut rows.items).await;
-                Ok(S::Sessions(rows))
+                self.sessions.list(filter, page).await.map(S::Sessions)
             }
             R::GetSessionUsage { session, page } => self
                 .sessions
                 .usage(session, page)
                 .await
                 .map(S::SessionUsage),
-            R::GetSession { id } => {
-                let mut row = self.sessions.get(id).await?;
-                self.show_usage_resumes(std::slice::from_mut(&mut row))
-                    .await;
-                Ok(S::Session(row))
-            }
-            R::GetSessionDetail { id } => {
-                let mut detail = self.sessions.detail(id).await?;
-                self.show_usage_resumes(std::slice::from_mut(&mut detail.session))
-                    .await;
-                Ok(S::SessionDetail(Box::new(SessionDetail {
+            R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
+            R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
+                S::SessionDetail(Box::new(SessionDetail {
                     session: detail.session,
                     pending_approvals: detail.pending_approvals,
                     capabilities: detail.capabilities,
@@ -2203,8 +2165,8 @@ impl Kernel {
                     dispatch_repair: detail.dispatch_repair,
                     last_turn_user_item: detail.last_turn_user_item,
                     running_turn_user_item: detail.running_turn_user_item,
-                })))
-            }
+                }))
+            }),
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
             R::CreateSession(req)
             | R::CreateSessionWithTurn(req)
