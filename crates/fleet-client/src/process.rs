@@ -65,33 +65,49 @@ mod win {
     pub(crate) fn open_exit_handle(pid: u32) -> Option<OwnedHandle> {
         open_proc(pid).ok()
     }
-    async fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> Result<()> {
-        let dl = tokio::time::Instant::now() + timeout;
+    pub(crate) fn is_handle_exited(h: BorrowedHandle<'_>) -> bool {
+        // SAFETY: `h` is a valid open process handle with `SYNCHRONIZE`.
+        unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 0) == WAIT_OBJECT_0 }
+    }
+    async fn wait_until_deadline(
+        dl: tokio::time::Instant,
+        timeout: Duration,
+        mut done: impl FnMut() -> bool,
+    ) -> Result<()> {
         let mut delay = Duration::from_millis(10);
         while !done() {
-            if tokio::time::Instant::now() >= dl {
+            let now = tokio::time::Instant::now();
+            if now >= dl {
                 return Err(ClientError::Timeout {
                     method: "daemon exit",
                     after: timeout,
                 });
             }
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep_until((now + delay).min(dl)).await;
             delay = (delay * 2).min(Duration::from_millis(100));
         }
         Ok(())
     }
-    pub(crate) async fn wait_for_exit_handle(h: BorrowedHandle<'_>, t: Duration) -> Result<()> {
-        // SAFETY: `h` is a valid open process handle with `SYNCHRONIZE`.
-        wait_until(t, || unsafe {
-            WaitForSingleObject(h.as_raw_handle().cast(), 0) == WAIT_OBJECT_0
-        })
-        .await
+    pub(crate) async fn wait_for_exit_handle_until(
+        h: BorrowedHandle<'_>,
+        dl: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<()> {
+        wait_until_deadline(dl, timeout, || is_handle_exited(h)).await
     }
-    pub(crate) async fn wait_for_exit(pid: u32, timeout: Duration) -> Result<()> {
+    pub(crate) async fn wait_for_exit_until(
+        pid: u32,
+        dl: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<()> {
         if pid == 0 {
             return Ok(());
         }
-        wait_until(timeout, || !is_alive(pid)).await
+        wait_until_deadline(dl, timeout, || !is_alive(pid)).await
+    }
+    #[cfg(test)]
+    pub(crate) async fn wait_for_exit_handle(h: BorrowedHandle<'_>, t: Duration) -> Result<()> {
+        wait_for_exit_handle_until(h, tokio::time::Instant::now() + t, t).await
     }
     #[cfg(test)]
     mod tests {
@@ -125,8 +141,12 @@ mod win {
         }
     }
 }
+#[cfg(all(windows, test))]
+pub(crate) use win::wait_for_exit_handle;
 #[cfg(windows)]
-pub(crate) use win::{is_alive, open_exit_handle, wait_for_exit, wait_for_exit_handle};
+pub(crate) use win::{
+    is_handle_exited, open_exit_handle, wait_for_exit_handle_until, wait_for_exit_until,
+};
 
 /// Polls until process `pid` no longer exists.
 #[cfg(not(any(unix, windows)))]

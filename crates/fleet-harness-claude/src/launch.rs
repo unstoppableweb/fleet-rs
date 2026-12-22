@@ -4,7 +4,11 @@
 //! §11.2. Values that can start with `-` (ids, prompts, models) use the
 //! `--flag=value` form so they can never be parsed as another flag.
 
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
 use std::ffi::OsString;
+#[cfg(any(windows, test))]
+use std::path::Path;
 
 use fleet_core::model::PermissionMode;
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
@@ -21,6 +25,14 @@ use crate::catalog::EFFORT_LEVELS;
 use crate::config::ClaudeConfig;
 
 const MAX_ARG_BYTES: usize = 100 * 1024;
+
+/// Windows `CreateProcessW` caps the full UTF-16 command line at 32,767 code
+/// units. Spill `--mcp-config` to a private session file once the planned
+/// command line exceeds 24 KiB UTF-16 code units, and fail closed past 28 KiB.
+#[cfg(windows)]
+pub(crate) const WINDOWS_MCP_FILE_THRESHOLD_UTF16: usize = 24 * 1024;
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_CMDLINE_MAX_UTF16: usize = 28 * 1024;
 
 /// Asks for readable thinking (see [`plan`]).
 const THINKING_DISPLAY_ARG: &str = "--thinking-display=summarized";
@@ -58,10 +70,108 @@ const CLAUDE_ENV_NAMES: &[&str] = &[
     "XDG_STATE_HOME",
 ];
 
+/// Baseline Windows process environment variables required by Node.js, TLS,
+/// and Win32 runtime lookups when launching under [`EnvInherit::Minimal`].
+#[cfg(windows)]
+const WINDOWS_ENV_NAMES: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "PATHEXT",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Baseline Windows environment variables that a managed MCP server may not
+/// strip from the child environment.
+#[cfg(windows)]
+const WINDOWS_PROTECTED_ENV_NAMES: &[&str] = &[
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+];
+
 /// Name prefixes `claude` itself reads: `ANTHROPIC_*` (API key, auth token,
 /// base URL, model overrides) and `CLAUDE_*` (`CLAUDE_CONFIG_DIR`,
 /// `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, ...).
 const CLAUDE_ENV_PREFIXES: &[&str] = &["ANTHROPIC_", "CLAUDE_"];
+
+#[cfg(windows)]
+fn win_env_key_os(name: &OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let units: Vec<u16> = name.encode_wide().collect();
+    let mut folded = Vec::with_capacity(units.len());
+    let mut buf = [0u16; 2];
+    for decoded in char::decode_utf16(units) {
+        match decoded {
+            Ok(ch) => {
+                for upper in ch.to_uppercase() {
+                    folded.extend_from_slice(upper.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    folded
+}
+
+#[cfg(windows)]
+fn win_env_key_str(name: &str) -> Vec<u16> {
+    let mut folded = Vec::with_capacity(name.len());
+    let mut buf = [0u16; 2];
+    for ch in name.chars() {
+        for upper in ch.to_uppercase() {
+            folded.extend_from_slice(upper.encode_utf16(&mut buf));
+        }
+    }
+    folded
+}
+
+#[cfg(windows)]
+pub(crate) fn win_env_eq(a: &str, b: &str) -> bool {
+    win_env_key_str(a) == win_env_key_str(b)
+}
+
+/// Filters a Windows environment allowlist by removing any entry matching
+/// `removals` under Unicode uppercase folding.
+#[cfg(windows)]
+pub(crate) fn filter_windows_allowlist<'a>(
+    names: Vec<OsString>,
+    removals: impl IntoIterator<Item = &'a str>,
+) -> Vec<OsString> {
+    let removed_keys: Vec<Vec<u16>> = removals.into_iter().map(win_env_key_str).collect();
+    if removed_keys.is_empty() {
+        return names;
+    }
+    names
+        .into_iter()
+        .filter(|name| {
+            let key = win_env_key_os(name);
+            !removed_keys.contains(&key)
+        })
+        .collect()
+}
 
 /// Base environment policy for a spawn, from the session's
 /// [`EnvInherit`]; fleet's own edits are applied on top.
@@ -89,11 +199,32 @@ fn minimal_names(present: impl Iterator<Item = OsString>, extra: &[String]) -> V
         .map(OsString::from)
         .chain(extra.iter().map(OsString::from))
         .collect();
+    #[cfg(windows)]
+    {
+        allowed.extend(WINDOWS_ENV_NAMES.iter().map(OsString::from));
+        let folded_prefixes: Vec<Vec<u16>> = CLAUDE_ENV_PREFIXES
+            .iter()
+            .map(|p| win_env_key_str(p))
+            .collect();
+        allowed.extend(present.filter(|name| {
+            let key = win_env_key_os(name);
+            folded_prefixes.iter().any(|prefix| key.starts_with(prefix))
+        }));
+    }
+    #[cfg(not(windows))]
     allowed.extend(present.filter(|name| {
         let name = name.to_string_lossy();
         CLAUDE_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
     }));
     allowed
+}
+
+/// Windows `--mcp-config` payload spilled out of inline argv into a private
+/// session-scoped file created before spawn.
+#[cfg(windows)]
+pub(crate) struct SpilledMcpConfig {
+    pub(crate) insert_at: usize,
+    pub(crate) json: String,
 }
 
 /// Everything needed to spawn and drive one `claude` process.
@@ -110,19 +241,25 @@ pub(crate) struct Launch {
     pub(crate) fresh: bool,
     /// Whether the process may be switched to bypass-permissions mode later.
     pub(crate) allow_full_access: bool,
+    /// On Windows, large `--mcp-config` JSON payloads spill out of the command
+    /// line into a private session-scoped file created before spawn.
+    #[cfg(windows)]
+    pub(crate) mcp_config_file: Option<SpilledMcpConfig>,
 }
 
 impl std::fmt::Debug for Launch {
     /// Shows environment variable *names* only: values can be credentials.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let env_keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
-        f.debug_struct("Launch")
-            .field("args", &self.args)
+        let mut s = f.debug_struct("Launch");
+        s.field("args", &self.args)
             .field("env_keys", &env_keys)
             .field("session_id", &self.session_id)
             .field("fresh", &self.fresh)
-            .field("allow_full_access", &self.allow_full_access)
-            .finish()
+            .field("allow_full_access", &self.allow_full_access);
+        #[cfg(windows)]
+        s.field("mcp_config_file", &self.mcp_config_file.is_some());
+        s.finish()
     }
 }
 
@@ -247,40 +384,79 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     }
 
     let (mcp_json, mcp_env) = mcp_config(&spec.mcp_servers);
-    if let Some(json) = mcp_json {
-        if json.len() > MAX_ARG_BYTES {
-            return Err(HarnessError::Protocol(format!(
-                "MCP server config is {} bytes; the command-line limit is {MAX_ARG_BYTES}",
-                json.len()
-            )));
+    if let Some(json) = &mcp_json
+        && json.len() > MAX_ARG_BYTES
+    {
+        return Err(HarnessError::Protocol(format!(
+            "MCP server config is {} bytes; the command-line limit is {MAX_ARG_BYTES}",
+            json.len()
+        )));
+    }
+
+    let mut tail_args: Vec<OsString> =
+        Vec::with_capacity(spec.plugin_roots.len() * 2 + cfg.extra_args.len());
+    for root in &spec.plugin_roots {
+        tail_args.push(OsString::from("--plugin-dir"));
+        tail_args.push(root.clone().into_os_string());
+    }
+    tail_args.extend(cfg.extra_args.iter().cloned());
+
+    #[cfg(windows)]
+    let mcp_config_file = if let Some(json) = mcp_json {
+        let inline_flag = OsString::from(format!("--mcp-config={json}"));
+        let inline_len = windows_cmdline_utf16_len(&cfg.binary, &args)
+            .saturating_add(1)
+            .saturating_add(quoted_utf16_len(&inline_flag))
+            .saturating_add(
+                tail_args
+                    .iter()
+                    .map(|a| 1usize.saturating_add(quoted_utf16_len(a)))
+                    .sum::<usize>(),
+            );
+        if inline_len > WINDOWS_MCP_FILE_THRESHOLD_UTF16 {
+            Some(SpilledMcpConfig {
+                insert_at: args.len(),
+                json,
+            })
+        } else {
+            args.push(inline_flag);
+            None
         }
+    } else {
+        None
+    };
+
+    #[cfg(not(windows))]
+    if let Some(json) = mcp_json {
         args.push(OsString::from(format!("--mcp-config={json}")));
     }
 
-    for root in &spec.plugin_roots {
-        args.push(OsString::from("--plugin-dir"));
-        args.push(root.clone().into_os_string());
-    }
-    args.extend(cfg.extra_args.iter().cloned());
+    args.extend(tail_args);
+
+    #[cfg(windows)]
+    check_windows_cmdline_limit(&cfg.binary, &args)?;
 
     let mut env = env_edits(cfg, spec, mcp_env);
     let excluded = spec.managed_mcp_env_names.as_deref().ok_or_else(|| {
         HarnessError::Unavailable("The managed stdio MCP server is unavailable.".into())
     })?;
-    if env
-        .iter()
-        .any(|(name, value)| value.is_some() && excluded.contains(name))
-        || excluded.iter().any(|name| {
-            matches!(
-                name.as_str(),
-                "ANTHROPIC_API_KEY"
-                    | "ANTHROPIC_AUTH_TOKEN"
-                    | "CLAUDE_CODE_OAUTH_TOKEN"
-                    | "CLAUDE_CONFIG_DIR"
-                    | "PATH"
-                    | "HOME"
-            )
-        })
+    let conflicts_with_env = env.iter().any(|(name, value)| {
+        value.is_some()
+            && excluded.iter().any(|ex| {
+                #[cfg(windows)]
+                {
+                    win_env_eq(name, ex)
+                }
+                #[cfg(not(windows))]
+                {
+                    name == ex
+                }
+            })
+    });
+    if conflicts_with_env
+        || excluded
+            .iter()
+            .any(|name| is_protected_managed_mcp_env(name))
     {
         return Err(HarnessError::Unavailable(
             "Choose a different environment reference for this managed MCP server.".into(),
@@ -293,7 +469,95 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
         session_id,
         fresh,
         allow_full_access,
+        #[cfg(windows)]
+        mcp_config_file,
     })
+}
+
+fn is_protected_managed_mcp_env(name: &str) -> bool {
+    const CORE_PROTECTED: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "PATH",
+        "HOME",
+    ];
+    #[cfg(windows)]
+    {
+        CORE_PROTECTED
+            .iter()
+            .chain(WINDOWS_PROTECTED_ENV_NAMES)
+            .any(|protected| win_env_eq(name, protected))
+    }
+    #[cfg(not(windows))]
+    {
+        CORE_PROTECTED.contains(&name)
+    }
+}
+
+/// Computes the UTF-16 code-unit length of a single Win32 `CommandLineToArgvW`
+/// quoted argument.
+#[cfg(any(windows, test))]
+fn quoted_utf16_len(arg: &OsStr) -> usize {
+    #[cfg(windows)]
+    let units: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt as _;
+        arg.encode_wide().collect()
+    };
+    #[cfg(not(windows))]
+    let units: Vec<u16> = arg.to_string_lossy().encode_utf16().collect();
+
+    let needs_quotes = units.is_empty()
+        || units
+            .iter()
+            .any(|&u| u == u16::from(b' ') || u == u16::from(b'\t') || u == u16::from(b'"'));
+    if !needs_quotes {
+        return units.len();
+    }
+    let mut len = 2usize;
+    let mut backslashes = 0usize;
+    for &u in &units {
+        if u == u16::from(b'\\') {
+            backslashes += 1;
+        } else if u == u16::from(b'"') {
+            len = len.saturating_add(backslashes * 2 + 2);
+            backslashes = 0;
+        } else {
+            len = len.saturating_add(backslashes + 1);
+            backslashes = 0;
+        }
+    }
+    len.saturating_add(backslashes * 2)
+}
+
+/// Estimates the full Windows `CreateProcessW` UTF-16 command line length
+/// (including spaces between arguments and the trailing NUL).
+#[cfg(any(windows, test))]
+pub(crate) fn windows_cmdline_utf16_len(program: &Path, args: &[OsString]) -> usize {
+    let mut total = quoted_utf16_len(program.as_os_str());
+    for arg in args {
+        total = total
+            .saturating_add(1)
+            .saturating_add(quoted_utf16_len(arg));
+    }
+    total.saturating_add(1)
+}
+
+/// Enforces the conservative Windows UTF-16 command-line ceiling
+/// (`WINDOWS_CMDLINE_MAX_UTF16`) well below Win32's 32,767 code-unit cap.
+#[cfg(any(windows, test))]
+pub(crate) fn check_windows_cmdline_limit(
+    program: &Path,
+    args: &[OsString],
+) -> Result<(), HarnessError> {
+    let len = windows_cmdline_utf16_len(program, args);
+    if len > WINDOWS_CMDLINE_MAX_UTF16 {
+        return Err(HarnessError::Protocol(format!(
+            "claude command line is {len} UTF-16 code units; the Windows limit is {WINDOWS_CMDLINE_MAX_UTF16}"
+        )));
+    }
+    Ok(())
 }
 
 /// The `--mcp-config` JSON for the extra MCP servers, and the environment
@@ -816,5 +1080,121 @@ mod tests {
                 .any(|(k, v)| k == "PWD" && v.as_deref() == Some("/work"))
         );
         assert!(env.iter().any(|(k, v)| k == "DROP" && v.is_none()));
+    }
+
+    #[test]
+    fn windows_cmdline_limit_rejects_oversized_argv() {
+        let small = vec![OsString::from("--version")];
+        assert!(check_windows_cmdline_limit(Path::new("claude.exe"), &small).is_ok());
+
+        let huge = vec![OsString::from("a".repeat(WINDOWS_CMDLINE_MAX_UTF16))];
+        assert!(matches!(
+            check_windows_cmdline_limit(Path::new("claude.exe"), &huge),
+            Err(HarnessError::Protocol(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_large_mcp_config_spills_to_file_and_oversized_argv_fails_closed() {
+        let mut s = spec();
+        s.plugin_roots = vec![r"C:\plugins\one".into()];
+        for i in 0..220 {
+            s.mcp_servers.push(McpServerSpec {
+                name: format!("server_{i:03}").into(),
+                transport: McpTransport::Stdio {
+                    command: "node".into(),
+                    args: vec![
+                        "--experimental-flag".into(),
+                        format!("mcp-server-script-{i:03}.mjs"),
+                    ],
+                    env: vec![("API_TOKEN".into(), format!("token-{i}"))],
+                },
+            });
+        }
+        let cfg = ClaudeConfig {
+            extra_args: vec!["--effort".into(), "low".into()],
+            ..ClaudeConfig::default()
+        };
+        let planned = plan(&cfg, &s).unwrap();
+        let spilled = planned
+            .mcp_config_file
+            .as_ref()
+            .expect("large MCP config spills out of Windows argv");
+        assert!(spilled.json.contains("server_000"));
+        // Insert slot sits right before `--plugin-dir` and `extra_args`.
+        assert_eq!(planned.args[spilled.insert_at], "--plugin-dir");
+        assert!(
+            !argv(&planned)
+                .iter()
+                .any(|a| a.starts_with("--mcp-config=")),
+            "spilled MCP config must not remain inline in argv"
+        );
+
+        let oversized_cfg = ClaudeConfig {
+            extra_args: vec![OsString::from("x".repeat(WINDOWS_CMDLINE_MAX_UTF16))],
+            ..ClaudeConfig::default()
+        };
+        assert!(matches!(
+            plan(&oversized_cfg, &spec()),
+            Err(HarnessError::Protocol(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_env_folding_keeps_baseline_and_rejects_case_variant_exclusions() {
+        let present = [
+            "Anthropic_Api_Key",
+            "claude_config_dir",
+            "OPENAI_API_KEY",
+            "Path",
+        ]
+        .map(OsString::from);
+        let names = minimal_names(present.into_iter(), &[]);
+        for kept in [
+            "SYSTEMROOT",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "COMSPEC",
+            "TEMP",
+            "PATHEXT",
+            "Anthropic_Api_Key",
+            "claude_config_dir",
+        ] {
+            assert!(names.iter().any(|n| n == kept), "{kept} should be allowed");
+        }
+        assert!(!names.iter().any(|n| n == "OPENAI_API_KEY"));
+
+        // Case-insensitive Unicode folding in allowlist filtering.
+        let filtered = filter_windows_allowlist(
+            vec![
+                OsString::from("PATH"),
+                OsString::from("Anthropic_Api_Key"),
+                OsString::from("custom_\u{00E4}_var"),
+            ],
+            ["anthropic_api_key", "CUSTOM_\u{00C4}_VAR"],
+        );
+        assert_eq!(filtered, vec![OsString::from("PATH")]);
+
+        // Managed MCP exclusion rejects case variants of protected and set vars.
+        for bad in [
+            "path",
+            "anthropic_api_key",
+            "userprofile",
+            "systemroot",
+            "claude_code_entrypoint",
+        ] {
+            let mut s = spec();
+            s.managed_mcp_env_names = Some(vec![bad.to_owned()]);
+            assert!(
+                matches!(
+                    plan(&ClaudeConfig::default(), &s),
+                    Err(HarnessError::Unavailable(_))
+                ),
+                "{bad} must be rejected"
+            );
+        }
     }
 }

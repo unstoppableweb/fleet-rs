@@ -2120,7 +2120,11 @@ pub fn unlink_child_verified(
     delete_handle(&h)
 }
 
-pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+/// Streams direct child `(name, file_attributes, file_id)` entries handle-relative from `dir`.
+pub(crate) fn for_each_dir_child_id(
+    dir: &File,
+    mut visit: impl FnMut(&OsStr, u32, i64) -> io::Result<std::ops::ControlFlow<()>>,
+) -> io::Result<()> {
     let scan = reopen_dir_handle_no_follow(
         dir,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2131,11 +2135,10 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
         size_of::<wfs::FILE_ID_BOTH_DIR_INFO>(),
         align_of::<wfs::FILE_ID_BOTH_DIR_INFO>().max(8),
     );
-    let (h, mut buf, mut class, mut out) = (
+    let (h, mut buf, mut class) = (
         scan.as_raw_handle().cast(),
         vec![0u64; 1024],
         wfs::FileIdBothDirectoryRestartInfo,
-        Vec::new(),
     );
     loop {
         let bytes = buf.len() * size_of::<u64>();
@@ -2145,7 +2148,7 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
         {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(i32::cast_unsigned) {
-                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(out),
+                Some(wf::ERROR_NO_MORE_FILES | wf::ERROR_FILE_NOT_FOUND) => return Ok(()),
                 Some(wf::ERROR_MORE_DATA | wf::ERROR_INSUFFICIENT_BUFFER) if buf.len() < 65_536 => {
                     buf.resize(buf.len().saturating_mul(2), 0);
                     continue;
@@ -2182,7 +2185,10 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
                 std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
             };
             if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
-                out.push((OsString::from_wide(wide), attrs, fid));
+                let name = OsString::from_wide(wide);
+                if visit(&name, attrs, fid)?.is_break() {
+                    return Ok(());
+                }
             }
             if next == 0 {
                 break;
@@ -2194,6 +2200,15 @@ pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString
             off = next_off;
         }
     }
+}
+
+pub(crate) fn enumerate_dir_children_ids(dir: &File) -> io::Result<Vec<(OsString, u32, i64)>> {
+    let mut out = Vec::new();
+    for_each_dir_child_id(dir, |name, attrs, fid| {
+        out.push((name.to_os_string(), attrs, fid));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(out)
 }
 
 /// Enumerates direct child `(name, file_attributes)` entries handle-relative from `dir`.
@@ -2901,7 +2916,7 @@ pub(crate) fn test_sd_snapshot(file: &File) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write as _;
     use std::path::PathBuf;
 
@@ -6030,6 +6045,32 @@ mod tests {
     }
 
     #[test]
+    fn for_each_dir_child_id_streams_and_stops_early() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let pdir = dir.path().join("stream");
+        let ph = create_private_dir(&pdir).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(pdir.join(name), b"ok").unwrap();
+        }
+        let mut all = Vec::new();
+        for_each_dir_child_id(&ph, |name, _, fid| {
+            assert_ne!(fid, 0);
+            all.push(name.to_os_string());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .unwrap();
+        assert_eq!(all.len(), 3);
+
+        let mut stopped = 0usize;
+        for_each_dir_child_id(&ph, |_, _, _| {
+            stopped += 1;
+            Ok(std::ops::ControlFlow::Break(()))
+        })
+        .unwrap();
+        assert_eq!(stopped, 1);
+    }
+
+    #[test]
     fn move_private_validates_before_dacl_mutation_and_keeps_original_dacl() {
         let root = tempfile::tempdir().unwrap();
         let pdir = root.path().join("p");
@@ -6138,5 +6179,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sd_snapshot(&moved_h), nc_before);
+    }
+
+    pub(crate) fn create_raw_ntfs_junction(
+        junction: &Path,
+        sub: &str,
+        print: &str,
+    ) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        std::fs::create_dir(junction)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut rb = Vec::with_capacity(8 + usize::from(dlen));
+        rb.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            rb.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            rb.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw = encode_wide_nul(junction.as_os_str()).unwrap();
+        let (mut ret, rl, z) = (0u32, u32::try_from(rb.len()).unwrap(), null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16 (`BACKUP_SEMANTICS | OPEN_REPARSE_POINT`) and
+        // `rb` holds a valid `REPARSE_DATA_BUFFER` for `FSCTL_SET_REPARSE_POINT`.
+        unsafe {
+            let r = wfs::CreateFileW(
+                jw.as_ptr(),
+                wfs::FILE_WRITE_ATTRIBUTES,
+                SHARE_ALL,
+                null_mut(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            if r == wf::INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let h = File::from_raw_handle(r.cast());
+            let ok = DeviceIoControl(
+                h.as_raw_handle().cast(),
+                0x0009_00A4,
+                rb.as_ptr().cast(),
+                rl,
+                z,
+                0,
+                &raw mut ret,
+                null_mut(),
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 }

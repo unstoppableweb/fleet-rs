@@ -13,7 +13,10 @@ use futures::StreamExt as _;
 use serde_json::json;
 
 use super::BenchEnv;
-use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, wait_status};
+use super::daemon::{
+    BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, LIVE_AT_SHUTDOWN_LABEL,
+    SHUTDOWN_TO_EXIT_PARKS_LABEL, wait_status,
+};
 use super::load;
 use super::report::{Report, Section, Slo};
 use super::sample::{self, Sampler};
@@ -112,7 +115,11 @@ pub(super) async fn run(args: IdleArgs, bx: &BenchEnv) -> Result<Report> {
             window.rss_end_kib.saturating_sub(base_rss_kib) as f64 / total.max(1) as f64,
             "KiB",
         )
-        .int("open fds", fds.unwrap_or(0), "")
+        .int(
+            sample::OPEN_RESOURCES_LABEL,
+            fds.unwrap_or(0),
+            sample::OPEN_RESOURCES_UNIT,
+        )
         .int(
             "store ops in the window",
             after.counters.store_ops - before.counters.store_ops,
@@ -141,8 +148,8 @@ pub(super) async fn run(args: IdleArgs, bx: &BenchEnv) -> Result<Report> {
     let ctl = daemon.client("bench-ctl").await?;
     let restarted = daemon.status(&ctl).await?;
     let mut sec = Section::new(format!("restart with {total} sessions in the store"));
-    sec.int("live sessions at SIGTERM", live_at_stop, "")
-        .num("SIGTERM to exit (parks the live ones)", ms(term), "ms")
+    sec.int(LIVE_AT_SHUTDOWN_LABEL, live_at_stop, "")
+        .num(SHUTDOWN_TO_EXIT_PARKS_LABEL, ms(term), "ms")
         .num("restart: spawn to first ping", ms(cold), "ms")
         .int(
             "sessions known after restart",

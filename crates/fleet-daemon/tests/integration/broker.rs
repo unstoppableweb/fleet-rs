@@ -5978,6 +5978,8 @@ async fn if_busy_reject_fails_fast_with_capacity_exceeded_and_creates_nothing() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tree_lifetime_cap_is_enforced() {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
     let rig = rig(Limits {
         max_tree_delegations: 3,
         ..limits()
@@ -6005,10 +6007,11 @@ async fn the_tree_lifetime_cap_is_enforced() {
             .unwrap()
             .contains("3 delegations")
     );
-    assert_eq!(rig.delegations(root.id).await.len(), 3);
+    let delegates = rig.delegations(root.id).await;
+    assert_eq!(delegates.len(), 3);
 
     // The cap counts the whole tree, whoever delegates.
-    let first = rig.delegations(root.id).await[0].child;
+    let first = delegates[0].child;
     let (out, _) = rig
         .host_call(first, "fleet_delegate", json!({"prompt": "deeper"}))
         .await;
@@ -6021,6 +6024,21 @@ async fn the_tree_lifetime_cap_is_enforced() {
     assert!(!failed, "{out}");
 
     // It survives a restart of the counter (reloaded from the store).
+    for delegate in delegates {
+        rig.reported(root.id, delegate.child).await;
+    }
+    wait_for("the root's last notice turn to end", || async {
+        let owner = rig
+            .kernel
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, root.id))
+            .await
+            .unwrap()
+            .unwrap();
+        (owner.phase == OwnerPhase::Idle).then_some(())
+    })
+    .await;
     rig.kernel.shutdown().await;
     let kernel = fleet_daemon::test_support::open(
         Paths::new(&rig.home),
@@ -8660,6 +8678,47 @@ async fn delegate(rig: &Rig, parent: SessionId, prompt: &str, agent: &str) -> (V
     (out, id)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_consent() {
+    use crate::plugins::{install_notes, notes_patch};
+    use fleet_daemon::plugins::SelectionChange;
+
+    let rig = rig(Limits {
+        max_live_sessions: 2,
+        ..limits()
+    })
+    .await;
+    let digest = install_notes(&rig.kernel, &rig.source.join("notes")).await;
+    let service = &rig.kernel.deps.plugins;
+    let approve = |mode| {
+        service.change_project_selection(
+            rig.project,
+            SelectionChange::Patch(notes_patch(&digest, mode)),
+        )
+    };
+    approve("declared").await.unwrap();
+    let root = rig.root(FAST).await;
+    approve("tools_only").await.unwrap();
+    let (_, busy) = delegate(&rig, root.id, &held_prompt("hold"), FAST).await;
+    rig.held_question(busy).await;
+    let (queued, child) = delegate(&rig, root.id, "wait", FAST).await;
+    assert_eq!(queued["waiting_on"], "max_live_sessions");
+    approve("panel_only").await.unwrap();
+    rig.release_turn(busy).await;
+    assert_eq!(
+        rig.reported(root.id, child).await.status,
+        DelegationStatus::Completed
+    );
+    for (session, mode) in [
+        (child, "panel_only"),
+        (busy, "tools_only"),
+        (root.id, "declared"),
+    ] {
+        let info = rig.kernel.sessions.plugins(session).await.unwrap();
+        assert_eq!(json!(info.selection)["extensions"][0]["mode"], mode);
+    }
+}
+
 /// Whether `child`'s session exists (it got a live session at some point).
 async fn has_session(rig: &Rig, child: SessionId) -> bool {
     rig.kernel.sessions.get(child).await.is_ok()
@@ -11264,9 +11323,13 @@ async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume()
         ..DaemonConfig::default()
     })
     .await;
+    let reset = fleet_core::Timestamp::now().as_millis() / 1000 + 3600;
+    let marker = "Usage-limit stop detected from assistant text";
+    let quota = format!("!limit 100 {reset}\n!fail {marker}");
     for (prompt, reason) in [
         ("!limit 100\n!fail limit", "limit"),
         ("!fail-retry 429", "429"),
+        (quota.as_str(), marker),
     ] {
         let root = rig.root("fake").await;
         rig.send(
@@ -11285,12 +11348,19 @@ async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume()
                 .map(|record| record.child)
         })
         .await;
-        wait_for("the delegate's turn failed", || async {
+        let failure = wait_for("the delegate's turn failed", || async {
             let row = rig.kernel.sessions.get(child).await.ok()?;
-            matches!(row.last_turn?.outcome, TurnOutcome::Failed { message, .. } if message == reason)
-                .then_some(())
+            match row.last_turn?.outcome {
+                TurnOutcome::Failed { message, .. } => Some(message),
+                _ => None,
+            }
         })
         .await;
+        if reason == marker {
+            crate::scheduled_sends::assert_provider_reset(&rig.kernel, child, reset).await;
+        } else {
+            assert_eq!(failure, reason);
+        }
         if reason == "limit" {
             assert_eq!(
                 rig.reported(root.id, child).await.status,

@@ -259,10 +259,11 @@ fn parse_tracking_scan(
     let mut records = Vec::new();
     for line in output
         .split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .filter(|line| !line.is_empty())
     {
         let fields: Vec<&[u8]> = line.split(|&byte| byte == 0).collect();
-        if fields.len() != width {
+        if fields.len() != width || !fleet_git::parse::is_full_oid(fields[3]) {
             return Err(malformed_tracking(line));
         }
         records.push(fields);
@@ -270,7 +271,6 @@ fn parse_tracking_scan(
 
     let refs: HashMap<&[u8], &[u8]> = records
         .iter()
-        .filter(|fields| !fields[3].is_empty())
         .map(|fields| (fields[0], fields[3]))
         .collect();
     let selected: HashMap<CompactString, Option<(CompactString, DiffBase)>> = default_branches
@@ -2215,6 +2215,12 @@ impl Inner {
 mod tracking_tests {
     use super::*;
 
+    const LOCAL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REMOTE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const TOPIC: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const TAG: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const UPSTREAM: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
     fn record(fields: &[&str]) -> Vec<u8> {
         let mut output = fields.join("\0").into_bytes();
         output.push(b'\n');
@@ -2222,15 +2228,36 @@ mod tracking_tests {
     }
 
     #[test]
+    fn tracking_accepts_only_full_object_ids_with_line_endings() {
+        use fleet_git::parse::parse_tracking;
+
+        let parse = |output: &[u8]| parse_tracking_scan(output, &[], &HashMap::new());
+        for oid in ["aB".repeat(20), "cd".repeat(32)] {
+            let line = record(&["refs/heads/main", "", "", &format!("{oid}\r")]);
+            assert_eq!(parse(&line).unwrap().branches["main"].head, oid.as_str());
+            assert_eq!(parse_tracking(&line).unwrap()["main"].head, oid.as_str());
+        }
+        for oid in [
+            "abc".to_owned(),
+            "z".repeat(40),
+            format!("{} ", "a".repeat(40)),
+        ] {
+            let line = record(&["refs/heads/main", "", "", &oid]);
+            assert!(parse(&line).is_err());
+            assert!(parse_tracking(&line).is_err());
+        }
+    }
+
+    #[test]
     fn local_base_uses_its_own_ahead_behind_field() {
         let main = CompactString::from("main");
         let refs = HashMap::from([(main.clone(), CompactString::from("refs/heads/main"))]);
-        let mut output = record(&["refs/heads/main", "", "", "base-oid", "0 0"]);
+        let mut output = record(&["refs/heads/main", "", "", LOCAL, "0 0"]);
         output.extend(record(&[
             "refs/heads/topic",
             "refs/remotes/origin/topic",
             "ahead 2, behind 1",
-            "topic-oid",
+            TOPIC,
             "3 4",
         ]));
 
@@ -2245,9 +2272,9 @@ mod tracking_tests {
     fn preferred_remote_base_does_not_use_local_atom_count() {
         let main = CompactString::from("main");
         let refs = HashMap::from([(main.clone(), CompactString::from("refs/heads/main"))]);
-        let mut output = record(&["refs/remotes/origin/main", "", "", "remote-oid", "0 0"]);
-        output.extend(record(&["refs/heads/main", "", "", "local-oid", "1 0"]));
-        output.extend(record(&["refs/heads/topic", "", "", "topic-oid", "3 4"]));
+        let mut output = record(&["refs/remotes/origin/main", "", "", REMOTE, "0 0"]);
+        output.extend(record(&["refs/heads/main", "", "", LOCAL, "1 0"]));
+        output.extend(record(&["refs/heads/topic", "", "", TOPIC, "3 4"]));
 
         let scan = parse_tracking_scan(&output, std::slice::from_ref(&main), &refs).expect("parse");
         assert_eq!(scan.bases[&main].as_ref().unwrap().reference, "origin/main");
@@ -2274,21 +2301,12 @@ mod tracking_tests {
             "refs/remotes/upstream/release",
         ]
         .map(CompactString::from);
-        let mut output = record(&["refs/remotes/origin/release", "", "", "remote-oid"]);
-        output.extend(record(&["refs/heads/release", "", "", "local-oid"]));
-        output.extend(record(&["refs/tags/v1", "", "", "tag-oid"]));
-        output.extend(record(&[
-            "refs/remotes/upstream/release",
-            "",
-            "",
-            "upstream-oid",
-        ]));
+        let mut output = record(&["refs/remotes/origin/release", "", "", REMOTE]);
+        output.extend(record(&["refs/heads/release", "", "", LOCAL]));
+        output.extend(record(&["refs/tags/v1", "", "", TAG]));
+        output.extend(record(&["refs/remotes/upstream/release", "", "", UPSTREAM]));
         let scan = parse_tracking_scan(&output, &choices, &HashMap::new()).expect("parse");
-        for (choice, oid) in
-            choices
-                .iter()
-                .zip(["remote-oid", "local-oid", "tag-oid", "upstream-oid"])
-        {
+        for (choice, oid) in choices.iter().zip([REMOTE, LOCAL, TAG, UPSTREAM]) {
             assert_eq!(
                 scan.bases[choice].as_ref().map(|base| base.oid.as_str()),
                 Some(oid),

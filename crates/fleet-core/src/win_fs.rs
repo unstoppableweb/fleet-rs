@@ -21,6 +21,7 @@ pub type StableFileId = (u64, u128);
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
+pub const FILE_READ_DATA: u32 = FILE_LIST_DIRECTORY;
 pub const FILE_TRAVERSE: u32 = 0x0020;
 pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 pub const DELETE: u32 = 0x0001_0000;
@@ -132,11 +133,37 @@ unsafe extern "system" {
         f: u32,
         t: H,
     ) -> H;
+    fn DeviceIoControl(
+        h: H,
+        code: u32,
+        ib: *const u8,
+        il: u32,
+        ob: H,
+        ol: u32,
+        br: *mut u32,
+        ov: H,
+    ) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
+    fn GetFullPathNameW(name: *const u16, cap: u32, buf: *mut u16, file_part: *mut *mut u16)
+    -> u32;
+    fn GetLogicalDrives() -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
+    fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
+    fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
+    fn LCMapStringEx(
+        locale: *const u16,
+        flags: u32,
+        src: *const u16,
+        src_len: i32,
+        dst: *mut u16,
+        dst_len: i32,
+        ver: H,
+        res: H,
+        sort: usize,
+    ) -> i32;
     fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
     fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
     fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
@@ -193,6 +220,71 @@ pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
     }
 }
 
+/// Computes a deterministic fingerprint of available local disk drives and their
+/// mounted volume identities without following reparse points or probing remote
+/// drives.
+///
+/// Returns `None` if Windows cannot enumerate logical drives.
+#[must_use]
+pub fn local_drives_stamp() -> Option<u64> {
+    // SAFETY: `GetLogicalDrives` takes no arguments and returns `0` on error.
+    let logical = unsafe { GetLogicalDrives() };
+    local_drives_stamp_with(
+        logical,
+        |drive| {
+            let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+            unsafe { GetDriveTypeW(root.as_ptr()) }
+        },
+        |drive| {
+            let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+            let mut vol = [0u16; 64];
+            let cap = u32::try_from(vol.len()).unwrap_or(0);
+            // SAFETY: `root` is NUL-terminated and `vol` holds `cap` writable UTF-16 units.
+            let ok =
+                unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), vol.as_mut_ptr(), cap) };
+            if ok == 0 {
+                return None;
+            }
+            let len = vol.iter().position(|&u| u == 0).unwrap_or(vol.len());
+            Some(vol[..len].to_vec())
+        },
+    )
+}
+
+fn local_drives_stamp_with(
+    logical_mask: u32,
+    mut drive_type_of: impl FnMut(u8) -> u32,
+    mut volume_name_of: impl FnMut(u8) -> Option<Vec<u16>>,
+) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash as _, Hasher as _};
+
+    if logical_mask == 0 {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    for idx in 0..26u8 {
+        if (logical_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let drive = b'A' + idx;
+        let drive_type = drive_type_of(drive);
+        if !is_local_drive_type(drive_type) {
+            continue;
+        }
+        drive.hash(&mut hasher);
+        drive_type.hash(&mut hasher);
+        if let Some(vol) = volume_name_of(drive) {
+            true.hash(&mut hasher);
+            vol.hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+    }
+    Some(hasher.finish())
+}
+
 /// Queries `FileFsDeviceInformation` on `file` and rejects remote or non-disk volumes.
 pub fn ensure_handle_on_local_disk(file: &File) -> io::Result<()> {
     let mut iosb: Iosb = [0; 2];
@@ -213,6 +305,64 @@ pub fn ensure_handle_on_local_disk(file: &File) -> io::Result<()> {
     } else {
         Err(err_k(ErrorKind::PermissionDenied, "non-local volume"))
     }
+}
+
+/// Returns the Windows system directory path via `GetSystemDirectoryW`.
+///
+/// # Errors
+/// Fails if `GetSystemDirectoryW` returns an error or a non-absolute path.
+pub fn system_directory() -> io::Result<PathBuf> {
+    let mut cap = 260usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap.max(1)];
+        let size = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `buf` holds `size` writable UTF-16 code units.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), size) };
+        match usize::try_from(len).unwrap_or(usize::MAX) {
+            0 => return Err(io::Error::last_os_error()),
+            n if n < buf.len() => {
+                let path = PathBuf::from(OsString::from_wide(&buf[..n]));
+                if path.as_os_str().is_empty() || !path.is_absolute() {
+                    return Err(io::Error::other("system directory is not absolute"));
+                }
+                return Ok(path);
+            }
+            n => cap = n.saturating_add(16),
+        }
+    }
+    Err(io::Error::other("system directory path grew"))
+}
+
+/// Resolves a single executable filename under the Windows system directory.
+///
+/// # Errors
+/// Fails if `name` is not a single filename component or if [`system_directory`] fails.
+pub fn system_executable(name: &str) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    if name.is_empty() || name.contains(['\0', '\\', '/', ':']) {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "invalid system executable name",
+        ));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(err_k(
+                ErrorKind::InvalidInput,
+                "invalid system executable name",
+            ));
+        }
+    }
+    let path = system_directory()?.join(name);
+    if !path.is_absolute() {
+        return Err(io::Error::other(
+            "resolved system executable is not absolute",
+        ));
+    }
+    Ok(path)
 }
 
 /// Handle-level identity backed by 128-bit `FileIdInfo` and `BY_HANDLE_FILE_INFORMATION`.
@@ -606,9 +756,8 @@ fn eq_ascii_w(a: &[u16], b: &[u8]) -> bool {
             .all(|(&x, &y)| u8::try_from(x).is_ok_and(|c| c.eq_ignore_ascii_case(&y)))
 }
 
-fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
+fn parse_walk_prefix(raw: &[u16]) -> io::Result<(Vec<u16>, usize, bool)> {
     let inv = |m| err_k(ErrorKind::InvalidInput, m);
-    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
     if raw.is_empty() || raw.contains(&0) {
         return Err(inv("empty or NUL path"));
     }
@@ -634,7 +783,7 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
         return Err(inv("device namespace refused"));
     } else if raw.len() >= 2 && is_sep(raw[0]) && is_sep(raw[1]) {
         parse_unc_walk(&raw[2..])?
-    } else if is_drv(&raw) {
+    } else if is_drv(raw) {
         (
             vec![raw[0], u16::from(b':'), u16::from(b'\\'), 0],
             &raw[3..],
@@ -642,8 +791,18 @@ fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
     } else {
         return Err(inv("path must be absolute drive or UNC"));
     };
+    let tail_start = raw.len() - tail.len();
+    Ok((root_w, tail_start, verbatim))
+}
+
+fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let (root_w, tail_start, _) = parse_walk_prefix(&raw)?;
     let mut parts = Vec::new();
-    for seg in tail.split(|&u| is_sep(u)).filter(|s| !s.is_empty()) {
+    for seg in raw[tail_start..]
+        .split(|&u| is_sep(u))
+        .filter(|s| !s.is_empty())
+    {
         let os = OsString::from_wide(seg);
         let _ = validate_component(&os)?;
         parts.push(os);
@@ -656,6 +815,30 @@ pub(crate) fn is_directory_spelling(path: &Path) -> io::Result<bool> {
     let (_, parts) = parse_walk_path(path)?;
     let trailing = path.as_os_str().encode_wide().last().is_some_and(is_sep);
     Ok(parts.is_empty() || trailing)
+}
+
+/// Parses an absolute Windows local-drive path with the same validation and
+/// separator handling used by [`open_dir_walk_no_follow`], returning the
+/// uppercase ASCII drive letter and validated path components.
+///
+/// # Errors
+/// Fails on relative, UNC, device, invalid-component, or non-local drive paths.
+pub fn parse_local_drive_path(path: &Path) -> io::Result<(u8, Vec<OsString>)> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    if root_w.len() != 4
+        || root_w[1] != u16::from(b':')
+        || root_w[2] != u16::from(b'\\')
+        || root_w[3] != 0
+    {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "path must be an absolute local drive path",
+        ));
+    }
+    let drive = u8::try_from(root_w[0])
+        .map_err(|_| err_k(ErrorKind::InvalidInput, "invalid drive letter"))?;
+    ensure_local_drive_letter(drive)?;
+    Ok((drive.to_ascii_uppercase(), parts))
 }
 
 fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
@@ -745,8 +928,15 @@ fn check_component_long_name_checked(
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "short filename alias"))
 }
 
-fn walk_dirs_pinned(rw: &[u16], ds: &[OsString], a: u32, s: u32, oa: u32) -> io::Result<Vec<File>> {
-    walk_dirs_chk(rw, ds, a, s, oa, &|| Ok(()))
+fn walk_dirs_pinned(
+    rw: &[u16],
+    ds: &[OsString],
+    a: u32,
+    s: u32,
+    oa: u32,
+    reject_short_alias: bool,
+) -> io::Result<Vec<File>> {
+    walk_dirs_chk(rw, ds, a, s, oa, reject_short_alias, &|| Ok(()))
 }
 fn walk_dirs_chk(
     root_w: &[u16],
@@ -754,6 +944,7 @@ fn walk_dirs_chk(
     leaf_acc: u32,
     leaf_share: u32,
     oa: u32,
+    reject_short_alias: bool,
     chk: Step<'_>,
 ) -> io::Result<Vec<File>> {
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -774,7 +965,9 @@ fn walk_dirs_chk(
         };
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
         let next = open_rel_checked(cur, Some(comp), (acc, share, dk, ci), chk)?;
-        check_component_long_name_checked(&next, comp, ci, chk)?;
+        if reject_short_alias {
+            check_component_long_name_checked(&next, comp, ci, chk)?;
+        }
         pinned.push(next);
     }
     Ok(pinned)
@@ -791,7 +984,7 @@ pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
 pub(crate) fn open_dir_walk_no_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_ALL, OBJ_CASE_INSENSITIVE);
-    walk_dirs_chk(&root_w, &parts, a, s, oa, chk)?
+    walk_dirs_chk(&root_w, &parts, a, s, oa, true, chk)?
         .pop()
         .ok_or_else(|| io::Error::other("no root"))
 }
@@ -801,8 +994,101 @@ pub fn open_dir_walk_pinned_no_follow(path: &Path) -> io::Result<PinnedParent> {
     let (root_w, parts) = parse_walk_path(path)?;
     let (a, s, oa) = (DIR_READ_ACCESS, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
     Ok(PinnedParent {
-        ancestors: walk_dirs_pinned(&root_w, &parts, a, s, oa)?,
+        ancestors: walk_dirs_pinned(&root_w, &parts, a, s, oa, true)?,
     })
+}
+
+/// Opens a directory for traverse and attribute checks without requiring list or DACL read access,
+/// pinning every walked ancestor and the leaf (`SHARE_NO_DELETE`).
+pub(crate) fn open_dir_walk_pinned_traverse_no_follow(
+    path: &Path,
+    reject_short_alias: bool,
+) -> io::Result<PinnedParent> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    let acc = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    Ok(PinnedParent {
+        ancestors: walk_dirs_pinned(
+            &root_w,
+            &parts,
+            acc,
+            SHARE_NO_DELETE,
+            OBJ_CASE_INSENSITIVE,
+            reject_short_alias,
+        )?,
+    })
+}
+
+/// Result of walking a Windows path relative to pinned handles without following reparse points.
+pub(crate) enum WalkProbe {
+    Entry(File),
+    ReparseEntry(File),
+    IntermediateReparse,
+    AbsentOrdinary,
+    BlockedByRegularFile(File),
+}
+
+/// Inspects a Windows path component by component without following reparse points, separating
+/// missing entries, reparse components, blocking regular files, and OS/access errors.
+pub(crate) fn inspect_walk_no_follow(path: &Path) -> io::Result<WalkProbe> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let root = match open_root_no_follow(&root_w, mid, SHARE_NO_DELETE, &|| Ok(())) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound && !matches!(e.raw_os_error(), Some(53 | 67)) => {
+            return Ok(WalkProbe::AbsentOrdinary);
+        }
+        Err(e) => return Err(e),
+    };
+    if parts.is_empty() {
+        return Ok(WalkProbe::Entry(root));
+    }
+    let mut pinned = vec![root];
+    let (last, oe) = (parts.len() - 1, ChildDisposition::OpenExisting);
+    let probe = (
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+        oe,
+        ChildKind::Any,
+    );
+    for (i, comp) in parts.iter().enumerate() {
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
+        let child = match open_child_no_follow_raw(parent, comp, probe) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && !matches!(e.raw_os_error(), Some(53 | 67)) =>
+            {
+                return Ok(WalkProbe::AbsentOrdinary);
+            }
+            Err(e) => return Err(e),
+        };
+        let id = file_identity(&child)?;
+        if id.is_reparse_point() {
+            return Ok(if i == last {
+                WalkProbe::ReparseEntry(child)
+            } else {
+                WalkProbe::IntermediateReparse
+            });
+        }
+        if i == last {
+            return Ok(WalkProbe::Entry(child));
+        }
+        let sid = id.stable_id()?;
+        if !id.is_dir() {
+            return if child.metadata()?.is_file() {
+                Ok(WalkProbe::BlockedByRegularFile(child))
+            } else {
+                Err(err_k(ErrorKind::PermissionDenied, "non-dir intermediate"))
+            };
+        }
+        let dir =
+            open_child_no_follow(parent, comp, mid, SHARE_NO_DELETE, oe, ChildKind::Directory)?;
+        if file_identity(&dir)?.stable_id()? != sid {
+            return Err(err_k(ErrorKind::PermissionDenied, "directory changed"));
+        }
+        pinned.push(dir);
+    }
+    Err(io::Error::other("empty walk"))
 }
 
 /// Opens a file or directory by walking every component without following reparse points,
@@ -820,23 +1106,115 @@ pub(crate) fn open_entry_walk_pinned_no_follow(
         let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
         return Ok((None, root));
     };
-    let ancestors = walk_dirs_pinned(&root_w, &parts, mid, SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE)?;
+    let ancestors = walk_dirs_pinned(
+        &root_w,
+        &parts,
+        mid,
+        SHARE_NO_DELETE,
+        OBJ_CASE_INSENSITIVE,
+        false,
+    )?;
     let parent = PinnedParent { ancestors };
     let entry = if allow_leaf_reparse {
         open_child_metadata_allow_reparse(parent.dir(), &leaf)?
     } else {
-        let f = open_child_no_follow(
+        open_child_no_follow(
             parent.dir(),
             &leaf,
             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             SHARE_ALL,
             ChildDisposition::OpenExisting,
             ChildKind::Any,
-        )?;
-        check_component_long_name(&f, &leaf, true)?;
-        f
+        )?
     };
     Ok((Some(parent), entry))
+}
+
+const MAX_SOURCE_WALK_COMPONENTS: usize = 256;
+
+/// Opens a source path without following reparse points, resolving NTFS 8.3 short aliases and
+/// non-verbatim `.`/`..` segments across verified ordinary directories and retaining unique
+/// handles to intermediate directories popped by `..`.
+pub(crate) fn open_source_walk_pinned_no_follow(
+    path: &Path,
+) -> io::Result<(Option<PinnedParent>, File, Vec<File>)> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let (root_w, tail_start, verbatim) = parse_walk_prefix(&raw)?;
+    let dot = [u16::from(b'.')];
+    let dotdot = [u16::from(b'.'), u16::from(b'.')];
+    let mut segs = Vec::new();
+    let mut non_empty = 0usize;
+    for seg in raw[tail_start..]
+        .split(|&u| is_sep(u))
+        .filter(|s| !s.is_empty())
+    {
+        non_empty += 1;
+        if non_empty > MAX_SOURCE_WALK_COMPONENTS {
+            return Err(err_k(ErrorKind::InvalidInput, "too many path components"));
+        }
+        if verbatim || seg != dot {
+            segs.push(seg);
+        }
+    }
+    if verbatim {
+        let (parent, entry) = open_entry_walk_pinned_no_follow(path, false)?;
+        return Ok((parent, entry, Vec::new()));
+    }
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    if segs.is_empty() {
+        let root = open_root_no_follow(&root_w, mid, SHARE_ALL, &|| Ok(()))?;
+        return Ok((None, root, Vec::new()));
+    }
+    let mut pinned = vec![open_root_no_follow(&root_w, mid, SHARE_NO_DELETE, &|| {
+        Ok(())
+    })?];
+    let mut popped_dirs = Vec::new();
+    let mut popped_ids = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        let is_last = i + 1 == segs.len();
+        if *seg == dotdot {
+            if pinned.len() > 1
+                && let Some(popped) = pinned.pop()
+            {
+                let id = file_identity(&popped)?;
+                if id.is_reparse_point() {
+                    return Err(err_k(ErrorKind::PermissionDenied, "reparse point"));
+                }
+                let sid = id.stable_id()?;
+                if !popped_ids.contains(&sid) {
+                    popped_ids.push(sid);
+                    popped_dirs.push(popped);
+                }
+            }
+            continue;
+        }
+        let comp = OsString::from_wide(seg);
+        let _ = validate_component(&comp)?;
+        let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
+        if is_last {
+            let entry = open_child_no_follow(
+                cur,
+                &comp,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                ChildDisposition::OpenExisting,
+                ChildKind::Any,
+            )?;
+            return Ok((Some(PinnedParent { ancestors: pinned }), entry, popped_dirs));
+        }
+        let next = open_child_no_follow(
+            cur,
+            &comp,
+            mid,
+            SHARE_NO_DELETE,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        )?;
+        pinned.push(next);
+    }
+    let dir = pinned.pop().ok_or_else(|| io::Error::other("no root"))?;
+    let parent = (!pinned.is_empty()).then_some(PinnedParent { ancestors: pinned });
+    Ok((parent, dir, popped_dirs))
 }
 
 /// Walks every parent component without following reparse points, returning `(parent, leaf)`.
@@ -847,6 +1225,18 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, 
     open_parent_chk(path, &|| Ok(()))
 }
 pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_inner(path, true, chk)
+}
+pub(crate) fn open_parent_and_leaf_traverse_no_follow(
+    path: &Path,
+) -> io::Result<(PinnedParent, OsString)> {
+    open_parent_inner(path, false, &|| Ok(()))
+}
+fn open_parent_inner(
+    path: &Path,
+    reject_short_alias: bool,
+    chk: Step<'_>,
+) -> io::Result<(PinnedParent, OsString)> {
     if path.as_os_str().encode_wide().last().is_some_and(is_sep) {
         return Err(err_k(
             ErrorKind::InvalidInput,
@@ -859,7 +1249,7 @@ pub(crate) fn open_parent_chk(path: &Path, chk: Step<'_>) -> io::Result<(PinnedP
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
     let trav = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let (s, oa) = (SHARE_NO_DELETE, OBJ_CASE_INSENSITIVE);
-    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, chk)?;
+    let ancestors = walk_dirs_chk(&root_w, &parts, trav, s, oa, reject_short_alias, chk)?;
     Ok((PinnedParent { ancestors }, leaf))
 }
 
@@ -924,7 +1314,14 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
     path: &Path,
     on_retry: impl FnMut(usize),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, true, on_retry)
+    walk_existing_prefix_pinned_inner(path, true, true, on_retry, || {})
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], allowing 8.3 short aliases in existing ancestors.
+pub(crate) fn walk_existing_prefix_pinned_no_follow_short(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, true, false, |_| {}, || {})
 }
 
 /// Like [`walk_existing_prefix_pinned_no_follow`], with one attempt per component.
@@ -935,13 +1332,28 @@ pub fn walk_existing_prefix_pinned_no_follow_with(
 pub fn walk_existing_prefix_pinned_no_follow_no_retry(
     path: &Path,
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
-    walk_existing_prefix_pinned_inner(path, false, |_| {})
+    walk_existing_prefix_pinned_inner(path, false, true, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, || {})
+}
+
+pub(crate) fn walk_existing_prefix_pinned_no_follow_no_retry_allow_short_counted(
+    path: &Path,
+    on_open_attempt: impl FnMut(),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_inner(path, false, false, |_| {}, on_open_attempt)
 }
 
 fn walk_existing_prefix_pinned_inner(
     path: &Path,
     retry: bool,
+    reject_short_alias: bool,
     mut on_retry: impl FnMut(usize),
+    mut on_open_attempt: impl FnMut(),
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
     if parts.is_empty() {
@@ -949,6 +1361,7 @@ fn walk_existing_prefix_pinned_inner(
     }
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let sh = SHARE_NO_DELETE;
+    on_open_attempt();
     let mut pinned = vec![open_root_no_follow(&root_w, mid, sh, &|| Ok(()))?];
     let (parent_count, oe, dk) = (
         parts.len() - 1,
@@ -958,19 +1371,27 @@ fn walk_existing_prefix_pinned_inner(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        let open = || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) };
+        let mut open = || {
+            on_open_attempt();
+            // SAFETY: Null SD pointer is always valid for `open_child_raw`.
+            unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) }
+        };
         let res = if retry {
-            retry_sharing_with(open, &mut on_retry)
+            retry_sharing_with(&mut open, &mut on_retry)
         } else {
             open()
         };
         match res {
             Ok(next) => {
-                check_component_long_name(&next, &parts[i], true)?;
+                if reject_short_alias {
+                    check_component_long_name(&next, &parts[i], true)?;
+                }
                 pinned.push(next);
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && !matches!(e.raw_os_error(), Some(53 | 67)) =>
+            {
                 let tail = parts.split_off(i);
                 return Ok((pinned, tail));
             }
@@ -1040,10 +1461,47 @@ fn handle_final_path_cap(file: &File, mut cap: usize, chk: Step<'_>) -> io::Resu
 
 type SameAuthorityParts = (Vec<u16>, Vec<OsString>, Vec<OsString>);
 
+fn is_local_drive_root(root_w: &[u16]) -> bool {
+    root_w.len() == 4 && is_drive_prefix(root_w) && root_w[2] == u16::from(b'\\') && root_w[3] == 0
+}
+
 fn parse_same_authority(tp: &Path, rp: &Path) -> io::Result<Option<SameAuthorityParts>> {
     let (t_root, t_parts) = parse_walk_path(tp)?;
     let (r_root, r_parts) = parse_walk_path(rp)?;
     Ok(eq_wide_ci(&t_root, &r_root).then_some((t_root, t_parts, r_parts)))
+}
+
+/// Reports whether a Windows path uses a drive-letter authority (`X:\` or `\\?\X:\`).
+pub(crate) fn is_local_drive_path(path: &Path) -> bool {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    matches!(parse_walk_prefix(&raw), Ok((root_w, _, _)) if is_local_drive_root(&root_w))
+}
+
+/// Reports whether two Windows paths share the same drive letter or UNC server/share authority.
+pub(crate) fn same_authority(a: &Path, b: &Path) -> bool {
+    let raw_a: Vec<u16> = a.as_os_str().encode_wide().collect();
+    let raw_b: Vec<u16> = b.as_os_str().encode_wide().collect();
+    matches!(
+        (parse_walk_prefix(&raw_a), parse_walk_prefix(&raw_b)),
+        (Ok((ra, _, _)), Ok((rb, _, _))) if eq_wide_ci(&ra, &rb)
+    )
+}
+
+fn distinct_authority_volumes(
+    tid_vol: u64,
+    rid_vol: u64,
+    t_root: &[u16],
+    r_root: &[u16],
+    both_local_disk: impl FnOnce() -> bool,
+) -> io::Result<bool> {
+    if tid_vol != rid_vol
+        && is_local_drive_root(t_root)
+        && is_local_drive_root(r_root)
+        && both_local_disk()
+    {
+        return Ok(true);
+    }
+    Err(err_k(ErrorKind::PermissionDenied, "cross-authority alias"))
 }
 
 /// Pinned containment proof keeping the boundary-to-leaf handle chain open with `SHARE_NO_DELETE`.
@@ -1053,11 +1511,21 @@ pub struct ContainedGuard {
     _reached: File,
 }
 
+/// Reports `Ok(true)` only when `target` is proven distinct from non-directory handle `root`,
+/// failing closed on cross-authority aliases that cannot be proven to be separate local disks.
+pub(crate) fn is_proven_distinct_file_handle(target: &File, root: &File) -> io::Result<bool> {
+    is_proven_outside_handle(target, root, false)
+}
+
 /// Reports `Ok(true)` only when `target` is proven outside directory `root` without following
-/// reparse points; access, sharing, reparse, or path-change failures return `Err` (inconclusive).
+/// reparse points; access, sharing, reparse, cross-authority, or path-change failures return `Err`.
 pub(crate) fn is_proven_outside_dir_handle(target: &File, root: &File) -> io::Result<bool> {
+    is_proven_outside_handle(target, root, true)
+}
+
+fn is_proven_outside_handle(target: &File, root: &File, require_dir: bool) -> io::Result<bool> {
     let (tinfo, rinfo) = (file_identity(target)?, file_identity(root)?);
-    if tinfo.is_reparse_point() || rinfo.is_reparse_point() || !rinfo.is_dir() {
+    if tinfo.is_reparse_point() || rinfo.is_reparse_point() || (require_dir && !rinfo.is_dir()) {
         return Err(err_k(
             ErrorKind::PermissionDenied,
             "invalid containment handle",
@@ -1067,27 +1535,44 @@ pub(crate) fn is_proven_outside_dir_handle(target: &File, root: &File) -> io::Re
     if tid == rid {
         return Ok(false);
     }
-    if tid.0 != rid.0 {
+    let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
+    let ((t_root, t_parts), (r_root, r_parts)) = (parse_walk_path(&tp)?, parse_walk_path(&rp)?);
+    if !eq_wide_ci(&t_root, &r_root) {
+        return distinct_authority_volumes(tid.0, rid.0, &t_root, &r_root, || {
+            ensure_handle_on_local_disk(target).is_ok() && ensure_handle_on_local_disk(root).is_ok()
+        });
+    }
+    if !require_dir || tid.0 != rid.0 {
         return Ok(true);
     }
-    let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
-    let Some((t_root, t_parts, r_parts)) = parse_same_authority(&tp, &rp)? else {
-        return Ok(true);
-    };
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let stable = || -> io::Result<bool> {
         Ok(handle_final_path(target)? == tp && handle_final_path(root)? == rp)
     };
     if t_parts.len() <= r_parts.len() {
         let parent_len = t_parts.len().saturating_sub(1);
-        let _pinned = walk_dirs_pinned(&t_root, &t_parts[..parent_len], mid, SHARE_NO_DELETE, 0)?;
+        let _pinned = walk_dirs_pinned(
+            &t_root,
+            &t_parts[..parent_len],
+            mid,
+            SHARE_NO_DELETE,
+            0,
+            true,
+        )?;
         let _root_pin = reopen_dir_handle_no_follow(root, mid, SHARE_NO_DELETE)?;
         if !stable()? {
             return Err(io::Error::other("containment path changed"));
         }
         return Ok(true);
     }
-    let prefix = walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0)?;
+    let prefix = walk_dirs_pinned(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        0,
+        true,
+    )?;
     let boundary = prefix
         .last()
         .ok_or_else(|| io::Error::other("no boundary"))?;
@@ -1164,12 +1649,18 @@ pub fn pin_within_dir_handle(target: &File, root: &File) -> io::Result<Option<Co
     if t_parts.len() <= r_parts.len() {
         return Ok(None);
     }
-    let mut prefix =
-        match walk_dirs_pinned(&t_root, &t_parts[..r_parts.len()], mid, SHARE_NO_DELETE, 0) {
-            Ok(p) => p,
-            Err(e) if is_containment_miss(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        };
+    let mut prefix = match walk_dirs_pinned(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        0,
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) if is_containment_miss(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let boundary = prefix
         .pop()
         .ok_or_else(|| io::Error::other("no boundary"))?;
@@ -1214,16 +1705,10 @@ pub fn pin_within_dir_handle(target: &File, root: &File) -> io::Result<Option<Co
     guard(held, reached)
 }
 
-/// Reads `buf.len()` bytes at `offset` via `ReOpenFile` with 128-bit `StableFileId` check,
-/// leaving `file`'s cursor unchanged.
-///
-/// # Errors
-/// Returns `PermissionDenied` on identity mismatch, `UnexpectedEof` on short read, or OS error.
-pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+/// Reopens `file` as an independent read-only handle (`FILE_GENERIC_READ`, `SHARE_ALL`) and
+/// checks its 128-bit `StableFileId` matches the source handle.
+pub(crate) fn reopen_read_handle(file: &File) -> io::Result<File> {
     let expected = file_identity(file)?.stable_id()?;
-    if buf.is_empty() {
-        return Ok(());
-    }
     // SAFETY: `file` owns a valid handle; `ReOpenFile` returns an independent handle or invalid.
     let reopened = unsafe {
         let raw = ReOpenFile(file.as_raw_handle(), FILE_GENERIC_READ, SHARE_ALL, 0);
@@ -1235,6 +1720,20 @@ pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Re
     if file_identity(&reopened)?.stable_id()? != expected {
         return Err(err_k(ErrorKind::PermissionDenied, "reopened id mismatch"));
     }
+    Ok(reopened)
+}
+
+/// Reads `buf.len()` bytes at `offset` via `ReOpenFile` with 128-bit `StableFileId` check,
+/// leaving `file`'s cursor unchanged.
+///
+/// # Errors
+/// Returns `PermissionDenied` on identity mismatch, `UnexpectedEof` on short read, or OS error.
+pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    let _ = file_identity(file)?.stable_id()?;
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let reopened = reopen_read_handle(file)?;
     while !buf.is_empty() {
         let n = reopened.seek_read(buf, offset)?;
         if n == 0 {
@@ -1333,18 +1832,48 @@ pub fn strip_verbatim(path: &str) -> String {
     }
 }
 
-fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.is_empty() {
-        return true;
-    }
-    let Ok(n) = i32::try_from(a.len()) else {
-        return false;
+fn compare_wide_ordinal_ci(a: &[u16], b: &[u16]) -> i32 {
+    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return 0;
     };
-    // SAFETY: `a` and `b` both hold `n` valid UTF-16 code units; `CSTR_EQUAL` is `2`.
-    unsafe { CompareStringOrdinal(a.as_ptr(), n, b.as_ptr(), n, 1) == 2 }
+    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
+    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
+    unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) }
+}
+
+fn cmp_wide_ci_with(
+    a: &[u16],
+    b: &[u16],
+    max_len: usize,
+    compare: impl FnOnce(&[u16], &[u16]) -> i32,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    if a.len() > max_len || b.len() > max_len {
+        return a.cmp(b);
+    }
+    match compare(a, b) {
+        1 => Ordering::Less,
+        2 => Ordering::Equal,
+        3 => Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+
+fn eq_wide_ci_with(
+    a: &[u16],
+    b: &[u16],
+    max_len: usize,
+    compare: impl FnOnce(&[u16], &[u16]) -> i32,
+) -> bool {
+    a.len() == b.len() && cmp_wide_ci_with(a, b, max_len, compare).is_eq()
+}
+
+fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+    let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+    eq_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
 fn eq_wide_ci_checked(a: &[u16], b: &[u16], chk: Step<'_>) -> io::Result<bool> {
     if a.len() == b.len() && !a.is_empty() && i32::try_from(a.len()).is_ok() {
@@ -1654,21 +2183,513 @@ pub fn path_cmp_ci(a: &Path, b: &Path) -> std::cmp::Ordering {
 }
 
 fn cmp_wide_ci(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if a.is_empty() || b.is_empty() {
-        return a.len().cmp(&b.len());
+    let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+    cmp_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
+}
+
+/// Returns whether a Win32 `GetDriveTypeW` value is `DRIVE_FIXED` or `DRIVE_RAMDISK`.
+#[must_use]
+pub const fn is_fixed_local_drive_type(drive_type: u32) -> bool {
+    matches!(drive_type, DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+/// Checks `drive` via `GetDriveTypeW` and rejects removable, remote, unmounted, or non-disk drives.
+///
+/// # Errors
+/// Returns `InvalidInput` for a non-ASCII drive letter or `PermissionDenied` when `GetDriveTypeW`
+/// does not report `DRIVE_FIXED` or `DRIVE_RAMDISK`.
+pub fn ensure_fixed_local_drive_letter(drive: u8) -> io::Result<()> {
+    if !drive.is_ascii_alphabetic() {
+        return Err(err_k(ErrorKind::InvalidInput, "invalid drive letter"));
     }
-    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
-        return a.cmp(b);
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if is_fixed_local_drive_type(kind) {
+        Ok(())
+    } else {
+        Err(err_k(
+            ErrorKind::PermissionDenied,
+            "non-removable local drive required",
+        ))
+    }
+}
+
+/// Result of inspecting a Windows reparse point handle without traversing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReparseTarget {
+    /// Entry is not a redirecting reparse point.
+    None,
+    /// Relative symlink target resolved against the parent directory.
+    Relative(PathBuf),
+    /// Absolute local-drive target parsed from a symlink or mount-point substitute name.
+    Absolute(PathBuf),
+    /// Non-local, volume-GUID, device, or unrecognized name-surrogate reparse target.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WalkStep {
+    Root,
+    Parent,
+    Name(OsString),
+}
+
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
+const MAX_REPARSE_BUFFER_LEN: usize = 16 * 1024;
+const MAX_REPARSE_HOPS: usize = 32;
+
+fn is_ascii_drive_root_prefix(units: &[u16]) -> bool {
+    units.len() >= 3
+        && u8::try_from(units[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && units[1] == u16::from(b':')
+        && is_sep(units[2])
+}
+
+fn parse_nt_substitute_name(units: &[u16]) -> ReparseTarget {
+    if units.is_empty() || units.contains(&0) {
+        return ReparseTarget::Unsupported;
+    }
+    let stripped = if (units.len() >= 4 && eq_ascii_w(&units[..4], br"\??\"))
+        || (units.len() >= 4 && eq_ascii_w(&units[..4], br"\\?\"))
+    {
+        &units[4..]
+    } else {
+        units
     };
-    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
-    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
-    match unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) } {
-        1 => Ordering::Less,
-        2 => Ordering::Equal,
-        3 => Ordering::Greater,
-        _ => a.cmp(b),
+    if is_ascii_drive_root_prefix(stripped) {
+        ReparseTarget::Absolute(PathBuf::from(OsString::from_wide(stripped)))
+    } else if stripped.len() == 2
+        && u8::try_from(stripped[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && stripped[1] == u16::from(b':')
+    {
+        let root = [stripped[0], u16::from(b':'), u16::from(b'\\')];
+        ReparseTarget::Absolute(PathBuf::from(OsString::from_wide(&root)))
+    } else {
+        ReparseTarget::Unsupported
     }
+}
+
+fn extract_reparse_wide(
+    data: &[u8],
+    base: usize,
+    offset: u16,
+    length: u16,
+) -> io::Result<Vec<u16>> {
+    let bad = || err_k(ErrorKind::InvalidData, "malformed reparse buffer");
+    if !usize::from(length).is_multiple_of(2) {
+        return Err(bad());
+    }
+    let start = base.checked_add(usize::from(offset)).ok_or_else(bad)?;
+    let end = start.checked_add(usize::from(length)).ok_or_else(bad)?;
+    let slice = data.get(start..end).ok_or_else(bad)?;
+    Ok(slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
+        .collect())
+}
+
+/// Parses a raw Win32 `REPARSE_DATA_BUFFER` into a [`ReparseTarget`].
+///
+/// # Errors
+/// Returns `InvalidData` when the buffer header or embedded target offsets are truncated or invalid.
+pub fn parse_reparse_data_buffer(buf: &[u8]) -> io::Result<ReparseTarget> {
+    let bad = || err_k(ErrorKind::InvalidData, "malformed reparse buffer");
+    if buf.len() < 8 {
+        return Err(bad());
+    }
+    let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let data_len = usize::from(u16::from_le_bytes([buf[4], buf[5]]));
+    let end = 8usize.checked_add(data_len).ok_or_else(bad)?;
+    let data = buf.get(..end).ok_or_else(bad)?;
+    if tag == IO_REPARSE_TAG_SYMLINK {
+        if data.len() < 20 {
+            return Err(bad());
+        }
+        let sub_off = u16::from_le_bytes([data[8], data[9]]);
+        let sub_len = u16::from_le_bytes([data[10], data[11]]);
+        let flags = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+        let units = extract_reparse_wide(data, 20, sub_off, sub_len)?;
+        if (flags & SYMLINK_FLAG_RELATIVE) != 0 {
+            if units.is_empty() || units.contains(&0) {
+                return Ok(ReparseTarget::Unsupported);
+            }
+            return Ok(ReparseTarget::Relative(PathBuf::from(OsString::from_wide(
+                &units,
+            ))));
+        }
+        Ok(parse_nt_substitute_name(&units))
+    } else if tag == IO_REPARSE_TAG_MOUNT_POINT {
+        if data.len() < 16 {
+            return Err(bad());
+        }
+        let sub_off = u16::from_le_bytes([data[8], data[9]]);
+        let sub_len = u16::from_le_bytes([data[10], data[11]]);
+        let units = extract_reparse_wide(data, 16, sub_off, sub_len)?;
+        Ok(parse_nt_substitute_name(&units))
+    } else if (tag & REPARSE_TAG_NAME_SURROGATE) != 0 {
+        Ok(ReparseTarget::Unsupported)
+    } else {
+        Ok(ReparseTarget::None)
+    }
+}
+
+fn read_reparse_target(file: &File) -> io::Result<ReparseTarget> {
+    if !file_identity(file)?.is_reparse_point() {
+        return Ok(ReparseTarget::None);
+    }
+    let mut buf = vec![0u8; MAX_REPARSE_BUFFER_LEN];
+    let mut returned = 0u32;
+    let buf_len = u32::try_from(buf.len()).unwrap_or(0);
+    // SAFETY: `file` owns a valid handle and `buf` holds `buf_len` writable bytes for `FSCTL_GET_REPARSE_POINT`.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf_len,
+            &raw mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let used = usize::try_from(returned).unwrap_or(0).min(buf.len());
+    parse_reparse_data_buffer(&buf[..used])
+}
+
+fn split_verbatim_drive_steps(raw: &[u16]) -> io::Result<(u8, Vec<WalkStep>)> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty or NUL path"));
+    }
+    if raw.contains(&u16::from(b'/')) {
+        return Err(inv("forward slash in verbatim path"));
+    }
+    if !is_ascii_drive_root_prefix(raw) || raw[2] != u16::from(b'\\') {
+        return Err(inv("path must be on a local drive"));
+    }
+    let drive = u8::try_from(raw[0]).map_err(|_| inv("invalid drive letter"))?;
+    let mut steps = Vec::new();
+    for seg in raw[3..]
+        .split(|&u| u == u16::from(b'\\'))
+        .filter(|s| !s.is_empty())
+    {
+        if seg == [u16::from(b'.')]
+            || seg == [u16::from(b'.'), u16::from(b'.')]
+            || seg.contains(&u16::from(b':'))
+        {
+            return Err(inv("invalid verbatim path component"));
+        }
+        steps.push(WalkStep::Name(OsString::from_wide(seg)));
+    }
+    Ok((drive, steps))
+}
+
+const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+
+/// Folds UTF-16 code units with Windows ordinal 1:1 uppercase mapping.
+///
+/// ASCII letters fold directly, non-surrogate BMP code units fold through
+/// `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE)`, and UTF-16 surrogates remain
+/// unchanged so lone surrogates stay lossless.
+#[must_use]
+pub fn fold_utf16_ordinal(units: &[u16]) -> Vec<u16> {
+    const INVARIANT: [u16; 1] = [0];
+    let mut folded = Vec::with_capacity(units.len());
+    for &u in units {
+        if u < 0x80 {
+            folded.push(if (0x61..=0x7A).contains(&u) {
+                u - 32
+            } else {
+                u
+            });
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            folded.push(u);
+        } else {
+            let mut out = 0u16;
+            // SAFETY: `INVARIANT` is NUL-terminated; `&raw const u` and `&raw mut out` each point
+            // to one valid `u16` code unit for `LCMapStringEx`.
+            let n = unsafe {
+                LCMapStringEx(
+                    INVARIANT.as_ptr(),
+                    LCMAP_UPPERCASE,
+                    &raw const u,
+                    1,
+                    &raw mut out,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    0,
+                )
+            };
+            folded.push(if n == 1 { out } else { u });
+        }
+    }
+    folded
+}
+
+fn full_win32_path_wide(raw: &[u16]) -> io::Result<Vec<u16>> {
+    let mut input = Vec::with_capacity(raw.len() + 1);
+    input.extend_from_slice(raw);
+    input.push(0);
+    let mut buf = vec![0u16; input.len().max(260)];
+    loop {
+        let cap = u32::try_from(buf.len())
+            .map_err(|_| err_k(ErrorKind::InvalidInput, "path too long"))?;
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buf` holds `cap` writable `u16` units.
+        let n = unsafe { GetFullPathNameW(input.as_ptr(), cap, buf.as_mut_ptr(), null_mut()) };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = usize::try_from(n).unwrap_or(0);
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn split_local_drive_steps(path: &Path) -> io::Result<(u8, Vec<WalkStep>, bool)> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty or NUL path"));
+    }
+    if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        let want_dir = raw.last() == Some(&u16::from(b'\\'));
+        let (drive, steps) = split_verbatim_drive_steps(&raw[4..])?;
+        return Ok((drive, steps, want_dir));
+    }
+    if !is_ascii_drive_root_prefix(&raw) {
+        return Err(inv("path must be on a local drive"));
+    }
+    let normalized = full_win32_path_wide(&raw)?;
+    let want_dir = normalized.last() == Some(&u16::from(b'\\'));
+    let (drive, steps) = split_verbatim_drive_steps(&normalized)?;
+    Ok((drive, steps, want_dir))
+}
+
+fn parse_relative_reparse_steps(target: &Path) -> io::Result<Vec<WalkStep>> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let raw: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty relative reparse target"));
+    }
+    if raw.contains(&u16::from(b'/')) {
+        return Err(inv("forward slash in relative reparse target"));
+    }
+    if (raw.len() >= 2 && raw[0] == u16::from(b'\\') && raw[1] == u16::from(b'\\'))
+        || (raw.len() >= 2
+            && u8::try_from(raw[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+            && raw[1] == u16::from(b':'))
+    {
+        return Err(inv("unexpected prefix in relative reparse target"));
+    }
+    let mut steps = Vec::new();
+    let tail = if raw[0] == u16::from(b'\\') {
+        steps.push(WalkStep::Root);
+        &raw[1..]
+    } else {
+        &raw[..]
+    };
+    for seg in tail
+        .split(|&u| u == u16::from(b'\\'))
+        .filter(|s| !s.is_empty())
+    {
+        if seg == [u16::from(b'.')] {
+            continue;
+        }
+        if seg == [u16::from(b'.'), u16::from(b'.')] {
+            steps.push(WalkStep::Parent);
+            continue;
+        }
+        if seg.contains(&u16::from(b':')) {
+            return Err(inv("invalid relative reparse component"));
+        }
+        steps.push(WalkStep::Name(OsString::from_wide(seg)));
+    }
+    Ok(steps)
+}
+
+fn open_child_reparse_inspect(dir: &File, name: &OsStr) -> io::Result<File> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let mut w: Vec<u16> = name.encode_wide().collect();
+    if w.is_empty()
+        || w.len() * 2 > usize::from(u16::MAX) - 2
+        || w == [u16::from(b'.')]
+        || w == [u16::from(b'.'), u16::from(b'.')]
+        || w.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C))
+    {
+        return Err(inv("invalid path component"));
+    }
+    let n = u16::try_from(w.len() * 2).map_err(|_| inv("name long"))?;
+    let mut us = UnicodeString {
+        length: n,
+        maximum_length: n,
+        buffer: w.as_mut_ptr(),
+    };
+    let mut oa = ObjectAttributes {
+        length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
+        root_directory: dir.as_raw_handle(),
+        object_name: &raw mut us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
+    let acc = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let opt = 0x0020_0000 | 0x20; // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+    // SAFETY: `dir`, `oa`, and `us` remain valid across the `NtCreateFile` call.
+    let st = unsafe {
+        NtCreateFile(
+            &raw mut h,
+            acc,
+            &raw mut oa,
+            &raw mut iosb,
+            null_mut(),
+            0x80,
+            SHARE_ALL,
+            ChildDisposition::OpenExisting as u32,
+            opt,
+            n0,
+            0,
+        )
+    };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if h.is_null() || h == INVALID_H {
+        return Err(io::Error::other("NtCreateFile returned invalid handle"));
+    }
+    // SAFETY: `NtCreateFile` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(h) })
+}
+
+/// Walks `path` component by component without following reparse points, verifying that every
+/// encountered symlink or mount point stays on drives accepted by `is_local_drive`, and returns
+/// the opened handle to the final entry.
+///
+/// # Errors
+/// Returns `InvalidInput` when any component or reparse target leaves accepted local drives or
+/// exceeds the hop bound, `NotFound` or `NotADirectory` when traversal cannot continue, or the
+/// underlying OS error.
+pub fn resolve_local_reparse_handle_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> io::Result<File> {
+    use std::collections::VecDeque;
+
+    let (drive, initial_steps, want_dir) = split_local_drive_steps(path)?;
+    if !is_local_drive(drive) {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    }
+    let root_w = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    let mut stack = vec![open_root_no_follow(
+        &root_w,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+        NOOP,
+    )?];
+    let mut pending: VecDeque<WalkStep> = initial_steps.into();
+    let mut hops = 0usize;
+    while let Some(step) = pending.pop_front() {
+        match step {
+            WalkStep::Root => stack.truncate(1),
+            WalkStep::Parent => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            WalkStep::Name(name) => {
+                let cur = stack.last().ok_or_else(|| io::Error::other("no root"))?;
+                let child = open_child_reparse_inspect(cur, &name)?;
+                match read_reparse_target(&child)? {
+                    ReparseTarget::None => {
+                        if pending.is_empty() {
+                            if want_dir && !file_identity(&child)?.is_dir() {
+                                return Err(io::Error::from(ErrorKind::NotADirectory));
+                            }
+                            return Ok(child);
+                        }
+                        if !file_identity(&child)?.is_dir() {
+                            return Err(io::Error::from(ErrorKind::NotADirectory));
+                        }
+                        stack.push(child);
+                    }
+                    ReparseTarget::Unsupported => {
+                        return Err(err_k(
+                            ErrorKind::InvalidInput,
+                            "reparse target must be on a local drive",
+                        ));
+                    }
+                    ReparseTarget::Relative(rel) => {
+                        hops += 1;
+                        if hops > MAX_REPARSE_HOPS {
+                            return Err(err_k(ErrorKind::InvalidInput, "too many reparse hops"));
+                        }
+                        for next in parse_relative_reparse_steps(&rel)?.into_iter().rev() {
+                            pending.push_front(next);
+                        }
+                    }
+                    ReparseTarget::Absolute(abs) => {
+                        hops += 1;
+                        if hops > MAX_REPARSE_HOPS {
+                            return Err(err_k(ErrorKind::InvalidInput, "too many reparse hops"));
+                        }
+                        let raw_abs: Vec<u16> = abs.as_os_str().encode_wide().collect();
+                        let (next_drive, next_steps) = split_verbatim_drive_steps(&raw_abs)?;
+                        if !is_local_drive(next_drive) {
+                            return Err(err_k(
+                                ErrorKind::InvalidInput,
+                                "reparse target must be on a local drive",
+                            ));
+                        }
+                        let next_root =
+                            [u16::from(next_drive), u16::from(b':'), u16::from(b'\\'), 0];
+                        stack.clear();
+                        stack.push(open_root_no_follow(
+                            &next_root,
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            SHARE_ALL,
+                            NOOP,
+                        )?);
+                        for next in next_steps.into_iter().rev() {
+                            pending.push_front(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stack.pop().ok_or_else(|| io::Error::other("no root"))
+}
+
+/// Walks `path` component by component without following reparse points and verifies that every
+/// encountered symlink or mount point stays on drives accepted by `is_local_drive`.
+///
+/// # Errors
+/// Returns `InvalidInput` when any component or reparse target leaves accepted local drives or
+/// exceeds the hop bound, `NotFound` or `NotADirectory` when traversal cannot continue, or the
+/// underlying OS error.
+pub fn verify_local_reparse_chain_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> io::Result<()> {
+    resolve_local_reparse_handle_with(path, is_local_drive).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1681,16 +2702,6 @@ pub(crate) mod tests {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn DeviceIoControl(
-            h: H,
-            code: u32,
-            ib: *const u8,
-            il: u32,
-            ob: H,
-            ol: u32,
-            br: *mut u32,
-            ov: H,
-        ) -> i32;
         fn LocalFree(mem: H) -> H;
         fn GetCurrentProcess() -> H;
         fn GetProcessMitigationPolicy(h: H, policy: i32, buf: *mut c_void, len: usize) -> i32;
@@ -2594,6 +3605,25 @@ pub(crate) mod tests {
         ] {
             assert_eq!(is_local_drive_type(drive_type), expected, "{drive_type}");
         }
+        for (drive_type, expected) in [
+            (0, false),
+            (1, false),
+            (DRIVE_REMOVABLE, false),
+            (DRIVE_FIXED, true),
+            (DRIVE_REMOTE, false),
+            (5, false),
+            (DRIVE_RAMDISK, true),
+        ] {
+            assert_eq!(
+                is_fixed_local_drive_type(drive_type),
+                expected,
+                "{drive_type}"
+            );
+        }
+        assert_eq!(
+            ensure_fixed_local_drive_letter(b'!').unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
         assert!(is_local_disk_device_info(FILE_DEVICE_DISK, 0));
         assert!(!is_local_disk_device_info(
             FILE_DEVICE_DISK,
@@ -2619,6 +3649,264 @@ pub(crate) mod tests {
         );
         let f = File::open(&file_path).unwrap();
         ensure_handle_on_local_disk(&f).unwrap();
+    }
+
+    fn create_raw_junction(junction: &Path, sub: &str, print: &str) -> io::Result<()> {
+        std::fs::create_dir(junction)?;
+        let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut buf = Vec::with_capacity(8 + usize::from(dlen));
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (jp, bp, len) = (jw.as_ptr(), buf.as_ptr(), u32::try_from(buf.len()).unwrap());
+        let (mut ret, n0) = (0u32, null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
+        unsafe {
+            let raw = CreateFileW(jp, 0x4000_0000, SHARE_ALL, ptr::null(), 3, 0x0220_0000, n0);
+            if raw == INVALID_H {
+                return Err(io::Error::last_os_error());
+            }
+            let h = OwnedHandle::from_raw_handle(raw);
+            let ok = DeviceIoControl(
+                h.as_raw_handle(),
+                0x0009_00A4,
+                bp,
+                len,
+                n0,
+                0,
+                &raw mut ret,
+                n0,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reparse_buffer_parser_and_local_reparse_chain_checks() {
+        struct RemoveVerbatimDir(PathBuf);
+        impl Drop for RemoveVerbatimDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
+        let mk_mp = |sub: &str| {
+            let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+            let sb = u16::try_from(sw.len() * 2).unwrap();
+            let dlen = 8u16 + sb + 2;
+            let mut b = Vec::new();
+            b.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+            for w in [dlen, 0, 0, sb, sb, 0] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            for u in sw.into_iter().chain(Some(0)) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b
+        };
+        let mk_sym = |sub: &str, flags: u32| {
+            let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+            let sb = u16::try_from(sw.len() * 2).unwrap();
+            let dlen = 12u16 + sb + 2;
+            let mut b = Vec::new();
+            b.extend_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+            for w in [dlen, 0, 0, sb, sb, 0] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            b.extend_from_slice(&flags.to_le_bytes());
+            for u in sw.into_iter().chain(Some(0)) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b
+        };
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_mp(r"\??\C:\repos\demo")).unwrap(),
+            ReparseTarget::Absolute(PathBuf::from(r"C:\repos\demo"))
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_mp(r"\??\UNC\192.0.2.1\share\repo")).unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_mp(r"\??\Volume{00000000-0000-0000-0000-000000000000}\"))
+                .unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_sym(r"..\real", SYMLINK_FLAG_RELATIVE)).unwrap(),
+            ReparseTarget::Relative(PathBuf::from(r"..\real"))
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&mk_sym(r"\??\UNC\srv\sh\r", 0)).unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&[0x1D, 0x00, 0x00, 0xA0, 0, 0, 0, 0]).unwrap(),
+            ReparseTarget::Unsupported
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&[0x17, 0x00, 0x00, 0x80, 0, 0, 0, 0]).unwrap(),
+            ReparseTarget::None
+        );
+        assert_eq!(
+            parse_reparse_data_buffer(&[0; 4]).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let canon_root = std::fs::canonicalize(root.path()).unwrap();
+        let in_drive = split_local_drive_steps(root.path()).unwrap().0;
+        let canon_drive = split_local_drive_steps(&canon_root).unwrap().0;
+        let rejected_drive = (b'A'..=b'Z')
+            .rev()
+            .find(|&d| !d.eq_ignore_ascii_case(&in_drive) && !d.eq_ignore_ascii_case(&canon_drive))
+            .unwrap();
+        let rem_letter = char::from(rejected_drive);
+        let target = root.path().join("real");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let ok_junc = root.path().join("ok_junc");
+        create_ntfs_junction(&ok_junc, &target).unwrap();
+        let unc_junc = root.path().join("unc_junc");
+        create_raw_junction(
+            &unc_junc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let rem_junc = root.path().join("rem_junc");
+        create_raw_junction(
+            &rem_junc,
+            &format!(r"\??\{rem_letter}:\repo"),
+            &format!(r"{rem_letter}:\repo"),
+        )
+        .unwrap();
+        let plain_file = root.path().join("repo.bundle");
+        std::fs::write(&plain_file, b"bundle").unwrap();
+
+        let mut allow_fixed = |d: u8| !d.eq_ignore_ascii_case(&rejected_drive);
+        assert!(allow_fixed(in_drive) && allow_fixed(canon_drive) && !allow_fixed(rejected_drive));
+        verify_local_reparse_chain_with(&ok_junc.join("sub"), &mut allow_fixed).unwrap();
+        assert_eq!(
+            verify_local_reparse_chain_with(&ok_junc.join("missing"), &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            verify_local_reparse_chain_with(&plain_file.join(".git"), &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotADirectory
+        );
+        for bad in [
+            unc_junc.clone(),
+            unc_junc.join("sub"),
+            PathBuf::from(format!("{}.\\sub", unc_junc.display())),
+            rem_junc.join("sub"),
+        ] {
+            assert_eq!(
+                verify_local_reparse_chain_with(&bad, &mut allow_fixed)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+                "{}",
+                bad.display()
+            );
+        }
+
+        // Non-verbatim `..` collapses lexically before walking, matching Win32 path normalization.
+        let dir = root.path().join("dir");
+        let other_sub = root.path().join("other").join("sub");
+        let benign_sibling = root.path().join("other").join("unc_junc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_sub).unwrap();
+        std::fs::create_dir_all(&benign_sibling).unwrap();
+        let dir_ok = dir.join("ok_junc");
+        create_ntfs_junction(&dir_ok, &other_sub).unwrap();
+        let dir_unc = dir.join("unc_junc");
+        create_raw_junction(
+            &dir_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let dotdot_after_junc = dir_ok.join("..").join("unc_junc");
+        assert_eq!(
+            verify_local_reparse_chain_with(&dotdot_after_junc, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // NT-verbatim reparse targets preserve trailing dots without Win32 segment trimming.
+        let plain_root = strip_verbatim(&canon_root.to_string_lossy());
+        std::fs::create_dir_all(root.path().join("junc")).unwrap();
+        let junc_dot = PathBuf::from(format!(r"{}\junc.", canon_root.display()));
+        create_raw_junction(
+            &junc_dot,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_junc_dot = RemoveVerbatimDir(junc_dot);
+        let entry = root.path().join("entry");
+        let sub_dot = format!(r"\??\{plain_root}\junc.");
+        let print_dot = format!(r"{plain_root}\junc.");
+        create_raw_junction(&entry, &sub_dot, &print_dot).unwrap();
+        assert_eq!(
+            verify_local_reparse_chain_with(&entry, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Interior trailing space stays distinct from the trimmed sibling under Win32 rules.
+        std::fs::create_dir_all(root.path().join("spdir").join("unc_junc")).unwrap();
+        let spdir_space = PathBuf::from(format!(r"{}\spdir ", canon_root.display()));
+        std::fs::create_dir(&spdir_space).unwrap();
+        let _cleanup_spdir_space = RemoveVerbatimDir(spdir_space.clone());
+        let spdir_space_unc = spdir_space.join("unc_junc");
+        create_raw_junction(
+            &spdir_space_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_spdir_space_unc = RemoveVerbatimDir(spdir_space_unc);
+        let non_verbatim_space = PathBuf::from(format!(r"{plain_root}\spdir \unc_junc"));
+        assert_eq!(
+            resolve_local_reparse_handle_with(&non_verbatim_space, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Verified leaf handle resolves to the same final path as canonicalize.
+        let ok_handle =
+            resolve_local_reparse_handle_with(&ok_junc.join("sub"), &mut allow_fixed).unwrap();
+        assert_eq!(
+            handle_final_path(&ok_handle).unwrap(),
+            std::fs::canonicalize(target.join("sub")).unwrap()
+        );
+
+        // Ordinal UTF-16 case folding keeps sharp-s distinct from SS and folds BMP case pairs.
+        let fold = |s: &str| fold_utf16_ordinal(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(fold("Foo"), fold("FOO"));
+        assert_ne!(fold("Stra\u{00DF}e"), fold("Strasse"));
+        assert_eq!(fold("\u{1F80}"), fold("\u{1F88}"));
+        assert_eq!(fold_utf16_ordinal(&[0xD800, 0x0061]), vec![0xD800, 0x0041]);
     }
 
     #[test]
@@ -2814,9 +4102,279 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn eq_wide_ci_agrees_with_cmp_wide_ci_on_fallback() {
+        use std::cmp::Ordering;
+
+        let empty: &[u16] = &[];
+        let upper = [u16::from(b'A'), u16::from(b'b'), u16::from(b'c')];
+        let lower = [u16::from(b'a'), u16::from(b'b'), u16::from(b'c')];
+        let short = [u16::from(b'A'), u16::from(b'b')];
+        let samples: [&[u16]; 4] = [empty, &short, &upper, &lower];
+
+        // Compare error (`0`) and unexpected codes fall back to exact code-unit order for both.
+        for code in [0i32, 99] {
+            for a in samples {
+                for b in samples {
+                    let ord = cmp_wide_ci_with(a, b, 16, |_, _| code);
+                    let eq = eq_wide_ci_with(a, b, 16, |_, _| code);
+                    assert_eq!(ord, a.cmp(b));
+                    assert_eq!(eq, ord == Ordering::Equal);
+                }
+            }
+        }
+        assert!(eq_wide_ci_with(&upper, &upper, 16, |_, _| 0));
+        assert!(!eq_wide_ci_with(&upper, &lower, 16, |_, _| 0));
+
+        // Length above the ordinal compare limit falls back without invoking the OS comparator.
+        let never = |_: &[u16], _: &[u16]| -> i32 { panic!("comparator must not run above limit") };
+        assert_eq!(cmp_wide_ci_with(&upper, &upper, 2, never), Ordering::Equal);
+        assert!(eq_wide_ci_with(&upper, &upper, 2, never));
+        assert_eq!(cmp_wide_ci_with(&upper, &lower, 2, never), Ordering::Less);
+        assert!(!eq_wide_ci_with(&upper, &lower, 2, never));
+        assert_eq!(cmp_wide_ci_with(&short, &upper, 2, never), Ordering::Less);
+        assert!(!eq_wide_ci_with(&short, &upper, 2, never));
+
+        // Differing lengths short-circuit equality without calling the comparator.
+        assert!(!eq_wide_ci_with(&short, &upper, 16, never));
+    }
+
+    #[test]
     fn ntstatus_access_denied_keeps_native_win32_code() {
         let err = ntstatus_to_io_error(0xC000_0022_u32.cast_signed());
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(err.raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn walk_probe_and_cross_authority_volume_checks() {
+        let (dir, tgt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = dir.path().canonicalize().unwrap();
+        let (file, junc, locked) = (
+            root.join("regular.txt"),
+            root.join("junc"),
+            root.join("locked"),
+        );
+        std::fs::write(&file, b"ok").unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        create_ntfs_junction(&junc, tgt.path()).unwrap();
+        let probe = |p: &Path| inspect_walk_no_follow(p).unwrap();
+        assert!(matches!(probe(&file), WalkProbe::Entry(_)));
+        assert!(matches!(probe(&junc), WalkProbe::ReparseEntry(_)));
+        assert!(matches!(
+            probe(&junc.join("c")),
+            WalkProbe::IntermediateReparse
+        ));
+        assert!(matches!(
+            probe(&root.join("m/l")),
+            WalkProbe::AbsentOrdinary
+        ));
+        assert!(matches!(
+            probe(&file.join("c")),
+            WalkProbe::BlockedByRegularFile(_)
+        ));
+        let del = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(0x0200_0000)
+            .open(&locked)
+            .unwrap();
+        assert_eq!(
+            inspect_walk_no_follow(&locked.join("c"))
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(32)
+        );
+        drop(del);
+        std::fs::remove_dir(&junc).unwrap();
+        assert!(same_authority(Path::new(r"\\?\C:\a"), Path::new(r"c:\b")));
+        for other in [r"\\localhost\C$\a", r"\\?\Z:\a"] {
+            assert!(!same_authority(Path::new(r"\\?\C:\a"), Path::new(other)));
+        }
+        let wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() };
+        let (cr, zr, ur) = (wide(r"C:\"), wide(r"Z:\"), wide(r"\\localhost\C$\"));
+        assert_denied(distinct_authority_volumes(42, 42, &zr, &cr, || true));
+        assert_denied(distinct_authority_volumes(99, 42, &ur, &cr, || true));
+        assert_denied(distinct_authority_volumes(99, 42, &zr, &cr, || false));
+        assert!(distinct_authority_volumes(99, 42, &zr, &cr, || true).unwrap());
+    }
+
+    #[test]
+    fn source_walk_bounds_components_and_deduplicates_popped_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let locked = root.join("locked");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        let note = work.join("note.txt");
+        std::fs::write(&note, b"ok").unwrap();
+        let plain_root = PathBuf::from(strip_verbatim(&root.to_string_lossy()));
+
+        let mut repeated = plain_root.clone();
+        for _ in 0..10 {
+            repeated.push("work");
+            repeated.push("..");
+        }
+        repeated.push("work");
+        repeated.push("note.txt");
+        let (_parent, _file, popped) = open_source_walk_pinned_no_follow(&repeated).unwrap();
+        assert_eq!(popped.len(), 1);
+
+        let _del = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(0x0200_0000)
+            .open(&locked)
+            .unwrap();
+        let mut over_budget = plain_root;
+        for _ in 0..130 {
+            over_budget.push("locked");
+            over_budget.push("..");
+        }
+        over_budget.push("work");
+        over_budget.push("note.txt");
+        let err = open_source_walk_pinned_no_follow(&over_budget).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn system_executable_resolves_under_system_directory_and_rejects_paths() {
+        let sys_dir = system_directory().unwrap();
+        assert!(sys_dir.is_absolute());
+        assert!(sys_dir.is_dir());
+
+        for name in ["sort.exe", "findstr.exe"] {
+            let exe = system_executable(name).unwrap();
+            assert!(exe.is_absolute());
+            assert_eq!(exe.parent(), Some(sys_dir.as_path()));
+            assert_eq!(exe.file_name(), Some(OsStr::new(name)));
+            assert!(exe.is_file());
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            r"sub\sort.exe",
+            "sub/sort.exe",
+            r"C:\Windows\System32\sort.exe",
+            "C:sort.exe",
+            "sort.exe\0",
+        ] {
+            let err = system_executable(invalid).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "case {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn parse_local_drive_path_normalizes_separators_and_rejects_non_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let abs = std::path::absolute(tmp.path()).unwrap();
+        let drive = match abs.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                    letter.to_ascii_uppercase()
+                }
+                other => panic!("unexpected prefix {other:?}"),
+            },
+            other => panic!("unexpected root component {other:?}"),
+        };
+        let drv_upper = char::from(drive);
+        let drv_lower = drv_upper.to_ascii_lowercase();
+        let expected = (
+            drive,
+            vec![
+                OsString::from("canopy"),
+                OsString::from("workspaces"),
+                OsString::from("alpha"),
+            ],
+        );
+        for raw in [
+            format!(r"{drv_upper}:\canopy\workspaces\alpha"),
+            format!(r"{drv_lower}:/canopy//workspaces\\alpha/"),
+            format!(r"\\?\{drv_upper}:\canopy\\workspaces\alpha"),
+            format!(r"\\?\{drv_upper}:\\canopy\workspaces\alpha"),
+        ] {
+            assert_eq!(parse_local_drive_path(Path::new(&raw)).unwrap(), expected);
+        }
+        for bad in [
+            r"\\server\share\alpha".to_owned(),
+            r"\\?\UNC\server\share\alpha".to_owned(),
+            format!(r"\\.\{drv_upper}:\canopy"),
+            format!(r"\\?\{drv_upper}:\canopy/workspaces"),
+            format!(r"\\?\{drv_upper}:\canopy\..\workspaces"),
+            r"relative\path".to_owned(),
+        ] {
+            assert!(parse_local_drive_path(Path::new(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_drives_stamp_tracks_local_drive_and_volume_changes() {
+        let live = local_drives_stamp().unwrap();
+        assert_eq!(local_drives_stamp(), Some(live));
+        assert_eq!(local_drives_stamp_with(0, |_| DRIVE_FIXED, |_| None), None);
+
+        let mask_c = 1u32 << (b'C' - b'A');
+        let mask_ce = mask_c | (1u32 << (b'E' - b'A'));
+        let mask_cez = mask_ce | (1u32 << (b'Z' - b'A'));
+
+        let s_c = local_drives_stamp_with(
+            mask_c,
+            |d| if d == b'C' { DRIVE_FIXED } else { 1 },
+            |d| (d == b'C').then(|| vec![u16::from(b'1')]),
+        )
+        .unwrap();
+        let s_ce = local_drives_stamp_with(
+            mask_ce,
+            |d| match d {
+                b'C' => DRIVE_FIXED,
+                b'E' => DRIVE_REMOVABLE,
+                _ => 1,
+            },
+            |d| match d {
+                b'C' => Some(vec![u16::from(b'1')]),
+                b'E' => Some(vec![u16::from(b'2')]),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_ne!(s_c, s_ce);
+
+        // Adding a remote drive does not alter the local drive stamp.
+        let s_cez_remote = local_drives_stamp_with(
+            mask_cez,
+            |d| match d {
+                b'C' => DRIVE_FIXED,
+                b'E' => DRIVE_REMOVABLE,
+                b'Z' => DRIVE_REMOTE,
+                _ => 1,
+            },
+            |d| match d {
+                b'C' => Some(vec![u16::from(b'1')]),
+                b'E' => Some(vec![u16::from(b'2')]),
+                _ => panic!("remote drives are not queried for volume names"),
+            },
+        )
+        .unwrap();
+        assert_eq!(s_ce, s_cez_remote);
+
+        // Swapping the volume identity on an existing local drive letter moves the stamp.
+        let s_ce_swapped = local_drives_stamp_with(
+            mask_ce,
+            |d| match d {
+                b'C' => DRIVE_FIXED,
+                b'E' => DRIVE_REMOVABLE,
+                _ => 1,
+            },
+            |d| match d {
+                b'C' => Some(vec![u16::from(b'1')]),
+                b'E' => Some(vec![u16::from(b'3')]),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_ne!(s_ce, s_ce_swapped);
     }
 }

@@ -327,6 +327,8 @@ pub struct CreateSession {
     /// selection (its enabled plugins *and* its disabled skills); `Some`
     /// replaces the default plugin list (`Some(vec![])` = none) and the
     /// project's disabled-skill choices with `disabled_skills` alone.
+    /// This list does not grant or remove extension consent. The daemon copies
+    /// current project approvals at admission. An unselected plugin stays inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<Vec<CompactString>>,
     /// Skills (`plugin:skill`) to switch off on top of the plugin list, for
@@ -335,19 +337,13 @@ pub struct CreateSession {
     pub disabled_skills: Vec<SkillRef>,
 }
 
-/// Deserializes an optional [`Slug`], re-validating it: `Slug`'s own
-/// `Deserialize` accepts any string, but slugs become path segments and branch
-/// names, so untrusted input must pass [`Slug::parse`].
+/// Deserializes an optional [`Slug`], checking slug syntax: `Slug`'s own
+/// `TryFrom` accepts syntax-valid stored slugs, while new worktree inserts
+/// apply platform reserved-name checks in the daemon.
 fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, D::Error> {
     let raw: Option<CompactString> = Option::deserialize(d)?;
-    raw.map(|s| {
-        Slug::parse(&s).ok_or_else(|| {
-            serde::de::Error::custom(
-                "invalid slug: expected 1-64 chars of [a-z0-9-] not starting or ending with `-`",
-            )
-        })
-    })
-    .transpose()
+    raw.map(|s| Slug::try_from(s).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -1094,6 +1090,7 @@ pub enum RequestBody {
     /// Replaces a session's selection. Applied at the next turn boundary: a
     /// running turn is never touched. Answered with `SessionPlugins`;
     /// changes are announced by `session_plugins` events.
+    /// Replacement always preserves extension approvals, including stale ones.
     SetSessionPlugins {
         /// Absent preserves stored managed server choices; present replaces them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1109,6 +1106,7 @@ pub enum RequestBody {
     /// Changes a session's selection incrementally (the convenience toggles:
     /// enable/disable a plugin, enable/disable one skill). Same semantics as
     /// `set_session_plugins`; answered with `SessionPlugins`.
+    /// A nonempty `patch.extensions` requires the person and `extensions.consent`.
     UpdateSessionPlugins {
         /// The session.
         session: SessionId,
@@ -1123,6 +1121,7 @@ pub enum RequestBody {
     },
     /// Replaces a project's default selection. Existing sessions are not
     /// touched. Answered with `ProjectPlugins`.
+    /// The daemon ignores `selection.extensions` and preserves stored approvals.
     SetProjectPlugins {
         /// Absent preserves stored managed server choices; present replaces them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1130,10 +1129,12 @@ pub enum RequestBody {
         /// The project.
         project: ProjectId,
         /// The new default.
+        #[serde(deserialize_with = "PluginSelection::deserialize_request")]
         selection: PluginSelection,
     },
     /// Changes a project's default selection incrementally. Answered with
     /// `ProjectPlugins`.
+    /// Use `patch.extensions` with `extensions.consent` to change future approvals.
     UpdateProjectPlugins {
         /// The project.
         project: ProjectId,
@@ -2195,4 +2196,41 @@ pub enum HandoffChange {
     },
     /// Drop the pending handoff.
     Cancel,
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::*;
+
+    #[test]
+    fn worktree_request_slug_checks_syntax_at_protocol_boundary() {
+        let project = ProjectId::new();
+        let syntax_json = format!(
+            r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"BAD"}}}}"#
+        );
+        let syntax_err = serde_json::from_str::<RequestBody>(&syntax_json)
+            .unwrap_err()
+            .to_string();
+        assert!(syntax_err.contains("1-64 chars"), "{syntax_err}");
+
+        let attach_json = format!(
+            r#"{{"method":"attach_worktree","params":{{"project":"{project}","path":"/repo","slug":"aux"}}}}"#
+        );
+        let RequestBody::AttachWorktree { slug, .. } =
+            serde_json::from_str::<RequestBody>(&attach_json).unwrap()
+        else {
+            panic!("expected attach_worktree");
+        };
+        assert_eq!(slug.as_ref().map(Slug::as_str), Some("aux"));
+
+        let create_json = format!(
+            r#"{{"method":"create_worktree","params":{{"project":"{project}","slug":"con"}}}}"#
+        );
+        let RequestBody::CreateWorktree { slug, .. } =
+            serde_json::from_str::<RequestBody>(&create_json).unwrap()
+        else {
+            panic!("expected create_worktree");
+        };
+        assert_eq!(slug.as_ref().map(Slug::as_str), Some("con"));
+    }
 }

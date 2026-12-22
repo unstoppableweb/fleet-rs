@@ -106,7 +106,7 @@ pub fn create_agents_job() -> std::io::Result<std::sync::Arc<std::os::windows::i
     win_job::JobHandle::create().map(|job| std::sync::Arc::new(job.into_owned_handle()))
 }
 
-pub use error::{ProcError, Result};
+pub use error::{HolderProcess, ProcError, Result};
 pub use exit::ExitKind;
 #[cfg(any(target_os = "macos", windows))]
 pub use identity::process_start_time_and_exit;

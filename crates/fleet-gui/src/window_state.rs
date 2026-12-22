@@ -236,7 +236,7 @@ pub(crate) fn native_frame_inset() -> Option<Size<Pixels>> {
         ))
     }
     #[cfg(not(target_os = "macos"))]
-    Some(Size::default())
+    Option::from(Size::default())
 }
 
 pub(crate) fn capture(window: &Window, cx: &App, previous: Option<&SavedWindow>) -> SavedWindow {

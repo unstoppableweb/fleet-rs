@@ -133,8 +133,13 @@ struct Plan {
 }
 
 impl Plan {
-    fn build(plugin: &Plugin, extra: &[(String, String)]) -> Self {
+    fn build(
+        plugin: &Plugin,
+        extra: &[(String, String)],
+        reserved_skill_names: &BTreeSet<String>,
+    ) -> Self {
         let mut used: BTreeSet<String> = plugin.skills.iter().map(|s| s.name.clone()).collect();
+        used.extend(reserved_skill_names.iter().cloned());
         let name = &plugin.manifest.name;
         let mut refs = Vec::new();
         for skill in &plugin.skills {
@@ -147,6 +152,10 @@ impl Plan {
         let mut command_names = BTreeMap::new();
         for command in &plugin.commands {
             let generated = generated_skill_name(&command.name, &mut used);
+            #[cfg(windows)]
+            if fleet_core::slug::is_windows_reserved_name(&generated) {
+                continue;
+            }
             set_ref(
                 &mut refs,
                 format!("{name}:{}", command.name),
@@ -157,6 +166,10 @@ impl Plan {
         let mut agent_names = BTreeMap::new();
         for agent in &plugin.agents {
             let generated = generated_skill_name(&agent.name, &mut used);
+            #[cfg(windows)]
+            if fleet_core::slug::is_windows_reserved_name(&generated) {
+                continue;
+            }
             set_ref(
                 &mut refs,
                 format!("{name}:{}", agent.name),
@@ -267,16 +280,20 @@ fn generated_skill(
 /// The cross-plugin reference entries `plugin` contributes to a repository-wide
 /// map (see [`super::codex_references`]).
 pub(super) fn references(plugin: &Plugin) -> Vec<(String, String)> {
-    let plan = Plan::build(plugin, &[]);
+    let plan = Plan::build(plugin, &[], &BTreeSet::new());
     plan.own_references(plugin)
 }
 
-pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap, ProjectionError> {
+pub(super) fn to_codex(
+    files: &FileMap,
+    opts: &ProjectOptions,
+    reserved_skill_names: &BTreeSet<String>,
+) -> Result<FileMap, ProjectionError> {
     let (mut plugin, config) = load(files, opts)?;
     if opts.discover_commands {
         super::common::order_commands(&mut plugin.commands);
     }
-    let plan = Plan::build(&plugin, &opts.extra_references);
+    let plan = Plan::build(&plugin, &opts.extra_references, reserved_skill_names);
     let name = plugin.manifest.name.as_str();
     let mut out = FileMap::new();
     let mut notes: Vec<String> = Vec::new();
@@ -333,7 +350,13 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         dirs
     });
     for command in &plugin.commands {
-        let generated = &plan.command_names[&command.name];
+        let Some(generated) = plan.command_names.get(&command.name) else {
+            notes.push(format!(
+                "Source command `{}` was skipped on Windows because its name is a Windows reserved device name.",
+                command.name.escape_default()
+            ));
+            continue;
+        };
         projected.push((generated.clone(), "command", command.name.clone()));
         let dest = format!("skills/{generated}/SKILL.md");
         let (meta, body, path) = member_body(files, command, Target::Codex)?;
@@ -378,7 +401,13 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
 
     // Agents -> explicit-only skills.
     for agent in &plugin.agents {
-        let generated = &plan.agent_names[&agent.name];
+        let Some(generated) = plan.agent_names.get(&agent.name) else {
+            notes.push(format!(
+                "Source agent `{}` was skipped on Windows because its name is a Windows reserved device name.",
+                agent.name.escape_default()
+            ));
+            continue;
+        };
         let invocation = format!("${name}:{generated}");
         let (_, body, path) = member_body(files, agent, Target::Codex)?;
         let rewritten = plan.transform(&body, &path, None)?;
@@ -432,10 +461,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
         repository: config.repository.clone(),
         license: config.license.clone(),
         keywords: Some(config.keywords.clone()),
-        skills: (!plugin.skills.is_empty()
-            || !plugin.commands.is_empty()
-            || !plugin.agents.is_empty())
-        .then_some("./skills/"),
+        skills: (!projected.is_empty()).then_some("./skills/"),
         mcp_servers: has_mcp.then_some("./.mcp.json"),
         apps: app_source.map(|_| "./.app.json"),
         interface: CodexInterface {
@@ -456,7 +482,7 @@ pub(super) fn to_codex(files: &FileMap, opts: &ProjectOptions) -> Result<FileMap
             &projected,
             notes,
             has_hooks,
-            !plugin.agents.is_empty(),
+            !plan.agent_names.is_empty(),
         ),
     )?;
     Ok(out)
@@ -529,4 +555,48 @@ fn readme(
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_skips_reserved_command_and_agent_with_note() {
+        let mut map = FileMap::new();
+        map.insert_text("plugin.yaml", "name: p\ndescription: Demo\n")
+            .unwrap();
+        map.insert_text(
+            "commands/_aux_.md",
+            "---\ndescription: Reserved command\n---\nBody.\n",
+        )
+        .unwrap();
+        map.insert_text(
+            "agents/helper.md",
+            "---\nname: con\ndescription: Reserved agent\n---\nBody.\n",
+        )
+        .unwrap();
+        map.insert_text(
+            "commands/ok.md",
+            "---\ndescription: Normal command\n---\nKeep /p:_aux_ untouched.\n",
+        )
+        .unwrap();
+
+        let out = to_codex(&map, &ProjectOptions::default(), &BTreeSet::new()).unwrap();
+        assert!(!out.contains_key("skills/aux/SKILL.md"));
+        assert!(!out.contains_key("skills/aux-2/SKILL.md"));
+        assert!(!out.contains_key("skills/con/SKILL.md"));
+        assert!(!out.contains_key("skills/con-2/SKILL.md"));
+        let ok = out.text("skills/ok/SKILL.md").unwrap();
+        assert!(ok.contains("Keep /p:_aux_ untouched."), "{ok}");
+        let readme = out.text("README.md").unwrap();
+        assert!(
+            readme.contains("Source command `_aux_` was skipped on Windows"),
+            "{readme}"
+        );
+        assert!(
+            readme.contains("Source agent `con` was skipped on Windows"),
+            "{readme}"
+        );
+    }
 }

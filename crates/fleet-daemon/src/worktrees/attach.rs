@@ -478,6 +478,11 @@ impl Inner {
         slug: Option<Slug>,
         origin: WorktreeCreation,
     ) -> ServiceResult<Worktree> {
+        if let Some(slug) = &slug {
+            Slug::parse_reason(slug.as_str()).map_err(|reason| {
+                ServiceError::invalid(format!("invalid slug `{slug}`: {reason}"))
+            })?;
+        }
         let explicit = slug.is_some();
         let preferred = slug.or_else(|| {
             new.canonical
@@ -620,4 +625,203 @@ impl Inner {
 
 pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|d| path.starts_with(d))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    use fleet_core::model::{ProjectState, WorktreeReuse};
+    use fleet_protocol::error::ErrorCode;
+    use fleet_protocol::request::RequestBody;
+
+    use crate::ctx::RequestCtx;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn run_git(dir: &Path, args: &[&str]) -> TestResult {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "core.hooksPath=nul",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "nul")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn windows_repeat_attach_allows_stored_reserved_slug_while_new_inserts_refuse_it()
+    -> TestResult {
+        let repo_root = crate::test_tempdir::tempdir()?;
+        let main_checkout = repo_root.path().join("main");
+        let second_checkout = repo_root.path().join("second");
+        std::fs::create_dir_all(&main_checkout)?;
+        run_git(&main_checkout, &["init", "-q", "-b", "main"])?;
+        std::fs::write(main_checkout.join("README"), "hello\n")?;
+        run_git(&main_checkout, &["add", "."])?;
+        run_git(&main_checkout, &["commit", "-q", "-m", "initial"])?;
+        let second_str = second_checkout.to_str().ok_or("non-utf8 checkout path")?;
+        run_git(
+            &main_checkout,
+            &["worktree", "add", "-q", "-b", "second", second_str],
+        )?;
+
+        let canonical_main = std::fs::canonicalize(&main_checkout)?;
+        let canonical_git = std::fs::canonicalize(main_checkout.join(".git"))?;
+
+        let base = crate::test_tempdir::tempdir()?;
+        let paths = crate::config::Paths::new(base.path());
+        std::fs::create_dir_all(&paths.home)?;
+        let project_id = ProjectId::new();
+        let worktree_id = WorktreeId::new();
+        let stored_slug = Slug::try_from(CompactString::from("aux"))?;
+        let mirror = paths.repos.join("demo.git");
+        std::fs::create_dir_all(&mirror)?;
+        let project = Project {
+            id: project_id,
+            slug: Slug::parse("demo").ok_or("demo slug")?,
+            name: CompactString::from("demo"),
+            source: ProjectSource::Local {
+                path: canonical_main.clone(),
+            },
+            local_repo: Some(canonical_main.clone()),
+            mirror_path: mirror,
+            default_branch: CompactString::from("main"),
+            state: ProjectState::Ready,
+            created_at: Timestamp::now(),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        let row = Worktree {
+            pinned: false,
+            base_branch: None,
+            rank: None,
+            id: worktree_id,
+            project_id,
+            slug: stored_slug.clone(),
+            branch: CompactString::from("main"),
+            base_ref: CompactString::from("main"),
+            path: canonical_main.clone(),
+            state: WorktreeState::Ready,
+            created_at: Timestamp::now(),
+            origin: WorktreeOrigin::Attached,
+            label: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+        };
+        {
+            let store = fleet_store::Store::open(&paths.db, fleet_store::StoreConfig::default())?;
+            store
+                .write(WriteCmd::Batch(vec![
+                    WriteCmd::UpsertProject(project),
+                    WriteCmd::UpsertWorktree(row),
+                    WriteCmd::SetWorktreeGit {
+                        id: worktree_id,
+                        common: canonical_git,
+                        admin: String::new(),
+                    },
+                ]))
+                .await?;
+        }
+
+        let lock = crate::server::InstanceLock::acquire(&paths).await?;
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await?;
+
+        let repeat_json = serde_json::json!({
+            "method": "attach_worktree",
+            "params": {
+                "project": project_id,
+                "path": main_checkout,
+                "slug": "aux",
+            }
+        });
+        let RequestBody::AttachWorktree {
+            project: req_project,
+            path: req_path,
+            slug: req_slug,
+        } = serde_json::from_value::<RequestBody>(repeat_json)?
+        else {
+            panic!("expected attach_worktree");
+        };
+        let ctx = RequestCtx::internal();
+        let repeated = kernel
+            .worktrees
+            .attach(&ctx, req_project, req_path, req_slug)
+            .await?;
+        assert_eq!(repeated.worktree.id, worktree_id);
+        assert_eq!(repeated.worktree.slug.as_str(), "aux");
+
+        let Err(new_attach_err) = kernel
+            .worktrees
+            .attach(&ctx, project_id, second_checkout, Some(stored_slug))
+            .await
+        else {
+            panic!("expected new reserved attach slug to fail");
+        };
+        assert_eq!(new_attach_err.code, ErrorCode::InvalidRequest);
+        assert!(
+            new_attach_err
+                .message
+                .contains("Windows reserved device name"),
+            "{}",
+            new_attach_err.message
+        );
+
+        let Err(create_err) = kernel
+            .worktrees
+            .create(
+                &ctx,
+                project_id,
+                Some(Slug::try_from(CompactString::from("con"))?),
+                None,
+                None,
+            )
+            .await
+        else {
+            panic!("expected new reserved create slug to fail");
+        };
+        assert_eq!(create_err.code, ErrorCode::InvalidRequest);
+        assert!(
+            create_err.message.contains("Windows reserved device name"),
+            "{}",
+            create_err.message
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+        Ok(())
+    }
 }

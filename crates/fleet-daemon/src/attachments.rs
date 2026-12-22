@@ -28,7 +28,7 @@ mod cleanup;
 mod directory;
 
 pub(crate) use directory::Directory;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
 use std::io::Write as _;
@@ -94,6 +94,8 @@ type ClaimHook = fn(&Path, bool);
 struct AccessProbes {
     session_dir: std::sync::atomic::AtomicUsize,
     caller_path: std::sync::atomic::AtomicUsize,
+    cancel_undo_done:
+        parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
 }
 
 /// The attachments store: one folder per session under the data root.
@@ -124,10 +126,18 @@ pub struct Resolved {
 }
 
 /// What [`Attachments::undo`] reverses.
+///
+/// On Windows, callers must drop bound file handles (`TurnInput` /
+/// `PreparedAttachment`) before calling [`Attachments::undo`], because
+/// verified file moves open the source exclusively.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Undo(Vec<Step>);
 
+/// Tracks initial-turn attachment copies until dispatch settles.
+///
+/// On Windows, callers must drop bound file handles before `finish` or
+/// `Drop` runs [`Attachments::undo`].
 pub(crate) struct InitialCopies {
     undo: Option<Undo>,
     dispatched: std::sync::atomic::AtomicBool,
@@ -187,6 +197,72 @@ enum Step {
         was: OsString,
         expected: directory::EntryToken,
     },
+}
+
+struct UndoOnDrop {
+    undo: Option<Undo>,
+    #[cfg(test)]
+    probes: Option<Arc<AccessProbes>>,
+}
+
+impl UndoOnDrop {
+    fn run(mut self) -> ServiceResult<()> {
+        let res = match self.undo.take() {
+            Some(undo) if !undo.0.is_empty() => undo.apply(),
+            _ => Ok(()),
+        };
+        #[cfg(test)]
+        self.notify_done();
+        res
+    }
+
+    #[cfg(test)]
+    fn notify_done(&mut self) {
+        if let Some(probes) = self.probes.take()
+            && let Some(tx) = probes.cancel_undo_done.lock().take()
+        {
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
+impl Drop for UndoOnDrop {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take()
+            && !undo.0.is_empty()
+        {
+            let _ = undo.apply();
+        }
+        #[cfg(test)]
+        self.notify_done();
+    }
+}
+
+struct PendingResolve {
+    inner: Option<(TurnInput, Vec<ContentBlock>, Undo)>,
+    #[cfg(test)]
+    probes: Arc<AccessProbes>,
+}
+
+impl Drop for PendingResolve {
+    fn drop(&mut self) {
+        if let Some((input, _blocks, undo)) = self.inner.take() {
+            // Release bound file handles before rollback (required on Windows).
+            drop(input);
+            let guard = UndoOnDrop {
+                undo: Some(undo),
+                #[cfg(test)]
+                probes: Some(Arc::clone(&self.probes)),
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = guard.run();
+                });
+            } else {
+                let _ = guard.run();
+            }
+        }
+    }
 }
 
 impl Resolved {
@@ -377,7 +453,19 @@ impl Attachments {
                         )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
-                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            #[cfg(windows)]
+                            if kind == HarnessKind::Claude {
+                                let path_str = path.to_str().ok_or_else(refused_reference)?;
+                                fleet_core::file_uri::try_path_to_literal_uri(path_str)
+                                    .filter(|uri| uri.starts_with("file:///"))
+                                    .ok_or_else(refused_reference)?
+                            } else {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
                         } else {
                             url::Url::from_file_path(path)
                                 .map_err(|()| refused_reference())?
@@ -473,10 +561,14 @@ impl Attachments {
         }
         let requests = std::mem::take(&mut input.attachments);
         let this = self.clone();
-        let (mut input, blocks, undo) = tokio::task::spawn_blocking(move || {
+        let mut pending = tokio::task::spawn_blocking(move || {
             let mut undo = Undo::default();
             if requests.is_empty() {
-                return Ok((input, Vec::new(), undo));
+                return Ok(PendingResolve {
+                    inner: Some((input, Vec::new(), undo)),
+                    #[cfg(test)]
+                    probes: Arc::clone(&this.access_probes),
+                });
             }
             match this.copy_in_with(
                 session,
@@ -487,7 +579,11 @@ impl Attachments {
                 receiver.as_ref(),
                 &mut bind,
             ) {
-                Ok(blocks) => Ok((input, blocks, undo)),
+                Ok(blocks) => Ok(PendingResolve {
+                    inner: Some((input, blocks, undo)),
+                    #[cfg(test)]
+                    probes: Arc::clone(&this.access_probes),
+                }),
                 Err(e) => {
                     drop(input);
                     undo.apply()?;
@@ -503,6 +599,9 @@ impl Attachments {
                 ServiceError::internal(format!("attachment task: {error}"))
             }
         })??;
+        let Some((mut input, blocks, undo)) = pending.inner.take() else {
+            return Err(ServiceError::internal("attachment result unavailable"));
+        };
         input.content.extend(blocks);
         Ok(Resolved { input, undo })
     }
@@ -516,7 +615,12 @@ impl Attachments {
         if undo.0.is_empty() {
             return Ok(());
         }
-        tokio::task::spawn_blocking(move || undo.apply())
+        let guard = UndoOnDrop {
+            undo: Some(undo),
+            #[cfg(test)]
+            probes: None,
+        };
+        tokio::task::spawn_blocking(move || guard.run())
             .await
             .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
@@ -572,7 +676,9 @@ impl Attachments {
             let read_failure = |error: std::io::Error| {
                 if let Some(reason) = filesystem_refusal(&error) {
                     reason
-                } else if error.kind() == io::ErrorKind::ResourceBusy {
+                } else if error.kind() == io::ErrorKind::ResourceBusy
+                    || (cfg!(windows) && error.raw_os_error() == Some(32))
+                {
                     ServiceError::conflict(error.to_string())
                 } else if error.kind() == io::ErrorKind::PermissionDenied {
                     ServiceError::invalid(
@@ -667,8 +773,7 @@ impl Attachments {
                 #[cfg(not(unix))]
                 let expected = directory::EntryToken::from_file(&source).map_err(read_failure)?;
                 #[cfg(windows)]
-                let expected_id = directory::file_ino(&source)
-                    .ok_or_else(|| read_failure(io::Error::other("missing attachment file id")))?;
+                let expected_id = directory::file_ino(&source).map_err(read_failure)?;
                 #[cfg(windows)]
                 drop(source);
                 #[cfg(not(any(unix, windows)))]
@@ -691,7 +796,7 @@ impl Attachments {
                 #[cfg(windows)]
                 let source = {
                     let reopened = dir.entry(&to).map_err(read_failure)?;
-                    if directory::file_ino(&reopened) != Some(expected_id) {
+                    if directory::file_ino(&reopened).map_err(read_failure)? != expected_id {
                         return Err(read_failure(io::Error::new(
                             io::ErrorKind::ResourceBusy,
                             "attachment entry changed",
@@ -959,7 +1064,7 @@ impl Attachments {
                     }
                     let reservation = creates.try_lock(key)?;
                     let folder = root.folder(id).ok()?;
-                    (directory::file_ino(&folder.dir.fd) == Some(ino))
+                    (directory::file_ino(&folder.dir.fd).ok() == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
                 .collect()
@@ -1111,6 +1216,98 @@ fn check_reference_for(
         .ok_or_else(refused_reference)
 }
 
+#[cfg(windows)]
+fn windows_claude_relative_literal(trimmed: &str) -> Option<PathBuf> {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let literal = &trimmed[7..];
+    if literal.is_empty()
+        || literal.contains(['\\', ':', '%', '?', '#'])
+        || literal.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if literal == "." || literal.starts_with("./") {
+        let path = Path::new(literal);
+        if path.is_absolute()
+            || !path.components().all(|component| match component {
+                std::path::Component::CurDir => true,
+                std::path::Component::Normal(seg) => seg
+                    .to_str()
+                    .is_some_and(|s| !fleet_core::file_uri::is_invalid_windows_component(s)),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        return Some(path.to_path_buf());
+    }
+    if !literal.contains('/') && !fleet_core::file_uri::is_invalid_windows_component(literal) {
+        return Some(PathBuf::from(literal));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_claude_drive_uri(trimmed: &str) -> Option<PathBuf> {
+    let rest = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &trimmed[7..])?;
+    let rest = if rest
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    let after_slash = rest.strip_prefix('/')?;
+    if !fleet_core::file_uri::is_windows_drive_path(after_slash)
+        || after_slash.contains(['\\', '?', '#'])
+        || after_slash.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let hex = |b: u8| u8::try_from(char::from(b).to_digit(16)?).ok();
+    let bytes = after_slash.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let val = (bytes.get(i + 1).copied().and_then(hex)? << 4)
+                | bytes.get(i + 2).copied().and_then(hex)?;
+            if val == 0 || matches!(val, b'/' | b'\\') {
+                return None;
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) || decoded[2..].contains('\\') {
+        return None;
+    }
+    let tail = &decoded[3..];
+    if !tail.is_empty()
+        && tail
+            .strip_suffix('/')
+            .unwrap_or(tail)
+            .split('/')
+            .any(fleet_core::file_uri::is_invalid_windows_component)
+    {
+        return None;
+    }
+    Some(PathBuf::from(decoded.replace('/', r"\")))
+}
+
 fn reference_path(
     uri: &str,
     kind: fleet_core::model::HarnessKind,
@@ -1119,6 +1316,18 @@ fn reference_path(
     use fleet_core::model::HarnessKind::{Claude, Codex};
     if uri.trim().is_empty() || uri.eq_ignore_ascii_case("file://") {
         return Err(refused_reference());
+    }
+    #[cfg(windows)]
+    if kind == Claude {
+        let trimmed = uri.trim_start();
+        if trimmed
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        {
+            return windows_claude_relative_literal(trimmed)
+                .or_else(|| windows_claude_drive_uri(trimmed))
+                .ok_or_else(refused_reference);
+        }
     }
     let target = if matches!(kind, Claude | Codex)
         && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
@@ -1213,6 +1422,10 @@ fn with_free_name<T>(
     let name = disk_name(name);
     for n in 1..=MAX_SUFFIX {
         let leaf = candidate(&name, n);
+        #[cfg(windows)]
+        if fleet_core::win_fs::is_reserved_device_name(&leaf) {
+            continue;
+        }
         match reserve(&leaf) {
             Ok(value) => return Ok((leaf.into(), value)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1243,10 +1456,21 @@ fn bind_prepared_copy(
 /// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
 /// a file that grew past it meanwhile is refused.
 fn copy_file(
-    mut source: File,
+    source: File,
     dir: &Directory,
     name: &str,
 ) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
+    copy_file_with_reopen(source, dir, name, directory::Directory::entry)
+}
+
+fn copy_file_with_reopen(
+    mut source: File,
+    dir: &Directory,
+    name: &str,
+    reopen: impl FnOnce(&Directory, &OsStr) -> io::Result<File>,
+) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
+    #[cfg(not(windows))]
+    let _ = reopen;
     let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
@@ -1273,20 +1497,36 @@ fn copy_file(
                 }
                 #[cfg(not(unix))]
                 Ok((leaf, expected)) => {
+                    let workspace = entry.into_workspace();
                     #[cfg(windows)]
-                    let dest = {
-                        let reopened = dir.entry(&leaf)?;
-                        if !expected.matches(&reopened)? {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ResourceBusy,
-                                "attachment entry changed",
-                            ));
+                    let dest = match reopen(dir, &leaf) {
+                        Ok(reopened) => {
+                            if !expected.matches(&reopened)? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ResourceBusy,
+                                    "attachment entry changed",
+                                ));
+                            }
+                            Arc::new(reopened)
                         }
-                        Arc::new(reopened)
+                        Err(err) => {
+                            return match dir.claim_in(
+                                &leaf,
+                                &expected,
+                                workspace,
+                                directory::Claim::discard,
+                            ) {
+                                Ok(()) => Err(err),
+                                Err(_) => Err(io::Error::new(
+                                    io::ErrorKind::ResourceBusy,
+                                    "attachment rollback could not finish",
+                                )),
+                            };
+                        }
                     };
                     #[cfg(not(windows))]
                     let dest = Arc::new(dest);
-                    return Ok((leaf, dest, expected, entry.into_workspace()));
+                    return Ok((leaf, dest, expected, workspace));
                 }
                 Err(error) => error,
             }
@@ -1455,6 +1695,16 @@ mod tests {
             let literal = dir.path().join(name);
             fs::write(&literal, b"synthetic").unwrap();
             let uri = format!("file://{}", literal.display());
+            #[cfg(windows)]
+            {
+                let claude_uri =
+                    fleet_core::file_uri::try_path_to_literal_uri(literal.to_str().unwrap())
+                        .unwrap();
+                check_reference_for(&claude_uri, &home, Claude, |_| Ok(None)).unwrap();
+                assert!(check_reference_for(&uri, &home, Claude, |_| Ok(None)).is_err());
+                check_reference_for(&uri, &home, Codex, |_| Ok(None)).unwrap();
+            }
+            #[cfg(not(windows))]
             for kind in [Claude, Codex] {
                 check_reference_for(&uri, &home, kind, |_| Ok(None)).unwrap();
             }
@@ -1655,8 +1905,8 @@ mod tests {
             .stage_local(rb_sess, "rb-up.txt".into(), b"rb-up".to_vec())
             .await
             .unwrap();
-        let id_of = |p: &Path| directory::file_ino(&File::open(p).unwrap());
-        let orig_id = id_of(&rb_up.path).unwrap();
+        let id_of = |p: &Path| directory::file_ino(&File::open(p).unwrap()).unwrap();
+        let orig_id = id_of(&rb_up.path);
         let ops = store.session_dir(rb_sess).join(".operations");
         assert!(!ops.exists());
         let missing = ext.path().join("missing.txt");
@@ -1694,7 +1944,7 @@ mod tests {
         assert!(ops.is_dir() && fs::read_dir(&ops).unwrap().count() == 0);
         assert!(!store.session_dir(rb_sess).join("rb-up.txt").exists());
         assert_eq!(fs::read(&rb_up.path).unwrap(), b"rb-up");
-        assert_eq!(id_of(&rb_up.path), Some(orig_id));
+        assert_eq!(id_of(&rb_up.path), orig_id);
     }
 
     #[cfg(windows)]
@@ -1790,8 +2040,8 @@ mod tests {
         assert!(!store.session_dir(session).join(&to).exists());
         assert_eq!(fs::read(&first.path).unwrap(), b"first");
         assert_eq!(
-            directory::file_ino(&File::open(&first.path).unwrap()),
-            Some(first_id)
+            directory::file_ino(&File::open(&first.path).unwrap()).unwrap(),
+            first_id
         );
         assert_eq!(fs::read(&second.path).unwrap(), b"second");
     }
@@ -1885,5 +2135,708 @@ mod tests {
         );
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_resolve_rolls_back_promoted_upload() {
+        let exec_tid = std::thread::current().id();
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let up = store
+            .stage_local(session, "cancel.txt".into(), b"payload".to_vec())
+            .await
+            .unwrap();
+        let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx);
+
+        let mut entered = Some(entered_tx);
+        let input = TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&up.path)]);
+        let store_task = store.clone();
+        let handle = tokio::spawn(async move {
+            let _ = store_task
+                .resolve_local_with(session, input, false, None, move |_, _, _, file, _| {
+                    let size = file.metadata()?.len();
+                    let mut head = Vec::new();
+                    (&*file).take(SNIFF_BYTES as u64).read_to_end(&mut head)?;
+                    drop(file);
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.recv();
+                    Ok((size, head))
+                })
+                .await;
+        });
+
+        entered_rx.await.unwrap();
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("cancel.txt").exists());
+        handle.abort();
+        let _ = handle.await;
+        let _ = release_tx.send(());
+        let rollback_tid = done_rx.await.unwrap();
+        assert_ne!(
+            rollback_tid, exec_tid,
+            "in-flight cancel rollback ran on executor thread"
+        );
+
+        assert!(!store.session_dir(session).join("cancel.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"payload");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+
+        // Unread completed PendingResolve dropped on the Tokio executor thread also offloads rollback.
+        let up2 = store
+            .stage_local(session, "unread.txt".into(), b"unread-data".to_vec())
+            .await
+            .unwrap();
+        let orig_id2 = directory::file_ino(&File::open(&up2.path).unwrap()).unwrap();
+        let resolved = store
+            .resolve_local(
+                session,
+                TurnInput::text("u").with_attachments(vec![AttachmentRequest::new(&up2.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!up2.path.exists());
+        assert!(store.session_dir(session).join("unread.txt").exists());
+        let (done_tx2, done_rx2) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx2);
+        let (input2, undo2) = resolved.into_parts();
+        let pending = PendingResolve {
+            inner: Some((input2, Vec::new(), undo2)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+        let unread_tid = done_rx2.await.unwrap();
+        assert_ne!(
+            unread_tid, exec_tid,
+            "unread completed PendingResolve rollback ran on executor thread"
+        );
+        assert!(!store.session_dir(session).join("unread.txt").exists());
+        assert_eq!(fs::read(&up2.path).unwrap(), b"unread-data");
+        assert_eq!(
+            directory::file_ino(&File::open(&up2.path).unwrap()).unwrap(),
+            orig_id2
+        );
+    }
+
+    #[test]
+    fn cancel_resolve_rolls_back_when_runtime_is_shut_down() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let (base, ext, session) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            SessionId::new(),
+        );
+        let store = Attachments::new(&Paths::new(base.path()));
+        let ext_path = ext.path().join("shut-ext.txt");
+        fs::write(&ext_path, b"ext-body").unwrap();
+
+        let (up, orig_id, input, undo) = rt.block_on(async {
+            let up = store
+                .stage_local(session, "shut-up.txt".into(), b"staged-body".to_vec())
+                .await
+                .unwrap();
+            let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+            let resolved = store
+                .resolve_local(
+                    session,
+                    TurnInput::text("s").with_attachments(vec![
+                        AttachmentRequest::new(&up.path),
+                        AttachmentRequest::new(&ext_path),
+                    ]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (input, undo) = resolved.into_parts();
+            (up, orig_id, input, undo)
+        });
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("shut-up.txt").exists());
+        assert!(store.session_dir(session).join("shut-ext.txt").exists());
+
+        rt.shutdown_timeout(std::time::Duration::ZERO);
+        let _entered = handle.enter();
+        let pending = PendingResolve {
+            inner: Some((input, Vec::new(), undo)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+
+        assert!(!store.session_dir(session).join("shut-up.txt").exists());
+        assert!(!store.session_dir(session).join("shut-ext.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"staged-body");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_file_reopen_failure_discards_promoted_copy() {
+        let (base, ext) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = Directory::session(base.path(), SessionId::new()).unwrap();
+        let src_path = ext.path().join("ext.txt");
+        fs::write(&src_path, b"payload").unwrap();
+
+        let err = copy_file_with_reopen(File::open(&src_path).unwrap(), &dir, "ext.txt", |_, _| {
+            Err(io::Error::other("injected reopen error"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(!dir.path.join("ext.txt").exists());
+        assert_eq!(
+            dir.existing(".operations".as_ref())
+                .unwrap()
+                .count()
+                .unwrap(),
+            0
+        );
+
+        let swap_err = copy_file_with_reopen(
+            File::open(&src_path).unwrap(),
+            &dir,
+            "swap.txt",
+            |d, leaf| {
+                let target = d.path.join(leaf);
+                fs::remove_file(&target)?;
+                let mut rep = d.create("swap.txt")?;
+                rep.write_all(b"replacement")?;
+                rep.sync_all()?;
+                drop(rep);
+                d.entry(leaf)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(swap_err.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read(dir.path.join("swap.txt")).unwrap(), b"replacement");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserved_device_names_use_prefix_and_advance_on_collision() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = Directory::session(base.path(), SessionId::new()).unwrap();
+        for (input, first, second) in [
+            ("con.txt", "file-con.txt", "file-con-2.txt"),
+            ("nul", "file-nul", "file-nul-2"),
+            ("aux.md", "file-aux.md", "file-aux-2.md"),
+            ("com1.txt", "file-com1.txt", "file-com1-2.txt"),
+        ] {
+            let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(leaf, OsStr::new(first));
+            let (next, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(next, OsStr::new(second));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_resolve_local_maps_sharing_violation_to_conflict() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let staged = store
+            .stage_local(session, "note.txt".into(), b"hello".to_vec())
+            .await
+            .unwrap();
+        let _promoted = store
+            .resolve_local(
+                session,
+                TurnInput::text("a").with_attachments(vec![AttachmentRequest::new(&staged.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let stored_path = store.session_dir(session).join("note.txt");
+        let _reattached = store
+            .resolve_local(
+                session,
+                TurnInput::text("b").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let _del = fs::OpenOptions::new()
+            .access_mode(fleet_core::win_fs::DELETE)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .open(&stored_path)
+            .unwrap();
+        let err = store
+            .resolve_local(
+                session,
+                TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict, "{err:?}");
+    }
+
+    #[cfg(windows)]
+    async fn test_claude_kernel(
+        home: &Path,
+    ) -> (Arc<crate::kernel::Kernel>, crate::server::InstanceLock) {
+        let paths = Paths::new(home);
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+        (kernel, lock)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_bound_resource_renders_as_at_mention_with_client_composed() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::TurnId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{CloseMode, HarnessDriver as _, SessionSpec};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let note = work.join("note#appendix.md");
+        fs::write(&note, b"synthetic").unwrap();
+        let expected_native =
+            fleet_core::file_uri::strip_verbatim(&note.canonicalize().unwrap().to_string_lossy());
+        let input_uri =
+            fleet_core::file_uri::try_path_to_literal_uri(note.to_str().unwrap()).unwrap();
+        let scope = ReferenceScope {
+            kind: HarnessKind::Claude,
+            owner: None,
+            cwd: work.clone(),
+        };
+        let receiver = Some((Arc::clone(&kernel.worktrees), scope));
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+
+        // Reject unverified backslash, UNC, and traversal URIs for Claude.
+        for bad in [
+            format!("file://{}", note.display()),
+            "file://filesrv/share/note.md".to_owned(),
+            "file:///C:/work/../other.md".to_owned(),
+        ] {
+            let bad_input = TurnInput::blocks(vec![ContentBlock::resource(bad.clone())]);
+            assert!(
+                attachments
+                    .reference_blocks(&bad_input, receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        let mut turn_input = TurnInput::blocks(vec![
+            ContentBlock::Text {
+                text: "/compact".into(),
+            },
+            ContentBlock::resource(&input_uri),
+        ]);
+        let bound = attachments
+            .reference_blocks(&turn_input, receiver, false)
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1);
+        let (idx, block) = bound.into_iter().next().unwrap();
+        assert_eq!(idx, 1);
+        let ContentBlock::Resource { ref uri, .. } = block else {
+            panic!("expected bound resource block");
+        };
+        assert!(
+            uri.starts_with("file:///"),
+            "bound URI must be canonical: {uri}"
+        );
+        assert!(
+            !uri.contains('\\'),
+            "bound URI must not contain backslashes: {uri}"
+        );
+        turn_input.content[idx] = block;
+
+        // Send the daemon-bound TurnInput through a real ClaudeSession and inspect
+        // the exact NDJSON user frame written to Claude's stdin.
+        let frame_path = base.path().join("user-frame.json");
+        let fixture_src = base.path().join("claude_echo_fixture.rs");
+        let fixture_exe = base.path().join("claude_echo_fixture.exe");
+        fs::write(
+            &fixture_src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+
+fn main() {
+    let frame_path = std::path::PathBuf::from(__FRAME_PATH__);
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.expect("stdin line");
+        if line.contains("\"subtype\":\"initialize\"") {
+            let key = "\"request_id\":\"";
+            let start = line.find(key).expect("request_id") + key.len();
+            let end = line[start..].find('"').expect("closing quote") + start;
+            let req_id = &line[start..end];
+            writeln!(
+                stdout,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}"
+            )
+            .expect("write init ok");
+            stdout.flush().expect("flush");
+        } else if line.contains("\"type\":\"user\"") {
+            std::fs::write(&frame_path, &line).expect("write captured user frame");
+            writeln!(
+                stdout,
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"total_cost_usd\":0.0,\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}"
+            )
+            .expect("write result");
+            stdout.flush().expect("flush");
+        }
+    }
+}
+"#
+            .replace("__FRAME_PATH__", &format!("{frame_path:?}")),
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&fixture_exe)
+            .output()
+            .expect("compile claude echo fixture");
+        assert!(
+            output.status.success(),
+            "rustc echo fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: fixture_exe,
+                runtime_dir: Some(home.join("run")),
+                ..ClaudeConfig::default()
+            },
+            fleet_proc::Supervisor::new(),
+        );
+        let (sink, mut events) = fleet_harness::sink::channel(32);
+        let spec = SessionSpec::new(SessionId::new(), HarnessKind::Claude, work);
+        let session = driver.open(spec, sink).await.unwrap();
+        session.start_turn(TurnId::new(), turn_input).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(
+                    ev,
+                    fleet_harness::HarnessEvent::Event(
+                        fleet_core::event::EventKind::TurnEnded { .. }
+                    )
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn completed");
+        let _ = session.close(CloseMode::Stop).await;
+        driver.shutdown().await;
+
+        let wire: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&frame_path).unwrap()).unwrap();
+        assert_eq!(
+            wire.get("client_composed"),
+            Some(&serde_json::Value::Bool(true)),
+            "daemon-bound Windows resource must set client_composed: {wire}"
+        );
+        assert_eq!(
+            wire["message"]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "/compact"},
+                {"type": "text", "text": format!("@{expected_native}")}
+            ])
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_cwd_relative_file_uri_binds_to_canonical_drive_uri() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let notes = work.join("notes.md");
+        let readme = work.join("README");
+        let spaced = work.join("my file.txt");
+        let cafe = work.join("caf\u{00e9}.txt");
+        let nested = sub.join("notes.md");
+        let protected = home.join("daemon-state.txt");
+        fs::write(&notes, b"synthetic").unwrap();
+        fs::write(&readme, b"synthetic").unwrap();
+        fs::write(&spaced, b"synthetic").unwrap();
+        fs::write(&cafe, b"synthetic").unwrap();
+        fs::write(&nested, b"synthetic").unwrap();
+        fs::write(&protected, b"synthetic").unwrap();
+
+        let expected_work = fleet_core::file_uri::try_path_to_literal_uri(
+            work.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_notes = fleet_core::file_uri::try_path_to_literal_uri(
+            notes.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_readme = fleet_core::file_uri::try_path_to_literal_uri(
+            readme.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_spaced = fleet_core::file_uri::try_path_to_literal_uri(
+            spaced.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_cafe = fleet_core::file_uri::try_path_to_literal_uri(
+            cafe.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_nested = fleet_core::file_uri::try_path_to_literal_uri(
+            nested.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let trimmed_upper_drive = format!("  {}", expected_notes.replacen("file://", "FILE://", 1));
+        let encoded_upper_spaced = format!("FILE://{}/my%20file.txt", &expected_work[7..]);
+        let encoded_cafe = format!("{expected_work}/caf%C3%A9.txt");
+        let encoded_localhost_spaced =
+            format!("file://localhost{}/my%20file.txt", &expected_work[7..]);
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+        let sub_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: sub.clone(),
+            },
+        ));
+        let protected_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: home.clone(),
+            },
+        ));
+
+        for (raw, receiver, expected) in [
+            ("file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://notes.md", &work_receiver, &expected_notes),
+            ("  file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://README", &work_receiver, &expected_readme),
+            ("  file://my file.txt", &work_receiver, &expected_spaced),
+            ("file://./notes.md", &work_receiver, &expected_notes),
+            ("FILE://./notes.md", &work_receiver, &expected_notes),
+            ("file://./sub/notes.md", &work_receiver, &expected_nested),
+            ("file://notes.md", &sub_receiver, &expected_nested),
+            ("file://.", &work_receiver, &expected_work),
+            ("file://./", &work_receiver, &expected_work),
+            (
+                trimmed_upper_drive.as_str(),
+                &work_receiver,
+                &expected_notes,
+            ),
+            (
+                encoded_upper_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+            (encoded_cafe.as_str(), &work_receiver, &expected_cafe),
+            (
+                encoded_localhost_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            let bound = attachments
+                .reference_blocks(&input, receiver.clone(), false)
+                .await
+                .unwrap_or_else(|err| panic!("expected cwd-relative literal {raw} to bind: {err}"));
+            assert_eq!(bound.len(), 1, "{raw}");
+            let (idx, ContentBlock::Resource { uri, .. }) = &bound[0] else {
+                panic!("expected bound resource block for {raw}");
+            };
+            assert_eq!(*idx, 0);
+            assert_eq!(uri, expected, "{raw}");
+            assert!(uri.starts_with("file:///"), "{uri}");
+            assert!(!uri.contains('\\'), "{uri}");
+        }
+
+        for bad in [
+            "file://CON",
+            "file://CONIN$",
+            "file://notes.md.",
+            "file://notes.md ",
+            "file://..",
+            "file://../notes.md",
+            "file://./sub/../notes.md",
+            "file://notes.md:ads",
+            "file://%2e%2e",
+            "file://notes.md?x=1",
+            "file://notes.md#frag",
+            r"file://.\notes.md",
+            r"file://./sub\notes.md",
+            "file://missing.md",
+            "file://./missing.md",
+            "file://./pipe/x",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Protected-store checks apply to bare and dot-prefixed cwd-relative literals.
+        for protected_raw in ["file://daemon-state.txt", "file://./daemon-state.txt"] {
+            let protected_input = TurnInput::blocks(vec![ContentBlock::resource(protected_raw)]);
+            assert!(
+                attachments
+                    .reference_blocks(&protected_input, protected_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected protected-store refusal for {protected_raw}"
+            );
+        }
+
+        // Without a cwd receiver, cwd-relative literals are refused.
+        for raw in ["file://notes.md", "file://./notes.md", "file://."] {
+            let no_cwd = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            assert!(
+                attachments
+                    .reference_blocks(&no_cwd, None, false)
+                    .await
+                    .is_err(),
+                "expected refusal without cwd for {raw}"
+            );
+        }
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_unc_and_verbatim_file_uris_refused_with_zero_probes() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("notes.md"), b"synthetic").unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+
+        for bad in [
+            "file://server/share/notes.md",
+            "file://sub/notes.md",
+            "file:////server/share/notes.md",
+            r"file:///\\server\share\notes.md",
+            r"file:///\\?\C:\work\notes.md",
+            "file://CON",
+            "file://notes.md.",
+            "file://..",
+            "file://../notes.md",
+            "file://notes.md:ads",
+            "file://%2e%2e",
+            "file://notes.md?x=1",
+            "file://notes.md#frag",
+            "file:///C:/work/my%2",
+            "file:///C:/work/my%ZZ",
+            "file:///C:/work/my%00file.txt",
+            "file:///C:/work/a%2Fb.txt",
+            "file:///C:/work/a%5Cb.txt",
+            "file:///C:/work/bad%FF.txt",
+            "file:///C:/work/%2e%2e/other.txt",
+            "file:///C:/work/notes.md%3Aads",
+            "file:///C:/work/C%4FN",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+            assert_eq!(
+                attachments.access_counts(),
+                (0, 0),
+                "expected zero filesystem probes for {bad}"
+            );
+        }
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 }

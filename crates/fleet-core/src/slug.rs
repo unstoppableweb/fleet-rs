@@ -27,6 +27,39 @@ const WORDS: &[&str] = &[
 
 const SUFFIX_ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
+/// Reports whether `name` uses a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`-`COM9`,
+/// `LPT0`-`LPT9`, including superscript digits U+00B9..=U+00B3), matching
+/// the stem before any `.` after stripping trailing `.` and spaces.
+#[must_use]
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split_once('.').map_or(trimmed, |(s, _)| s);
+    let stem = stem.trim_end_matches(' ');
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let mut chars = stem.get(3..).unwrap_or("").chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let sup = matches!(ch, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+    let head = &stem.as_bytes()[..3];
+    (head.eq_ignore_ascii_case(b"com") && (matches!(ch, '1'..='9') || sup))
+        || (head.eq_ignore_ascii_case(b"lpt") && (ch.is_ascii_digit() || sup))
+}
+
+fn is_valid_slug_syntax(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
 /// A short human-readable alias, unique-ish by construction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "CompactString", into = "CompactString")]
@@ -50,16 +83,24 @@ impl Slug {
     }
 
     /// Accepts a caller-provided slug if it is safe as a path segment and git
-    /// branch component: 1–64 chars of `[a-z0-9-]`, not starting or ending
-    /// with `-`.
+    /// branch component: 1-64 chars of `[a-z0-9-]`, not starting or ending
+    /// with `-` (and on Windows, not a reserved DOS device name).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let ok = (1..=64).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !s.starts_with('-')
-            && !s.ends_with('-');
-        ok.then(|| Self(CompactString::from(s)))
+        Self::parse_reason(s).ok()
+    }
+
+    /// Validates a caller-provided slug and returns a diagnostic reason on
+    /// rejection.
+    pub fn parse_reason(s: &str) -> Result<Self, &'static str> {
+        if !is_valid_slug_syntax(s) {
+            return Err("expected 1-64 chars of [a-z0-9-], not starting or ending with `-`");
+        }
+        #[cfg(windows)]
+        if is_windows_reserved_name(s) {
+            return Err("name is a Windows reserved device name");
+        }
+        Ok(Self(CompactString::from(s)))
     }
 
     /// The slug text.
@@ -73,7 +114,9 @@ impl TryFrom<CompactString> for Slug {
     type Error = InvalidSlug;
 
     fn try_from(s: CompactString) -> Result<Self, Self::Error> {
-        Self::parse(&s).ok_or(InvalidSlug)
+        is_valid_slug_syntax(&s)
+            .then_some(Self(s))
+            .ok_or(InvalidSlug)
     }
 }
 
@@ -110,16 +153,117 @@ mod tests {
     fn parse_rejects_unsafe_input() {
         for bad in ["", "-a", "a-", "A", "a/b", "a b", "..", &"a".repeat(65)] {
             assert_eq!(Slug::parse(bad), None, "{bad:?}");
+            let reason = Slug::parse_reason(bad).unwrap_err();
+            assert!(reason.contains("1-64 chars"), "{bad:?}: {reason}");
         }
-        assert!(Slug::parse("feature-42").is_some());
+        for reserved in [
+            "con", "prn", "aux", "nul", "com1", "com9", "lpt0", "lpt1", "lpt9",
+        ] {
+            #[cfg(windows)]
+            {
+                assert_eq!(Slug::parse(reserved), None, "{reserved:?}");
+                let reason = Slug::parse_reason(reserved).unwrap_err();
+                assert!(
+                    reason.contains("Windows reserved device name"),
+                    "{reserved:?}: {reason}"
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    Slug::parse(reserved).as_ref().map(Slug::as_str),
+                    Some(reserved),
+                    "{reserved:?}"
+                );
+            }
+        }
+        for ok in [
+            "feature-42",
+            "con2",
+            "console",
+            "null",
+            "com0",
+            "com10",
+            "lpt10",
+            "my-con",
+            "con-1",
+            "aux-helper",
+        ] {
+            assert!(Slug::parse(ok).is_some(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_name_matches_stems_and_extensions() {
+        for reserved in [
+            "CON",
+            "PrN",
+            "AUX",
+            "nul",
+            "con.txt",
+            "NUL.tar.gz",
+            "aux.tar.gz",
+            "NUL.",
+            "NUL . . ",
+            "com1.",
+            "aux ",
+            "prn .txt",
+            "con..txt",
+            "COM1",
+            "com9.log",
+            "LPT0",
+            "lpt1",
+            "lpt9.dat",
+            "CONIN$",
+            "conout$.txt",
+            "com\u{00B9}",
+            "COM\u{00B2}.txt",
+            "lpt\u{00B3}.md",
+        ] {
+            assert!(is_windows_reserved_name(reserved), "{reserved:?}");
+        }
+        for safe in [
+            "",
+            ".",
+            "..",
+            ".con",
+            " con",
+            "con2",
+            "console",
+            "null",
+            "com0",
+            "com10",
+            "lpt10",
+            "my-con",
+            "aux_1",
+            "file-con.txt",
+            "foo.",
+            "foo ",
+            "com1a",
+            "com\u{00B2}x",
+            "a\u{00E9}b",
+            "a.txt",
+        ] {
+            assert!(!is_windows_reserved_name(safe), "{safe:?}");
+        }
     }
 
     #[test]
     fn deserialize_validates() {
-        assert!(serde_json::from_str::<Slug>("\"../x\"").is_err());
+        for bad in ["\"../x\"", "\"UPPER\"", "\"\"", "\"-a\""] {
+            assert!(serde_json::from_str::<Slug>(bad).is_err(), "{bad}");
+        }
         assert_eq!(
             serde_json::from_str::<Slug>("\"ok-1\"").unwrap().as_str(),
             "ok-1"
         );
+        for existing in ["aux", "con", "com1", "lpt0"] {
+            #[cfg(windows)]
+            assert_eq!(Slug::parse(existing), None, "{existing}");
+            #[cfg(not(windows))]
+            assert!(Slug::parse(existing).is_some(), "{existing}");
+            let decoded: Slug = serde_json::from_str(&format!("\"{existing}\"")).unwrap();
+            assert_eq!(decoded.as_str(), existing);
+        }
     }
 }

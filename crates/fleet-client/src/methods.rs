@@ -335,23 +335,57 @@ impl Client {
     pub async fn shutdown_and_wait(&self, timeout: Duration) -> Result<()> {
         let pid = self.daemon().pid;
         #[cfg(windows)]
+        {
+            self.shutdown_and_wait_windows(pid, timeout).await
+        }
+        #[cfg(not(windows))]
+        {
+            self.shutdown().await?;
+            // The daemon says Goodbye once it starts stopping; the process is
+            // gone some time after.
+            let _ = tokio::time::timeout(timeout, self.closed()).await;
+            crate::process::wait_for_exit(pid, timeout).await
+        }
+    }
+
+    #[cfg(windows)]
+    async fn shutdown_and_wait_windows(&self, pid: u32, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let fallback_handle = if self.server_process().is_some() {
             None
         } else {
             crate::process::open_exit_handle(pid)
         };
-        self.shutdown().await?;
-        // The daemon says Goodbye once it starts stopping; the process is
-        // gone some time after.
-        let _ = tokio::time::timeout(timeout, self.closed()).await;
-        #[cfg(windows)]
-        if let Some(handle) = self.server_process().or_else(|| {
+        let handle = self.server_process().or_else(|| {
             use std::os::windows::io::AsHandle;
             fallback_handle.as_ref().map(AsHandle::as_handle)
-        }) {
-            return crate::process::wait_for_exit_handle(handle, timeout).await;
+        });
+        match tokio::time::timeout_at(deadline, self.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                if let Some(handle) = handle
+                    && crate::process::is_handle_exited(handle)
+                {
+                    return Ok(());
+                }
+                return Err(ClientError::Timeout {
+                    method: "shutdown",
+                    after: timeout,
+                });
+            }
         }
-        crate::process::wait_for_exit(pid, timeout).await
+        if let Some(handle) = handle {
+            tokio::select! {
+                res = crate::process::wait_for_exit_handle_until(handle, deadline, timeout) => {
+                    return res;
+                }
+                _ = self.closed() => {}
+            }
+            return crate::process::wait_for_exit_handle_until(handle, deadline, timeout).await;
+        }
+        let _ = tokio::time::timeout_at(deadline, self.closed()).await;
+        crate::process::wait_for_exit_until(pid, deadline, timeout).await
     }
 
     // -- projects -------------------------------------------------------------
