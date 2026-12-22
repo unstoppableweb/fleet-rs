@@ -146,7 +146,20 @@ unsafe extern "system" {
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
+    fn GetFullPathNameW(name: *const u16, cap: u32, buf: *mut u16, file_part: *mut *mut u16)
+    -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
+    fn LCMapStringEx(
+        locale: *const u16,
+        flags: u32,
+        src: *const u16,
+        src_len: i32,
+        dst: *mut u16,
+        dst_len: i32,
+        ver: H,
+        res: H,
+        sort: usize,
+    ) -> i32;
     fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
     fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
     fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
@@ -1980,39 +1993,89 @@ fn split_verbatim_drive_steps(raw: &[u16]) -> io::Result<(u8, Vec<WalkStep>)> {
     Ok((drive, steps))
 }
 
-fn split_local_drive_steps(path: &Path) -> io::Result<(u8, Vec<WalkStep>)> {
+const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+
+/// Folds UTF-16 code units with Windows ordinal 1:1 uppercase mapping.
+///
+/// ASCII letters fold directly, non-surrogate BMP code units fold through
+/// `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE)`, and UTF-16 surrogates remain
+/// unchanged so lone surrogates stay lossless.
+#[must_use]
+pub fn fold_utf16_ordinal(units: &[u16]) -> Vec<u16> {
+    const INVARIANT: [u16; 1] = [0];
+    let mut folded = Vec::with_capacity(units.len());
+    for &u in units {
+        if u < 0x80 {
+            folded.push(if (0x61..=0x7A).contains(&u) {
+                u - 32
+            } else {
+                u
+            });
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            folded.push(u);
+        } else {
+            let mut out = 0u16;
+            // SAFETY: `INVARIANT` is NUL-terminated; `&raw const u` and `&raw mut out` each point
+            // to one valid `u16` code unit for `LCMapStringEx`.
+            let n = unsafe {
+                LCMapStringEx(
+                    INVARIANT.as_ptr(),
+                    LCMAP_UPPERCASE,
+                    &raw const u,
+                    1,
+                    &raw mut out,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    0,
+                )
+            };
+            folded.push(if n == 1 { out } else { u });
+        }
+    }
+    folded
+}
+
+fn full_win32_path_wide(raw: &[u16]) -> io::Result<Vec<u16>> {
+    let mut input = Vec::with_capacity(raw.len() + 1);
+    input.extend_from_slice(raw);
+    input.push(0);
+    let mut buf = vec![0u16; input.len().max(260)];
+    loop {
+        let cap = u32::try_from(buf.len())
+            .map_err(|_| err_k(ErrorKind::InvalidInput, "path too long"))?;
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buf` holds `cap` writable `u16` units.
+        let n = unsafe { GetFullPathNameW(input.as_ptr(), cap, buf.as_mut_ptr(), null_mut()) };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = usize::try_from(n).unwrap_or(0);
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn split_local_drive_steps(path: &Path) -> io::Result<(u8, Vec<WalkStep>, bool)> {
     let inv = |m| err_k(ErrorKind::InvalidInput, m);
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
     if raw.is_empty() || raw.contains(&0) {
         return Err(inv("empty or NUL path"));
     }
     if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
-        return split_verbatim_drive_steps(&raw[4..]);
+        let want_dir = raw.last() == Some(&u16::from(b'\\'));
+        let (drive, steps) = split_verbatim_drive_steps(&raw[4..])?;
+        return Ok((drive, steps, want_dir));
     }
     if !is_ascii_drive_root_prefix(&raw) {
         return Err(inv("path must be on a local drive"));
     }
-    let drive = u8::try_from(raw[0]).map_err(|_| inv("invalid drive letter"))?;
-    let mut steps = Vec::new();
-    for seg in raw[3..].split(|&u| is_sep(u)).filter(|s| !s.is_empty()) {
-        if seg == [u16::from(b'.')] {
-            continue;
-        }
-        if seg == [u16::from(b'.'), u16::from(b'.')] {
-            steps.pop();
-            continue;
-        }
-        let mut end = seg.len();
-        while end > 0 && matches!(seg[end - 1], 0x20 | 0x2E) {
-            end -= 1;
-        }
-        let trimmed = &seg[..end];
-        if trimmed.is_empty() || trimmed.contains(&u16::from(b':')) {
-            return Err(inv("invalid path component"));
-        }
-        steps.push(WalkStep::Name(OsString::from_wide(trimmed)));
-    }
-    Ok((drive, steps))
+    let normalized = full_win32_path_wide(&raw)?;
+    let want_dir = normalized.last() == Some(&u16::from(b'\\'));
+    let (drive, steps) = split_verbatim_drive_steps(&normalized)?;
+    Ok((drive, steps, want_dir))
 }
 
 fn parse_relative_reparse_steps(target: &Path) -> io::Result<Vec<WalkStep>> {
@@ -2111,20 +2174,21 @@ fn open_child_reparse_inspect(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(h) })
 }
 
-/// Walks `path` component by component without following reparse points and verifies that every
-/// encountered symlink or mount point stays on drives accepted by `is_local_drive`.
+/// Walks `path` component by component without following reparse points, verifying that every
+/// encountered symlink or mount point stays on drives accepted by `is_local_drive`, and returns
+/// the opened handle to the final entry.
 ///
 /// # Errors
 /// Returns `InvalidInput` when any component or reparse target leaves accepted local drives or
 /// exceeds the hop bound, `NotFound` or `NotADirectory` when traversal cannot continue, or the
 /// underlying OS error.
-pub fn verify_local_reparse_chain_with(
+pub fn resolve_local_reparse_handle_with(
     path: &Path,
     is_local_drive: &mut dyn FnMut(u8) -> bool,
-) -> io::Result<()> {
+) -> io::Result<File> {
     use std::collections::VecDeque;
 
-    let (drive, initial_steps) = split_local_drive_steps(path)?;
+    let (drive, initial_steps, want_dir) = split_local_drive_steps(path)?;
     if !is_local_drive(drive) {
         return Err(err_k(
             ErrorKind::InvalidInput,
@@ -2153,12 +2217,16 @@ pub fn verify_local_reparse_chain_with(
                 let child = open_child_reparse_inspect(cur, &name)?;
                 match read_reparse_target(&child)? {
                     ReparseTarget::None => {
-                        if !pending.is_empty() {
-                            if !file_identity(&child)?.is_dir() {
+                        if pending.is_empty() {
+                            if want_dir && !file_identity(&child)?.is_dir() {
                                 return Err(io::Error::from(ErrorKind::NotADirectory));
                             }
-                            stack.push(child);
+                            return Ok(child);
                         }
+                        if !file_identity(&child)?.is_dir() {
+                            return Err(io::Error::from(ErrorKind::NotADirectory));
+                        }
+                        stack.push(child);
                     }
                     ReparseTarget::Unsupported => {
                         return Err(err_k(
@@ -2205,7 +2273,21 @@ pub fn verify_local_reparse_chain_with(
             }
         }
     }
-    Ok(())
+    stack.pop().ok_or_else(|| io::Error::other("no root"))
+}
+
+/// Walks `path` component by component without following reparse points and verifies that every
+/// encountered symlink or mount point stays on drives accepted by `is_local_drive`.
+///
+/// # Errors
+/// Returns `InvalidInput` when any component or reparse target leaves accepted local drives or
+/// exceeds the hop bound, `NotFound` or `NotADirectory` when traversal cannot continue, or the
+/// underlying OS error.
+pub fn verify_local_reparse_chain_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> io::Result<()> {
+    resolve_local_reparse_handle_with(path, is_local_drive).map(|_| ())
 }
 
 #[cfg(test)]
@@ -3374,6 +3456,42 @@ pub(crate) mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
+
+        // Interior trailing space stays distinct from the trimmed sibling under Win32 rules.
+        std::fs::create_dir_all(root.path().join("spdir").join("unc_junc")).unwrap();
+        let spdir_space = PathBuf::from(format!(r"{}\spdir ", canon_root.display()));
+        std::fs::create_dir(&spdir_space).unwrap();
+        let _cleanup_spdir_space = RemoveVerbatimDir(spdir_space.clone());
+        let spdir_space_unc = spdir_space.join("unc_junc");
+        create_raw_junction(
+            &spdir_space_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_spdir_space_unc = RemoveVerbatimDir(spdir_space_unc);
+        let non_verbatim_space = PathBuf::from(format!(r"{plain_root}\spdir \unc_junc"));
+        assert_eq!(
+            resolve_local_reparse_handle_with(&non_verbatim_space, &mut allow_fixed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Verified leaf handle resolves to the same final path as canonicalize.
+        let ok_handle =
+            resolve_local_reparse_handle_with(&ok_junc.join("sub"), &mut allow_fixed).unwrap();
+        assert_eq!(
+            handle_final_path(&ok_handle).unwrap(),
+            std::fs::canonicalize(target.join("sub")).unwrap()
+        );
+
+        // Ordinal UTF-16 case folding keeps sharp-s distinct from SS and folds BMP case pairs.
+        let fold = |s: &str| fold_utf16_ordinal(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(fold("Foo"), fold("FOO"));
+        assert_ne!(fold("Stra\u{00DF}e"), fold("Strasse"));
+        assert_eq!(fold("\u{1F80}"), fold("\u{1F88}"));
+        assert_eq!(fold_utf16_ordinal(&[0xD800, 0x0061]), vec![0xD800, 0x0041]);
     }
 
     #[test]

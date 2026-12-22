@@ -1932,7 +1932,7 @@ where
     Ok((url, same))
 }
 
-fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
+fn remote_url_parts_for(url: &str, windows: bool) -> Option<(&str, &str)> {
     let (prefix, rest) = url.split_once(':')?;
     // Git treats a slash before the first colon as a local path. An SCP
     // username is optional: host:repo is just as remote as git@host:repo.
@@ -1943,8 +1943,7 @@ fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    #[cfg(windows)]
-    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+    if windows && prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
         return None;
     }
     Some((prefix, rest))
@@ -1952,6 +1951,10 @@ fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
 
 /// Checks URL shape before a source can reach git or a project event.
 fn validate_source_syntax(url: &str) -> ServiceResult<()> {
+    validate_source_syntax_for(url, cfg!(windows))
+}
+
+fn validate_source_syntax_for(url: &str, windows: bool) -> ServiceResult<()> {
     let invalid = || {
         ServiceError::invalid(
             "source must be a git URL; switching to a local path is not supported",
@@ -1960,7 +1963,7 @@ fn validate_source_syntax(url: &str) -> ServiceResult<()> {
     if url.starts_with('-') || url.chars().any(char::is_control) || Path::new(url).is_absolute() {
         return Err(invalid());
     }
-    let (prefix, rest) = remote_url_parts(url).ok_or_else(invalid)?;
+    let (prefix, rest) = remote_url_parts_for(url, windows).ok_or_else(invalid)?;
     // Git's transport::address form invokes a remote helper, which can
     // interpret the address differently and bypass the URI checks below.
     if rest.starts_with(':') {
@@ -1968,7 +1971,7 @@ fn validate_source_syntax(url: &str) -> ServiceResult<()> {
             "remote-helper source syntax is not supported; use a direct git URL",
         ));
     }
-    if prefix.eq_ignore_ascii_case("file") && !rest.starts_with("//") {
+    if windows && prefix.eq_ignore_ascii_case("file") && !rest.starts_with("//") {
         return Err(invalid());
     }
     let is_scheme = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -2230,39 +2233,33 @@ fn check_stored_source(source: &ProjectSource) -> ServiceResult<()> {
 }
 
 fn remote_source_path(url: &str) -> ServiceResult<Option<(PathBuf, bool)>> {
-    #[cfg(windows)]
-    {
-        validate_source_syntax(url)?;
-        if let Some((scheme, _)) = url.split_once("://")
-            && scheme.eq_ignore_ascii_case("file")
-        {
-            return parse_local_file_url(url).map(|path| Some((path, false)));
-        }
-        Ok(None)
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some((scheme, _)) = url.split_once("://")
-            && scheme.eq_ignore_ascii_case("file")
-        {
-            return parse_local_file_url(url).map(|path| Some((path, false)));
-        }
-        let path = Path::new(url);
-        if !path.is_absolute()
-            && let Some((prefix, rest)) = remote_url_parts(url)
-        {
-            if prefix.eq_ignore_ascii_case("file") && !rest.starts_with("//") {
-                return Err(ServiceError::invalid(
-                    "use an absolute file:// URL without percent encoding",
-                ));
-            }
-            return Ok(None);
-        }
-        require_local_path_syntax(path, "source path")?;
-        Ok(Some((path.to_owned(), true)))
-    }
+    remote_source_path_for(url, cfg!(windows))
 }
 
+fn remote_source_path_for(url: &str, windows: bool) -> ServiceResult<Option<(PathBuf, bool)>> {
+    if windows {
+        validate_source_syntax_for(url, true)?;
+        if let Some((scheme, _)) = url.split_once("://")
+            && scheme.eq_ignore_ascii_case("file")
+        {
+            return parse_local_file_url_for(url, true).map(|path| Some((path, false)));
+        }
+        return Ok(None);
+    }
+    if let Some((scheme, _)) = url.split_once("://")
+        && scheme.eq_ignore_ascii_case("file")
+    {
+        return parse_local_file_url_for(url, false).map(|path| Some((path, false)));
+    }
+    let path = Path::new(url);
+    if !path.is_absolute() && remote_url_parts_for(url, false).is_some() {
+        return Ok(None);
+    }
+    require_local_path_syntax(path, "source path")?;
+    Ok(Some((path.to_owned(), true)))
+}
+
+#[cfg(all(not(windows), test))]
 fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
     parse_local_file_url_for(url, cfg!(windows))
 }
@@ -2536,8 +2533,8 @@ async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
             let mut cache = DriveCache::new(is_local_windows_drive);
             let canon = canonicalize_local_windows_sync(
                 &owned,
-                fleet_core::win_fs::verify_local_reparse_chain_with,
-                |p| std::fs::canonicalize(p),
+                fleet_core::win_fs::resolve_local_reparse_handle_with,
+                |file| fleet_core::win_fs::handle_final_path(&file),
                 |d| cache.check(d),
             )?;
             ordinary_git_path_with(&canon, |d| cache.check(d), path_stable_id)
@@ -2659,18 +2656,7 @@ fn checkout_key_spelling(path: &Path) -> CheckoutKey {
     } else {
         out.truncate(end);
     }
-    let mut folded = Vec::with_capacity(out.len());
-    for item in char::decode_utf16(out) {
-        match item {
-            Ok(ch) => {
-                let mut buf = [0u16; 2];
-                for up in ch.to_uppercase() {
-                    folded.extend_from_slice(up.encode_utf16(&mut buf));
-                }
-            }
-            Err(err) => folded.push(err.unpaired_surrogate()),
-        }
-    }
+    let folded = fleet_core::win_fs::fold_utf16_ordinal(&out);
     CheckoutKey(CheckoutKeyInner::WindowsSpelling(folded))
 }
 
@@ -2679,9 +2665,9 @@ pub(crate) fn checkout_key(path: &Path) -> CheckoutKey {
     {
         let mut cache = DriveCache::new(is_local_windows_drive);
         if windows_local_drive_letter(path).is_some_and(|d| cache.check(d))
-            && fleet_core::win_fs::verify_local_reparse_chain_with(path, &mut |d| cache.check(d))
-                .is_ok()
-            && let Ok(id) = path_stable_id(path)
+            && let Ok(file) =
+                fleet_core::win_fs::resolve_local_reparse_handle_with(path, &mut |d| cache.check(d))
+            && let Ok(id) = handle_dir_id(&file)
             && matches!(id.0, WindowsAuthority::Local)
         {
             return CheckoutKey(CheckoutKeyInner::WindowsId(id));
@@ -2760,10 +2746,10 @@ fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
 }
 
 #[cfg(windows)]
-fn canonicalize_local_windows_sync(
+fn canonicalize_local_windows_sync<T>(
     path: &Path,
-    precheck_fn: impl FnOnce(&Path, &mut dyn FnMut(u8) -> bool) -> std::io::Result<()>,
-    canon_fn: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    precheck_fn: impl FnOnce(&Path, &mut dyn FnMut(u8) -> bool) -> std::io::Result<T>,
+    canon_fn: impl FnOnce(T) -> std::io::Result<PathBuf>,
     is_local_drive: impl FnMut(u8) -> bool,
 ) -> std::io::Result<PathBuf> {
     let Some(in_drive) = windows_local_drive_letter(path) else {
@@ -2779,8 +2765,8 @@ fn canonicalize_local_windows_sync(
             "path must be on a local drive",
         ));
     }
-    precheck_fn(path, &mut |d| cache.check(d))?;
-    let canon = canon_fn(path)?;
+    let resolved = precheck_fn(path, &mut |d| cache.check(d))?;
+    let canon = canon_fn(resolved)?;
     let Some(out_drive) = windows_local_drive_letter(&canon) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -2838,20 +2824,28 @@ async fn canonicalize_candidate(candidate: PathBuf) -> std::io::Result<PathBuf> 
     canonicalize_path(&candidate).await
 }
 
+#[cfg(windows)]
+async fn canonicalize_local_windows_async(
+    path: &Path,
+    is_local_drive: impl FnMut(u8) -> bool + Send + 'static,
+) -> std::io::Result<PathBuf> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        canonicalize_local_windows_sync(
+            &owned,
+            fleet_core::win_fs::resolve_local_reparse_handle_with,
+            |file| fleet_core::win_fs::handle_final_path(&file),
+            is_local_drive,
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
-        let owned = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            canonicalize_local_windows_sync(
-                &owned,
-                fleet_core::win_fs::verify_local_reparse_chain_with,
-                |p| std::fs::canonicalize(p),
-                is_local_windows_drive,
-            )
-        })
-        .await
-        .map_err(std::io::Error::other)?
+        canonicalize_local_windows_async(path, is_local_windows_drive).await
     }
     #[cfg(not(windows))]
     {
@@ -3349,6 +3343,31 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert!(parse_local_file_url("file://localhost/tmp/repo").is_err());
+    }
+
+    #[test]
+    fn unix_file_colon_scp_remote_is_accepted_without_windows_guard() {
+        assert!(validate_source_syntax_for("file:team/repo.git", false).is_ok());
+        assert_eq!(
+            remote_source_path_for("file:team/repo.git", false).unwrap(),
+            None
+        );
+        assert!(validate_source_syntax_for("file:C:/r", true).is_err());
+        assert!(remote_source_path_for("file:C:/r", true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_file_colon_scp_remote_entry_points_accept_alias() {
+        let url = "file:team/repo.git";
+        assert!(validate_source_syntax(url).is_ok());
+        assert_eq!(remote_source_path(url).unwrap(), None);
+        assert!(
+            check_stored_source(&ProjectSource::Remote {
+                url: url.to_owned(),
+            })
+            .is_ok()
+        );
     }
 
     #[cfg(windows)]
@@ -4061,10 +4080,16 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_file_url_reparse_precheck_refuses_unc_and_non_fixed_before_canonicalize() {
+        struct RemoveVerbatimDir(PathBuf);
+        impl Drop for RemoveVerbatimDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
         let tmp = tempfile::tempdir().unwrap();
-        let root = git_path_for(&canonicalize_path(tmp.path()).await.unwrap())
-            .await
-            .unwrap();
+        let root_canon = canonicalize_path(tmp.path()).await.unwrap();
+        let root = git_path_for(&root_canon).await.unwrap();
         let home = root.join("FleetHome");
         let run = home.join("Run");
         let dirs = [home.as_path(), run.as_path()];
@@ -4079,13 +4104,27 @@ mod tests {
         let rem_junc = root.join("rem_junc");
         crate::win_fs::tests::create_raw_ntfs_junction(&rem_junc, r"\??\Z:\repo", r"Z:\repo")
             .unwrap();
+        std::fs::create_dir_all(root.join("spdir").join("unc_junc")).unwrap();
+        let spdir_space = PathBuf::from(format!(r"{}\spdir ", root_canon.display()));
+        std::fs::create_dir(&spdir_space).unwrap();
+        let _cleanup_spdir_space = RemoveVerbatimDir(spdir_space.clone());
+        let spdir_space_unc = spdir_space.join("unc_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &spdir_space_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_spdir_space_unc = RemoveVerbatimDir(spdir_space_unc);
 
+        let root_slash = root.to_string_lossy().replace('\\', "/");
         let unc_slash = unc_junc.to_string_lossy().replace('\\', "/");
         let rem_slash = rem_junc.to_string_lossy().replace('\\', "/");
         for url in [
             format!("file:///{unc_slash}"),
             format!("file:///{unc_slash}/sub"),
             format!("file:///{unc_slash}./sub"),
+            format!("file:///{root_slash}/spdir /unc_junc"),
             format!("file:///{rem_slash}"),
             format!("file:///{rem_slash}/sub"),
         ] {
@@ -4098,7 +4137,7 @@ mod tests {
                         tokio::task::spawn_blocking(move || {
                             canonicalize_local_windows_sync(
                                 &p,
-                                fleet_core::win_fs::verify_local_reparse_chain_with,
+                                fleet_core::win_fs::resolve_local_reparse_handle_with,
                                 |_| {
                                     h.store(true, std::sync::atomic::Ordering::Release);
                                     Err(std::io::Error::other("unexpected canonicalize"))
@@ -4183,7 +4222,7 @@ mod tests {
             canonicalize_local_windows_sync(
                 Path::new(r"C:\link\repo"),
                 |_, _| Ok(()),
-                |_| Ok(PathBuf::from(r"\\?\E:\repo")),
+                |()| Ok(PathBuf::from(r"\\?\E:\repo")),
                 mock_local_drive,
             )
             .unwrap_err()
@@ -4194,7 +4233,7 @@ mod tests {
             canonicalize_local_windows_sync(
                 Path::new(r"R:\ram\repo"),
                 |_, _| Ok(()),
-                |_| Ok(PathBuf::from(r"\\?\R:\ram\repo")),
+                |()| Ok(PathBuf::from(r"\\?\R:\ram\repo")),
                 mock_local_drive,
             )
             .unwrap(),
@@ -4287,7 +4326,7 @@ mod tests {
         let _ = canonicalize_local_windows_sync(
             Path::new(r"c:\link\repo"),
             |_, _| Ok(()),
-            |_| Ok(PathBuf::from(r"\\?\C:\real\repo")),
+            |()| Ok(PathBuf::from(r"\\?\C:\real\repo")),
             counting_drive,
         )
         .unwrap();
@@ -4296,28 +4335,38 @@ mod tests {
         let _ = canonicalize_local_windows_sync(
             Path::new(r"C:\link\repo"),
             |_, _| Ok(()),
-            |_| Ok(PathBuf::from(r"\\?\R:\real\repo")),
+            |()| Ok(PathBuf::from(r"\\?\R:\real\repo")),
             counting_drive,
         )
         .unwrap();
         assert_eq!(count.get(), 2);
 
+        // Ordinal UTF-16 spelling keys keep sharp-s distinct from SS and match ASCII/BMP pairs.
+        assert_ne!(
+            checkout_key_spelling(Path::new("C:\\repos\\Stra\u{00DF}e")),
+            checkout_key_spelling(Path::new(r"C:\repos\Strasse"))
+        );
+        assert_eq!(
+            checkout_key_spelling(Path::new(r"C:\repos\Foo")),
+            checkout_key_spelling(Path::new(r"C:\repos\FOO"))
+        );
+        assert_eq!(
+            checkout_key_spelling(Path::new("C:\\repos\\\u{1F80}")),
+            checkout_key_spelling(Path::new("C:\\repos\\\u{1F88}"))
+        );
+
         let async_tid = std::thread::current().id();
         let tmp = tempfile::tempdir().unwrap();
         let probe_path = tmp.path().to_path_buf();
-        let drive_tid = tokio::task::spawn_blocking(move || {
-            let tid = std::thread::current().id();
-            let _ = canonicalize_local_windows_sync(
-                &probe_path,
-                fleet_core::win_fs::verify_local_reparse_chain_with,
-                |p| std::fs::canonicalize(p),
-                is_local_windows_drive,
-            )
-            .unwrap();
-            tid
+        let observed = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&observed);
+        let _ = canonicalize_local_windows_async(&probe_path, move |d| {
+            *slot.lock() = Some(std::thread::current().id());
+            is_local_windows_drive(d)
         })
         .await
         .unwrap();
+        let drive_tid = observed.lock().expect("drive check ran");
         assert_ne!(drive_tid, async_tid);
     }
 }
