@@ -1182,6 +1182,7 @@ impl Env {
                 permission_mode: Some(mode),
                 endpoint: fresh.then_some(source.endpoint).flatten(),
                 no_endpoint: !fresh || source.endpoint.is_none(),
+                disable_native_subagents: source.disable_native_subagents,
                 title: Some(fork_title(&source.title)),
                 initial_prompt: None,
                 plugins: Some(selection.enabled),

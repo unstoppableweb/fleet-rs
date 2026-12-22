@@ -5825,6 +5825,24 @@ model, since the mode's settings stand in for the turn's own. `capabilities.reas
 the request, and `create_session` with an effort, answer `Unsupported`; the
 GUI disables the control with that reason as its tooltip.
 
+**Native subagents.** Use `fleet_delegate` to start tracked delegates. The
+`disable_native_subagents` boolean in `config.toml` defaults to `true` under
+`[codex]` and `false` under `[claude]`. Some Claude plugins still require
+`Agent`. `fleet session new --disable-native-subagents true|false` and
+`fleet_session_create` set the optional `create_session.disable_native_subagents`
+override. Clients require `session.disable_native_subagents` for an explicit
+choice so older daemons cannot silently ignore it. Harnesses without native
+subagents refuse the override. `Capabilities.native_subagents` describes the
+harness mechanism, not whether this launch permits it.
+
+The session row stores the override, not the resolved default. An omitted
+field (including older rows) uses the driver's default on each launch. Forks
+copy the choice; handoff to a harness without native subagents clears it.
+Fleet applies the policy only when opening a process or thread, never to a
+running session. `false` leaves native configuration alone. `true` removes
+the native delegation path independently of whether Fleet tools are granted.
+Native transcript normalization and wait recovery still handle older sessions.
+
 **Session speed (Codex only).** `Session.speed` is `normal` (default, including
 old JSON rows), `fast`, or `ultrafast`; it survives park, restart and fork. The
 capability `Capabilities.speed` exposes the setting without clients branching
@@ -6022,6 +6040,7 @@ started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
 --permission-prompt-tool stdio --thinking-display=summarized
+[--disallowedTools=Agent,Task]
 [--resume <id> | --session-id <uuid>]
 [--model …] [--permission-mode …] [--plugin-dir <root>]… [--setting-sources …]
 [--mcp-config <json> --strict-mcp-config]`. `initialize` control_request
@@ -6238,6 +6257,10 @@ JSON-RPC over stdio, LF-delimited, `jsonrpc` field omitted. `initialize` →
 `turn/completed` is the only authoritative turn end. Approvals arrive as
 server requests. Fleet tools via dynamic tools (preferred) or MCP HTTP; a
 resumed thread keeps (and is served) the dynamic tools it was started with (§9).
+With `disable_native_subagents`, Fleet sets `features.multi_agent=false` and
+`features.multi_agent_v2=false` in the dotted `config` map of `thread/start`,
+`thread/resume` and `thread/fork`. Both switches are independent. They belong
+to the thread, not the shared app-server process.
 Thread-scoped config (`model_provider`, `model_providers.<id>.*`) for
 endpoint routing. One builder applies the daemon's app-server environment
 policy to session and model discovery profiles. After any thread waits, pool

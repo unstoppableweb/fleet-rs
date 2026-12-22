@@ -2285,6 +2285,34 @@ async fn acp_select_old_daemon() {
 }
 
 #[tokio::test]
+async fn native_subagent_overrides_require_a_supporting_daemon() {
+    use RequestBody::{CreateSession, CreateSessionWithTurn, CreateSessionWithTurnAndSubscribe};
+    let mut script = Script::default();
+    script.manifest.features.clear();
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    for form in [
+        CreateSession,
+        CreateSessionWithTurn,
+        CreateSessionWithTurnAndSubscribe,
+    ] {
+        let request = serde_json::from_value(serde_json::json!({
+            "harness": {"kind": "codex"}, "disable_native_subagents": false
+        }))
+        .unwrap();
+        let error = tokio::select! {
+            result = client.request(form(request)) => result.err(),
+            _ = fake.request() => None,
+        };
+        assert!(matches!(
+            error,
+            Some(ClientError::Unsupported {
+                method: "session.disable_native_subagents"
+            })
+        ));
+    }
+}
+
+#[tokio::test]
 async fn session_speed_requires_feature_before_sending_even_on_raw_requests() {
     let mut script = Script::default();
     script

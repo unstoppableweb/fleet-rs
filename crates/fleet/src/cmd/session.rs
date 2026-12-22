@@ -1075,6 +1075,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         permission_mode: args.mode.map(Into::into),
         endpoint,
         no_endpoint: args.no_endpoint,
+        disable_native_subagents: args.disable_native_subagents,
         plugins,
         mcp_servers,
         disabled_skills: args.disable_skill,

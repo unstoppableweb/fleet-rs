@@ -111,6 +111,20 @@ fn session_labels_round_trip_and_default() {
 }
 
 #[test]
+fn native_subagent_override_distinguishes_omission_from_false() {
+    for choice in [None, Some(false), Some(true)] {
+        let mut raw = serde_json::json!({"harness": {"kind": "codex"}});
+        if let Some(value) = choice {
+            raw["disable_native_subagents"] = value.into();
+        }
+        let request: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.disable_native_subagents, choice);
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+        round_trip(&RequestBody::CreateSession(request));
+    }
+}
+
+#[test]
 fn session_labels_reject_invalid_maps() {
     use serde_json::json;
 
@@ -3216,6 +3230,7 @@ fn old_session_rows_decode_with_tab_defaults() {
     let old: fleet_core::model::Session = serde_json::from_value(value).unwrap();
     assert_eq!(old.tab_order, 0);
     assert!(!old.hidden);
+    assert_eq!(old.disable_native_subagents, None);
 }
 
 #[test]

@@ -512,6 +512,7 @@ async fn delegations_are_listed_and_announced_over_the_wire() {
             endpoint: None,
             title: None,
             no_endpoint: false,
+            disable_native_subagents: None,
             reasoning_effort: None,
             speed: None,
             plugins: None,

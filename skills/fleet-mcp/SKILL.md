@@ -344,6 +344,12 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
+  Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
+  block native subagents, or `false` to leave the harness's tools alone. Omit
+  it to inherit `disable_native_subagents` from Fleet's `config.toml`:
+  `[codex]` defaults to `true`; `[claude]` defaults to `false` for plugins
+  that need `Agent` or `Task`. The override applies at launch and on reopen,
+  never to a running session.
   Use `worktree` for project membership. A session started with `cwd` has no project
   even inside a registered checkout. Its session tool `fleet_sessions` needs
   `scope: "tree"` or `scope: "children"` instead of the default `project`.

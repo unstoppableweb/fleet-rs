@@ -646,6 +646,9 @@ impl Env {
         let mut target = row.clone();
         target.harness = harness;
         target.select = None;
+        if !caps.native_subagents {
+            target.disable_native_subagents = None;
+        }
         target.model.clone_from(&pending.model);
         target
             .reasoning_effort

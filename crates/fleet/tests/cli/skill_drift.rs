@@ -576,6 +576,22 @@ fn mcp_login_skill_documents_recoverable_invalid_callback() {
 }
 
 #[test]
+fn session_skills_document_native_subagent_defaults() {
+    for skill in ["skills/fleet-cli/SKILL.md", "skills/fleet-mcp/SKILL.md"] {
+        let text = std::fs::read_to_string(repo_root().join(skill)).expect("read skill");
+        let text = squash(&text);
+        for required in [
+            "disable_native_subagents",
+            "`[codex]` defaults to `true`",
+            "`[claude]` defaults to `false`",
+            "`fleet_delegate`",
+        ] {
+            assert!(text.contains(required), "{skill} is missing {required:?}");
+        }
+    }
+}
+
+#[test]
 fn acp_skills_document_automatic_approval_limits() {
     for skill in ["skills/fleet-cli/SKILL.md", "skills/fleet-mcp/SKILL.md"] {
         let text = std::fs::read_to_string(repo_root().join(skill)).expect("read skill");

@@ -179,6 +179,12 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     if cfg.strict_mcp_config {
         push("--strict-mcp-config");
     }
+    if spec
+        .disable_native_subagents
+        .unwrap_or(cfg.disable_native_subagents)
+    {
+        push("--disallowedTools=Agent,Task");
+    }
 
     let model = spec
         .endpoint
@@ -439,6 +445,30 @@ mod tests {
         );
         assert!(launch.fresh);
         assert!(Uuid::parse_str(id).is_ok());
+    }
+
+    #[test]
+    fn native_subagent_deny_list_respects_the_session_override() {
+        let disabled = ClaudeConfig {
+            disable_native_subagents: true,
+            ..ClaudeConfig::default()
+        };
+        let defaults = ClaudeConfig::default();
+        let mut session = spec();
+        for (config, choice, denied) in [
+            (&defaults, None, false),
+            (&defaults, Some(true), true),
+            (&disabled, None, true),
+            (&disabled, Some(false), false),
+        ] {
+            session.disable_native_subagents = choice;
+            let args = argv(&plan(config, &session).unwrap());
+            let deny = args.iter().find(|arg| arg.starts_with("--disallowedTools"));
+            assert_eq!(
+                deny.map(String::as_str),
+                denied.then_some("--disallowedTools=Agent,Task")
+            );
+        }
     }
 
     #[test]

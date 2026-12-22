@@ -345,6 +345,7 @@ impl From<NewSession> for CreateSession {
             endpoint,
             title: None,
             no_endpoint,
+            disable_native_subagents: None,
             plugins: None,
             disabled_skills: Vec::new(),
             initial_prompt: None,

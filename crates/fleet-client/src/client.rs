@@ -1218,6 +1218,18 @@ impl Client {
         if matches!(body,
             RequestBody::CreateSession(params)
             | RequestBody::CreateSessionWithTurn(params)
+            | RequestBody::CreateSessionWithTurnAndSubscribe(params) if params.disable_native_subagents.is_some())
+            && !self
+                .manifest()
+                .has_feature(feature::SESSION_NATIVE_SUBAGENTS)
+        {
+            return Err(ClientError::Unsupported {
+                method: feature::SESSION_NATIVE_SUBAGENTS,
+            });
+        }
+        if matches!(body,
+            RequestBody::CreateSession(params)
+            | RequestBody::CreateSessionWithTurn(params)
             | RequestBody::CreateSessionWithTurnAndSubscribe(params) if !params.labels.is_empty())
             && !self
                 .manifest()

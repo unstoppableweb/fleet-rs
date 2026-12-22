@@ -243,6 +243,7 @@ impl Rig {
             title: None,
             initial_prompt: None,
             no_endpoint: false,
+            disable_native_subagents: None,
             plugins: plugins.map(|names| names.into_iter().map(Into::into).collect()),
             disabled_skills: Vec::new(),
         }

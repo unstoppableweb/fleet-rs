@@ -697,6 +697,7 @@ impl RemoteService {
                 labels: fleet_core::session_labels::SessionLabels::default(),
                 mcp_servers: None,
                 no_endpoint: false,
+                disable_native_subagents: None,
                 plugins: None,
                 disabled_skills: Vec::new(),
             };

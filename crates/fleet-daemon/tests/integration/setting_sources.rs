@@ -38,7 +38,7 @@ use tempfile::TempDir;
 const WAIT: Duration = Duration::from_secs(20);
 
 /// What each launch of a family was handed, in order.
-type Launches = Arc<Mutex<Vec<Option<SettingSources>>>>;
+type Launches = Arc<Mutex<Vec<(Option<SettingSources>, Option<bool>)>>>;
 
 /// The fake harness under another family's name, recording every launch.
 struct Rec {
@@ -54,7 +54,10 @@ impl HarnessDriver for Rec {
     }
 
     fn capabilities(&self, agent: Option<&str>) -> Capabilities {
-        self.inner.capabilities(agent)
+        Capabilities {
+            native_subagents: self.kind == HarnessKind::Claude,
+            ..self.inner.capabilities(agent)
+        }
     }
 
     async fn models(&self, agent: Option<&str>) -> Vec<ModelInfo> {
@@ -66,7 +69,9 @@ impl HarnessDriver for Rec {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        self.launches.lock().push(spec.setting_sources);
+        self.launches
+            .lock()
+            .push((spec.setting_sources, spec.disable_native_subagents));
         self.inner.open(spec, sink).await
     }
 }
@@ -171,7 +176,7 @@ impl Rig {
         self.fake = fake;
     }
 
-    async fn create(&self, kind: HarnessKind) -> Session {
+    async fn create(&self, kind: HarnessKind, disable_native_subagents: Option<bool>) -> Session {
         let req = CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
             select: None,
@@ -186,6 +191,7 @@ impl Rig {
             endpoint: None,
             title: None,
             no_endpoint: false,
+            disable_native_subagents,
             plugins: None,
             disabled_skills: Vec::new(),
             initial_prompt: None,
@@ -271,12 +277,15 @@ async fn a_change_reaches_the_next_claude_launch_and_leaves_a_live_agent_alone()
 
     // Before any choice: Claude is handed "none" explicitly; other families
     // are handed nothing at all.
-    let first = rig.create(HarnessKind::Claude).await;
+    let first = rig.create(HarnessKind::Claude, Some(true)).await;
     rig.wait_state(&first, SessionState::Idle).await;
-    let other = rig.create(HarnessKind::Fake).await;
+    let other = rig.create(HarnessKind::Fake, None).await;
     rig.wait_state(&other, SessionState::Idle).await;
-    assert_eq!(*rig.claude.lock(), [Some(SettingSources::NONE)]);
-    assert_eq!(*rig.fake.lock(), [None]);
+    assert_eq!(
+        *rig.claude.lock(),
+        [(Some(SettingSources::NONE), Some(true))]
+    );
+    assert_eq!(*rig.fake.lock(), [(None, None)]);
 
     // The change: the live agent is not restarted, the next one gets it.
     rig.set(Some(sources("project"))).await;
@@ -285,11 +294,14 @@ async fn a_change_reaches_the_next_claude_launch_and_leaves_a_live_agent_alone()
         rig.kernel.sessions.get(first.id).await.unwrap().state,
         SessionState::Idle
     );
-    let second = rig.create(HarnessKind::Claude).await;
+    let second = rig.create(HarnessKind::Claude, Some(false)).await;
     rig.wait_state(&second, SessionState::Idle).await;
     assert_eq!(
         *rig.claude.lock(),
-        [Some(SettingSources::NONE), Some(sources("project"))]
+        [
+            (Some(SettingSources::NONE), Some(true)),
+            (Some(sources("project")), Some(false))
+        ]
     );
 
     // The first agent picks the change up when it next starts: a resume.
@@ -304,9 +316,13 @@ async fn a_change_reaches_the_next_claude_launch_and_leaves_a_live_agent_alone()
     rig.wait_state(&first, SessionState::Idle).await;
     assert_eq!(
         rig.claude.lock().last().copied(),
-        Some(Some(sources("project,local")))
+        Some((Some(sources("project,local")), Some(true)))
     );
     assert_eq!(rig.claude.lock().len(), 3);
-    assert_eq!(*rig.fake.lock(), [None], "other families are never told");
+    assert_eq!(
+        *rig.fake.lock(),
+        [(None, None)],
+        "other families are never told"
+    );
     rig.kernel.shutdown().await;
 }

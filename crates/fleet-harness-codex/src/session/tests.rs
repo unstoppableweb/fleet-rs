@@ -465,6 +465,8 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
             "sandbox": "workspace-write",
             "developerInstructions": "Be terse.",
             "config": {
+                "features.multi_agent": false,
+                "features.multi_agent_v2": false,
                 "shell_environment_policy.set.FLEET_SESSION_CREDENTIAL": credential_value,
                 "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
             },
@@ -2855,6 +2857,9 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
             .await;
         opened.push((open.await.unwrap().unwrap(), events));
         assert_eq!(request["params"]["config"][SHELL_KEY], expected, "{method}");
+        for key in ["features.multi_agent", "features.multi_agent_v2"] {
+            assert_eq!(request["params"]["config"][key], false, "{method}");
+        }
     }
     assert_eq!(rig.connector.connects.load(Ordering::SeqCst), 1);
     assert_eq!(rig.driver.pool().stats().leased, 3);
@@ -3662,6 +3667,8 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
@@ -3692,6 +3699,8 @@ async fn config_read_failure_does_not_fail_the_open() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
     );
@@ -4549,6 +4558,8 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl": {"command": "node", "args": [], "enabled": true},
             "mcp_servers.other.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,

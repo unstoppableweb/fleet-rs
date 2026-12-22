@@ -191,6 +191,7 @@ pub struct SessionSpec {
     /// `None` = the driver's configured default. Read only by the Claude
     /// driver: Codex and ACP agents have no such choice.
     pub setting_sources: Option<SettingSources>,
+    pub disable_native_subagents: Option<bool>,
     /// The session's model fault, from its row: a harness that confirms the
     /// model and effort before every prompt keeps refusing prompts. If
     /// `chosen` is set, this open owns one confirmation attempt for the
@@ -257,6 +258,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("mcp_servers", &self.mcp_servers)
             .field("setting_sources", &self.setting_sources)
+            .field("disable_native_subagents", &self.disable_native_subagents)
             .finish_non_exhaustive()
     }
 }
@@ -313,6 +315,7 @@ impl SessionSpec {
             managed_mcp: None,
             managed_mcp_env_names: Some(Vec::new()),
             setting_sources: None,
+            disable_native_subagents: None,
             model_hold: None,
             acp_journal: None,
         }

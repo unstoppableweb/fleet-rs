@@ -449,6 +449,10 @@ pub(crate) struct SelectArg {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionCreateArgs {
+    #[schemars(
+        description = "Override the launch restriction on native subagents (Codex defaults to true, Claude to false). Use fleet_delegate to delegate work."
+    )]
+    pub disable_native_subagents: Option<bool>,
     /// One extra select option from the ACP route. Use the exact option and value IDs. Do not combine `select` and `prompt`. Create the session with `select`, then call `fleet_session_send`.
     pub select: Option<SelectArg>,
     /// Harness family. Default `claude`.

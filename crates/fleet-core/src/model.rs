@@ -1071,6 +1071,8 @@ pub struct Session {
     /// resolves the new harness's default only for `Some(false)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_sign_in: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_native_subagents: Option<bool>,
     /// For a session started by directory (`worktree_id` absent) inside a
     /// fleet-owned checkout: the worktree that checkout belonged to when the
     /// session was admitted. A resume or fork is refused once the checkout

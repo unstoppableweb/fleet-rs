@@ -323,6 +323,8 @@ pub struct CreateSession {
     /// the harness's own authentication. Ignored when `endpoint` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_endpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_native_subagents: Option<bool>,
     /// Plugins to enable for the session. `None` = the project's default
     /// selection (its enabled plugins *and* its disabled skills); `Some`
     /// replaces the default plugin list (`Some(vec![])` = none) and the

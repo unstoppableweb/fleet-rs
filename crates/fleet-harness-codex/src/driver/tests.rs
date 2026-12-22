@@ -448,6 +448,32 @@ fn defaults_disable_ambient_mcp_and_map_the_permission_mode() {
 }
 
 #[test]
+fn native_subagents_are_disabled_per_thread_unless_overridden() {
+    let enabled = CodexConfig {
+        disable_native_subagents: false,
+        ..CodexConfig::default()
+    };
+    let defaults = CodexConfig::default();
+    let mut session = spec();
+    for (config, choice, disabled) in [
+        (&defaults, None, true),
+        (&defaults, Some(false), false),
+        (&enabled, None, false),
+        (&enabled, Some(true), true),
+    ] {
+        session.disable_native_subagents = choice;
+        let plan = plan_open(config, &session).unwrap();
+        for key in ["features.multi_agent", "features.multi_agent_v2"] {
+            assert_eq!(
+                plan.config.0.get(key),
+                disabled.then_some(&Value::Bool(false))
+            );
+        }
+        assert_eq!(plan.profile.config_overrides(), &[]);
+    }
+}
+
+#[test]
 fn guarded_threads_request_the_prepared_shell_path() {
     let mut spec = spec();
     spec.env = vec![

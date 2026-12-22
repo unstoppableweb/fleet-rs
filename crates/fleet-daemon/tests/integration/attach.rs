@@ -791,6 +791,7 @@ fn session_in(worktree: WorktreeId) -> CreateSession {
         endpoint: None,
         title: None,
         no_endpoint: false,
+        disable_native_subagents: None,
         reasoning_effort: None,
         plugins: None,
         disabled_skills: Vec::new(),

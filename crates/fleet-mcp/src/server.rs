@@ -1858,6 +1858,7 @@ impl FleetMcp {
         };
         let mut meta = meta(args.idempotency_key)?;
         let params = CreateSession {
+            disable_native_subagents: args.disable_native_subagents,
             select: args.select.map(|choice| {
                 Box::new(fleet_core::capabilities::SelectChoice {
                     id: choice.id,

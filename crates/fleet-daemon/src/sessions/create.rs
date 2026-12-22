@@ -684,6 +684,7 @@ impl Env {
             permission_mode,
             mut endpoint,
             mut no_endpoint,
+            disable_native_subagents,
             title,
             labels,
             initial_prompt,
@@ -789,6 +790,15 @@ impl Env {
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
+            if disable_native_subagents.is_some()
+                && !driver
+                    .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
+                    .native_subagents
+            {
+                return Err(ServiceError::unsupported(
+                    "this harness does not support disable_native_subagents",
+                ));
+            }
             if let Some(choice) = &select
                 && (harness.kind != HarnessKind::Acp
                     || !choice.offered_by(&self.deps.endpoints.select_options(
@@ -1119,6 +1129,7 @@ impl Env {
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
             let session = Session {
+                disable_native_subagents,
                 pinned: false,
                 open_questions: 0,
                 focus: false,

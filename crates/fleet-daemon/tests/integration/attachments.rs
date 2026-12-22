@@ -94,6 +94,7 @@ fn create_req(cwd: &Path, agent: Option<&str>) -> CreateSession {
         endpoint: None,
         title: None,
         no_endpoint: false,
+        disable_native_subagents: None,
         plugins: None,
         disabled_skills: Vec::new(),
         initial_prompt: None,

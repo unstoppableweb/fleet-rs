@@ -158,6 +158,7 @@ async fn the_learned_claude_models_survive_a_daemon_restart() {
         endpoint: None,
         title: None,
         no_endpoint: false,
+        disable_native_subagents: None,
         plugins: None,
         disabled_skills: Vec::new(),
         initial_prompt: None,

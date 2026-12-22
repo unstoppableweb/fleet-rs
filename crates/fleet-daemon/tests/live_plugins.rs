@@ -154,6 +154,7 @@ async fn start(
                 endpoint: None,
                 title: Some("live plugins".into()),
                 no_endpoint: false,
+                disable_native_subagents: None,
                 reasoning_effort: None,
                 plugins: Some(vec![PLUGIN.into()]),
                 disabled_skills: Vec::new(),

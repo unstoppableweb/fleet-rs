@@ -241,6 +241,7 @@ impl Rig {
             endpoint: None,
             title: None,
             no_endpoint: false,
+            disable_native_subagents: None,
             plugins: None,
             disabled_skills: Vec::new(),
             initial_prompt: None,
@@ -317,6 +318,7 @@ impl Rig {
             labels: fleet_core::session_labels::SessionLabels::default(),
             select: None,
             native_sign_in: None,
+            disable_native_subagents: None,
         };
         let mut writes = vec![
             WriteCmd::UpsertSession(row.clone()),

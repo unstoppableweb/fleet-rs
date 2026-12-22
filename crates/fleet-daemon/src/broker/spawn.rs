@@ -1537,6 +1537,7 @@ impl Inner {
             endpoint: plan.endpoint,
             title: Some(plan.title.clone()),
             no_endpoint: plan.no_endpoint,
+            disable_native_subagents: None,
             plugins: None,
             disabled_skills: Vec::new(),
             // The delegate's task: its requester's words (a handoff replays

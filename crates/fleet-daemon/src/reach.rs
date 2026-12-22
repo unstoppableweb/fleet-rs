@@ -542,6 +542,7 @@ mod tests {
                     endpoint: None,
                     title: None,
                     no_endpoint: false,
+                    disable_native_subagents: None,
                     plugins: None,
                     disabled_skills: Vec::new(),
                     initial_prompt: None,

@@ -143,6 +143,7 @@ pub struct CodexConfig {
     /// (each enabled server would otherwise start per thread; at hundreds of
     /// threads that is hundreds of extra processes).
     pub disable_ambient_mcp: bool,
+    pub disable_native_subagents: bool,
     /// Extra thread-scoped config for every thread (dotted key → JSON value).
     pub extra_thread_config: Vec<(String, Value)>,
     /// How long to wait for `turn/completed` after `turn/interrupt` before
@@ -177,6 +178,7 @@ impl Default for CodexConfig {
             endpoint_scope: EndpointScope::default(),
             tool_injection: ToolInjection::default(),
             disable_ambient_mcp: true,
+            disable_native_subagents: true,
             extra_thread_config: Vec::new(),
             interrupt_grace: Duration::from_secs(15),
             tool_call_timeout: Duration::from_secs(600),
@@ -1093,6 +1095,13 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     }
     for (key, value) in &cfg.extra_thread_config {
         config.set(key.clone(), value.clone());
+    }
+    if spec
+        .disable_native_subagents
+        .unwrap_or(cfg.disable_native_subagents)
+    {
+        config.set("features.multi_agent", false);
+        config.set("features.multi_agent_v2", false);
     }
 
     let mut model = spec.model.as_ref().map(ToString::to_string);
