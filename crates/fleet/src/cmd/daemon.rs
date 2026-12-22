@@ -151,10 +151,25 @@ struct StopReport {
 
 #[cfg(windows)]
 async fn stop_connect(ctx: &Ctx, timeout: Duration) -> Result<Option<Client>> {
+    stop_connect_with_clock(ctx, &crate::ctx::RealClock, timeout).await
+}
+
+#[cfg(windows)]
+async fn stop_connect_with_clock<C: crate::ctx::ProbeClock>(
+    ctx: &Ctx,
+    clock: &C,
+    timeout: Duration,
+) -> Result<Option<Client>> {
     let res = ctx
-        .running_client_with(&Ctx::connect_options(), timeout)
+        .running_client_with_clock_for(clock, &Ctx::connect_options(), timeout)
         .await;
     stop_connect_result(ctx, res).await
+}
+
+#[cfg(all(test, windows))]
+async fn stop_connect_with_virtual_clock(ctx: &Ctx, timeout: Duration) -> Result<Option<Client>> {
+    let clock = crate::ctx::VirtualClock::with_io_timeout(Duration::from_secs(3));
+    stop_connect_with_clock(ctx, &clock, timeout).await
 }
 
 #[cfg(windows)]
@@ -247,6 +262,27 @@ async fn status_with_budget(ctx: &Ctx, spawn: bool, budget: Duration) -> Result<
             status_connect(ctx, ctx.running_client().await).await?
         }
     };
+    finish_status(ctx, client, starting).await
+}
+
+#[cfg(all(test, windows))]
+async fn status_with_virtual_clock(ctx: &Ctx, budget: Duration) -> Result<ExitCode> {
+    let (client, starting) = match ctx
+        .probe_status_with_virtual_clock(&Ctx::connect_options(), budget)
+        .await?
+    {
+        crate::ctx::StatusOutcome::Connected(c) => (Some(c), None),
+        crate::ctx::StatusOutcome::Starting(pid) => (None, Some(pid)),
+        crate::ctx::StatusOutcome::NotRunning => (None, None),
+    };
+    finish_status(ctx, client, starting).await
+}
+
+async fn finish_status(
+    ctx: &Ctx,
+    client: Option<Client>,
+    starting: Option<u32>,
+) -> Result<ExitCode> {
     let Some(client) = client else {
         if let Some(pid) = starting {
             if ctx.json {
@@ -837,22 +873,33 @@ mod tests {
             "protocol": fleet_protocol::ProtocolRange::CURRENT, "socket": r"\\.\pipe\fleetd-000000000000cafe"});
         wr(&ctx.paths.discovery, disc.to_string().as_bytes());
         let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(200));
-        let e = ctx.running_client_with(&opts, dt).await.unwrap_err();
+        let e = ctx
+            .running_client_with_virtual_clock(&opts, dt)
+            .await
+            .unwrap_err();
         assert!(
             e.downcast_ref::<ClientError>()
                 .unwrap()
                 .is_outdated_discovery()
         );
         assert!(matches!(
-            ctx.probe_status_with(&opts, dt).await.unwrap(),
+            ctx.probe_status_with_virtual_clock(&opts, dt).await.unwrap(),
             crate::ctx::StatusOutcome::Starting(p) if p == cur
         ));
         let m = ctx.paths.run_dir.join("starting.json");
         let bad = format!(r#"{{"pid":{other},"state":"starting"}}"#);
         wr(&m, bad.as_bytes());
-        assert!(ctx.probe_status_with(&opts, dt).await.is_err());
+        assert!(
+            ctx.probe_status_with_virtual_clock(&opts, dt)
+                .await
+                .is_err()
+        );
         std::fs::remove_file(&m).unwrap();
-        assert!(ctx.probe_status_with(&opts, dt).await.is_err());
+        assert!(
+            ctx.probe_status_with_virtual_clock(&opts, dt)
+                .await
+                .is_err()
+        );
         drop(lock);
 
         // Missing discovery with a live whole-file lock surfaces UnsupportedFormat in status.
@@ -860,7 +907,10 @@ mod tests {
         let lp = ctx.paths.run_dir.join("fleetd.lock");
         let whole = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
         whole.try_lock().unwrap();
-        let err = ctx.probe_status_with(&opts, dt).await.unwrap_err();
+        let err = ctx
+            .probe_status_with_virtual_clock(&opts, dt)
+            .await
+            .unwrap_err();
         assert!(matches!(
             err.downcast_ref::<ClientError>(),
             Some(ClientError::ServerIdentity(msg)) if msg.contains("unsupported lock format")
@@ -890,7 +940,8 @@ mod tests {
             let mut f = acl::create_private_file_new(p).unwrap();
             f.write_all(b).unwrap();
         };
-        let dt = Duration::from_millis(120);
+        let live_budget = Duration::from_secs(3);
+        let virtual_budget = Duration::from_millis(200);
         let cur = std::process::id();
         let other = u32::from(cur == 1) + 1;
         let marker_path = ctx.paths.run_dir.join("starting.json");
@@ -898,7 +949,7 @@ mod tests {
 
         // 1. Missing discovery with no holder and no marker -> exit 3.
         assert_eq!(
-            status_with_budget(&ctx, false, dt).await.unwrap(),
+            status_with_budget(&ctx, false, live_budget).await.unwrap(),
             ExitCode::from(NOT_RUNNING)
         );
 
@@ -912,7 +963,7 @@ mod tests {
         .unwrap();
         assert!(acl::try_lock_range(&start_lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
         assert_eq!(
-            status_with_budget(&ctx, false, dt).await.unwrap(),
+            status_with_budget(&ctx, false, live_budget).await.unwrap(),
             ExitCode::from(NOT_RUNNING)
         );
         drop((start_lock, dir_h));
@@ -926,7 +977,9 @@ mod tests {
             "socket": r"\\.\pipe\fleetd-000000000000beef"
         });
         wr(&ctx.paths.discovery, disc.to_string().as_bytes());
-        let err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        let err = status_with_budget(&ctx, false, live_budget)
+            .await
+            .unwrap_err();
         assert_eq!(crate::report(&err, false, false).0, 1);
         std::fs::remove_file(&ctx.paths.discovery).unwrap();
 
@@ -935,7 +988,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            status_with_budget(&ctx, false, dt).await.unwrap(),
+            status_with_budget(&ctx, false, live_budget).await.unwrap(),
             ExitCode::SUCCESS
         );
 
@@ -945,7 +998,9 @@ mod tests {
             .share_mode(0)
             .open(&marker_path)
             .unwrap();
-        let share_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        let share_err = status_with_budget(&ctx, false, Duration::from_millis(250))
+            .await
+            .unwrap_err();
         drop(held_marker);
         assert_eq!(crate::report(&share_err, false, false).0, 1);
         assert!(
@@ -958,7 +1013,9 @@ mod tests {
 
         // 6. Malformed daemon.json with a matching marker -> exit 1 with Protocol error.
         wr(&ctx.paths.discovery, b"{bad");
-        let proto_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        let proto_err = status_with_budget(&ctx, false, live_budget)
+            .await
+            .unwrap_err();
         assert_eq!(crate::report(&proto_err, false, false).0, 1);
         assert!(
             matches!(
@@ -971,7 +1028,9 @@ mod tests {
         // 7. Outdated daemon.json with a live holder and no marker -> exit 1.
         wr(&ctx.paths.discovery, disc.to_string().as_bytes());
         std::fs::remove_file(&marker_path).unwrap();
-        let outdated_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        let outdated_err = status_with_virtual_clock(&ctx, virtual_budget)
+            .await
+            .unwrap_err();
         assert_eq!(crate::report(&outdated_err, false, false).0, 1);
         assert!(Ctx::is_outdated_discovery_error(&outdated_err));
 
@@ -982,7 +1041,9 @@ mod tests {
             format!(r#"{{"pid":{cur},"state":"starting"}}"#),
         )
         .unwrap();
-        let perm_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        let perm_err = status_with_budget(&ctx, false, live_budget)
+            .await
+            .unwrap_err();
         assert_eq!(crate::report(&perm_err, false, false).0, 1);
         assert!(
             matches!(
@@ -999,7 +1060,9 @@ mod tests {
         let whole = acl::open_private_file(&lock_path, true).unwrap();
         whole.try_lock().unwrap();
         wr(&ctx.paths.discovery, b"{bad");
-        let whole_proto = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        let whole_proto = status_with_budget(&ctx, false, live_budget)
+            .await
+            .unwrap_err();
         assert_eq!(crate::report(&whole_proto, false, false).0, 1);
         assert!(
             matches!(
@@ -1047,7 +1110,7 @@ mod tests {
         f.write_all(disc.to_string().as_bytes()).unwrap();
         drop(f);
         let (opts, dt) = (ConnectOptions::default(), Duration::from_millis(200));
-        let outdated = ctx.running_client_with(&opts, dt).await;
+        let outdated = ctx.running_client_with_virtual_clock(&opts, dt).await;
         assert!(
             outdated
                 .as_ref()
@@ -1062,9 +1125,7 @@ mod tests {
                 .downcast_ref::<ClientError>(),
             Some(ClientError::ServerIdentity(_))
         ));
-        let stop_err = stop_connect_result(&ctx, ctx.running_client_with(&opts, dt).await)
-            .await
-            .unwrap_err();
+        let stop_err = stop_connect_with_virtual_clock(&ctx, dt).await.unwrap_err();
         let msg = stop_err.to_string();
         assert!(
             msg.contains("still starting") && msg.contains(&cur.to_string()),
@@ -1081,9 +1142,7 @@ mod tests {
             Some(ClientError::ServerIdentity(_))
         ));
         std::fs::remove_file(ctx.paths.run_dir.join("starting.json")).unwrap();
-        let stop_raw = stop_connect_result(&ctx, ctx.running_client_with(&opts, dt).await)
-            .await
-            .unwrap_err();
+        let stop_raw = stop_connect_with_virtual_clock(&ctx, dt).await.unwrap_err();
         assert!(Ctx::is_outdated_discovery_error(&stop_raw));
         drop(lock);
     }
