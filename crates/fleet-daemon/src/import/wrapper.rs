@@ -538,8 +538,8 @@ pub(super) struct LedgerIndex {
     /// Set when `<home>`, `<home>/imports`, or `<home>/imports/<source>` could
     /// not be opened safely (excluding `NotFound`).
     pub(super) staging_error: Option<StagingDirError>,
-    /// Verified final path of `<home>/imports/<source>` when opened safely on
-    /// Windows (captures actual NTFS directory casing such as `Imports`).
+    /// Verified final path of `<home>/imports/<source>` when opened safely
+    /// (captures on-disk directory casing such as `Imports`).
     pub(super) staging_path: Option<PathBuf>,
 }
 
@@ -647,6 +647,22 @@ fn read_ledger_index_in_open_dir(source_dir: &fs::File, source: &str) -> LedgerI
 
 /// Ownership and rejected-ledger state for every ledger under
 /// `<home>/imports/<source>`.
+#[cfg(windows)]
+fn verified_dir_path(_path: &Path, open_dir: &fs::File) -> Option<PathBuf> {
+    fleet_core::win_fs::handle_final_path(open_dir).ok()
+}
+
+#[cfg(unix)]
+fn verified_dir_path(path: &Path, open_dir: &fs::File) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let open_meta = open_dir.metadata().ok()?;
+    let candidate = fs::canonicalize(path).ok()?;
+    let canon_meta = fs::symlink_metadata(&candidate).ok()?;
+    (open_meta.dev() == canon_meta.dev() && open_meta.ino() == canon_meta.ino())
+        .then_some(candidate)
+}
+
 #[must_use]
 pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerIndex {
     #[cfg(any(unix, windows))]
@@ -670,9 +686,15 @@ pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerInde
                 );
             }
         };
-        let source_dir = match open_child_dir_no_follow(&imports_dir, source) {
+        let source_dir_handle = match open_child_dir_no_follow(&imports_dir, source) {
             Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return LedgerIndex::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return LedgerIndex {
+                    staging_path: verified_dir_path(&home.join(IMPORTS), &imports_dir)
+                        .map(|dir| dir.join(source)),
+                    ..LedgerIndex::default()
+                };
+            }
             Err(e) => {
                 return fail(
                     StagingLevel::Source,
@@ -680,16 +702,9 @@ pub(super) fn read_ledger_index_in_home(home: &Path, source: &str) -> LedgerInde
                 );
             }
         };
-        #[cfg(windows)]
-        {
-            let mut out = read_ledger_index_in_open_dir(&source_dir, source);
-            out.staging_path = fleet_core::win_fs::handle_final_path(&source_dir).ok();
-            out
-        }
-        #[cfg(not(windows))]
-        {
-            read_ledger_index_in_open_dir(&source_dir, source)
-        }
+        let mut out = read_ledger_index_in_open_dir(&source_dir_handle, source);
+        out.staging_path = verified_dir_path(&source_dir(home, source), &source_dir_handle);
+        out
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2005,5 +2020,48 @@ pub(super) mod tests {
             stage_canopy(tmp.path(), "canopy-mcp-v2", &[input(skill, "demo")], None).unwrap_err();
         assert!(err.contains(DETAIL_UNSUPPORTED_LEDGER), "{err}");
         assert_eq!(snapshot_tree(&wrong_version), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_verified_dir_path_matches_open_handle_and_keeps_parent_casing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("dir-a");
+        let dir_b = tmp.path().join("dir-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let open_a = open_dir_no_follow(&dir_a).unwrap();
+        assert_eq!(
+            verified_dir_path(&dir_a, &open_a),
+            Some(fs::canonicalize(&dir_a).unwrap())
+        );
+        assert_eq!(verified_dir_path(&dir_b, &open_a), None);
+
+        // When <home>/imports exists and <source> is absent, keep the verified parent path.
+        let home = tmp.path().join("home-parent");
+        fs::create_dir_all(home.join(IMPORTS)).unwrap();
+        let canon_imports = fs::canonicalize(home.join(IMPORTS)).unwrap();
+        assert_eq!(
+            read_ledger_index_in_home(&home, "canopy").staging_path,
+            Some(canon_imports.join("canopy"))
+        );
+
+        // On case-insensitive volumes (such as default macOS APFS), keep on-disk `Imports` casing.
+        let mixed = tmp.path().join("home-mixed");
+        fs::create_dir_all(mixed.join("Imports")).unwrap();
+        if mixed.join(IMPORTS).exists() {
+            let expected_suffix = Path::new("Imports").join("canopy");
+            assert!(
+                read_ledger_index_in_home(&mixed, "canopy")
+                    .staging_path
+                    .is_some_and(|p| p.ends_with(&expected_suffix))
+            );
+            fs::create_dir_all(mixed.join("Imports").join("canopy")).unwrap();
+            assert!(
+                read_ledger_index_in_home(&mixed, "canopy")
+                    .staging_path
+                    .is_some_and(|p| p.ends_with(&expected_suffix))
+            );
+        }
     }
 }

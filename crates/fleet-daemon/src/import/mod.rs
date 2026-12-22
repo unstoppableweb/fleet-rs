@@ -1137,13 +1137,17 @@ mod tests {
         let _ = std::fs::remove_dir(&imports_link).or_else(|_| std::fs::remove_file(&imports_link));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
-    async fn windows_mixed_case_imports_dir_keeps_wrapper_ownership() {
+    async fn mixed_case_imports_dir_keeps_wrapper_ownership() {
         let env = CanopyEnv::open(&[("search-tool", "Search")], Some("Imports")).await;
+        if !env.home.join("imports").exists() {
+            return;
+        }
         let skill_id = ImportItemId::from("skill:custom:app/demo");
         let mcp_id = ImportItemId::from("mcp:search-tool/default");
         let mig_id = ImportItemId::from("mcp_migration:canopy-mcp-search");
+        let expected_suffix = Path::new("Imports").join("canopy");
 
         let skill_apply = env.apply(std::slice::from_ref(&skill_id), false).await;
         assert_eq!(skill_apply.results[0].outcome, ImportOutcome::Imported);
@@ -1152,7 +1156,7 @@ mod tests {
             .await;
 
         let view = env.view().await;
-        assert!(view.staging.to_string_lossy().contains(r"\Imports\canopy"));
+        assert!(view.staging.ends_with(&expected_suffix));
         assert!(view.is_owned(&view.plugins["canopy-mcp-search"], "canopy-mcp-search"));
 
         let plan = env.scan().await;
@@ -1169,6 +1173,12 @@ mod tests {
                 .unwrap()
                 .contains("select its MCP migration item instead")
         );
+
+        // Removing <source> under `Imports` keeps `Imports` casing for ownership checks.
+        std::fs::remove_dir_all(env.home.join("Imports").join("canopy")).unwrap();
+        let after = env.view().await;
+        assert!(after.staging.ends_with(&expected_suffix));
+        assert!(after.is_owned(&after.plugins["canopy-mcp-search"], "canopy-mcp-search"));
     }
 
     #[cfg(windows)]
