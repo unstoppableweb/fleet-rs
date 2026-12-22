@@ -608,6 +608,8 @@ const NOOP: Step<'static> = &|| Ok(());
 #[cfg(test)]
 thread_local! {
     static NATIVE_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ON_FOLLOW_PATH_NORM: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 pub(crate) fn reset_native_open_count() {
@@ -616,6 +618,19 @@ pub(crate) fn reset_native_open_count() {
 #[cfg(test)]
 pub(crate) fn native_open_count() -> usize {
     NATIVE_OPEN_COUNT.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+pub(crate) struct FollowNormHookGuard;
+#[cfg(test)]
+impl Drop for FollowNormHookGuard {
+    fn drop(&mut self) {
+        ON_FOLLOW_PATH_NORM.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+#[cfg(test)]
+pub(crate) fn set_follow_path_norm_hook(hook: impl FnMut() + 'static) -> FollowNormHookGuard {
+    ON_FOLLOW_PATH_NORM.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    FollowNormHookGuard
 }
 pub(crate) fn open_rel_checked(
     dir: &File,
@@ -1570,14 +1585,50 @@ pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
 pub(crate) fn handle_final_path_checked(file: &File, chk: Step<'_>) -> io::Result<PathBuf> {
     handle_final_path_cap(file, 260, chk)
 }
+fn prepare_open_follow_path(path: &Path) -> io::Result<PathBuf> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let already_prefixed =
+        raw.len() >= 4 && (eq_ascii_w(&raw[..4], br"\\?\") || eq_ascii_w(&raw[..4], br"\\.\"));
+    if already_prefixed {
+        return Ok(path.to_path_buf());
+    }
+    let abs = std::path::absolute(path)?;
+    let abs_w: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let out = if abs_w.len() >= 4
+        && (eq_ascii_w(&abs_w[..4], br"\\?\") || eq_ascii_w(&abs_w[..4], br"\\.\"))
+    {
+        abs
+    } else if abs_w.len() >= 2 && abs_w[0] == u16::from(b'\\') && abs_w[1] == u16::from(b'\\') {
+        let mut v: Vec<u16> = br"\\?\UNC\".iter().map(|&b| u16::from(b)).collect();
+        v.extend_from_slice(&abs_w[2..]);
+        PathBuf::from(OsString::from_wide(&v))
+    } else if abs_w.len() >= 3 && is_drive_prefix(&abs_w) && abs_w[2] == u16::from(b'\\') {
+        let mut v: Vec<u16> = br"\\?\".iter().map(|&b| u16::from(b)).collect();
+        v.extend_from_slice(&abs_w);
+        PathBuf::from(OsString::from_wide(&v))
+    } else {
+        abs
+    };
+    #[cfg(test)]
+    ON_FOLLOW_PATH_NORM.with(|slot| {
+        if let Some(cb) = slot.borrow_mut().as_mut() {
+            cb();
+        }
+    });
+    Ok(out)
+}
 pub(crate) fn open_existing_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     chk()?;
+    let open_path = prepare_open_follow_path(path)?;
+    chk()?;
+    #[cfg(test)]
+    NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
     let mut opts = std::fs::OpenOptions::new();
     opts.access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(SHARE_ALL)
         .custom_flags(0x0200_0000);
-    opts.open(path)
+    opts.open(&open_path)
 }
 pub(crate) fn canonicalize_checked(path: &Path, chk: Step<'_>) -> io::Result<PathBuf> {
     handle_final_path_checked(&open_existing_follow_checked(path, chk)?, chk)

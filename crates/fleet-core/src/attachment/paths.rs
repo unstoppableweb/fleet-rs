@@ -100,6 +100,65 @@ fn prefix_drive_letter(path: &Path) -> Option<u8> {
 thread_local! {
     static DRIVE_CLASSIFY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HANDLE_DUP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CURRENT_PROBE_LANE: std::cell::Cell<Option<ProbeLane>> =
+        const { std::cell::Cell::new(None) };
+    static ON_LANE_NORM: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, test))]
+type MissingLocationLaneObserver = Option<(PathBuf, Vec<Option<ProbeLane>>)>;
+
+#[cfg(all(windows, test))]
+static OBSERVED_MISSING_LOCATION_LANES: std::sync::Mutex<MissingLocationLaneObserver> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(windows, test))]
+struct MissingLocationLaneObserverGuard;
+
+#[cfg(all(windows, test))]
+impl MissingLocationLaneObserverGuard {
+    fn watch(target: PathBuf) -> Self {
+        *OBSERVED_MISSING_LOCATION_LANES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((target, Vec::new()));
+        Self
+    }
+
+    fn finish(self) -> Vec<Option<ProbeLane>> {
+        let lanes = OBSERVED_MISSING_LOCATION_LANES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map_or_else(Vec::new, |(_, lanes)| lanes);
+        drop(self);
+        lanes
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for MissingLocationLaneObserverGuard {
+    fn drop(&mut self) {
+        *OBSERVED_MISSING_LOCATION_LANES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(all(windows, test))]
+struct LaneNormHookGuard;
+
+#[cfg(all(windows, test))]
+impl Drop for LaneNormHookGuard {
+    fn drop(&mut self) {
+        ON_LANE_NORM.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(all(windows, test))]
+fn set_lane_norm_hook(hook: impl FnMut() + 'static) -> LaneNormHookGuard {
+    ON_LANE_NORM.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    LaneNormHookGuard
 }
 
 #[cfg(windows)]
@@ -110,26 +169,53 @@ fn clone_probe_handle(file: &fs::File) -> io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn classify_no_follow_lane_with_remote(path: &Path, remote_lane: ProbeLane) -> ProbeLane {
-    let drive = prefix_drive_letter(path).or_else(|| {
-        std::path::absolute(path)
-            .ok()
-            .and_then(|abs| prefix_drive_letter(&abs))
-    });
-    if drive.is_some_and(|d| {
+fn classify_no_follow_lane_with_remote_checked(
+    path: &Path,
+    remote_lane: ProbeLane,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<ProbeLane> {
+    check()?;
+    let drive = if let Some(d) = prefix_drive_letter(path) {
+        Some(d)
+    } else {
+        let abs = std::path::absolute(path).ok();
+        #[cfg(test)]
+        ON_LANE_NORM.with(|slot| {
+            if let Some(cb) = slot.borrow_mut().as_mut() {
+                cb();
+            }
+        });
+        check()?;
+        abs.and_then(|p| prefix_drive_letter(&p))
+    };
+    if let Some(d) = drive {
         #[cfg(test)]
         DRIVE_CLASSIFY_COUNT.with(|count| count.set(count.get() + 1));
-        crate::win_fs::ensure_local_drive_letter(d).is_ok()
-    }) {
-        ProbeLane::Local
-    } else {
-        remote_lane
+        if crate::win_fs::ensure_local_drive_letter(d).is_ok() {
+            return Ok(ProbeLane::Local);
+        }
     }
+    Ok(remote_lane)
 }
 
 #[cfg(windows)]
+fn classify_no_follow_lane_with_budget(
+    path: &Path,
+    remote_lane: ProbeLane,
+    budget: &ProbeBudget<'_>,
+) -> io::Result<ProbeLane> {
+    classify_no_follow_lane_with_remote_checked(path, remote_lane, || budget.check())
+}
+
+#[cfg(windows)]
+fn classify_no_follow_lane_budget(path: &Path, budget: &ProbeBudget<'_>) -> io::Result<ProbeLane> {
+    classify_no_follow_lane_with_budget(path, ProbeLane::RemoteCandidate, budget)
+}
+
+#[cfg(all(windows, test))]
 fn classify_no_follow_lane(path: &Path) -> ProbeLane {
-    classify_no_follow_lane_with_remote(path, ProbeLane::RemoteCandidate)
+    classify_no_follow_lane_with_remote_checked(path, ProbeLane::RemoteCandidate, || Ok(()))
+        .unwrap_or(ProbeLane::RemoteCandidate)
 }
 
 #[cfg(windows)]
@@ -144,6 +230,18 @@ const fn combine_no_follow_lane(a: ProbeLane, b: ProbeLane) -> ProbeLane {
 }
 
 #[cfg(windows)]
+fn policy_remote_lane_for_candidate_budget(
+    candidate_path: &Path,
+    budget: &ProbeBudget<'_>,
+) -> io::Result<ProbeLane> {
+    if classify_no_follow_lane_budget(candidate_path, budget)? == ProbeLane::Local {
+        Ok(ProbeLane::RemoteProtectedRoot)
+    } else {
+        Ok(ProbeLane::RemoteCandidate)
+    }
+}
+
+#[cfg(all(windows, test))]
 fn policy_remote_lane_for_candidate(candidate_path: &Path) -> ProbeLane {
     if classify_no_follow_lane(candidate_path) == ProbeLane::Local {
         ProbeLane::RemoteProtectedRoot
@@ -205,6 +303,8 @@ struct ProbePoolInner {
     wake_worker: std::sync::Condvar,
     wake_caller: std::sync::Condvar,
     #[cfg(test)]
+    lane: Option<ProbeLane>,
+    #[cfg(test)]
     wake_observer: std::sync::Condvar,
     #[cfg(test)]
     before_recv_wait: Option<Box<dyn Fn() + Send + Sync>>,
@@ -217,14 +317,34 @@ struct ProbePool {
 
 #[cfg(windows)]
 impl ProbePool {
-    fn new(thread_name: &'static str, max_workers: usize) -> Self {
-        Self::with_clock(thread_name, max_workers, Box::new(std::time::Instant::now))
+    fn new_for_lane(
+        thread_name: &'static str,
+        max_workers: usize,
+        #[cfg(test)] lane: Option<ProbeLane>,
+    ) -> Self {
+        Self::with_clock_and_lane(
+            thread_name,
+            max_workers,
+            Box::new(std::time::Instant::now),
+            #[cfg(test)]
+            lane,
+        )
     }
 
+    #[cfg(test)]
     fn with_clock(
         thread_name: &'static str,
         max_workers: usize,
         clock: Box<dyn Fn() -> std::time::Instant + Send + Sync>,
+    ) -> Self {
+        Self::with_clock_and_lane(thread_name, max_workers, clock, None)
+    }
+
+    fn with_clock_and_lane(
+        thread_name: &'static str,
+        max_workers: usize,
+        clock: Box<dyn Fn() -> std::time::Instant + Send + Sync>,
+        #[cfg(test)] lane: Option<ProbeLane>,
     ) -> Self {
         Self {
             inner: Arc::new(ProbePoolInner {
@@ -242,6 +362,8 @@ impl ProbePool {
                 }),
                 wake_worker: std::sync::Condvar::new(),
                 wake_caller: std::sync::Condvar::new(),
+                #[cfg(test)]
+                lane,
                 #[cfg(test)]
                 wake_observer: std::sync::Condvar::new(),
                 #[cfg(test)]
@@ -271,6 +393,7 @@ impl ProbePool {
                 }),
                 wake_worker: std::sync::Condvar::new(),
                 wake_caller: std::sync::Condvar::new(),
+                lane: None,
                 wake_observer: std::sync::Condvar::new(),
                 before_recv_wait: Some(before_recv_wait),
             }),
@@ -287,16 +410,23 @@ impl ProbePool {
             ProbeLane::Local => {
                 static LOCAL_POOL: std::sync::OnceLock<ProbePool> = std::sync::OnceLock::new();
                 LOCAL_POOL.get_or_init(|| {
-                    Self::new("fleet-attach-probe-local", MAX_WINDOWS_PROBE_WORKERS)
+                    Self::new_for_lane(
+                        "fleet-attach-probe-local",
+                        MAX_WINDOWS_PROBE_WORKERS,
+                        #[cfg(test)]
+                        Some(ProbeLane::Local),
+                    )
                 })
             }
             ProbeLane::RemoteCandidate => {
                 static REMOTE_CANDIDATE_POOL: std::sync::OnceLock<ProbePool> =
                     std::sync::OnceLock::new();
                 REMOTE_CANDIDATE_POOL.get_or_init(|| {
-                    Self::new(
+                    Self::new_for_lane(
                         "fleet-attach-probe-remote-candidate",
                         MAX_WINDOWS_PROBE_WORKERS,
+                        #[cfg(test)]
+                        Some(ProbeLane::RemoteCandidate),
                     )
                 })
             }
@@ -304,7 +434,12 @@ impl ProbePool {
                 static REMOTE_ROOT_POOL: std::sync::OnceLock<ProbePool> =
                     std::sync::OnceLock::new();
                 REMOTE_ROOT_POOL.get_or_init(|| {
-                    Self::new("fleet-attach-probe-remote-root", MAX_WINDOWS_PROBE_WORKERS)
+                    Self::new_for_lane(
+                        "fleet-attach-probe-remote-root",
+                        MAX_WINDOWS_PROBE_WORKERS,
+                        #[cfg(test)]
+                        Some(ProbeLane::RemoteProtectedRoot),
+                    )
                 })
             }
         }
@@ -495,10 +630,14 @@ impl ProbePoolInner {
         impl Drop for WorkerFlagGuard {
             fn drop(&mut self) {
                 IN_PROBE_WORKER.with(|flag| flag.set(false));
+                #[cfg(test)]
+                CURRENT_PROBE_LANE.with(|slot| slot.set(None));
             }
         }
 
         IN_PROBE_WORKER.with(|flag| flag.set(true));
+        #[cfg(test)]
+        CURRENT_PROBE_LANE.with(|slot| slot.set(self.lane));
         let _flag_guard = WorkerFlagGuard;
         let mut exit_guard = WorkerExitGuard {
             pool: self,
@@ -744,8 +883,7 @@ fn bounded_file_identity(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<crate::win_fs::FileIdentity> {
-    budget.check()?;
-    let lane = classify_no_follow_lane(path);
+    let lane = classify_no_follow_lane_budget(path, budget)?;
     budget.check()?;
     let cloned = clone_probe_handle(file)?;
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
@@ -795,10 +933,13 @@ fn windows_plainly_absent_probe(path: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(windows)]
 fn windows_lookup_entry_probe(path: &Path) -> io::Result<(bool, crate::win_fs::StableFileId)> {
     let deadline = active_probe_deadline();
-    if std::time::Instant::now() >= deadline {
-        return Err(probe_timed_out());
-    }
-    let lane = classify_no_follow_lane_with_remote(path, active_remote_lane());
+    let lane = classify_no_follow_lane_with_remote_checked(path, active_remote_lane(), || {
+        if std::time::Instant::now() >= deadline {
+            Err(probe_timed_out())
+        } else {
+            Ok(())
+        }
+    })?;
     let owned = path.to_path_buf();
     run_cancellable_probe_until(lane, deadline, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
@@ -812,10 +953,14 @@ fn windows_lookup_ancestors_probe(
     candidate_handle: Option<&fs::File>,
 ) -> io::Result<CandidateAncestry> {
     let deadline = active_probe_deadline();
-    if std::time::Instant::now() >= deadline {
-        return Err(probe_timed_out());
-    }
-    let lane = classify_no_follow_lane(anchor);
+    let lane =
+        classify_no_follow_lane_with_remote_checked(anchor, ProbeLane::RemoteCandidate, || {
+            if std::time::Instant::now() >= deadline {
+                Err(probe_timed_out())
+            } else {
+                Ok(())
+            }
+        })?;
     if std::time::Instant::now() >= deadline {
         return Err(probe_timed_out());
     }
@@ -1172,9 +1317,8 @@ impl<'a> SourceLocation<'a> {
         let handle = self.handle.ok_or_else(|| {
             io::Error::new(io::ErrorKind::PermissionDenied, "missing source handle")
         })?;
-        budget.check()?;
         let real = self.real;
-        let lane = classify_no_follow_lane(&real);
+        let lane = classify_no_follow_lane_budget(&real, budget)?;
         let (handle, id, real) = budget.run_cancellable_in(lane, move |cancelled, deadline| {
             let chk = || probe_step_check(cancelled, deadline);
             check_handle_identity_checked(&handle, check_single_link, &chk)?;
@@ -1470,14 +1614,13 @@ fn source_policy_with_impl(
     let env_var = ops.env_var;
     let real = &location.real;
     #[cfg(windows)]
-    budget.check()?;
-    #[cfg(windows)]
-    let remote_lane = policy_remote_lane_for_candidate(
+    let remote_lane = policy_remote_lane_for_candidate_budget(
         location
             .missing
             .as_ref()
             .map_or(real.as_path(), |(base, _)| base.as_path()),
-    );
+        budget,
+    )?;
     #[cfg(windows)]
     let fleet_home = match bounded_canonicalize_path(fleet_home, remote_lane, budget) {
         Ok(path) => path,
@@ -1893,10 +2036,18 @@ fn missing_location_windows_bounded(
     remote_lane: ProbeLane,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(PathBuf, PathBuf)> {
-    budget.check()?;
-    let lane = classify_no_follow_lane_with_remote(path, remote_lane);
+    let lane = classify_no_follow_lane_with_budget(path, remote_lane, budget)?;
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
+        #[cfg(test)]
+        if let Some((target, lanes)) = OBSERVED_MISSING_LOCATION_LANES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            && *target == owned
+        {
+            lanes.push(CURRENT_PROBE_LANE.with(std::cell::Cell::get));
+        }
         let chk = || probe_step_check(cancelled, deadline);
         missing_location_windows_checked(&owned, &chk)
     })
@@ -2719,9 +2870,7 @@ fn check_against_with_ops_impl(
         .map(|ancestor| fs::metadata(ancestor).map(|meta| identity(&meta)))
         .collect::<io::Result<_>>()?;
     #[cfg(windows)]
-    budget.check()?;
-    #[cfg(windows)]
-    let remote_lane = policy_remote_lane_for_candidate(existing.unwrap_or(real));
+    let remote_lane = policy_remote_lane_for_candidate_budget(existing.unwrap_or(real), budget)?;
     #[cfg(windows)]
     let mut candidate_state = WindowsCandidateState {
         real,
@@ -3053,8 +3202,7 @@ fn open_source_for_location_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<OpenedSource> {
-    budget.check()?;
-    let lane = classify_no_follow_lane(path);
+    let lane = classify_no_follow_lane_budget(path, budget)?;
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
@@ -3260,8 +3408,7 @@ impl PreparedAttachment {
         #[cfg(windows)]
         let file = match Arc::try_unwrap(file) {
             Ok(owned) => {
-                budget.check()?;
-                let lane = classify_no_follow_lane(path);
+                let lane = classify_no_follow_lane_budget(path, &budget)?;
                 let reopened = budget.run_cancellable_in(lane, move |cancelled, deadline| {
                     let chk = || probe_step_check(cancelled, deadline);
                     if crate::win_fs::file_identity_checked(&owned, &chk)
@@ -3363,8 +3510,7 @@ impl PreparedAttachment {
         check_exact_canonical: bool,
         budget: &ProbeBudget<'_>,
     ) -> io::Result<PreparedGuard> {
-        budget.check()?;
-        let lane = classify_no_follow_lane(&self.path);
+        let lane = classify_no_follow_lane_budget(&self.path, budget)?;
         let copy = self.clone();
         budget.run_cancellable_in(lane, move |cancelled, deadline| {
             let chk = || probe_step_check(cancelled, deadline);
@@ -3492,8 +3638,7 @@ impl PreparedAttachment {
         let size = guard.size;
         let cap = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
         hook(&self.path)?;
-        budget.check()?;
-        let lane = classify_no_follow_lane(&self.path);
+        let lane = classify_no_follow_lane_budget(&self.path, budget)?;
         let file = Arc::clone(&self.file);
         let bytes = budget.run_cancellable_in(lane, move |cancelled, deadline| {
             let chk = || probe_step_check(cancelled, deadline);
@@ -3612,10 +3757,8 @@ fn bind_expected_parent_id_bounded(
     path: &Path,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
-    budget.check()?;
-    let home_lane = classify_no_follow_lane(home);
-    budget.check()?;
-    let path_lane = classify_no_follow_lane(path);
+    let home_lane = classify_no_follow_lane_budget(home, budget)?;
+    let path_lane = classify_no_follow_lane_budget(path, budget)?;
     let lane = combine_no_follow_lane(home_lane, path_lane);
     let owned_home = home.to_path_buf();
     let owned_session = session_name.to_owned();
@@ -3651,6 +3794,7 @@ fn bind_expected_parent_id_checked(
         }
     };
     let norm_home = resolve_bind_home(home)?;
+    chk()?;
     let pinned_home =
         crate::win_fs::open_dir_walk_pinned_traverse_no_follow_checked(&norm_home, false, chk)
             .map_err(map_copy_open_err)?;
@@ -3812,7 +3956,7 @@ fn open_regular_with_budget(path: &Path, budget: &ProbeBudget<'_>) -> io::Result
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let lane = classify_no_follow_lane(path);
+    let lane = classify_no_follow_lane_budget(path, budget)?;
     let owned = path.to_path_buf();
     budget.run_cancellable_in(lane, move |cancelled, deadline| {
         let chk = || probe_step_check(cancelled, deadline);
@@ -7814,6 +7958,8 @@ mod tests {
                     rx.recv_timeout(Duration::from_secs(5))
                         .expect("remote candidate worker must start");
                 }
+                let lane_observer =
+                    MissingLocationLaneObserverGuard::watch(absent_remote_root.clone());
                 let check_res = check_against_with_ops(
                     missing_loc.original,
                     &missing_loc.real,
@@ -7822,6 +7968,7 @@ mod tests {
                     [absent_remote_root.clone()].into_iter(),
                     &remote_root_ops,
                 );
+                let observed_lanes = lane_observer.finish();
                 for tx in release_txs {
                     let _ = tx.send(());
                 }
@@ -7830,8 +7977,71 @@ mod tests {
                 }
                 let err = check_res.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+                assert_eq!(observed_lanes, vec![Some(ProbeLane::RemoteProtectedRoot)]);
             });
         }
+
+        // Expiry during long non-verbatim path normalization stops before CreateFileW.
+        let mut long_verbatim = work.clone();
+        while crate::win_fs::strip_verbatim(&long_verbatim.to_string_lossy()).len() < 265 {
+            long_verbatim = long_verbatim.join("segment_0123456789_abcdefghij");
+        }
+        fs::create_dir_all(&long_verbatim)?;
+        let long_file_verbatim = long_verbatim.join("note.txt");
+        fs::write(&long_file_verbatim, b"ok")?;
+        let long_non_verbatim = PathBuf::from(crate::win_fs::strip_verbatim(
+            &long_file_verbatim.to_string_lossy(),
+        ));
+        assert!(long_non_verbatim.to_string_lossy().len() > 265);
+        assert!(!long_non_verbatim.to_string_lossy().starts_with(r"\\?\"));
+
+        crate::win_fs::reset_native_open_count();
+        let long_canon = crate::win_fs::canonicalize_checked(&long_non_verbatim, &|| Ok(()))?;
+        assert_eq!(long_canon, long_file_verbatim);
+        assert_eq!(crate::win_fs::native_open_count(), 1);
+
+        let long_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let long_cancel_hook = Arc::clone(&long_cancelled);
+        let norm_guard = crate::win_fs::set_follow_path_norm_hook(move || {
+            long_cancel_hook.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let long_deadline = Instant::now() + Duration::from_secs(30);
+        let long_chk = || probe_step_check(&long_cancelled, long_deadline);
+        crate::win_fs::reset_native_open_count();
+        let long_err =
+            crate::win_fs::canonicalize_checked(&long_non_verbatim, &long_chk).unwrap_err();
+        drop(norm_guard);
+        assert_timeout(long_err);
+        assert_eq!(crate::win_fs::native_open_count(), 0);
+
+        // Expiry during relative attachment-home normalization stops before GetDriveTypeW.
+        let rel_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rel_expired_hook = Arc::clone(&rel_expired);
+        let lane_norm_guard = set_lane_norm_hook(move || {
+            rel_expired_hook.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let rel_clock = || {
+            if rel_expired.load(std::sync::atomic::Ordering::Acquire) {
+                now_base + Duration::from_secs(5)
+            } else {
+                now_base
+            }
+        };
+        let rel_budget = ProbeBudget {
+            now: &rel_clock,
+            deadline: now_base + Duration::from_secs(1),
+        };
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        let rel_err = bind_expected_parent_id_bounded(
+            Path::new("rel_fleet_home"),
+            &sid.to_string(),
+            &stored_copy,
+            &rel_budget,
+        )
+        .unwrap_err();
+        drop(lane_norm_guard);
+        assert_timeout(rel_err);
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
         Ok(())
     }
 
