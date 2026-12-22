@@ -34,11 +34,20 @@ const DEL_ACC: u32 = win_fs::DELETE | PROBE_ACC;
 const READ_CTRL: u32 = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
 
 #[cfg(test)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HighFileIdMode {
+    Off,
+    All,
+    Except(StableFileId),
+}
+
+#[cfg(test)]
 thread_local! {
     static FORCE_NO_STREAMS: Cell<bool> = const { Cell::new(false) };
     static FORCE_NO_DIR_ADS: Cell<bool> = const { Cell::new(false) };
     static FORCE_SYNC_DIR_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
     static FORCE_FILE_SYNC_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static FORCE_HIGH_FILE_ID: Cell<HighFileIdMode> = const { Cell::new(HighFileIdMode::Off) };
 }
 
 #[cfg(test)]
@@ -95,9 +104,22 @@ fn create_child(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io
     win_ipc_acl::create_private_child_file_in(dir, name.as_ref(), acc, share)
 }
 
+const REFS_UNSUPPORTED: &str = "the backup folder is on ReFS; move the data folder to NTFS";
+
+fn stable_id_of(file: &File) -> io::Result<StableFileId> {
+    let stable = win_fs::file_identity(file)?.stable_id()?;
+    #[cfg(test)]
+    let stable = match FORCE_HIGH_FILE_ID.with(Cell::get) {
+        HighFileIdMode::All => (stable.0, stable.1 | (1u128 << 64)),
+        HighFileIdMode::Except(parent) if stable != parent => (stable.0, stable.1 | (1u128 << 64)),
+        HighFileIdMode::Off | HighFileIdMode::Except(_) => stable,
+    };
+    Ok(stable)
+}
+
 fn id_from_stable(stable: win_fs::StableFileId) -> io::Result<Identity> {
     let inode = u64::try_from(stable.1)
-        .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "128-bit file ID exceeds u64"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, REFS_UNSUPPORTED))?;
     Ok(Identity {
         device: stable.0,
         inode,
@@ -106,7 +128,7 @@ fn id_from_stable(stable: win_fs::StableFileId) -> io::Result<Identity> {
 }
 
 fn handle_identity(file: &File) -> io::Result<(StableFileId, Identity)> {
-    let stable = win_fs::file_identity(file)?.stable_id()?;
+    let stable = stable_id_of(file)?;
     Ok((stable, id_from_stable(stable)?))
 }
 fn require_named_streams(handle: &File) -> io::Result<()> {
@@ -374,10 +396,16 @@ fn open_live_follow(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-pub(super) fn path_identity(path: &Path) -> io::Result<Option<Identity>> {
+pub(super) type LiveId = StableFileId;
+
+pub(super) fn path_live_id(path: &Path) -> io::Result<Option<LiveId>> {
     open_live_follow(path)?
-        .map(|f| handle_identity(&f).map(|(_, id)| id))
+        .map(|f| stable_id_of(&f))
         .transpose()
+}
+
+pub(super) fn live_id_matches(live: LiveId, identity: Identity) -> bool {
+    live.0 == identity.device && live.1 == u128::from(identity.inode)
 }
 
 pub(super) fn live_generation(path: &Path) -> io::Result<Option<Uuid>> {
@@ -402,16 +430,22 @@ fn read_bounded_from_zero(file: &File, limit: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn identity_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<(StableFileId, Identity)>> {
+fn stable_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<StableFileId>> {
     let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE;
     match open_any(dir, n, acc) {
-        Ok(f) => Ok(Some(handle_identity(&f)?)),
+        Ok(f) => Ok(Some(stable_id_of(&f)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
+fn identity_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<(StableFileId, Identity)>> {
+    let Some(stable) = stable_at(dir, n)? else {
+        return Ok(None);
+    };
+    Ok(Some((stable, id_from_stable(stable)?)))
+}
 fn live_at(dir: &File, name: impl AsRef<OsStr>, live: &LiveFiles) -> io::Result<bool> {
-    identity_at(dir, name)?.map_or(Ok(false), |(_, id)| live.protects(id))
+    stable_at(dir, name)?.map_or(Ok(false), |s| live.protects_stable(s))
 }
 fn exclude_live_at(dir: &File, name: impl AsRef<OsStr>, live: &LiveFiles) -> io::Result<()> {
     if live_at(dir, name, live)? {
@@ -458,7 +492,7 @@ fn parse_root_binding(
 ) -> Result<(Option<Binding>, Option<Vec<u8>>)> {
     let (max, mut v1) = (usize::try_from(MAX_BYTES).unwrap_or(usize::MAX), None);
     let binding = if bytes.is_empty() {
-        if has_root && identity_at(pdir, dir_name).bctx(dir_path, "dir")?.is_none() {
+        if has_root && stable_at(pdir, dir_name).bctx(dir_path, "dir")?.is_none() {
             return fail(rp, "parse root binding", "empty root without bootstrap dir");
         }
         None
@@ -675,15 +709,14 @@ struct Pin<'a>(&'a PinnedParent, &'a Path, StableFileId, &'a OsStr);
 
 fn verify_pins(pin: &Pin<'_>, dir: &File) -> io::Result<()> {
     win_ipc_acl::verify_trusted_parent_dir(pin.0.dir())?;
-    if win_fs::file_identity(&win_fs::open_dir_walk_no_follow(pin.1)?)?.stable_id()? != pin.2 {
+    if stable_id_of(&win_fs::open_dir_walk_no_follow(pin.1)?)? != pin.2 {
         return Err(invalid("parent directory replaced"));
     }
-    let dir_stable = win_fs::file_identity(dir)?.stable_id()?;
+    let dir_stable = stable_id_of(dir)?;
     if dir_stable.0 != pin.2.0 {
         return Err(invalid("namespace directory on another volume"));
     }
-    if win_fs::file_identity(&open_dir(pin.0.dir(), pin.3, SHARE_ALL)?)?.stable_id()? != dir_stable
-    {
+    if stable_id_of(&open_dir(pin.0.dir(), pin.3, SHARE_ALL)?)? != dir_stable {
         return Err(invalid("namespace directory replaced"));
     }
     Ok(())
@@ -693,11 +726,11 @@ fn verify_ns_dir(dir: &File, path: &Path, pvol: u64) -> Result<(StableFileId, Id
     verify_private_handle(dir, true).bctx(path, "validate namespace")?;
     win_fs::ensure_handle_on_local_disk(dir).bctx(path, "check namespace disk")?;
     require_named_streams(dir).bctx(path, "check namespace named streams")?;
-    let (stable, id) = handle_identity(dir).bctx(path, "read ns id")?;
+    let stable = stable_id_of(dir).bctx(path, "read ns id")?;
     if stable.0 != pvol {
         return fail(path, "validate namespace volume", "namespace on other vol");
     }
-    Ok((stable, id))
+    Ok((stable, id_from_stable(stable)?))
 }
 
 fn probe_rootless(pin: &Pin<'_>, path: &Path, live: &LiveFiles) -> Result<()> {
@@ -754,7 +787,7 @@ impl LockedNamespace {
             return Err(invalid("namespace lock contains data"));
         }
         let stable_id = fid.stable_id()?;
-        if live.protects(id_from_stable(stable_id)?)? {
+        if live.protects_stable(stable_id)? {
             return Err(invalid("namespace lock aliases live file"));
         }
         if !win_ipc_acl::try_lock_range(&file, 0, 1, true)? {
@@ -824,7 +857,7 @@ impl Namespace {
             win_fs::open_dir_walk_pinned_no_follow(&parent_path).bctx(database, "pin parent")?;
         win_fs::ensure_handle_on_local_disk(parent.dir()).bctx(&parent_path, "check local disk")?;
         win_ipc_acl::verify_trusted_parent_dir(parent.dir()).bctx(&parent_path, "verify parent")?;
-        let (parent_stable, _) = handle_identity(parent.dir()).bctx(&parent_path, "parent id")?;
+        let parent_stable = stable_id_of(parent.dir()).bctx(&parent_path, "parent id")?;
 
         let base = database
             .file_name()
@@ -862,22 +895,65 @@ impl Namespace {
                 Err(e) => (None, None, Some(e)),
             };
         let (bootstrap, no_err) = (binding.is_none(), parse_error.is_none());
-        let directory = if bootstrap && create && no_err {
+        let (directory, dir_stable, mut dir_base_id) = if bootstrap && create && no_err {
             require_named_streams(parent.dir()).bctx(&path, "check volume named streams")?;
-            let dl = Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET;
-            win_ipc_acl::create_private_child_dir_pinned(parent.dir(), &dir_name, dl)
-                .bctx(&path, "create namespace")?
+            id_from_stable(parent_stable)?;
+            match win_ipc_acl::create_private_child_dir_new(parent.dir(), &dir_name) {
+                Ok(fresh) => {
+                    let (ds, did) = match verify_ns_dir(&fresh, &path, parent_stable.0) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = win_fs::delete_handle(&fresh);
+                            return Err(err);
+                        }
+                    };
+                    let meta = match win_fs::reopen_dir_handle_no_follow(
+                        &fresh,
+                        win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                        SHARE_ALL,
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return Err(error(
+                                &path,
+                                "pin created namespace",
+                                win_fs::delete_handle_on_error(&fresh, e),
+                            ));
+                        }
+                    };
+                    if stable_id_of(&meta).bctx(&path, "stat created namespace")? != ds {
+                        let _ = win_fs::delete_handle(&fresh);
+                        return fail(&path, "verify created namespace", "directory id changed");
+                    }
+                    drop(fresh);
+                    let ro = open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE)
+                        .bctx(&path, "reopen created namespace")?;
+                    if stable_id_of(&ro).bctx(&path, "stat reopened namespace")? != ds {
+                        return fail(&path, "verify created namespace", "directory changed");
+                    }
+                    verify_private_handle(&ro, true).bctx(&path, "validate created namespace")?;
+                    drop(meta);
+                    (ro, ds, did)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let d = open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE)
+                        .bctx(&path, "pin namespace")?;
+                    let (ds, did) = verify_ns_dir(&d, &path, parent_stable.0)?;
+                    (d, ds, did)
+                }
+                Err(e) => return Err(error(&path, "create namespace", e)),
+            }
         } else {
-            match open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE) {
+            let d = match open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE) {
                 Ok(d) => d,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && bootstrap && !create && no_err => {
                     return Ok(None);
                 }
                 Err(e) => return Err(error(&path, "pin namespace", e)),
-            }
+            };
+            let (ds, did) = verify_ns_dir(&d, &path, parent_stable.0)?;
+            (d, ds, did)
         };
-
-        let (dir_stable, mut dir_base_id) = verify_ns_dir(&directory, &path, parent_stable.0)?;
 
         let lock_opt = LockedNamespace::acquire(&directory, create, live)
             .bctx(&path, "acquire exclusive namespace ownership")?;
@@ -1091,7 +1167,7 @@ impl Namespace {
         exclude_live_at(self.parent.dir(), &self.root_name, live).bctx(rp, "live root")?;
         let rc = open_file(self.parent.dir(), &self.root_name, PROBE_ACC, SHARE_ALL)
             .bctx(rp, "verify root path")?;
-        let (rs, _) = handle_identity(&rc).bctx(rp, "stat root path")?;
+        let rs = stable_id_of(&rc).bctx(rp, "stat root path")?;
         let root_live = live.protects(self.root_identity).bctx(rp, "exclude live")?;
         if rs != self.root_stable
             || rs.0 != self.parent_stable.0
@@ -1732,7 +1808,10 @@ mod tests {
         assert!(ns.identity(OsStr::new(".bak-v1"), &live).is_err());
         assert!(ns.unlink(OsStr::new(".bak-v1"), id, &live).is_err());
         fs::remove_file(&alias).unwrap();
-        assert!(live.protects(path_identity(&db).unwrap().unwrap()).unwrap());
+        assert!(
+            live.protects_stable(path_live_id(&db).unwrap().unwrap())
+                .unwrap()
+        );
 
         let dir2 = tempfile::tempdir().unwrap();
         let (db2, live2) = init_db(dir2.path());
@@ -2025,6 +2104,96 @@ mod tests {
             assert_eq!(ns.directory_identity.generation, Some(token));
             drop(ns);
             assert_eq!(open_gen(&db, &live), Some(token));
+        }
+    }
+
+    #[test]
+    fn refs_empty_first_start_reopen_and_non_empty_migration_refusal() {
+        const STEPS: [crate::migrate::Step; 2] = [
+            crate::migrate::Step {
+                sql: "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);",
+            },
+            crate::migrate::Step {
+                sql: "ALTER TABLE items ADD COLUMN note TEXT NOT NULL DEFAULT 'ok';",
+            },
+        ];
+        struct HighGuard;
+        impl Drop for HighGuard {
+            fn drop(&mut self) {
+                FORCE_HIGH_FILE_ID.with(|c| c.set(HighFileIdMode::Off));
+            }
+        }
+        let set_high = |mode: HighFileIdMode| {
+            FORCE_HIGH_FILE_ID.with(|c| c.set(mode));
+            HighGuard
+        };
+        let assert_refs_err = |err: StoreError, dir: &Path, db: &Path| {
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, StoreError::Io(io_e) if io_e.kind() == io::ErrorKind::Unsupported),
+                "expected Unsupported io error, got: {err:?}"
+            );
+            assert!(msg.contains(REFS_UNSUPPORTED), "unexpected msg: {msg}");
+            assert!(
+                !msg.contains(&dir.display().to_string()),
+                "path leaked: {msg}"
+            );
+            assert!(!namespace_path(db).exists(), "orphan namespace dir left");
+        };
+
+        // 1. Brand-new empty DB first start and subsequent up-to-date reopen succeed on ReFS.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fleet.db");
+        {
+            let _g = set_high(HighFileIdMode::All);
+            let store = crate::Store::open(&db, crate::StoreConfig::default()).unwrap();
+            drop(store);
+            let reopened = crate::Store::open(&db, crate::StoreConfig::default()).unwrap();
+            drop(reopened);
+        }
+        assert!(!namespace_path(&db).exists());
+        assert!(!db.with_file_name("fleet.db.fleet-backups.json").exists());
+
+        // 2. Live exclusion compares full 128-bit IDs without low-64 truncation.
+        let db_live = dir.path().join("live128.db");
+        fs::write(&db_live, b"db").unwrap();
+        let raw = win_fs::file_identity(&File::open(&db_live).unwrap())
+            .unwrap()
+            .stable_id()
+            .unwrap();
+        {
+            let _g = set_high(HighFileIdMode::All);
+            let live = LiveFiles::capture(&db_live, None).unwrap();
+            assert!(
+                live.protects_stable((raw.0, raw.1 | (1u128 << 64)))
+                    .unwrap()
+            );
+            assert!(
+                !live
+                    .protects_stable((raw.0, raw.1 | (2u128 << 64)))
+                    .unwrap()
+            );
+            assert!(!live.protects_stable(raw).unwrap());
+        }
+
+        // 3. Non-empty older DB migration refuses cleanly with plain message and zero orphan dir
+        //    both when parent ID > u64::MAX and when low-ID parent creates > u64::MAX child dir.
+        let parent_dir = win_fs::open_dir_walk_no_follow(dir.path()).unwrap();
+        let parent_raw = win_fs::file_identity(&parent_dir)
+            .unwrap()
+            .stable_id()
+            .unwrap();
+        drop(parent_dir);
+        for (name, mode) in [
+            ("migrate-all.db", HighFileIdMode::All),
+            ("migrate-child.db", HighFileIdMode::Except(parent_raw)),
+        ] {
+            let mdb = dir.path().join(name);
+            let mut conn = Connection::open(&mdb).unwrap();
+            crate::migrate::run(&mut conn, &mdb, &STEPS[..1]).unwrap();
+            let _g = set_high(mode);
+            let err = crate::migrate::run(&mut conn, &mdb, &STEPS).unwrap_err();
+            assert_refs_err(err, dir.path(), &mdb);
         }
     }
 }
