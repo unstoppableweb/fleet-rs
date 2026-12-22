@@ -1576,6 +1576,7 @@ impl Inner {
     ) {
         let ResumeJob {
             retry,
+            mut retry_deadline,
             child,
             mut from,
             mut text,
@@ -1605,7 +1606,11 @@ impl Inner {
         let undo =
             |st: &mut State| self.launch(self.undo_wake_locked(st, child, attempt.reservation));
         let mut conflicts = 0;
-        let mut retry_deadline = None;
+        if let Some(deadline) = retry_deadline
+            && !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await
+        {
+            return;
+        }
         let sent = loop {
             if !self.can_send_resume(attempt) {
                 return;
@@ -1696,6 +1701,17 @@ impl Inner {
             let continuation = match self.claim_continuation(attempt, source).await {
                 Ok(claim) => claim,
                 Err(error) if error.not_sent => {
+                    if let Some(deadline) = retry_deadline
+                        && matches!(
+                            error.message.as_str(),
+                            "receiver_busy" | "reopen_in_progress" | "reopen_revision_changed"
+                        )
+                    {
+                        if self.wait_resume_reopen(attempt, deadline).await {
+                            continue;
+                        }
+                        return;
+                    }
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
                     } else {
@@ -1709,6 +1725,10 @@ impl Inner {
                     return;
                 }
             };
+            #[cfg(test)]
+            if continuation.is_some() {
+                self.gates.followup_wake_claimed.pause(child).await;
+            }
             let sent = if let Some(restart) = &restart {
                 self.sessions
                     .continue_interrupted_from(
@@ -1743,7 +1763,7 @@ impl Inner {
                 || continuation.as_ref().is_some_and(|wake| {
                     wake.waiting.wait.get_version() == Some(uuid::Version::Custom)
                 });
-            if retry_wait && !e.not_sent {
+            if (retry_wait || continuation.is_some()) && !e.not_sent {
                 return;
             }
             if let Some(claim) = continuation.as_ref()
@@ -1757,6 +1777,30 @@ impl Inner {
                     retry.cancel.cancel();
                 }
                 undo(&mut self.state.lock());
+                return;
+            }
+            if continuation.is_some()
+                && restart.is_none()
+                && (e.code == ErrorCode::Conflict || e.acp_admission_deferred)
+            {
+                let deadline = retry_deadline
+                    .unwrap_or_else(|| tokio::time::Instant::now() + RESUME_REOPEN_BUDGET);
+                let job = ResumeJob {
+                    retry: None,
+                    retry_deadline: Some(deadline),
+                    restart: None,
+                    child,
+                    from,
+                    text,
+                    authority,
+                };
+                let launched = self.undo_wake_with_followup_locked(
+                    &mut self.state.lock(),
+                    child,
+                    attempt.reservation,
+                    Some(job),
+                );
+                self.launch(launched);
                 return;
             }
             if restart.is_none() && e.acp_admission_deferred {

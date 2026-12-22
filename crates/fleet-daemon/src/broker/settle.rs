@@ -821,6 +821,7 @@ impl Inner {
                     root,
                     Job::Resume(Box::new(ResumeJob {
                         retry: Some(retry),
+                        retry_deadline: None,
                         child,
                         from,
                         text: RETRY_TEXT.into(),
@@ -1332,6 +1333,7 @@ impl Inner {
         let mut st = self.state.lock();
         let scope = if delivery {
             EndScope::Delivery(st.runs.get_mut(&ev.session).map(|run| {
+                run.notify_wake_undo();
                 let stamp = Uuid::now_v7();
                 run.pending_end = Some(stamp);
                 (GenerationId::from(&run.rec), stamp)
@@ -1545,6 +1547,18 @@ impl Inner {
         outcome: Outcome,
         proof: Option<OwnedEnd>,
     ) {
+        if let Some(run) = st.runs.get_mut(&child)
+            && !run.settlement_pending
+            && proof.is_some()
+            && proof == run.owned_wait
+            && let Some(undo) = &mut run.wake_undo
+        {
+            run.settling = true;
+            run.settlement_pending = true;
+            run.settlement_status = outcome.status;
+            undo.settlement = Some(Box::new(outcome));
+            return;
+        }
         self.begin_durable_settlement_proved(st, child, outcome, proof.map(SettlementProof::Turn));
     }
 

@@ -341,6 +341,7 @@ pub(crate) struct Gates {
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
+    pub(crate) followup_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
     /// A follow-up that observed a reopen, while it waits for that reopen.
     pub(crate) reopening: crate::test_gate::Gate,

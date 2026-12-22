@@ -361,6 +361,7 @@ impl Inner {
                                 rec.root,
                                 Job::Resume(Box::new(ResumeJob {
                                     retry: None,
+                                    retry_deadline: None,
                                     restart: restart.take(),
                                     child,
                                     from: caller,
@@ -416,6 +417,7 @@ impl Inner {
                     rec.root,
                     Job::Resume(Box::new(ResumeJob {
                         retry: None,
+                        retry_deadline: None,
                         restart: restart.take(),
                         child,
                         from: caller,

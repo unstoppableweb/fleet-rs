@@ -10607,6 +10607,7 @@ async fn assert_writer_acceptance_order(acceptance_first: bool) {
             inner.launch(vec![GrantedJob {
                 job: Job::Resume(Box::new(ResumeJob {
                     retry: None,
+                    retry_deadline: None,
                     restart: None,
                     child,
                     from: parent,
@@ -10849,6 +10850,21 @@ async fn person_send_across_mailbox_close(concurrent_resume: bool) {
     .unwrap();
 }
 
+async fn delivery_input_count(inner: &Inner, receiver: SessionId) -> u32 {
+    inner
+        .deps
+        .store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM broker_delivery_inputs WHERE parent_id = ?1",
+                [receiver.as_uuid()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn cutover_person_send_deadline_survives_park_and_mailbox_wait() {
     use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
@@ -10862,21 +10878,7 @@ async fn cutover_person_send_deadline_survives_park_and_mailbox_wait() {
         let sessions = &rig.kernel.sessions;
         let inner = rig.inner();
         let before = retry_owner(&rig, receiver).await;
-        let input_count = || async {
-            inner
-                .deps
-                .store
-                .read(move |conn| {
-                    Ok(conn.query_row(
-                        "SELECT count(*) FROM broker_delivery_inputs WHERE parent_id = ?1",
-                        [receiver.as_uuid()],
-                        |row| row.get::<_, u32>(0),
-                    )?)
-                })
-                .await
-                .unwrap()
-        };
-        let inputs = input_count().await;
+        let inputs = delivery_input_count(inner, receiver).await;
         let (closing, queued) = sessions.start_mailbox_gates();
         let (at_close, close) = closing.arm(receiver);
         let (enqueued, _first) = queued.arm(receiver);
@@ -10922,7 +10924,85 @@ async fn cutover_person_send_deadline_survives_park_and_mailbox_wait() {
         let error = result.unwrap_err();
         assert!(error.not_sent);
         assert_eq!(error.message, "reopen_timeout");
-        assert_eq!(input_count().await, inputs);
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+        let restored = retry_owner(&rig, receiver).await;
+        assert_eq!(restored.phase, OwnerPhase::Waiting);
+        assert_eq!(restored.turn, before.turn);
+        assert_eq!(restored.wait, before.wait);
+        assert_eq!(restored.key.reservation, before.key.reservation);
+        assert!(!restored.slot_held);
+        assert!(inner.state.lock().runs[&receiver].reservation.is_none());
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_owner_read_error() {
+    cold_person_send_refusal(false).await;
+}
+
+#[tokio::test]
+async fn cutover_person_send_deadline_survives_settings_restart() {
+    cold_person_send_refusal(true).await;
+}
+
+async fn cold_person_send_refusal(expire: bool) {
+    use fleet_core::Change::{Keep, Set};
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+    use fleet_store::broker_delivery::OwnerPhase;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        rig.probe.close_refusal.get_or_init(Arc::default);
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        sessions
+            .update_settings(receiver, Set("fake-deep".into()), Keep, None, None)
+            .await
+            .unwrap();
+        let inner = rig.inner();
+        let before = retry_owner(&rig, receiver).await;
+        let inputs = delivery_input_count(inner, receiver).await;
+        let (cold, dispatch) = sessions.before_first_turn_dispatch().arm(receiver);
+        let mut ctx = RequestCtx::internal();
+        let deadline_ms = 5_000;
+        ctx.meta.deadline_ms = expire.then_some(deadline_ms);
+        let send = rig.kernel.handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: receiver,
+                input: TurnInput::text("first input after settings change"),
+                options: SendOptions::default(),
+                if_busy: SendTurnIfBusy::Reject,
+                source_label: None,
+            },
+        );
+        let (result, ()) = tokio::join!(send, async {
+            cold.await.unwrap();
+            if expire {
+                let until = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+                let (writing, commit) = sessions.before_owned_input_commit().arm(receiver);
+                dispatch.send(()).unwrap();
+                writing.await.unwrap();
+                tokio::time::sleep_until(until).await;
+                commit.send(()).unwrap();
+            } else {
+                crate::sessions::FAIL_INPUT_OWNER_READ.arm(receiver);
+                dispatch.send(()).unwrap();
+            }
+        });
+        let error = result.unwrap_err();
+        if expire {
+            assert_eq!(error.message, "reopen_timeout");
+        } else {
+            assert_eq!(error.message, fleet_store::StoreError::Closed.to_string());
+        }
+        assert!(error.not_sent);
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs);
         let restored = retry_owner(&rig, receiver).await;
         assert_eq!(restored.phase, OwnerPhase::Waiting);
         assert_eq!(restored.turn, before.turn);
@@ -11696,6 +11776,90 @@ async fn cutover_ordinary_wait_restores_person_wake_after_native_end() {
             inner.state.lock().runs[&receiver].owned_wait.unwrap().key,
             restored.key
         );
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_stop_settles_during_followup_restore() {
+    followup_during_native_turn(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_followup_uses_fresh_reservation_after_native_end() {
+    followup_during_native_turn(false).await;
+}
+
+#[cfg(feature = "test-support")]
+async fn followup_during_native_turn(stop: bool) {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let (claimed, proceed) = inner.gates.followup_wake_claimed.arm(child);
+        let (blocked, restore) = inner.gates.wake_blocked.arm(child);
+        let message = "continue after the native turn";
+        rig.tool(
+            root,
+            "fleet_delegate_message",
+            json!({"delegate": child, "message": message}),
+        )
+        .await;
+        claimed.await.unwrap();
+        let native = native_start(&rig, child).await;
+        proceed.send(()).unwrap();
+        blocked.await.unwrap();
+        let reserved = retry_owner(&rig, child).await;
+        assert!(reserved.slot_held);
+        assert_eq!(reserved.provider_fence, Some(native.as_uuid()));
+        if stop {
+            let (ended, finish) = inner.gates.ended.arm(child);
+            rig.kernel.sessions.stop(child).await.unwrap();
+            ended.await.unwrap();
+            assert!(retry_owner(&rig, child).await.slot_held);
+            finish.send(()).unwrap();
+            restore.send(()).unwrap();
+            wait_for_retry_settlement(&rig, root, child).await;
+            wait_for("the stopped run leaves the broker", || async {
+                (!inner.state.lock().runs.contains_key(&child)).then_some(())
+            })
+            .await;
+            assert_eq!(
+                retry_generation(&rig, root, child).await.record.status,
+                DelegationStatus::Stopped
+            );
+            assert!(!retry_owner(&rig, child).await.slot_held);
+        } else {
+            let (retried, dispatch) = inner.gates.followup_wake_claimed.arm(child);
+            native_end(&rig, child, native).await;
+            restore.send(()).unwrap();
+            tokio::select! {
+                result = retried => result.unwrap(),
+                () = wait_for_retry_settlement(&rig, root, child) => panic!("follow-up ended the run"),
+            }
+            let next = retry_owner(&rig, child).await;
+            assert!(next.slot_held);
+            assert_ne!(next.key.reservation, reserved.key.reservation);
+            assert_eq!(next.wait, reserved.wait);
+            dispatch.send(()).unwrap();
+            wait_for("the follow-up returns to its wait", || async {
+                let state = inner.state.lock();
+                let run = &state.runs[&child];
+                let (stamp, _) = run.wait_completion.as_ref()?;
+                (stamp.reservation == next.key.reservation && run.reservation.is_none())
+                    .then_some(())
+            })
+            .await;
+            assert!(!rig.delegation_settled(root, child).await);
+            let texts = rig.user_texts(child).await;
+            assert_eq!(texts.iter().filter(|text| text.contains(message)).count(), 1);
+        }
         rig.kernel.shutdown().await;
     }))
     .await

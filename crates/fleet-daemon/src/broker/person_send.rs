@@ -423,26 +423,24 @@ impl Inner {
             return sent;
         };
         let (blocked, waiting) = tokio::sync::oneshot::channel();
-        let mut restore = Box::pin(async move {
-            if let Some(claim) = &claim {
-                self.restore_continuation(claim, Some(blocked)).await?;
+        let restore = tokio::spawn(async move {
+            if let Some(claim) = &claim
+                && let Err(error) = self.restore_continuation(claim, Some(blocked)).await
+            {
+                tracing::warn!(session = %child, %error, "could not restore delegate wait");
+                return;
             }
             let launched =
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
-            Ok::<_, ServiceError>(())
         });
         if error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck) {
             tokio::select! {
-                result = &mut restore => return result.and(sent),
+                _ = restore => {}
                 Ok(()) = waiting => {}
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
-        tokio::spawn(async move {
-            if let Err(error) = restore.await {
-                tracing::warn!(session = %child, %error, "could not restore delegate wait");
-            }
-        });
         sent
     }
 }

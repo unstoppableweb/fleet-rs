@@ -326,6 +326,7 @@ impl Inner {
             run.wake_undo = Some(WakeUndo {
                 notify,
                 reopened: None,
+                settlement: None,
             });
         }
         let operation = Uuid::now_v7();
@@ -409,6 +410,7 @@ impl Inner {
         self.gates.wake_restored.pause_bounded(session).await;
         let mut state = self.state.lock();
         let mut check = None;
+        let mut settlement = None;
         if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
             && let Some(end) = run.owned_wait.as_mut()
@@ -422,12 +424,15 @@ impl Inner {
                 revision,
                 ..owner
             };
-            end.key = run
-                .wake_undo
-                .take()
-                .and_then(|undo| undo.reopened)
+            let undo = run.wake_undo.take().ok_or_else(stale)?;
+            end.key = undo
+                .reopened
                 .filter(|key| key.revision > revision)
                 .map_or(restored, |key| *key);
+            if let Some(outcome) = undo.settlement {
+                run.settlement_pending = false;
+                settlement = Some((outcome, *end));
+            }
             if let Some(retry) = run
                 .retry_wait
                 .as_ref()
@@ -449,6 +454,9 @@ impl Inner {
                     *grant = new_grant;
                 }
             }
+        }
+        if let Some((outcome, proof)) = settlement {
+            self.begin_durable_settlement_with(&mut state, session, *outcome, Some(proof));
         }
         drop(state);
         if let Some((proof, epoch)) = check {

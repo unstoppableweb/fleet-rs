@@ -2250,7 +2250,10 @@ impl Actor {
                     {
                         return error.unsent(UnsentCause::Busy);
                     }
-                    if retry.scheduled || (announce && self.live.row.lock().parent.is_none()) {
+                    if retry.scheduled
+                        || retry.dispatch_fence.is_some()
+                        || (announce && self.live.row.lock().parent.is_none())
+                    {
                         error.delivery_error(self.id)
                     } else {
                         CallError::from(error).into_service(self.id)

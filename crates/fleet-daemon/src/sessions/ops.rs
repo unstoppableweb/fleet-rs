@@ -592,19 +592,29 @@ impl Env {
                         }
                         _ => None,
                     };
+                    if continuation
+                        && matches!(
+                            restart,
+                            Some(
+                                DeliveryOutcome::ParkBeforeDispatch | DeliveryOutcome::Restartable
+                            )
+                        )
+                        && let Some(fence) = &mut plan.dispatch_fence
+                    {
+                        let until = request
+                            .wait
+                            .response_deadline()
+                            .map_or(settling_deadline, |at| at.min(settling_deadline));
+                        let until = fence.deadline.map_or(until, |at| at.min(until));
+                        Arc::make_mut(fence).deadline = Some(until);
+                        park_retry_until = Some(until);
+                    }
                     if restart == Some(DeliveryOutcome::ParkBeforeDispatch) {
                         #[cfg(test)]
                         self.scheduled_waiting_for_actor.signal(id);
                         let parked =
                             Box::pin(self.wait_for_parked_actor(id, &live, request.caller));
-                        if continuation && let Some(fence) = &mut plan.dispatch_fence {
-                            let until = request
-                                .wait
-                                .response_deadline()
-                                .map_or(settling_deadline, |at| at.min(settling_deadline));
-                            let until = fence.deadline.map_or(until, |at| at.min(until));
-                            Arc::make_mut(fence).deadline = Some(until);
-                            park_retry_until = Some(until);
+                        if let Some(until) = park_retry_until {
                             tokio::select! {
                                 () = self.deps.shutdown.cancelled() => return Err(ServiceError::shutting_down()),
                                 () = tokio::time::sleep_until(until) => return Err(park_timeout()),
