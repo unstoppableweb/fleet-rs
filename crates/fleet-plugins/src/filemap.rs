@@ -935,7 +935,22 @@ mod tests {
                 "{bad_pair:?}"
             );
         }
-        for bad in ["foo./bar.md", "dir/file.", "CON/a.md"] {
+        assert!(RelPath::new("assets/aux.json").is_ok());
+        assert!(
+            check_map_structure_for(&map(&["assets/aux.json", "dir/file."]), &lim, false).is_ok()
+        );
+        for bad in [
+            "CON/a.md",
+            "assets/aux.json",
+            "foo./bar.md",
+            "dir/file.",
+            "dir/a<b.md",
+            "CONIN$/a.md",
+            "com\u{00B2}/a.md",
+            "foo /bar.md",
+            "dir/file ",
+            "dir/a\x01b.md",
+        ] {
             assert!(
                 matches!(
                     check_map_structure_for(&map(&[bad]), &lim, true),

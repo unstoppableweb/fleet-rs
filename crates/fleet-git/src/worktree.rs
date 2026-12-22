@@ -530,7 +530,12 @@ pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>
     let dest = trash_dir.join(unique_trash_name(path));
     match rename_for_trash(path, &dest).await {
         Ok(()) => Ok(Some(dest)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match tokio::fs::symlink_metadata(path).await {
+                Err(check) if check.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => Err(GitError::io("move checkout to trash", e)),
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             tracing::warn!(path = %path.display(), "trash is on another filesystem; deleting in place");
             let target = path.to_owned();
@@ -619,7 +624,7 @@ fn gitdir_to_checkout(bytes: &[u8]) -> Option<PathBuf> {
 async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
-        tokio::fs::rename(src, dst).await
+        crate::reaper::rename_into_trash(src, dst).await
     }
     #[cfg(windows)]
     {
