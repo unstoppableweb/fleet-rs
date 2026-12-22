@@ -649,7 +649,7 @@ impl Env {
                                     Some((&live.generation, plan.guard.as_ref())),
                                 )
                                 .await
-                                .map(|parked| restart_park = parked)
+                                .map(|parked| restart_park = parked.generation)
                             };
                             match parked {
                                 Ok(()) => {}
@@ -2479,14 +2479,14 @@ impl Env {
     /// Stops a session from any state. Only this session: its children (if
     /// any) are untouched (see `tree` for the explicit tree stop).
     pub(super) async fn stop(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.stop_with_admission(id, None).await
+        self.stop_with_admission(id, None).await.map(drop)
     }
 
     pub(super) async fn stop_with_admission(
         self: &Arc<Self>,
         id: SessionId,
         admission: Option<(&Reach, &Caller)>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<crate::attachments::StopCutoff>> {
         self.close_session(
             id,
             CloseMode::Stop,
@@ -2497,13 +2497,16 @@ impl Env {
             None,
         )
         .await
-        .map(drop)
+        .map(|outcome| outcome.stop_cutoff)
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
-    pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_as_descendant(
+        self: &Arc<Self>,
+        id: SessionId,
+    ) -> ServiceResult<Option<crate::attachments::StopCutoff>> {
         self.close_session(
             id,
             CloseMode::Stop,
@@ -2514,7 +2517,7 @@ impl Env {
             None,
         )
         .await
-        .map(drop)
+        .map(|outcome| outcome.stop_cutoff)
     }
 
     /// Reads a session row from the store.

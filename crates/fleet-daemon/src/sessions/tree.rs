@@ -81,21 +81,26 @@ impl Env {
     }
 
     /// Stops `root` and every descendant (`scope: Tree`).
-    pub(super) async fn stop_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+    ) -> ServiceResult<Vec<(SessionId, Option<crate::attachments::StopCutoff>)>> {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
-        self.close_session(
-            root,
-            CloseMode::Stop,
-            ClosePolicy::Stop,
-            false,
-            Some(stopping),
-            None,
-            None,
-        )
-        .await?;
+        let root_outcome = self
+            .close_session(
+                root,
+                CloseMode::Stop,
+                ClosePolicy::Stop,
+                false,
+                Some(stopping),
+                None,
+                None,
+            )
+            .await?;
+        let mut stopped = vec![(root, root_outcome.stop_cutoff)];
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<ServiceError> = Vec::new();
         for _ in 0..MAX_ROUNDS {
@@ -108,25 +113,54 @@ impl Env {
                 break;
             }
             let env = Arc::clone(self);
-            let results: Vec<ServiceResult<()>> = stream::iter(victims)
+            let results: Vec<(
+                SessionId,
+                ServiceResult<Option<crate::attachments::StopCutoff>>,
+            )> = stream::iter(victims)
                 .map(|id| {
                     let env = Arc::clone(&env);
-                    async move { env.stop_as_descendant(id).await }
+                    async move { (id, env.stop_as_descendant(id).await) }
                 })
                 .buffer_unordered(TREE_CONCURRENCY)
                 .collect()
                 .await;
-            failures.extend(results.into_iter().filter_map(Result::err));
+            for (id, result) in results {
+                match result {
+                    Ok(cutoff) => stopped.push((id, cutoff)),
+                    Err(error) => failures.push(error),
+                }
+            }
             // Sessions a still-running descendant created meanwhile.
-            nodes = self.subtree(root).await?;
+            nodes = match self.subtree(root).await {
+                Ok(nodes) => nodes,
+                Err(error) => {
+                    self.discard_stopped_uploads(stopped).await;
+                    return Err(error);
+                }
+            };
             TreeStop::new(tree, root, &nodes).announce(self);
         }
         match failures.into_iter().next() {
-            None => Ok(()),
-            Some(first) => Err(ServiceError::new(
-                first.code,
-                format!("a descendant could not be stopped: {}", first.message),
-            )),
+            None => Ok(stopped),
+            Some(first) => {
+                self.discard_stopped_uploads(stopped).await;
+                Err(ServiceError::new(
+                    first.code,
+                    format!("a descendant could not be stopped: {}", first.message),
+                ))
+            }
+        }
+    }
+
+    async fn discard_stopped_uploads(
+        &self,
+        stopped: Vec<(SessionId, Option<crate::attachments::StopCutoff>)>,
+    ) {
+        for (id, cutoff) in stopped {
+            match cutoff {
+                Some(cutoff) => self.attachments.discard_staged_up_to(id, cutoff).await,
+                None => self.attachments.discard_staged(id).await,
+            }
         }
     }
 
@@ -187,5 +221,77 @@ impl Env {
             }
             Err(CallError::Rejected(e) | CallError::Busy(e)) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet_core::model::SessionState;
+    use fleet_protocol::error::ErrorCode;
+    use fleet_protocol::request::StopScope;
+
+    #[tokio::test]
+    async fn stop_scope_tree_cuts_off_and_discards_descendant_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = crate::Kernel::open(
+            crate::Paths::new(dir.path().join("home")),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut root_row = super::super::tabs::tests::row();
+        root_row.state = SessionState::Parked;
+        let root_id = root_row.id;
+        let mut child_row = super::super::tabs::tests::row();
+        child_row.state = SessionState::Parked;
+        child_row.parent = Some(root_id);
+        child_row.root = root_id;
+        child_row.project_id = root_row.project_id;
+        let child_id = child_row.id;
+
+        let store = kernel.sessions.env.store();
+        for row in [root_row, child_row] {
+            store
+                .write(fleet_store::WriteCmd::UpsertSession(row))
+                .await
+                .unwrap();
+        }
+        let root_up = kernel
+            .attachments
+            .stage_for_test(root_id, "root.txt".into(), b"r".to_vec())
+            .await
+            .unwrap();
+        let child_up = kernel
+            .attachments
+            .stage_for_test(child_id, "child.txt".into(), b"c".to_vec())
+            .await
+            .unwrap();
+        let pre_stop = kernel.attachments.admit_upload(child_id);
+
+        let ctx = crate::ctx::RequestCtx::internal();
+        let req = fleet_protocol::RequestBody::StopSession {
+            id: root_id,
+            scope: StopScope::Tree,
+        };
+        kernel.handle(&ctx, req).await.unwrap();
+
+        assert!(!root_up.path.exists() && !child_up.path.exists());
+        let err = kernel
+            .attachments
+            .stage_with_ticket_for_test(pre_stop, "late-pre.txt".into(), b"x".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(
+            !kernel
+                .attachments
+                .session_dir(child_id)
+                .join("staged")
+                .exists()
+        );
+        kernel.shutdown().await;
     }
 }

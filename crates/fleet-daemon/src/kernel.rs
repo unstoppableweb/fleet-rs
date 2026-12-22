@@ -2288,9 +2288,10 @@ impl Kernel {
                 name,
                 data,
             } => {
+                let ticket = self.attachments.admit_upload(session);
                 self.attachable(session).await?;
                 self.attachments
-                    .stage(session, name, data)
+                    .stage_admitted(ticket, name, data)
                     .await
                     .map(S::AttachmentStaged)
             }
@@ -2331,11 +2332,19 @@ impl Kernel {
                     admission,
                 )
                 .await
-                .map(|()| S::Ok),
+                .map(|_| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
-                // Uploads it never sent will not be sent now.
-                self.attachments.discard_staged(id).await;
+                let stopped =
+                    Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
+                // Uploads they never sent will not be sent now.
+                for (session, cutoff) in stopped {
+                    match cutoff {
+                        Some(cutoff) => {
+                            self.attachments.discard_staged_up_to(session, cutoff).await;
+                        }
+                        None => self.attachments.discard_staged(session).await,
+                    }
+                }
                 Ok(S::Ok)
             }
             R::ResumeSession { id, scope } => {

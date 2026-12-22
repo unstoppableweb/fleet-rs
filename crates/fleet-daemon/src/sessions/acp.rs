@@ -890,7 +890,10 @@ impl Env {
                     "could not verify this ACP fence for retry",
                 )
             })?;
-            self.retry_acp_close(None, key, record).await.map_err(|error| {
+            self.retry_acp_close(None, key, record)
+                .await
+                .map(drop)
+                .map_err(|error| {
                 tracing::warn!(diagnostic = ?error.code, "ACP fence retry setup or close failed");
                 ServiceError::new(error.code, "could not retry the ACP close; check the ACP fence before retrying")
             })
@@ -986,12 +989,24 @@ impl Env {
         .map_err(|_| ServiceError::unavailable("ACP binding repair timed out"))?
     }
 
+    #[cfg(test)]
     pub(super) async fn retry_cold_acp_close(
         &self,
         session: Session,
         key: NativeKey,
         record: OperationRecord,
     ) -> ServiceResult<()> {
+        self.retry_acp_close(Some(session), key, record)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn retry_cold_acp_close_cutoff(
+        &self,
+        session: Session,
+        key: NativeKey,
+        record: OperationRecord,
+    ) -> ServiceResult<Option<crate::attachments::StopCutoff>> {
         self.retry_acp_close(Some(session), key, record).await
     }
 
@@ -1000,7 +1015,7 @@ impl Env {
         mut row: Option<Session>,
         key: NativeKey,
         record: OperationRecord,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<crate::attachments::StopCutoff>> {
         self.check_open()?;
         let session = record.operation.session;
         let parent = row.as_ref().and_then(|row| row.parent);
@@ -1063,14 +1078,18 @@ impl Env {
         driver
             .retry_acp_close(spec, key, record.operation.attempt)
             .await?;
+        let mut stop_cutoff = None;
         if has_row {
             let committed = tokio::time::timeout(Duration::from_secs(5), self.load(session))
                 .await
                 .map_err(|_| ServiceError::unavailable("read ACP close result timed out"))??;
+            if committed.state == SessionState::Stopped {
+                stop_cutoff = Some(self.attachments.advance_stop_cutoff(session));
+            }
             self.bus()
                 .publish(fleet_protocol::event::EventBody::SessionUpserted(committed));
         }
-        Ok(())
+        Ok(stop_cutoff)
     }
 
     pub(super) fn start_acp_recovery(self: &Arc<Self>) {
@@ -1391,7 +1410,7 @@ impl Env {
             .await?;
         if record.operation.kind == OperationKind::Close {
             if identity == IdentityLookup::Missing {
-                self.retry_acp_close(None, key, record).await?;
+                let _ = self.retry_acp_close(None, key, record).await?;
             }
         } else if identity != IdentityLookup::Ambiguous {
             Journal::new(self, None)

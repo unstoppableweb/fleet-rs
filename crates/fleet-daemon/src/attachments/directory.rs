@@ -32,6 +32,11 @@ pub(super) type EntryId = u64;
 #[cfg(windows)]
 pub(super) type EntryId = w::StableFileId;
 
+#[cfg(not(windows))]
+pub(super) type StagedEntryId = (u64, u64);
+#[cfg(windows)]
+pub(super) type StagedEntryId = w::StableFileId;
+
 #[cfg(unix)]
 pub(super) fn file_ino(file: &File) -> io::Result<EntryId> {
     use std::os::unix::fs::MetadataExt as _;
@@ -45,6 +50,23 @@ pub(super) fn file_ino(file: &File) -> io::Result<EntryId> {
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn file_ino(_file: &File) -> io::Result<EntryId> {
+    Err(unsupported())
+}
+
+#[cfg(unix)]
+pub(super) fn staged_entry_id(file: &File) -> io::Result<StagedEntryId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+pub(super) fn staged_entry_id(file: &File) -> io::Result<StagedEntryId> {
+    w::file_identity(file)?.stable_id()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn staged_entry_id(_file: &File) -> io::Result<StagedEntryId> {
     Err(unsupported())
 }
 
@@ -341,14 +363,22 @@ impl Directory {
         Ok(())
     }
 
+    fn reopen_for_lock(&self) -> io::Result<Arc<File>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = File::from(openat(&*self.fd, ".", flags, Mode::empty())?);
+        Ok(Arc::new(fd))
+    }
+
     pub(super) fn try_lock_staged_shared(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.fd.try_lock_shared()?;
-        Ok(FileLock::adopt(Arc::clone(&self.fd)))
+        let fd = self.reopen_for_lock()?;
+        fd.try_lock_shared()?;
+        Ok(FileLock::adopt(fd))
     }
 
     pub(super) fn try_lock_staged_exclusive(&self) -> io::Result<FileLock<Arc<File>>> {
-        self.fd.try_lock()?;
-        Ok(FileLock::adopt(Arc::clone(&self.fd)))
+        let fd = self.reopen_for_lock()?;
+        fd.try_lock()?;
+        Ok(FileLock::adopt(fd))
     }
 }
 

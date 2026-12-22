@@ -657,7 +657,7 @@ impl Emitter {
         clippy::too_many_arguments,
         reason = "publish the committed state and release its holds together"
     )]
-    async fn state_committed(
+    pub(super) async fn state_committed(
         &mut self,
         store: &fleet_store::Store,
         row: WriteCmd,
@@ -12016,6 +12016,10 @@ impl Actor {
             lead.clone(),
             &self.env.turn_signal_tap,
             (settle.map(|turn| (self.env.as_ref(), turn)), || {
+                if snapshot.state == SessionState::Stopped {
+                    *self.live.stop_cutoff.lock() =
+                        Some(self.env.attachments.advance_stop_cutoff(self.id));
+                }
                 drop(holds.take());
             }),
         );

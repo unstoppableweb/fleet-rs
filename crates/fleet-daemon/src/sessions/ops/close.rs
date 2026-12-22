@@ -12,9 +12,16 @@ use super::super::actor::{CallError, ClosePolicy, Command, Emitter};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
+use crate::attachments::StopCutoff;
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::{Reach, SendGuard};
+
+#[derive(Debug)]
+pub(in crate::sessions) struct CloseOutcome {
+    pub(in crate::sessions) generation: Option<Generation>,
+    pub(in crate::sessions) stop_cutoff: Option<StopCutoff>,
+}
 
 impl Env {
     #[expect(clippy::too_many_arguments, reason = "one close path for every caller")]
@@ -27,7 +34,7 @@ impl Env {
         tree_stop: Option<Arc<super::tree::TreeStop>>,
         admission: Option<(&Reach, &Caller)>,
         expected: Option<(&Generation, Option<&SendGuard>)>,
-    ) -> ServiceResult<Option<Generation>> {
+    ) -> ServiceResult<CloseOutcome> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
         for _ in 0..MAX_ATTEMPTS {
@@ -83,7 +90,13 @@ impl Env {
                             call.await
                         };
                         match closed {
-                            Ok(()) => return Ok(expected.map(|(generation, _)| generation.clone())),
+                            Ok(()) => {
+                                let stop_cutoff = live.stop_cutoff.lock().clone();
+                                return Ok(CloseOutcome {
+                                    generation: expected.map(|(generation, _)| generation.clone()),
+                                    stop_cutoff,
+                                });
+                            }
                             Err(CallError::Rejected(e) | CallError::Busy(e)) => return Err(e),
                             Err(CallError::Gone | CallError::Reopen) => wait_close = in_progress(),
                         }
@@ -104,7 +117,11 @@ impl Env {
                                 })?;
                         result?;
                         if mode == closing_mode || mode == CloseMode::Park {
-                            return Ok(None);
+                            let stop_cutoff = live.stop_cutoff.lock().clone();
+                            return Ok(CloseOutcome {
+                                generation: None,
+                                stop_cutoff,
+                            });
                         }
                     }
                     #[cfg(feature = "test-support")]
@@ -130,10 +147,14 @@ impl Env {
                         } else {
                             None
                         };
-                        self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
+                        let stop_cutoff = self
+                            .close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
                             .await?;
                         self.supersede_usage_resume(id, usage).await;
-                        return Ok(None);
+                        return Ok(CloseOutcome {
+                            generation: None,
+                            stop_cutoff,
+                        });
                     }
                 }
             }
@@ -155,7 +176,7 @@ impl Env {
         mode: CloseMode,
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<StopCutoff>> {
         let mut session = self.load(id).await?;
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
@@ -184,7 +205,7 @@ impl Env {
                 let env = Arc::clone(self);
                 return tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close(session, key, record).await
+                    env.retry_cold_acp_close_cutoff(session, key, record).await
                 })
                 .await
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
@@ -207,10 +228,10 @@ impl Env {
                 self.store()
                     .write(WriteCmd::SetDispatchFailure(id, None))
                     .await?;
-                return Ok(());
+                return Ok(None);
             }
             (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
-                return Ok(());
+                return Ok(None);
             }
             (CloseMode::Park, state) => {
                 return Err(ServiceError::conflict(format!(
@@ -236,14 +257,20 @@ impl Env {
                 },
             });
         }
+        let mut stop_cutoff = None;
         emitter
-            .state(
+            .state_committed(
                 self.store(),
                 WriteCmd::UpsertSession(session.clone()),
                 Some(previous),
                 &session,
                 None,
                 &self.turn_signal_tap,
+                (None, || {
+                    if target == SessionState::Stopped {
+                        stop_cutoff = Some(self.attachments.advance_stop_cutoff(id));
+                    }
+                }),
             )
             .await?;
         let parent = session.parent;
@@ -260,6 +287,6 @@ impl Env {
                 writer_life: None,
             });
         }
-        Ok(())
+        Ok(stop_cutoff)
     }
 }

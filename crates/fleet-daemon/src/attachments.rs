@@ -26,8 +26,10 @@
 
 mod cleanup;
 mod directory;
+mod staging;
 
 pub(crate) use directory::Directory;
+pub(crate) use staging::{StagedLockGuard, StopCutoff, UploadTicket};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
@@ -47,7 +49,6 @@ use fleet_core::attachment::{
 #[cfg(any(unix, test))]
 use fleet_core::attachment::{MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION};
 use fleet_core::event::{ContentBlock, TurnInput};
-use fleet_core::file_lock::FileLock;
 use fleet_protocol::StagedAttachment;
 
 use crate::config::Paths;
@@ -90,12 +91,23 @@ impl ReferenceScope {
 type ClaimHook = fn(&Path, bool);
 
 #[cfg(test)]
+type StagePauseSlot = parking_lot::Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+>;
+
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct AccessProbes {
     session_dir: std::sync::atomic::AtomicUsize,
     caller_path: std::sync::atomic::AtomicUsize,
+    stop_attempts: std::sync::atomic::AtomicUsize,
     cancel_undo_done:
         parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
+    stage_pre_lock_pause: StagePauseSlot,
+    stage_post_write_pause: StagePauseSlot,
 }
 
 /// The attachments store: one folder per session under the data root.
@@ -106,6 +118,7 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    staging: Arc<staging::StagingCoordinator>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
     #[cfg(test)]
@@ -189,13 +202,16 @@ impl Drop for InitialCopies {
 enum Step {
     /// A copy made for the message.
     Remove(Directory, OsString, directory::EntryToken, Directory),
-    /// An upload moved out of `staged/`: put it back.
+    /// An upload moved out of `staged/`: put it back or discard if cut off.
     Restore {
         dir: Directory,
         now: OsString,
-        staged: Directory,
         was: OsString,
         expected: directory::EntryToken,
+        entry_id: directory::StagedEntryId,
+        upload_epoch: u64,
+        lease: staging::RestoreLease,
+        store: Attachments,
     },
 }
 
@@ -280,11 +296,65 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            staging: Arc::new(staging::StagingCoordinator::new()),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
             #[cfg(test)]
             access_probes: Arc::default(),
         }
+    }
+
+    /// Cancels sleeping cleanup retries and rejects new detached cleanup tasks.
+    pub fn begin_shutdown(&self) {
+        self.staging.begin_shutdown();
+    }
+
+    /// Live count of in-flight inline and detached attachment cleanup tasks.
+    #[must_use]
+    pub fn active_cleanup_count(&self) -> usize {
+        self.staging.active_cleanup_count()
+    }
+
+    pub(crate) fn admit_upload(&self, session: SessionId) -> UploadTicket {
+        self.staging.admit_upload(session)
+    }
+
+    pub(crate) fn advance_stop_cutoff(&self, session: SessionId) -> StopCutoff {
+        self.staging.advance_stop_cutoff(session)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn stage_for_test(
+        &self,
+        session: SessionId,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        self.stage_local(session, name, data).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn stage_with_ticket_for_test(
+        &self,
+        ticket: UploadTicket,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        self.stage_local_with_ticket(ticket, name, data).await
+    }
+
+    #[cfg(test)]
+    fn note_stop_attempt(&self) {
+        self.access_probes
+            .stop_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn stop_attempt_count(&self) -> usize {
+        self.access_probes
+            .stop_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -751,15 +821,17 @@ impl Attachments {
                     staged
                 };
                 #[cfg(unix)]
-                let (source, expected) = {
+                let (source, expected, entry_id) = {
+                    let entry_id = directory::staged_entry_id(&source).map_err(read_failure)?;
                     let source = Arc::new(source);
                     let expected = directory::EntryToken::from_arc(&source);
-                    (source, expected)
+                    (source, expected, entry_id)
                 };
                 #[cfg(not(unix))]
-                let expected = directory::EntryToken::from_file(&source).map_err(read_failure)?;
-                #[cfg(windows)]
-                let expected_id = directory::file_ino(&source).map_err(read_failure)?;
+                let (expected, entry_id) = (
+                    directory::EntryToken::from_file(&source).map_err(read_failure)?,
+                    directory::staged_entry_id(&source).map_err(read_failure)?,
+                );
                 #[cfg(windows)]
                 drop(source);
                 #[cfg(not(any(unix, windows)))]
@@ -772,17 +844,21 @@ impl Attachments {
                         io::ErrorKind::AlreadyExists => ServiceError::conflict(error.to_string()),
                         _ => read_failure(error),
                     })?;
+                let (upload_epoch, lease) = self.staging.begin_restore_lease(session, entry_id);
                 undo.0.push(Step::Restore {
                     dir: dir.clone(),
                     now: to.clone(),
-                    staged,
                     was: was.into(),
                     expected,
+                    entry_id,
+                    upload_epoch,
+                    lease,
+                    store: self.clone(),
                 });
                 #[cfg(windows)]
                 let source = {
                     let reopened = dir.entry(&to).map_err(read_failure)?;
-                    if directory::file_ino(&reopened).map_err(read_failure)? != expected_id {
+                    if directory::staged_entry_id(&reopened).map_err(read_failure)? != entry_id {
                         return Err(read_failure(io::Error::new(
                             io::ErrorKind::ResourceBusy,
                             "attachment entry changed",
@@ -858,10 +934,46 @@ impl Attachments {
         self.stage_local(session, name, data).await
     }
 
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "Unix stages uploads asynchronously in the attachment workspace"
+        )
+    )]
+    pub(crate) async fn stage_admitted(
+        &self,
+        ticket: UploadTicket,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        #[cfg(not(unix))]
+        {
+            let _ = (ticket, name, data);
+            Err(ServiceError::unsupported(
+                "attachment staging is unavailable on this platform",
+            ))
+        }
+        #[cfg(unix)]
+        self.stage_local_with_ticket(ticket, name, data).await
+    }
+
     #[cfg(any(unix, test))]
     async fn stage_local(
         &self,
         session: SessionId,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        let ticket = self.admit_upload(session);
+        self.stage_local_with_ticket(ticket, name, data).await
+    }
+
+    #[cfg(any(unix, test))]
+    async fn stage_local_with_ticket(
+        &self,
+        ticket: UploadTicket,
         name: String,
         data: Vec<u8>,
     ) -> ServiceResult<StagedAttachment> {
@@ -876,22 +988,41 @@ impl Attachments {
                 Size(MAX_STAGED_BYTES as u64)
             )));
         }
+        let session = ticket.session;
         let home = self.home.clone();
-        #[cfg(test)]
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
+            let upload_epoch = ticket.epoch;
+            let _ticket = ticket;
+            #[cfg(test)]
+            if let Some((entered, release)) = this.access_probes.stage_pre_lock_pause.lock().take()
+            {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             #[cfg(test)]
             this.note_session_dir_access();
-            let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
-            let _shared = parent.try_lock_staged_shared().map_err(|error| {
+            let parent = Directory::session(&home, session)
+                .map_err(|e| internal("create the uploads folder", &e))?;
+            let shared_lock = parent.try_lock_staged_shared().map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     ServiceError::conflict("staged uploads are in use")
                 } else {
                     internal("lock the uploads folder", &error)
                 }
             })?;
-            let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
-            let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
+            let _shared = StagedLockGuard::adopt(shared_lock, Some((&this.staging, session)));
+            if this.staging.is_cut_off(session, upload_epoch) {
+                return Err(ServiceError::conflict(
+                    "session stopped while staging attachment",
+                ));
+            }
+            let dir = parent
+                .child(STAGED)
+                .map_err(|e| internal("create the uploads folder", &e))?;
+            let waiting = dir
+                .count()
+                .map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
                 return Err(ServiceError::conflict(format!(
                     "{waiting} uploads are waiting to be sent in this session; send or remove some first"
@@ -906,6 +1037,37 @@ impl Attachments {
                 dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard)
                     .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
+            }
+            let entry_id = directory::staged_entry_id(&file)
+                .map_err(|e| internal("store an upload", &e))?;
+            let expected =
+                directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
+            drop(file);
+            #[cfg(test)]
+            if let Some((entered, release)) =
+                this.access_probes.stage_post_write_pause.lock().take()
+            {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            if !this
+                .staging
+                .commit_or_abort_upload(session, entry_id, upload_epoch)
+            {
+                if dir
+                    .with_claim(&leaf, &expected, &parent, directory::Claim::discard)
+                    .is_err()
+                {
+                    this.staging.record_and_arm_stop_retry(
+                        &this,
+                        session,
+                        entry_id,
+                        upload_epoch,
+                    );
+                }
+                return Err(ServiceError::conflict(
+                    "session stopped while staging attachment",
+                ));
             }
             let (kind, mime) = classify(&name, &data[..data.len().min(SNIFF_BYTES)]);
             Ok(StagedAttachment {
@@ -924,22 +1086,21 @@ impl Attachments {
 
     /// Removes `session`'s uploads that were never sent (it stopped).
     pub async fn discard_staged(&self, session: SessionId) {
-        let store = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_ok(
-                store
-                    .cleanup_root()
-                    .and_then(|root| root.folder(session)?.stop()),
-            )
-        })
-        .await;
+        let cutoff = self.advance_stop_cutoff(session);
+        self.discard_staged_up_to(session, cutoff).await;
+    }
+
+    pub(crate) async fn discard_staged_up_to(&self, session: SessionId, cutoff: StopCutoff) {
+        self.staging
+            .discard_staged_up_to(self, session, cutoff)
+            .await;
     }
 
     pub(crate) async fn staged_uploads(
         &self,
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
-    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+    ) -> ServiceResult<Option<StagedLockGuard>> {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
         }
@@ -955,7 +1116,7 @@ impl Attachments {
         &self,
         session: SessionId,
         send: Option<Vec<AttachmentRequest>>,
-    ) -> ServiceResult<Option<FileLock<Arc<File>>>> {
+    ) -> ServiceResult<Option<StagedLockGuard>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(files) = send {
@@ -990,7 +1151,10 @@ impl Attachments {
                 if uploads.is_empty() {
                     return Ok(None);
                 }
-                let lock = dir.try_lock_staged_shared()?;
+                let lock = StagedLockGuard::adopt(
+                    dir.try_lock_staged_shared()?,
+                    Some((&store.staging, session)),
+                );
                 if uploads.into_iter().any(|(path, resolved)| {
                     resolved.is_none() || path.canonicalize().ok() != resolved
                 }) {
@@ -1002,12 +1166,12 @@ impl Attachments {
             store.note_session_dir_access();
             let folder = match store
                 .cleanup_root()
-                .and_then(|root| root.folder_for_discard(session))
+                .and_then(|root| root.folder_for_discard(session, Some((&store.staging, session))))
             {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 folder => folder?,
             };
-            folder.empty_staged()?;
+            folder.empty_staged(|entry_id| store.staging.remove_entry(session, entry_id))?;
             Ok(None)
         })
         .await
@@ -1082,22 +1246,63 @@ impl Attachments {
     where
         F: Fn(SessionId) -> bool + Send + 'static,
     {
-        tokio::task::spawn_blocking(move || {
+        let keep_mutex = parking_lot::Mutex::new(keep);
+        let keep_shared: Arc<dyn Fn(SessionId) -> bool + Send + Sync> =
+            Arc::new(move |id| (keep_mutex.lock())(id));
+        let keep_for_blocking = Arc::clone(&keep_shared);
+        let store = self.clone();
+        let (removed, requeue) = tokio::task::spawn_blocking(move || {
             let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
-            let mut removed = 0;
+            let mut removed = 0usize;
+            let mut requeue = Vec::new();
             for (id, (_reservation, folder)) in folders {
-                if keep(id) {
+                if keep_for_blocking(id) {
                     if let Some(before) = cutoff {
-                        cleanup_ok(folder.expire(before));
+                        cleanup_ok_session(
+                            id,
+                            folder.expire(before, Some((&store.staging, id)), |entry_id| {
+                                store.staging.remove_entry(id, entry_id);
+                            }),
+                        );
                     }
-                } else if cleanup_ok(folder.discard()) {
-                    removed += 1;
+                } else {
+                    let expected_dir_id = directory::staged_entry_id(&folder.dir.fd).ok();
+                    match folder.discard(Some((&store.staging, id))) {
+                        Ok(cleanup::FolderDiscardOutcome::Removed) => removed += 1,
+                        Ok(cleanup::FolderDiscardOutcome::Gone) => {}
+                        Ok(
+                            cleanup::FolderDiscardOutcome::RetryContended
+                            | cleanup::FolderDiscardOutcome::RetryStagedChanged,
+                        ) => {
+                            if let Some(expected_dir_id) = expected_dir_id {
+                                requeue.push((id, expected_dir_id));
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                session = %id,
+                                kind = ?error.kind(),
+                                "could not remove attachments"
+                            );
+                        }
+                    }
                 }
             }
-            removed
+            (removed, requeue)
         })
         .await
-        .unwrap_or(0)
+        .unwrap_or_default();
+        for (id, expected_dir_id) in requeue {
+            self.staging.enqueue_orphan(
+                self,
+                id,
+                staging::OrphanTarget {
+                    expected_dir_id,
+                    keep: Arc::clone(&keep_shared),
+                },
+            );
+        }
+        removed
     }
 }
 
@@ -1112,10 +1317,22 @@ impl Undo {
                 Step::Restore {
                     dir,
                     now,
-                    staged,
                     was,
                     expected,
-                } => dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was)),
+                    entry_id,
+                    upload_epoch,
+                    mut lease,
+                    store,
+                } => store.staging.execute_restore(
+                    &store,
+                    &dir,
+                    &now,
+                    &was,
+                    &expected,
+                    entry_id,
+                    upload_epoch,
+                    &mut lease,
+                ),
             };
             if let Err(error) = applied {
                 tracing::warn!(kind = ?error.kind(), "attachment rollback did not finish");
@@ -1273,12 +1490,36 @@ fn internal(what: &str, e: &io::Error) -> ServiceError {
     ServiceError::internal(format!("could not {what}: {e}"))
 }
 
+fn cleanup_ok_session(session: SessionId, result: io::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            false
+        }
+        Err(e) => {
+            tracing::warn!(session = %session, kind = ?e.kind(), "could not remove attachments");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
 fn cleanup_ok(result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        #[cfg(windows)]
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            false
+        }
         Err(e) => {
             tracing::warn!(kind = ?e.kind(), "could not remove attachments");
             false
@@ -1477,16 +1718,11 @@ mod tests {
             .stage_local(session, "note".into(), vec![1])
             .await
             .unwrap();
-        #[cfg(windows)]
         let mut folder = store
             .cleanup_root()
             .unwrap()
-            .folder_for_discard(session)
+            .folder_for_discard(session, None)
             .unwrap();
-        #[cfg(not(windows))]
-        let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
-        #[cfg(not(windows))]
-        let lock = folder.dir.try_lock_staged_exclusive().unwrap();
         folder.stop().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store
@@ -1494,8 +1730,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
-        #[cfg(not(windows))]
-        drop(lock);
         drop(folder);
         let missing = store
             .staged_uploads_local(session, files())
@@ -1846,7 +2080,10 @@ mod tests {
             .stage_local(session, "new.txt".into(), b"new".to_vec())
             .await
             .unwrap();
-        assert!(pinned.discard().is_err());
+        assert_eq!(
+            pinned.discard(None).unwrap(),
+            cleanup::FolderDiscardOutcome::RetryStagedChanged
+        );
         assert_eq!(fs::read(&fresh.path).unwrap(), b"new");
     }
 
@@ -1881,7 +2118,7 @@ mod tests {
         let dir = Directory::session(base.path(), session).unwrap();
         let staged = dir.child(STAGED).unwrap();
         let f1 = staged.entry("first.txt".as_ref()).unwrap();
-        let first_id = directory::file_ino(&f1).unwrap();
+        let first_id = directory::staged_entry_id(&f1).unwrap();
         let first_tok = directory::EntryToken::from_file(&f1).unwrap();
         drop(f1);
         let (to, ()) = staged
@@ -1889,12 +2126,16 @@ mod tests {
                 with_free_name("first.txt", |n| e.move_to(&dir, n.as_ref()))
             })
             .unwrap();
+        let (upload_epoch, lease) = store.staging.begin_restore_lease(session, first_id);
         let undo = Undo(vec![Step::Restore {
             dir: dir.clone(),
             now: to.clone(),
-            staged: staged.clone(),
             was: "first.txt".into(),
             expected: first_tok,
+            entry_id: first_id,
+            upload_epoch,
+            lease,
+            store: store.clone(),
         }]);
         assert!(!first.path.exists());
         assert_eq!(fs::read(dir.path.join(&to)).unwrap(), b"first");
@@ -2213,5 +2454,426 @@ mod tests {
             let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
             assert_eq!(leaf, OsStr::new(expected));
         }
+    }
+
+    async fn wait_for_cleanup_idle(store: &Attachments) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while store.active_cleanup_count() > 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn hold_shared_lock(store: &Attachments, session: SessionId) -> StagedLockGuard {
+        let dir = Directory::session(&store.home, session).unwrap();
+        StagedLockGuard::adopt(
+            dir.try_lock_staged_shared().unwrap(),
+            Some((&store.staging, session)),
+        )
+    }
+
+    async fn stage_bytes(
+        store: &Attachments,
+        session: SessionId,
+        name: &str,
+        data: &[u8],
+    ) -> PathBuf {
+        store
+            .stage_local(session, name.into(), data.to_vec())
+            .await
+            .unwrap()
+            .path
+    }
+
+    fn detached_spawns(store: &Attachments) -> usize {
+        store
+            .staging
+            .config
+            .read()
+            .detached_spawns
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn stop_cleanup_and_detached_retry_keep_post_stop_uploads() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        store.staging.config.write().inline_budget = Duration::from_millis(15);
+
+        let s1 = SessionId::new();
+        let old1 = stage_bytes(&store, s1, "old.txt", b"old").await;
+        let shared = hold_shared_lock(&store, s1);
+        store.discard_staged(s1).await;
+        assert_eq!(
+            (store.active_cleanup_count(), detached_spawns(&store)),
+            (1, 1)
+        );
+        let fresh1 = stage_bytes(&store, s1, "new.txt", b"new").await;
+        drop(shared);
+        wait_for_cleanup_idle(&store).await;
+        assert!(!old1.exists() && fs::read(&fresh1).unwrap() == b"new");
+        assert!(store.session_dir(s1).join(STAGED).is_dir());
+        assert_eq!(store.staging.session_count(), 0);
+
+        let s2 = SessionId::new();
+        let old2 = stage_bytes(&store, s2, "old.txt", b"old").await;
+        let cutoff = store.advance_stop_cutoff(s2);
+        let fresh2 = stage_bytes(&store, s2, "new.txt", b"new").await;
+        store.discard_staged_up_to(s2, cutoff).await;
+        assert!(!old2.exists() && fs::read(&fresh2).unwrap() == b"new");
+        assert!(store.session_dir(s2).join(STAGED).is_dir());
+        assert_eq!(
+            (store.active_cleanup_count(), store.staging.session_count()),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_stop_in_flight_upload_never_strands_after_stop() {
+        use fleet_protocol::error::ErrorCode;
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let arm = |slot: &StagePauseSlot| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (rel, w) = std::sync::mpsc::channel();
+            *slot.lock() = Some((tx, w));
+            (rx, rel)
+        };
+
+        let s1 = SessionId::new();
+        let (rx1, rel1) = arm(&store.access_probes.stage_pre_lock_pause);
+        let st1 = store.clone();
+        let t1 =
+            tokio::spawn(async move { st1.stage_local(s1, "a.txt".into(), b"a".to_vec()).await });
+        rx1.await.unwrap();
+        store.discard_staged(s1).await;
+        rel1.send(()).unwrap();
+        assert_eq!(t1.await.unwrap().unwrap_err().code, ErrorCode::Conflict);
+        assert!(!store.session_dir(s1).join(STAGED).exists());
+
+        let s2 = SessionId::new();
+        let (rx2, rel2) = arm(&store.access_probes.stage_post_write_pause);
+        let st2 = store.clone();
+        let t2 =
+            tokio::spawn(async move { st2.stage_local(s2, "b.txt".into(), b"b".to_vec()).await });
+        rx2.await.unwrap();
+        let before = store.stop_attempt_count();
+        let st_stop = store.clone();
+        let stop = tokio::spawn(async move { st_stop.discard_staged(s2).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while store.stop_attempt_count() == before {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        rel2.send(()).unwrap();
+        assert_eq!(t2.await.unwrap().unwrap_err().code, ErrorCode::Conflict);
+        stop.await.unwrap();
+        wait_for_cleanup_idle(&store).await;
+        assert!(!store.session_dir(s2).join(STAGED).join("b.txt").exists());
+        assert_eq!(store.staging.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn step_restore_discards_pre_stop_and_returns_post_stop_under_lock() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let bind_stub = |_: &Path,
+                         _: SessionId,
+                         _: &Path,
+                         file: Arc<File>,
+                         _: &mut fleet_core::handoff::InputMeta| {
+            let mut head = Vec::new();
+            (&*file).take(SNIFF_BYTES as u64).read_to_end(&mut head)?;
+            Ok((file.metadata()?.len(), head))
+        };
+        let resolve_one = |sid: SessionId, path: &Path| {
+            let input = TurnInput::text("x").with_attachments(vec![AttachmentRequest::new(path)]);
+            store.resolve_local_with(sid, input, false, None, bind_stub)
+        };
+
+        let s1 = SessionId::new();
+        let old = stage_bytes(&store, s1, "old.txt", b"old").await;
+        let (in1, undo1) = resolve_one(s1, &old).await.unwrap().into_parts();
+        store.discard_staged(s1).await;
+        drop(in1);
+        store.undo(undo1).await.unwrap();
+        assert!(!store.session_dir(s1).join("old.txt").exists() && !old.exists());
+        assert!(!store.session_dir(s1).join(STAGED).exists() && store.staging.session_count() == 0);
+
+        let s2 = SessionId::new();
+        let pre = stage_bytes(&store, s2, "pre.txt", b"pre").await;
+        let cutoff = store.advance_stop_cutoff(s2);
+        let post = stage_bytes(&store, s2, "post.txt", b"post").await;
+        let (in2, undo2) = resolve_one(s2, &post).await.unwrap().into_parts();
+        store.discard_staged_up_to(s2, cutoff).await;
+        assert!(!pre.exists() && !store.session_dir(s2).join(STAGED).exists());
+        let dir = Directory::session(base.path(), s2).unwrap();
+        let excl = dir.try_lock_staged_exclusive().unwrap();
+        let rel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop((excl, dir));
+        });
+        drop(in2);
+        store.undo(undo2).await.unwrap();
+        rel.join().unwrap();
+        assert!(
+            !store.session_dir(s2).join("post.txt").exists() && fs::read(&post).unwrap() == b"post"
+        );
+        assert_eq!(store.staging.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_stops_and_orphan_coalesce_without_losing_cutoff_or_orphan() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        store.staging.config.write().inline_budget = Duration::from_millis(15);
+
+        let s1 = SessionId::new();
+        let f1 = stage_bytes(&store, s1, "one.txt", b"1").await;
+        let shared = hold_shared_lock(&store, s1);
+        store.discard_staged(s1).await;
+        let f2 = stage_bytes(&store, s1, "two.txt", b"2").await;
+        let (a, b) = (store.clone(), store.clone());
+        tokio::join!(a.discard_staged(s1), b.discard_staged(s1));
+        assert_eq!(
+            (detached_spawns(&store), store.active_cleanup_count()),
+            (1, 1)
+        );
+        drop(shared);
+        wait_for_cleanup_idle(&store).await;
+        assert!(!f1.exists() && !f2.exists() && store.staging.session_count() == 0);
+
+        let s2 = SessionId::new();
+        stage_bytes(&store, s2, "orphan.txt", b"o").await;
+        let dir_id =
+            directory::staged_entry_id(&Directory::session(base.path(), s2).unwrap().fd).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (rel, w) = std::sync::mpsc::channel();
+        let slot = Arc::new(parking_lot::Mutex::new(Some((tx, w))));
+        let slot_r = Arc::clone(&slot);
+        store.staging.config.write().stop_hook = Some(Arc::new(move |sid, _| {
+            if sid == s2
+                && let Some((t, r)) = slot_r.lock().take()
+            {
+                let _ = t.send(());
+                let _ = r.recv();
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected",
+                )));
+            }
+            None
+        }));
+        let st_in = store.clone();
+        let task = tokio::spawn(async move { st_in.discard_staged(s2).await });
+        rx.await.unwrap();
+        store.staging.enqueue_orphan(
+            &store,
+            s2,
+            staging::OrphanTarget {
+                expected_dir_id: dir_id,
+                keep: Arc::new(|_| false),
+            },
+        );
+        rel.send(()).unwrap();
+        task.await.unwrap();
+        wait_for_cleanup_idle(&store).await;
+        assert!(!store.session_dir(s2).exists() && store.staging.session_count() == 0);
+    }
+
+    #[tokio::test]
+    async fn staging_map_prunes_and_warnings_omit_private_filenames() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        {
+            let mut c = store.staging.config.write();
+            c.inline_budget = Duration::ZERO;
+            c.detached_budget = Duration::from_millis(15);
+            c.max_detached_retries = 1;
+        }
+        let s1 = SessionId::new();
+        let secret = "private-retry-secret.txt";
+        stage_bytes(&store, s1, secret, b"secret").await;
+        let sh1 = hold_shared_lock(&store, s1);
+        let logs = crate::secrets::log_capture::logs();
+        store.discard_staged(s1).await;
+        wait_for_cleanup_idle(&store).await;
+        assert_eq!(store.staging.session_count(), 0);
+        let snap = store.sweep_snapshot().await;
+        assert_eq!(store.sweep(snap, |_| false).await, 0);
+        wait_for_cleanup_idle(&store).await;
+        assert_eq!(store.staging.session_count(), 0);
+        drop(sh1);
+        let text = logs.text();
+        assert!(
+            text.contains(&s1.to_string())
+                && text.contains("attachment cleanup retry timed out")
+                && !text.contains(secret),
+            "{text}"
+        );
+
+        store.staging.config.write().detached_budget = Duration::from_secs(5);
+        let (s2, s3) = (SessionId::new(), SessionId::new());
+        stage_bytes(&store, s2, "c2.txt", b"2").await;
+        stage_bytes(&store, s3, "c3.txt", b"3").await;
+        let (sh2, sh3) = (hold_shared_lock(&store, s2), hold_shared_lock(&store, s3));
+        store.discard_staged(s2).await;
+        store.discard_staged(s3).await;
+        assert_eq!(
+            (store.active_cleanup_count(), store.staging.session_count()),
+            (1, 1)
+        );
+        drop(sh2);
+        wait_for_cleanup_idle(&store).await;
+        assert_eq!(store.staging.session_count(), 0);
+        drop(sh3);
+
+        let s4 = SessionId::new();
+        store.staging.config.write().stop_hook = Some(Arc::new(move |sid, _| {
+            (sid == s4).then(|| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")))
+        }));
+        store.discard_staged(s4).await;
+        assert_eq!(
+            (store.active_cleanup_count(), store.staging.session_count()),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_retries_respect_cleanup_slot_cap_and_hold_zero_idle_handles() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let (cur, max_seen, started) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let inline_phase = Arc::new(AtomicBool::new(true));
+        let (c_h, m_h, s_h, ip_h) = (
+            Arc::clone(&cur),
+            Arc::clone(&max_seen),
+            Arc::clone(&started),
+            Arc::clone(&inline_phase),
+        );
+        {
+            let mut cfg = store.staging.config.write();
+            cfg.inline_budget = Duration::ZERO;
+            cfg.cleanup_slots = Arc::new(tokio::sync::Semaphore::new(2));
+            cfg.stop_hook = Some(Arc::new(move |_, _| {
+                if ip_h.load(Ordering::Acquire) {
+                    return Some(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+                }
+                let active = c_h.fetch_add(1, Ordering::AcqRel) + 1;
+                m_h.fetch_max(active, Ordering::AcqRel);
+                s_h.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(5));
+                c_h.fetch_sub(1, Ordering::AcqRel);
+                None
+            }));
+        }
+        let sessions: Vec<_> = (0..12).map(|_| SessionId::new()).collect();
+        let mut locks = Vec::new();
+        for &sid in &sessions {
+            stage_bytes(&store, sid, "cap.txt", b"x").await;
+            locks.push(hold_shared_lock(&store, sid));
+            store.discard_staged(sid).await;
+        }
+        assert_eq!(store.active_cleanup_count(), 12);
+        inline_phase.store(false, Ordering::Release);
+        drop(locks);
+        wait_for_cleanup_idle(&store).await;
+        assert!(started.load(Ordering::Acquire) >= 12 && max_seen.load(Ordering::Acquire) <= 2);
+        assert!(
+            sessions
+                .iter()
+                .all(|&sid| !store.session_dir(sid).join(STAGED).exists())
+        );
+        assert_eq!(store.staging.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_requeues_contended_and_newly_appearing_staged_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+
+        let s1 = SessionId::new();
+        stage_bytes(&store, s1, "note.txt", b"n").await;
+        let shared = hold_shared_lock(&store, s1);
+        let snap1 = store.sweep_snapshot().await;
+        assert_eq!(store.sweep(snap1, |_| false).await, 0);
+        assert_eq!(store.active_cleanup_count(), 1);
+        drop(shared);
+        wait_for_cleanup_idle(&store).await;
+        assert!(!store.session_dir(s1).exists());
+
+        let s2 = SessionId::new();
+        drop(Directory::session(base.path(), s2).unwrap());
+        let snap2 = store.sweep_snapshot().await;
+        stage_bytes(&store, s2, "late.txt", b"late").await;
+        assert_eq!(store.sweep(snap2, |_| false).await, 0);
+        wait_for_cleanup_idle(&store).await;
+        assert!(!store.session_dir(s2).exists() && store.staging.session_count() == 0);
+    }
+
+    #[tokio::test]
+    async fn zero_inline_budget_and_begin_shutdown_control_detached_lifecycle() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        store.staging.config.write().inline_budget = Duration::ZERO;
+
+        let s1 = SessionId::new();
+        let f1 = stage_bytes(&store, s1, "sync.txt", b"s").await;
+        store.discard_staged(s1).await;
+        assert!(!f1.exists());
+        assert_eq!(
+            (
+                store.stop_attempt_count(),
+                detached_spawns(&store),
+                store.active_cleanup_count()
+            ),
+            (1, 0, 0)
+        );
+
+        let s2 = SessionId::new();
+        let f2 = stage_bytes(&store, s2, "cont.txt", b"c").await;
+        let sh2 = hold_shared_lock(&store, s2);
+        store.discard_staged(s2).await;
+        assert!(store.stop_attempt_count() >= 2);
+        assert_eq!(
+            (detached_spawns(&store), store.active_cleanup_count()),
+            (1, 1)
+        );
+        drop(sh2);
+        wait_for_cleanup_idle(&store).await;
+        assert!(!f2.exists() && store.staging.session_count() == 0);
+
+        let s3 = SessionId::new();
+        stage_bytes(&store, s3, "sleep.txt", b"z").await;
+        let sh3 = hold_shared_lock(&store, s3);
+        store.discard_staged(s3).await;
+        assert_eq!(
+            (store.active_cleanup_count(), detached_spawns(&store)),
+            (1, 2)
+        );
+        let started = std::time::Instant::now();
+        store.begin_shutdown();
+        wait_for_cleanup_idle(&store).await;
+        assert!(started.elapsed() < Duration::from_secs(1) && store.staging.session_count() == 0);
+        drop(sh3);
+
+        let s4 = SessionId::new();
+        stage_bytes(&store, s4, "after.txt", b"a").await;
+        let sh4 = hold_shared_lock(&store, s4);
+        store.discard_staged(s4).await;
+        assert_eq!(
+            (
+                store.active_cleanup_count(),
+                detached_spawns(&store),
+                store.staging.session_count()
+            ),
+            (0, 2, 0)
+        );
+        drop(sh4);
     }
 }

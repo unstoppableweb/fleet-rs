@@ -320,7 +320,7 @@ impl Broker {
         session: SessionId,
         scope: StopScope,
         admission: Option<(&crate::reach::Reach, &Caller)>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Vec<(SessionId, Option<crate::attachments::StopCutoff>)>> {
         let recovered = self
             .inner
             .state
@@ -351,7 +351,8 @@ impl Broker {
                 "only a person can release a stale turn owner",
             ));
         }
-        self.inner
+        let stopped = self
+            .inner
             .sessions
             .close_from_request(
                 ctx,
@@ -361,10 +362,25 @@ impl Broker {
                 admission,
             )
             .await?;
-        let Some(owner) = stale else { return Ok(()) };
-        self.tasks
+        let Some(owner) = stale else {
+            return Ok(stopped);
+        };
+        let released = self
+            .tasks
             .spawn(Arc::clone(&self.inner).release_recovery_owner(session, owner, ctx.conn))
             .await
-            .map_err(|_| ServiceError::unavailable("legacy release task did not finish"))?
+            .map_err(|_| ServiceError::unavailable("legacy release task did not finish"))
+            .and_then(|res| res);
+        if let Err(error) = released {
+            let store = self.inner.sessions.attachment_store();
+            for (id, cutoff) in stopped {
+                match cutoff {
+                    Some(cutoff) => store.discard_staged_up_to(id, cutoff).await,
+                    None => store.discard_staged(id).await,
+                }
+            }
+            return Err(error);
+        }
+        Ok(stopped)
     }
 }
