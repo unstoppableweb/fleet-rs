@@ -3337,6 +3337,34 @@ mod platform {
     }
 
     #[cfg(target_pointer_width = "64")]
+    fn probe_dup_cwd_handle(
+        is_file_object: impl FnOnce() -> bool,
+        is_local_disk: impl FnOnce() -> bool,
+        is_directory: impl FnOnce() -> bool,
+        inspect_local: impl FnOnce() -> Option<LiveCwdObject>,
+    ) -> Option<DupHandleCheck> {
+        if !is_file_object() {
+            return Some(DupHandleCheck {
+                is_file_object: false,
+                is_directory: false,
+                live_obj: None,
+            });
+        }
+        // Check kernel device locality before any file metadata query so a
+        // remote SMB working directory returns Unknown without blocking.
+        if !is_local_disk() {
+            return None;
+        }
+        let is_dir = is_directory();
+        let live_obj = is_dir.then(inspect_local).flatten();
+        Some(DupHandleCheck {
+            is_file_object: true,
+            is_directory: is_dir,
+            live_obj,
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
     fn bind_cwd_snapshot(
         pre: Option<PebCurrentDir>,
         dup_check: Option<DupHandleCheck>,
@@ -3511,17 +3539,15 @@ mod platform {
             }
             // SAFETY: `DuplicateHandle` succeeded with a valid owned kernel handle.
             let dup = unsafe { OwnedHandle::from_raw_handle(dup_raw.cast()) };
-            let is_file_object = is_file_object_handle(dup.as_handle());
-            let is_directory = is_file_object && is_directory_handle(dup.as_handle());
-            let live_obj = is_directory.then(|| {
-                let peb_path = PathBuf::from(OsString::from_wide(&cur.dos_path));
-                inspect_live_cwd_handle(&dup, peb_path)
-            })?;
-            Some(DupHandleCheck {
-                is_file_object,
-                is_directory,
-                live_obj,
-            })
+            probe_dup_cwd_handle(
+                || is_file_object_handle(dup.as_handle()),
+                || WinFsOps.is_local_disk_volume(&dup),
+                || is_directory_handle(dup.as_handle()),
+                || {
+                    let peb_path = PathBuf::from(OsString::from_wide(&cur.dos_path));
+                    inspect_live_cwd_handle(&dup, peb_path)
+                },
+            )
         });
         let post = wow64_ok
             .then(|| read_target_peb_cwd(handle.as_handle(), wow64_peb))
@@ -3766,7 +3792,7 @@ mod platform {
             let pid = proc_entry.pid;
             let snapshot_image = proc_entry.image;
             if pid == 0 {
-                if proc_entry.session_id != Some(0) {
+                if proc_entry.session_id.is_some_and(|s| s != 0) {
                     holders.push(HolderProcess {
                         pid,
                         image: snapshot_image,
@@ -3775,7 +3801,7 @@ mod platform {
                 }
                 continue;
             }
-            if pid == SYSTEM_PID && proc_entry.session_id == Some(0) {
+            if pid == SYSTEM_PID && proc_entry.session_id.is_none_or(|s| s == 0) {
                 continue;
             }
             if pid == excluded.self_id().0 {
@@ -5679,7 +5705,8 @@ mod platform {
                 assert_access_denied_refusal(sweep_mock(wt_id, &no_anc, &cur, &ops), pid, name);
             }
 
-            // Kernel PIDs 0 and 4 in Session 0 plus a bound denied ancestor clear.
+            // Kernel PIDs 0 and 4 in Session 0 or without a Toolhelp session ID plus a bound
+            // denied ancestor clear; non-zero session IDs on kernel PIDs stay Unknown.
             let (fs, wt_id) = mock_fs_with_checkout();
             let excl = mock_excluded(&[(7004, 100)]);
             let ops = MockProcessOps::with_fs(
@@ -5692,6 +5719,37 @@ mod platform {
             );
             sweep_mock(wt_id, &excl, &cur, &ops)
                 .expect("kernel PIDs 0/4 and bound denied ancestor clear");
+
+            let (fs_th, wt_id_th) = mock_fs_with_checkout();
+            let mut idle_th = MockProcessEntry::base(0, "System Idle Process");
+            idle_th.session_id = None;
+            idle_th.snapshot_create_time = None;
+            let mut sys_th = MockProcessEntry::base(SYSTEM_PID, "System");
+            sys_th.open = MockOpenBehavior::AccessDenied;
+            sys_th.session_id = None;
+            sys_th.snapshot_create_time = None;
+            sweep_mock(
+                wt_id_th,
+                &no_anc,
+                &cur,
+                &MockProcessOps::with_fs(vec![idle_th, sys_th], fs_th),
+            )
+            .expect("Toolhelp kernel PIDs 0/4 without session_id clear");
+
+            let (fs_bad, wt_id_bad) = mock_fs_with_checkout();
+            assert_access_denied_refusal(
+                sweep_mock(
+                    wt_id_bad,
+                    &no_anc,
+                    &cur,
+                    &MockProcessOps::with_fs(
+                        vec![mock_denied_entry(SYSTEM_PID, "System", 1, 10)],
+                        fs_bad,
+                    ),
+                ),
+                SYSTEM_PID,
+                "System",
+            );
         }
 
         #[test]
@@ -6002,6 +6060,31 @@ mod platform {
                 classify_live_cwd_with(&bad_peb, wt_id, &fs),
                 Containment::Unknown
             );
+
+            // Remote or unverified handle locality fails closed before querying FileStandardInfo.
+            let remote_check = probe_dup_cwd_handle(
+                || true,
+                || false,
+                || panic!("remote handle must not query directory metadata"),
+                || panic!("remote handle must not inspect live file metadata"),
+            );
+            assert!(remote_check.is_none());
+            assert!(matches!(
+                bind_cwd_snapshot(
+                    Some(PebCurrentDir {
+                        handle_val: 0x44,
+                        dos_path: wide(r"\\srv\share"),
+                    }),
+                    remote_check,
+                    Some(PebCurrentDir {
+                        handle_val: 0x44,
+                        dos_path: wide(r"\\srv\share"),
+                    }),
+                    ProcessLiveness::Running,
+                    true,
+                ),
+                CwdRead::Unverified
+            ));
         }
 
         #[test]
