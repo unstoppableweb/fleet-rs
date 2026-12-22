@@ -303,11 +303,23 @@ fn resolve_windows_dir_with(
 }
 
 #[cfg(windows)]
-fn read_verified_git_pointer(
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+#[cfg(windows)]
+const MAX_INCLUDE_DEPTH: usize = 10;
+#[cfg(windows)]
+const MAX_CONFIG_VISITS: usize = 64;
+
+#[cfg(windows)]
+fn invalid_git(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
+}
+
+#[cfg(windows)]
+fn read_verified_git_file(
     canon: &Path,
     expected_id: fleet_core::win_fs::StableFileId,
-    prefix: &[u8],
-) -> std::io::Result<Option<std::path::PathBuf>> {
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
     let file = fleet_core::win_fs::open_file_walk_no_follow(
@@ -315,28 +327,303 @@ fn read_verified_git_pointer(
         fleet_core::win_fs::FILE_GENERIC_READ | fleet_core::win_fs::SYNCHRONIZE,
         fleet_core::win_fs::SHARE_ALL,
     )?;
-    if fleet_core::win_fs::file_identity(&file)?.stable_id()? != expected_id {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "git pointer changed during check",
-        ));
+    let fid = fleet_core::win_fs::file_identity(&file)?;
+    if fid.is_dir() || fid.stable_id()? != expected_id {
+        return Err(invalid_git("git metadata file changed during check"));
     }
     let mut bytes = Vec::new();
-    file.take(POINTER_LIMIT).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == POINTER_LIMIT {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid_git("git metadata file exceeds size limit"));
     }
-    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return Ok(None);
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn parse_git_pointer(bytes: &[u8], prefix: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    if bytes.len() as u64 >= POINTER_LIMIT {
+        return Err(invalid_git("git pointer exceeds size limit"));
+    }
+    let raw = bytes
+        .strip_prefix(prefix)
+        .ok_or_else(|| invalid_git("malformed git directory pointer"))?;
+    let text = std::str::from_utf8(raw).map_err(|_| invalid_git("non-UTF-8 git pointer"))?;
+    let target = text.strip_suffix('\n').unwrap_or(text);
+    let target = target.strip_suffix('\r').unwrap_or(target);
+    if target.is_empty() || target.contains(['\r', '\n', '\0']) {
+        return Err(invalid_git("ambiguous or empty git pointer"));
+    }
+    Ok(std::path::PathBuf::from(target))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CfgSection {
+    Other,
+    Include,
+    IncludeIf,
+    Core,
+}
+
+#[cfg(windows)]
+fn parse_cfg_section(rest: &str) -> std::io::Result<(CfgSection, &str)> {
+    let (mut q, mut esc, mut end) = (false, false, None);
+    for (i, b) in rest.bytes().enumerate() {
+        match (q, esc, b) {
+            (_, _, b'\n' | b'\r') => return Err(invalid_git("unclosed git config section")),
+            (true, true, _) => esc = false,
+            (true, false, b'\\') => esc = true,
+            (true, false, b'"') => q = false,
+            (false, _, b'"') => q = true,
+            (false, _, b']') => {
+                end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = end.ok_or_else(|| invalid_git("unclosed git config section"))?;
+    let hdr = rest[..end].trim();
+    let split = hdr.find(|c: char| c.is_ascii_whitespace() || c == '.' || c == '"');
+    let (sec, sub) = split.map_or((hdr, false), |p| (&hdr[..p], !hdr[p..].trim().is_empty()));
+    let kind = match (sec.to_ascii_lowercase().as_str(), sub) {
+        ("", _) => return Err(invalid_git("empty git config section")),
+        ("include", false) => CfgSection::Include,
+        ("includeif", true) => CfgSection::IncludeIf,
+        ("includeif", false) => return Err(invalid_git("malformed includeIf section")),
+        ("core", false) => CfgSection::Core,
+        _ => CfgSection::Other,
     };
-    let raw = std::str::from_utf8(rest)
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?
-        .trim();
-    if raw.is_empty() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+    Ok((kind, &rest[end + 1..]))
+}
+
+#[cfg(windows)]
+fn parse_cfg_value(raw: &str, strict: bool) -> std::io::Result<String> {
+    let (mut out, mut q, mut trail, mut it) = (String::new(), false, 0usize, raw.chars());
+    while let Some(c) = it.next() {
+        if !q && matches!(c, '#' | ';') {
+            break;
+        }
+        match c {
+            '"' => {
+                q = !q;
+                trail = 0;
+            }
+            '\\' => {
+                let Some(e) = it.next() else {
+                    if strict {
+                        return Err(invalid_git("dangling git config backslash"));
+                    }
+                    break;
+                };
+                out.push(match e {
+                    '\\' => '\\',
+                    '"' => '"',
+                    'n' => '\n',
+                    't' => '\t',
+                    'b' => '\x08',
+                    _ if strict => return Err(invalid_git("invalid git config backslash")),
+                    o => o,
+                });
+                trail = 0;
+            }
+            ' ' | '\t' if !q => {
+                if !out.is_empty() {
+                    out.push(c);
+                    trail += 1;
+                }
+            }
+            _ => {
+                out.push(c);
+                trail = 0;
+            }
+        }
     }
-    Ok(Some(std::path::PathBuf::from(raw)))
+    if q {
+        return Err(invalid_git("unclosed quote in git config"));
+    }
+    out.truncate(out.len() - trail);
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn parse_cfg_line(
+    line: &str,
+    sec: &mut CfgSection,
+    inc: &mut Vec<String>,
+    wt: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut rest = line.trim_start_matches([' ', '\t']);
+    while let Some(after) = rest.strip_prefix('[') {
+        (*sec, rest) = parse_cfg_section(after)?;
+        rest = rest.trim_start_matches([' ', '\t']);
+    }
+    if rest.is_empty() || rest.starts_with(['#', ';']) {
+        return Ok(());
+    }
+    let (key, val_opt) = rest
+        .split_once('=')
+        .map_or((rest.trim(), None), |(k, v)| (k.trim(), Some(v)));
+    let is_inc = matches!(*sec, CfgSection::Include | CfgSection::IncludeIf)
+        && key.eq_ignore_ascii_case("path");
+    let is_wt = *sec == CfgSection::Core && key.eq_ignore_ascii_case("worktree");
+    if !is_inc && !is_wt {
+        if let Some(v) = val_opt {
+            let _ = parse_cfg_value(v, false)?;
+        }
+        return Ok(());
+    }
+    let v = val_opt.ok_or_else(|| invalid_git("missing git config path"))?;
+    let val = parse_cfg_value(v, true)?;
+    if val.is_empty() || val.contains('\0') {
+        return Err(invalid_git("invalid git config path"));
+    }
+    if is_inc {
+        inc.push(val);
+    } else {
+        wt.push(val);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn parse_cfg_targets(bytes: &[u8]) -> std::io::Result<(Vec<String>, Vec<String>)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid_git("non-UTF-8 git config"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (mut cur, mut q, mut cmt) = (String::new(), false, false);
+    let (mut inc, mut wt, mut sec) = (Vec::new(), Vec::new(), CfgSection::Other);
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match (cmt, q, c) {
+            (true, _, '\n') => {
+                parse_cfg_line(&cur, &mut sec, &mut inc, &mut wt)?;
+                cur.clear();
+                cmt = false;
+            }
+            (true, _, _) => {}
+            (_, _, '\\') if it.next_if_eq(&'\n').is_some() => {}
+            (_, _, '\\') if it.next_if_eq(&'\r').is_some() => {
+                let _ = it.next_if_eq(&'\n');
+            }
+            (_, _, '\\') => {
+                cur.push(c);
+                if let Some(n) = it.next() {
+                    cur.push(n);
+                }
+            }
+            (_, _, '"') => {
+                q = !q;
+                cur.push(c);
+            }
+            (_, false, '#' | ';') => cmt = true,
+            (_, _, '\r' | '\n') => {
+                if c == '\r' {
+                    let _ = it.next_if_eq(&'\n');
+                }
+                parse_cfg_line(&cur, &mut sec, &mut inc, &mut wt)?;
+                cur.clear();
+                q = false;
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        parse_cfg_line(&cur, &mut sec, &mut inc, &mut wt)?;
+    }
+    Ok((inc, wt))
+}
+
+#[cfg(windows)]
+fn resolve_cfg_target(base: &Path, raw: &str, tilde: bool) -> std::io::Result<std::path::PathBuf> {
+    if tilde && let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\")) {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid_git("home directory unavailable"))?;
+        return Ok(std::path::PathBuf::from(home).join(rest));
+    }
+    if tilde && raw.starts_with('~') {
+        return Err(invalid_git("unsupported tilde path in git config"));
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() || raw.starts_with(r"\\") || raw.starts_with("//") {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(ordinary_base_path(base)?.join(p))
+    }
+}
+
+#[cfg(windows)]
+fn validate_config_tree(
+    cfg: &Path,
+    id: fleet_core::win_fs::StableFileId,
+    git_dir: &Path,
+    depth: usize,
+    visits: &mut usize,
+    seen: &mut std::collections::HashSet<fleet_core::win_fs::StableFileId>,
+    is_local: &mut dyn FnMut(u8) -> bool,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind;
+
+    *visits += 1;
+    if depth > MAX_INCLUDE_DEPTH || *visits > MAX_CONFIG_VISITS || !seen.insert(id) {
+        return Err(invalid_git(
+            "git config include depth or cycle limit exceeded",
+        ));
+    }
+    let bytes = read_verified_git_file(cfg, id, MAX_CONFIG_BYTES)?;
+    let (includes, worktrees) = parse_cfg_targets(&bytes)?;
+    let parent = cfg
+        .parent()
+        .ok_or_else(|| invalid_git("git config has no parent"))?;
+    for raw in &includes {
+        let cand = resolve_cfg_target(parent, raw, true)?;
+        match resolve_windows_entry_with(&cand, is_local) {
+            Ok((ic, iid, true, _)) => {
+                validate_config_tree(&ic, iid, git_dir, depth + 1, visits, seen, is_local)?;
+            }
+            Ok(_) => return Err(invalid_git("git include target must be a regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for raw in &worktrees {
+        let cand = resolve_cfg_target(git_dir, raw, false)?;
+        match resolve_windows_entry_with(&cand, is_local) {
+            Ok((_, _, _, true)) => {}
+            Ok(_) => return Err(invalid_git("core.worktree target must be a directory")),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(invalid_git("core.worktree target missing"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    seen.remove(&id);
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn pointer_dir(
+    base: &Path,
+    entry: (&Path, fleet_core::win_fs::StableFileId),
+    pfx: &[u8],
+    is_local: &mut dyn FnMut(u8) -> bool,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let target = parse_git_pointer(
+        &read_verified_git_file(entry.0, entry.1, POINTER_LIMIT)?,
+        pfx,
+    )?;
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        ordinary_base_path(base)?.join(target)
+    };
+    match resolve_windows_entry_with(&joined, is_local) {
+        Ok((dir, _, _, true)) => Ok(Some(dir)),
+        Ok(_) => Err(invalid_git("git pointer target must be a directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(windows)]
@@ -347,52 +634,80 @@ fn ordinary_base_path(canon: &Path) -> std::io::Result<std::path::PathBuf> {
     ))
 }
 
+/// Validates `.git`, `gitdir`, `commondir`, and `config` (including recursive
+/// `include.path`, `includeIf.*.path`, and `core.worktree` targets) for a canonical
+/// Windows checkout directory, returning verified common `config` bytes if present.
 #[cfg(windows)]
-fn verify_windows_git_entry_with(
+pub fn verify_windows_git_entry_with(
     canon: &Path,
+    require_dot_git: bool,
     is_local_drive: &mut dyn FnMut(u8) -> bool,
-) -> std::io::Result<()> {
-    let dot_git = resolve_windows_entry_with(&canon.join(".git"), is_local_drive)?;
-    let git_dir = if dot_git.2 {
-        let Some(target) = read_verified_git_pointer(&dot_git.0, dot_git.1, b"gitdir:")? else {
-            return Ok(());
-        };
-        let joined = ordinary_base_path(canon)?.join(target);
-        match resolve_windows_entry_with(&joined, is_local_drive) {
-            Ok((dir, _, _, _)) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::ErrorKind;
+
+    let git_dir = match resolve_windows_entry_with(&canon.join(".git"), is_local_drive) {
+        Ok((c, id, true, _)) => match pointer_dir(canon, (&c, id), b"gitdir: ", is_local_drive)? {
+            Some(dir) => dir,
+            None => return Ok(None),
+        },
+        Ok((c, _, false, true)) => c,
+        Ok(_) => {
+            return Err(invalid_git(
+                ".git entry must be a regular file or directory",
+            ));
         }
-    } else {
-        dot_git.0
-    };
-    let common_dir = match resolve_windows_entry_with(&git_dir.join("commondir"), is_local_drive) {
-        Ok((common_file, common_id, true, _)) => {
-            let Some(rel) = read_verified_git_pointer(&common_file, common_id, b"")? else {
-                return Ok(());
-            };
-            let joined = ordinary_base_path(&git_dir)?.join(rel);
-            match resolve_windows_entry_with(&joined, is_local_drive) {
-                Ok((dir, _, _, _)) => dir,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(_) => git_dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
+        Err(e) if e.kind() == ErrorKind::NotFound && !require_dot_git => canon.to_path_buf(),
         Err(e) => return Err(e),
     };
-    match resolve_windows_entry_with(&common_dir.join("config"), is_local_drive) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    let common_dir = match resolve_windows_entry_with(&git_dir.join("commondir"), is_local_drive) {
+        Ok((c, id, true, _)) => match pointer_dir(&git_dir, (&c, id), b"", is_local_drive)? {
+            Some(dir) => dir,
+            None => return Ok(None),
+        },
+        Ok(_) => return Err(invalid_git("commondir entry must be a regular file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => git_dir.clone(),
+        Err(e) => return Err(e),
+    };
+    let (mut seen, mut visits) = (std::collections::HashSet::new(), 0usize);
+    let common_config = match resolve_windows_entry_with(&common_dir.join("config"), is_local_drive)
+    {
+        Ok((cfg, id, true, _)) => Some(validate_config_tree(
+            &cfg,
+            id,
+            &common_dir,
+            0,
+            &mut visits,
+            &mut seen,
+            is_local_drive,
+        )?),
+        Ok(_) => return Err(invalid_git("git config entry must be a regular file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    match resolve_windows_entry_with(&git_dir.join("config.worktree"), is_local_drive) {
+        Ok((cfg, id, true, _)) => {
+            seen.clear();
+            validate_config_tree(
+                &cfg,
+                id,
+                &git_dir,
+                0,
+                &mut visits,
+                &mut seen,
+                is_local_drive,
+            )?;
+        }
+        Ok(_) => return Err(invalid_git("git worktree config must be a regular file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    Ok(common_config)
 }
 
 #[cfg(windows)]
 fn is_checkout_dir_with(path: &Path, mut is_local_drive: impl FnMut(u8) -> bool) -> bool {
     resolve_windows_dir_with(path, &mut is_local_drive)
-        .and_then(|canon| verify_windows_git_entry_with(&canon, &mut is_local_drive))
+        .and_then(|canon| verify_windows_git_entry_with(&canon, true, &mut is_local_drive))
         .is_ok()
 }
 
@@ -464,10 +779,10 @@ fn item_with(
                 CheckoutProbe::Missing
             }
             Err(_) => CheckoutProbe::Disallowed,
-            Ok(canon) => match verify_windows_git_entry_with(&canon, &mut is_local_drive) {
+            Ok(canon) => match verify_windows_git_entry_with(&canon, true, &mut is_local_drive) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckoutProbe::NotGit,
                 Err(_) => CheckoutProbe::Disallowed,
-                Ok(()) => CheckoutProbe::Valid(Some(canon)),
+                Ok(_) => CheckoutProbe::Valid(Some(canon)),
             },
         };
         #[cfg(not(windows))]
@@ -526,7 +841,9 @@ fn item_with(
         worktrees.into_iter().partition(|wt| {
             #[cfg(windows)]
             let dir = resolve_windows_dir_with(&wt.path, &mut is_local_drive)
-                .and_then(|d| verify_windows_git_entry_with(&d, &mut is_local_drive).map(|()| d))
+                .and_then(|d| {
+                    verify_windows_git_entry_with(&d, true, &mut is_local_drive).map(|_| d)
+                })
                 .ok();
             #[cfg(not(windows))]
             let dir = std::fs::canonicalize(&wt.path).ok();
@@ -741,5 +1058,81 @@ mod tests {
         };
         assert_eq!(p.worktrees.len(), 1);
         assert_eq!(p.worktrees[0].path, ok_wt);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_git_pointer_parser_and_config_policy_enforce_rules() {
+        assert_eq!(
+            parse_git_pointer(b"gitdir:  s\n", b"gitdir: ").unwrap(),
+            Path::new(" s")
+        );
+        assert_eq!(
+            parse_git_pointer(b"  ../c\r\n", b"").unwrap(),
+            Path::new("  ../c")
+        );
+        for raw in [
+            &b"gitdir:../nospace\n"[..],
+            b"gitdir: a\nb\n",
+            b"gitdir: a\r\n\r\n",
+            b"gitdir: \n",
+            b"bad\n",
+        ] {
+            assert!(parse_git_pointer(raw, b"gitdir: ").is_err());
+        }
+        assert!(parse_git_pointer(b"a\nb\n", b"").is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let check = |dir: &Path, req: bool| {
+            let c = resolve_windows_dir_with(dir, &mut is_local_windows_drive).unwrap();
+            verify_windows_git_entry_with(&c, req, &mut is_local_windows_drive)
+        };
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        for body in [
+            "[include]\npath = //192.0.2.1/s/x\n",
+            "\u{feff}[include]\npath = //192.0.2.1/s/x\n",
+        ] {
+            std::fs::write(bare.join("config"), body).unwrap();
+            assert!(check(&bare, false).is_err());
+        }
+        let cyc = tmp.path().join("cyc");
+        std::fs::create_dir_all(cyc.join(".git")).unwrap();
+        std::fs::write(cyc.join(".git/config"), "[include]\npath = a.cfg\n").unwrap();
+        std::fs::write(cyc.join(".git/a.cfg"), "[include]\npath = config\n").unwrap();
+        assert!(check(&cyc, true).is_err());
+        let dag = tmp.path().join("dag");
+        std::fs::create_dir_all(dag.join(".git")).unwrap();
+        std::fs::write(
+            dag.join(".git/config"),
+            "[include]\npath = d0.cfg\npath = d0.cfg\n",
+        )
+        .unwrap();
+        for i in 0..6 {
+            std::fs::write(
+                dag.join(format!(".git/d{i}.cfg")),
+                format!("[include]\npath = d{n}.cfg\npath = d{n}.cfg\n", n = i + 1),
+            )
+            .unwrap();
+        }
+        std::fs::write(dag.join(".git/d6.cfg"), "[core]\nbare = false\n").unwrap();
+        assert!(check(&dag, true).is_err());
+        let (ok, wt) = (tmp.path().join("ok"), tmp.path().join("ok_wt"));
+        std::fs::create_dir_all(ok.join(".git/worktrees/w1")).unwrap();
+        std::fs::create_dir_all(ok.join(".git/~rel_wt")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../ok/.git/worktrees/w1\n").unwrap();
+        std::fs::write(ok.join(".git/worktrees/w1/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            ok.join(".git/config"),
+            "[include]\npath = e.cfg\n[core]\nworktree = ~rel_wt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ok.join(".git/e.cfg"),
+            "[remote \"origin\"]\nurl = https://x/r\n",
+        )
+        .unwrap();
+        assert!(check(&ok, true).unwrap().is_some());
+        assert!(check(&wt, true).unwrap().is_some());
     }
 }

@@ -826,21 +826,35 @@ async fn filter_windows_worktrees_with(
     let checks = tokio::task::spawn_blocking(move || {
         paths
             .into_iter()
-            .map(|p| crate::projects::resolve_local_checkout(&p, override_drive).is_ok())
+            .map(|p| crate::projects::resolve_local_checkout(&p, override_drive).map(|(c, _)| c))
             .collect::<Vec<_>>()
     })
     .await
-    .unwrap_or_else(|_| vec![false; worktrees.len()]);
+    .unwrap_or_else(|_| {
+        worktrees
+            .iter()
+            .map(|_| Err(std::io::Error::other("cannot inspect checkout path")))
+            .collect()
+    });
     let mut allowed = Vec::with_capacity(worktrees.len());
-    for (wt, ok) in worktrees.iter().zip(checks) {
-        if ok {
-            allowed.push(wt.clone());
-        } else {
-            stats.failed = stats.failed.saturating_add(1);
-            if stats.failed == 1 {
-                notes.push(ImportNote::warning(
-                    "A worktree was not attached: The checkout path must stay on a non-removable local drive",
-                ));
+    for (wt, check) in worktrees.iter().zip(checks) {
+        match check {
+            Ok(canon) => allowed.push(WorktreeIntent {
+                path: canon,
+                label: wt.label.clone(),
+            }),
+            Err(e) => {
+                stats.failed = stats.failed.saturating_add(1);
+                if stats.failed == 1 {
+                    let reason = if e.kind() == std::io::ErrorKind::InvalidInput {
+                        "The checkout path must stay on a non-removable local drive".to_owned()
+                    } else {
+                        format!("{}: {e}", wt.path.display())
+                    };
+                    notes.push(ImportNote::warning(format!(
+                        "A worktree was not attached: {reason}"
+                    )));
+                }
             }
         }
     }
@@ -904,10 +918,35 @@ mod tests {
         };
         let mut notes = Vec::new();
         let allowed = filter_windows_worktrees_with(&input, &mut stats, &mut notes, None).await;
+        let expected_canon = std::fs::canonicalize(&ok_wt).unwrap();
         assert_eq!(allowed.len(), 1);
-        assert_eq!(allowed[0].path, ok_wt);
+        assert_eq!(allowed[0].path, expected_canon);
         assert_eq!(stats.failed, 2);
         assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("non-removable local drive"));
+
+        // A missing worktree reports its missing-path error instead of the drive-policy message.
+        let (mut gs, mut gn) = (
+            ImportWorktrees {
+                found: 1,
+                ..ImportWorktrees::default()
+            },
+            Vec::new(),
+        );
+        let g = [WorktreeIntent {
+            path: tmp.path().join("vanished_wt"),
+            label: None,
+        }];
+        assert_eq!(
+            filter_windows_worktrees_with(&g, &mut gs, &mut gn, None)
+                .await
+                .len(),
+            0
+        );
+        assert_eq!((gs.failed, gn.len()), (1, 1));
+        assert!(
+            !gn[0].text.contains("non-removable local drive") && gn[0].text.contains("vanished_wt")
+        );
 
         // Rejecting the drive skips the valid worktree as well.
         let mut stats2 = ImportWorktrees {
@@ -921,5 +960,49 @@ mod tests {
         assert_eq!(rejected.len(), 0);
         assert_eq!(stats2.failed, 1);
         assert_eq!(notes2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn windows_production_attach_blocks_disallowed_paths_before_attach_service() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        // Unregistered project (`stored_repo = None`): calling `attach_many_labelled` returns NotFound.
+        let (kernel, lock, p) = crate::projects::open_test_kernel(base.path(), None)
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (bad_junc, bad_inc) = (tmp.path().join("bad_dot"), tmp.path().join("bad_inc"));
+        std::fs::create_dir_all(&bad_junc).unwrap();
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &bad_junc.join(".git"),
+            r"\??\UNC\192.0.2.1\share\r\.git",
+            r"\\192.0.2.1\share\r\.git",
+        )
+        .unwrap();
+        std::fs::create_dir_all(bad_inc.join(".git")).unwrap();
+        std::fs::write(
+            bad_inc.join(".git/config"),
+            "[include]\npath = //192.0.2.1/s/e.cfg\n",
+        )
+        .unwrap();
+        let wts: Vec<_> = [bad_junc, bad_inc]
+            .into_iter()
+            .map(|path| WorktreeIntent { path, label: None })
+            .collect();
+        let mut notes = Vec::new();
+        let stats = kernel
+            .imports
+            .attach(&RequestCtx::internal(), &p, &wts, &mut notes)
+            .await
+            .unwrap();
+        assert_eq!(
+            (stats.found, stats.failed, stats.attached, notes.len()),
+            (2, 2, 0, 1)
+        );
+        assert_eq!(
+            notes[0].text,
+            "A worktree was not attached: The checkout path must stay on a non-removable local drive"
+        );
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 }

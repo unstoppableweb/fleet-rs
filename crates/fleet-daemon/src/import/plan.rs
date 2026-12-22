@@ -227,15 +227,24 @@ pub(super) struct Probe {
 }
 
 #[cfg(windows)]
+fn read_origin_from_verified_config(bytes: Option<&[u8]>) -> attach::OriginRead {
+    let Some(bytes) = bytes else {
+        return attach::OriginRead::NeedsGit;
+    };
+    std::str::from_utf8(bytes).map_or(attach::OriginRead::NeedsGit, attach::origin_from_config)
+}
+
+#[cfg(windows)]
 async fn probe_windows_start(
     repo: &Path,
     override_drive: Option<fn(u8) -> bool>,
-    read_origin: impl FnOnce(&Path) -> attach::OriginRead + Send + 'static,
+    read_origin: impl FnOnce(&Path, Option<&[u8]>) -> attach::OriginRead + Send + 'static,
 ) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
     let owned = repo.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
-        let (canon, key) = crate::projects::resolve_local_checkout(&owned, override_drive)?;
-        let read = read_origin(&canon);
+        let (canon, key, cfg) =
+            crate::projects::resolve_local_checkout_with_config(&owned, override_drive)?;
+        let read = read_origin(&canon, cfg.as_deref());
         Ok::<_, std::io::Error>((canon, key, read))
     })
     .await;
@@ -254,7 +263,8 @@ async fn probe_windows_start(
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     #[cfg(windows)]
     let (canonical, checkout_key, read) =
-        match probe_windows_start(repo, None, attach::read_origin_url).await {
+        match probe_windows_start(repo, None, |_, cfg| read_origin_from_verified_config(cfg)).await
+        {
             Ok((c, k, r)) => (Some(c), Some(k), r),
             Err(unavailable) => {
                 return Probe {
@@ -284,10 +294,30 @@ pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     let origin = match read {
         attach::OriginRead::Url(url) => Some(url),
         attach::OriginRead::NoOrigin => None,
-        attach::OriginRead::NeedsGit => attach::origin_url(&deps.git, target, Priority::Background)
+        attach::OriginRead::NeedsGit => {
+            #[cfg(windows)]
+            let verified = match probe_windows_start(target, None, |_, _| {
+                attach::OriginRead::NeedsGit
+            })
             .await
-            .ok()
-            .flatten(),
+            {
+                Ok((c, _, _)) => c,
+                Err(unavailable) => {
+                    return Probe {
+                        unavailable,
+                        ..Probe::default()
+                    };
+                }
+            };
+            #[cfg(windows)]
+            let git_target = verified.as_path();
+            #[cfg(not(windows))]
+            let git_target = target;
+            attach::origin_url(&deps.git, git_target, Priority::Background)
+                .await
+                .ok()
+                .flatten()
+        }
     }
     .map(|url| strip_credentials(&url))
     .filter(|url| !url.is_empty());
@@ -1253,7 +1283,7 @@ mod tests {
         ] {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, drive_fn, move |_| {
+            let unavailable = probe_windows_start(path, drive_fn, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
@@ -1316,11 +1346,38 @@ mod tests {
         std::fs::create_dir_all(&bad_junc_gitdir).unwrap();
         std::fs::write(bad_junc_gitdir.join(".git"), "gitdir: ../junc_unc\n").unwrap();
 
+        let mut bad = vec![bad_gitdir, bad_common, bad_junc_gitdir];
+        let bad_dot = tmp.path().join("bad_dot_git");
+        std::fs::create_dir_all(&bad_dot).unwrap();
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &bad_dot.join(".git"),
+            r"\??\UNC\192.0.2.1\share\repo\.git",
+            r"\\192.0.2.1\share\repo\.git",
+        )
+        .unwrap();
+        bad.push(bad_dot);
+        let bad_cfg_dir = tmp.path().join("bad_cfg_dir");
+        std::fs::create_dir_all(bad_cfg_dir.join(".git").join("config")).unwrap();
+        bad.push(bad_cfg_dir);
+        for (name, cfg) in [
+            ("bad_inc", "[include]\n\tpath = //192.0.2.1/share/a.cfg\n"),
+            (
+                "bad_incif",
+                "[includeIf \"gitdir:C:/\"]\n\tpath = //192.0.2.1/share/b.cfg\n",
+            ),
+            ("bad_wt", "[core]\n\tworktree = //192.0.2.1/share/wt\n"),
+        ] {
+            let d = tmp.path().join(name);
+            std::fs::create_dir_all(d.join(".git")).unwrap();
+            std::fs::write(d.join(".git").join("config"), cfg).unwrap();
+            bad.push(d);
+        }
+
         let v = view(&[]);
-        for path in [&bad_gitdir, &bad_common, &bad_junc_gitdir] {
+        for path in &bad {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, None, move |_| {
+            let unavailable = probe_windows_start(path, None, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
@@ -1363,12 +1420,31 @@ mod tests {
             "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
         )
         .unwrap();
-        let (_, _, read) = probe_windows_start(&ok_wt, None, attach::read_origin_url)
-            .await
-            .unwrap();
+        let (_, _, read) =
+            probe_windows_start(&ok_wt, None, |_, cfg| read_origin_from_verified_config(cfg))
+                .await
+                .unwrap();
         assert_eq!(
             read,
             attach::OriginRead::Url("https://example.invalid/o/r.git".to_owned())
+        );
+
+        // Leading space in `gitdir: ` target stays significant and reads verified config bytes.
+        let spaced = tmp.path().join("spaced_wt");
+        std::fs::create_dir_all(spaced.join(" leading_git")).unwrap();
+        std::fs::write(spaced.join(".git"), "gitdir:  leading_git\n").unwrap();
+        std::fs::write(
+            spaced.join(" leading_git/config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/o/spaced.git\n",
+        )
+        .unwrap();
+        let (_, _, spaced_read) =
+            probe_windows_start(&spaced, None, |_, c| read_origin_from_verified_config(c))
+                .await
+                .unwrap();
+        assert_eq!(
+            spaced_read,
+            attach::OriginRead::Url("https://example.invalid/o/spaced.git".to_owned())
         );
     }
 

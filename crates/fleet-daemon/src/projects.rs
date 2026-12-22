@@ -2726,92 +2726,14 @@ fn resolve_local_entry_with(
 }
 
 #[cfg(windows)]
-fn read_verified_git_pointer(
-    canon: &Path,
-    expected_id: &WindowsDirId,
-    prefix: &[u8],
-) -> std::io::Result<Option<PathBuf>> {
-    use std::io::Read as _;
-
-    let file = fleet_core::win_fs::open_file_walk_no_follow(
-        canon,
-        fleet_core::win_fs::FILE_GENERIC_READ | fleet_core::win_fs::SYNCHRONIZE,
-        fleet_core::win_fs::SHARE_ALL,
-    )?;
-    if &handle_dir_id(&file)? != expected_id {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "git pointer changed during check",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(POINTER_LIMIT).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == POINTER_LIMIT {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    let raw = std::str::from_utf8(rest)
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?
-        .trim();
-    if raw.is_empty() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    Ok(Some(PathBuf::from(raw)))
-}
-
-#[cfg(windows)]
-fn ordinary_base_path(canon: &Path) -> std::io::Result<PathBuf> {
-    let raw = canon.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
-    Ok(PathBuf::from(fleet_core::win_fs::strip_verbatim(raw)))
-}
-
-#[cfg(windows)]
-fn validate_local_checkout_git_dirs(
-    canon: &Path,
-    cache: &mut DriveCache<impl FnMut(u8) -> bool>,
-) -> std::io::Result<()> {
-    let dot_git = match resolve_local_entry_with(&canon.join(".git"), cache) {
-        Ok(entry) => entry,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let git_dir = if dot_git.2 {
-        let Some(target) = read_verified_git_pointer(&dot_git.0, &dot_git.1, b"gitdir:")? else {
-            return Ok(());
-        };
-        let joined = ordinary_base_path(canon)?.join(target);
-        match resolve_local_entry_with(&joined, cache) {
-            Ok((dir, _, _)) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    } else {
-        dot_git.0
-    };
-    let common_dir = match resolve_local_entry_with(&git_dir.join("commondir"), cache) {
-        Ok((common_file, common_id, true)) => {
-            let Some(rel) = read_verified_git_pointer(&common_file, &common_id, b"")? else {
-                return Ok(());
-            };
-            let joined = ordinary_base_path(&git_dir)?.join(rel);
-            match resolve_local_entry_with(&joined, cache) {
-                Ok((dir, _, _)) => dir,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(_) => git_dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
-        Err(e) => return Err(e),
-    };
-    match resolve_local_entry_with(&common_dir.join("config"), cache) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+pub(crate) fn resolve_local_checkout_with_config(
+    path: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+) -> std::io::Result<(PathBuf, CheckoutKey, Option<Vec<u8>>)> {
+    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
+    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
+    let cfg = fleet_import::verify_windows_git_entry_with(&canon, false, &mut |d| cache.check(d))?;
+    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id)), cfg))
 }
 
 #[cfg(windows)]
@@ -2819,10 +2741,63 @@ pub(crate) fn resolve_local_checkout(
     path: &Path,
     override_drive: Option<fn(u8) -> bool>,
 ) -> std::io::Result<(PathBuf, CheckoutKey)> {
-    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
-    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
-    validate_local_checkout_git_dirs(&canon, &mut cache)?;
-    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id))))
+    let (canon, key, _) = resolve_local_checkout_with_config(path, override_drive)?;
+    Ok((canon, key))
+}
+
+#[cfg(all(test, windows))]
+pub(crate) async fn open_test_kernel(
+    base: &Path,
+    stored_repo: Option<PathBuf>,
+) -> Result<
+    (
+        std::sync::Arc<crate::kernel::Kernel>,
+        crate::server::InstanceLock,
+        fleet_core::model::Project,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use fleet_core::model::{Project, ProjectSource, ProjectState, WorktreeReuse};
+    let paths = crate::config::Paths::new(base);
+    let mirror = paths.repos.join("demo.git");
+    std::fs::create_dir_all(&paths.home)?;
+    std::fs::create_dir_all(&mirror)?;
+    let p = Project {
+        id: fleet_core::ProjectId::new(),
+        slug: fleet_core::Slug::parse("demo").ok_or("slug")?,
+        name: compact_str::CompactString::from("demo"),
+        source: ProjectSource::Local {
+            path: stored_repo.clone().unwrap_or_else(|| base.to_path_buf()),
+        },
+        local_repo: stored_repo.clone(),
+        mirror_path: mirror,
+        default_branch: compact_str::CompactString::from("main"),
+        state: ProjectState::Ready,
+        created_at: fleet_core::Timestamp::now(),
+        rank: None,
+        reuse: WorktreeReuse::default(),
+    };
+    if stored_repo.is_some() {
+        fleet_store::Store::open(&paths.db, fleet_store::StoreConfig::default())?
+            .write(fleet_store::WriteCmd::UpsertProject(p.clone()))
+            .await?;
+    }
+    let lock = crate::server::InstanceLock::acquire(&paths).await?;
+    let cfg = crate::config::DaemonConfig {
+        vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+        ..crate::config::DaemonConfig::default()
+    };
+    let k = crate::kernel::Kernel::open_after_sweep(
+        paths,
+        cfg,
+        crate::DriverRegistry::new(),
+        fleet_proc::Supervisor::new(),
+        crate::endpoints::RoutingConfig::default(),
+        &fleet_proc::SweepReport::default(),
+        &lock,
+    )
+    .await?;
+    Ok((k, lock, p))
 }
 
 #[cfg(windows)]
