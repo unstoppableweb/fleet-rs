@@ -645,24 +645,80 @@ impl Inner {
     async fn reset_reuse(
         self: &Arc<Self>,
         project: &Project,
-        mut row: Worktree,
+        row: Worktree,
         intent: &Intent,
         op: &mut Operation,
     ) -> ServiceResult<WorktreeEntry> {
+        #[cfg(windows)]
+        {
+            Box::pin(self.reset_reuse_with_sweeps(
+                project,
+                row,
+                intent,
+                op,
+                |p| async move { fleet_proc::holders::sweep(&p).await },
+                |p| async move { fleet_proc::holders::sweep(&p).await },
+            ))
+            .await
+        }
+        #[cfg(not(windows))]
+        {
+            let result = async {
+                self.prove_reuse_ownership(project, &row, &intent.admin)
+                    .await?;
+                fleet_git::reuse::reset(
+                    &self.deps.git,
+                    &project.mirror_path,
+                    &row.path,
+                    &row.branch,
+                    &intent.keep,
+                )
+                .await
+                .map_err(map_git)
+            }
+            .await;
+            self.finish_reset_reuse(project, row, op, result).await
+        }
+    }
+
+    #[cfg(windows)]
+    async fn reset_reuse_with_sweeps<Pre, PreFut, Post, PostFut>(
+        self: &Arc<Self>,
+        project: &Project,
+        row: Worktree,
+        intent: &Intent,
+        op: &mut Operation,
+        pre_sweep: Pre,
+        post_sweep: Post,
+    ) -> ServiceResult<WorktreeEntry>
+    where
+        Pre: FnOnce(PathBuf) -> PreFut,
+        PreFut: std::future::Future<Output = fleet_proc::Result<()>>,
+        Post: FnOnce(PathBuf) -> PostFut,
+        PostFut: std::future::Future<Output = fleet_proc::Result<()>>,
+    {
+        let map_holders = |e| ServiceError::conflict(format!("checkout holders: {e}"));
         let result = async {
+            let guard = self.deps.git.lock_repo(&project.mirror_path).await;
             self.prove_reuse_ownership(project, &row, &intent.admin)
                 .await?;
-            fleet_git::reuse::reset(
-                &self.deps.git,
-                &project.mirror_path,
-                &row.path,
-                &row.branch,
-                &intent.keep,
-            )
-            .await
-            .map_err(map_git)
+            pre_sweep(row.path.clone()).await.map_err(map_holders)?;
+            fleet_git::reuse::reset_locked(&guard, &row.path, &row.branch, &intent.keep)
+                .await
+                .map_err(map_git)?;
+            post_sweep(row.path.clone()).await.map_err(map_holders)
         }
         .await;
+        self.finish_reset_reuse(project, row, op, result).await
+    }
+
+    async fn finish_reset_reuse(
+        self: &Arc<Self>,
+        project: &Project,
+        mut row: Worktree,
+        op: &mut Operation,
+        result: ServiceResult<()>,
+    ) -> ServiceResult<WorktreeEntry> {
         if let Err(error) = result {
             self.fail_reuse(&row, op, &error).await;
             return Err(error);
@@ -826,6 +882,7 @@ impl Inner {
             )
             .await
             .map_err(map_git)?;
+            #[cfg(not(windows))]
             fleet_proc::holders::sweep(&row.path)
                 .await
                 .map_err(|e| ServiceError::conflict(e.to_string()))?;
@@ -982,4 +1039,335 @@ fn hint_json_len(path: &Path) -> usize {
         None => path.as_os_str().len().saturating_mul(6),
     };
     escaped.saturating_add(2 + HINT_FIXED_JSON)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use fleet_core::model::{ProjectSource, ProjectState, WorktreeReuse};
+    use fleet_proc::{HolderProcess, ProcError};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn run_git(dir: &Path, args: &[&str]) -> TestResult<String> {
+        let mut cmd = Command::new("git");
+        for cfg in [
+            "user.name=t",
+            "user.email=t@t",
+            "commit.gpgsign=false",
+            "init.defaultBranch=main",
+            "core.hooksPath=nul",
+        ] {
+            cmd.args(["-c", cfg]);
+        }
+        let out = cmd
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "nul")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .creation_flags(0x0800_0000)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    struct ReuseSetup {
+        _base: tempfile::TempDir,
+        _lock: crate::server::InstanceLock,
+        kernel: Arc<crate::kernel::Kernel>,
+        project: Project,
+        row: Worktree,
+        intent: Intent,
+        op: Operation,
+    }
+
+    async fn setup_owned_reuse_checkout() -> TestResult<ReuseSetup> {
+        let base = crate::test_tempdir::tempdir()?;
+        let paths = crate::config::Paths::new(base.path());
+        std::fs::create_dir_all(&paths.repos)?;
+        std::fs::create_dir_all(&paths.worktrees)?;
+        let seed = base.path().join("seed");
+        std::fs::create_dir_all(&seed)?;
+        run_git(&seed, &["init", "-q", "-b", "main"])?;
+        std::fs::write(seed.join("tracked.txt"), "old\n")?;
+        run_git(&seed, &["add", "."])?;
+        run_git(&seed, &["commit", "-q", "-m", "v1"])?;
+        let v1 = run_git(&seed, &["rev-parse", "HEAD"])?;
+        std::fs::write(seed.join("tracked.txt"), "new\n")?;
+        run_git(&seed, &["add", "."])?;
+        run_git(&seed, &["commit", "-q", "-m", "v2"])?;
+        let v2 = run_git(&seed, &["rev-parse", "HEAD"])?;
+        let mirror = paths.repos.join("demo.git");
+        let checkout = paths.worktrees.join("demo").join("wt1");
+        std::fs::create_dir_all(checkout.parent().ok_or("p")?)?;
+        run_git(
+            base.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                seed.to_str().ok_or("s")?,
+                mirror.to_str().ok_or("m")?,
+            ],
+        )?;
+        run_git(
+            &mirror,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "old-branch",
+                checkout.to_str().ok_or("c")?,
+                &v1,
+            ],
+        )?;
+        run_git(&mirror, &["branch", "--", "new-branch", &v2])?;
+        let canonical_mirror = std::fs::canonicalize(&mirror)?;
+        let canonical_checkout = std::fs::canonicalize(&checkout)?;
+        let admin = CompactString::from(
+            std::fs::read_dir(canonical_mirror.join("worktrees"))?
+                .next()
+                .ok_or("admin")??
+                .file_name()
+                .to_string_lossy(),
+        );
+        let (project_id, row_id, op_id, now) = (
+            ProjectId::new(),
+            WorktreeId::new(),
+            OperationId::new(),
+            Timestamp::now(),
+        );
+        let project = Project {
+            id: project_id,
+            slug: Slug::parse("demo").ok_or("slug")?,
+            name: CompactString::from("demo"),
+            source: ProjectSource::Local {
+                path: canonical_mirror.clone(),
+            },
+            local_repo: None,
+            mirror_path: canonical_mirror,
+            default_branch: CompactString::from("main"),
+            state: ProjectState::Ready,
+            created_at: now,
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        let row = Worktree {
+            id: row_id,
+            project_id,
+            slug: Slug::parse("wt1").ok_or("wt")?,
+            branch: CompactString::from("new-branch"),
+            base_ref: CompactString::from("main"),
+            base_branch: Some(CompactString::from("main")),
+            path: canonical_checkout.clone(),
+            state: WorktreeState::Creating { op: op_id },
+            created_at: now,
+            rank: None,
+            origin: WorktreeOrigin::Owned,
+            label: None,
+            created_by: None,
+            recyclable_since: None,
+            group: None,
+            pinned: false,
+        };
+        let intent = Intent {
+            old: WorktreeId::new(),
+            new: row_id,
+            path: canonical_checkout,
+            branch: CompactString::from("new-branch"),
+            base_oid: CompactString::from(v2),
+            keep: vec![CompactString::from("target")],
+            admin: admin.clone(),
+        };
+        let op = ledger::operation(
+            op_id,
+            KIND,
+            None,
+            OperationState::Running,
+            serde_json::to_value(&intent)?,
+            now,
+        );
+        let lock = crate::server::InstanceLock::acquire(&paths).await?;
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..Default::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await?;
+        kernel.worktrees.wait_ready().await?;
+        let inner = &kernel.worktrees.inner;
+        inner
+            .deps
+            .store
+            .write(WriteCmd::Batch(vec![
+                WriteCmd::UpsertProject(project.clone()),
+                WriteCmd::UpsertWorktree(row.clone()),
+                WriteCmd::UpsertOperation(op.clone()),
+            ]))
+            .await?;
+        inner.state.write().insert(row.clone(), Some(admin));
+        Ok(ReuseSetup {
+            _base: base,
+            _lock: lock,
+            kernel,
+            project,
+            row,
+            intent,
+            op,
+        })
+    }
+
+    fn assert_failed_not_ready(s: &ReuseSetup) -> TestResult {
+        assert_eq!(s.op.state, OperationState::Failed);
+        let st = s
+            .kernel
+            .worktrees
+            .inner
+            .state
+            .read()
+            .get(s.row.id)
+            .ok_or("missing worktree row")?
+            .row
+            .state
+            .clone();
+        assert!(
+            matches!(st, WorktreeState::Failed { .. }),
+            "expected Failed, got {st:?}"
+        );
+        assert!(s.row.path.is_dir(), "checkout directory stays intact");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn windows_open_file_handle_and_locked_sweeps_fail_reset_reuse_closed() -> TestResult {
+        let holder = |pid, name: &str| {
+            Err(ProcError::HoldersDetected {
+                holders: vec![HolderProcess {
+                    pid,
+                    image: Some(name.to_owned()),
+                    reason: None,
+                }],
+            })
+        };
+
+        // 1. Open tracked file handle blocks git switch and settles Failed (never Ready).
+        let mut s0 = setup_owned_reuse_checkout().await?;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(s0.row.path.join("tracked.txt"))?;
+        let res0 = s0
+            .kernel
+            .worktrees
+            .inner
+            .reset_reuse_with_sweeps(
+                &s0.project,
+                s0.row.clone(),
+                &s0.intent,
+                &mut s0.op,
+                |_| async { Ok(()) },
+                |_| async { Ok(()) },
+            )
+            .await;
+        drop(held);
+        let Err(err0) = res0 else {
+            return Err("open tracked file must fail reset_reuse closed".into());
+        };
+        assert!(
+            !err0.message.contains("checkout ownership proof failed"),
+            "unexpected: {}",
+            err0.message
+        );
+        assert!(
+            !err0.message.contains("checkout holders:"),
+            "unexpected: {}",
+            err0.message
+        );
+        assert_failed_not_ready(&s0)?;
+
+        // 2. Locked pre-reset holder stops reset before git switch runs.
+        let mut s1 = setup_owned_reuse_checkout().await?;
+        let post_called = Arc::new(AtomicBool::new(false));
+        let post_flag = Arc::clone(&post_called);
+        let Err(err1) = s1
+            .kernel
+            .worktrees
+            .inner
+            .reset_reuse_with_sweeps(
+                &s1.project,
+                s1.row.clone(),
+                &s1.intent,
+                &mut s1.op,
+                move |_| async move { holder(4242, "tool.exe") },
+                move |_| async move {
+                    post_flag.store(true, Ordering::Release);
+                    Ok(())
+                },
+            )
+            .await
+        else {
+            return Err("pre-reset holder must fail reset_reuse".into());
+        };
+        assert!(
+            err1.message.contains("checkout holders:"),
+            "got: {}",
+            err1.message
+        );
+        assert!(!post_called.load(Ordering::Acquire));
+        assert_eq!(
+            std::fs::read_to_string(s1.row.path.join("tracked.txt"))?.trim(),
+            "old"
+        );
+        assert_failed_not_ready(&s1)?;
+
+        // 3. Locked post-reset holder catches entry during reset and blocks WorktreeState::Ready.
+        let mut s2 = setup_owned_reuse_checkout().await?;
+        let Err(err2) = s2
+            .kernel
+            .worktrees
+            .inner
+            .reset_reuse_with_sweeps(
+                &s2.project,
+                s2.row.clone(),
+                &s2.intent,
+                &mut s2.op,
+                |_| async { Ok(()) },
+                move |_| async move { holder(5151, "late.exe") },
+            )
+            .await
+        else {
+            return Err("post-reset holder must fail reset_reuse".into());
+        };
+        assert!(
+            err2.message.contains("checkout holders:"),
+            "got: {}",
+            err2.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(s2.row.path.join("tracked.txt"))?.trim(),
+            "new"
+        );
+        assert_failed_not_ready(&s2)?;
+        Ok(())
+    }
 }
