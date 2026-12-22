@@ -318,20 +318,11 @@ async fn probe(
         let child = spawn(spec)?;
         quarantine.unreaped = true;
         let reaped = child.reap_notification();
-        quarantine.unreaped = if let Err(child) = ready.send(child) {
-            // Child drop requests a gated kill. Bound the wait even if the
-            // runtime stopped driving the supervisor's reap task.
+        if let Err(child) = ready.send(child) {
             drop(child);
-            let (done, status) = std::sync::mpsc::sync_channel(1);
-            let waiter = tokio::spawn(async move {
-                let _ = done.send(reaped.await);
-            });
-            let confirmed = matches!(status.recv_timeout(LADDER.grace_kill), Ok(Some(_)));
-            waiter.abort();
-            !confirmed
-        } else {
-            futures::executor::block_on(reaped).is_none()
-        };
+        }
+        // The worker runtime can stop before the supervisor delivers the reap.
+        quarantine.unreaped = futures::executor::block_on(reaped).is_none();
         Some(())
     };
     let thread = std::thread::Builder::new().name("acp-catalog".into());
@@ -810,6 +801,59 @@ mod tests {
             assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
             until(|| catalog.task_count() == 0, "retry did not finish").await;
             assert_eq!(catalog.supervisor.spawned_total(), 2);
+        });
+    }
+
+    #[test]
+    fn late_handoff_releases_quarantine_after_reap() {
+        let (_home, agent, catalog) = fixture();
+        let reaper = paused_runtime();
+        let handle = reaper.handle().clone();
+        let supervisor = catalog.supervisor.clone();
+        let (resume, gate) = mpsc::channel();
+        let workers = paused_runtime();
+        let mut reap_notification = None;
+        workers.block_on(async {
+            let (ready, mut started) = oneshot::channel();
+            catalog.warm_with(&agent, Arc::default(), move |spec| {
+                let _entered = handle.enter();
+                let child = supervisor.spawn(spec).unwrap();
+                ready.send(child.reap_notification()).ok()?;
+                gate.recv().ok()?;
+                Some(child)
+            });
+            // Keep the clock paused until the spawn hook reaches the gate.
+            let reaped = loop {
+                match started.try_recv() {
+                    Ok(reaped) => break reaped,
+                    Err(oneshot::error::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(error) => panic!("spawn hook lost its reap observer: {error}"),
+                }
+            };
+            advance(Duration::from_millis(3_001)).await;
+            while !catalog.tasks.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(catalog.slots.available_permits(), WORKERS);
+            reap_notification = Some(reaped);
+        });
+        drop(workers);
+
+        let workers = paused_runtime();
+        workers.block_on(async {
+            advance(Duration::from_secs(120)).await;
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 0, "restarted before confirmed reap");
+        });
+        let reaped = reap_notification.expect("spawn hook did not publish reap observer");
+        reaper.block_on(reaped).expect("reap not confirmed");
+        resume.send(()).unwrap();
+        workers.block_on(async {
+            while catalog.task_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
         });
     }
 }
