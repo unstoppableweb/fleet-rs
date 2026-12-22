@@ -555,10 +555,16 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
-        guard: Option<crate::reach::SendGuard>,
+        guard: Option<ParkGuard>,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
     },
+}
+
+#[derive(Clone)]
+pub(super) struct ParkGuard {
+    pub(super) reach: Option<crate::reach::SendGuard>,
+    pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
 }
 
 /// [`Command::HandoffPark`].
@@ -2833,7 +2839,10 @@ impl Actor {
                             ClosePolicy::Handoff,
                             reply,
                             None,
-                            guard.as_ref(),
+                            Some(&ParkGuard {
+                                reach: guard,
+                                dispatch_fence: None,
+                            }),
                         )
                         .await;
                     }
@@ -7377,16 +7386,16 @@ impl Actor {
         Ok(())
     }
 
-    /// `guard`: a handoff park's sender reach (`ClosePolicy::Handoff`),
-    /// checked again here after the park mark's write.
+    /// Check sender reach and restart ownership before committing to park.
     async fn close(
         &mut self,
         mode: CloseMode,
         policy: ClosePolicy,
         mut reply: Reply<()>,
         tree_stop: Option<&super::tree::TreeStop>,
-        guard: Option<&crate::reach::SendGuard>,
+        park_guard: Option<&ParkGuard>,
     ) {
+        let guard = park_guard.and_then(|park| park.reach.as_ref());
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
         if acp && reply.is_closed() {
             return;
@@ -7569,6 +7578,12 @@ impl Actor {
                     "Background tasks remained five minutes after wait expiry.",
                 );
             }
+        }
+        if let Some(fence) = park_guard.and_then(|park| park.dispatch_fence.as_ref())
+            && let Err(error) = fence.check()
+        {
+            let _ = reply.send(Err(error.unsent(UnsentCause::Superseded).into()));
+            return;
         }
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
         let closing = !stale()
@@ -9937,7 +9952,7 @@ impl Actor {
     async fn on_turn_ended_with_history_proof(
         &mut self,
         turn: TurnId,
-        outcome: TurnOutcome,
+        mut outcome: TurnOutcome,
         mut usage: Option<Usage>,
         source: TurnEndSource,
         history_proven: bool,
@@ -10171,6 +10186,13 @@ impl Actor {
         #[cfg(feature = "test-support")]
         self.env.turn_end_pause.pause(self.id).await;
         let harness_limit = if known { self.limit_hit.take() } else { None };
+        if let TurnOutcome::Failed { message, .. } = &mut outcome
+            && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
+            && let Some(reset) = harness_limit.and_then(|limit| limit.resets_at)
+            && let Ok(time) = jiff::Timestamp::from_second(reset)
+        {
+            *message = format!("{message}; provider reset at {time}");
+        }
         let retryable = matches!(outcome, TurnOutcome::Failed { retryable, .. } if retryable);
         let bare_429 = self.retry_hint == Some(429);
         let retry_hinted = known && self.retry_hint.take().is_some() && retryable;

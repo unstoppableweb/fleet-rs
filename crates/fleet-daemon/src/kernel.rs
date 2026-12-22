@@ -1865,6 +1865,15 @@ impl Kernel {
             crate::policy::authority(&body),
             &self.deps.config.agent_grants,
         )?;
+        if let R::UpdateSessionPlugins { patch, .. } | R::UpdateProjectPlugins { patch, .. } = &body
+            && !patch.extensions.is_empty()
+            && !matches!(ctx.caller, Caller::Person)
+        {
+            return Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Unauthorized,
+                "Only the person can change extension consent.",
+            ));
+        }
         if admitted == crate::policy::Admitted::AgentMcpSignIn {
             self.audit_agent_mcp_sign_in(ctx, &body);
         }
@@ -1965,7 +1974,7 @@ impl Kernel {
                         "sessions are live in this project; stop them first",
                     ));
                 }
-                self.projects.remove(id).await?;
+                self.projects.remove_as(id, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)

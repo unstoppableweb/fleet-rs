@@ -63,7 +63,7 @@ pub(super) fn ingest(store: &PluginStore, build_id: &str) -> ServiceResult<Plugi
             files,
             parsed,
             mcp: Vec::new(),
-            extension: false,
+            extension: None,
             warnings: Vec::new(),
         },
         PluginSource::Path {

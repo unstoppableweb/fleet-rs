@@ -105,8 +105,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
   `interrupted`, `completed`; absent before any turn ended), `fleet session list` a LAST
   TURN column (`failed`, `interrupted`, `limit`, `completed`, `-`), and `--json` carries
-  `last_turn` (`{turn, ended_at, outcome}`). A definite Codex start refusal is also
-  a visible outcome. It does not change the native fork point. A local stop or crash
+  `last_turn` (`{turn, ended_at, outcome}`). For native Antigravity usage-limit
+  stops inferred from assistant text, both commands show that source and the
+  provider reset time in UTC. This is not a retry time. Use `fleet scheduled list`
+  to check for a pending retry. A definite Codex start refusal is also a visible
+  outcome. It does not change the native fork point. A local stop or crash
   does not replace the outcome. The transcript has a line where it happened
   (below). Read these before re-sending a prompt to a session that "ignores" you.
   `fleet session show <ses>` prints `dispatch blocked` with the reason and
@@ -1057,9 +1060,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   changes. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
-- Before the reset, every process whose working directory or executable is inside the checkout
-  is stopped (TERM, then KILL): a shell `cd`'d there, a dev server, a stale `fleetd` from
-  `target/`. Leave the directory before recycling.
+- On Unix, every process whose working directory or executable is inside the checkout is stopped
+  (TERM, then KILL) before the reset: a shell `cd`'d there, a dev server, or an older `fleetd`
+  from `target/`. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  reports each PID and executable image name, and returns conflict without terminating
+  processes. Leave the directory before recycling.
 - The reset discards tracked changes and deletes untracked and ignored files, except `target/`
   and the project's `reuse.keep` paths (which must not be tracked by git, in any letter case).
   It also clears per-worktree git config and a sparse checkout. Commit or push what you need
@@ -2295,9 +2300,12 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
   heavy load. Do not run them as part of ordinary agent work. When a benchmark stops
   its daemon, it does not signal the processes that daemon left behind: it prints how
   many of the groups in the daemon's child registry still run (`not signalled`).
-  The fake harness's `proc=1` child is `cat`, which exits when its daemon's stdin
-  pipe closes. `fleet bench` runs on Unix only and returns an unsupported-platform
-  error on other platforms.
+  The fake harness's `proc=1` child is `cat` on Unix (`findstr.exe` on Windows),
+  which exits when its daemon's stdin pipe closes. On Windows, `fleet bench`
+  reports process handles rather than Unix file descriptors, stops its daemon
+  over the `Shutdown` RPC, and runs `fleet bench procs` once under the
+  `windows job` backend regardless of `--reaper`. `fleet bench` runs on Unix
+  and Windows and returns an unsupported-platform error on other platforms.
 
 ## Practising safely (no tokens, no network)
 

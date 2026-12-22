@@ -187,6 +187,100 @@ pub struct PluginMcpServer {
 pub struct PluginExtension {
     pub id: CompactString,
     pub executable: bool,
+    /// Sorted manifest grants. Older entries have no grant information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionMode {
+    Declared,
+    ToolsOnly,
+    PanelOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ExtensionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::ToolsOnly => "tools_only",
+            Self::PanelOnly => "panel_only",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn permits(self, grants: &[String]) -> bool {
+        match self {
+            Self::Declared => true,
+            Self::ToolsOnly => grants.iter().any(|grant| grant == "tools"),
+            Self::PanelOnly => grants.iter().any(|grant| grant == "ui.session_panel"),
+            Self::Unknown => false,
+        }
+    }
+}
+
+/// The member and full grant set the person reviewed, independent of plugin selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionConsent {
+    pub id: CompactString,
+    pub digest: String,
+    pub grants: Vec<String>,
+    pub mode: ExtensionMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+impl ExtensionConsent {
+    /// Both the root and grants must match. Only a new decision clears `stale`.
+    pub fn matches(&self, entry: &PluginEntry) -> bool {
+        !self.stale
+            && self.id == entry.name
+            && self.digest == entry.root
+            && self.mode.permits(&self.grants)
+            && entry.inventory.extension.as_ref().is_some_and(|member| {
+                member.executable
+                    && member.id == self.id
+                    && member.grants.as_ref() == Some(&self.grants)
+            })
+    }
+}
+
+fn strict_consent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ExtensionConsent, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(remote = "ExtensionConsent", deny_unknown_fields)]
+    struct Strict {
+        id: CompactString,
+        digest: String,
+        grants: Vec<String>,
+        mode: ExtensionMode,
+        #[serde(default)]
+        stale: bool,
+    }
+    let consent = Strict::deserialize(de)?;
+    if consent.mode == ExtensionMode::Unknown {
+        return Err(serde::de::Error::custom("unknown extension mode"));
+    }
+    Ok(consent)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtensionChange {
+    Enable(#[serde(deserialize_with = "strict_consent")] ExtensionConsent),
+    SetMode(#[serde(deserialize_with = "strict_consent")] ExtensionConsent),
+    Disable { id: CompactString },
+}
+
+impl ExtensionChange {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Enable(review) | Self::SetMode(review) => &review.id,
+            Self::Disable { id } => id,
+        }
+    }
 }
 
 /// What a plugin provides, as read from its manifest and files.
@@ -429,6 +523,9 @@ impl FromStr for SkillRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginSelection {
+    /// Session approvals or project defaults. Disabling a plugin preserves its approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionConsent>,
     /// Enabled managed MCP server names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<CompactString>,
@@ -443,6 +540,9 @@ pub struct PluginSelection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginPatch {
+    /// Only the person can change approvals, including in a mixed patch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionChange>,
     /// Managed MCP servers to switch on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enable_mcp: Vec<CompactString>,
@@ -463,7 +563,8 @@ impl PluginPatch {
     /// Whether the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.enable_mcp.is_empty()
+        self.extensions.is_empty()
+            && self.enable_mcp.is_empty()
             && self.disable_mcp.is_empty()
             && self.enable.is_empty()
             && self.disable.is_empty()
@@ -473,6 +574,22 @@ impl PluginPatch {
 }
 
 impl PluginSelection {
+    pub fn deserialize_request<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Approval(#[serde(deserialize_with = "strict_consent")] ExtensionConsent);
+        #[derive(Deserialize)]
+        struct Replacement {
+            #[serde(default)]
+            extensions: Vec<Approval>,
+            #[serde(flatten)]
+            selection: PluginSelection,
+        }
+        let input = Replacement::deserialize(de)?;
+        let mut selection = input.selection;
+        selection.extensions = input.extensions.into_iter().map(|item| item.0).collect();
+        Ok(selection)
+    }
+
     /// The empty selection: no plugins.
     #[must_use]
     pub fn none() -> Self {
@@ -484,8 +601,7 @@ impl PluginSelection {
     pub fn of(plugins: impl IntoIterator<Item = impl Into<CompactString>>) -> Self {
         let mut selection = Self {
             enabled: plugins.into_iter().map(Into::into).collect(),
-            disabled_skills: Vec::new(),
-            mcp_servers: Vec::new(),
+            ..Self::default()
         };
         selection.normalize();
         selection
@@ -493,6 +609,8 @@ impl PluginSelection {
 
     /// Sorts and de-duplicates all lists.
     pub fn normalize(&mut self) {
+        self.extensions
+            .sort_unstable_by(|left, right| left.id.cmp(&right.id));
         self.mcp_servers.sort_unstable();
         self.mcp_servers.dedup();
         self.enabled.sort_unstable();
@@ -507,6 +625,19 @@ impl PluginSelection {
         self.enabled
             .binary_search_by(|p| p.as_str().cmp(plugin))
             .is_ok()
+    }
+
+    pub fn consent(&self, id: &str) -> Option<&ExtensionConsent> {
+        self.extensions
+            .binary_search_by(|entry| entry.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.extensions[index])
+    }
+
+    /// Only call for a plugin in the effective set. The catalog root must still match.
+    pub fn active_extension(&self, entry: &PluginEntry) -> Option<&ExtensionConsent> {
+        self.consent(&entry.name)
+            .filter(|approval| self.is_enabled(&entry.name) && approval.matches(entry))
     }
 
     /// Whether `plugin:skill` is switched off.
@@ -527,6 +658,21 @@ impl PluginSelection {
 
     /// Applies `patch` and re-normalizes.
     pub fn apply(&mut self, patch: &PluginPatch) {
+        for change in &patch.extensions {
+            let id = change.id();
+            match change {
+                ExtensionChange::Disable { .. } => self.extensions.retain(|item| item.id != id),
+                ExtensionChange::Enable(review) => {
+                    self.extensions.retain(|item| item.id != id);
+                    self.extensions.push(review.clone());
+                }
+                ExtensionChange::SetMode(review) => {
+                    if let Some(item) = self.extensions.iter_mut().find(|item| item.id == id) {
+                        item.mode = review.mode;
+                    }
+                }
+            }
+        }
         self.mcp_servers.extend(patch.enable_mcp.iter().cloned());
         self.mcp_servers.retain(|p| !patch.disable_mcp.contains(p));
         self.enabled.extend(patch.enable.iter().cloned());
@@ -538,12 +684,29 @@ impl PluginSelection {
         self.normalize();
     }
 
+    pub fn validate_extensions(&self) -> Result<(), String> {
+        if self.extensions.len() > MAX_ENABLED_PLUGINS {
+            return Err(format!(
+                "a selection holds at most {MAX_ENABLED_PLUGINS} extension approvals"
+            ));
+        }
+        if self
+            .extensions
+            .windows(2)
+            .any(|pair| pair[0].id == pair[1].id)
+        {
+            return Err("duplicate extension approval".into());
+        }
+        Ok(())
+    }
+
     /// Checks the size bounds and name syntax (not catalog membership).
     ///
     /// # Errors
     ///
     /// A message naming the offending entry.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_extensions()?;
         if self.mcp_servers.len() > MAX_ENABLED_MCP_SERVERS {
             return Err(format!(
                 "a selection enables at most {MAX_ENABLED_MCP_SERVERS} MCP servers"
