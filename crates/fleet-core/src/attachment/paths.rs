@@ -2395,8 +2395,10 @@ fn check_against_with_ops_impl(
         id: CachedFileId::Pending,
         ancestors: CachedAncestors::Pending,
     };
+    #[cfg(windows)]
     let mut seen_roots = std::collections::HashSet::new();
     for root in roots {
+        #[cfg(windows)]
         if !seen_roots.insert(root.clone()) {
             continue;
         }
@@ -7053,6 +7055,38 @@ mod tests {
             }
         });
         fs::remove_dir(&link)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_protected_roots_do_not_skip_equal_path_spellings() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let secret = base.join("secret.txt");
+        fs::write(&secret, b"token")?;
+        let link = base.join("cred-link");
+        std::os::unix::fs::symlink(&secret, &link)?;
+        let mut slash_os = link.as_os_str().to_os_string();
+        slash_os.push("/");
+        let link_slash = PathBuf::from(slash_os);
+        assert_eq!(link_slash, link);
+        assert_eq!(
+            fs::canonicalize(&link_slash).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(fs::canonicalize(&link)?, secret);
+
+        let err = check_against_with_ops(
+            &secret,
+            &secret,
+            None,
+            [link_slash, link].into_iter(),
+            &PolicyOps::system(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), protected().to_string());
         Ok(())
     }
 
