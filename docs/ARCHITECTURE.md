@@ -1831,11 +1831,12 @@ daemon restart without a persisted counter or deleted-child records.
   folder before the store lookup and keeps that reservation through cleanup.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
-  On Windows, callers drop bound file handles before rollback; a rollback conflict
-  or interrupted claim leaves `.claim-*` entries in `.operations/`. While the
-  startup sweep tries to keep a nonempty `.operations` claim directory, it may
-  move that directory during cleanup, and automatic move recovery is not
-  performed.
+  On Windows, attachment moves write private `.fleet-op-*.json` intent records in
+  `.operations/` before renaming. At startup under `InstanceLock`, the sweep
+  reconciles recorded disposals and sole-copy move recoveries (moving private
+  entries back to their recorded home and unlocking empty DACLs in place), while
+  keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
+  leftovers untouched on disk with path-free counts and logs.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
