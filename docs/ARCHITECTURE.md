@@ -12956,8 +12956,8 @@ before running, path opens pass validated verbatim (`\\?\`) paths, and
 canonicalization opens use zero desired access. Each probe lane caps
 concurrency at eight workers and prunes expired queued jobs; a synchronous
 Win32 call already in flight holds its worker, handles, and lane slot until
-Windows returns (if all eight slots are occupied, the lane returns
-`TimedOut`).
+Windows returns (if all eight slots stay occupied until the caller's deadline,
+the lane returns `TimedOut`).
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns

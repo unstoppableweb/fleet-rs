@@ -648,6 +648,7 @@ const NOOP: Step<'static> = &|| Ok(());
 thread_local! {
     static NATIVE_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_PATH_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_ROOT_OPEN_PATH: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
     static ON_FOLLOW_PATH_NORM: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1063,11 +1064,15 @@ fn prepare_verbatim_root(root_w: &[u16]) -> io::Result<Vec<u16>> {
 
 fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
     let verbatim = prepare_verbatim_root(root_w)?;
-    let (p, fl) = (verbatim.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    let open_w = verbatim.as_slice();
+    let (p, fl) = (open_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
     chk()?;
     #[cfg(test)]
-    NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
-    // SAFETY: `verbatim` is NUL-terminated UTF-16.
+    {
+        NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+        LAST_ROOT_OPEN_PATH.with(|s| *s.borrow_mut() = open_w.to_vec());
+    }
+    // SAFETY: `open_w` is NUL-terminated UTF-16.
     let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
     if raw == INVALID_H {
         return Err(io::Error::last_os_error());
@@ -5038,9 +5043,13 @@ pub(crate) mod tests {
     fn long_path_normalization_stops_before_second_full_path_call_and_prepares_verbatim_root() {
         let tmp = tempfile::tempdir().unwrap();
         let mut long_path = tmp.path().to_path_buf();
-        while long_path.as_os_str().len() <= 270 {
+        while long_path.as_os_str().encode_wide().count() <= 270 {
             long_path.push("segment_1234567890_abcdefghij");
         }
+        reset_full_path_call_count();
+        let _ = canonicalize_checked(&long_path, &|| Ok(()));
+        assert_eq!(full_path_call_count(), 2);
+
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_flag = std::sync::Arc::clone(&cancelled);
         let _guard = set_follow_path_norm_hook(move || {
@@ -5078,6 +5087,11 @@ pub(crate) mod tests {
             to_w(r"\\?\C:\")
         );
         assert!(prepare_verbatim_root(&to_w("relative")).is_err());
+        let (drive, _) = parse_local_drive_path(tmp.path()).unwrap();
+        LAST_ROOT_OPEN_PATH.with(|s| s.borrow_mut().clear());
         assert!(open_dir_walk_no_follow(tmp.path()).is_ok());
+        let opened = LAST_ROOT_OPEN_PATH.with(|s| s.borrow().clone());
+        let expected_root = to_w(&format!(r"\\?\{}:\", char::from(drive)));
+        assert_eq!(opened, expected_root);
     }
 }

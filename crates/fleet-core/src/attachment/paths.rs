@@ -2077,6 +2077,16 @@ fn path_within_windows_bounded(
     remote_lane: ProbeLane,
     budget: &ProbeBudget<'_>,
 ) -> io::Result<bool> {
+    path_within_windows_bounded_on_pool(path, root, ProbePool::for_lane(remote_lane), budget)
+}
+
+#[cfg(windows)]
+fn path_within_windows_bounded_on_pool(
+    path: &Path,
+    root: &Path,
+    pool: &ProbePool,
+    budget: &ProbeBudget<'_>,
+) -> io::Result<bool> {
     if path.starts_with(root) {
         return Ok(true);
     }
@@ -2085,10 +2095,15 @@ fn path_within_windows_bounded(
     }
     let cand_owned = path.to_path_buf();
     let root_owned = root.to_path_buf();
-    budget.run_cancellable_in(remote_lane, move |cancelled, deadline| {
-        let chk = || probe_step_check(cancelled, deadline);
-        path_within_windows_checked(&cand_owned, &root_owned, &chk)
-    })
+    let deadline = budget.deadline;
+    budget.run_on_pool_until(
+        pool,
+        || {},
+        move |cancelled| {
+            let chk = || probe_step_check(cancelled, deadline);
+            path_within_windows_checked(&cand_owned, &root_owned, &chk)
+        },
+    )
 }
 
 #[cfg(all(windows, test))]
@@ -9012,6 +9027,8 @@ mod tests {
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let release_hook = Arc::clone(&release);
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let proceed_rx = std::sync::Mutex::new(proceed_rx);
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<usize>(1);
         let upper_work = base.join("WORK");
         let target_prefix = upper_work.clone();
@@ -9035,15 +9052,37 @@ mod tests {
                 Some(Box::new(WorkerCountGuard(done_tx.clone())))
             }));
         let _reset = WalkGuardReset(Arc::clone(&release));
+        let start_t = Instant::now();
+        let clock_t = Arc::new(std::sync::Mutex::new(start_t));
+        let clock_pool = Arc::clone(&clock_t);
+        let walk_pool = ProbePool::with_clock_and_before_recv(
+            "test-containment-walk",
+            1,
+            Box::new(move || *clock_pool.lock().unwrap()),
+            Box::new(move || {
+                let _ = proceed_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }),
+        );
         let upper_work_note = upper_work.join("note.txt");
-        let live_budget = ProbeBudget::from_deadline(Instant::now() + Duration::from_millis(500));
-        let walk_err = path_within_windows_bounded(
-            &upper_work_note,
-            &work,
-            ProbeLane::RemoteProtectedRoot,
-            &live_budget,
-        )
-        .unwrap_err();
+        let walk_err = std::thread::scope(|scope| {
+            let caller = scope.spawn(|| {
+                let now_fn = || *clock_t.lock().unwrap();
+                let budget = ProbeBudget {
+                    now: &now_fn,
+                    deadline: start_t + Duration::from_secs(5),
+                };
+                path_within_windows_bounded_on_pool(&upper_work_note, &work, &walk_pool, &budget)
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must enter containment walk before clock advances");
+            *clock_t.lock().unwrap() = start_t + Duration::from_secs(6);
+            let _ = proceed_tx.send(());
+            caller.join().unwrap().unwrap_err()
+        });
         {
             let (lock, cvar) = &*release;
             *lock
@@ -9052,7 +9091,6 @@ mod tests {
             cvar.notify_all();
         }
         assert_eq!(walk_err.kind(), io::ErrorKind::TimedOut);
-        assert!(entered_rx.try_recv().is_ok());
         assert!(ran_on_worker.load(Ordering::Acquire));
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
         Ok(())
