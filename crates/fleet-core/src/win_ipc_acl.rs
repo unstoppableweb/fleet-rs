@@ -134,6 +134,26 @@ fn current_user_sid_checked(step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
     token_user_sid_checked(unsafe { GetCurrentProcess() }, step)
 }
+fn current_owner_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
+    let (mut raw, mut buf, mut got) = (ptr::null_mut(), Box::new([0usize; 32]), 0u32);
+    // SAFETY: `GetCurrentProcess` returns the pseudo-handle (`TOKEN_QUERY` = 0x0008).
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &raw mut raw) };
+    nz(opened != 0 && !raw.is_null())?;
+    // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
+    let tok = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let cap = u32::try_from(size_of::<[usize; 32]>()).unwrap_or(0);
+    let (th, bp) = (tok.as_raw_handle(), buf.as_mut_ptr().cast());
+    // SAFETY: `buf` is heap-allocated and word-aligned for `TOKEN_OWNER` (class 4).
+    nz(unsafe { GetTokenInformation(th, 4, bp, cap, &raw mut got) } != 0)?;
+    // SAFETY: `buf` holds `TOKEN_OWNER` whose first word is `Owner` (`PSID`).
+    let sid = unsafe { *buf.as_ptr().cast::<Raw>() };
+    // SAFETY: `IsValidSid` validates the pointer before it is compared.
+    let ok = usize::try_from(got).unwrap_or(0) >= size_of::<Raw>()
+        && !sid.is_null()
+        && unsafe { IsValidSid(sid) } != 0;
+    ok.then_some((buf, sid))
+        .ok_or_else(|| io::Error::other("bad TOKEN_OWNER"))
+}
 /// Formats the current process's `TokenUser` SID as an SDDL string.
 pub fn current_user_sid_string() -> io::Result<String> {
     let ((_b, sid), mut po) = (current_user_sid()?, ptr::null_mut::<u16>());
@@ -631,9 +651,18 @@ fn verify_strict_owner(owner: Raw, usid: Raw) -> io::Result<()> {
     Ok(())
 }
 
-/// Verifies `file` is owned by the current user SID (`OWNER_SECURITY_INFORMATION` only).
+fn verify_user_or_default_owner(owner: Raw, user_sid: Raw, token_owner_sid: Raw) -> io::Result<()> {
+    // SAFETY: `owner`, `user_sid`, and `token_owner_sid` are valid SID pointers when non-null.
+    let ok = !owner.is_null()
+        && unsafe { EqualSid(owner, user_sid) != 0 || EqualSid(owner, token_owner_sid) != 0 };
+    ok.then_some(())
+        .ok_or_else(|| denied("owned by another principal"))
+}
+
+/// Verifies `file` is owned by the current process `TokenUser` or default `TokenOwner` SID.
 pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
     let (_ub, usid) = current_user_sid()?;
+    let (_ob, osid) = current_owner_sid()?;
     let (z, mp): (Raw, M) = (ptr::null_mut(), ptr::null_mut());
     let (mut ow, mut sd) = (z, z);
     // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER_SECURITY_INFORMATION` = 1; `sd` is freed by `LocalMem`.
@@ -653,7 +682,7 @@ pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
         return Err(os_err(st));
     }
     let _guard = LocalMem(sd);
-    verify_strict_owner(ow, usid)
+    verify_user_or_default_owner(ow, usid, osid)
 }
 
 fn is_system_or_admin_sid(sid: Raw) -> bool {
@@ -3217,6 +3246,20 @@ mod tests {
         let sys_h = win_fs::open_file_walk_no_follow(&sys_p, acc, win_fs::SHARE_ALL).unwrap();
         assert_eq!(
             verify_handle_owner_current_user(&sys_h).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Elevated tokens create files with a distinct TokenOwner SID; accept either
+        // TokenUser or TokenOwner while still rejecting unrelated owners.
+        let (_ub, usid) = current_user_sid().unwrap();
+        let (_ob, osid) = current_owner_sid().unwrap();
+        let (_, sys_ow, _, _g) = query_owner_and_dacl(&sys_h).unwrap();
+        verify_user_or_default_owner(sys_ow, usid, sys_ow).unwrap();
+        verify_user_or_default_owner(usid, usid, sys_ow).unwrap();
+        assert_eq!(
+            verify_user_or_default_owner(sys_ow, usid, osid)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
     }

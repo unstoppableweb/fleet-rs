@@ -41,6 +41,32 @@ enum HighFileIdMode {
     Except(StableFileId),
 }
 
+thread_local! {
+    static ACTIVE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct DeadlineScope(Option<Instant>);
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        ACTIVE_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+fn with_deadline(deadline: Instant) -> DeadlineScope {
+    let prev = ACTIVE_DEADLINE.with(|c| {
+        let cur = c.get();
+        c.set(Some(
+            cur.map_or(deadline, |existing| existing.min(deadline)),
+        ));
+        cur
+    });
+    DeadlineScope(prev)
+}
+fn active_deadline() -> Instant {
+    ACTIVE_DEADLINE
+        .with(Cell::get)
+        .unwrap_or_else(|| Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET)
+}
+
 #[cfg(test)]
 thread_local! {
     static FORCE_NO_STREAMS: Cell<bool> = const { Cell::new(false) };
@@ -50,6 +76,8 @@ thread_local! {
     static FORCE_HIGH_FILE_ID: Cell<HighFileIdMode> = const { Cell::new(HighFileIdMode::Off) };
     static ZERO_SLEEP_RETRY: Cell<bool> = const { Cell::new(false) };
     static INJECT_OPEN_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_ADS_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_ANY_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
     static INJECT_DELETE_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
 }
 
@@ -143,6 +171,9 @@ fn retry_sharing_with<T>(
                     pause(Duration::from_millis(delay_ms).min(rem));
                     delay_ms = (delay_ms * 2).min(25);
                 }
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
             }
             Err(err) => return Err(err),
         }
@@ -162,31 +193,16 @@ fn retry_sharing_until<T>(deadline: Instant, op: impl FnMut() -> io::Result<T>) 
 }
 
 fn retry_sharing_open<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    retry_sharing_until(Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET, op)
+    retry_sharing_until(active_deadline(), op)
 }
 
-fn open_file_until(
-    dir: &File,
-    name: impl AsRef<OsStr>,
-    acc: u32,
-    share: u32,
-    deadline: Instant,
-) -> io::Result<File> {
+fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
     let leaf = name.as_ref();
-    retry_sharing_until(deadline, || {
+    retry_sharing_open(|| {
         #[cfg(test)]
         take_injected_os_err(&INJECT_OPEN_ERR)?;
         win_fs::open_child_no_follow(dir, leaf, acc, share, OE, ChildKind::File)
     })
-}
-fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
-    open_file_until(
-        dir,
-        name,
-        acc,
-        share,
-        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
-    )
 }
 fn open_dir(dir: &File, name: impl AsRef<OsStr>, share: u32) -> io::Result<File> {
     let (leaf, acc) = (name.as_ref(), win_fs::DIR_READ_ACCESS);
@@ -197,6 +213,8 @@ fn open_dir(dir: &File, name: impl AsRef<OsStr>, share: u32) -> io::Result<File>
 fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
     let leaf = name.as_ref();
     retry_sharing_open(|| {
+        #[cfg(test)]
+        take_injected_os_err(&INJECT_ANY_ERR)?;
         win_fs::open_child_no_follow(dir, leaf, acc, SHARE_ALL, OE, ChildKind::Any)
     })
 }
@@ -271,7 +289,11 @@ fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Resu
         ));
     }
     let _ = is_dir;
-    retry_sharing_open(|| win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new))
+    retry_sharing_open(|| {
+        #[cfg(test)]
+        take_injected_os_err(&INJECT_ADS_ERR)?;
+        win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
+    })
 }
 fn read_ads_bytes(handle: &File, is_dir: bool) -> io::Result<Option<Vec<u8>>> {
     let s = match open_ads(handle, is_dir, win_fs::FILE_READ_DATA, false) {
@@ -393,7 +415,8 @@ fn stamp_dir_generation(
     live: &LiveFiles,
     hook: Hook<'_>,
 ) -> Result<Identity> {
-    let (token, (_, mut id)) = (Uuid::now_v7(), handle_identity(dir).bctx(p, "ns id")?);
+    let token = Uuid::now_v7();
+    let mut id = id_from_stable(stable_id_of(dir).bctx(p, "ns id")?)?;
     match m {
         DirGenMode::Ads => stamp_ads(dir, true, token, recover).bctx(p, "stamp dir generation")?,
         DirGenMode::DotGeneration => {
@@ -406,7 +429,7 @@ fn stamp_dir_generation(
             }
             let rw = win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA;
             let mut f = create_child(dir, "registry.next", rw, SHARE_ALL).bctx(&np, "stage gen")?;
-            let (staged_id, _) = handle_identity(&f).bctx(&np, "stat gen scratch")?;
+            let staged_id = stable_id_of(&f).bctx(&np, "stat gen scratch")?;
             f.write_all(&encode_generation(token))
                 .bctx(&np, "write gen scratch")?;
             sync_file(&f, &np, "sync gen scratch")?;
@@ -448,7 +471,7 @@ fn stamp_file(file: &File, path: &Path, hook: Hook<'_>) -> Result<Identity> {
     stamp_ads(file, false, token, false).bctx(path, "stamp ownership generation")?;
     hook(Boundary::GenerationWritten, path)?;
     sync(file).bctx(path, "sync stamped file")?;
-    let (_, mut id) = handle_identity(file).bctx(path, "read stamped id")?;
+    let mut id = id_from_stable(stable_id_of(file).bctx(path, "read stamped id")?)?;
     id.generation = Some(token);
     Ok(id)
 }
@@ -470,17 +493,13 @@ fn step_backoff(deadline: Instant, delay_ms: &mut u64) -> bool {
         std::thread::sleep(Duration::from_millis(*delay_ms).min(rem));
         *delay_ms = (*delay_ms * 2).min(25);
     }
-    true
+    Instant::now() < deadline
 }
 
 /// Resolves a live database or sidecar path on local disk following symlinks/junctions
 /// (matching Unix `fs::metadata`/`getxattr`) without disturbing SQLite locks.
 fn open_live_follow(path: &Path) -> io::Result<Option<File>> {
-    let (mut opt, deadline, mut delay_ms) = (
-        OpenOptions::new(),
-        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
-        0u64,
-    );
+    let (mut opt, deadline, mut delay_ms) = (OpenOptions::new(), active_deadline(), 0u64);
     opt.access_mode(win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE)
         .share_mode(SHARE_ALL)
         .custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
@@ -653,27 +672,10 @@ fn open_verified_file(
     acc: u32,
     live: &LiveFiles,
 ) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
-    open_verified_file_until(
-        dir,
-        path,
-        name,
-        acc,
-        live,
-        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
-    )
-}
-
-fn open_verified_file_until(
-    dir: &File,
-    path: &Path,
-    name: &OsStr,
-    acc: u32,
-    live: &LiveFiles,
-    deadline: Instant,
-) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
+    let _dl = with_deadline(Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET);
     let ep = path.join(name);
     exclude_live_at(dir, name, live).bctx(&ep, "exclude live file")?;
-    let file = match open_file_until(dir, name, acc, SHARE_ALL, deadline) {
+    let file = match open_file(dir, name, acc, SHARE_ALL) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(error(&ep, "open managed file", e)),
@@ -681,9 +683,9 @@ fn open_verified_file_until(
     verify_private_handle(&file, false).bctx(&ep, "validate managed file")?;
     let fid = win_fs::file_identity(&file).bctx(&ep, "read managed metadata")?;
     let stable = fid.stable_id().bctx(&ep, "read managed file id")?;
-    let mut id = id_from_stable(stable).bctx(&ep, "read managed id")?;
+    let mut id = id_from_stable(stable)?;
     id.generation = read_ads_generation(&file, false).bctx(&ep, "read managed gen")?;
-    let fresh = identity_at(dir, name).bctx(&ep, "recheck")?.map(|(s, _)| s);
+    let fresh = stable_at(dir, name).bctx(&ep, "recheck")?;
     if live.protects(id).bctx(&ep, "exclude live file")? || fresh != Some(stable) {
         return fail(&ep, "verify managed file", "path changed/live alias");
     }
@@ -725,7 +727,7 @@ fn read_pending_marker(dir: &File, path: &Path, live: &LiveFiles) -> Result<Opti
     };
     let binding: Binding = serde_json::from_slice(json).bctx(&jp, "parse binding journal")?;
     let (dir_gen, _) = inspect_dir_generation(dir, live).bctx(path, "read journal dir gen")?;
-    let (_, mut dir_id) = handle_identity(dir).bctx(path, "read journal dir id")?;
+    let mut dir_id = id_from_stable(stable_id_of(dir).bctx(path, "read journal dir id")?)?;
     dir_id.generation = match dir_gen {
         DirGen::Valid(token) => Some(token),
         DirGen::Missing | DirGen::Incomplete => None,
@@ -999,9 +1001,11 @@ impl Namespace {
 
         let bytes = if let Some(root) = &root {
             verify_private_handle(root, false).bctx(&rp, "validate root binding")?;
-            if handle_identity(root).bctx(&rp, "read root id")?.0.0 != parent_stable.0 {
+            let root_stable = stable_id_of(root).bctx(&rp, "read root id")?;
+            if root_stable.0 != parent_stable.0 {
                 return fail(&rp, "validate root volume", "root on another volume");
             }
+            id_from_stable(root_stable)?;
             read_bounded_from_zero(root, ROOT_LIMIT).bctx(&rp, "read root binding")?
         } else {
             Vec::new()
@@ -1154,10 +1158,11 @@ impl Namespace {
             create_child(parent.dir(), &root_name, ra, SHARE_NO_DELETE)
                 .bctx(&rp, "reserve root binding")?
         };
-        let (root_stable, root_identity) = handle_identity(&root).bctx(&rp, "read root id")?;
+        let root_stable = stable_id_of(&root).bctx(&rp, "read root id")?;
         if root_stable.0 != parent_stable.0 {
             return fail(&rp, "validate root volume", "root on another volume");
         }
+        let root_identity = id_from_stable(root_stable)?;
 
         let mut ns = Self {
             path,
@@ -1546,6 +1551,7 @@ impl Namespace {
         live: &LiveFiles,
         hook: Hook<'_>,
     ) -> Result<()> {
+        let _dl = with_deadline(active_deadline());
         self.verify(live)?;
         if live.protects(id).bctx(&self.path, "exclude live")? {
             return fail(&self.path.join(from), "publish backup", "changed/live");
@@ -1596,17 +1602,13 @@ impl Namespace {
         live: &LiveFiles,
     ) -> Result<()> {
         let (fp, tp) = (self.path.join(from), self.path.join(to));
-        let (deadline, mut delay_ms) = (Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET, 0u64);
+        let deadline = active_deadline();
+        let _dl = with_deadline(deadline);
+        let mut delay_ms = 0u64;
         loop {
             self.verify(live)?;
-            let Some((del_h, _, _, found)) = open_verified_file_until(
-                &self.directory,
-                &self.path,
-                OsStr::new(from),
-                DEL_ACC,
-                live,
-                deadline,
-            )?
+            let Some((del_h, _, _, found)) =
+                open_verified_file(&self.directory, &self.path, OsStr::new(from), DEL_ACC, live)?
             else {
                 return fail(&fp, "revalidate publish", "source missing");
             };
@@ -1639,6 +1641,7 @@ impl Namespace {
         l: &LiveFiles,
         h: Hook<'_>,
     ) -> Result<bool> {
+        let _dl = with_deadline(active_deadline());
         let ep = self.path.join(n);
         self.verify(l)?;
         if live_at(&self.directory, n, l)? {
@@ -2324,6 +2327,29 @@ mod tests {
             let err = crate::migrate::run(&mut conn, &mdb, &STEPS).unwrap_err();
             assert_refs_err(err, dir.path(), &mdb);
         }
+
+        // 4. Existing bound root whose ID overflows 64 bits also yields path-free Unsupported.
+        let bound_db = dir.path().join("migrate-bound.db");
+        let mut conn = Connection::open(&bound_db).unwrap();
+        crate::migrate::run(&mut conn, &bound_db, &STEPS[..1]).unwrap();
+        {
+            let mut b = Backups::open(&bound_db, Some(&conn)).unwrap();
+            let _ = b.copy(&conn, 1).unwrap();
+        }
+        {
+            let _g = set_high(HighFileIdMode::All);
+            let err = crate::migrate::run(&mut conn, &bound_db, &STEPS).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, StoreError::Io(e) if e.kind() == io::ErrorKind::Unsupported),
+                "expected Unsupported io error for existing binding, got: {err:?}"
+            );
+            assert!(msg.contains(REFS_UNSUPPORTED), "unexpected msg: {msg}");
+            assert!(
+                !msg.contains(&dir.path().display().to_string()),
+                "path leaked: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -2365,7 +2391,7 @@ mod tests {
             assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 2);
         }
 
-        // 4. Expired deadline stops after one attempt even on sharing conflict.
+        // 4. Expired deadline stops after one attempt, and post-pause expiry stops before retry.
         let mut calls = 0usize;
         let expired_err = retry_sharing_with(
             Instant::now(),
@@ -2380,11 +2406,40 @@ mod tests {
         assert_eq!(expired_err.raw_os_error(), Some(32));
         assert_eq!(calls, 1);
 
+        let mut post_calls = 0usize;
+        let post_err = retry_sharing_with(
+            Instant::now() + Duration::from_millis(100),
+            MAX_SHARING_ATTEMPTS,
+            |_| std::thread::sleep(Duration::from_millis(120)),
+            || {
+                post_calls += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(32))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(post_err.raw_os_error(), Some(32));
+        assert_eq!(post_calls, 2);
+
         // 5. Active namespace lock contention returns WouldBlock immediately without retrying.
         let lock_err = LockedNamespace::acquire(&ns.directory, false, &live).unwrap_err();
         assert_eq!(lock_err.kind(), io::ErrorKind::WouldBlock);
 
-        // 6. Short sharing conflict on handle-bound unlink retries and completes cleanly.
+        // 6. One shared deadline governs open, ADS read, identity recheck, and delete during unlink.
+        for slot in [
+            &INJECT_OPEN_ERR,
+            &INJECT_ADS_ERR,
+            &INJECT_ANY_ERR,
+            &INJECT_DELETE_ERR,
+        ] {
+            let _dl = with_deadline(Instant::now());
+            let _g = ErrGuard(slot);
+            slot.with(|c| c.set((32, 1)));
+            assert!(ns.unlink(OsStr::new("stage"), id, &live).is_err());
+            assert_eq!(slot.with(Cell::get).1, 0);
+            assert!(ns.path.join("stage").exists());
+        }
+
+        // 7. Short sharing conflict on handle-bound unlink retries and completes cleanly.
         {
             let _g = ErrGuard(&INJECT_DELETE_ERR);
             INJECT_DELETE_ERR.with(|c| c.set((32, 2)));
@@ -2518,22 +2573,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (db, conn, prior) = seed_reopen_db(dir.path());
         let ns_dir = namespace_path(&db);
-        let v2_bak = ns_dir.join(".bak-v2");
+        // Seed a failed migration snapshot for version 2 so retry cleanup has a real victim.
+        let failed = {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let f = b.copy(&conn, 2).unwrap();
+            b.failed_attempt(&f).unwrap();
+            f
+        };
+        let mut replacement = PathBuf::new();
         {
             let mut b = Backups::open(&db, Some(&conn)).unwrap();
-            let mut stop = |bound, _: &Path| {
+            let mut stop = |bound, p: &Path| {
                 if bound == Boundary::CompleteRegistered {
-                    Err(io::Error::other("stop before stage unlink").into())
+                    replacement = p.to_path_buf();
+                    Err(io::Error::other("stop before cleanup unlink").into())
                 } else {
                     Ok(())
                 }
             };
             assert!(b.copy_with_hook(&conn, 2, &mut stop).is_err());
         }
+        assert!(failed.exists() && replacement.exists() && replacement != failed);
         let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
         reopened.recover().unwrap();
+        assert!(!failed.exists());
         assert_eq!(read_rows(&prior), vec!["v1-row"]);
-        assert_eq!(read_rows(&v2_bak), vec!["v1-row", "v2-row"]);
+        assert_eq!(read_rows(&replacement), vec!["v1-row", "v2-row"]);
         assert!(!has_stage_file(&ns_dir));
         let next = reopened.copy(&conn, 3).unwrap();
         assert_eq!(read_rows(&next), vec!["v1-row", "v2-row"]);
