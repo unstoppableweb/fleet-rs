@@ -7224,11 +7224,15 @@ mod platform {
                 sweep_converged_checked(&dl_c, || panic!("pass must not run"), || Ok(()))
                     .unwrap_err()
             ));
-            // Expiry inside walk_path_against_checkout_with aborts scan_pass_with immediately.
-            let calls = Cell::new(0usize);
+            // Expiry after opening one component inside walk_path_against_checkout_with
+            // aborts before the second component open and skips remaining processes.
+            let mut p1 = MockProcessEntry::base(7301, "a.exe");
+            p1.image_path = Some(PathBuf::from(r"C:\OUT\TOOL.EXE"));
+            let mut p2 = MockProcessEntry::base(7302, "b.exe");
+            p2.open = MockOpenBehavior::AccessDenied;
+            let ops = MockProcessOps::with_fs(vec![p1, p2], fs);
             let now_walk = || {
-                calls.set(calls.get() + 1);
-                if calls.get() >= 5 {
+                if ops.fs.relative_opens.get() >= 1 {
                     base + Duration::from_secs(11)
                 } else {
                     base
@@ -7236,14 +7240,10 @@ mod platform {
             };
             let not_c = AtomicBool::new(false);
             let dl_w = SweepDeadline::new(base + Duration::from_secs(10), &now_walk, &not_c);
-            let mut p1 = MockProcessEntry::base(7301, "a.exe");
-            p1.image_path = Some(PathBuf::from(r"C:\OUT\TOOL.EXE"));
-            let mut p2 = MockProcessEntry::base(7302, "b.exe");
-            p2.open = MockOpenBehavior::AccessDenied;
-            let ops = MockProcessOps::with_fs(vec![p1, p2], fs);
             let walk_err = scan_pass_with(wt_id, &excl, &cur, &ops, &dl_w).unwrap_err();
             assert!(walk_err.to_string().contains("path containment walk"));
             assert!(is_timeout(walk_err));
+            assert_eq!(ops.fs.relative_opens.get(), 1);
             assert_eq!(
                 ops.liveness_calls.borrow().get(&7302).copied().unwrap_or(0),
                 0
