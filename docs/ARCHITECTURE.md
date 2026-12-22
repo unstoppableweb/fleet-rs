@@ -11613,23 +11613,21 @@ worker. Both require a registered Git admin directory. Enqueue holds the matchin
 daemon authority and both input locks through the queue write. A later external move is visible only after
 an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
-Pairing and first-party sends take a slot when the reply is ready. Slack pages
-take one of four slots before the read. A blocking worker prices the reply.
+Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
 Retries of accepted commands do not consume another attempt. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
-Signed Slack sessions can also call `app-advisor:slack-turn-status`,
-`app-advisor:messaging-turn-status` and `chat:get-transcript-page`.
-Each read uses the thread in the active account and current Slack worktree.
-Pages require `app-advisor` and that worktree. An unknown thread gives
-`not_found` for status and no page. `remote.slack-turns/<origin key>` keeps
+Signed Slack sessions can call `app-advisor:slack-turn-status` or
+`app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
+The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
+It contains no agent text. An unknown thread or message gives only `state: not_found`.
+The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps
 the last 256 accepted account, session, turn and message tuples across starts.
-Only these turns supply text. The prompt ID is the Slack message ID.
-The host checks access and the checkout again after I/O.
-At relay admission each Slack read still needs both switches and the same target.
-Closing a tab cancels its pending reads. Reopening it permits new reads.
+The host checks access and the checkout again after I/O. At relay admission,
+status needs a live grant, both switches, the same target and an open tab.
+The checkout must still match. A busy checkout index refuses the reply.
 All other calls, including `pair.revoke`, and all calls from webhook-workflow,
 linear and bot-triggers get `remote_channel_unavailable`. First-party sessions
 cannot read hosted data, activate the mirror or receive stale pushes.

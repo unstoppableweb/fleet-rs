@@ -12,17 +12,15 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use fleet_canopy::{CanopyError, Origin};
-use fleet_core::SessionId;
 use fleet_core::remote::MessagingChannel::{self, Slack};
 use fleet_core::{
-    Timestamp,
+    SessionId, Timestamp, TurnId,
     remote::{
         AdmitRefusal, LeaseEnd, MessagingChange, MintFailure, PairingOutcome, PairingRequest,
         PinRecord, RemoteControl, RemoteDevice, RemoteErrorReason, RemoteKind, RemoteMessaging,
         RemotePairing, RemotePairingLink, RemotePairingRequest, RemoteSession, RemoteState,
     },
 };
-use fleet_core::{TurnId, event::Item, remote::SlackRead};
 use fleet_harness::endpoint::Secret;
 use fleet_protocol::{Catalog, RequestBody, ResponseBody};
 use fleet_relay::{
@@ -475,22 +473,13 @@ impl RemoteService {
             })
     }
 
-    pub fn slack_reads(&self) -> ReadAccess {
-        let stale = self.inner.lock().slack.stale.clone();
-        Arc::new(move || !stale.load(Ordering::Acquire))
-    }
-
     pub async fn read_slack(
         &self,
         source: Option<(u64, String)>,
         chat: &str,
-        query: SlackRead<'_>,
+        message: &str,
         open: impl Fn() -> bool + Send + Sync,
-        project: fn(fleet_protocol::Page<(String, Item)>) -> Option<Wire>,
     ) -> Result<(Wire, ReadAccess), &'static str> {
-        use fleet_core::event::{ItemBody::Message, Role::User};
-        use fleet_protocol::{Page, PageRequest, transcript_before};
-        use fleet_store::turns;
         const DENY: &str = "This remote channel is not available.";
         let scope = |inner: &Inner| {
             if !inner.messaging.active(Slack)
@@ -502,28 +491,25 @@ impl RemoteService {
             let tree = inner.messaging.channels["slack"]
                 .worktree
                 .ok_or(SLACK_OFF)?;
-            if matches!(query, SlackRead::Page(target, _) if target != tree) {
-                return Err(DENY);
-            }
             let account = &inner.auth.as_ref().ok_or(SLACK_OFF)?.account;
             let chats = inner.slack.threads.get(account);
             let id = chats.and_then(|map| map.get(&format!("{tree}:{chat}")).copied());
             Ok((account.clone(), tree, id))
         };
-        let enabled = self.slack_reads();
-        let (key, links) = {
+        let (key, links, stale) = {
             let inner = self.inner.lock();
-            (scope(&inner)?, inner.slack.turns.clone())
+            (
+                scope(&inner)?,
+                inner.slack.turns.clone(),
+                inner.slack.stale.clone(),
+            )
         };
-        let missing = || match query {
-            SlackRead::Status(_) => Ok((
-                Wire::object([("state", Wire::from("not_found"))]),
-                enabled.clone(),
-            )),
-            SlackRead::Page(..) => Err(DENY),
-        };
+        let enabled = move || !stale.load(Ordering::Acquire);
+        let missing = || Wire::object([("state", Wire::from("not_found"))]);
         let (account, tree, session) = &key;
-        let Some(id) = *session else { return missing() };
+        let Some(id) = *session else {
+            return Ok((missing(), Arc::new(enabled)));
+        };
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(DENY)?;
         let closed = sessions.tab_closed(id);
         if closed.load(Ordering::Acquire) {
@@ -532,66 +518,27 @@ impl RemoteService {
         let trees = sessions.worktrees();
         let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
         let Some(row) = get().await? else {
-            return missing();
+            return Ok((missing(), Arc::new(enabled)));
         };
         let checkout = trees.verify_checkout(*tree).await.ok_or(DENY)?;
         if row.hidden || row.parent.is_some() || row.worktree_id != Some(*tree) {
             return Err(DENY);
         }
-        let mut linked = links
+        let linked = links
             .iter()
-            .filter(|(owner, chat, ..)| owner == account && *chat == id);
-        let reply = match query {
-            SlackRead::Status(message) => {
-                if let Some((_, _, turn, _)) = linked.find(|(_, _, _, key)| key == message) {
-                    let (state, closed) =
-                        sessions.slack_status(&row, *turn).await.map_err(|_| DENY)?;
-                    let mut reply = serde_json::json!({"state":state,"worktreeId":tree});
-                    if closed {
-                        reply["closed"] = true.into();
-                    }
-                    reply.into()
-                } else {
-                    missing()?.0
-                }
+            .find(|(owner, session, _, key)| owner == account && *session == id && key == message);
+        let reply = if let Some((_, _, turn, _)) = linked {
+            let (state, stopped) = sessions.slack_status(&row, *turn).await.map_err(|_| DENY)?;
+            let mut reply = serde_json::json!({"state":state,"worktreeId":tree});
+            if stopped {
+                reply["closed"] = true.into();
             }
-            SlackRead::Page(_, before) => {
-                let cursor = before.map(transcript_before).unwrap_or_default();
-                let page = sessions
-                    .transcript_paged(id, PageRequest::default(), Some(cursor))
-                    .await
-                    .map_err(|_| DENY)?;
-                let ids: HashMap<_, _> = linked
-                    .map(|(_, _, turn, message)| (*turn, message.clone()))
-                    .collect();
-                self.store
-                    .read(move |db| {
-                        let mut items = Vec::new();
-                        for item in page.items {
-                            let Some(turn) = item.turn else { continue };
-                            let Some(message) = ids.get(&turn) else {
-                                continue;
-                            };
-                            let name = if matches!(item.body, Message { role: User, .. }) {
-                                if turns::user_item(db, id, turn)? != Some(item.id) {
-                                    continue;
-                                }
-                                message.clone()
-                            } else {
-                                item.id.to_string()
-                            };
-                            items.push((name, item));
-                        }
-                        let next = page.next;
-                        Ok(project(Page { items, next }))
-                    })
-                    .await
-                    .map_err(|_| DENY)?
-                    .ok_or(DENY)?
-            }
+            reply.into()
+        } else {
+            missing()
         };
         let Some(latest) = get().await? else {
-            return missing();
+            return Ok((missing(), Arc::new(enabled)));
         };
         if latest.hidden
             || latest.parent.is_some()
@@ -607,7 +554,11 @@ impl RemoteService {
         if current? != key || closed.load(Ordering::Acquire) {
             return Err(DENY);
         }
-        let access = move || enabled() && !closed.load(Ordering::Acquire);
+        let trees = Arc::clone(trees);
+        let tree = *tree;
+        let access = move || {
+            enabled() && !closed.load(Ordering::Acquire) && trees.checkout_current(tree, &checkout)
+        };
         Ok((reply, Arc::new(access)))
     }
 

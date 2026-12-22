@@ -94,13 +94,11 @@ impl HostEnv for DaemonHostEnv {
         &self,
         owner: &str,
         chat: &str,
-        query: fleet_core::remote::SlackRead<'_>,
+        message: &str,
         open: impl Fn() -> bool + Send + Sync,
     ) -> Result<fleet_remote::env::SlackReply, &'static str> {
         let source = Some((self.run, owner.to_owned()));
-        self.service
-            .read_slack(source, chat, query, open, fleet_remote::env::slack_page)
-            .await
+        self.service.read_slack(source, chat, message, open).await
     }
 
     async fn deliver_slack(
@@ -822,33 +820,6 @@ mod tests {
         rig.finish().await;
     }
 
-    #[test]
-    fn slack_reply_after_local_activity() {
-        use fleet_protocol::Page;
-        use fleet_relay::codec::{read, write};
-        use fleet_remote::env::slack_page;
-        let empty = Page {
-            items: vec![],
-            next: Some("7".into()),
-        };
-        let blank = slack_page(empty).unwrap().to_json();
-        assert_eq!(blank["before"], 7, "Empty cursor");
-        let row = |order: u64, role: &str| {
-            serde_json::from_value(json!({"id":fleet_core::ItemId::new(),"order":order,
-                "body":{"type":"message","role":role,"content":[{"type":"text","text":role}]}}))
-            .unwrap()
-        };
-        let items = vec![
-            ("msg".into(), row(2, "user")),
-            ("reply".into(), row(3, "assistant")),
-        ];
-        let bytes = write(&slack_page(Page::last(items)).unwrap()).unwrap();
-        let page = read(&bytes).unwrap().to_json();
-        assert_eq!(page["messages"][0]["role"], "user");
-        assert_eq!(page["messages"][0]["id"], "msg", "Wire prompt");
-        assert_eq!(page["messages"][1]["blocks"][0]["text"], "assistant");
-    }
-
     #[tokio::test]
     async fn install_id_matches_daemon_and_removal_ends_session_then_refuses_handshake() {
         use fleet_core::remote::MessagingChannel;
@@ -936,8 +907,11 @@ mod tests {
             assert!(read(channel, extra).await.is_err(), "Extra argument");
         }
         let page = "chat:get-transcript-page";
-        let args = json!([{"chatId":"thread","worktreeId":target["worktree"],"projectId":"other"}]);
-        assert!(read(page, args).await.is_err(), "Page project");
+        let args =
+            json!([{"chatId":"thread","worktreeId":target["worktree"],"projectId":"app-advisor"}]);
+        assert!(read(page, args).await.is_err(), "Slack page");
+        let args = json!([{"chatId":"thread","userMessageId":"m"}]);
+        assert!(read(page, args).await.is_err(), "Status channel");
         let missing = "Slack target worktree is not available on this computer.";
         check(command.clone().into(), missing).await;
         command["args"][0]["command"]["model"] = json!("other");

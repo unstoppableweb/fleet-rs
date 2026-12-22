@@ -725,35 +725,27 @@ async fn first_party_reply(
     };
     let channel = params.get("channel").and_then(Value::as_str);
     if channel != Some("chat:command") {
-        use fleet_core::remote::SlackRead::{Page, Status};
-        if client != FirstPartyClient::Slack {
+        if client != FirstPartyClient::Slack
+            || !matches!(
+                channel,
+                Some("app-advisor:slack-turn-status" | "app-advisor:messaging-turn-status")
+            )
+            || !matches!(request, Value::Object(fields) if fields.len() == 2)
+        {
             return Err(channel_unavailable());
         }
-        let field = |key| request.get(key).and_then(Value::as_str);
         let id = |key| {
-            field(key)
+            request
+                .get(key)
+                .and_then(Value::as_str)
                 .filter(|text| (1..=256).contains(&text.encode_utf16().take(257).count()))
                 .ok_or_else(channel_unavailable)
-        };
-        let chat = id("chatId")?;
-        let query = match channel {
-            Some("app-advisor:slack-turn-status" | "app-advisor:messaging-turn-status") if matches!(request, Value::Object(fields) if fields.len() == 2) => {
-                Status(id("userMessageId")?)
-            }
-            Some("chat:get-transcript-page") if field("projectId") == Some("app-advisor") => {
-                let page = channels::Transcript::parse(params.get("args"))?;
-                let channels::Filter::Only(tree) = page.scope.worktree else {
-                    return Err(channel_unavailable());
-                };
-                Page(tree, page.before)
-            }
-            _ => return Err(channel_unavailable()),
         };
         let owner = host.owner().ok_or_else(channel_unavailable)?;
         let open = || host.still_authorized() && host.session.with_open_input(|| {});
         let read = host
             .env
-            .read_slack(owner, chat, query, open)
+            .read_slack(owner, id("chatId")?, id("userMessageId")?, open)
             .await
             .map_err(|reason| RemoteError::new(codes::CHANNEL_UNAVAILABLE, reason))?;
         return tokio::task::spawn_blocking(move || crate::outbound::Prepared::slack(read))
@@ -867,10 +859,7 @@ struct BudgetedHandler<E> {
 impl<E: HostEnv> Handler for BudgetedHandler<E> {
     async fn request(&self, method: String, params: Value) -> Result<Value, RemoteError> {
         let ended = |_| RemoteError::new("remote_unavailable", "This connection has ended.");
-        let page =
-            params.get("channel").and_then(Value::as_str) == Some("chat:get-transcript-page");
-        let late_slot =
-            method == "pair.request" || (self.handler.first_party_client.is_some() && !page);
+        let late_slot = method == "pair.request" || self.handler.first_party_client.is_some();
         let early = if late_slot {
             None
         } else {

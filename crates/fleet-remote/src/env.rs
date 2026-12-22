@@ -19,7 +19,6 @@ use fleet_relay::Identity;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-pub use crate::projection::slack_page;
 pub type SlackAccess = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type SlackReply = (fleet_relay::codec::Value, SlackAccess);
 
@@ -74,7 +73,7 @@ pub trait HostEnv: Send + Sync + 'static {
         &self,
         _owner: &str,
         _chat: &str,
-        _query: fleet_core::remote::SlackRead<'_>,
+        _message: &str,
         _open: impl Fn() -> bool + Send + Sync,
     ) -> impl Future<Output = Result<SlackReply, &'static str>> + Send {
         std::future::ready(Err("This computer isn't listening for Slack mentions yet."))

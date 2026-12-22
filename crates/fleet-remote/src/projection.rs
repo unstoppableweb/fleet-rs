@@ -21,7 +21,7 @@ const MESSAGE_BYTES: usize = 16 * 1024;
 const PAGE_BYTES: usize = 256 * 1024;
 const CUT: &str = "[text cut at 16384 bytes]";
 
-fn message(item: Item, id: &str) -> Option<Value> {
+fn message(item: Item) -> Option<Value> {
     let (role, content) = match item.body {
         ItemBody::Message { role, content } => (role, content),
         ItemBody::FocusedResponse { text } => (Role::Assistant, vec![ContentBlock::Text { text }]),
@@ -48,7 +48,7 @@ fn message(item: Item, id: &str) -> Option<Value> {
     }
     (!text.is_empty()).then(|| {
         let mut message = json!({
-            "id": id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
+            "id": item.id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
             "blocks": [{"type": "text", "text": text}]
         });
         if truncated {
@@ -70,19 +70,15 @@ pub(crate) fn page(messages: Vec<Value>, before: Option<u64>) -> Value {
 }
 
 pub(crate) fn transcript(rows: Page<Item>) -> Option<Prepared> {
-    slack_page(rows.map_items(|item| (item.id.to_string(), item))).map(Prepared::new)
-}
-
-pub fn slack_page(rows: Page<(String, Item)>) -> Option<Value> {
     let mut messages = Vec::new();
     let mut bytes = 256;
-    let mut oldest = rows.next.as_ref().and_then(|cursor| cursor.parse().ok());
+    let mut oldest = None;
     let mut more = rows.next.is_some();
-    for (id, item) in rows.items.into_iter().rev() {
+    for item in rows.items.into_iter().rev() {
         let order = item
             .order
             .filter(|order| (1..=MAX_ORDINAL).contains(order))?;
-        if let Some(row) = message(item, &id) {
+        if let Some(row) = message(item) {
             bytes += write(&row).ok()?.len();
             if bytes > PAGE_BYTES {
                 more = true;
@@ -94,7 +90,7 @@ pub fn slack_page(rows: Page<(String, Item)>) -> Option<Value> {
     }
     messages.reverse();
     let value = page(messages, if more { Some(oldest?) } else { None });
-    (write(&value).ok()?.len() <= PAGE_BYTES).then_some(value)
+    (write(&value).ok()?.len() <= PAGE_BYTES).then(|| Prepared::new(value))
 }
 
 pub(crate) fn workspace(project: &Project) -> Value {

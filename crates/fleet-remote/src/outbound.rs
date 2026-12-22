@@ -1246,7 +1246,8 @@ mod tests {
         let access = allowed.clone();
         let queue = outbound.session(RevokedDuringEncode { sent, allowed }, || true);
         let valid = move || access.load(Ordering::Acquire);
-        let read = Prepared::slack((Value::from("page"), Arc::new(valid)));
+        let status = Value::object([("state", Value::from("completed"))]);
+        let read = Prepared::slack((status, Arc::new(valid)));
         queue.answer().await.unwrap().ready();
         let second = queue.answer().await.unwrap();
         let token = second.ready_prepared(read).await.unwrap();
@@ -1259,7 +1260,13 @@ mod tests {
         let rows = lock(&log);
         assert_eq!(rows.len(), 3, "Slack reply count");
         assert!(rows[0].get("value").is_none(), "Slack admission");
-        assert!(rows[1..].iter().all(is_success) && !*queue.session.refused.borrow());
+        assert_eq!(rows[1].get("value"), Some(&Value::from("hello")), "Hello");
+        assert_eq!(
+            rows[2].get("value"),
+            Some(&Value::from("command")),
+            "Command"
+        );
+        assert!(!*queue.session.refused.borrow());
     }
 
     #[tokio::test(start_paused = true)]
