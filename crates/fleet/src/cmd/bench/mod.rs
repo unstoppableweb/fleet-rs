@@ -50,11 +50,16 @@ pub(crate) struct BenchEnv {
 }
 
 pub(crate) async fn run(ctx: &Ctx, args: BenchArgs) -> Result<ExitCode> {
+    if ctx.spawn.no_start && !matches!(args.command, BenchCommand::Procs(_)) {
+        anyhow::bail!("this benchmark requires starting fleetd, which is disabled");
+    }
     let bx = BenchEnv {
         dir: args.dir.clone(),
         fleetd: ctx.spawn.fleetd_bin.clone(),
     };
-    note("fleet bench: starting a private fleetd in a temporary data root");
+    if !ctx.spawn.no_start {
+        note("fleet bench: starting a private fleetd in a temporary data root");
+    }
     let report = match args.command {
         BenchCommand::Sessions(a) => sessions::run(a, &bx).await?,
         BenchCommand::Subscribers(a) => subscribers::run(a, &bx).await?,

@@ -35,6 +35,8 @@ mod expected_tools;
 mod fleet;
 #[path = "cli/mcp_stdio.rs"]
 mod mcp_stdio;
+#[path = "cli/no_start.rs"]
+mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
 #[path = "cli/skill_drift.rs"]

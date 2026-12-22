@@ -334,9 +334,17 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 ## Ground rules
 
-- Every command starts the daemon if it is not running, except
+- Commands that need the daemon normally start it on demand, except
   `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
-  `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
+- Use the global `--no-start` or `FLEET_NO_START=1` to forbid daemon startup.
+  For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
+  With `--json`, stderr carries one object with `code: "daemon_not_running"` and
+  `message`. Connection failures while fleetd is starting, shutting down, or
+  unresponsive keep the ordinary failure exit code 1.
+  Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
+  `fleet serve mcp` applies the option on tool calls and reconnects.
+  The option refuses foreground startup, restart, and benchmarks that require a private daemon.
+- `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit

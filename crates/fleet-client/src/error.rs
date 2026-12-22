@@ -107,6 +107,12 @@ pub enum ClientError {
     /// No daemon is serving this data root.
     #[error("fleetd is not running (no daemon at {})", .0.display())]
     NotRunning(PathBuf),
+    /// No daemon is running and the caller forbids starting one.
+    #[error("fleetd is not running and starting it is disabled")]
+    StartDisabled,
+    /// The instance lock is held, but the daemon cannot accept connections.
+    #[error("fleetd is not accepting connections")]
+    NotAcceptingConnections,
     /// The agent's session daemon is not running and must be started by its person.
     #[error(
         "fleetd is not running (no daemon at {}); the person must start fleet (agents must not start the person's daemon)",

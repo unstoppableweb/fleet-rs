@@ -21,11 +21,16 @@ use crate::cli::DaemonCommand;
 use crate::ctx::Ctx;
 use crate::out::{self, ago, json, line};
 
-/// Exit code of `fleet daemon status` when no daemon runs (as `systemctl
-/// status` does).
-const NOT_RUNNING: u8 = 3;
-
 pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
+    if ctx.spawn.no_start
+        && matches!(
+            command,
+            DaemonCommand::Start { foreground: true } | DaemonCommand::Restart { .. }
+        )
+    {
+        ctx.client().await?;
+        bail!("this command requires starting fleetd, which is disabled");
+    }
     match command {
         DaemonCommand::Start { foreground } => start(ctx, foreground).await,
         DaemonCommand::Stop { timeout } => stop(ctx, Duration::from_secs(timeout)).await,
@@ -319,7 +324,7 @@ async fn finish_status(
         } else {
             line("fleetd is not running")?;
         }
-        return Ok(ExitCode::from(NOT_RUNNING));
+        return Ok(ExitCode::from(crate::DAEMON_NOT_RUNNING));
     };
     warn_if_stale(&client);
     let status = client.daemon_status().await?;

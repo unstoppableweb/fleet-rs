@@ -50,6 +50,7 @@ impl Ctx {
             paths: Paths::resolve(home.or(session_home.as_deref())),
             json: cli.json,
             spawn: SpawnOptions {
+                no_start: cli.no_start,
                 fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
                 ..SpawnOptions::default()
             },
@@ -91,7 +92,7 @@ impl Ctx {
         loop {
             tokio::select! {
                 result = &mut connect => return result.context("could not reach or start the fleet daemon"),
-                _ = progress.tick(), if !shown => {
+                _ = progress.tick(), if !shown && !self.spawn.no_start => {
                     let message = if self.starting_pid_async().await.is_some() {
                         "fleetd is starting (opening/migrating the database)…"
                     } else {

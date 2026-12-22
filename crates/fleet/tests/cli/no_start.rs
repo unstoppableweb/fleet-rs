@@ -1,0 +1,100 @@
+use fleet_client::Paths;
+use serde_json::{Value, json};
+
+use super::daemon_guard::pids_for_home;
+use super::fleet::Fleet;
+
+const MESSAGE: &str = "fleetd is not running and starting it is disabled";
+
+fn assert_no_daemon(fleet: &Fleet) {
+    let paths = Paths::new(fleet.home.path());
+    assert!(!paths.socket.exists());
+    assert!(!paths.discovery.exists());
+    assert!(!paths.run_dir.join("starting.json").exists());
+    assert_eq!(pids_for_home(&paths.home), [] as [rustix::process::Pid; 0]);
+}
+
+#[test]
+fn flag_refuses_to_start_daemon() {
+    let fleet = Fleet::new();
+    let id = fleet_core::SessionId::new().to_string();
+    let out = fleet
+        .cmd(&["session", "show", &id, "--no-start"])
+        .env_remove("FLEET_NO_START")
+        .output()
+        .unwrap();
+    assert_no_daemon(&fleet);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!("fleet: {MESSAGE}\n")
+    );
+}
+
+#[test]
+fn env_refuses_to_start_daemon() {
+    let fleet = Fleet::new();
+    let id = fleet_core::SessionId::new().to_string();
+    let out = fleet
+        .cmd(&["session", "send", &id, "hello"])
+        .env("FLEET_NO_START", "1")
+        .output()
+        .unwrap();
+    assert_no_daemon(&fleet);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!("fleet: {MESSAGE}\n")
+    );
+}
+
+#[test]
+fn json_error_and_default_autostart() {
+    let fleet = Fleet::new();
+    let out = fleet.output(&["--no-start", "--json", "session", "ls"]);
+    assert_no_daemon(&fleet);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        json!({"code": "daemon_not_running", "message": MESSAGE})
+    );
+
+    let out = fleet
+        .cmd(&["--json", "session", "ls"])
+        .env_remove("FLEET_NO_START")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(fleet.daemon_pid().is_some());
+    assert_eq!(fleet.json(&["--no-start", "session", "ls"]), json!([]));
+}
+
+#[test]
+fn held_instance_lock_is_not_no_daemon() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let fleet = Fleet::new();
+    let paths = Paths::new(fleet.home.path());
+    std::fs::create_dir(&paths.run_dir).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(paths.run_dir.join("fleetd.lock"))
+        .unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    let out = fleet
+        .cmd(&["--no-start", "session", "ls"])
+        .env("FLEET_SPAWN_TIMEOUT", "1")
+        .output()
+        .unwrap();
+    assert_no_daemon(&fleet);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("fleetd is not accepting connections"),
+        "{stderr}"
+    );
+}

@@ -1,16 +1,18 @@
 //! The fleet command-line interface: a thin client of `fleetd`.
 //!
 //! Human-readable tables by default, `--json` for machine output on every
-//! command (JSON lines for streams). Every command starts the daemon if it is
-//! not running, except `fleet daemon stop` and `fleet daemon status`.
+//! command (JSON lines for streams). Commands can start the daemon on demand
+//! unless `--no-start` or `FLEET_NO_START=1` forbids it.
 //!
 //! Exit codes: 0 success (including a queued send receipt); 1 failure
 //! (including a started `--wait` turn that did not complete); 2 usage error;
-//! 3 `fleet daemon status` with no daemon (on Windows, leftover
-//! `run/daemon.json` without a live daemon or verified startup marker exits 1);
+//! 3 no daemon when startup is disabled, or for `fleet daemon status`
+//! (on Windows, status exits 1 for leftover discovery without a live daemon
+//! or verified startup marker);
 //! 4 conditional state mismatch; 5 unsupported conditional-send option or steering operation.
 
 const BUILD_ID: &str = env!("FLEET_BUILD_ID_RESOLVED");
+const DAEMON_NOT_RUNNING: u8 = 3;
 
 mod cli;
 mod cmd;
@@ -169,6 +171,15 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
+    if let Some(error @ fleet_client::ClientError::StartDisabled) = client_error {
+        let text = if as_json {
+            serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})
+                .to_string()
+        } else {
+            format!("fleet: {error}")
+        };
+        return (DAEMON_NOT_RUNNING, Some(text));
+    }
     if let Some(fleet_client::ClientError::Daemon(e)) = client_error
         && let Some((code, refusal)) = refusal(e, delivery)
     {

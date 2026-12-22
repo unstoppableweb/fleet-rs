@@ -799,7 +799,9 @@ async fn connect_or_spawn_inner(
             Ok(Err(error)) if budget.spent() => return Err(error),
             Ok(Err(error)) if budget.token_rotated && should_retry_connect(&error, &mut budget) => {
             }
-            Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
+            Ok(Err(ClientError::NotRunning(path)))
+                if !spawn.no_start && connector.is_session_home() =>
+            {
                 return Err(ClientError::NotRunningForSessionHome(path));
             }
             Ok(Err(error)) if error.is_not_running() => break,
@@ -820,6 +822,21 @@ async fn connect_or_spawn_inner(
             }
             Ok(Err(error)) => return Err(error),
         }
+    }
+
+    if spawn.no_start {
+        // Discovery or the socket can disappear before the instance lock is released.
+        #[cfg(windows)]
+        let locked = live_lock_is_held(
+            &read_live_lock_holder_until(paths, deadline, &timeout_error).await?,
+        )?;
+        #[cfg(not(windows))]
+        let locked = paths.daemon_is_locked()?;
+        return Err(if locked {
+            ClientError::NotAcceptingConnections
+        } else {
+            ClientError::StartDisabled
+        });
     }
 
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
