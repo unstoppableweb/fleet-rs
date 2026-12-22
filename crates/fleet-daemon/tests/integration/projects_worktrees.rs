@@ -1784,12 +1784,78 @@ async fn list_pages_across_projects() -> TestResult {
 }
 
 #[tokio::test]
+async fn restart_adopts_complete_create_with_relative_registration() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let config = ["config", "worktree.useRelativePaths", "true"];
+    git(&project.mirror_path, &config)?;
+    let ctx = Env::ctx(Some("relative"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let wt = entry.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let link = admin.join("gitdir");
+    if Path::new(std::fs::read_to_string(&link)?.trim()).is_absolute() {
+        let relative = wt.path.strip_prefix(&env.paths.home)?;
+        std::fs::write(link, format!("../../../../{}/.git\n", relative.display()))?;
+    }
+    let edit = wt.path.join("later");
+    std::fs::write(&edit, "keep")?;
+    rewind_create(&env.kernel, "relative", &wt).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("create settled", || async {
+        let state = kernel.worktrees.get(wt.id).await.unwrap().state;
+        !matches!(state, WorktreeState::Creating { .. })
+    })
+    .await?;
+    assert_eq!(std::fs::read_to_string(edit)?, "keep");
+    let recovered = kernel.worktrees.get(wt.id).await?;
+    assert_eq!(recovered.state, WorktreeState::Ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_create_preserves_checkout_on_read_error() -> TestResult {
+    for admin in [false, true] {
+        let env = Env::new().await?;
+        let project = env.add_project(&env.source("repo", 2)?).await?;
+        let ctx = Env::ctx(Some("creating"));
+        let service = &env.kernel.worktrees;
+        let entry = service.create(&ctx, project.id, None, None, None).await?;
+        let wt = entry.worktree;
+        rewind_create(&env.kernel, "creating", &wt).await?;
+        let blocked = if admin {
+            PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?).join("gitdir")
+        } else {
+            wt.path.clone()
+        };
+        let saved = env.root.join("saved");
+        std::fs::rename(&blocked, &saved)?;
+        std::os::unix::fs::symlink(&blocked, &blocked)?;
+        let (kernel, _paths, _tmp) = restart(env).await?;
+        eventually("create failed", || async {
+            let state = kernel.worktrees.get(wt.id).await.unwrap().state;
+            matches!(state, WorktreeState::Failed { .. })
+        })
+        .await?;
+        std::fs::remove_file(&blocked)?;
+        std::fs::rename(saved, blocked)?;
+        assert!(wt.path.join("README").exists());
+        let state = kernel.worktrees.get(wt.id).await?.state;
+        let what = if admin { "admin" } else { ".git" };
+        assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(what)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let keep = env.create_wt(project.id).await?.worktree;
     let finishing = env.create_wt(project.id).await?.worktree;
     let complete = env.create_wt(project.id).await?.worktree;
+    std::fs::write(project.mirror_path.join("worktrees/.DS_Store"), "stray")?;
     eventually("statuses", || async {
         env.kernel.worktrees.status(complete.id).is_some()
     })
