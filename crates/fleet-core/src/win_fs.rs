@@ -137,8 +137,10 @@ unsafe extern "system" {
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
+    fn GetLogicalDrives() -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
     fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
+    fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
     fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
     fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
     fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
@@ -193,6 +195,71 @@ pub fn ensure_local_drive_letter(drive: u8) -> io::Result<()> {
     } else {
         Err(err_k(ErrorKind::PermissionDenied, "non-local drive"))
     }
+}
+
+/// Computes a deterministic fingerprint of available local disk drives and their
+/// mounted volume identities without following reparse points or probing remote
+/// drives.
+///
+/// Returns `None` if Windows cannot enumerate logical drives.
+#[must_use]
+pub fn local_drives_stamp() -> Option<u64> {
+    // SAFETY: `GetLogicalDrives` takes no arguments and returns `0` on error.
+    let logical = unsafe { GetLogicalDrives() };
+    local_drives_stamp_with(
+        logical,
+        |drive| {
+            let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: `root` is a NUL-terminated UTF-16 drive root path.
+            unsafe { GetDriveTypeW(root.as_ptr()) }
+        },
+        |drive| {
+            let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+            let mut vol = [0u16; 64];
+            let cap = u32::try_from(vol.len()).unwrap_or(0);
+            // SAFETY: `root` is NUL-terminated and `vol` holds `cap` writable UTF-16 units.
+            let ok =
+                unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), vol.as_mut_ptr(), cap) };
+            if ok == 0 {
+                return None;
+            }
+            let len = vol.iter().position(|&u| u == 0).unwrap_or(vol.len());
+            Some(vol[..len].to_vec())
+        },
+    )
+}
+
+fn local_drives_stamp_with(
+    logical_mask: u32,
+    mut drive_type_of: impl FnMut(u8) -> u32,
+    mut volume_name_of: impl FnMut(u8) -> Option<Vec<u16>>,
+) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash as _, Hasher as _};
+
+    if logical_mask == 0 {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    for idx in 0..26u8 {
+        if (logical_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let drive = b'A' + idx;
+        let drive_type = drive_type_of(drive);
+        if !is_local_drive_type(drive_type) {
+            continue;
+        }
+        drive.hash(&mut hasher);
+        drive_type.hash(&mut hasher);
+        if let Some(vol) = volume_name_of(drive) {
+            true.hash(&mut hasher);
+            vol.hash(&mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+    }
+    Some(hasher.finish())
 }
 
 /// Queries `FileFsDeviceInformation` on `file` and rejects remote or non-disk volumes.
@@ -725,6 +792,30 @@ pub(crate) fn is_directory_spelling(path: &Path) -> io::Result<bool> {
     let (_, parts) = parse_walk_path(path)?;
     let trailing = path.as_os_str().encode_wide().last().is_some_and(is_sep);
     Ok(parts.is_empty() || trailing)
+}
+
+/// Parses an absolute Windows local-drive path with the same validation and
+/// separator handling used by [`open_dir_walk_no_follow`], returning the
+/// uppercase ASCII drive letter and validated path components.
+///
+/// # Errors
+/// Fails on relative, UNC, device, invalid-component, or non-local drive paths.
+pub fn parse_local_drive_path(path: &Path) -> io::Result<(u8, Vec<OsString>)> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    if root_w.len() != 4
+        || root_w[1] != u16::from(b':')
+        || root_w[2] != u16::from(b'\\')
+        || root_w[3] != 0
+    {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "path must be an absolute local drive path",
+        ));
+    }
+    let drive = u8::try_from(root_w[0])
+        .map_err(|_| err_k(ErrorKind::InvalidInput, "invalid drive letter"))?;
+    ensure_local_drive_letter(drive)?;
+    Ok((drive.to_ascii_uppercase(), parts))
 }
 
 fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
@@ -1718,18 +1809,48 @@ pub fn strip_verbatim(path: &str) -> String {
     }
 }
 
-fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.is_empty() {
-        return true;
-    }
-    let Ok(n) = i32::try_from(a.len()) else {
-        return false;
+fn compare_wide_ordinal_ci(a: &[u16], b: &[u16]) -> i32 {
+    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return 0;
     };
-    // SAFETY: `a` and `b` both hold `n` valid UTF-16 code units; `CSTR_EQUAL` is `2`.
-    unsafe { CompareStringOrdinal(a.as_ptr(), n, b.as_ptr(), n, 1) == 2 }
+    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
+    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
+    unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) }
+}
+
+fn cmp_wide_ci_with(
+    a: &[u16],
+    b: &[u16],
+    max_len: usize,
+    compare: impl FnOnce(&[u16], &[u16]) -> i32,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    if a.len() > max_len || b.len() > max_len {
+        return a.cmp(b);
+    }
+    match compare(a, b) {
+        1 => Ordering::Less,
+        2 => Ordering::Equal,
+        3 => Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+
+fn eq_wide_ci_with(
+    a: &[u16],
+    b: &[u16],
+    max_len: usize,
+    compare: impl FnOnce(&[u16], &[u16]) -> i32,
+) -> bool {
+    a.len() == b.len() && cmp_wide_ci_with(a, b, max_len, compare).is_eq()
+}
+
+fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+    let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+    eq_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
 fn eq_wide_ci_checked(a: &[u16], b: &[u16], chk: Step<'_>) -> io::Result<bool> {
     if a.len() == b.len() && !a.is_empty() && i32::try_from(a.len()).is_ok() {
@@ -2039,21 +2160,8 @@ pub fn path_cmp_ci(a: &Path, b: &Path) -> std::cmp::Ordering {
 }
 
 fn cmp_wide_ci(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if a.is_empty() || b.is_empty() {
-        return a.len().cmp(&b.len());
-    }
-    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
-        return a.cmp(b);
-    };
-    // SAFETY: `a` and `b` hold `la` and `lb` valid UTF-16 code units; `CompareStringOrdinal`
-    // returns `1` (`CSTR_LESS_THAN`), `2` (`CSTR_EQUAL`), or `3` (`CSTR_GREATER_THAN`).
-    match unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) } {
-        1 => Ordering::Less,
-        2 => Ordering::Equal,
-        3 => Ordering::Greater,
-        _ => a.cmp(b),
-    }
+    let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+    cmp_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
 
 #[cfg(test)]
@@ -3199,6 +3307,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn eq_wide_ci_agrees_with_cmp_wide_ci_on_fallback() {
+        use std::cmp::Ordering;
+
+        let empty: &[u16] = &[];
+        let upper = [u16::from(b'A'), u16::from(b'b'), u16::from(b'c')];
+        let lower = [u16::from(b'a'), u16::from(b'b'), u16::from(b'c')];
+        let short = [u16::from(b'A'), u16::from(b'b')];
+        let samples: [&[u16]; 4] = [empty, &short, &upper, &lower];
+
+        // Compare error (`0`) and unexpected codes fall back to exact code-unit order for both.
+        for code in [0i32, 99] {
+            for a in samples {
+                for b in samples {
+                    let ord = cmp_wide_ci_with(a, b, 16, |_, _| code);
+                    let eq = eq_wide_ci_with(a, b, 16, |_, _| code);
+                    assert_eq!(ord, a.cmp(b));
+                    assert_eq!(eq, ord == Ordering::Equal);
+                }
+            }
+        }
+        assert!(eq_wide_ci_with(&upper, &upper, 16, |_, _| 0));
+        assert!(!eq_wide_ci_with(&upper, &lower, 16, |_, _| 0));
+
+        // Length above the ordinal compare limit falls back without invoking the OS comparator.
+        let never = |_: &[u16], _: &[u16]| -> i32 { panic!("comparator must not run above limit") };
+        assert_eq!(cmp_wide_ci_with(&upper, &upper, 2, never), Ordering::Equal);
+        assert!(eq_wide_ci_with(&upper, &upper, 2, never));
+        assert_eq!(cmp_wide_ci_with(&upper, &lower, 2, never), Ordering::Less);
+        assert!(!eq_wide_ci_with(&upper, &lower, 2, never));
+        assert_eq!(cmp_wide_ci_with(&short, &upper, 2, never), Ordering::Less);
+        assert!(!eq_wide_ci_with(&short, &upper, 2, never));
+
+        // Differing lengths short-circuit equality without calling the comparator.
+        assert!(!eq_wide_ci_with(&short, &upper, 16, never));
+    }
+
+    #[test]
     fn ntstatus_access_denied_keeps_native_win32_code() {
         let err = ntstatus_to_io_error(0xC000_0022_u32.cast_signed());
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
@@ -3325,5 +3470,116 @@ pub(crate) mod tests {
             let err = system_executable(invalid).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "case {invalid:?}");
         }
+    }
+
+    #[test]
+    fn parse_local_drive_path_normalizes_separators_and_rejects_non_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let abs = std::path::absolute(tmp.path()).unwrap();
+        let drive = match abs.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                    letter.to_ascii_uppercase()
+                }
+                other => panic!("unexpected prefix {other:?}"),
+            },
+            other => panic!("unexpected root component {other:?}"),
+        };
+        let drv_upper = char::from(drive);
+        let drv_lower = drv_upper.to_ascii_lowercase();
+        let expected = (
+            drive,
+            vec![
+                OsString::from("canopy"),
+                OsString::from("workspaces"),
+                OsString::from("alpha"),
+            ],
+        );
+        for raw in [
+            format!(r"{drv_upper}:\canopy\workspaces\alpha"),
+            format!(r"{drv_lower}:/canopy//workspaces\\alpha/"),
+            format!(r"\\?\{drv_upper}:\canopy\\workspaces\alpha"),
+            format!(r"\\?\{drv_upper}:\\canopy\workspaces\alpha"),
+        ] {
+            assert_eq!(parse_local_drive_path(Path::new(&raw)).unwrap(), expected);
+        }
+        for bad in [
+            r"\\server\share\alpha".to_owned(),
+            r"\\?\UNC\server\share\alpha".to_owned(),
+            format!(r"\\.\{drv_upper}:\canopy"),
+            format!(r"\\?\{drv_upper}:\canopy/workspaces"),
+            format!(r"\\?\{drv_upper}:\canopy\..\workspaces"),
+            r"relative\path".to_owned(),
+        ] {
+            assert!(parse_local_drive_path(Path::new(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_drives_stamp_tracks_local_drive_and_volume_changes() {
+        let live = local_drives_stamp().unwrap();
+        assert_eq!(local_drives_stamp(), Some(live));
+        assert_eq!(local_drives_stamp_with(0, |_| DRIVE_FIXED, |_| None), None);
+
+        let mask_c = 1u32 << (b'C' - b'A');
+        let mask_ce = mask_c | (1u32 << (b'E' - b'A'));
+        let mask_cez = mask_ce | (1u32 << (b'Z' - b'A'));
+
+        let s_c = local_drives_stamp_with(
+            mask_c,
+            |d| if d == b'C' { DRIVE_FIXED } else { 1 },
+            |d| (d == b'C').then(|| vec![u16::from(b'1')]),
+        )
+        .unwrap();
+        let s_ce = local_drives_stamp_with(
+            mask_ce,
+            |d| match d {
+                b'C' => DRIVE_FIXED,
+                b'E' => DRIVE_REMOVABLE,
+                _ => 1,
+            },
+            |d| match d {
+                b'C' => Some(vec![u16::from(b'1')]),
+                b'E' => Some(vec![u16::from(b'2')]),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_ne!(s_c, s_ce);
+
+        // Adding a remote drive does not alter the local drive stamp.
+        let s_cez_remote = local_drives_stamp_with(
+            mask_cez,
+            |d| match d {
+                b'C' => DRIVE_FIXED,
+                b'E' => DRIVE_REMOVABLE,
+                b'Z' => DRIVE_REMOTE,
+                _ => 1,
+            },
+            |d| match d {
+                b'C' => Some(vec![u16::from(b'1')]),
+                b'E' => Some(vec![u16::from(b'2')]),
+                _ => panic!("remote drives are not queried for volume names"),
+            },
+        )
+        .unwrap();
+        assert_eq!(s_ce, s_cez_remote);
+
+        // Swapping the volume identity on an existing local drive letter moves the stamp.
+        let s_ce_swapped = local_drives_stamp_with(
+            mask_ce,
+            |d| match d {
+                b'C' => DRIVE_FIXED,
+                b'E' => DRIVE_REMOVABLE,
+                _ => 1,
+            },
+            |d| match d {
+                b'C' => Some(vec![u16::from(b'1')]),
+                b'E' => Some(vec![u16::from(b'3')]),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_ne!(s_ce, s_ce_swapped);
     }
 }
