@@ -2373,6 +2373,43 @@ fn delegation_delivery_outcomes_wire_contract() {
 }
 
 #[test]
+fn messaging_permission_defaults_to_ask_and_refuses_invalid_modes() {
+    use fleet_core::remote::ChannelSettings;
+    use serde_json::json;
+
+    let old: ChannelSettings = serde_json::from_value(json!({"enabled":true})).unwrap();
+    assert_eq!(json!(old)["permission_mode"], "ask", "Missing Slack mode");
+    for mode in [json!("plan"), json!("unknown"), json!(null)] {
+        let settings = json!({"permission_mode":mode});
+        assert!(serde_json::from_value::<ChannelSettings>(settings).is_err());
+    }
+}
+
+#[test]
+fn messaging_permission_change_accepts_only_slack() {
+    let mut body = serde_json::json!({"method":"set_remote_messaging", "params":{
+        "scope":"permission_mode", "channel":"slack", "permission_mode":"ask"
+    }});
+    for mode in ["ask", "accept_edits", "full_access"] {
+        body["params"]["permission_mode"] = mode.into();
+        let request = serde_json::from_value::<RequestBody>(body.clone());
+        assert!(request.is_ok(), "Slack permission request: {mode}");
+        let request = request.unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), body);
+        round_trip(&request);
+    }
+    for channel in ["telegram", "discord"] {
+        body["params"]["channel"] = channel.into();
+        assert!(serde_json::from_value::<RequestBody>(body.clone()).is_err());
+    }
+    body["params"]["channel"] = "slack".into();
+    for mode in ["plan", "unknown"] {
+        body["params"]["permission_mode"] = mode.into();
+        assert!(serde_json::from_value::<RequestBody>(body.clone()).is_err());
+    }
+}
+
+#[test]
 fn messaging_accepts_distinct_unknown_channels_only_in_settings() {
     use fleet_core::remote::MessagingChannel::{self, Discord, Slack, Telegram};
 

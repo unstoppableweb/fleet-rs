@@ -140,6 +140,57 @@ async fn messaging(paths: &Paths, canopy_origin: Origin, body: RequestBody) -> R
     settings
 }
 
+pub(crate) fn slack_mode(mode: &str) -> RequestBody {
+    let change = json!({"scope":"permission_mode", "channel":"slack", "permission_mode":mode});
+    RequestBody::SetRemoteMessaging(
+        serde_json::from_value(change).expect("Slack permission change"),
+    )
+}
+
+#[tokio::test]
+async fn messaging_permission_is_local_to_one_service_and_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let origin = Origin::production();
+    let other = Origin::parse("http://127.0.0.1:8102").unwrap();
+    let get = RequestBody::GetRemoteMessaging;
+    let original = messaging(&paths, origin.clone(), get.clone()).await;
+    let mut expected = json!(original);
+    expected["channels"]["slack"]["permission_mode"] = json!("full_access");
+    let saved = messaging(&paths, origin.clone(), slack_mode("full_access")).await;
+    assert_eq!(json!(saved), expected);
+    assert_eq!(messaging(&paths, other, get.clone()).await, original);
+    assert_eq!(messaging(&paths, origin, get).await, saved);
+}
+
+#[tokio::test]
+async fn messaging_permission_survives_a_failed_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let origin = Origin::production();
+    let saved = messaging(&paths, origin.clone(), slack_mode("accept_edits")).await;
+    let kernel = messaging_kernel(&paths, origin.clone()).await;
+    rusqlite::Connection::open(&paths.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_mode BEFORE INSERT ON kv WHEN NEW.key LIKE 'remote.messaging/%'
+         BEGIN SELECT RAISE(ABORT, 'settings write failed'); END;",
+        )
+        .unwrap();
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    for mode in ["full_access", "ask"] {
+        assert!(kernel.handle(&ctx, slack_mode(mode)).await.is_err());
+        assert_eq!(kernel.remote_control().get_remote_messaging(), saved);
+    }
+    kernel.shutdown().await;
+    drop(kernel);
+    assert_eq!(
+        messaging(&paths, origin, RequestBody::GetRemoteMessaging).await,
+        saved
+    );
+}
+
 pub(crate) fn slack(
     enabled: Option<bool>,
     worktree: Change<WorktreeId>,

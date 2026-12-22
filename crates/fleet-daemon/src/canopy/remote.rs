@@ -69,6 +69,7 @@ enum SlackIndex {
 
 struct SlackPending {
     message: String,
+    mode: fleet_core::model::PermissionMode,
     source: Option<(u64, String)>,
     active: crate::reach::CommitCheck,
     account: String,
@@ -629,6 +630,7 @@ impl RemoteService {
             let target = inner.messaging.channels.get("slack").ok_or(SLACK_OFF)?;
             let worktree = target.worktree.ok_or(MISSING)?;
             let model = target.model.clone();
+            let mode = target.permission_mode.session_mode();
             let account = inner.auth.as_ref().ok_or(SLACK_OFF)?.account.clone();
             let state = &mut inner.slack;
             if let Some((_, reply)) = state
@@ -657,6 +659,7 @@ impl RemoteService {
                 let (done, result) = watch::channel(None);
                 let pending = Arc::new(SlackPending {
                     message: message.to_owned(),
+                    mode,
                     source,
                     active: Arc::new(active),
                     account,
@@ -709,8 +712,7 @@ impl RemoteService {
     ) -> Result<SessionId, &'static str> {
         use crate::ctx::{Caller, RemoteCaller};
         use fleet_core::event::TurnInput;
-        use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
-        use fleet_core::model::{PermissionMode::Ask, SessionState::Parked};
+        use fleet_core::model::{HarnessKind, HarnessRef, SessionState::Parked, WorktreeState};
         use fleet_protocol::error::ErrorCode::NotFound;
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
         sessions.wait_for_worktrees().await.map_err(|_| REFUSED)?;
@@ -734,6 +736,7 @@ impl RemoteService {
         let (account, cancel) = (pending.account.clone(), pending.cancel.clone());
         let active = pending.active.clone();
         let source = pending.source.clone();
+        let mode = pending.mode;
         let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
             let inner = owner.inner.lock();
             let settings = &inner.messaging;
@@ -741,7 +744,10 @@ impl RemoteService {
                 && !cancel.is_cancelled()
                 && matches!(&inner.auth, Some(auth) if auth.account == account)
                 && settings.active(Slack)
-                && settings.channels.get("slack").and_then(|row| row.worktree) == Some(worktree)
+                && settings.channels.get("slack").is_some_and(|row| {
+                    row.worktree == Some(worktree)
+                        && mode.within(row.permission_mode.session_mode())
+                })
                 && Self::slack_owner(&inner, source.as_ref())
                 && active(action)
         });
@@ -802,7 +808,7 @@ impl RemoteService {
                 harness: HarnessRef::new(HarnessKind::Codex),
                 worktree: Some(worktree),
                 model: model.map(Into::into),
-                permission_mode: Some(Ask),
+                permission_mode: Some(mode),
                 initial_prompt: None,
                 cwd: None,
                 select: None,
@@ -864,7 +870,7 @@ impl RemoteService {
                     || !allowed(&mut || {})
                     || row.hidden
                     || row.worktree_id != Some(worktree)
-                    || !ceiling.within(Ask)
+                    || !ceiling.within(mode)
                 {
                     return Err(ServiceError::unavailable(REFUSED).not_sent());
                 }
@@ -962,6 +968,12 @@ impl RemoteService {
             let new = settings.channels.get("slack");
             let changed = (inner.messaging.master && !settings.master)
                 || (old.is_some_and(|row| row.enabled) && !new.is_some_and(|row| row.enabled))
+                || old.zip(new).is_some_and(|(before, after)| {
+                    !before
+                        .permission_mode
+                        .session_mode()
+                        .within(after.permission_mode.session_mode())
+                })
                 || old.and_then(|row| row.worktree) != new.and_then(|row| row.worktree);
             inner.messaging.clone_from(&settings);
             if changed {

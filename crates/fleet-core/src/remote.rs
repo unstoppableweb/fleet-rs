@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Change, Timestamp};
+use crate::{Change, Timestamp, model::PermissionMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,12 +35,46 @@ pub fn valid_slack_id(id: &str) -> bool {
     (1..=1024).contains(&id.len())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagingMode {
+    #[default]
+    Ask,
+    AcceptEdits,
+    FullAccess,
+}
+
+impl MessagingMode {
+    pub const fn session_mode(self) -> PermissionMode {
+        match self {
+            Self::Ask => PermissionMode::Ask,
+            Self::AcceptEdits => PermissionMode::AcceptEdits,
+            Self::FullAccess => PermissionMode::FullAccess,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AcceptEdits => "accept_edits",
+            Self::FullAccess => "full_access",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionChannel {
+    Slack,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelSettings {
     pub enabled: bool,
     pub worktree: Option<crate::WorktreeId>,
     pub model: Option<String>,
+    pub permission_mode: MessagingMode,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -71,10 +105,14 @@ fn deserialize_channels<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "scope", rename_all = "snake_case")]
+#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MessagingChange {
     Master {
         enabled: bool,
+    },
+    PermissionMode {
+        channel: PermissionChannel,
+        permission_mode: MessagingMode,
     },
     Channel {
         channel: MessagingChannel,
@@ -108,6 +146,15 @@ impl RemoteMessaging {
     pub fn apply(&mut self, change: MessagingChange) {
         match change {
             MessagingChange::Master { enabled } => self.master = enabled,
+            MessagingChange::PermissionMode {
+                channel: PermissionChannel::Slack,
+                permission_mode,
+            } => {
+                self.channels
+                    .entry("slack".into())
+                    .or_default()
+                    .permission_mode = permission_mode;
+            }
             MessagingChange::Channel {
                 channel,
                 enabled,

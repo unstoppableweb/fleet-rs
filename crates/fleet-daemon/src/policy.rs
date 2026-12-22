@@ -150,6 +150,7 @@ pub enum PersonOnly {
     Lifecycle,
     /// Confirms a saved native binding for an ACP session.
     NativeBinding,
+    MessagingPermission,
     DeliveryInspection,
     /// Releases a permanently blocked checkpoint or opens a fresh fork.
     DispatchRepair,
@@ -168,6 +169,7 @@ impl Authority {
             Self::Person(PersonOnly::Code) => "person:code",
             Self::Person(PersonOnly::Lifecycle) => "person:lifecycle",
             Self::Person(PersonOnly::NativeBinding) => "person:native-binding",
+            Self::Person(PersonOnly::MessagingPermission) => "person:messaging_permission",
             Self::Person(PersonOnly::DeliveryInspection) => "person:delivery_inspection",
             Self::Person(PersonOnly::DispatchRepair) => "person:dispatch_repair",
         }
@@ -178,7 +180,11 @@ impl Authority {
 #[must_use]
 pub fn authority(body: &RequestBody) -> Authority {
     use RequestBody as R;
+    use fleet_core::remote::MessagingChange;
     match body {
+        R::SetRemoteMessaging(MessagingChange::PermissionMode { .. }) => {
+            Authority::Person(PersonOnly::MessagingPermission)
+        }
         R::StartMcpSignIn { .. }
         | R::WaitMcpSignIn { .. }
         | R::FinishMcpSignIn { .. }
@@ -193,7 +199,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::CanopySignOut(..)
         | R::SetRemoteControl { .. }
         | R::GetRemoteMessaging
-        | R::SetRemoteMessaging(_)
+        | R::SetRemoteMessaging(MessagingChange::Master { .. } | MessagingChange::Channel { .. })
         | R::OpenRemotePairing
         | R::CloseRemotePairing
         | R::DecideRemotePairing { .. }
@@ -478,7 +484,12 @@ pub fn enforce(
         };
         return Err(ServiceError::new(ErrorCode::Unauthorized, message));
     }
-    if matches!(caller, Caller::Person) || (why != PersonOnly::NativeBinding && caller.is_person())
+    if matches!(caller, Caller::Person)
+        || (matches!(caller, Caller::Internal)
+            && !matches!(
+                why,
+                PersonOnly::NativeBinding | PersonOnly::MessagingPermission
+            ))
     {
         return Ok(Admitted::Caller);
     }
@@ -560,6 +571,7 @@ fn refusal(method: &str, why: PersonOnly, caller: &Caller) -> String {
         }
         PersonOnly::Lifecycle => "stops the daemon, or changes how it resumes sessions on its own",
         PersonOnly::NativeBinding => "confirms a saved ACP native binding",
+        PersonOnly::MessagingPermission => "changes what a Slack message can do on this computer",
         PersonOnly::DeliveryInspection => {
             "reads delivery outcomes outside the caller's delegation tree"
         }

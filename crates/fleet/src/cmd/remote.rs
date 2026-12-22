@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use fleet_client::{Client, ClientError};
 use fleet_core::Change;
 use fleet_core::remote::{
-    MessagingChange, MessagingChannel, RemoteControl, RemoteDevice, RemoteKind, RemoteState,
+    MessagingChange, MessagingChannel, PermissionChannel, RemoteControl, RemoteDevice, RemoteKind,
+    RemoteState,
 };
 use fleet_protocol::{ErrorCode, SubscriptionFilter, Topics};
 
@@ -103,6 +104,20 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
         }),
         MessagingCommand::Channel {
             channel,
+            permission_mode: Some(permission_mode),
+            ..
+        } => {
+            if channel != Slack {
+                bail!("Only Slack accepts --permission-mode.");
+            }
+            Some(MessagingChange::PermissionMode {
+                channel: PermissionChannel::Slack,
+                permission_mode,
+            })
+        }
+        MessagingCommand::Channel {
+            channel,
+            permission_mode: None,
             enabled,
             worktree,
             clear_worktree,
@@ -124,7 +139,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
     }
     let switch = |enabled| if enabled { "on" } else { "off" };
     line(&format!("master: {}", switch(settings.master)))?;
-    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL"]);
+    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL", "PERMISSION_MODE"]);
     for channel in [Slack, Telegram, Discord] {
         let name = channel.as_str();
         let Some(target) = settings.channels.get(name) else {
@@ -137,6 +152,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
                 .worktree
                 .map_or_else(|| "-".into(), |id| id.to_string()),
             printable(target.model.as_deref().unwrap_or("-")),
+            target.permission_mode.as_str().to_owned(),
         ]);
     }
     table.print("No messaging channels.")?;

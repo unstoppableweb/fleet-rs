@@ -28,22 +28,32 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
     assert!(help.contains("Starting limits"));
     let initial = fleet.json(&["remote", "messaging"]);
     assert_eq!(initial["master"], true);
+    assert_eq!(
+        initial["channels"]["slack"]["permission_mode"], "ask",
+        "Initial Slack mode"
+    );
     assert_eq!(initial, fleet.json(&["remote", "messaging", "show"]));
     let tree = fleet_core::WorktreeId::new().to_string();
     let slack = ["remote", "messaging", "channel", "slack"];
+    let help_mode = fleet.ok(&[&slack[..], &["--help"]].concat());
+    let words = help_mode.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("run any command with your account"));
     for options in [
         &[][..],
         &["--worktree", tree.as_str(), "--clear-worktree"],
         &["--clear-model", "--model", "chat"],
+        &["--permission-mode", "plan"],
+        &["--permission-mode", "full_access", "--enabled", "on"],
     ] {
         let invalid = fleet.output(&[&slack[..], options].concat());
         assert_eq!(invalid.status.code(), Some(2));
     }
     fleet.json(&[&slack[..], &["--enabled", "on", "--worktree", &tree]].concat());
+    fleet.json(&[&slack[..], &["--permission-mode", "accept_edits"]].concat());
     let updated = fleet.json(&[&slack[..], &["--model", "chat\nmodel"]].concat());
     assert_eq!(
         updated["channels"]["slack"],
-        json!({"enabled": true, "worktree": tree, "model": "chat\nmodel"})
+        json!({"enabled": true, "worktree": tree, "model": "chat\nmodel", "permission_mode":"accept_edits"})
     );
     let off = fleet.json(&["remote", "messaging", "master", "off"]);
     assert_eq!(off["master"], false);
@@ -59,7 +69,7 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
     }
     assert!(text.lines().any(|line| {
         line.split_whitespace()
-            .eq(["slack", "on", &tree, "chat?model"])
+            .eq(["slack", "on", &tree, "chat?model", "accept_edits"])
     }));
     assert_eq!(
         fleet.json(&["remote", "messaging", "master", "on"]),
@@ -68,12 +78,12 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
     let no_model = fleet.json(&[&slack[..], &["--clear-model"]].concat());
     assert_eq!(
         no_model["channels"]["slack"],
-        json!({"enabled": true, "worktree": tree, "model": null})
+        json!({"enabled": true, "worktree": tree, "model": null, "permission_mode":"accept_edits"})
     );
     let no_tree = fleet.json(&[&slack[..], &["--clear-worktree"]].concat());
     assert_eq!(
         no_tree["channels"]["slack"],
-        json!({"enabled": true, "worktree": null, "model": null})
+        json!({"enabled": true, "worktree": null, "model": null, "permission_mode":"accept_edits"})
     );
     assert_eq!(fleet.json(&["remote", "messaging", "show"]), no_tree);
 }
