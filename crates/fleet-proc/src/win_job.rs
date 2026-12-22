@@ -233,24 +233,25 @@ pub(crate) fn process_creation_time(process: BorrowedHandle<'_>) -> io::Result<S
     Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-/// A started and resumed Windows child whose stdio pipes have not yet been
-/// wrapped for Tokio or registered with the wait thread pool.
+/// A started, suspended Windows child whose stdio pipes await Tokio wrapping
+/// and wait thread-pool registration.
 pub(crate) struct WindowsRawChild {
     pid: u32,
-    process: OwnedHandle,
+    suspended: SuspendedChild,
     job: Arc<JobHandle>,
     stdin: Option<std::process::ChildStdin>,
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
 }
 
-/// Spawns `spec` suspended via [`std::process::Command`], assigns it to any
-/// `outer_job` and an anonymous per-child Job Object, and
-/// resumes its primary thread.
+/// Spawns `spec` suspended via [`std::process::Command`] and assigns it to any
+/// `outer_job` and an anonymous per-child Job Object.
 ///
-/// Using [`std::process::Command`] synchronizes child stdio handle inheritance
-/// under Rust's standard `CREATE_PROCESS_LOCK` so concurrent `std`/`tokio`
-/// process launches in the same process cannot inherit this child's pipe ends.
+/// The child remains suspended until [`register`] finishes pipe wrapping and
+/// exit-wait registration. Using [`std::process::Command`] synchronizes child
+/// stdio handle inheritance under Rust's standard `CREATE_PROCESS_LOCK` so
+/// concurrent `std`/`tokio` process launches in the same process cannot inherit
+/// this child's pipe ends.
 ///
 /// Any failure before resume terminates the suspended process fail-closed.
 pub(crate) fn start(
@@ -321,12 +322,9 @@ pub(crate) fn start(
     let job = Arc::new(JobHandle::create()?);
     job.assign_process(suspended.process_handle()?)?;
 
-    resume_suspended_process(pid)?;
-    let process = suspended.disarm()?;
-
     Ok(WindowsRawChild {
         pid,
-        process,
+        suspended,
         job,
         stdin: parent_stdin,
         stdout: parent_stdout,
@@ -395,12 +393,62 @@ fn resume_suspended_process(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Wraps a started Windows child's stdio pipes for Tokio and registers for exit
-/// notification via `RegisterWaitForSingleObject`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegisterFailStage {
+    PipeWrap,
+    LeaderNew,
+    Resume,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_REGISTER_STAGE: std::cell::Cell<Option<RegisterFailStage>> =
+        const { std::cell::Cell::new(None) };
+    static LAST_REGISTER_FAIL_PID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_register_fail_stage(stage: Option<RegisterFailStage>) {
+    FAIL_REGISTER_STAGE.with(|cell| cell.set(stage));
+    LAST_REGISTER_FAIL_PID.with(|cell| cell.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn last_register_fail_pid() -> Option<u32> {
+    LAST_REGISTER_FAIL_PID.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn take_register_fail_stage(expected: RegisterFailStage, pid: u32) -> io::Result<()> {
+    let hit = FAIL_REGISTER_STAGE.with(|cell| {
+        if cell.get() == Some(expected) {
+            cell.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        LAST_REGISTER_FAIL_PID.with(|cell| cell.set(Some(pid)));
+        // Hold the registration failure point open so a prematurely resumed
+        // child would have ample time to execute before termination.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        return Err(io::Error::other(format!(
+            "injected Windows register error at {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Wraps a suspended Windows child's stdio pipes for Tokio, registers for exit
+/// notification via `RegisterWaitForSingleObject`, and resumes its primary
+/// thread last. Any failure before resume terminates the suspended child.
 pub(crate) fn register(raw: WindowsRawChild) -> io::Result<Spawned> {
     let WindowsRawChild {
         pid,
-        process,
+        suspended,
         job,
         stdin,
         stdout,
@@ -409,6 +457,8 @@ pub(crate) fn register(raw: WindowsRawChild) -> io::Result<Spawned> {
 
     let pipes =
         (|| -> io::Result<(Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>)> {
+            #[cfg(test)]
+            take_register_fail_stage(RegisterFailStage::PipeWrap, pid)?;
             let stdin = stdin.map(ChildStdin::from_std).transpose()?;
             let stdout = stdout.map(ChildStdout::from_std).transpose()?;
             let stderr = stderr.map(ChildStderr::from_std).transpose()?;
@@ -419,18 +469,44 @@ pub(crate) fn register(raw: WindowsRawChild) -> io::Result<Spawned> {
         Ok(pipes) => pipes,
         Err(error) => {
             let _ = job.terminate(1);
+            drop(suspended);
             return Err(error);
         }
     };
 
     let gate = Arc::new(Gate::with_job(pid, Arc::clone(&job)));
-    let leader = match WindowsLeader::new(process, Arc::clone(&gate)) {
-        Ok(leader) => leader,
+    let process = match suspended.disarm() {
+        Ok(process) => process,
         Err(error) => {
             gate.sweep_and_close();
             return Err(error);
         }
     };
+    let leader = {
+        #[cfg(test)]
+        let injected = take_register_fail_stage(RegisterFailStage::LeaderNew, pid);
+        #[cfg(not(test))]
+        let injected: io::Result<()> = Ok(());
+        match injected.and_then(|()| WindowsLeader::new(process, Arc::clone(&gate))) {
+            Ok(leader) => leader,
+            Err(error) => {
+                gate.sweep_and_close();
+                return Err(error);
+            }
+        }
+    };
+
+    let resumed = {
+        #[cfg(test)]
+        let injected = take_register_fail_stage(RegisterFailStage::Resume, pid);
+        #[cfg(not(test))]
+        let injected: io::Result<()> = Ok(());
+        injected.and_then(|()| resume_suspended_process(pid))
+    };
+    if let Err(error) = resumed {
+        drop(leader);
+        return Err(error);
+    }
 
     Ok(Spawned {
         pid,
@@ -846,13 +922,10 @@ fn batch_script_error() -> io::Error {
     )
 }
 
-/// Returns `true` if `path`'s final filename resolves to a `.cmd` or `.bat`
-/// script after accounting for Windows trailing dots/spaces and NTFS ADS
-/// suffixes.
-fn is_batch_path(path: &Path) -> bool {
-    let Some(file_name) = path.file_name() else {
-        return false;
-    };
+/// Extracts `path`'s final filename as UTF-16 code units after stripping any
+/// NTFS ADS suffix (`:...`) and trailing Windows dots or spaces.
+fn normalized_file_name_units(path: &Path) -> Option<Vec<u16>> {
+    let file_name = path.file_name()?;
     let units: Vec<u16> = file_name.encode_wide().collect();
     let base = match units.iter().position(|&u| u == u16::from(b':')) {
         Some(idx) => &units[..idx],
@@ -862,8 +935,26 @@ fn is_batch_path(path: &Path) -> bool {
         .iter()
         .rposition(|&u| u != u16::from(b'.') && u != u16::from(b' '))
         .map_or(0, |idx| idx + 1);
-    let trimmed = &base[..trimmed_end];
-    ends_with_ascii_ignore_case(trimmed, b".cmd") || ends_with_ascii_ignore_case(trimmed, b".bat")
+    Some(base[..trimmed_end].to_vec())
+}
+
+/// Returns `true` if `path`'s final filename resolves to a `.cmd` or `.bat`
+/// script after accounting for Windows trailing dots/spaces and NTFS ADS
+/// suffixes.
+fn is_batch_path(path: &Path) -> bool {
+    let Some(trimmed) = normalized_file_name_units(path) else {
+        return false;
+    };
+    ends_with_ascii_ignore_case(&trimmed, b".cmd") || ends_with_ascii_ignore_case(&trimmed, b".bat")
+}
+
+/// Returns `true` if `path`'s final filename carries an explicit `.exe` or
+/// `.com` extension after stripping NTFS ADS and trailing dots/spaces.
+fn has_explicit_native_extension(path: &Path) -> bool {
+    let Some(trimmed) = normalized_file_name_units(path) else {
+        return false;
+    };
+    ends_with_ascii_ignore_case(&trimmed, b".exe") || ends_with_ascii_ignore_case(&trimmed, b".com")
 }
 
 fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
@@ -976,6 +1067,9 @@ fn finalize_resolved_program(found: &Path) -> io::Result<PathBuf> {
 }
 
 fn find_native_executable_at(candidate: &Path, allow_extensionless: bool) -> Option<PathBuf> {
+    if has_explicit_native_extension(candidate) {
+        return (!is_batch_path(candidate) && candidate.is_file()).then(|| candidate.to_path_buf());
+    }
     if candidate.extension().is_some() {
         if !is_batch_path(candidate) && candidate.is_file() {
             return Some(candidate.to_path_buf());
@@ -1001,6 +1095,9 @@ fn find_native_executable_at(candidate: &Path, allow_extensionless: bool) -> Opt
 fn has_batch_executable_at(candidate: &Path) -> bool {
     if is_batch_path(candidate) && candidate.is_file() {
         return true;
+    }
+    if has_explicit_native_extension(candidate) {
+        return false;
     }
     [".cmd", ".bat"]
         .into_iter()
@@ -1170,5 +1267,46 @@ mod tests {
         assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
         assert_eq!(get_or_spawn_cleanup(&slot, || Ok(42)), Some(42));
         assert_eq!(get_or_spawn_cleanup(&slot, fail), Some(42));
+    }
+
+    #[test]
+    fn resolve_program_does_not_append_suffixes_to_explicit_native_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ri_exe = dir.path().join("ri.exe");
+        let ri_com = dir.path().join("tool.COM");
+        std::fs::write(dir.path().join("ri.exe.exe"), b"sibling-exe").unwrap();
+        std::fs::write(dir.path().join("ri.exe.com"), b"sibling-com").unwrap();
+        std::fs::write(dir.path().join("ri.exe.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::write(dir.path().join("tool.COM.exe"), b"sibling-com-exe").unwrap();
+        std::fs::write(dir.path().join("tool.COM.bat"), b"@echo off\r\n").unwrap();
+
+        for missing in [
+            ri_exe.as_os_str().to_os_string(),
+            OsString::from(format!("{}.", ri_exe.display())),
+            OsString::from(format!("{} . ", ri_exe.display())),
+            OsString::from(format!("{}:stream", ri_exe.display())),
+            ri_com.as_os_str().to_os_string(),
+            OsString::from(format!("{}.", ri_com.display())),
+        ] {
+            let err = resolve_program(&missing, None, None)
+                .expect_err("explicit native path must not append suffixes");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound, "for {missing:?}");
+        }
+
+        // Version-dotted stems and extensionless paths still probe native suffixes.
+        let versioned = dir.path().join("tool3.12");
+        let versioned_exe = dir.path().join("tool3.12.exe");
+        std::fs::write(&versioned_exe, b"versioned-exe").unwrap();
+        assert_eq!(
+            resolve_program(versioned.as_os_str(), None, None).unwrap(),
+            std::path::absolute(&versioned_exe).unwrap()
+        );
+        let bare = dir.path().join("runner");
+        let bare_exe = dir.path().join("runner.exe");
+        std::fs::write(&bare_exe, b"bare-exe").unwrap();
+        assert_eq!(
+            resolve_program(bare.as_os_str(), None, None).unwrap(),
+            std::path::absolute(&bare_exe).unwrap()
+        );
     }
 }
