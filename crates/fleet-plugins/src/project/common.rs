@@ -62,7 +62,10 @@ pub(super) fn write_command_skill(
     Ok(())
 }
 
-pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, ProjectionError> {
+pub(super) fn native_command_skills(
+    files: &FileMap,
+    reserved_skill_names: &BTreeSet<String>,
+) -> Result<FileMap, ProjectionError> {
     let index = SkillIndex::new(files);
     let mut plugin = parse_manifest_layout(files, Layout::Codex, &index)?;
     let mut out = files.clone();
@@ -76,11 +79,12 @@ pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, Projecti
         .iter()
         .find(|path| !path.is_empty() && index.count(path) == 0);
     let root = container.map_or("skills", String::as_str);
-    let mut used = plugin
+    let mut used: BTreeSet<String> = plugin
         .skills
         .iter()
         .map(|skill| skill.name.clone())
         .collect();
+    used.extend(reserved_skill_names.iter().cloned());
     let mut dirs = occupied_dirs(files, root);
     let mut listed = (container.is_none() && manifest.get("skills").is_some()).then(|| {
         paths
@@ -89,17 +93,23 @@ pub(super) fn native_command_skills(files: &FileMap) -> Result<FileMap, Projecti
             .collect::<Vec<_>>()
     });
     order_commands(&mut plugin.commands);
+    let mut emitted = false;
     for command in &plugin.commands {
         let generated = generated_skill_name(&command.name, &mut used);
+        #[cfg(windows)]
+        if fleet_core::slug::is_windows_reserved_name(&generated) {
+            continue;
+        }
         let dir = format!("{root}/{}", generated_skill_name(&generated, &mut dirs));
         let (meta, raw) = frontmatter::parse(files.text(&command.path).unwrap_or_default());
         let body = rewrite_relative_links(raw, &command.path, &format!("{dir}/SKILL.md"));
         write_command_skill(&mut out, &dir, &generated, command, &meta, &body)?;
+        emitted = true;
         if let Some(listed) = &mut listed {
             listed.push(Value::String(format!("./{dir}")));
         }
     }
-    if container.is_some() {
+    if container.is_some() || !emitted {
         return Ok(out);
     }
     manifest["skills"] = listed.map_or_else(|| Value::String("./skills/".into()), Value::Array);
@@ -217,4 +227,38 @@ pub(crate) fn policy_yaml(
         )]),
     ));
     Some(yaml::emit(&Yaml::Map(entries), style))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_all_reserved_native_codex_commands_omit_manifest_skills_entry() {
+        let mut files = FileMap::new();
+        files
+            .insert_text(
+                ".codex-plugin/plugin.json",
+                r#"{"name":"demo","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        files
+            .insert_text(
+                "commands/aux.md",
+                "---\ndescription: reserved command\n---\nBody.\n",
+            )
+            .unwrap();
+
+        let projected = native_command_skills(&files, &BTreeSet::new()).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&projected[".codex-plugin/plugin.json"]).unwrap();
+        assert!(
+            manifest.get("skills").is_none(),
+            "manifest must not add a dangling skills path when all commands are skipped: {manifest}"
+        );
+        assert!(
+            below(&projected, "skills").next().is_none(),
+            "no skill files should be emitted for skipped reserved commands"
+        );
+    }
 }

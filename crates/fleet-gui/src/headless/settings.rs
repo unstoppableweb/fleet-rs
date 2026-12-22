@@ -875,7 +875,7 @@ pub fn render_settings_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         !app.settings_open(),
         "selecting a worktree left the Settings page showing",
     )?;
-    app.press("cmd-,")?;
+    app.press(crate::primary_key!(","))?;
     expect(app.settings_open(), "cmd-, did not open the Settings page")?;
     expect(
         app.settings_section() == SettingsSection::General,

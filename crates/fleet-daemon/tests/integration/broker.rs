@@ -5978,6 +5978,8 @@ async fn if_busy_reject_fails_fast_with_capacity_exceeded_and_creates_nothing() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tree_lifetime_cap_is_enforced() {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
     let rig = rig(Limits {
         max_tree_delegations: 3,
         ..limits()
@@ -6005,10 +6007,11 @@ async fn the_tree_lifetime_cap_is_enforced() {
             .unwrap()
             .contains("3 delegations")
     );
-    assert_eq!(rig.delegations(root.id).await.len(), 3);
+    let delegates = rig.delegations(root.id).await;
+    assert_eq!(delegates.len(), 3);
 
     // The cap counts the whole tree, whoever delegates.
-    let first = rig.delegations(root.id).await[0].child;
+    let first = delegates[0].child;
     let (out, _) = rig
         .host_call(first, "fleet_delegate", json!({"prompt": "deeper"}))
         .await;
@@ -6021,6 +6024,21 @@ async fn the_tree_lifetime_cap_is_enforced() {
     assert!(!failed, "{out}");
 
     // It survives a restart of the counter (reloaded from the store).
+    for delegate in delegates {
+        rig.reported(root.id, delegate.child).await;
+    }
+    wait_for("the root's last notice turn to end", || async {
+        let owner = rig
+            .kernel
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, root.id))
+            .await
+            .unwrap()
+            .unwrap();
+        (owner.phase == OwnerPhase::Idle).then_some(())
+    })
+    .await;
     rig.kernel.shutdown().await;
     let kernel = fleet_daemon::test_support::open(
         Paths::new(&rig.home),

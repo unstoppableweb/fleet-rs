@@ -28,7 +28,7 @@ mod cleanup;
 mod directory;
 
 pub(crate) use directory::Directory;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
 use std::io::Write as _;
@@ -94,6 +94,8 @@ type ClaimHook = fn(&Path, bool);
 struct AccessProbes {
     session_dir: std::sync::atomic::AtomicUsize,
     caller_path: std::sync::atomic::AtomicUsize,
+    cancel_undo_done:
+        parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
 }
 
 /// The attachments store: one folder per session under the data root.
@@ -124,10 +126,18 @@ pub struct Resolved {
 }
 
 /// What [`Attachments::undo`] reverses.
+///
+/// On Windows, callers must drop bound file handles (`TurnInput` /
+/// `PreparedAttachment`) before calling [`Attachments::undo`], because
+/// verified file moves open the source exclusively.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Undo(Vec<Step>);
 
+/// Tracks initial-turn attachment copies until dispatch settles.
+///
+/// On Windows, callers must drop bound file handles before `finish` or
+/// `Drop` runs [`Attachments::undo`].
 pub(crate) struct InitialCopies {
     undo: Option<Undo>,
     dispatched: std::sync::atomic::AtomicBool,
@@ -187,6 +197,72 @@ enum Step {
         was: OsString,
         expected: directory::EntryToken,
     },
+}
+
+struct UndoOnDrop {
+    undo: Option<Undo>,
+    #[cfg(test)]
+    probes: Option<Arc<AccessProbes>>,
+}
+
+impl UndoOnDrop {
+    fn run(mut self) -> ServiceResult<()> {
+        let res = match self.undo.take() {
+            Some(undo) if !undo.0.is_empty() => undo.apply(),
+            _ => Ok(()),
+        };
+        #[cfg(test)]
+        self.notify_done();
+        res
+    }
+
+    #[cfg(test)]
+    fn notify_done(&mut self) {
+        if let Some(probes) = self.probes.take()
+            && let Some(tx) = probes.cancel_undo_done.lock().take()
+        {
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
+impl Drop for UndoOnDrop {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take()
+            && !undo.0.is_empty()
+        {
+            let _ = undo.apply();
+        }
+        #[cfg(test)]
+        self.notify_done();
+    }
+}
+
+struct PendingResolve {
+    inner: Option<(TurnInput, Vec<ContentBlock>, Undo)>,
+    #[cfg(test)]
+    probes: Arc<AccessProbes>,
+}
+
+impl Drop for PendingResolve {
+    fn drop(&mut self) {
+        if let Some((input, _blocks, undo)) = self.inner.take() {
+            // Release bound file handles before rollback (required on Windows).
+            drop(input);
+            let guard = UndoOnDrop {
+                undo: Some(undo),
+                #[cfg(test)]
+                probes: Some(Arc::clone(&self.probes)),
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = guard.run();
+                });
+            } else {
+                let _ = guard.run();
+            }
+        }
+    }
 }
 
 impl Resolved {
@@ -473,10 +549,14 @@ impl Attachments {
         }
         let requests = std::mem::take(&mut input.attachments);
         let this = self.clone();
-        let (mut input, blocks, undo) = tokio::task::spawn_blocking(move || {
+        let mut pending = tokio::task::spawn_blocking(move || {
             let mut undo = Undo::default();
             if requests.is_empty() {
-                return Ok((input, Vec::new(), undo));
+                return Ok(PendingResolve {
+                    inner: Some((input, Vec::new(), undo)),
+                    #[cfg(test)]
+                    probes: Arc::clone(&this.access_probes),
+                });
             }
             match this.copy_in_with(
                 session,
@@ -487,7 +567,11 @@ impl Attachments {
                 receiver.as_ref(),
                 &mut bind,
             ) {
-                Ok(blocks) => Ok((input, blocks, undo)),
+                Ok(blocks) => Ok(PendingResolve {
+                    inner: Some((input, blocks, undo)),
+                    #[cfg(test)]
+                    probes: Arc::clone(&this.access_probes),
+                }),
                 Err(e) => {
                     drop(input);
                     undo.apply()?;
@@ -503,6 +587,9 @@ impl Attachments {
                 ServiceError::internal(format!("attachment task: {error}"))
             }
         })??;
+        let Some((mut input, blocks, undo)) = pending.inner.take() else {
+            return Err(ServiceError::internal("attachment result unavailable"));
+        };
         input.content.extend(blocks);
         Ok(Resolved { input, undo })
     }
@@ -516,7 +603,12 @@ impl Attachments {
         if undo.0.is_empty() {
             return Ok(());
         }
-        tokio::task::spawn_blocking(move || undo.apply())
+        let guard = UndoOnDrop {
+            undo: Some(undo),
+            #[cfg(test)]
+            probes: None,
+        };
+        tokio::task::spawn_blocking(move || guard.run())
             .await
             .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
@@ -572,7 +664,9 @@ impl Attachments {
             let read_failure = |error: std::io::Error| {
                 if let Some(reason) = filesystem_refusal(&error) {
                     reason
-                } else if error.kind() == io::ErrorKind::ResourceBusy {
+                } else if error.kind() == io::ErrorKind::ResourceBusy
+                    || (cfg!(windows) && error.raw_os_error() == Some(32))
+                {
                     ServiceError::conflict(error.to_string())
                 } else if error.kind() == io::ErrorKind::PermissionDenied {
                     ServiceError::invalid(
@@ -667,8 +761,7 @@ impl Attachments {
                 #[cfg(not(unix))]
                 let expected = directory::EntryToken::from_file(&source).map_err(read_failure)?;
                 #[cfg(windows)]
-                let expected_id = directory::file_ino(&source)
-                    .ok_or_else(|| read_failure(io::Error::other("missing attachment file id")))?;
+                let expected_id = directory::file_ino(&source).map_err(read_failure)?;
                 #[cfg(windows)]
                 drop(source);
                 #[cfg(not(any(unix, windows)))]
@@ -691,7 +784,7 @@ impl Attachments {
                 #[cfg(windows)]
                 let source = {
                     let reopened = dir.entry(&to).map_err(read_failure)?;
-                    if directory::file_ino(&reopened) != Some(expected_id) {
+                    if directory::file_ino(&reopened).map_err(read_failure)? != expected_id {
                         return Err(read_failure(io::Error::new(
                             io::ErrorKind::ResourceBusy,
                             "attachment entry changed",
@@ -959,7 +1052,7 @@ impl Attachments {
                     }
                     let reservation = creates.try_lock(key)?;
                     let folder = root.folder(id).ok()?;
-                    (directory::file_ino(&folder.dir.fd) == Some(ino))
+                    (directory::file_ino(&folder.dir.fd).ok() == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
                 .collect()
@@ -1213,6 +1306,10 @@ fn with_free_name<T>(
     let name = disk_name(name);
     for n in 1..=MAX_SUFFIX {
         let leaf = candidate(&name, n);
+        #[cfg(windows)]
+        if fleet_core::win_fs::is_reserved_device_name(&leaf) {
+            continue;
+        }
         match reserve(&leaf) {
             Ok(value) => return Ok((leaf.into(), value)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1243,10 +1340,21 @@ fn bind_prepared_copy(
 /// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
 /// a file that grew past it meanwhile is refused.
 fn copy_file(
-    mut source: File,
+    source: File,
     dir: &Directory,
     name: &str,
 ) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
+    copy_file_with_reopen(source, dir, name, directory::Directory::entry)
+}
+
+fn copy_file_with_reopen(
+    mut source: File,
+    dir: &Directory,
+    name: &str,
+    reopen: impl FnOnce(&Directory, &OsStr) -> io::Result<File>,
+) -> io::Result<(OsString, Arc<File>, directory::EntryToken, Directory)> {
+    #[cfg(not(windows))]
+    let _ = reopen;
     let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
@@ -1273,20 +1381,36 @@ fn copy_file(
                 }
                 #[cfg(not(unix))]
                 Ok((leaf, expected)) => {
+                    let workspace = entry.into_workspace();
                     #[cfg(windows)]
-                    let dest = {
-                        let reopened = dir.entry(&leaf)?;
-                        if !expected.matches(&reopened)? {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ResourceBusy,
-                                "attachment entry changed",
-                            ));
+                    let dest = match reopen(dir, &leaf) {
+                        Ok(reopened) => {
+                            if !expected.matches(&reopened)? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ResourceBusy,
+                                    "attachment entry changed",
+                                ));
+                            }
+                            Arc::new(reopened)
                         }
-                        Arc::new(reopened)
+                        Err(err) => {
+                            return match dir.claim_in(
+                                &leaf,
+                                &expected,
+                                workspace,
+                                directory::Claim::discard,
+                            ) {
+                                Ok(()) => Err(err),
+                                Err(_) => Err(io::Error::new(
+                                    io::ErrorKind::ResourceBusy,
+                                    "attachment rollback could not finish",
+                                )),
+                            };
+                        }
                     };
                     #[cfg(not(windows))]
                     let dest = Arc::new(dest);
-                    return Ok((leaf, dest, expected, entry.into_workspace()));
+                    return Ok((leaf, dest, expected, workspace));
                 }
                 Err(error) => error,
             }
@@ -1655,8 +1779,8 @@ mod tests {
             .stage_local(rb_sess, "rb-up.txt".into(), b"rb-up".to_vec())
             .await
             .unwrap();
-        let id_of = |p: &Path| directory::file_ino(&File::open(p).unwrap());
-        let orig_id = id_of(&rb_up.path).unwrap();
+        let id_of = |p: &Path| directory::file_ino(&File::open(p).unwrap()).unwrap();
+        let orig_id = id_of(&rb_up.path);
         let ops = store.session_dir(rb_sess).join(".operations");
         assert!(!ops.exists());
         let missing = ext.path().join("missing.txt");
@@ -1694,7 +1818,7 @@ mod tests {
         assert!(ops.is_dir() && fs::read_dir(&ops).unwrap().count() == 0);
         assert!(!store.session_dir(rb_sess).join("rb-up.txt").exists());
         assert_eq!(fs::read(&rb_up.path).unwrap(), b"rb-up");
-        assert_eq!(id_of(&rb_up.path), Some(orig_id));
+        assert_eq!(id_of(&rb_up.path), orig_id);
     }
 
     #[cfg(windows)]
@@ -1790,8 +1914,8 @@ mod tests {
         assert!(!store.session_dir(session).join(&to).exists());
         assert_eq!(fs::read(&first.path).unwrap(), b"first");
         assert_eq!(
-            directory::file_ino(&File::open(&first.path).unwrap()),
-            Some(first_id)
+            directory::file_ino(&File::open(&first.path).unwrap()).unwrap(),
+            first_id
         );
         assert_eq!(fs::read(&second.path).unwrap(), b"second");
     }
@@ -1885,5 +2009,259 @@ mod tests {
         );
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_resolve_rolls_back_promoted_upload() {
+        let exec_tid = std::thread::current().id();
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let up = store
+            .stage_local(session, "cancel.txt".into(), b"payload".to_vec())
+            .await
+            .unwrap();
+        let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx);
+
+        let mut entered = Some(entered_tx);
+        let input = TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&up.path)]);
+        let store_task = store.clone();
+        let handle = tokio::spawn(async move {
+            let _ = store_task
+                .resolve_local_with(session, input, false, None, move |_, _, _, file, _| {
+                    let size = file.metadata()?.len();
+                    let mut head = Vec::new();
+                    (&*file).take(SNIFF_BYTES as u64).read_to_end(&mut head)?;
+                    drop(file);
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.recv();
+                    Ok((size, head))
+                })
+                .await;
+        });
+
+        entered_rx.await.unwrap();
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("cancel.txt").exists());
+        handle.abort();
+        let _ = handle.await;
+        let _ = release_tx.send(());
+        let rollback_tid = done_rx.await.unwrap();
+        assert_ne!(
+            rollback_tid, exec_tid,
+            "in-flight cancel rollback ran on executor thread"
+        );
+
+        assert!(!store.session_dir(session).join("cancel.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"payload");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+
+        // Unread completed PendingResolve dropped on the Tokio executor thread also offloads rollback.
+        let up2 = store
+            .stage_local(session, "unread.txt".into(), b"unread-data".to_vec())
+            .await
+            .unwrap();
+        let orig_id2 = directory::file_ino(&File::open(&up2.path).unwrap()).unwrap();
+        let resolved = store
+            .resolve_local(
+                session,
+                TurnInput::text("u").with_attachments(vec![AttachmentRequest::new(&up2.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!up2.path.exists());
+        assert!(store.session_dir(session).join("unread.txt").exists());
+        let (done_tx2, done_rx2) = tokio::sync::oneshot::channel();
+        *store.access_probes.cancel_undo_done.lock() = Some(done_tx2);
+        let (input2, undo2) = resolved.into_parts();
+        let pending = PendingResolve {
+            inner: Some((input2, Vec::new(), undo2)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+        let unread_tid = done_rx2.await.unwrap();
+        assert_ne!(
+            unread_tid, exec_tid,
+            "unread completed PendingResolve rollback ran on executor thread"
+        );
+        assert!(!store.session_dir(session).join("unread.txt").exists());
+        assert_eq!(fs::read(&up2.path).unwrap(), b"unread-data");
+        assert_eq!(
+            directory::file_ino(&File::open(&up2.path).unwrap()).unwrap(),
+            orig_id2
+        );
+    }
+
+    #[test]
+    fn cancel_resolve_rolls_back_when_runtime_is_shut_down() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let (base, ext, session) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            SessionId::new(),
+        );
+        let store = Attachments::new(&Paths::new(base.path()));
+        let ext_path = ext.path().join("shut-ext.txt");
+        fs::write(&ext_path, b"ext-body").unwrap();
+
+        let (up, orig_id, input, undo) = rt.block_on(async {
+            let up = store
+                .stage_local(session, "shut-up.txt".into(), b"staged-body".to_vec())
+                .await
+                .unwrap();
+            let orig_id = directory::file_ino(&File::open(&up.path).unwrap()).unwrap();
+            let resolved = store
+                .resolve_local(
+                    session,
+                    TurnInput::text("s").with_attachments(vec![
+                        AttachmentRequest::new(&up.path),
+                        AttachmentRequest::new(&ext_path),
+                    ]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (input, undo) = resolved.into_parts();
+            (up, orig_id, input, undo)
+        });
+        assert!(!up.path.exists());
+        assert!(store.session_dir(session).join("shut-up.txt").exists());
+        assert!(store.session_dir(session).join("shut-ext.txt").exists());
+
+        rt.shutdown_timeout(std::time::Duration::ZERO);
+        let _entered = handle.enter();
+        let pending = PendingResolve {
+            inner: Some((input, Vec::new(), undo)),
+            probes: Arc::clone(&store.access_probes),
+        };
+        drop(pending);
+
+        assert!(!store.session_dir(session).join("shut-up.txt").exists());
+        assert!(!store.session_dir(session).join("shut-ext.txt").exists());
+        assert_eq!(fs::read(&up.path).unwrap(), b"staged-body");
+        assert_eq!(
+            directory::file_ino(&File::open(&up.path).unwrap()).unwrap(),
+            orig_id
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_file_reopen_failure_discards_promoted_copy() {
+        let (base, ext) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = Directory::session(base.path(), SessionId::new()).unwrap();
+        let src_path = ext.path().join("ext.txt");
+        fs::write(&src_path, b"payload").unwrap();
+
+        let err = copy_file_with_reopen(File::open(&src_path).unwrap(), &dir, "ext.txt", |_, _| {
+            Err(io::Error::other("injected reopen error"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(!dir.path.join("ext.txt").exists());
+        assert_eq!(
+            dir.existing(".operations".as_ref())
+                .unwrap()
+                .count()
+                .unwrap(),
+            0
+        );
+
+        let swap_err = copy_file_with_reopen(
+            File::open(&src_path).unwrap(),
+            &dir,
+            "swap.txt",
+            |d, leaf| {
+                let target = d.path.join(leaf);
+                fs::remove_file(&target)?;
+                let mut rep = d.create("swap.txt")?;
+                rep.write_all(b"replacement")?;
+                rep.sync_all()?;
+                drop(rep);
+                d.entry(leaf)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(swap_err.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read(dir.path.join("swap.txt")).unwrap(), b"replacement");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserved_device_names_use_prefix_and_advance_on_collision() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = Directory::session(base.path(), SessionId::new()).unwrap();
+        for (input, first, second) in [
+            ("con.txt", "file-con.txt", "file-con-2.txt"),
+            ("nul", "file-nul", "file-nul-2"),
+            ("aux.md", "file-aux.md", "file-aux-2.md"),
+            ("com1.txt", "file-com1.txt", "file-com1-2.txt"),
+        ] {
+            let (leaf, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(leaf, OsStr::new(first));
+            let (next, _) = with_free_name(input, |name| dir.create(name)).unwrap();
+            assert_eq!(next, OsStr::new(second));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_resolve_local_maps_sharing_violation_to_conflict() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
+        let store = Attachments::new(&Paths::new(base.path()));
+        let staged = store
+            .stage_local(session, "note.txt".into(), b"hello".to_vec())
+            .await
+            .unwrap();
+        let _promoted = store
+            .resolve_local(
+                session,
+                TurnInput::text("a").with_attachments(vec![AttachmentRequest::new(&staged.path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let stored_path = store.session_dir(session).join("note.txt");
+        let _reattached = store
+            .resolve_local(
+                session,
+                TurnInput::text("b").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let _del = fs::OpenOptions::new()
+            .access_mode(fleet_core::win_fs::DELETE)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .open(&stored_path)
+            .unwrap();
+        let err = store
+            .resolve_local(
+                session,
+                TurnInput::text("c").with_attachments(vec![AttachmentRequest::new(&stored_path)]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict, "{err:?}");
     }
 }
