@@ -1146,6 +1146,70 @@ async fn fork_copy_skips_prepared_label_ids_and_ignores_payloads_past_the_bounda
 }
 
 #[tokio::test]
+async fn fork_copy_preserves_oversized_messages_and_omits_labels() {
+    use fleet_core::event::{ContentBlock, ItemBody, Role};
+    use fleet_store::codec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let mut source = session();
+    source.labels = serde_json::from_value(serde_json::json!({"phase": "build"})).unwrap();
+    let from = source.id;
+    let to = SessionId::new();
+    let turn = TurnId::new();
+    let message = Item {
+        turn: Some(turn),
+        body: ItemBody::Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "x".repeat(64 << 20),
+            }],
+        },
+        ..message_item("")
+    };
+    let message_id = message.id;
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::create_session(source),
+            WriteCmd::UpsertTurn(TurnRecord {
+                session: from,
+                turn,
+                started_at: Timestamp(1),
+                ended_at: Some(Timestamp(2)),
+                outcome: Some(TurnOutcome::Completed),
+                token_usage: None,
+                native_end: None,
+            }),
+            WriteCmd::UpsertItem {
+                session: from,
+                item: message,
+            },
+        ]))
+        .await
+        .unwrap();
+
+    let raw_message = |session: SessionId| {
+        store.read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT data FROM items WHERE session_id = ?1 AND item_id = ?2",
+                [session.as_bytes(), message_id.as_bytes()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?)
+        })
+    };
+    let original = raw_message(from).await.unwrap();
+    assert_eq!(original[0], codec::TAG_ZSTD);
+    assert!(codec::decoded_len(&original).unwrap() > (64 << 20));
+
+    let copy = store
+        .prepare_transcript_copy(from, to, Some(turn), None)
+        .await
+        .unwrap();
+    assert_eq!(store.write(copy).await.unwrap().rows, 2, "turn and message");
+    assert_eq!(raw_message(to).await.unwrap(), original);
+}
+
+#[tokio::test]
 async fn copy_transcript_gives_the_target_the_source_history_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);

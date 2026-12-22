@@ -1974,6 +1974,12 @@ fn transcript_copy_label_ids(
             continue;
         };
         check_transcript_copy_abort(fence)?;
+        // Label items are small. Keep oversized compressed items opaque.
+        if data.first() == Some(&crate::codec::TAG_ZSTD)
+            && crate::codec::decoded_len(data)? > crate::codec::MAX_DECODED
+        {
+            continue;
+        }
         if matches!(
             crate::codec::decode_item(data)?.body,
             fleet_core::event::ItemBody::SessionLabels { .. }
