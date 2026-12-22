@@ -228,9 +228,9 @@ async fn shared_reapers_for_one_directory_are_one_reaper() -> Result<()> {
     let b = Reaper::shared(&trash, 7);
     let entry = trash.join("x");
     std::fs::create_dir_all(entry.join("d"))?;
-    assert!(a.enqueue(entry.clone()));
+    assert!(a.enqueue(entry.clone()).await);
     assert!(
-        !b.enqueue(entry.clone()),
+        !b.enqueue(entry.clone()).await,
         "b sees a's queue: no double reap"
     );
     b.wait_idle().await;

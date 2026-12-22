@@ -48,6 +48,37 @@ pub const NAV_SEARCH_CONTEXT: &str = "NavSearch";
 /// Key context of the sidebar's Filter button while it has the keyboard.
 pub const NAV_FILTER_CONTEXT: &str = "NavFilter";
 
+/// Builds a static keystroke with the platform's primary shortcut modifier
+/// (`"cmd-..."` on macOS, `"ctrl-..."` elsewhere).
+#[macro_export]
+macro_rules! primary_key {
+    ($suffix:literal) => {{
+        #[cfg(target_os = "macos")]
+        {
+            concat!("cmd-", $suffix)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            concat!("ctrl-", $suffix)
+        }
+    }};
+}
+
+/// Formats a keystroke using the platform's primary shortcut modifier
+/// (`cmd-<suffix>` on macOS, `ctrl-<suffix>` elsewhere).
+#[must_use]
+pub fn primary_keystroke(suffix: &str) -> String {
+    primary_keystroke_for(suffix, cfg!(target_os = "macos"))
+}
+
+fn primary_keystroke_for(suffix: &str, macos: bool) -> String {
+    if macos {
+        format!("cmd-{suffix}")
+    } else {
+        format!("ctrl-{suffix}")
+    }
+}
+
 /// Registers every key binding.
 pub fn bind_keys(cx: &mut App) {
     crate::ui::text_input::bind_keys(cx);
@@ -58,6 +89,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::views::bind_attachment_keys(cx);
     crate::views::bind_question_keys(cx);
     crate::views::bind_transcript_keys(cx);
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-r", Refresh, None),
@@ -70,6 +102,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-l", FocusComposer, None),
         KeyBinding::new("cmd-shift-p", ShowPlugins, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-e", ExpandAll, None),
+        KeyBinding::new("cmd-shift-c", CollapseAll, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-r", Refresh, None),
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
+        KeyBinding::new("ctrl-1", FocusSidebar, None),
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-shift-o", AddProject, None),
+        KeyBinding::new("ctrl-shift-i", ImportFromCanopy, None),
+        KeyBinding::new("ctrl-l", FocusComposer, None),
+        KeyBinding::new("ctrl-shift-p", ShowPlugins, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-e", ExpandAll, None),
+        KeyBinding::new("ctrl-shift-c", CollapseAll, None),
+    ]);
+    cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextSettingsSection, None),
         KeyBinding::new("ctrl-shift-tab", PrevSettingsSection, None),
         KeyBinding::new(
@@ -77,8 +129,6 @@ pub fn bind_keys(cx: &mut App) {
             crate::ui::text_input::Cancel,
             Some(OVERLAY_CONTEXT),
         ),
-        KeyBinding::new("cmd-shift-e", ExpandAll, None),
-        KeyBinding::new("cmd-shift-c", CollapseAll, None),
         KeyBinding::new("down", SelectNext, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("alt-up", MoveRowUp, Some(SIDEBAR_CONTEXT)),

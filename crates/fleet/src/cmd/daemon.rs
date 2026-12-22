@@ -230,6 +230,7 @@ async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(not(windows))]
 async fn status_connect(
     ctx: &Ctx,
     running: Result<Option<Client>>,
@@ -237,11 +238,6 @@ async fn status_connect(
     match running {
         Ok(Some(c)) => Ok((Some(c), None)),
         Ok(None) => Ok((None, ctx.starting_pid_async().await)),
-        #[cfg(windows)]
-        Err(e) if Ctx::is_outdated_discovery_error(&e) => ctx
-            .starting_pid_async()
-            .await
-            .map_or(Err(e), |pid| Ok((None, Some(pid)))),
         Err(e) => Err(e),
     }
 }
@@ -249,10 +245,29 @@ async fn status_connect(
 /// `fleet status` starts the daemon if needed; `fleet daemon status` only
 /// reports.
 pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
+    status_with_budget(ctx, spawn, Duration::from_secs(3)).await
+}
+
+async fn status_with_budget(ctx: &Ctx, spawn: bool, budget: Duration) -> Result<ExitCode> {
     let (client, starting) = if spawn {
         (Some(ctx.client().await?), None)
     } else {
-        status_connect(ctx, ctx.running_client().await).await?
+        #[cfg(windows)]
+        {
+            match ctx
+                .probe_status_with(&Ctx::connect_options(), budget)
+                .await?
+            {
+                crate::ctx::StatusOutcome::Connected(c) => (Some(c), None),
+                crate::ctx::StatusOutcome::Starting(pid) => (None, Some(pid)),
+                crate::ctx::StatusOutcome::NotRunning => (None, None),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = budget;
+            status_connect(ctx, ctx.running_client().await).await?
+        }
     };
     let Some(client) = client else {
         if let Some(pid) = starting {
@@ -889,16 +904,16 @@ mod tests {
                 .unwrap()
                 .is_outdated_discovery()
         );
-        let r = ctx.running_client_with(&opts, dt).await;
-        assert!(matches!(status_connect(&ctx, r).await.unwrap(), (None, Some(p)) if p == cur));
+        assert!(matches!(
+            ctx.probe_status_with(&opts, dt).await.unwrap(),
+            crate::ctx::StatusOutcome::Starting(p) if p == cur
+        ));
         let m = ctx.paths.run_dir.join("starting.json");
         let bad = format!(r#"{{"pid":{other},"state":"starting"}}"#);
         wr(&m, bad.as_bytes());
-        let r = ctx.running_client_with(&opts, dt).await;
-        assert!(status_connect(&ctx, r).await.is_err());
+        assert!(ctx.probe_status_with(&opts, dt).await.is_err());
         std::fs::remove_file(&m).unwrap();
-        let r = ctx.running_client_with(&opts, dt).await;
-        assert!(status_connect(&ctx, r).await.is_err());
+        assert!(ctx.probe_status_with(&opts, dt).await.is_err());
         drop(lock);
 
         // Missing discovery with a live whole-file lock surfaces UnsupportedFormat in status.
@@ -906,13 +921,169 @@ mod tests {
         let lp = ctx.paths.run_dir.join("fleetd.lock");
         let whole = fleet_core::win_ipc_acl::open_private_file(&lp, true).unwrap();
         whole.try_lock().unwrap();
-        let r = ctx.running_client_with(&opts, dt).await;
-        let err = status_connect(&ctx, r).await.unwrap_err();
+        let err = ctx.probe_status_with(&opts, dt).await.unwrap_err();
         assert!(matches!(
             err.downcast_ref::<ClientError>(),
             Some(ClientError::ServerIdentity(msg)) if msg.contains("unsupported lock format")
         ));
         drop((whole, child));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_daemon_status_exit_code_matrix() {
+        use fleet_client::{ClientError, Paths, SpawnOptions};
+        use fleet_core::win_ipc_acl as acl;
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let dp = fleet_daemon::config::Paths::new(home.path());
+        acl::ensure_private_dir(&dp.home).unwrap();
+        acl::ensure_private_dir(&dp.run_dir).unwrap();
+        let ctx = Ctx {
+            paths: Paths::new(home.path()),
+            json: true,
+            spawn: SpawnOptions::default(),
+        };
+        let wr = |p: &std::path::Path, b: &[u8]| {
+            let _ = std::fs::remove_file(p);
+            let mut f = acl::create_private_file_new(p).unwrap();
+            f.write_all(b).unwrap();
+        };
+        let dt = Duration::from_millis(120);
+        let cur = std::process::id();
+        let other = u32::from(cur == 1) + 1;
+        let marker_path = ctx.paths.run_dir.join("starting.json");
+        let lock_path = ctx.paths.run_dir.join("fleetd.lock");
+
+        // 1. Missing discovery with no holder and no marker -> exit 3.
+        assert_eq!(
+            status_with_budget(&ctx, false, dt).await.unwrap(),
+            ExitCode::from(NOT_RUNNING)
+        );
+
+        // 2. Missing discovery with a Starting holder (4097 only) and no marker -> exit 3.
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&dp.run_dir).unwrap();
+        let start_lock = acl::open_exclusive_lock_file_in_dir(
+            &dir_h,
+            std::ffi::OsStr::new("fleetd.lock"),
+            std::time::Instant::now() + acl::SHARING_RETRY_BUDGET,
+        )
+        .unwrap();
+        assert!(acl::try_lock_range(&start_lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
+        assert_eq!(
+            status_with_budget(&ctx, false, dt).await.unwrap(),
+            ExitCode::from(NOT_RUNNING)
+        );
+        drop((start_lock, dir_h));
+
+        // 3. Leftover well-formed daemon.json with no live lock holder and no marker -> exit 1.
+        let disc = serde_json::json!({
+            "pid": other,
+            "started_at": 0,
+            "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": r"\\.\pipe\fleetd-000000000000beef"
+        });
+        wr(&ctx.paths.discovery, disc.to_string().as_bytes());
+        let err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        assert_eq!(crate::report(&err, false, false).0, 1);
+        std::fs::remove_file(&ctx.paths.discovery).unwrap();
+
+        // 4. Missing discovery with a live Bound holder and verified starting.json -> exit 0.
+        let lock = fleet_daemon::server::InstanceLock::acquire(&dp)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_with_budget(&ctx, false, dt).await.unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        // 5. Missing discovery with a marker sharing conflict past deadline -> exit 1 (not 3).
+        let held_marker = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&marker_path)
+            .unwrap();
+        let share_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        drop(held_marker);
+        assert_eq!(crate::report(&share_err, false, false).0, 1);
+        assert!(
+            matches!(
+                share_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{share_err:?}"
+        );
+
+        // 6. Malformed daemon.json with a matching marker -> exit 1 with Protocol error.
+        wr(&ctx.paths.discovery, b"{bad");
+        let proto_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        assert_eq!(crate::report(&proto_err, false, false).0, 1);
+        assert!(
+            matches!(
+                proto_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Protocol(_))
+            ),
+            "{proto_err:?}"
+        );
+
+        // 7. Outdated daemon.json with a live holder and no marker -> exit 1.
+        wr(&ctx.paths.discovery, disc.to_string().as_bytes());
+        std::fs::remove_file(&marker_path).unwrap();
+        let outdated_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        assert_eq!(crate::report(&outdated_err, false, false).0, 1);
+        assert!(Ctx::is_outdated_discovery_error(&outdated_err));
+
+        // 8. Missing discovery with a non-private marker -> exit 1 (not 3).
+        std::fs::remove_file(&ctx.paths.discovery).unwrap();
+        std::fs::write(
+            &marker_path,
+            format!(r#"{{"pid":{cur},"state":"starting"}}"#),
+        )
+        .unwrap();
+        let perm_err = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        assert_eq!(crate::report(&perm_err, false, false).0, 1);
+        assert!(
+            matches!(
+                perm_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "{perm_err:?}"
+        );
+        std::fs::remove_file(&marker_path).unwrap();
+        drop(lock);
+
+        // 9. Malformed daemon.json with a live whole-file unsupported lock -> exit 1 Protocol.
+        let whole = acl::open_private_file(&lock_path, true).unwrap();
+        whole.try_lock().unwrap();
+        wr(&ctx.paths.discovery, b"{bad");
+        let whole_proto = status_with_budget(&ctx, false, dt).await.unwrap_err();
+        assert_eq!(crate::report(&whole_proto, false, false).0, 1);
+        assert!(
+            matches!(
+                whole_proto.downcast_ref::<ClientError>(),
+                Some(ClientError::Protocol(_))
+            ),
+            "{whole_proto:?}"
+        );
+        drop(whole);
+        std::fs::remove_file(&ctx.paths.discovery).unwrap();
+
+        // 10. Zero-budget timeout -> exit 1.
+        let zero_err = status_with_budget(&ctx, false, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::report(&zero_err, false, false).0, 1);
+        assert!(
+            matches!(
+                zero_err.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{zero_err:?}"
+        );
     }
 
     #[cfg(windows)]

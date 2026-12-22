@@ -3611,3 +3611,177 @@ async fn a_lookup_that_never_answers_lets_the_send_go_on_without_a_warning() {
     rig.turn(session.id).await;
     assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_collisions_refuse_active_save_and_restart_or_block_retired_swap() {
+    let rig = rig().await;
+    let src_dir = tempfile::tempdir().unwrap();
+    let make_plugin = |dir_name: &str, plugin_name: &str, skill_name: &str| {
+        let dir = src_dir.path().join(dir_name);
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(dir.join(format!("skills/{skill_name}"))).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            format!(r#"{{"name":"{plugin_name}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("skills/{skill_name}/SKILL.md")),
+            format!("---\nname: {skill_name}\ndescription: {skill_name}\n---\n"),
+        )
+        .unwrap();
+        dir
+    };
+    let first_name = ".demo";
+    let colliding = "demo-c014505d";
+    for (dir_name, plugin_name, skill_name) in [
+        ("loaded", "loaded", "loaded-skill"),
+        ("second", colliding, "demo-second"),
+    ] {
+        rig.kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path {
+                path: make_plugin(dir_name, plugin_name, skill_name),
+                root: None,
+            })
+            .await
+            .unwrap();
+    }
+    // Seed a stored catalog entry whose leading dot is stripped and hashed by
+    // `link_name` on every platform, colliding with `colliding`.
+    let (mut first_entry, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: make_plugin("first-seed", "demo-seed", "demo-first"),
+            root: None,
+        })
+        .await
+        .unwrap();
+    let first_dir = make_plugin("first", first_name, "demo-first");
+    let first_files =
+        fleet_plugins::read_dir(&first_dir, &fleet_plugins::ReadDirOptions::default()).unwrap();
+    let first_root = rig
+        .kernel
+        .deps
+        .plugins
+        .store()
+        .ingest_map_pinned(&first_files, &format!("catalog:{first_name}"))
+        .unwrap();
+    first_entry.name = first_name.into();
+    first_entry.root = first_root.id().to_hex();
+    first_entry.source = PluginSource::Path {
+        path: first_dir,
+        root: None,
+    };
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::DeletePlugin("demo-seed".into()))
+        .await
+        .unwrap();
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertPlugin(first_entry))
+        .await
+        .unwrap();
+
+    // Active-vs-active link collision is refused before creating a session.
+    let create_err = rig
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            rig.req("fake", Some(vec![first_name, colliding]), &[]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(create_err.code, ErrorCode::InvalidRequest);
+    assert!(
+        create_err.message.contains("conflicting plugin link names"),
+        "{}",
+        create_err.message
+    );
+    assert_eq!(rig.log.opens().len(), 0);
+
+    // Disabling a loaded plugin while enabling colliding plugins is refused
+    // before save, keeping the stored selection unchanged instead of skipping
+    // plugin switches on later turns.
+    let session = rig.create(Some(vec!["loaded"]), &[]).await;
+    assert_eq!(rig.log.opens().len(), 1);
+    assert_eq!(names(&rig.log.opens()[0].view), ["loaded:loaded-skill"]);
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.turns().len(), 1);
+    assert_eq!(names(&rig.log.turns()[0].view), ["loaded:loaded-skill"]);
+
+    let patch_err = rig
+        .kernel
+        .sessions
+        .change_plugins(
+            session.id,
+            SelectionChange::Patch(PluginPatch {
+                disable: vec!["loaded".into()],
+                enable: vec![first_name.into(), colliding.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(patch_err.code, ErrorCode::InvalidRequest);
+    assert!(
+        patch_err.message.contains("conflicting plugin link names"),
+        "{}",
+        patch_err.message
+    );
+    let info = rig.info(session.id).await;
+    assert_eq!(info.selection, sel(&["loaded"], &[]));
+    assert_eq!(info.generation, 0);
+    assert!(!info.pending);
+
+    // Valid switch from "loaded" to `first_name` succeeds cleanly.
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable: vec!["loaded".into()],
+            enable: vec![first_name.into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.turns().len(), 2);
+    assert_eq!(names(&rig.log.turns()[1].view), [".demo:demo-first"]);
+
+    // Swap from `first_name` to the colliding link name so the retired stub collides.
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable: vec![first_name.into()],
+            enable: vec![colliding.into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+
+    // While the session cannot park/reopen, dispatch is blocked with Conflict.
+    rig.log.0.lock().park_blocked = true;
+    let blocked = rig.send(session.id).await.unwrap_err();
+    assert_eq!(blocked.code, ErrorCode::Conflict);
+    assert_eq!(rig.log.turns().len(), 2, "turn must not dispatch");
+
+    // Once parkable, the turn triggers a reopen with a fresh link farm running only the replacement.
+    rig.log.0.lock().park_blocked = false;
+    rig.turn(session.id).await;
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 2);
+    assert!(opens[1].resumed);
+    assert_eq!(names(&opens[1].view), ["demo-c014505d:demo-second"]);
+    assert_eq!(rig.log.turns().len(), 3);
+    assert_eq!(
+        names(&rig.log.turns()[2].view),
+        ["demo-c014505d:demo-second"]
+    );
+}
