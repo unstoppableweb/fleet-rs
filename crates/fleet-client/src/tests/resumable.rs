@@ -2423,70 +2423,69 @@ async fn windows_wait_routes_post_welcome_child_exit_and_rechecks_rival_after_lo
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() {
+    use crate::WindowsStartupState as S;
+    use fleet_core::win_ipc_acl::LockHolder;
+
     let dm = FakeDaemon::start_private();
     let cur = std::process::id();
-    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
-
-    // Live Bound holder with matching run/daemon.json and run/pipe-name is Ready, not Starting.
-    assert_eq!(
-        dm.paths.windows_startup_state_until(dl).await.unwrap(),
-        crate::WindowsStartupState::Ready { pid: cur }
-    );
-
-    // Outdated discovery with a different pipe path (rotation) classifies as Starting.
-    let other_pipe = PathBuf::from(r"\\.\pipe\fleetd-000000000000cafe");
-    write_discovery_atomic(&dm.paths.discovery, cur, other_pipe.clone());
-    assert_eq!(
-        dm.paths.windows_startup_state_until(dl).await.unwrap(),
-        crate::WindowsStartupState::Starting { pid: Some(cur) }
-    );
-
-    // Outdated discovery with an earlier PID classifies as Starting with the verified live PID.
     let old = u32::from(cur == 1) + 1;
+    let dl = || tokio::time::Instant::now() + Duration::from_secs(2);
+    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
+
+    // Live Bound holder with matching run/daemon.json + run/pipe-name is Ready.
+    assert_eq!(
+        dm.paths.windows_startup_state_until(dl()).await.unwrap(),
+        S::Ready { pid: cur }
+    );
+    // Outdated pipe path, outdated PID, and missing discovery all classify as Starting.
+    write_discovery_atomic(
+        &dm.paths.discovery,
+        cur,
+        PathBuf::from(r"\\.\pipe\fleetd-000000000000cafe"),
+    );
+    assert_eq!(
+        dm.paths.windows_startup_state_until(dl()).await.unwrap(),
+        S::Starting { pid: Some(cur) }
+    );
     write_discovery_atomic(&dm.paths.discovery, old, dm.pipe.0.clone());
     assert_eq!(
-        dm.paths.windows_startup_state_until(dl).await.unwrap(),
-        crate::WindowsStartupState::Starting { pid: Some(cur) }
+        dm.paths.windows_startup_state_until(dl()).await.unwrap(),
+        S::Starting { pid: Some(cur) }
     );
-
-    // Missing run/daemon.json with a live Bound holder classifies as Starting.
     std::fs::remove_file(&dm.paths.discovery).unwrap();
     assert_eq!(
-        dm.paths.windows_startup_state_until(dl).await.unwrap(),
-        crate::WindowsStartupState::Starting { pid: Some(cur) }
+        dm.paths.windows_startup_state_until(dl()).await.unwrap(),
+        S::Starting { pid: Some(cur) }
     );
 
-    // Recheck after metadata reads: daemon releasing the lock during metadata reads
-    // classifies as NotRunning instead of returning Starting with the previous PID.
-    let dm_exit = FakeDaemon::start_private();
-    std::fs::remove_file(&dm_exit.paths.discovery).unwrap();
-    let dl_exit = tokio::time::Instant::now() + Duration::from_secs(2);
-    let state_after_exit = dm_exit
-        .paths
-        .windows_startup_state_until_after_metadata(dl_exit, || {
-            dm_exit.drop_lock();
-        })
-        .await
-        .unwrap();
-    assert_eq!(state_after_exit, crate::WindowsStartupState::NotRunning);
+    // Lock release during metadata reads classifies as NotRunning (both missing & matching).
+    for remove_disc in [true, false] {
+        let dm_exit = FakeDaemon::start_private();
+        if remove_disc {
+            std::fs::remove_file(&dm_exit.paths.discovery).unwrap();
+        }
+        let st = dm_exit
+            .paths
+            .windows_startup_state_until_after_metadata(dl(), || dm_exit.drop_lock())
+            .await
+            .unwrap();
+        assert_eq!(st, S::NotRunning);
+    }
 
-    // Recheck after metadata reads: pipe rotation completing during metadata reads
-    // classifies the fresh holder as Ready instead of returning Starting.
+    // Pipe rotation completing during metadata reads classifies the fresh holder as Ready.
     let dm_rot = FakeDaemon::start_private();
     write_discovery_atomic(&dm_rot.paths.discovery, old, dm_rot.pipe.0.clone());
     let rotated_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020001"));
     let rotated = std::sync::atomic::AtomicBool::new(false);
-    let ct = fleet_core::win_ipc_acl::current_process_creation_time().unwrap();
-    let fresh_holder = fleet_core::win_ipc_acl::LockHolder::new(
+    let fresh_holder = LockHolder::new(
         cur,
         ct,
         rotated_pipe.to_string_lossy().into_owned(),
         dm_rot.instance_id.as_bytes(),
     );
-    let dl_rot = tokio::time::Instant::now() + Duration::from_secs(2);
-    let state_after_rot = dm_rot
+    let st_rot = dm_rot
         .paths
-        .windows_startup_state_until_after_metadata(dl_rot, || {
+        .windows_startup_state_until_after_metadata(dl(), || {
             if !rotated.swap(true, Ordering::AcqRel) {
                 dm_rot.overwrite_lock_holder(&fresh_holder);
                 write_test_file(
@@ -2498,75 +2497,48 @@ async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() 
         })
         .await
         .unwrap();
-    assert_eq!(
-        state_after_rot,
-        crate::WindowsStartupState::Ready { pid: cur }
-    );
+    assert_eq!(st_rot, S::Ready { pid: cur });
 
-    // Recheck after metadata reads: unverified holder liveness drops the PID.
+    // Unverified holder liveness drops the PID; matching-metadata holder rotation reclassifies as Starting.
     let dm_dead = FakeDaemon::start_private();
     std::fs::remove_file(&dm_dead.paths.discovery).unwrap();
-    let dead_holder = fleet_core::win_ipc_acl::LockHolder::new(
+    let dead_holder = LockHolder::new(
         cur,
         ct.wrapping_add(1),
         dm_dead.pipe.0.to_string_lossy().into_owned(),
         dm_dead.instance_id.as_bytes(),
     );
     let dead_swapped = std::sync::atomic::AtomicBool::new(false);
-    let dl_dead = tokio::time::Instant::now() + Duration::from_secs(2);
-    let state_after_dead = dm_dead
+    let st_dead = dm_dead
         .paths
-        .windows_startup_state_until_after_metadata(dl_dead, || {
+        .windows_startup_state_until_after_metadata(dl(), || {
             if !dead_swapped.swap(true, Ordering::AcqRel) {
                 dm_dead.overwrite_lock_holder(&dead_holder);
             }
         })
         .await
         .unwrap();
-    assert_eq!(
-        state_after_dead,
-        crate::WindowsStartupState::Starting { pid: None }
-    );
+    assert_eq!(st_dead, S::Starting { pid: None });
 
-    // Recheck after matching metadata reads: lock release classifies as NotRunning.
-    let dm_ready_exit = FakeDaemon::start_private();
-    let dl_ready_exit = tokio::time::Instant::now() + Duration::from_secs(2);
-    let state_ready_after_exit = dm_ready_exit
-        .paths
-        .windows_startup_state_until_after_metadata(dl_ready_exit, || {
-            dm_ready_exit.drop_lock();
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        state_ready_after_exit,
-        crate::WindowsStartupState::NotRunning
-    );
-
-    // Recheck after matching metadata reads: holder rotation reclassifies fresh state.
     let dm_ready_rot = FakeDaemon::start_private();
-    let rotated_ready_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020002"));
-    let rotated_ready_holder = fleet_core::win_ipc_acl::LockHolder::new(
+    let rot_ready_pipe = PathBuf::from(format!(r"\\.\pipe\fleetd-{cur:08x}70020002"));
+    let rot_ready_holder = LockHolder::new(
         cur,
         ct,
-        rotated_ready_pipe.to_string_lossy().into_owned(),
+        rot_ready_pipe.to_string_lossy().into_owned(),
         dm_ready_rot.instance_id.as_bytes(),
     );
     let ready_rot_swapped = std::sync::atomic::AtomicBool::new(false);
-    let dl_ready_rot = tokio::time::Instant::now() + Duration::from_secs(2);
-    let state_ready_after_rot = dm_ready_rot
+    let st_ready_rot = dm_ready_rot
         .paths
-        .windows_startup_state_until_after_metadata(dl_ready_rot, || {
+        .windows_startup_state_until_after_metadata(dl(), || {
             if !ready_rot_swapped.swap(true, Ordering::AcqRel) {
-                dm_ready_rot.overwrite_lock_holder(&rotated_ready_holder);
+                dm_ready_rot.overwrite_lock_holder(&rot_ready_holder);
             }
         })
         .await
         .unwrap();
-    assert_eq!(
-        state_ready_after_rot,
-        crate::WindowsStartupState::Starting { pid: Some(cur) }
-    );
+    assert_eq!(st_ready_rot, S::Starting { pid: Some(cur) });
 }
 
 #[cfg(windows)]
@@ -2645,6 +2617,39 @@ async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
             .unwrap();
         assert_eq!(pid_after, None);
     }
+
+    // Unreadable or sharing-blocked starting.json returns Err even when lock is unlocked/starting.
+    for lock_state in [
+        crate::paths::LiveLockHolder::Unlocked,
+        crate::paths::LiveLockHolder::Starting,
+    ] {
+        for (raw, dur) in [
+            (None, Duration::from_secs(5)),
+            (Some(32), Duration::from_millis(80)),
+        ] {
+            let ls = lock_state.clone();
+            let err = dm_live
+                .paths
+                .starting_pid_until_with(
+                    tokio::time::Instant::now() + dur,
+                    move |_, _| {
+                        Err(raw.map_or_else(
+                            || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "blocked"),
+                            std::io::Error::from_raw_os_error,
+                        ))
+                    },
+                    move |_, _| Ok(ls.clone()),
+                    |_| true,
+                )
+                .await
+                .expect_err("marker read error must surface when lock is unlocked or publishing");
+            if raw.is_some() {
+                assert!(matches!(err, ClientError::Timeout { .. }), "{err:?}");
+            } else {
+                assert!(matches!(err, ClientError::Io { .. }), "{err:?}");
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2711,17 +2716,20 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
         )
         .await
         .unwrap_err();
+    let assert_timeout = |e: &ClientError| {
+        assert!(
+            matches!(
+                e,
+                ClientError::Timeout {
+                    method: "connect",
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+    };
     let elapsed = started.elapsed();
-    assert!(
-        matches!(
-            err,
-            ClientError::Timeout {
-                method: "connect",
-                ..
-            }
-        ),
-        "expected Timeout when outer deadline expires, got {err:?}"
-    );
+    assert_timeout(&err);
     assert!(
         elapsed >= Duration::from_millis(150),
         "returned terminal Timeout before outer deadline expired: {elapsed:?}"
@@ -2749,16 +2757,7 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
         .await
         .unwrap_err();
     let elapsed = started.elapsed();
-    assert!(
-        matches!(
-            &err,
-            ClientError::Timeout {
-                method: "connect",
-                ..
-            }
-        ),
-        "expected Timeout after capped sharing-violation confirmation retries, got {err:?}"
-    );
+    assert_timeout(&err);
     assert!(
         elapsed < Duration::from_millis(450),
         "sharing-violation confirmation retries exceeded outer deadline: {elapsed:?}"
@@ -2827,73 +2826,29 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     );
     assert!(conf_share_calls.load(Ordering::Acquire) >= 3);
 
-    // Case 5: Confirmed UnsupportedFormat followed by OS error 32 sharing-violation
-    // retries reaching the clipped outer deadline returns Timeout.
-    let clipped_conf_calls = Arc::new(AtomicUsize::new(0));
-    let clipped_conf_c = Arc::clone(&clipped_conf_calls);
-    let started = tokio::time::Instant::now();
-    let err = paths
-        .read_live_lock_holder_until_with_budget(
-            started + Duration::from_millis(200),
-            Duration::from_secs(2),
-            Duration::from_millis(5),
-            move |_p, _active| {
-                if clipped_conf_c.fetch_add(1, Ordering::AcqRel) < 2 {
-                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
-                }
-                Err(std::io::Error::from_raw_os_error(32))
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ClientError::Timeout {
-                method: "connect",
-                ..
-            }
-        ),
-        "expected Timeout when confirmed sharing retries reach clipped outer deadline, got {err:?}"
-    );
-    assert!(
-        clipped_conf_calls.load(Ordering::Acquire) >= 3,
-        "expected initial poll, confirmation poll, and sharing retry poll"
-    );
-
-    // Case 6: Unconfirmed OS error 32 sharing-violation retries reaching the clipped
-    // outer deadline return Timeout rather than UnsupportedFormat.
-    let clipped_unconf_calls = Arc::new(AtomicUsize::new(0));
-    let clipped_unconf_c = Arc::clone(&clipped_unconf_calls);
-    let started = tokio::time::Instant::now();
-    let err = paths
-        .read_live_lock_holder_until_with_budget(
-            started + Duration::from_millis(200),
-            Duration::from_secs(2),
-            Duration::from_millis(5),
-            move |_p, _active| {
-                if clipped_unconf_c.fetch_add(1, Ordering::AcqRel) == 0 {
-                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
-                }
-                Err(std::io::Error::from_raw_os_error(32))
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            ClientError::Timeout {
-                method: "connect",
-                ..
-            }
-        ),
-        "expected Timeout for unconfirmed clipped sharing retries, got {err:?}"
-    );
-    assert!(
-        clipped_unconf_calls.load(Ordering::Acquire) >= 2,
-        "expected initial poll and unconfirmed sharing retry poll"
-    );
+    // Cases 5-6: Confirmed (threshold=2) and unconfirmed (threshold=1) OS error 32
+    // sharing-violation retries reaching the clipped outer deadline both return Timeout.
+    for (threshold, min_calls) in [(2usize, 3usize), (1, 2)] {
+        let clipped_calls = Arc::new(AtomicUsize::new(0));
+        let clipped_c = Arc::clone(&clipped_calls);
+        let started = tokio::time::Instant::now();
+        let err = paths
+            .read_live_lock_holder_until_with_budget(
+                started + Duration::from_millis(200),
+                Duration::from_secs(2),
+                Duration::from_millis(5),
+                move |_p, _active| {
+                    if clipped_c.fetch_add(1, Ordering::AcqRel) < threshold {
+                        return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                    }
+                    Err(std::io::Error::from_raw_os_error(32))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_timeout(&err);
+        assert!(clipped_calls.load(Ordering::Acquire) >= min_calls);
+    }
 }
 
 #[cfg(windows)]
@@ -3695,17 +3650,24 @@ async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit() {
-    // Case 1: Mock pipe server completes handshake and stalls without replying to Shutdown;
-    // shutdown_and_wait times out at the shared deadline rather than hanging.
+    let assert_to = |e: &ClientError, m: &str| {
+        assert!(
+            matches!(e, ClientError::Timeout { method, .. } if *method == m),
+            "{e:?}"
+        );
+    };
+
+    // Case 1: Mock pipe server completes handshake and stalls without replying to Shutdown.
     let dm_stall = FakeDaemon::start_private();
     let conn_stall = dm_stall.connector();
     let (client_stall, mut fake_stall) = tokio::join!(conn_stall.connect(), dm_stall.accept());
-    let client_stall = client_stall.unwrap();
     let (got_req_tx, got_req_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_stall = tokio::spawn(async move {
-        let req = fake_stall.request().await;
-        assert!(matches!(req.body, RequestBody::Shutdown));
+        assert!(matches!(
+            fake_stall.request().await.body,
+            RequestBody::Shutdown
+        ));
         let _ = got_req_tx.send(());
         let _ = release_rx.await;
         drop(fake_stall);
@@ -3713,130 +3675,110 @@ async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit
     let started = tokio::time::Instant::now();
     let res = tokio::time::timeout(
         Duration::from_secs(2),
-        client_stall.shutdown_and_wait(Duration::from_millis(150)),
+        client_stall
+            .unwrap()
+            .shutdown_and_wait(Duration::from_millis(150)),
     )
     .await
     .expect("shutdown_and_wait must not hang on stalled Shutdown reply");
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
     let _ = srv_stall.await;
-    assert!(
-        got_req_rx.await.is_ok(),
-        "stalled server must receive Shutdown request"
-    );
-    let err = res.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ClientError::Timeout {
-                method: "shutdown",
-                ..
-            }
-        ),
-        "expected shutdown Timeout on stalled reply, got {err:?}"
-    );
+    assert!(got_req_rx.await.is_ok());
+    assert_to(&res.unwrap_err(), "shutdown");
     assert!(
         elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(450),
-        "stalled Shutdown reply exceeded shared deadline: {elapsed:?}"
+        "{elapsed:?}"
     );
 
-    // Case 2: Reply arrives near the deadline and the server closes the pipe; close and
-    // process exit share only the remaining budget (never doubling timeout).
-    let dm_close = FakeDaemon::start_private();
-    let conn_close = dm_close.connector();
-    let (client_close, mut fake_close) = tokio::join!(conn_close.connect(), dm_close.accept());
-    let client_close = client_close.unwrap();
-    let srv_close = tokio::spawn(async move {
-        let req = fake_close.request().await;
-        assert!(matches!(req.body, RequestBody::Shutdown));
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        fake_close.respond(req.id, ResponseBody::Ok).await;
-        drop(fake_close);
-    });
-    let started = tokio::time::Instant::now();
-    let err_close = client_close
-        .shutdown_and_wait(Duration::from_millis(350))
-        .await
-        .unwrap_err();
-    let elapsed_close = started.elapsed();
-    srv_close.await.unwrap();
-    assert!(
-        matches!(
-            err_close,
-            ClientError::Timeout {
-                method: "daemon exit",
-                ..
+    // Cases 2-3: Reply arrives near deadline (pipe closed or held open); close and exit share
+    // only the remaining budget (never doubling timeout).
+    for hold_open in [false, true] {
+        let dm = FakeDaemon::start_private();
+        let conn = dm.connector();
+        let (client, mut fake) = tokio::join!(conn.connect(), dm.accept());
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let req = fake.request().await;
+            assert!(matches!(req.body, RequestBody::Shutdown));
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            fake.respond(req.id, ResponseBody::Ok).await;
+            if hold_open {
+                let _ = hold_rx.await;
             }
-        ),
-        "expected daemon exit Timeout after delayed reply, got {err_close:?}"
-    );
-    assert!(
-        elapsed_close >= Duration::from_millis(320) && elapsed_close < Duration::from_millis(480),
-        "delayed reply plus exit wait must share one 350 ms deadline: {elapsed_close:?}"
-    );
-
-    // Case 3: Reply arrives near the deadline while the server keeps the pipe open;
-    // connection close and exit wait share the same single deadline.
-    let dm_open = FakeDaemon::start_private();
-    let conn_open = dm_open.connector();
-    let (client_open, mut fake_open) = tokio::join!(conn_open.connect(), dm_open.accept());
-    let client_open = client_open.unwrap();
-    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
-    let srv_open = tokio::spawn(async move {
-        let req = fake_open.request().await;
-        assert!(matches!(req.body, RequestBody::Shutdown));
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        fake_open.respond(req.id, ResponseBody::Ok).await;
-        let _ = hold_rx.await;
-        drop(fake_open);
-    });
-    let started = tokio::time::Instant::now();
-    let err_open = client_open
-        .shutdown_and_wait(Duration::from_millis(350))
-        .await
-        .unwrap_err();
-    let elapsed_open = started.elapsed();
-    let _ = hold_tx.send(());
-    srv_open.await.unwrap();
-    assert!(
-        matches!(
-            err_open,
-            ClientError::Timeout {
-                method: "daemon exit",
-                ..
-            }
-        ),
-        "expected daemon exit Timeout with open pipe, got {err_open:?}"
-    );
-    assert!(
-        elapsed_open >= Duration::from_millis(320) && elapsed_open < Duration::from_millis(480),
-        "delayed reply, open pipe, and exit wait must share one 350 ms deadline: {elapsed_open:?}"
-    );
+            drop(fake);
+        });
+        let started = tokio::time::Instant::now();
+        let err = client
+            .unwrap()
+            .shutdown_and_wait(Duration::from_millis(350))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = hold_tx.send(());
+        srv.await.unwrap();
+        assert_to(&err, "daemon exit");
+        assert!(
+            elapsed >= Duration::from_millis(320) && elapsed < Duration::from_millis(480),
+            "{elapsed:?}"
+        );
+    }
 
     // Case 4: Zero timeout on a stalled server fails immediately without hanging.
     let dm_zero = FakeDaemon::start_private();
     let conn_zero = dm_zero.connector();
     let (client_zero, fake_zero) = tokio::join!(conn_zero.connect(), dm_zero.accept());
-    let client_zero = client_zero.unwrap();
     let started = tokio::time::Instant::now();
     let err_zero = client_zero
+        .unwrap()
         .shutdown_and_wait(Duration::ZERO)
         .await
         .unwrap_err();
     let elapsed_zero = started.elapsed();
     drop(fake_zero);
-    assert!(
-        matches!(
-            err_zero,
-            ClientError::Timeout {
-                method: "shutdown",
-                ..
-            }
-        ),
-        "expected shutdown Timeout for zero timeout, got {err_zero:?}"
-    );
+    assert_to(&err_zero, "shutdown");
     assert!(
         elapsed_zero < Duration::from_millis(150),
-        "zero timeout shutdown_and_wait took too long: {elapsed_zero:?}"
+        "{elapsed_zero:?}"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "current_thread")]
+async fn windows_connect_until_observing_holder_keeps_none_after_unlocked_replacement() {
+    use crate::paths::{LiveLockHolder, read_live_lock_holder_checked};
+
+    let dm = Arc::new(FakeDaemon::start_private());
+    let replacement_bytes = std::fs::read(&dm.paths.discovery).unwrap();
+    let stale_pid = u32::from(std::process::id() == 1) + 1;
+    write_discovery_atomic(
+        &dm.paths.discovery,
+        stale_pid,
+        PathBuf::from(r"\\.\pipe\fleetd-000000000000beef"),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let disc_path = dm.paths.discovery.clone();
+    let dm_srv = Arc::clone(&dm);
+    let srv = tokio::spawn(async move { dm_srv.accept().await });
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (res, observed) = dm
+        .connector()
+        .connect_until_observing_holder_with_lock(dl, move |p, a| {
+            if calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                write_test_file(&disc_path, &replacement_bytes);
+                return Ok(LiveLockHolder::Unlocked);
+            }
+            read_live_lock_holder_checked(p, a)
+        })
+        .await;
+    let client = res.unwrap();
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        client.windows_daemon_identity().unwrap().instance_id,
+        dm.instance_id.0
+    );
+    assert_eq!(observed, None);
+    drop(client);
+    let _server = srv.await.unwrap();
 }

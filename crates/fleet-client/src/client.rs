@@ -345,6 +345,39 @@ impl Connector {
         }
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) async fn connect_until_observing_holder_with_lock(
+        &self,
+        deadline: tokio::time::Instant,
+        lock_op: impl Fn(
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> io::Result<crate::paths::LiveLockHolder>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (Result<Client>, Option<crate::paths::WindowsDaemonIdentity>) {
+        let mut observed = None;
+        let res = match self
+            .connect_once_probe_until_with(
+                deadline,
+                &mut AuthBudget::new(0),
+                &ConnectTarget::LiveDaemon,
+                lock_op,
+                Some(&mut observed),
+            )
+            .await
+        {
+            Ok(ConnectProbe::Connected(client)) => Ok(client),
+            Ok(ConnectProbe::MissingDiscovery) => {
+                Err(ClientError::NotRunning(self.inner.paths.socket.clone()))
+            }
+            Ok(ConnectProbe::LeftoverDiscovery(sock)) => Err(ClientError::NotRunning(sock)),
+            Err(err) => Err(err),
+        };
+        (res, observed)
+    }
+
     #[cfg(windows)]
     async fn connect_once_probe_until(
         &self,

@@ -1732,4 +1732,50 @@ mod tests {
         assert!(srv.await.unwrap().unwrap(), "stop must send Shutdown");
         drop((lf, dir_h));
     }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_status_errors_on_blocked_starting_marker_when_unlocked_or_publishing() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let ctx = Ctx {
+            paths: fleet_client::Paths::new(home.path()),
+            json: true,
+            spawn: fleet_client::SpawnOptions::default(),
+        };
+        fleet_core::win_ipc_acl::ensure_private_dir(&ctx.paths.home).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&ctx.paths.run_dir).unwrap();
+        let marker = ctx.paths.run_dir.join("starting.json");
+        crate::ctx::tests::write_private(&marker, br#"{"pid":1,"state":"starting"}"#).unwrap();
+        let _block = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&marker)
+            .unwrap();
+        let check = |res: Result<ExitCode>, label: &str| {
+            let err = res.expect_err(label);
+            assert!(
+                err.downcast_ref::<fleet_client::ClientError>().is_some(),
+                "{err:?}"
+            );
+        };
+        check(
+            status_with_budget(&ctx, false, Duration::from_millis(500)).await,
+            "unlocked home must fail on blocked starting.json instead of exit 3",
+        );
+        let dir_h = fleet_core::win_fs::open_dir_walk_no_follow(&ctx.paths.run_dir).unwrap();
+        let dl = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
+        let _pub_lock = fleet_core::win_ipc_acl::open_exclusive_lock_file_in_dir(
+            &dir_h,
+            std::ffi::OsStr::new("fleetd.lock"),
+            dl,
+        )
+        .unwrap();
+        check(
+            status_with_budget(&ctx, false, Duration::from_millis(500)).await,
+            "publishing lock must fail on blocked starting.json instead of exit 3",
+        );
+    }
 }

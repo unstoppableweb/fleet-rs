@@ -243,15 +243,9 @@ impl Paths {
             UnsupportedFormat,
         }
         let lock_op: LiveLockReadOp = std::sync::Arc::new(lock_op);
-        let before = match self
+        let before = self
             .read_live_lock_holder_once_with(deadline, std::sync::Arc::clone(&lock_op))
-            .await?
-        {
-            LiveLockHolder::Bound(holder) => holder,
-            LiveLockHolder::Unlocked | LiveLockHolder::Starting => return Ok(None),
-            LiveLockHolder::Unbound => return Err(unbound_lock_identity_error()),
-            LiveLockHolder::UnsupportedFormat => return Err(unsupported_lock_format_error()),
-        };
+            .await?;
         let marker = self.run_dir.join("starting.json");
         let bytes = match run_runtime_op_with(&marker, deadline, marker_op).await {
             Ok(bytes) => bytes,
@@ -274,9 +268,14 @@ impl Paths {
         let Some(pid) = Self::parse_starting_marker(&bytes) else {
             return Ok(None);
         };
-        if before.pid != pid {
-            return Ok(None);
-        }
+        let before = match before {
+            LiveLockHolder::Bound(holder) if holder.pid == pid => holder,
+            LiveLockHolder::Bound(_) | LiveLockHolder::Unlocked | LiveLockHolder::Starting => {
+                return Ok(None);
+            }
+            LiveLockHolder::Unbound => return Err(unbound_lock_identity_error()),
+            LiveLockHolder::UnsupportedFormat => return Err(unsupported_lock_format_error()),
+        };
         let lock = self.run_dir.join("fleetd.lock");
         match run_runtime_op_with(&lock, deadline, move |p, a| match lock_op(p, a)? {
             LiveLockHolder::Bound(holder) => {
