@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::state::{Continuation, ExpiryPhase};
+use super::state::{Continuation, ExpiryPhase, WakeUndo};
 use super::{Inner, ResumeAttempt};
 use crate::error::{ServiceError, ServiceResult};
 
@@ -168,17 +168,33 @@ impl Inner {
             if let Some(run) = inner.state.lock().runs.get_mut(&session) {
                 let open = matches!(run.timed_wait(), Some(super::state::WaitView::Open(_)));
                 run.reopen_revision = mirrored_revision;
-                if let Some(end) = run.owned_wait.as_mut()
-                    && end.key == expected.key
-                {
-                    end.key = begun.key;
-                    if open
-                        && expected.phase == OwnerPhase::Waiting
+                if let Some(end) = run.owned_wait.as_mut() {
+                    let same_wait = expected.phase == OwnerPhase::Waiting
                         && Some(end.turn) == expected.turn
-                        && expected.wait.map(EndEvidence::Waiting) == Some(end.evidence)
-                        && let Some(wait) = &mut run.background_wait
+                        && expected.wait.map(EndEvidence::Waiting) == Some(end.evidence);
+                    if end.key == expected.key {
+                        end.key = begun.key;
+                        if open
+                            && same_wait
+                            && let Some(wait) = &mut run.background_wait
+                        {
+                            wait.proof = Some(*end);
+                        }
+                    } else if same_wait
+                        && let Some(undo) = &mut run.wake_undo
+                        && undo
+                            .reopened
+                            .as_ref()
+                            .is_none_or(|key| key.revision < revision)
                     {
-                        wait.proof = Some(*end);
+                        let reopened = InputOwner {
+                            life: begun.key.life,
+                            revision,
+                            ..end.key
+                        };
+                        if reopened == begun.key {
+                            undo.reopened = Some(Box::new(reopened));
+                        }
                     }
                 }
             }
@@ -215,10 +231,18 @@ impl Inner {
         };
         if begun.phase == OwnerPhase::Waiting
             && let Some(run) = self.state.lock().runs.get_mut(&session)
-            && let Some(end) = run.owned_wait.as_mut()
-            && end.key == begun.key
         {
-            end.key = key;
+            if let Some(end) = run.owned_wait.as_mut()
+                && end.key == begun.key
+            {
+                end.key = key;
+            }
+            if let Some(undo) = &mut run.wake_undo
+                && let Some(reopened) = undo.reopened.as_deref_mut()
+                && *reopened == begun.key
+            {
+                *reopened = key;
+            }
         }
         fence.finished();
         Ok(Some(key))
@@ -299,7 +323,10 @@ impl Inner {
                 .get_mut(&session)
                 .filter(|run| run.matches_owner(reserved))
                 .ok_or_else(stale)?;
-            run.wake_undo = Some(notify);
+            run.wake_undo = Some(WakeUndo {
+                notify,
+                reopened: None,
+            });
         }
         let operation = Uuid::now_v7();
         let mut delay = WAKE_RETRY_DELAY;
@@ -386,14 +413,21 @@ impl Inner {
             && run.matches_owner(owner)
             && let Some(end) = run.owned_wait.as_mut()
             && end.key == wake.predecessor
+            && end.turn == wake.waiting.stamp
+            && end.evidence == EndEvidence::Waiting(wake.waiting.wait)
         {
-            run.wake_undo = None;
             let previous = *end;
-            end.key = InputOwner {
+            let restored = InputOwner {
                 reservation: wake.predecessor.reservation,
                 revision,
                 ..owner
             };
+            end.key = run
+                .wake_undo
+                .take()
+                .and_then(|undo| undo.reopened)
+                .filter(|key| key.revision > revision)
+                .map_or(restored, |key| *key);
             if let Some(retry) = run
                 .retry_wait
                 .as_ref()

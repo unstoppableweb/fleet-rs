@@ -10769,6 +10769,15 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 
 #[tokio::test]
 async fn cutover_person_send_across_mailbox_close_keeps_one_reservation() {
+    person_send_across_mailbox_close(false).await;
+}
+
+#[tokio::test]
+async fn cutover_person_send_waits_for_concurrent_resume_after_park() {
+    person_send_across_mailbox_close(true).await;
+}
+
+async fn person_send_across_mailbox_close(concurrent_resume: bool) {
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
         enable_cutover(&rig).await;
@@ -10785,6 +10794,7 @@ async fn cutover_person_send_across_mailbox_close_keeps_one_reservation() {
         let before = retry_owner(&rig, receiver).await;
         assert!(before.slot_held);
         let (dispatching, dispatch) = sessions.dispatch_pause().arm(receiver);
+        let retry = concurrent_resume.then(|| sessions.reopen_gate().arm(receiver));
         let (parked, ()) = tokio::join!(sessions.park(receiver), async {
             at_close.await.unwrap();
             proceed.send(()).unwrap();
@@ -10792,6 +10802,21 @@ async fn cutover_person_send_across_mailbox_close_keeps_one_reservation() {
             close.send(()).unwrap();
         });
         parked.unwrap();
+        if let Some((ready, retry)) = retry {
+            ready.await.unwrap();
+            let (opening, open) = sessions.open_gate().arm(receiver);
+            let (observed, _release) = sessions.reopen_gate().arm(receiver);
+            tokio::join!(rig.resume(receiver), async {
+                opening.await.unwrap();
+                assert!(sessions.is_opening(receiver));
+                retry.send(()).unwrap();
+                tokio::select! {
+                    result = &mut send => panic!("send ended during resume: {result:?}"),
+                    reached = observed => reached.unwrap(),
+                }
+                open.send(()).unwrap();
+            });
+        }
         tokio::select! {
             result = &mut send => panic!("send ended before dispatch: {result:?}"),
             ready = dispatching => ready.unwrap(),
@@ -11457,6 +11482,70 @@ async fn cutover_send_reject_leaves_the_fifo_empty_but_default_queues() {
                 .count(),
             2
         );
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_restored_wait_uses_the_reopened_owner() {
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy, SessionStateKind};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let (restored, publish) = inner.gates.wake_restored.arm(receiver);
+        let ctx = RequestCtx::internal();
+        let send = rig.kernel.handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: receiver,
+                input: TurnInput::text("conditional input"),
+                options: SendOptions {
+                    if_state: Some(vec![SessionStateKind::Parked]),
+                    ..SendOptions::default()
+                },
+                if_busy: SendTurnIfBusy::Reject,
+                source_label: None,
+            },
+        );
+        let (result, current) = tokio::join!(send, async {
+            restored.await.unwrap();
+            let previous = retry_owner(&rig, receiver).await;
+            assert!(!previous.slot_held);
+            assert!(inner.state.lock().runs[&receiver].reservation.is_some());
+            rig.kernel.sessions.park(receiver).await.unwrap();
+            rig.resume(receiver).await;
+            rig.actor_idle(receiver).await;
+            let current = retry_owner(&rig, receiver).await;
+            assert_eq!(current.turn, previous.turn);
+            assert_eq!(current.wait, previous.wait);
+            assert_ne!(current.key.life, previous.key.life);
+            publish.send(()).unwrap();
+            current
+        });
+        let error = result.unwrap_err();
+        assert!(error.not_sent);
+        assert_eq!(error.code, fleet_protocol::ErrorCode::StateMismatch);
+        {
+            let state = inner.state.lock();
+            let run = &state.runs[&receiver];
+            assert!(run.reservation.is_none());
+            assert_eq!(run.owned_wait.unwrap().key, current.key);
+        }
+        let next = retry_person_send_input(&rig, receiver, "next input")
+            .await
+            .unwrap()
+            .unwrap();
+        let ResponseBody::TurnStarted { turn } = next else {
+            panic!("the reopened waiter must accept the next input");
+        };
+        rig.turn_ended(receiver, turn).await;
         rig.kernel.shutdown().await;
     }))
     .await

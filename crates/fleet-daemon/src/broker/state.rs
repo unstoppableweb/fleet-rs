@@ -351,6 +351,11 @@ pub(crate) struct Tree {
     pub(crate) spawning: HashMap<SessionId, Spawning>,
 }
 
+pub(super) struct WakeUndo {
+    pub(super) notify: tokio::sync::mpsc::Sender<()>,
+    pub(super) reopened: Option<Box<InputOwner>>,
+}
+
 /// An active delegation.
 pub(crate) struct Run {
     /// The authoritative record while the delegation is active.
@@ -359,7 +364,7 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
-    pub(super) wake_undo: Option<tokio::sync::mpsc::Sender<()>>,
+    pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
@@ -654,8 +659,8 @@ impl Run {
     }
 
     pub(super) fn notify_wake_undo(&self) {
-        if let Some(notify) = &self.wake_undo {
-            let _ = notify.try_send(());
+        if let Some(undo) = &self.wake_undo {
+            let _ = undo.notify.try_send(());
         }
     }
 
