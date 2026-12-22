@@ -1638,6 +1638,10 @@ mod win {
                 "Could not open {target_name}: the worktree path exceeds the Windows working-directory limit."
             ))
         };
+        let verified_cwd = cwd
+            .process_cwd
+            .as_deref()
+            .filter(|dir| fits_win32_current_dir(dir));
         let (args, creation_flags, requires_worktree_cwd) = match target_id {
             // `-d .` inherits `current_dir` directly so semicolons or spaces in
             // the path are never interpreted as Windows Terminal subcommands.
@@ -1647,23 +1651,17 @@ mod win {
             "alacritty" => (
                 vec![
                     OsString::from("--working-directory"),
-                    cwd.display.as_os_str().to_owned(),
+                    verified_cwd.ok_or_else(too_long)?.as_os_str().to_owned(),
                 ],
                 0,
-                false,
+                true,
             ),
             _ => (vec![cwd.display.as_os_str().to_owned()], 0, false),
         };
         let current_dir = if requires_worktree_cwd {
-            cwd.process_cwd
-                .as_deref()
-                .filter(|dir| fits_win32_current_dir(dir))
-                .ok_or_else(too_long)?
-                .to_path_buf()
+            verified_cwd.ok_or_else(too_long)?.to_path_buf()
         } else {
-            cwd.process_cwd
-                .as_deref()
-                .filter(|dir| fits_win32_current_dir(dir))
+            verified_cwd
                 .or_else(|| fallback_cwd.filter(|dir| fits_win32_current_dir(dir)))
                 .ok_or_else(too_long)?
                 .to_path_buf()
@@ -2643,6 +2641,15 @@ mod win {
                 )
                 .expect("short path enables every target");
                 assert_eq!(spec.current_dir, short_plain);
+                if candidate.id == "alacritty" {
+                    assert_eq!(
+                        spec.args,
+                        vec![
+                            OsString::from("--working-directory"),
+                            short_plain.as_os_str().to_owned()
+                        ]
+                    );
+                }
             }
 
             // Case (b) & (c): no short path fits -> argv targets use safe short fallback,
@@ -2670,23 +2677,11 @@ mod win {
                     chosen_fallback.as_deref(),
                 );
                 match candidate.id {
-                    "windows-terminal" | "pwsh" | "powershell" | "git-bash" => {
+                    "windows-terminal" | "pwsh" | "powershell" | "git-bash" | "alacritty" => {
                         assert!(
                             matches!(result, Err(LaunchError::Failed(ref msg)) if msg.contains(candidate.name)),
                             "cwd-only target {} must refuse cleanly: {result:?}",
                             candidate.id
-                        );
-                    }
-                    "alacritty" => {
-                        let spec = result.expect("alacritty accepts full path in argv");
-                        assert_eq!(spec.current_dir, fallback_dir);
-                        assert!(fits_win32_current_dir(&spec.current_dir));
-                        assert_eq!(
-                            spec.args,
-                            vec![
-                                OsString::from("--working-directory"),
-                                without_short.display.as_os_str().to_owned()
-                            ]
                         );
                     }
                     _ => {
