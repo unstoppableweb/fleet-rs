@@ -12,6 +12,36 @@ use std::os::windows::ffi::OsStrExt as _;
 pub(super) const IDENTITY_PROBE_DEADLINE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const PROBE_BATCH_CONCURRENCY: usize = 16;
+#[cfg(windows)]
+static PROBE_SEMAPHORE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_BATCH_CONCURRENCY))
+    });
+
+#[cfg(windows)]
+pub(super) async fn run_bounded_probe_at<T: Send + 'static>(
+    sem: &std::sync::Arc<tokio::sync::Semaphore>,
+    end: tokio::time::Instant,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let permit = tokio::time::timeout_at(end, std::sync::Arc::clone(sem).acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    let run = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        with_blocking_probe_scope(f)
+    });
+    tokio::time::timeout_at(end, run).await.ok()?.ok()
+}
+
+#[cfg(windows)]
+pub(super) async fn run_bounded_probe<T: Send + 'static>(
+    deadline: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    run_bounded_probe_at(&PROBE_SEMAPHORE, tokio::time::Instant::now() + deadline, f).await
+}
 
 // ---- Per-lock and async-worker probe checks ------------------------------
 
@@ -344,9 +374,10 @@ impl ResolvedPath {
         #[cfg(windows)]
         {
             use futures::StreamExt as _;
+            let end = tokio::time::Instant::now() + deadline;
             let tasks: Vec<_> = paths
                 .into_iter()
-                .map(|p| Self::resolve_with_deadline(p, deadline))
+                .map(|p| Self::resolve_with_deadline_at(p, end))
                 .collect();
             futures::stream::iter(tasks)
                 .buffered(PROBE_BATCH_CONCURRENCY)
@@ -398,15 +429,22 @@ impl ResolvedPath {
         path: impl Into<PathBuf>,
         deadline: Duration,
     ) -> Self {
+        Self::resolve_with_deadline_at(path, tokio::time::Instant::now() + deadline).await
+    }
+
+    pub(super) async fn resolve_with_deadline_at(
+        path: impl Into<PathBuf>,
+        end: tokio::time::Instant,
+    ) -> Self {
         let raw = path.into();
         let probe_path = raw.clone();
-        let run = tokio::task::spawn_blocking(move || {
-            with_blocking_probe_scope(|| Self::resolve_blocking(probe_path))
-        });
-        match tokio::time::timeout(deadline, run).await {
-            Ok(Ok(resolved)) => resolved,
-            _ => Self::from_probe(raw, DirProbe::Indeterminate(std::io::ErrorKind::TimedOut)),
-        }
+        run_bounded_probe_at(&PROBE_SEMAPHORE, end, move || {
+            Self::resolve_blocking(probe_path)
+        })
+        .await
+        .unwrap_or_else(|| {
+            Self::from_probe(raw, DirProbe::Indeterminate(std::io::ErrorKind::TimedOut))
+        })
     }
 }
 
@@ -535,19 +573,14 @@ pub(super) async fn same_file_identity_async(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         let (a, b) = (a.to_path_buf(), b.to_path_buf());
-        let run = tokio::task::spawn_blocking(move || {
-            with_blocking_probe_scope(|| {
-                matches!(
-                    (open_and_identify(&a, false), open_and_identify(&b, false)),
-                    (Ok((ia, _)), Ok((ib, _))) if ia == ib
-                )
-            })
-        });
-        tokio::time::timeout(IDENTITY_PROBE_DEADLINE, run)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false)
+        run_bounded_probe(IDENTITY_PROBE_DEADLINE, move || {
+            matches!(
+                (open_and_identify(&a, false), open_and_identify(&b, false)),
+                (Ok((ia, _)), Ok((ib, _))) if ia == ib
+            )
+        })
+        .await
+        .unwrap_or(false)
     }
     #[cfg(not(windows))]
     std::future::ready(a == b).await
@@ -675,7 +708,7 @@ impl<V> PathMap<V> {
             .entry(path.as_path().to_path_buf())
             .or_insert_with(default)
     }
-    pub(super) fn rebind_live(&mut self, _path: &ResolvedPath) {}
+    pub(super) fn rebind_live(_map: &mut Self, _path: &ResolvedPath) {}
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
         self.0.values()
     }
@@ -751,9 +784,9 @@ impl<V> PathMap<V> {
             .value
     }
 
-    pub(super) fn rebind_live(&mut self, path: &ResolvedPath) {
+    pub(super) fn rebind_live(map: &mut Self, path: &ResolvedPath) {
         if matches!(path.probe(), DirProbe::Live { .. }) {
-            let _ = self.resolve_for_write(path);
+            let _ = map.resolve_for_write(path);
         }
     }
 

@@ -704,7 +704,7 @@ impl Index {
     pub(super) fn rebind_owned_path(&mut self, id: WorktreeId, path_resolved: ResolvedPath) {
         if let Some(entry) = self.by_id.get_mut(&id) {
             if entry.row.origin == WorktreeOrigin::Owned {
-                self.owned_paths.rebind_live(&path_resolved);
+                PathMap::rebind_live(&mut self.owned_paths, &path_resolved);
             }
             entry.path_resolved = path_resolved;
         }
@@ -890,10 +890,10 @@ impl Index {
     /// Reconciles offline repository slots and stored attachments with a
     /// freshly probed live directory identity, purely in memory.
     pub(super) fn reconcile_attached_common(&mut self, resolved: &ResolvedPath) {
-        self.user_admin.rebind_live(resolved);
-        self.user_diff_bases.rebind_live(resolved);
-        self.diff_dependencies.rebind_live(resolved);
-        self.diff_choices.rebind_live(resolved);
+        PathMap::rebind_live(&mut self.user_admin, resolved);
+        PathMap::rebind_live(&mut self.user_diff_bases, resolved);
+        PathMap::rebind_live(&mut self.diff_dependencies, resolved);
+        PathMap::rebind_live(&mut self.diff_choices, resolved);
         #[cfg(windows)]
         if resolved.dir_id().is_some() {
             for entry in self.by_id.values_mut() {
@@ -1387,5 +1387,89 @@ mod tests {
             ))),
             Some(&1)
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bounded_probe_holds_semaphore_permit_past_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+
+        let spawn_stalled = |deadline: Duration| {
+            let (sem, active, max_active, entered, etx, rx) = (
+                Arc::clone(&sem),
+                Arc::clone(&active),
+                Arc::clone(&max_active),
+                Arc::clone(&entered),
+                entered_tx.clone(),
+                Arc::clone(&release_rx),
+            );
+            tokio::spawn(async move {
+                let end = tokio::time::Instant::now() + deadline;
+                super::super::identity::run_bounded_probe_at(&sem, end, move || {
+                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_active.fetch_max(cur, Ordering::AcqRel);
+                    entered.fetch_add(1, Ordering::AcqRel);
+                    let _ = etx.send(());
+                    let _ = rx.lock().recv_timeout(Duration::from_secs(10));
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    true
+                })
+                .await
+            })
+        };
+
+        // First wave fills both permits, enters spawn_blocking, and times out
+        // while keeping both permits held inside the stalled blocking closures.
+        let wave1 = [
+            spawn_stalled(Duration::from_millis(400)),
+            spawn_stalled(Duration::from_millis(400)),
+        ];
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            );
+        }
+        for task in wave1 {
+            assert_eq!(task.await.unwrap(), None);
+        }
+        assert_eq!(sem.available_permits(), 0);
+
+        // Second wave starts after wave 1 already timed out; neither call may
+        // enter spawn_blocking while the stalled opens still hold the permits.
+        let wave2 = [
+            spawn_stalled(Duration::from_millis(100)),
+            spawn_stalled(Duration::from_millis(100)),
+        ];
+        for task in wave2 {
+            assert_eq!(task.await.unwrap(), None);
+        }
+        assert_eq!(max_active.load(Ordering::Acquire), 2);
+        assert_eq!(entered.load(Ordering::Acquire), 2);
+        assert_eq!(sem.available_permits(), 0);
+
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        let after = super::super::identity::run_bounded_probe_at(
+            &sem,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            || 42u32,
+        )
+        .await;
+        assert_eq!(after, Some(42));
+        assert_eq!(sem.available_permits(), 2);
     }
 }

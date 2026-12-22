@@ -826,25 +826,24 @@ impl WorktreeService {
         receiver: Option<WorktreeId>,
         canonical_cwd: &std::path::Path,
     ) -> ServiceResult<Option<std::path::PathBuf>> {
-        const MAX_REFERENCE_ANCESTORS: usize = 64;
+        self.reference_checkout_with(path, receiver, canonical_cwd, |p| {
+            identity::with_blocking_probe_scope(|| identity::ResolvedPath::resolve_blocking(p))
+        })
+    }
+
+    fn reference_checkout_with(
+        &self,
+        path: &std::path::Path,
+        receiver: Option<WorktreeId>,
+        canonical_cwd: &std::path::Path,
+        mut probe: impl FnMut(&std::path::Path) -> identity::ResolvedPath,
+    ) -> ServiceResult<Option<std::path::PathBuf>> {
         let cwd_ancestors: Vec<identity::ResolvedPath> = if receiver.is_some() {
             Vec::new()
         } else {
-            identity::with_blocking_probe_scope(|| {
-                canonical_cwd
-                    .ancestors()
-                    .take(MAX_REFERENCE_ANCESTORS)
-                    .map(identity::ResolvedPath::resolve_blocking)
-                    .collect()
-            })
+            canonical_cwd.ancestors().map(&mut probe).collect()
         };
-        let path_ancestors: Vec<identity::ResolvedPath> =
-            identity::with_blocking_probe_scope(|| {
-                path.ancestors()
-                    .take(MAX_REFERENCE_ANCESTORS)
-                    .map(identity::ResolvedPath::resolve_blocking)
-                    .collect()
-            });
+        let path_ancestors: Vec<identity::ResolvedPath> = path.ancestors().map(probe).collect();
         let index = self.inner.state.read();
         let cwd_attached: &[WorktreeId] = if receiver.is_some() {
             &[]
@@ -857,27 +856,38 @@ impl WorktreeService {
                 })
                 .unwrap_or(&[])
         };
-        for ancestor in &path_ancestors {
+        for (idx, ancestor) in path_ancestors.iter().enumerate() {
+            #[cfg(not(windows))]
+            let _ = idx;
             let owned = index.owned_ids_at_path(ancestor);
             let attached = index.attached_ids_at_path(ancestor);
-            if owned.is_empty() && attached.is_empty() {
-                continue;
-            }
-            let allowed = match receiver {
-                Some(id) => owned.contains(&id) || attached.contains(&id),
-                None => {
-                    !cwd_attached.is_empty()
-                        && cwd_attached
-                            .iter()
-                            .any(|id| owned.contains(id) || attached.contains(id))
+            if !owned.is_empty() || !attached.is_empty() {
+                let allowed = match receiver {
+                    Some(id) => owned.contains(&id) || attached.contains(&id),
+                    None => {
+                        !cwd_attached.is_empty()
+                            && cwd_attached
+                                .iter()
+                                .any(|id| owned.contains(id) || attached.contains(id))
+                    }
+                };
+                if !allowed {
+                    return Err(ServiceError::invalid(
+                        "the reference is in another worktree",
+                    ));
                 }
-            };
-            if !allowed {
-                return Err(ServiceError::invalid(
-                    "the reference is in another worktree",
+                return Ok(Some(ancestor.as_path().to_owned()));
+            }
+            #[cfg(windows)]
+            if matches!(
+                ancestor.probe(),
+                identity::DirProbe::Indeterminate(kind)
+                    if !(idx == 0 && *kind == std::io::ErrorKind::NotADirectory)
+            ) {
+                return Err(ServiceError::unavailable(
+                    "cannot verify worktree ownership for path",
                 ));
             }
-            return Ok(Some(ancestor.as_path().to_owned()));
         }
         Ok(None)
     }
@@ -1336,15 +1346,15 @@ fn owned_containment_async(
     let cwd = cwd.to_path_buf();
     let root = root.to_path_buf();
     Box::pin(async move {
-        let run = tokio::task::spawn_blocking(move || {
-            identity::with_blocking_probe_scope(|| owned_containment(&cwd, &root))
-        });
-        match tokio::time::timeout(identity::IDENTITY_PROBE_DEADLINE, run).await {
-            Ok(Ok(res)) => res,
-            _ => Err(ServiceError::unavailable(
+        identity::run_bounded_probe(identity::IDENTITY_PROBE_DEADLINE, move || {
+            owned_containment(&cwd, &root)
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(ServiceError::unavailable(
                 "cannot verify worktree containment for cwd",
-            )),
-        }
+            ))
+        })
     })
 }
 
@@ -1838,6 +1848,85 @@ mod windows_tests {
         check_under(path, inner.repo_watchers.lock().await);
 
         assert!(ResolvedPath::resolve_async(path).await.dir_id().is_some());
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reference_checkout_enforces_full_depth_and_rejects_indeterminate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = open_test_kernel(tmp.path()).await;
+        let service = &kernel.worktrees;
+        service.inner.ready().await.unwrap();
+
+        let owner_a = ProjectId::new();
+        let row_a = test_row(
+            owner_a,
+            "deep-wt",
+            PathBuf::from(r"C:\wt\alpha\deep-wt"),
+            WorktreeOrigin::Owned,
+        );
+        let row_other = WorktreeId::new();
+        service.inner.state.write().insert_resolved(
+            row_a.clone(),
+            live_probe(&row_a.path, 700),
+            None,
+        );
+
+        // Path nested 70 directory levels below the worktree root.
+        let mut deep = row_a.path.clone();
+        for level in 0..70 {
+            deep.push(format!("d{level}"));
+        }
+        deep.push("secret.txt");
+        let deep_probe = |p: &Path| {
+            if p == row_a.path {
+                live_probe(p, 700)
+            } else if p == deep {
+                ResolvedPath::from_probe(
+                    p,
+                    DirProbe::Indeterminate(std::io::ErrorKind::NotADirectory),
+                )
+            } else {
+                live_probe(p, 701)
+            }
+        };
+        assert_eq!(
+            service
+                .reference_checkout_with(&deep, Some(row_other), &row_a.path, deep_probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            service
+                .reference_checkout_with(&deep, Some(row_a.id), &row_a.path, deep_probe)
+                .unwrap(),
+            Some(row_a.path.clone())
+        );
+
+        // An indeterminate intermediate directory probe refuses admission
+        // with Unavailable instead of returning Ok(None).
+        let unverified = Path::new(r"C:\wt\alpha\blocked\sub\file.txt");
+        let blocked_probe = |p: &Path| match p.to_str() {
+            Some(r"C:\wt\alpha\blocked\sub\file.txt") => ResolvedPath::from_probe(
+                p,
+                DirProbe::Indeterminate(std::io::ErrorKind::NotADirectory),
+            ),
+            Some(r"C:\wt\alpha\blocked") => ind_probe(p),
+            _ => live_probe(p, 702),
+        };
+        assert_eq!(
+            service
+                .reference_checkout_with(
+                    unverified,
+                    Some(row_other),
+                    Path::new(r"C:\cwd"),
+                    blocked_probe
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Unavailable
+        );
         kernel.shutdown().await;
     }
 }

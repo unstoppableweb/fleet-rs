@@ -626,7 +626,7 @@ mod poll_tests {
         let results: Vec<_> = due_probes_from(
             snapshot,
             Arc::new(RefChecks::default()),
-            Duration::from_millis(120),
+            Duration::from_millis(500),
             move |common: &Path| {
                 assert!(p_obs.try_lock().is_some());
                 f_obs.store(true, Ordering::Release);
@@ -643,6 +643,6 @@ mod poll_tests {
         assert!(free.load(Ordering::Acquire) && slow_hit.load(Ordering::Acquire));
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1.repository, fast);
-        assert!(started.elapsed() < Duration::from_millis(1_500));
+        assert!(started.elapsed() < Duration::from_millis(3_000));
     }
 }

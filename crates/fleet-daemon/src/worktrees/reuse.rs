@@ -561,7 +561,7 @@ impl Inner {
         let refuse =
             || ServiceError::conflict("checkout ownership proof failed; directory left untouched");
         if row.origin != WorktreeOrigin::Owned
-            || !self.owns_dir(project, row).await
+            || self.owns_dir(project, row).await != super::lifecycle::DirOwnership::Owned
             || !exact_path_matches(
                 &tokio::fs::canonicalize(&row.path)
                     .await

@@ -14,6 +14,16 @@ use super::base::{is_default_base, normalize_base};
 use super::{Inner, ledger, map_git};
 use crate::error::{ServiceError, ServiceResult};
 
+/// Result of verifying whether a worktree row's path is the directory fleet
+/// allocated for that row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirOwnership {
+    Owned,
+    NotOwned,
+    #[cfg(windows)]
+    Indeterminate,
+}
+
 /// Ledger kind of `create_worktree`.
 pub(super) const KIND_CREATE: &str = "worktree.create";
 /// Tries to find a free generated slug before giving up.
@@ -832,11 +842,31 @@ impl Inner {
                 row.slug
             )));
         }
+        let ownership = self.owns_dir(project, row).await;
+        self.finish_removal_with_ownership(project, row, ownership)
+            .await
+    }
+
+    async fn finish_removal_with_ownership(
+        self: &Arc<Self>,
+        project: &Project,
+        row: &Worktree,
+        ownership: DirOwnership,
+    ) -> ServiceResult<()> {
+        #[cfg(windows)]
+        if ownership == DirOwnership::Indeterminate {
+            let reason = format!(
+                "cannot verify ownership of worktree {} directory; retry removal",
+                row.slug
+            );
+            self.mark_failed(row, reason.clone()).await;
+            return Err(ServiceError::unavailable(reason));
+        }
         self.scheduler.forget(&row.id);
         // Only the directory fleet allocated for this row is ever moved to
         // the trash; a row whose path points anywhere else (a hand-edited or
         // corrupt store) just loses its row.
-        let trashed = if self.owns_dir(project, row).await {
+        let trashed = if ownership == DirOwnership::Owned {
             worktree::trash_checkout(&row.path, &self.deps.paths.trash).await
         } else {
             tracing::warn!(
@@ -909,7 +939,7 @@ impl Inner {
 
     /// Whether `row.path` is exactly the directory fleet allocates for this
     /// row: `<worktrees>/<project slug>/<slug>`.
-    pub(super) async fn owns_dir(&self, project: &Project, row: &Worktree) -> bool {
+    pub(super) async fn owns_dir(&self, project: &Project, row: &Worktree) -> DirOwnership {
         let root = &self.deps.paths.worktrees;
         let root = tokio::fs::canonicalize(root)
             .await
@@ -925,7 +955,11 @@ impl Inner {
         }
         #[cfg(not(windows))]
         {
-            row.path == expected
+            if row.path == expected {
+                DirOwnership::Owned
+            } else {
+                DirOwnership::NotOwned
+            }
         }
     }
 
@@ -1158,7 +1192,8 @@ impl Inner {
     /// Deletes what an interrupted create left behind, but only inside the
     /// `<project>/<slug>` directory this row owns.
     async fn discard_partial(&self, project: &Project, row: &Worktree) {
-        let owned = !row.origin.is_attached() && self.owns_dir(project, row).await;
+        let owned =
+            !row.origin.is_attached() && self.owns_dir(project, row).await == DirOwnership::Owned;
         if owned && tokio::fs::symlink_metadata(&row.path).await.is_ok() {
             let path = row.path.clone();
             match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await {
@@ -1177,22 +1212,34 @@ impl Inner {
 fn owns_dir_probes(
     row: &super::identity::ResolvedPath,
     expected: &super::identity::ResolvedPath,
-) -> bool {
-    matches!(row.probe(), super::identity::DirProbe::Live { .. })
-        && super::identity::compare_dir_probes(row, expected) == super::identity::DirMatch::Same
+) -> DirOwnership {
+    match super::identity::compare_dir_probes(row, expected) {
+        super::identity::DirMatch::Same
+            if matches!(row.probe(), super::identity::DirProbe::Live { .. }) =>
+        {
+            DirOwnership::Owned
+        }
+        super::identity::DirMatch::Indeterminate => DirOwnership::Indeterminate,
+        _ => DirOwnership::NotOwned,
+    }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod windows_tests {
-    use fleet_core::model::{Worktree, WorktreeOrigin};
+    use fleet_core::model::{Worktree, WorktreeOrigin, WorktreeState};
+    use fleet_protocol::error::ErrorCode;
+    use fleet_store::WriteCmd;
 
+    use super::super::identity::{DirProbe, ResolvedPath};
     use super::super::windows_tests::{
         ind_probe, live_probe, nf_probe, open_test_kernel, test_project, test_row,
         toggle_ascii_case, verbatim_form,
     };
+    use super::DirOwnership;
 
     #[tokio::test]
-    async fn owns_dir_requires_live_identity_and_fails_closed() {
+    async fn owns_dir_requires_live_identity_and_preserves_indeterminate_removal() {
         let tmp = tempfile::tempdir().unwrap();
         let kernel = open_test_kernel(tmp.path()).await;
         let inner = &kernel.worktrees.inner;
@@ -1205,6 +1252,12 @@ mod windows_tests {
             tmp.path().join("mirror.git"),
             None,
         );
+        inner
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await
+            .unwrap();
         let base_row = test_row(
             project.id,
             "beta",
@@ -1212,9 +1265,9 @@ mod windows_tests {
             WorktreeOrigin::Owned,
         );
         for (path, want) in [
-            (base_row.path.clone(), true),
-            (verbatim_form(&checkout), true),
-            (tmp.path().join("other"), false),
+            (base_row.path.clone(), DirOwnership::Owned),
+            (verbatim_form(&checkout), DirOwnership::Owned),
+            (tmp.path().join("other"), DirOwnership::NotOwned),
         ] {
             let row = Worktree {
                 path,
@@ -1223,20 +1276,70 @@ mod windows_tests {
             assert_eq!(inner.owns_dir(&project, &row).await, want);
         }
 
-        std::fs::remove_dir(&checkout).unwrap();
-        assert!(!inner.owns_dir(&project, &base_row).await);
-        let (l1, l2, nf, ind) = (
+        // Indeterminate ownership during removal returns a retryable Unavailable
+        // error while leaving the durable row, index entry, and checkout intact.
+        inner
+            .deps
+            .store
+            .write(WriteCmd::UpsertWorktree(base_row.clone()))
+            .await
+            .unwrap();
+        let res = ResolvedPath::resolve_async(&base_row.path).await;
+        inner
+            .state
+            .write()
+            .insert_resolved(base_row.clone(), res, None);
+        let err = inner
+            .finish_removal_with_ownership(&project, &base_row, DirOwnership::Indeterminate)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(checkout.exists());
+        assert!(matches!(
+            inner.state.read().get(base_row.id).map(|e| &e.row.state),
+            Some(WorktreeState::Failed { .. })
+        ));
+        let stored = inner
+            .deps
+            .store
+            .read({
+                let id = base_row.id;
+                move |conn| fleet_store::worktrees::get(conn, id)
+            })
+            .await
+            .unwrap();
+        assert!(stored.is_some());
+
+        // Retrying once ownership resolves to Owned completes removal cleanly.
+        inner
+            .finish_removal_with_ownership(&project, &base_row, DirOwnership::Owned)
+            .await
+            .unwrap();
+        assert!(!checkout.exists());
+        assert!(inner.state.read().get(base_row.id).is_none());
+
+        assert_eq!(
+            inner.owns_dir(&project, &base_row).await,
+            DirOwnership::NotOwned
+        );
+        let (l1, l2, nf, ind, timed_out) = (
             live_probe(r"C:\wt\a\b", 1),
             live_probe(r"C:\wt\a\B", 2),
             nf_probe(r"C:\wt\a\b"),
             ind_probe(r"C:\wt\a\b"),
+            ResolvedPath::from_probe(
+                r"C:\wt\a\b",
+                DirProbe::Indeterminate(std::io::ErrorKind::TimedOut),
+            ),
         );
         for (a, b, want) in [
-            (&l1, &l1, true),
-            (&l2, &l1, false),
-            (&nf, &nf, false),
-            (&ind, &l1, false),
-            (&l1, &ind, false),
+            (&l1, &l1, DirOwnership::Owned),
+            (&l2, &l1, DirOwnership::NotOwned),
+            (&nf, &nf, DirOwnership::NotOwned),
+            (&ind, &l1, DirOwnership::Indeterminate),
+            (&l1, &ind, DirOwnership::Indeterminate),
+            (&timed_out, &l1, DirOwnership::Indeterminate),
+            (&l1, &timed_out, DirOwnership::Indeterminate),
         ] {
             assert_eq!(super::owns_dir_probes(a, b), want);
         }

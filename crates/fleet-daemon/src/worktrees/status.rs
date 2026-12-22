@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use compact_str::CompactString;
@@ -283,14 +283,19 @@ enum StartSlot {
     InFlight(watch::Receiver<bool>),
 }
 
+const START_RUNNING: u8 = 0;
+const START_DONE: u8 = 1;
+const START_GIVEN_UP: u8 = 2;
+type ResolveRepoFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ResolvedPath> + Send>>;
+
 /// A start a batch waits for.
 struct Awaiting {
     done: watch::Receiver<bool>,
-    /// Set by the batch if it stops waiting; the start then catches up when it
-    /// finishes. `None` when someone else's start is waited for (theirs to
-    /// settle).
-    given_up: Option<Arc<AtomicBool>>,
-    scope: Scope,
+    /// Coordinates late catch-up handoff between the batch deadline and the
+    /// background start task (`START_RUNNING` -> `START_DONE` or
+    /// `START_GIVEN_UP`). `None` when someone else's start is waited for.
+    state: Option<Arc<AtomicU8>>,
+    scope: Arc<parking_lot::Mutex<Option<Scope>>>,
     label: String,
 }
 
@@ -724,10 +729,26 @@ impl Inner {
         targets: Vec<WatchTarget>,
         urgency: WatchUrgency,
     ) {
-        let deadline = tokio::time::Instant::now() + WATCH_START_WAIT;
+        self.ensure_watchers_with(targets, urgency, WATCH_START_WAIT, |common| {
+            Box::pin(ResolvedPath::resolve_async(common))
+        })
+        .await;
+    }
+
+    async fn ensure_watchers_with<F>(
+        self: &Arc<Self>,
+        targets: Vec<WatchTarget>,
+        urgency: WatchUrgency,
+        wait: Duration,
+        resolve_repo: F,
+    ) where
+        F: Fn(PathBuf) -> ResolveRepoFuture + Send + Sync + 'static,
+    {
+        let deadline = tokio::time::Instant::now() + wait;
+        let resolve_repo = Arc::new(resolve_repo);
         let mut awaiting = Vec::with_capacity(targets.len());
         for target in targets {
-            if let Some(a) = self.begin_watch(target, urgency).await {
+            if let Some(a) = self.begin_watch_with(target, urgency, &resolve_repo).await {
                 awaiting.push(a);
             }
         }
@@ -740,16 +761,26 @@ impl Inner {
         });
         let mut slow: Vec<String> = Vec::new();
         for (a, up) in futures::future::join_all(waits).await {
-            let Some(given_up) = &a.given_up else {
+            let Some(state) = &a.state else {
                 continue;
             };
             if up {
                 continue;
             }
-            given_up.store(true, Ordering::Release);
-            // Finished between the timeout and the flag: catch up here.
-            if *a.done.borrow() {
-                self.catch_up_late(a.scope.clone()).await;
+            // Finished between the timeout and the state transition: catch up here.
+            if state
+                .compare_exchange(
+                    START_RUNNING,
+                    START_GIVEN_UP,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                let scope = a.scope.lock().clone();
+                if let Some(scope) = scope {
+                    self.catch_up_late(scope).await;
+                }
             }
             slow.push(a.label);
         }
@@ -766,82 +797,151 @@ impl Inner {
     }
 
     /// Begins the start of one watcher: `None` if it already runs, else what
-    /// to wait for.
-    async fn begin_watch(
+    /// to wait for. Repository starts resolve their directory identity inside
+    /// the background task so resolution and watcher startup share the batch
+    /// deadline.
+    async fn begin_watch_with<F>(
         self: &Arc<Self>,
         target: WatchTarget,
         urgency: WatchUrgency,
-    ) -> Option<Awaiting> {
-        let (already, key, scope) = match &target {
-            WatchTarget::Project(p) => (
-                self.watchers.lock().await.contains_key(&p.id),
-                WatchKey::Project(p.id),
-                Scope::Project(p.id),
-            ),
-            WatchTarget::Repo(c) => {
-                let resolved = ResolvedPath::resolve_async(c).await;
-                let already = self.repo_watchers.lock().await.contains_key(&resolved);
-                (
-                    already,
-                    WatchKey::repo_resolved(&resolved),
-                    Scope::repo_resolved(resolved),
-                )
-            }
-        };
-        if already {
-            return None;
-        }
+        resolve_repo: &Arc<F>,
+    ) -> Option<Awaiting>
+    where
+        F: Fn(PathBuf) -> ResolveRepoFuture + Send + Sync + 'static,
+    {
         let label = target.label();
-        let done_tx = match self.claim_start(&key) {
-            StartSlot::InFlight(done) => {
-                return Some(Awaiting {
-                    done,
-                    given_up: None,
-                    scope,
-                    label,
-                });
-            }
-            StartSlot::First(done_tx) => done_tx,
-        };
-        let done = done_tx.subscribe();
-        let given_up = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let (inner, given_up, scope) = (Arc::clone(self), Arc::clone(&given_up), scope.clone());
-            async move {
-                let started = {
-                    let slots = match urgency {
-                        WatchUrgency::Boot => &inner.watch_slots,
-                        WatchUrgency::Interactive => &inner.interactive_watch_slots,
-                    };
-                    let _slot = slots.acquire().await;
-                    // Setting up the OS watch blocks, and walks the tree on
-                    // Linux; keep it off the async workers.
-                    let source = Arc::clone(&inner.deps.watch_source);
-                    let control = control_dir(&inner.deps.paths.run_dir, &key);
-                    let target = target.clone();
-                    tokio::task::spawn_blocking(move || match &target {
-                        WatchTarget::Project(p) => source.start_mirror(&p.mirror_path, &control),
-                        WatchTarget::Repo(c) => source.start_repo(c, &control),
-                    })
-                    .await
+        match target {
+            WatchTarget::Project(project) => {
+                if self.watchers.lock().await.contains_key(&project.id) {
+                    return None;
+                }
+                let key = WatchKey::Project(project.id);
+                let scope = Scope::Project(project.id);
+                let scope_slot = Arc::new(parking_lot::Mutex::new(Some(scope.clone())));
+                let done_tx = match self.claim_start(&key) {
+                    StartSlot::InFlight(done) => {
+                        return Some(Awaiting {
+                            done,
+                            state: None,
+                            scope: scope_slot,
+                            label,
+                        });
+                    }
+                    StartSlot::First(done_tx) => done_tx,
                 };
-                match &target {
-                    WatchTarget::Project(p) => inner.finish_watcher(p, started).await,
-                    WatchTarget::Repo(c) => inner.finish_repo_watcher(c, started).await,
-                }
-                inner.watch_starting.lock().remove(&key);
-                if given_up.load(Ordering::Acquire) {
-                    inner.catch_up_late(scope).await;
-                }
-                done_tx.send_replace(true);
+                let done = done_tx.subscribe();
+                let state = Arc::new(AtomicU8::new(START_RUNNING));
+                tokio::spawn({
+                    let (inner, state) = (Arc::clone(self), Arc::clone(&state));
+                    async move {
+                        let started = {
+                            let slots = match urgency {
+                                WatchUrgency::Boot => &inner.watch_slots,
+                                WatchUrgency::Interactive => &inner.interactive_watch_slots,
+                            };
+                            let _slot = slots.acquire().await;
+                            // Setting up the OS watch blocks, and walks the tree on
+                            // Linux; keep it off the async workers.
+                            let source = Arc::clone(&inner.deps.watch_source);
+                            let control = control_dir(&inner.deps.paths.run_dir, &key);
+                            let mirror_path = project.mirror_path.clone();
+                            tokio::task::spawn_blocking(move || {
+                                source.start_mirror(&mirror_path, &control)
+                            })
+                            .await
+                        };
+                        inner.finish_watcher(&project, started).await;
+                        inner.watch_starting.lock().remove(&key);
+                        if state
+                            .compare_exchange(
+                                START_RUNNING,
+                                START_DONE,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            inner.catch_up_late(scope).await;
+                        }
+                        done_tx.send_replace(true);
+                    }
+                });
+                Some(Awaiting {
+                    done,
+                    state: Some(state),
+                    scope: scope_slot,
+                    label,
+                })
             }
-        });
-        Some(Awaiting {
-            done,
-            given_up: Some(given_up),
-            scope,
-            label,
-        })
+            WatchTarget::Repo(common) => {
+                let (done_tx, done) = watch::channel(false);
+                let state = Arc::new(AtomicU8::new(START_RUNNING));
+                let scope_slot = Arc::new(parking_lot::Mutex::new(None));
+                tokio::spawn({
+                    let (inner, state, scope_slot, resolve_repo) = (
+                        Arc::clone(self),
+                        Arc::clone(&state),
+                        Arc::clone(&scope_slot),
+                        Arc::clone(resolve_repo),
+                    );
+                    async move {
+                        let resolved = resolve_repo(common.clone()).await;
+                        if inner.repo_watchers.lock().await.contains_key(&resolved) {
+                            state.store(START_DONE, Ordering::Release);
+                            done_tx.send_replace(true);
+                            return;
+                        }
+                        let key = WatchKey::repo_resolved(&resolved);
+                        let scope = Scope::repo_resolved(resolved);
+                        let slot_tx = match inner.claim_start(&key) {
+                            StartSlot::InFlight(mut in_flight) => {
+                                let _ = in_flight.wait_for(|finished| *finished).await;
+                                state.store(START_DONE, Ordering::Release);
+                                done_tx.send_replace(true);
+                                return;
+                            }
+                            StartSlot::First(slot_tx) => slot_tx,
+                        };
+                        let started = {
+                            let slots = match urgency {
+                                WatchUrgency::Boot => &inner.watch_slots,
+                                WatchUrgency::Interactive => &inner.interactive_watch_slots,
+                            };
+                            let _slot = slots.acquire().await;
+                            let source = Arc::clone(&inner.deps.watch_source);
+                            let control = control_dir(&inner.deps.paths.run_dir, &key);
+                            let common_dir = common.clone();
+                            tokio::task::spawn_blocking(move || {
+                                source.start_repo(&common_dir, &control)
+                            })
+                            .await
+                        };
+                        inner.finish_repo_watcher(&common, started).await;
+                        inner.watch_starting.lock().remove(&key);
+                        slot_tx.send_replace(true);
+                        *scope_slot.lock() = Some(scope.clone());
+                        if state
+                            .compare_exchange(
+                                START_RUNNING,
+                                START_DONE,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            inner.catch_up_late(scope).await;
+                        }
+                        done_tx.send_replace(true);
+                    }
+                });
+                Some(Awaiting {
+                    done,
+                    state: Some(state),
+                    scope: scope_slot,
+                    label,
+                })
+            }
+        }
     }
 
     /// Registers the start of watcher `key`, or hands back the one already in
@@ -2585,13 +2685,11 @@ mod tracking_tests {
         first: (TrackingScope, PathBuf),
         second: (TrackingScope, PathBuf),
     ) {
-        use tokio::sync::Notify;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{Notify, oneshot};
 
-        let (entered, release, waiter) = (
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-        );
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (reached_tx, mut reached_rx) = oneshot::channel::<()>();
         let (done, overlapped) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -2616,30 +2714,36 @@ mod tracking_tests {
         });
         entered.notified().await;
         let t2 = tokio::spawn({
-            let (inner, (scope, c), d, o, w) = (
+            let (inner, (scope, c), d, o) = (
                 Arc::clone(inner),
                 second,
                 Arc::clone(&done),
                 Arc::clone(&overlapped),
-                Arc::clone(&waiter),
             );
             async move {
+                let mut reached_tx = Some(reached_tx);
                 inner
                     .refresh_tracking_scope_inner(scope, &c, false, None, async {
                         if !d.load(Ordering::Acquire) {
                             o.store(true, Ordering::Release);
                         }
-                        w.notify_one();
+                        if let Some(tx) = reached_tx.take() {
+                            let _ = tx.send(());
+                        }
                     })
                     .await;
             }
         });
         assert!(
-            tokio::time::timeout(Duration::from_millis(350), waiter.notified())
+            tokio::time::timeout(Duration::from_millis(350), &mut reached_rx)
                 .await
                 .is_err()
         );
         release.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), reached_rx).await,
+            Ok(Ok(()))
+        ));
         t1.await.unwrap();
         t2.await.unwrap();
         assert!(!overlapped.load(Ordering::Acquire));
@@ -2761,6 +2865,103 @@ mod tracking_tests {
             );
             assert_ne!(su, sl);
             assert_ne!(su.lock_key(), sl.lock_key());
+        }
+        kernel.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ensure_watchers_shares_batch_deadline_and_catches_up_late() {
+        use super::super::index::Attachment;
+        use super::super::windows_tests::{
+            init_git_repo, open_test_kernel, test_project, test_row,
+        };
+        use fleet_store::WriteCmd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repos = Vec::new();
+        for idx in 0..3 {
+            let repo = tmp.path().join(format!("RepoBatch{idx}"));
+            init_git_repo(&repo);
+            repos.push(repo);
+        }
+
+        let kernel = open_test_kernel(&tmp.path().join("home")).await;
+        let inner = Arc::clone(&kernel.worktrees.inner);
+        inner.ready().await.unwrap();
+
+        let project = test_project(
+            "batch-proj",
+            repos[0].clone(),
+            inner.deps.paths.mirror(ProjectId::new()),
+            Some(repos[0].clone()),
+        );
+        inner
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await
+            .unwrap();
+        let common0 = std::fs::canonicalize(repos[0].join(".git")).unwrap();
+        let row = test_row(
+            project.id,
+            "batch-wt",
+            repos[0].clone(),
+            WorktreeOrigin::Attached,
+        );
+        let row_res = ResolvedPath::resolve_async(&repos[0]).await;
+        {
+            let mut st = inner.state.write();
+            st.insert_resolved(row.clone(), row_res, None);
+            st.set_attachment(
+                row.id,
+                Attachment::new(
+                    ResolvedPath::from_unprobed(&common0),
+                    fleet_git::MAIN_CHECKOUT.into(),
+                ),
+            );
+        }
+
+        let targets: Vec<WatchTarget> = repos
+            .iter()
+            .map(|r| WatchTarget::Repo(std::fs::canonicalize(r.join(".git")).unwrap()))
+            .collect();
+        let started = std::time::Instant::now();
+        inner
+            .ensure_watchers_with(
+                targets,
+                WatchUrgency::Boot,
+                Duration::from_millis(120),
+                |common| {
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        ResolvedPath::resolve_async(common).await
+                    })
+                },
+            )
+            .await;
+        // All 3 repository resolutions share one 120 ms batch deadline rather
+        // than waiting serially (3 * 350 ms = 1050 ms).
+        assert!(started.elapsed() < Duration::from_millis(600));
+
+        // The unfinished start completes in the background and runs late
+        // catch-up, reconciling the offline attachment's live directory id.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let reconciled = inner
+                .state
+                .read()
+                .get(row.id)
+                .and_then(|e| e.attachment.as_ref())
+                .is_some_and(|a| a.common_resolved.dir_id().is_some());
+            if reconciled {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "late catch-up did not reconcile offline attachment after shared deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         kernel.shutdown().await;
     }

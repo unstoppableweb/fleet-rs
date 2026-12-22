@@ -635,16 +635,11 @@ pub(super) async fn inside_any_async(path: &Path, dirs: &[PathBuf]) -> bool {
     {
         let path = path.to_path_buf();
         let dirs = dirs.to_vec();
-        let run = tokio::task::spawn_blocking(move || {
-            super::identity::with_blocking_probe_scope(|| {
-                inside_any_with(&path, &dirs, |p| ResolvedPath::resolve_blocking(p))
-            })
-        });
-        tokio::time::timeout(super::identity::IDENTITY_PROBE_DEADLINE, run)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(true)
+        super::identity::run_bounded_probe(super::identity::IDENTITY_PROBE_DEADLINE, move || {
+            inside_any_with(&path, &dirs, |p| ResolvedPath::resolve_blocking(p))
+        })
+        .await
+        .unwrap_or(true)
     }
     #[cfg(not(windows))]
     {
