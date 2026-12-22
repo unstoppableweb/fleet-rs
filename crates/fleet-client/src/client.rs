@@ -347,174 +347,187 @@ impl Connector {
     ) -> Result<ConnectProbe> {
         use crate::paths::LiveLockHolder;
         use fleet_core::win_ipc_acl as acl;
-        (budget.rejected, budget.token_rotated) = (false, false);
         let paths = &self.inner.paths;
-        let discovery = match paths.read_discovery_until(deadline).await {
-            Ok(Some(d)) => d,
-            Ok(None) => {
-                return match check_unsupported_lock_or(
+        let lock_op = Arc::new(lock_op);
+        let mut pending_discovery: Option<crate::paths::Discovery> = None;
+        loop {
+            (budget.rejected, budget.token_rotated) = (false, false);
+            let discovery = match pending_discovery.take() {
+                Some(d) => d,
+                None => match paths.read_discovery_until(deadline).await {
+                    Ok(Some(d)) => d,
+                    Ok(None) => {
+                        return match check_unsupported_lock_or(
+                            paths,
+                            deadline,
+                            ClientError::NotRunning(paths.socket.clone()),
+                        )
+                        .await
+                        {
+                            ClientError::NotRunning(_) => Ok(ConnectProbe::MissingDiscovery),
+                            err => Err(err),
+                        };
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
+            macro_rules! finish_or_retry_unlocked {
+                ($sock:expr) => {
+                    match recheck_unlocked_discovery_until(paths, deadline, &discovery, $sock)
+                        .await?
+                    {
+                        UnlockedRecheck::Missing => {
+                            return Ok(ConnectProbe::MissingDiscovery);
+                        }
+                        UnlockedRecheck::Leftover(sock) => {
+                            return Ok(ConnectProbe::LeftoverDiscovery(sock));
+                        }
+                        UnlockedRecheck::Replaced(fresh) => {
+                            pending_discovery = Some(fresh);
+                            continue;
+                        }
+                    }
+                };
+            }
+            if discovery.pid == 0 {
+                return Err(check_unsupported_lock_or(
                     paths,
                     deadline,
-                    ClientError::NotRunning(paths.socket.clone()),
+                    ClientError::ServerIdentity("invalid discovery daemon pid 0".into()),
+                )
+                .await);
+            }
+            if let Err(e) = validate_local_pipe_path(&discovery.socket) {
+                return Err(check_unsupported_lock_or(
+                    paths,
+                    deadline,
+                    ClientError::io("connect local named pipe", e),
+                )
+                .await);
+            }
+            let holder = match target {
+                ConnectTarget::ExpectedHolder(h) => h.clone(),
+                ConnectTarget::LiveDaemon | ConnectTarget::ExpectedPid(_) => {
+                    let op = Arc::clone(&lock_op);
+                    match paths
+                        .read_live_lock_holder_until_with(deadline, move |p, a| op(p, a))
+                        .await?
+                    {
+                        LiveLockHolder::Unlocked => {
+                            finish_or_retry_unlocked!(paths.socket.clone());
+                        }
+                        LiveLockHolder::Starting => {
+                            return Err(ClientError::io(
+                                "daemon instance lock is updating",
+                                acl::outdated_pipe_server_publishing(),
+                            ));
+                        }
+                        LiveLockHolder::Unbound => {
+                            return Err(crate::paths::unbound_lock_identity_error());
+                        }
+                        LiveLockHolder::UnsupportedFormat => {
+                            return Err(crate::paths::unsupported_lock_format_error());
+                        }
+                        LiveLockHolder::Bound(h) => h,
+                    }
+                }
+            };
+            let expected_inst = holder
+                .instance_id_bytes()
+                .map(fleet_protocol::Nonce)
+                .ok_or_else(|| {
+                    ClientError::ServerIdentity("invalid daemon lock instance id".into())
+                })?;
+            if let ConnectTarget::ExpectedPid(spid) = *target
+                && holder.pid != spid
+            {
+                return Err(ClientError::io(
+                    "verify spawned daemon pid",
+                    acl::outdated_pipe_server_pid(spid, holder.pid),
+                ));
+            }
+            if discovery.pid != holder.pid {
+                return Err(ClientError::io(
+                    "verify discovery pid",
+                    acl::outdated_pipe_server_pid(discovery.pid, holder.pid),
+                ));
+            }
+            let Some(pipe_name) = paths.read_pipe_name_until(deadline).await? else {
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "missing persisted named pipe path in run/pipe-name",
+                    false,
                 )
                 .await
                 {
-                    ClientError::NotRunning(_) => Ok(ConnectProbe::MissingDiscovery),
-                    err => Err(err),
-                };
-            }
-            Err(err) => return Err(err),
-        };
-        if discovery.pid == 0 {
-            return Err(check_unsupported_lock_or(
-                paths,
-                deadline,
-                ClientError::ServerIdentity("invalid discovery daemon pid 0".into()),
-            )
-            .await);
-        }
-        if let Err(e) = validate_local_pipe_path(&discovery.socket) {
-            return Err(check_unsupported_lock_or(
-                paths,
-                deadline,
-                ClientError::io("connect local named pipe", e),
-            )
-            .await);
-        }
-        let holder = match target {
-            ConnectTarget::ExpectedHolder(h) => h.clone(),
-            ConnectTarget::LiveDaemon | ConnectTarget::ExpectedPid(_) => {
-                match paths
-                    .read_live_lock_holder_until_with(deadline, lock_op)
-                    .await?
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
+                }
+            };
+            if pipe_name != std::path::Path::new(&holder.pipe) {
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "persisted named pipe path does not match daemon lock",
+                    false,
+                )
+                .await
                 {
-                    LiveLockHolder::Unlocked => {
-                        return recheck_unlocked_discovery_until(
-                            paths,
-                            deadline,
-                            paths.socket.clone(),
-                        )
-                        .await;
-                    }
-                    LiveLockHolder::Starting => {
-                        return Err(ClientError::io(
-                            "daemon instance lock is updating",
-                            acl::outdated_pipe_server_publishing(),
-                        ));
-                    }
-                    LiveLockHolder::Unbound => {
-                        return Err(crate::paths::unbound_lock_identity_error());
-                    }
-                    LiveLockHolder::UnsupportedFormat => {
-                        return Err(crate::paths::unsupported_lock_format_error());
-                    }
-                    LiveLockHolder::Bound(h) => h,
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
                 }
             }
-        };
-        let expected_inst = holder
-            .instance_id_bytes()
-            .map(fleet_protocol::Nonce)
-            .ok_or_else(|| ClientError::ServerIdentity("invalid daemon lock instance id".into()))?;
-        if let ConnectTarget::ExpectedPid(spid) = *target
-            && holder.pid != spid
-        {
-            return Err(ClientError::io(
-                "verify spawned daemon pid",
-                acl::outdated_pipe_server_pid(spid, holder.pid),
-            ));
-        }
-        if discovery.pid != holder.pid {
-            return Err(ClientError::io(
-                "verify discovery pid",
-                acl::outdated_pipe_server_pid(discovery.pid, holder.pid),
-            ));
-        }
-        let Some(pipe_name) = paths.read_pipe_name_until(deadline).await? else {
-            return match pipe_mismatch_error(
-                paths,
-                deadline,
-                &holder,
-                "missing persisted named pipe path in run/pipe-name",
-                false,
-            )
-            .await
-            {
-                ClientError::NotRunning(sock) => {
-                    recheck_unlocked_discovery_until(paths, deadline, sock).await
+            if discovery.socket != pipe_name {
+                match pipe_mismatch_error(
+                    paths,
+                    deadline,
+                    &holder,
+                    "discovery pipe path does not match run/pipe-name",
+                    true,
+                )
+                .await
+                {
+                    ClientError::NotRunning(sock) => finish_or_retry_unlocked!(sock),
+                    err => return Err(err),
                 }
-                err => Err(err),
-            };
-        };
-        if pipe_name != std::path::Path::new(&holder.pipe) {
-            return match pipe_mismatch_error(
-                paths,
-                deadline,
-                &holder,
-                "persisted named pipe path does not match daemon lock",
-                false,
-            )
-            .await
-            {
-                ClientError::NotRunning(sock) => {
-                    recheck_unlocked_discovery_until(paths, deadline, sock).await
-                }
-                err => Err(err),
-            };
-        }
-        if discovery.socket != pipe_name {
-            return match pipe_mismatch_error(
-                paths,
-                deadline,
-                &holder,
-                "discovery pipe path does not match run/pipe-name",
-                true,
-            )
-            .await
-            {
-                ClientError::NotRunning(sock) => {
-                    recheck_unlocked_discovery_until(paths, deadline, sock).await
-                }
-                err => Err(err),
-            };
-        }
-        let token = match self.resolve_token(paths.read_token_until(deadline).await) {
-            Ok(token) => token,
-            Err(ClientError::NotRunning(sock)) => {
-                return recheck_unlocked_discovery_until(paths, deadline, sock).await;
             }
-            Err(err) => return Err(err),
-        };
-        let (stream, server_pid, server_handle) =
-            match connect_named_pipe(&pipe_name, deadline, Some(holder.pid)).await {
-                Ok(conn) => conn,
-                Err(ClientError::NotRunning(sock)) => {
-                    return recheck_unlocked_discovery_until(paths, deadline, sock).await;
-                }
+            let token = match self.resolve_token(paths.read_token_until(deadline).await) {
+                Ok(token) => token,
+                Err(ClientError::NotRunning(sock)) => finish_or_retry_unlocked!(sock),
                 Err(err) => return Err(err),
             };
-        let ct = acl::process_creation_time(server_handle.as_handle()).map_err(|e| {
-            ClientError::ServerIdentity(format!(
-                "could not read named pipe server creation time: {e}"
-            ))
-        })?;
-        if ct != holder.creation_time {
-            return Err(ClientError::ServerIdentity(
-                "named pipe server creation time does not match daemon lock".into(),
-            ));
+            let (stream, server_pid, server_handle) =
+                match connect_named_pipe(&pipe_name, deadline, Some(holder.pid)).await {
+                    Ok(conn) => conn,
+                    Err(ClientError::NotRunning(sock)) => finish_or_retry_unlocked!(sock),
+                    Err(err) => return Err(err),
+                };
+            let ct = acl::process_creation_time(server_handle.as_handle()).map_err(|e| {
+                ClientError::ServerIdentity(format!(
+                    "could not read named pipe server creation time: {e}"
+                ))
+            })?;
+            if ct != holder.creation_time {
+                return Err(ClientError::ServerIdentity(
+                    "named pipe server creation time does not match daemon lock".into(),
+                ));
+            }
+            let pipe = stream.as_handle().try_clone_to_owned().ok();
+            let client = Client::start_detailed(
+                stream,
+                token.as_deref(),
+                &self.inner.options,
+                Some(self.clone()),
+                Some(deadline),
+                Some((server_pid, server_handle, pipe, Some(expected_inst))),
+                budget,
+            )
+            .await?;
+            return Ok(ConnectProbe::Connected(client));
         }
-        let pipe = stream.as_handle().try_clone_to_owned().ok();
-        let client = Client::start_detailed(
-            stream,
-            token.as_deref(),
-            &self.inner.options,
-            Some(self.clone()),
-            Some(deadline),
-            Some((server_pid, server_handle, pipe, Some(expected_inst))),
-            budget,
-        )
-        .await?;
-        Ok(ConnectProbe::Connected(client))
     }
 
     /// Connects, starting `fleetd` first when none is running. See
@@ -645,14 +658,25 @@ pub(crate) async fn pipe_mismatch_error_with(
 }
 
 #[cfg(windows)]
+enum UnlockedRecheck {
+    Missing,
+    Leftover(std::path::PathBuf),
+    Replaced(crate::paths::Discovery),
+}
+
+#[cfg(windows)]
 async fn recheck_unlocked_discovery_until(
     paths: &Paths,
     deadline: tokio::time::Instant,
+    observed: &crate::paths::Discovery,
     socket: std::path::PathBuf,
-) -> Result<ConnectProbe> {
+) -> Result<UnlockedRecheck> {
     match paths.read_discovery_until(deadline).await? {
-        None => Ok(ConnectProbe::MissingDiscovery),
-        Some(_) => Ok(ConnectProbe::LeftoverDiscovery(socket)),
+        None => Ok(UnlockedRecheck::Missing),
+        Some(fresh) if fresh != *observed && tokio::time::Instant::now() < deadline => {
+            Ok(UnlockedRecheck::Replaced(fresh))
+        }
+        Some(_) => Ok(UnlockedRecheck::Leftover(socket)),
     }
 }
 

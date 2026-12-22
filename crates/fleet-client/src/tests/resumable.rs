@@ -2695,3 +2695,131 @@ async fn windows_starting_pid_until_rejects_verification_past_deadline() {
         Some(pid)
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_status_probe_retries_replaced_discovery_within_deadline() {
+    use crate::paths::{LiveLockHolder, read_live_lock_holder_checked};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Replacement daemon publishes a distinct discovery record between an unlocked lock
+    // observation and the discovery reread; probe retries within the same deadline and connects.
+    let dm = Arc::new(FakeDaemon::start_private());
+    let replacement_bytes = std::fs::read(&dm.paths.discovery).unwrap();
+    let initial_pid = u32::from(std::process::id() == 1) + 1;
+    write_discovery_atomic(
+        &dm.paths.discovery,
+        initial_pid,
+        PathBuf::from(r"\\.\pipe\fleetd-000000000000beef"),
+    );
+    let conn = dm.connector();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_lock = Arc::clone(&calls);
+    let disc_path = dm.paths.discovery.clone();
+    let dm_srv = Arc::clone(&dm);
+    let srv = tokio::spawn(async move { dm_srv.accept().await });
+    let (connected, has_discovery) = conn
+        .probe_status_until_with_lock(dl, move |p, a| {
+            if calls_in_lock.fetch_add(1, Ordering::AcqRel) == 0 {
+                write_test_file(&disc_path, &replacement_bytes);
+                return Ok(LiveLockHolder::Unlocked);
+            }
+            read_live_lock_holder_checked(p, a)
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert!(has_discovery);
+    assert_eq!(connected.unwrap().daemon().pid, std::process::id());
+    let _server = srv.await.unwrap();
+
+    // An identical discovery record on reread classifies as leftover without retrying.
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+    fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+    write_discovery_atomic(
+        &paths.discovery,
+        initial_pid,
+        PathBuf::from(r"\\.\pipe\fleetd-000000000000cafe"),
+    );
+    let tmp_conn = crate::Connector::new(paths.clone(), ConnectOptions::default());
+    let same_calls = Arc::new(AtomicUsize::new(0));
+    let same_calls_in_lock = Arc::clone(&same_calls);
+    let (same_client, same_has_discovery) = tmp_conn
+        .probe_status_until_with_lock(dl, move |_, _| {
+            same_calls_in_lock.fetch_add(1, Ordering::AcqRel);
+            Ok(LiveLockHolder::Unlocked)
+        })
+        .await
+        .unwrap();
+    assert_eq!(same_calls.load(Ordering::Acquire), 1);
+    assert!(same_client.is_none());
+    assert!(same_has_discovery);
+
+    // An already-expired deadline stops before probing.
+    let expired_calls = Arc::new(AtomicUsize::new(0));
+    let expired_calls_in_lock = Arc::clone(&expired_calls);
+    let expired_res = tmp_conn
+        .probe_status_until_with_lock(tokio::time::Instant::now(), move |_, _| {
+            expired_calls_in_lock.fetch_add(1, Ordering::AcqRel);
+            Ok(LiveLockHolder::Unlocked)
+        })
+        .await;
+    assert_eq!(expired_calls.load(Ordering::Acquire), 0);
+    assert!(
+        matches!(
+            expired_res,
+            Err(ClientError::Timeout {
+                method: "connect",
+                ..
+            })
+        ),
+        "expected Timeout on expired deadline, got {expired_res:?}"
+    );
+
+    // Repeating discovery changes stop when the shared deadline expires.
+    let churn_calls = Arc::new(AtomicUsize::new(0));
+    let churn_calls_in_lock = Arc::clone(&churn_calls);
+    let churn_stopped = Arc::new(std::sync::Mutex::new(false));
+    let churn_stopped_in_lock = Arc::clone(&churn_stopped);
+    let churn_disc = paths.discovery.clone();
+    let short_dl = tokio::time::Instant::now() + Duration::from_millis(50);
+    let started = tokio::time::Instant::now();
+    let churn_res = tmp_conn
+        .probe_status_until_with_lock(short_dl, move |_, active| {
+            let stopped = churn_stopped_in_lock.lock().unwrap();
+            if *stopped || !active() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            let n = churn_calls_in_lock.fetch_add(1, Ordering::AcqRel);
+            let next_pid = u32::try_from(10_000 + n).unwrap();
+            write_discovery_atomic(
+                &churn_disc,
+                next_pid,
+                PathBuf::from(format!(r"\\.\pipe\fleetd-{next_pid:016x}")),
+            );
+            Ok(LiveLockHolder::Unlocked)
+        })
+        .await;
+    let elapsed = started.elapsed();
+    *churn_stopped.lock().unwrap() = true;
+    assert!(churn_calls.load(Ordering::Acquire) >= 1);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "discovery replacement retry exceeded deadline: {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            churn_res,
+            Ok((None, true))
+                | Err(ClientError::Timeout {
+                    method: "connect",
+                    ..
+                })
+        ),
+        "expected deadline stop or leftover classification, got {churn_res:?}"
+    );
+}
