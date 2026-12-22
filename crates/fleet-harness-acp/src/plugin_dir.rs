@@ -105,10 +105,44 @@ pub(crate) fn home_forms_thread_calls() -> usize {
     HOME_FORMS_THREAD_CALLS.with(std::cell::Cell::get)
 }
 
+#[cfg(all(windows, test))]
+type SharingRetryHook = Box<dyn FnMut(usize)>;
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static SHARING_RETRY_HOOK: std::cell::RefCell<Option<SharingRetryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn with_sharing_retry_hook<R>(
+    hook: impl FnMut(usize) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<SharingRetryHook>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SHARING_RETRY_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = SHARING_RETRY_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _reset = Reset(prev);
+    f()
+}
+
 #[cfg(windows)]
 pub(crate) fn retry_sharing<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let deadline = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
-    fleet_core::win_fs::retry_sharing_until(deadline, op, |_| {})
+    fleet_core::win_fs::retry_sharing_until(deadline, op, |attempt| {
+        #[cfg(test)]
+        SHARING_RETRY_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(attempt);
+            }
+        });
+        #[cfg(not(test))]
+        let _ = attempt;
+    })
 }
 
 #[cfg(windows)]
@@ -3523,12 +3557,24 @@ mod tests {
         write_and_seal_stage(&stage, &files).unwrap();
         let expected_id = identity_from_handle(&stage.stage_h, &stage.path).unwrap();
         assert!(publish_rename_stage(&stage, &base, &target).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let retries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retries_hook = std::sync::Arc::clone(&retries);
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
             drop(stage);
         });
-        let (reused_dir, reused_id) = publish(&base, hash, &files).unwrap();
+        let (reused_dir, reused_id) = with_sharing_retry_hook(
+            move |_| {
+                if retries_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                    let _ = tx.send(());
+                }
+            },
+            || publish(&base, hash, &files),
+        )
+        .unwrap();
         releaser.join().unwrap();
+        assert!(retries.load(std::sync::atomic::Ordering::Acquire) >= 1);
         assert_eq!((reused_dir, reused_id), (target.clone(), expected_id));
         assert_eq!(names(&base), vec![hash]);
         unseal(&target);

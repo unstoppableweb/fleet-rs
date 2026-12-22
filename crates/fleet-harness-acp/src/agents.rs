@@ -713,7 +713,7 @@ impl AcpAgentConfig {
         let workspace = cwd.clone();
         let (agent, workspace) = tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
-            let (workspace, ws_id, ws_h) = resolve_windows_ri_workspace(&workspace)?;
+            let (workspace, ws_id, ws_h, ws_final) = resolve_windows_ri_workspace(&workspace)?;
             #[cfg(all(windows, test))]
             if let Some(hook) = &agent.ws_resolve_hook {
                 hook(&workspace);
@@ -738,7 +738,7 @@ impl AcpAgentConfig {
                 if inside {
                     return Err(HarnessError::Unsupported("ri state inside workspace"));
                 }
-                verify_windows_ri_workspace_path(&workspace, &ws_h)?;
+                verify_windows_ri_workspace_path(&workspace, &ws_h, &ws_final)?;
             }
             #[cfg(not(windows))]
             if path_is_inside(&state, &checked_home, &workspace) {
@@ -936,7 +936,15 @@ fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
 #[cfg(windows)]
 fn resolve_windows_ri_workspace(
     workspace: &Path,
-) -> Result<(PathBuf, fleet_core::win_fs::StableFileId, std::fs::File), HarnessError> {
+) -> Result<
+    (
+        PathBuf,
+        fleet_core::win_fs::StableFileId,
+        std::fs::File,
+        PathBuf,
+    ),
+    HarnessError,
+> {
     use std::path::{Component, Prefix};
 
     use fleet_core::win_fs as w;
@@ -975,13 +983,14 @@ fn resolve_windows_ri_workspace(
     let Some(raw) = final_ws.to_str() else {
         return Err(HarnessError::Unsupported("ri needs UTF-8 launch paths"));
     };
-    Ok((PathBuf::from(w::strip_verbatim(raw)), ws_id, ws_h))
+    Ok((PathBuf::from(w::strip_verbatim(raw)), ws_id, ws_h, final_ws))
 }
 
 #[cfg(windows)]
 fn verify_windows_ri_workspace_path(
     workspace: &Path,
     pinned: &std::fs::File,
+    expected_final: &Path,
 ) -> Result<(), HarnessError> {
     use fleet_core::win_fs as w;
 
@@ -989,12 +998,19 @@ fn verify_windows_ri_workspace_path(
     let pinned_id = w::file_identity(pinned)
         .and_then(|info| info.stable_id())
         .map_err(|_| changed())?;
-    let current = w::open_dir_walk_no_follow(workspace).map_err(|_| changed())?;
+    let pinned_final = w::handle_final_path(pinned).map_err(|_| changed())?;
+    let current = w::resolve_local_reparse_handle_with(workspace, &mut |d| {
+        w::ensure_local_drive_letter(d).is_ok()
+    })
+    .map_err(|_| changed())?;
     w::ensure_handle_on_local_disk(&current).map_err(|_| changed())?;
     let info = w::file_identity(&current).map_err(|_| changed())?;
+    let current_final = w::handle_final_path(&current).map_err(|_| changed())?;
     if !info.is_dir()
         || info.is_reparse_point()
         || info.stable_id().map_err(|_| changed())? != pinned_id
+        || !w::path_eq_ci(&current_final, &pinned_final)
+        || !w::path_eq_ci(&current_final, expected_final)
     {
         return Err(changed());
     }
@@ -1708,28 +1724,66 @@ mod tests {
 
         let home_h = w::open_dir_walk_no_follow(&home).unwrap();
         let held = acl::create_private_child_dir_new(&home_h, std::ffi::OsStr::new("acp")).unwrap();
-        let (_, ws_id, _ws_h) = resolve_windows_ri_workspace(&ws).unwrap();
+        let (_, ws_id, _ws_h, _) = resolve_windows_ri_workspace(&ws).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retries_hook = Arc::clone(&retries);
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
             drop(held);
         });
-        assert!(!windows_state_inside_workspace(ws_id, &home, "state-id").unwrap());
+        let inside = crate::plugin_dir::with_sharing_retry_hook(
+            move |_| {
+                if retries_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                    let _ = tx.send(());
+                }
+            },
+            || windows_state_inside_workspace(ws_id, &home, "state-id"),
+        )
+        .unwrap();
         releaser.join().unwrap();
+        assert!(!inside);
+        assert!(retries.load(std::sync::atomic::Ordering::Acquire) >= 1);
 
-        let swap_home = tmp.path().join("swap-home");
-        acl::ensure_private_dir(&swap_home).unwrap();
-        let mut agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &swap_home);
-        let moved = tmp.path().join("ws-moved");
-        agent.ws_resolve_hook = Some(Arc::new(move |resolved: &Path| {
-            std::fs::rename(resolved, &moved).unwrap();
-            std::fs::create_dir(resolved).unwrap();
-        }));
-        let mut cwd = ws.clone();
-        let err = agent.ri_launch(&mut cwd).await.unwrap_err();
-        assert!(matches!(
-            err,
-            HarnessError::Unsupported("ri workspace changed during launch")
-        ));
-        assert!(!swap_home.join("acp").exists());
+        // Local reparse ancestor matching the pinned handle and final path is accepted.
+        let (real_parent, junc_parent) = (
+            tmp.path().join("real-parent"),
+            tmp.path().join("junc-parent"),
+        );
+        let nested_ws = real_parent.join("nested-ws");
+        std::fs::create_dir_all(&nested_ws).unwrap();
+        w::create_ntfs_junction(&junc_parent, &real_parent).unwrap();
+        let junc_ws = junc_parent.join("nested-ws");
+        let (_, _, nested_h, nested_final) = resolve_windows_ri_workspace(&junc_ws).unwrap();
+        verify_windows_ri_workspace_path(&junc_ws, &nested_h, &nested_final).unwrap();
+        drop(nested_h);
+
+        // Swapping workspace to a new directory or a junction redirect is refused.
+        let other_dir = tmp.path().join("ws-other");
+        std::fs::create_dir(&other_dir).unwrap();
+        for swap_kind in [0u8, 1u8, 2u8] {
+            let swap_home = tmp.path().join(format!("swap-home-{swap_kind}"));
+            let swap_ws = tmp.path().join(format!("swap-ws-{swap_kind}"));
+            let moved = tmp.path().join(format!("swap-moved-{swap_kind}"));
+            acl::ensure_private_dir(&swap_home).unwrap();
+            std::fs::create_dir(&swap_ws).unwrap();
+            let mut agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &swap_home);
+            let other = other_dir.clone();
+            agent.ws_resolve_hook = Some(Arc::new(move |resolved: &Path| {
+                std::fs::rename(resolved, &moved).unwrap();
+                match swap_kind {
+                    0 => std::fs::create_dir(resolved).unwrap(),
+                    1 => w::create_ntfs_junction(resolved, &other).unwrap(),
+                    _ => w::create_ntfs_junction(resolved, &moved).unwrap(),
+                }
+            }));
+            let mut cwd = swap_ws;
+            let err = agent.ri_launch(&mut cwd).await.unwrap_err();
+            assert!(matches!(
+                err,
+                HarnessError::Unsupported("ri workspace changed during launch")
+            ));
+            assert!(!swap_home.join("acp").exists());
+        }
     }
 }
