@@ -364,13 +364,14 @@ impl ImportService {
             })
             .collect();
         let seed = self.catalog_copy(plugin).await;
-        let (staging, name, description) = (
-            run.staging.clone(),
+        let (home, source, name, description) = (
+            run.home.clone(),
+            run.source,
             plugin.to_owned(),
             first.plugin_description.clone(),
         );
         let staged = tokio::task::spawn_blocking(move || {
-            wrapper::stage_skills(&staging, &name, &description, &inputs, seed)
+            wrapper::stage_skills(&home, source, &name, &description, &inputs, seed)
         })
         .await;
         let staged = match staged {

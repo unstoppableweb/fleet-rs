@@ -725,6 +725,10 @@ const MIGRATION_EMBEDDED_PLACEHOLDER: &str =
     "A secret placeholder is embedded in a larger value and has no managed secret slot";
 const MIGRATION_ARGUMENT_UNAVAILABLE: &str = "The wrapper passes a credential or placeholder in a command argument; configure it in fleet as an environment value";
 
+/// Upper byte limit for reading a wrapper plugin's `import.json` staging
+/// ledger (`1 MiB`), shared across migration discovery and import planning.
+pub const MAX_WRAPPER_LEDGER_BYTES: u64 = 1024 * 1024;
+
 #[derive(Deserialize)]
 struct WrapperLedger {
     version: u32,
@@ -802,6 +806,10 @@ fn is_regular_file(path: &Path) -> bool {
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
+    read_json_file_bounded(path, super::files::MAX_JSON_BYTES)
+}
+
+fn read_json_file_bounded(path: &Path, limit: u64) -> Option<Value> {
     #[cfg(windows)]
     let mut file = super::files::open_regular_no_follow(path).ok()?;
     #[cfg(not(windows))]
@@ -812,21 +820,23 @@ fn read_json_file(path: &Path) -> Option<Value> {
         fs::File::open(path).ok()?
     };
     let metadata = file.metadata().ok()?;
-    let limit = super::files::MAX_JSON_BYTES;
     if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
     let capacity = usize::try_from(metadata.len()).ok()?;
     let mut bytes = Vec::with_capacity(capacity);
-    file.by_ref().take(limit + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > limit {
+    file.by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if !u64::try_from(bytes.len()).is_ok_and(|n| n <= limit) {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
 }
 
 fn read_wrapper_ledger(wrapper: &Path) -> Option<String> {
-    let value = read_json_file(&wrapper.join("import.json"))?;
+    let value = read_json_file_bounded(&wrapper.join("import.json"), MAX_WRAPPER_LEDGER_BYTES)?;
     let ledger: WrapperLedger = serde_json::from_value(value).ok()?;
     if ledger.version != 1 || ledger.source != "canopy" {
         return None;
