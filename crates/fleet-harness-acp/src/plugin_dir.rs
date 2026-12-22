@@ -86,7 +86,7 @@ pub(crate) fn project(folders: &PluginFolders, roots: &[PathBuf]) -> Result<Proj
 }
 
 #[cfg(unix)]
-fn hide_home(error: &str, home: &Path) -> String {
+pub(crate) fn hide_home(error: &str, home: &Path) -> String {
     let forms: Vec<String> = [std::path::absolute(home).ok(), fs::canonicalize(home).ok()]
         .into_iter()
         .flatten()
@@ -96,7 +96,7 @@ fn hide_home(error: &str, home: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn hide_home(error: &str, home: &Path) -> String {
+pub(crate) fn hide_home(error: &str, home: &Path) -> String {
     use fleet_core::win_fs as w;
 
     // Always include the supplied home spelling lexically so non-local paths
@@ -426,58 +426,13 @@ fn real_dir(dir: &Path) -> Result<(), String> {
         )
     })?;
     drop(parent_ro);
-    match w::retry_sharing_with(
-        || w::open_child_metadata_allow_reparse(parent.dir(), &leaf),
-        |_| {},
-    ) {
-        Ok(existing) => {
-            let id = w::file_identity(&existing)
-                .map_err(|e| format!("reading {}: {e}", dir.display()))?;
-            if id.is_reparse_point() || !id.is_dir() {
-                return Err(format!(
-                    "{} is a symlink or a file; fleet needs a real folder inside FLEET_HOME",
-                    dir.display()
-                ));
-            }
-            drop(existing);
-            let child = w::retry_sharing_with(
-                || {
-                    w::open_child_no_follow(
-                        parent.dir(),
-                        &leaf,
-                        w::DIR_READ_ACCESS,
-                        w::SHARE_ALL,
-                        w::ChildDisposition::OpenExisting,
-                        w::ChildKind::Directory,
-                    )
-                },
-                |_| {},
-            )
-            .map_err(|e| map_level_err(dir, &e))?;
-            w::ensure_handle_on_local_disk(&child)
-                .map_err(|e| format!("reading {}: {e}", dir.display()))?;
-            acl::verify_private_handle(&child, true).map_err(|e| {
-                format!(
-                    "{} is not private to this user ({e}); fleet refuses it for plugin folders",
-                    dir.display()
-                )
-            })
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            drop(parent);
-            acl::ensure_private_dir(dir).map_err(|e| map_level_err(dir, &e))?;
-            let handle = w::open_dir_walk_no_follow(dir).map_err(|e| map_level_err(dir, &e))?;
-            w::ensure_handle_on_local_disk(&handle)
-                .map_err(|e| format!("reading {}: {e}", dir.display()))?;
-            acl::verify_private_handle(&handle, true).map_err(|e| {
-                format!(
-                    "{} is not private to this user ({e}); fleet refuses it for plugin folders",
-                    dir.display()
-                )
-            })
-        }
-        Err(e) => Err(map_level_err(dir, &e)),
-    }
+    tests::before_create_level(dir);
+    let child = acl::create_or_verify_private_child_dir(parent.dir(), &leaf)
+        .map_err(|e| map_level_err(dir, &e))?;
+    w::ensure_handle_on_local_disk(&child)
+        .map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    drop(parent);
+    Ok(())
 }
 
 /// Whether `meta` belongs to this user and group and others cannot write it.
@@ -806,7 +761,7 @@ fn walk_private_tree(
             if is_dir {
                 acl::verify_sealed_dir_handle(&child).map_err(acl_err)?;
             } else {
-                acl::verify_private_handle(&child, false).map_err(acl_err)?;
+                acl::verify_sealed_file_handle(&child).map_err(acl_err)?;
             }
             visit(&child, &rel, is_dir)?;
             if is_dir {
@@ -1245,9 +1200,6 @@ fn write_tree(stage: &Path, files: &FileMap) -> std::io::Result<()> {
         let mut file = acl::create_private_file_new(&dest)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        let mut perms = file.metadata()?.permissions();
-        perms.set_readonly(true);
-        file.set_permissions(perms)?;
     }
     Ok(())
 }
@@ -1260,6 +1212,25 @@ fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
     }
     fs::set_permissions(stage, fs::Permissions::from_mode(SEALED_DIR))?;
     fs::File::open(stage)?.sync_all()
+}
+
+#[cfg(windows)]
+fn seal_file(path: &Path) -> std::io::Result<()> {
+    use fleet_core::{win_fs as w, win_ipc_acl as acl};
+
+    let (parent, leaf) = w::open_parent_and_leaf_no_follow(path)?;
+    let handle = w::open_child_no_follow(
+        parent.dir(),
+        &leaf,
+        w::FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES | acl::WRITE_DAC,
+        w::SHARE_ALL,
+        w::ChildDisposition::OpenExisting,
+        w::ChildKind::File,
+    )?;
+    let mut perms = handle.metadata()?.permissions();
+    perms.set_readonly(true);
+    handle.set_permissions(perms)?;
+    acl::seal_private_file_handle(&handle)
 }
 
 #[cfg(windows)]
@@ -1283,6 +1254,9 @@ fn seal_dir(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
+    for path in files.keys() {
+        seal_file(&join_rel(stage, path.as_str()))?;
+    }
     for folder in folders_of(files).iter().rev() {
         seal_dir(&join_rel(stage, folder))?;
     }
@@ -1367,6 +1341,62 @@ fn open_unsealed_dir_for_discard(
 }
 
 #[cfg(windows)]
+fn open_unsealed_file_for_discard(
+    parent: &fs::File,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<fs::File> {
+    use fleet_core::{win_fs as w, win_ipc_acl as acl};
+
+    let file_acc = w::DELETE | FILE_WRITE_ATTRIBUTES | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+    match w::retry_sharing_with(
+        || {
+            w::open_child_no_follow(
+                parent,
+                leaf,
+                file_acc,
+                w::SHARE_ALL,
+                w::ChildDisposition::OpenExisting,
+                w::ChildKind::File,
+            )
+        },
+        |_| {},
+    ) {
+        Ok(file_h) => Ok(file_h),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let dac_h = w::retry_sharing_with(
+                || {
+                    w::open_child_no_follow(
+                        parent,
+                        leaf,
+                        w::FILE_READ_ATTRIBUTES | w::READ_CONTROL | acl::WRITE_DAC | w::SYNCHRONIZE,
+                        w::SHARE_ALL,
+                        w::ChildDisposition::OpenExisting,
+                        w::ChildKind::File,
+                    )
+                },
+                |_| {},
+            )?;
+            acl::unseal_private_file_handle(&dac_h)?;
+            drop(dac_h);
+            w::retry_sharing_with(
+                || {
+                    w::open_child_no_follow(
+                        parent,
+                        leaf,
+                        file_acc,
+                        w::SHARE_ALL,
+                        w::ChildDisposition::OpenExisting,
+                        w::ChildKind::File,
+                    )
+                },
+                |_| {},
+            )
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
 fn unlink_reparse_child(dir_h: &fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
     use fleet_core::win_fs as w;
 
@@ -1409,24 +1439,10 @@ fn discard(stage: &Path) -> Result<(), String> {
         return unlink_reparse_child(parent.dir(), &leaf).map_err(rm_err);
     }
     if !root_info.is_dir() {
-        let file_h = w::retry_sharing_with(
-            || {
-                w::open_child_no_follow(
-                    parent.dir(),
-                    &leaf,
-                    w::DELETE | FILE_WRITE_ATTRIBUTES | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE,
-                    w::SHARE_ALL,
-                    w::ChildDisposition::OpenExisting,
-                    w::ChildKind::File,
-                )
-            },
-            |_| {},
-        )
-        .map_err(rm_err)?;
+        let file_h = open_unsealed_file_for_discard(parent.dir(), &leaf).map_err(rm_err)?;
         clear_readonly_handle(&file_h).map_err(rm_err)?;
         return w::retry_sharing_with(|| w::delete_handle(&file_h), |_| {}).map_err(rm_err);
     }
-    let file_acc = w::DELETE | FILE_WRITE_ATTRIBUTES | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
     let root_h = open_unsealed_dir_for_discard(parent.dir(), &leaf).map_err(rm_err)?;
     drop(parent);
     let mut stack = vec![(root_h, false)];
@@ -1450,20 +1466,7 @@ fn discard(stage: &Path) -> Result<(), String> {
                 let child = open_unsealed_dir_for_discard(&dir_h, &name).map_err(rm_err)?;
                 subdirs.push((child, false));
             } else {
-                let file_h = w::retry_sharing_with(
-                    || {
-                        w::open_child_no_follow(
-                            &dir_h,
-                            &name,
-                            file_acc,
-                            w::SHARE_ALL,
-                            w::ChildDisposition::OpenExisting,
-                            w::ChildKind::File,
-                        )
-                    },
-                    |_| {},
-                )
-                .map_err(rm_err)?;
+                let file_h = open_unsealed_file_for_discard(&dir_h, &name).map_err(rm_err)?;
                 clear_readonly_handle(&file_h).map_err(rm_err)?;
                 w::retry_sharing_with(|| w::delete_handle(&file_h), |_| {}).map_err(rm_err)?;
             }
@@ -1500,6 +1503,8 @@ fn unique() -> String {
 mod tests {
     pub(super) fn after_seal(_: &std::path::Path) {}
     pub(super) fn after_rename(_: &std::path::Path) {}
+    #[cfg(windows)]
+    pub(super) fn before_create_level(_: &std::path::Path) {}
 }
 
 #[cfg(test)]
@@ -1528,6 +1533,21 @@ mod tests {
 
     pub(super) fn after_rename(dir: &Path) {
         AFTER_RENAME.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(dir);
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        static BEFORE_CREATE_LEVEL: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(windows)]
+    pub(super) fn before_create_level(dir: &Path) {
+        BEFORE_CREATE_LEVEL.with(|hook| {
             if let Some(hook) = hook.borrow().as_ref() {
                 hook(dir);
             }
@@ -1772,6 +1792,27 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn unseal_file_dacl(path: &Path) {
+        use fleet_core::{win_fs as w, win_ipc_acl as acl};
+        let Ok((parent, leaf)) = w::open_parent_and_leaf_no_follow(path) else {
+            return;
+        };
+        let Ok(handle) = w::open_child_no_follow(
+            parent.dir(),
+            &leaf,
+            w::FILE_GENERIC_READ | acl::WRITE_DAC,
+            w::SHARE_ALL,
+            w::ChildDisposition::OpenExisting,
+            w::ChildKind::File,
+        ) else {
+            return;
+        };
+        if acl::verify_sealed_file_handle(&handle).is_ok() {
+            acl::unseal_private_file_handle(&handle).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
     fn unseal(dir: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(dir) else {
             return;
@@ -1781,15 +1822,19 @@ mod tests {
         }
         if meta.is_dir() {
             unseal_dir_dacl(dir);
+        } else {
+            unseal_file_dacl(dir);
         }
         set_readonly(dir, false);
         if meta.is_dir() {
             for (rel, _) in tree(dir) {
                 let path = dir.join(rel);
-                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-                    && !is_symlink_or_reparse(&path)
-                {
-                    unseal_dir_dacl(&path);
+                if !is_symlink_or_reparse(&path) {
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        unseal_dir_dacl(&path);
+                    } else {
+                        unseal_file_dacl(&path);
+                    }
                 }
                 set_readonly(&path, false);
             }
@@ -2575,8 +2620,10 @@ mod tests {
                     let path = dir.join(&rel);
                     if path.is_dir() {
                         dirs.push(path);
-                    } else {
+                    } else if what == "hard link" && rel == ".agents/plugins/alpha/plugin.json" {
                         set_readonly(&path, true);
+                    } else {
+                        seal_file(&path).unwrap();
                     }
                 }
                 for path in dirs.into_iter().rev() {
@@ -3032,5 +3079,88 @@ mod tests {
         set_readonly(&ext_link, false);
         std::fs::remove_file(&ext_link).unwrap();
         discard(&stage).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_level_refuses_concurrent_unprotected_dir_without_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        make_home(&home);
+        let acp = home.join("acp");
+
+        let acl_snapshot = |path: &Path| {
+            let out = hidden_cmd("icacls")
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&captured);
+        BEFORE_CREATE_LEVEL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                std::fs::create_dir(dir).unwrap();
+                *slot.lock().unwrap() = Some(acl_snapshot(dir));
+            }));
+        });
+        let result = private_level(&acp);
+        BEFORE_CREATE_LEVEL.with(|hook| *hook.borrow_mut() = None);
+
+        let err = result.unwrap_err();
+        assert!(err.contains("not private to this user"), "{err}");
+        let before = captured.lock().unwrap().take().unwrap();
+        assert_eq!(acl_snapshot(&acp), before, "existing DACL must not change");
+        let h = fleet_core::win_fs::open_dir_walk_no_follow(&acp).unwrap();
+        assert!(fleet_core::win_ipc_acl::verify_private_handle(&h, true).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sealed_file_denies_rename_delete_rejects_unsealed_reuse_and_discards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = plugin(&tmp.path().join("catalog"), "alpha", "one");
+        let home = tmp.path().join("home");
+        make_home(&home);
+
+        let dir = project(&folders(&home), std::slice::from_ref(&a))
+            .unwrap()
+            .dir
+            .unwrap()
+            .0;
+        let published_file = dir.join(".agents/plugins/alpha/plugin.json");
+        let moved_file = tmp.path().join("moved-plugin.json");
+
+        let rename_err = std::fs::rename(&published_file, &moved_file).unwrap_err();
+        assert_eq!(
+            rename_err.kind(),
+            ErrorKind::PermissionDenied,
+            "rename of sealed file must fail: {rename_err}"
+        );
+        let remove_err = std::fs::remove_file(&published_file).unwrap_err();
+        assert_eq!(
+            remove_err.kind(),
+            ErrorKind::PermissionDenied,
+            "delete of sealed file must fail: {remove_err}"
+        );
+
+        // Unsealing the file DACL while keeping FILE_ATTRIBUTE_READONLY prevents reuse.
+        unseal_file_dacl(&published_file);
+        assert!(
+            std::fs::metadata(&published_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        let next = project(&folders(&home), &[a]).unwrap().dir.unwrap().0;
+        assert_eq!(next, PathBuf::from(format!("{}-1", dir.display())));
+
+        // Cleanup removes sealed directories and sealed files with zero leftovers.
+        discard(&next).unwrap();
+        assert!(!next.exists(), "sealed tree must be removed cleanly");
+        unseal(&dir);
     }
 }

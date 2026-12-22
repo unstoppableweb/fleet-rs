@@ -12732,8 +12732,12 @@ cacheable. Seed, checkout, and trash cleanup use `remove_dir_all_repairing` on
 every platform (widening owner directory permissions on Unix; retrying sharing
 errors and unlinking multiply-linked read-only files via
 `FileDispositionInfoEx` `IGNORE_READONLY_ATTRIBUTE` on Windows). `fleet-github`
-suppresses console creation for its `gh` helper. Daemon worktree wiring,
-harness adapters, and the GUI follow in later changes.
+suppresses console creation for its `gh` helper. `fleet-harness-acp` supports
+Windows plugin-directory projection (sealed owner-only directory and file DACLs,
+handle-relative no-reparse checks, and home path masking) and Windows `ri`
+executable identity and workspace containment checks. Remaining ACP/Claude/Codex
+harness adapter porting, daemon worktree wiring, and the GUI follow in later
+changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain, the Linux

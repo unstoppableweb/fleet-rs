@@ -236,6 +236,11 @@ pub struct KnownAgentCaps {
 #[cfg(feature = "test-support")]
 pub type SteerInputGate = Arc<parking_lot::Mutex<Option<(Sender<()>, Receiver<()>)>>>;
 
+#[cfg(windows)]
+type ExecutableId = fleet_core::win_fs::StableFileId;
+#[cfg(not(windows))]
+type ExecutableId = (u64, u64);
+
 /// How to launch and talk to one ACP agent.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -269,7 +274,7 @@ pub struct AcpAgentConfig {
     pub required_account_proxy: Option<(EndpointApi, Option<CompactString>)>,
     pub(crate) routed: Option<Arc<Self>>,
     pub(crate) ri_fleet_home: Option<PathBuf>,
-    ri_executable: Option<(PathBuf, (u64, u64))>,
+    ri_executable: Option<(PathBuf, ExecutableId)>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,
@@ -666,9 +671,11 @@ impl AcpAgentConfig {
                 };
                 PathBuf::from(fleet_core::win_fs::strip_verbatim(raw))
             };
-            let home = crate::checked_fleet_home(&home).map_err(HarnessError::Unavailable)?;
+            let mask_home =
+                |err: String| HarnessError::Unavailable(crate::plugin_dir::hide_home(&err, &home));
+            let checked_home = crate::checked_fleet_home(&home).map_err(mask_home)?;
             let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
-            let acp_dir = home.join("acp");
+            let acp_dir = checked_home.join("acp");
             let ri_dir = acp_dir.join("ri");
             let state = ri_dir.join(HEXLOWER.encode(&digest));
             if path_is_inside(&state, &workspace) {
@@ -681,7 +688,10 @@ impl AcpAgentConfig {
             let args = ["--workspace", workspace_arg, "--state-dir", state_arg];
             agent.args.extend(args.map(str::to_owned));
             for directory in [&acp_dir, &ri_dir, &state] {
-                crate::private_level(directory).map_err(HarnessError::Unavailable)?;
+                crate::private_level(directory).map_err(|err| {
+                    let masked = crate::plugin_dir::hide_home(&err, &checked_home);
+                    mask_home(masked)
+                })?;
             }
             Ok((agent, workspace))
         })
@@ -869,20 +879,89 @@ fn path_is_inside(candidate: &Path, root: &Path) -> bool {
     candidate.starts_with(root)
 }
 
-fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, (u64, u64))> {
-    let path = path.canonicalize()?;
-    let metadata = path.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt as _;
-        (metadata.dev(), metadata.ino())
+#[cfg(windows)]
+fn validate_windows_local_drive_path(path: &Path) -> std::io::Result<u8> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::{Component, Prefix};
+
+    let invalid =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid executable path");
+    let mut comps = path.components();
+    let (drive, is_verbatim) = match comps.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) => (drive, false),
+            Prefix::VerbatimDisk(drive) => (drive, true),
+            _ => return Err(invalid()),
+        },
+        _ => return Err(invalid()),
     };
-    #[cfg(not(unix))]
-    let identity = (0, 0);
-    Ok((path, identity))
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return Err(invalid());
+    }
+    let mut has_leaf = false;
+    for comp in comps {
+        match comp {
+            Component::Normal(seg) if seg != "." && seg != ".." => has_leaf = true,
+            _ => return Err(invalid()),
+        }
+    }
+    if !has_leaf {
+        return Err(invalid());
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) || (is_verbatim && wide.contains(&u16::from(b'/'))) {
+        return Err(invalid());
+    }
+    let body = if is_verbatim { &wide[4..] } else { &wide[..] };
+    if body.len() <= 3 {
+        return Err(invalid());
+    }
+    let dot = u16::from(b'.');
+    let is_sep = |u: u16| u == u16::from(b'\\') || (!is_verbatim && u == u16::from(b'/'));
+    if body[3..]
+        .split(|&u| is_sep(u))
+        .any(|seg| seg == [dot] || seg == [dot, dot])
+    {
+        return Err(invalid());
+    }
+    Ok(drive)
+}
+
+fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, ExecutableId)> {
+    #[cfg(windows)]
+    {
+        let drive = validate_windows_local_drive_path(path)?;
+        fleet_core::win_fs::ensure_local_drive_letter(drive)?;
+        let file = fleet_core::win_fs::open_file_walk_no_follow(
+            path,
+            fleet_core::win_fs::FILE_READ_ATTRIBUTES,
+            fleet_core::win_fs::SHARE_ALL,
+        )?;
+        fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+        let info = fleet_core::win_fs::file_identity(&file)?;
+        if info.is_dir() || info.is_reparse_point() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let identity = info.stable_id()?;
+        let final_path = fleet_core::win_fs::handle_final_path(&file)?;
+        Ok((final_path, identity))
+    }
+    #[cfg(not(windows))]
+    {
+        let path = path.canonicalize()?;
+        let metadata = path.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = (0, 0);
+        Ok((path, identity))
+    }
 }
 
 #[cfg(test)]
@@ -1063,5 +1142,104 @@ mod tests {
             .unwrap();
         assert!(launched.args.iter().any(|arg| arg == "--state-dir"));
         assert!(sibling_home.join("acp").join("ri").is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ri_launch_command_refuses_replaced_windows_executable() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&home).unwrap();
+        let binary = tmp.path().join("ri.exe");
+        let replacement = tmp.path().join("ri-other.exe");
+        let kept_old = tmp.path().join("ri-old.exe");
+        std::fs::write(&binary, b"first").unwrap();
+        std::fs::write(&replacement, b"second").unwrap();
+
+        let agent = AcpAgentConfig::ri(&binary, &home);
+        assert!(agent.launch_command().is_ok());
+
+        // Move the original aside so the replacement carries a distinct file ID.
+        std::fs::rename(&binary, &kept_old).unwrap();
+        std::fs::rename(&replacement, &binary).unwrap();
+        let err = agent.launch_command().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HarnessError::Unavailable(ref msg)
+                    if msg == "Check [ri].binary and restart fleetd"
+            ),
+            "expected unavailable error for replaced binary, got {err:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ri_launch_masks_windows_fleet_home_in_errors() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let tmp_str = tmp.path().to_string_lossy().into_owned();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+
+        // Unprotected home error masks the configured home path.
+        let bad_home = tmp.path().join("unprotected-home");
+        std::fs::create_dir(&bad_home).unwrap();
+        let agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &bad_home);
+        let mut cwd = workspace.clone();
+        let err = agent.ri_launch(&mut cwd).await.unwrap_err();
+        let HarnessError::Unavailable(home_msg) = err else {
+            panic!("expected unavailable error, got {err:?}");
+        };
+        assert!(home_msg.contains("$FLEET_HOME"), "{home_msg}");
+        assert!(!home_msg.contains(&tmp_str), "{home_msg}");
+
+        // Unprotected state parent under a private home masks the home path.
+        let good_home = tmp.path().join("private-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&good_home).unwrap();
+        std::fs::create_dir(good_home.join("acp")).unwrap();
+        let agent2 = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &good_home);
+        let mut cwd2 = workspace.clone();
+        let err2 = agent2.ri_launch(&mut cwd2).await.unwrap_err();
+        let HarnessError::Unavailable(level_msg) = err2 else {
+            panic!("expected unavailable error, got {err2:?}");
+        };
+        assert!(level_msg.contains("$FLEET_HOME"), "{level_msg}");
+        assert!(!level_msg.contains(&tmp_str), "{level_msg}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_executable_identity_rejects_unc_relative_device_and_dot_paths() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let binary = tmp.path().join("ri.exe");
+        std::fs::write(&binary, b"bin").unwrap();
+        assert!(executable_identity(&binary).is_ok());
+
+        let parent_traversal = tmp.path().join("sub").join("..").join("ri.exe");
+        let cur_dir_path = tmp.path().join(".").join("ri.exe");
+        for rejected in [
+            Path::new(r"\\server\share\ri.exe"),
+            Path::new(r"\\?\UNC\server\share\ri.exe"),
+            Path::new(r"\\.\C:\ri.exe"),
+            Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\ri.exe"),
+            Path::new(r"\\?\C:/ri.exe"),
+            Path::new("ri.exe"),
+            Path::new(r".\ri.exe"),
+            Path::new(r"..\ri.exe"),
+            Path::new(r"\ri.exe"),
+            Path::new(r"C:ri.exe"),
+            Path::new(r"C:\"),
+            Path::new(r"C:\dir\..\ri.exe"),
+            parent_traversal.as_path(),
+            cur_dir_path.as_path(),
+        ] {
+            let err = executable_identity(rejected).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {}, got {err}",
+                rejected.display()
+            );
+        }
     }
 }

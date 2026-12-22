@@ -515,7 +515,7 @@ const FILE_APPEND_DATA: u32 = 0x0000_0004;
 const FILE_WRITE_EA: u32 = 0x0000_0010;
 const FILE_DELETE_CHILD: u32 = 0x0000_0040;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-const SEALED_DIR_ALLOWED_MASK: u32 =
+const SEALED_ALLOWED_MASK: u32 =
     win_fs::FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | WRITE_DAC | GENERIC_READ | GENERIC_EXECUTE;
 const UNTRUSTED_WRITE_MASK: u32 = WRITE_DAC
     | WRITE_OWNER
@@ -746,15 +746,17 @@ fn verify_private_handle_step(file: &File, expect_dir: bool, step: Step<'_>) -> 
     chk(has_owner, "DACL missing full owner access")
 }
 
-/// Verifies `dir` is a non-reparse directory owned by the current user with a protected
-/// owner-only read/traverse DACL that grants no write, child-creation, or delete rights.
-pub fn verify_sealed_dir_handle(dir: &File) -> io::Result<()> {
+fn verify_sealed_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
     let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
-    let id = win_fs::file_identity(dir)?;
-    chk(!id.is_reparse_point() && id.is_dir(), "bad directory type")?;
+    let id = win_fs::file_identity(handle)?;
+    let t_ok = !id.is_reparse_point() && id.is_dir() == expect_dir;
+    chk(
+        t_ok && (expect_dir || id.links == 1),
+        "bad type or hard link",
+    )?;
     let _ = id.stable_id()?;
     let (_ub, usid) = current_user_sid()?;
-    let (sd, ow, dc, _guard) = query_owner_and_dacl(dir)?;
+    let (sd, ow, dc, _guard) = query_owner_and_dacl(handle)?;
     let (mut ctrl, mut rev) = (0u16, 0u32);
     let (cp, rp) = (&raw mut ctrl, &raw mut rev);
     // SAFETY: `ow`, `usid`, and `sd` are valid inside `_guard` (`SE_DACL_PROTECTED` = 0x1000).
@@ -764,6 +766,11 @@ pub fn verify_sealed_dir_handle(dir: &File) -> io::Result<()> {
         && unsafe { GetSecurityDescriptorControl(sd, cp, rp) != 0 }
         && (ctrl & 0x1000) != 0;
     chk(ok, "non-owner, unprotected, or null DACL")?;
+    let req = if expect_dir {
+        win_fs::DIR_READ_ACCESS
+    } else {
+        win_fs::FILE_GENERIC_READ
+    };
     let mut has_owner_read = false;
     for idx in 0..acl_ace_count(dc, NOOP)? {
         let (flags, mask, sid) = read_allowed_ace(dc, idx, NOOP)?;
@@ -771,46 +778,115 @@ pub fn verify_sealed_dir_handle(dir: &File) -> io::Result<()> {
         chk(unsafe { EqualSid(sid, usid) != 0 }, "foreign ACE SID")?;
         let eff = expand_file_access(mask);
         chk(
-            (mask & !SEALED_DIR_ALLOWED_MASK) == 0 && (eff & !SEALED_DIR_ALLOWED_MASK) == 0,
-            "sealed directory DACL grants write or delete rights",
+            (mask & !SEALED_ALLOWED_MASK) == 0 && (eff & !SEALED_ALLOWED_MASK) == 0,
+            "sealed DACL grants write or delete rights",
         )?;
-        has_owner_read |=
-            (flags & 0x08) == 0 && (eff & win_fs::DIR_READ_ACCESS) == win_fs::DIR_READ_ACCESS;
+        has_owner_read |= (flags & 0x08) == 0 && (eff & req) == req;
     }
-    chk(
-        has_owner_read,
-        "sealed directory DACL missing owner read access",
-    )
+    chk(has_owner_read, "sealed DACL missing owner read access")
+}
+
+fn seal_private_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
+    let id = win_fs::file_identity(handle)?;
+    if id.is_reparse_point() || id.is_dir() != expect_dir || (!expect_dir && id.links != 1) {
+        return Err(denied("bad type or hard link"));
+    }
+    let _ = id.stable_id()?;
+    let (_ub, usid) = current_user_sid()?;
+    let (_, owner, _, _guard) = query_owner_and_dacl(handle)?;
+    verify_strict_owner(owner, usid)?;
+    let sd = OwnerOnlySd::for_user_ace("A;;0x001600a9")?;
+    apply_protected_dacl(handle, sd.raw_descriptor())?;
+    verify_sealed_handle(handle, expect_dir)
+}
+
+fn unseal_private_handle(handle: &File, expect_dir: bool) -> io::Result<()> {
+    let id = win_fs::file_identity(handle)?;
+    if id.is_reparse_point() || id.is_dir() != expect_dir || (!expect_dir && id.links != 1) {
+        return Err(denied("bad type or hard link"));
+    }
+    let _ = id.stable_id()?;
+    let (_ub, usid) = current_user_sid()?;
+    let (_, owner, _, _guard) = query_owner_and_dacl(handle)?;
+    verify_strict_owner(owner, usid)?;
+    let ace = if expect_dir { "A;OICI;FA" } else { "A;;FA" };
+    let sd = OwnerOnlySd::for_user_ace(ace)?;
+    apply_protected_dacl(handle, sd.raw_descriptor())?;
+    verify_private_handle(handle, expect_dir)
+}
+
+/// Verifies `dir` is a non-reparse directory owned by the current user with a protected
+/// owner-only read/traverse DACL granting no write, child-creation, or delete rights.
+pub fn verify_sealed_dir_handle(dir: &File) -> io::Result<()> {
+    verify_sealed_handle(dir, true)
 }
 
 /// Applies a protected owner-only read/traverse DACL (`WRITE_DAC` retained for cleanup) to `dir`.
 pub fn seal_private_dir_handle(dir: &File) -> io::Result<()> {
-    let id = win_fs::file_identity(dir)?;
-    if id.is_reparse_point() || !id.is_dir() {
-        return Err(denied("bad directory type"));
-    }
-    let _ = id.stable_id()?;
-    let (_ub, usid) = current_user_sid()?;
-    let (_, owner, _, _guard) = query_owner_and_dacl(dir)?;
-    verify_strict_owner(owner, usid)?;
-    let sd = OwnerOnlySd::for_user_ace("A;;0x001600a9")?;
-    apply_protected_dacl(dir, sd.raw_descriptor())?;
-    verify_sealed_dir_handle(dir)
+    seal_private_handle(dir, true)
 }
 
-/// Restores the protected owner-only full-control DACL (`O:{sid}D:P(A;OICI;FA;;;{sid})`) on `dir`.
+/// Applies the protected owner-only full-control DACL (`O:{sid}D:P(A;OICI;FA;;;{sid})`) to `dir`.
 pub fn unseal_private_dir_handle(dir: &File) -> io::Result<()> {
-    let id = win_fs::file_identity(dir)?;
-    if id.is_reparse_point() || !id.is_dir() {
-        return Err(denied("bad directory type"));
-    }
-    let _ = id.stable_id()?;
-    let (_ub, usid) = current_user_sid()?;
-    let (_, owner, _, _guard) = query_owner_and_dacl(dir)?;
-    verify_strict_owner(owner, usid)?;
+    unseal_private_handle(dir, true)
+}
+
+/// Verifies `file` is a single-link non-reparse file owned by the current user with a protected
+/// owner-only read/execute DACL granting no write or delete rights.
+pub fn verify_sealed_file_handle(file: &File) -> io::Result<()> {
+    verify_sealed_handle(file, false)
+}
+
+/// Applies a protected owner-only read/execute DACL (`WRITE_DAC` retained for cleanup) to `file`.
+pub fn seal_private_file_handle(file: &File) -> io::Result<()> {
+    seal_private_handle(file, false)
+}
+
+/// Applies the protected owner-only full-control DACL (`O:{sid}D:P(A;;FA;;;{sid})`) to `file`.
+pub fn unseal_private_file_handle(file: &File) -> io::Result<()> {
+    unseal_private_handle(file, false)
+}
+
+/// Creates a new private child directory relative to `parent`, or verifies an existing child
+/// directory without modifying its DACL.
+pub fn create_or_verify_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
     let sd = OwnerOnlySd::for_user_ace("A;OICI;FA")?;
-    apply_protected_dacl(dir, sd.raw_descriptor())?;
-    verify_private_handle(dir, true)
+    let acc = win_fs::DIR_READ_ACCESS;
+    let deadline = Instant::now() + SHARING_RETRY_BUDGET;
+    // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
+    match unsafe {
+        win_fs::open_child_no_follow_sd(
+            parent,
+            name,
+            acc | win_fs::DELETE,
+            0,
+            win_fs::ChildDisposition::CreateNew,
+            win_fs::ChildKind::Directory,
+            sd.raw_descriptor(),
+        )
+    } {
+        Ok(dir) => {
+            if let Err(err) = verify_private_handle(&dir, true) {
+                return Err(win_fs::delete_handle_on_error(&dir, err));
+            }
+            Ok(dir)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = retry_sharing_until(deadline, || {
+                win_fs::open_child_no_follow(
+                    parent,
+                    name,
+                    acc,
+                    win_fs::SHARE_ALL,
+                    win_fs::ChildDisposition::OpenExisting,
+                    win_fs::ChildKind::Directory,
+                )
+            })?;
+            verify_private_handle(&existing, true)?;
+            Ok(existing)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn is_verbatim_or_device(path: &Path) -> bool {

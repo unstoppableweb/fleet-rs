@@ -78,6 +78,10 @@ mod plugin_dir {
     pub(crate) fn is_same_folder(_dir: &Path, _id: (u64, u64)) -> bool {
         false
     }
+
+    pub(crate) fn hide_home(error: &str, _home: &Path) -> String {
+        error.to_owned()
+    }
 }
 mod pool;
 mod question_form;
