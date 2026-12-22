@@ -163,20 +163,46 @@ pub async fn sweep(path: &Path) -> crate::Result<()> {
 
 #[cfg(windows)]
 async fn sweep_windows(path: &Path) -> crate::Result<()> {
+    let path = path.to_path_buf();
+    sweep_windows_with(Arc::new(Instant::now), move |deadline, now, cancelled| {
+        sweep_blocking(&path, deadline, now.as_ref(), &cancelled)
+    })
+    .await
+}
+
+#[cfg(windows)]
+async fn sweep_windows_with<W>(
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    worker: W,
+) -> crate::Result<()>
+where
+    W: FnOnce(
+            Instant,
+            Arc<dyn Fn() -> Instant + Send + Sync>,
+            Arc<AtomicBool>,
+        ) -> crate::Result<()>
+        + Send
+        + 'static,
+{
     struct CancelOnDrop(Arc<AtomicBool>);
     impl Drop for CancelOnDrop {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
     }
+    let deadline = now() + platform::SWEEP_DEADLINE;
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(Arc::clone(&cancelled));
     let task_cancelled = Arc::clone(&cancelled);
-    let path = path.to_path_buf();
+    let task_now = Arc::clone(&now);
     let outer = platform::SWEEP_DEADLINE + platform::ASYNC_SWEEP_GRACE;
-    match tokio::time::timeout(
+    let result = match tokio::time::timeout(
         outer,
-        tokio::task::spawn_blocking(move || sweep_blocking(&path, &task_cancelled)),
+        tokio::task::spawn_blocking(move || {
+            platform::SweepDeadline::new(deadline, task_now.as_ref(), &task_cancelled)
+                .check("blocking worker dispatch")?;
+            worker(deadline, task_now, task_cancelled)
+        }),
     )
     .await
     {
@@ -196,7 +222,12 @@ async fn sweep_windows(path: &Path) -> crate::Result<()> {
                 ),
             })
         }
+    };
+    if result.is_ok() {
+        platform::SweepDeadline::new(deadline, now.as_ref(), &cancelled)
+            .check("async completion")?;
     }
+    result
 }
 
 /// The holder sweep requires process enumeration and start-time identities.
@@ -210,10 +241,14 @@ pub async fn sweep(_path: &std::path::Path) -> crate::Result<()> {
 }
 
 #[cfg(windows)]
-fn sweep_blocking(path: &Path, cancelled: &AtomicBool) -> crate::Result<()> {
-    let now = Instant::now;
-    let deadline =
-        platform::SweepDeadline::new(Instant::now() + platform::SWEEP_DEADLINE, &now, cancelled);
+fn sweep_blocking(
+    path: &Path,
+    deadline: Instant,
+    now: &(dyn Fn() -> Instant + Sync),
+    cancelled: &AtomicBool,
+) -> crate::Result<()> {
+    let deadline = platform::SweepDeadline::new(deadline, now, cancelled);
+    deadline.check("checkout root resolution")?;
     let (checkout_id, pinned_root) = platform::pin_checkout_dir(path, &deadline)?;
     deadline.check("ancestor walk")?;
     let excluded = platform::excluded_processes()?;
@@ -225,6 +260,9 @@ fn sweep_blocking(path: &Path, cancelled: &AtomicBool) -> crate::Result<()> {
             platform::verify_pinned_checkout_root(path, checkout_id, &pinned_root, &deadline)
         });
     drop(pinned_root);
+    if result.is_ok() {
+        deadline.check("sweep completion")?;
+    }
     result
 }
 
@@ -7337,6 +7375,64 @@ mod platform {
             verify_pinned_checkout_root(&dir, live_id, &live_pin, &dl).expect("recheck live pin");
             drop(live_pin);
             std::fs::remove_dir(&dir).expect("remove dir after pinned handle drops");
+        }
+
+        #[tokio::test]
+        async fn sweep_windows_enforces_single_deadline_across_queue_and_return() {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicUsize;
+
+            let base = Instant::now();
+            // (a) Queue delay past deadline before worker runs fails with TimedOut.
+            let q_calls = Arc::new(AtomicUsize::new(0));
+            let q_now: Arc<dyn Fn() -> Instant + Send + Sync> = Arc::new({
+                let q_calls = Arc::clone(&q_calls);
+                move || {
+                    if q_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        base
+                    } else {
+                        base + SWEEP_DEADLINE + Duration::from_secs(1)
+                    }
+                }
+            });
+            let q_err = super::super::sweep_windows_with(q_now, |_, _, _| {
+                panic!("worker must not run after queue wait exceeds deadline");
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(q_err, ProcError::Io { ref source, .. } if source.kind() == io::ErrorKind::TimedOut),
+                "expected TimedOut, got {q_err:?}"
+            );
+            assert!(q_err.to_string().contains("blocking worker dispatch"));
+
+            // (b) Clock advancing past deadline before async return fails with TimedOut.
+            let elapsed = Arc::new(AtomicBool::new(false));
+            let r_now: Arc<dyn Fn() -> Instant + Send + Sync> = Arc::new({
+                let elapsed = Arc::clone(&elapsed);
+                move || {
+                    if elapsed.load(Ordering::Acquire) {
+                        base + SWEEP_DEADLINE + Duration::from_secs(1)
+                    } else {
+                        base
+                    }
+                }
+            });
+            let r_err = super::super::sweep_windows_with(r_now, {
+                let elapsed = Arc::clone(&elapsed);
+                move |deadline, _, _| {
+                    assert_eq!(deadline, base + SWEEP_DEADLINE);
+                    elapsed.store(true, Ordering::Release);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(r_err, ProcError::Io { ref source, .. } if source.kind() == io::ErrorKind::TimedOut),
+                "expected TimedOut, got {r_err:?}"
+            );
+            assert!(r_err.to_string().contains("async completion"));
         }
     }
 }
