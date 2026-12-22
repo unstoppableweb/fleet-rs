@@ -12058,6 +12058,8 @@ Retries of accepted commands do not consume another attempt. Replies carry
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
+Slack sends and status reads require 1 to 1,024 UTF-8 bytes in each of these IDs.
+This limit lets status reads use IDs that earlier sends accepted.
 The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
 It contains no agent text. An unknown thread or message gives only `state: not_found`.
 The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps

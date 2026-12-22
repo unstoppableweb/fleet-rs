@@ -19,6 +19,7 @@ use fleet_core::{
         AdmitRefusal, LeaseEnd, MessagingChange, MintFailure, PairingOutcome, PairingRequest,
         PinRecord, RemoteControl, RemoteDevice, RemoteErrorReason, RemoteKind, RemoteMessaging,
         RemotePairing, RemotePairingLink, RemotePairingRequest, RemoteSession, RemoteState,
+        valid_slack_id,
     },
 };
 use fleet_harness::endpoint::Secret;
@@ -609,8 +610,11 @@ impl RemoteService {
         active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
     ) -> SlackReply {
         Self::check_slack_text(text)?;
-        let invalid = |key: &str| !(1..=1024).contains(&key.len());
-        if text.trim().is_empty() || [id, thread, message].into_iter().any(invalid) {
+        if text.trim().is_empty()
+            || !(1..=1024).contains(&id.len())
+            || !valid_slack_id(thread)
+            || !valid_slack_id(message)
+        {
             return Err(REFUSED);
         }
         let (mut result, duplicate) = {
