@@ -1395,6 +1395,114 @@ async fn removed_trash_root_keeps_the_worktree_tracked() -> TestResult {
     .await?
 }
 
+async fn fail_worktree_removal(env: &Env, wt: &Worktree) -> TestResult {
+    let trash = &env.paths.trash;
+    let saved = trash.with_extension("saved");
+    // Block creation of the trash directory, then restore the pinned inode.
+    std::fs::create_dir_all(trash)?;
+    std::fs::rename(trash, &saved)?;
+    std::fs::write(trash, "blocks the trash path")?;
+    let removal = env.kernel.worktrees.remove(wt.id, false).await;
+    std::fs::remove_file(trash)?;
+    std::fs::rename(saved, trash)?;
+    assert!(removal.is_err());
+    assert!(matches!(
+        env.kernel.worktrees.get(wt.id).await?.state,
+        WorktreeState::Failed { .. }
+    ));
+    assert!(wt.path.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_dirty_failed_worktree_needs_force() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    fail_worktree_removal(&env, &wt).await?;
+
+    let precious = wt.path.join("precious.txt");
+    std::fs::write(&precious, "work in progress")?;
+    let err = env
+        .kernel
+        .worktrees
+        .remove(wt.id, false)
+        .await
+        .expect_err("dirty checkout must survive");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("has uncommitted changes"));
+    assert_eq!(std::fs::read_to_string(precious)?, "work in progress");
+
+    env.kernel.worktrees.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    assert_eq!(
+        code(env.kernel.worktrees.get(wt.id).await),
+        ErrorCode::NotFound
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_clean_failed_worktree_without_force() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    fail_worktree_removal(&env, &wt).await?;
+
+    env.kernel.worktrees.remove(wt.id, false).await?;
+    assert!(!wt.path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_refuses_dirty_archived_worktree() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Archived;
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
+        .await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    assert_eq!(
+        kernel.worktrees.get(wt.id).await?.state,
+        WorktreeState::Archived
+    );
+    let precious = wt.path.join("precious.txt");
+    std::fs::write(&precious, "work in progress")?;
+    assert_eq!(
+        code(kernel.worktrees.remove(wt.id, false).await),
+        ErrorCode::Conflict
+    );
+    assert_eq!(std::fs::read_to_string(precious)?, "work in progress");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_refuses_failed_worktree_with_unreadable_status() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    fail_worktree_removal(&env, &wt).await?;
+
+    let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
+    std::fs::write(wt.path.join(index), "corrupt index")?;
+    assert!(git(&wt.path, &["status", "--porcelain"]).is_err());
+    let err = env
+        .kernel
+        .worktrees
+        .remove(wt.id, false)
+        .await
+        .expect_err("checkout with unreadable status must survive");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("could not read git status"));
+    assert!(err.message.contains("--force"));
+    assert!(wt.path.join("README").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
@@ -1662,6 +1770,38 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
         kernel.worktrees.remove(id, false).await?;
     }
     assert_eq!(kernel.worktrees.count(), 2, "keep + complete");
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_refuses_worktree_edited_after_removal_started() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Removing {
+        op: fleet_core::OperationId::new(),
+    };
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
+        .await?;
+    let precious = wt.path.join("precious.txt");
+    std::fs::write(&precious, "edited after the removal started")?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("removal recovery settled", || async {
+        !matches!(kernel.worktrees.get(wt.id).await, Ok(w) if matches!(w.state, WorktreeState::Removing { .. }))
+    })
+    .await?;
+    assert!(matches!(
+        kernel.worktrees.get(wt.id).await?.state,
+        WorktreeState::Failed { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(precious)?,
+        "edited after the removal started"
+    );
     Ok(())
 }
 

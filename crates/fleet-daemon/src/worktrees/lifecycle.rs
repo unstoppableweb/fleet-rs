@@ -764,8 +764,8 @@ impl Inner {
         // that is about to be trashed.
         let (_busy, _draining, row) = self.claim(id, force)?;
         let project = self.project(row.project_id).await?;
-        if !force && matches!(row.state, WorktreeState::Ready) {
-            self.refuse_if_dirty(&row).await?;
+        if !force {
+            self.refuse_if_dirty(&row, Some(&project)).await?;
         }
         let order = self.order_lock(row.project_id).await;
         // A metadata write may have held the order lock when claim copied
@@ -800,9 +800,18 @@ impl Inner {
         self.finish_removal(&project, &removing).await
     }
 
-    /// Fresh `git status` (the cache may be stale): uncommitted work is
-    /// never discarded without `force`.
-    pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
+    /// Check fresh Git status. For removal, only the allocated directory is
+    /// at risk, and unregistered leftovers from a failed create can be cleared.
+    pub(super) async fn refuse_if_dirty(
+        &self,
+        row: &Worktree,
+        removal: Option<&Project>,
+    ) -> ServiceResult<()> {
+        if let Some(project) = removal
+            && !self.owns_dir(project, row).await
+        {
+            return Ok(());
+        }
         match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
             Ok(st) if st.is_dirty() => Err(ServiceError::conflict(format!(
                 "worktree {} has uncommitted changes ({} staged, {} unstaged, {} untracked, \
@@ -812,7 +821,25 @@ impl Inner {
             Ok(_) => Ok(()),
             // A checkout that is already gone has nothing to lose.
             Err(_) if !tokio::fs::try_exists(&row.path).await.unwrap_or(true) => Ok(()),
-            Err(e) => Err(map_git(e)),
+            Err(e) => {
+                let Some(project) = removal else {
+                    return Err(map_git(e));
+                };
+                if tokio::fs::symlink_metadata(row.path.join(".git"))
+                    .await
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && matches!(
+                        worktree::admin_for_path(&project.mirror_path, &row.path).await,
+                        Ok(None)
+                    )
+                {
+                    return Ok(());
+                }
+                Err(ServiceError::conflict(format!(
+                    "could not read git status for worktree {} ({e}). Use --force to remove it anyway",
+                    row.slug
+                )))
+            }
         }
     }
 
@@ -1070,7 +1097,10 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { .. } => {
-                if let Err(e) = self.finish_removal(project, &row).await {
+                // Files may have changed after the removal was recorded.
+                if let Err(e) = self.refuse_if_dirty(&row, Some(project)).await {
+                    self.mark_failed(&row, e.message).await;
+                } else if let Err(e) = self.finish_removal(project, &row).await {
                     tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                 }
             }

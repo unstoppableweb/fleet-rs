@@ -147,7 +147,7 @@ impl Inner {
                 .ok_or_else(|| ServiceError::not_found(id));
         }
         if recyclable && !force {
-            self.refuse_if_dirty(&row).await?;
+            self.refuse_if_dirty(&row, None).await?;
         }
         let _order = self.order_lock(row.project_id).await;
         let mut row = self
