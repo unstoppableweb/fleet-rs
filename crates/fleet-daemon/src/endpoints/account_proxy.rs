@@ -527,7 +527,7 @@ pub(super) async fn load(
                 if let Some(error) = invalid {
                     #[cfg(windows)]
                     startup_env_names.record_rejected(
-                        super::RejectedEnvScope::for_stored_proxy(),
+                        super::RejectedSource::StoredProxy,
                         conn.key.as_ref().and_then(|key| key.0.strip_prefix("env:")),
                     );
                     tracing::warn!(
@@ -564,7 +564,7 @@ pub(super) async fn load(
             Err(error) => {
                 #[cfg(windows)]
                 startup_env_names.record_rejected(
-                    super::RejectedEnvScope::for_stored_proxy(),
+                    super::RejectedSource::StoredProxy,
                     row.key_ref
                         .as_ref()
                         .and_then(|key| key.0.strip_prefix("env:")),

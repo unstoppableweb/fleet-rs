@@ -6215,18 +6215,15 @@ use an `env:` reference to a reserved process name. The reserved names are `FLEE
 policy leaves every reserved name alone. On Windows, reserved-name matching uses
 ASCII case-insensitive comparison across both `RESERVED_CODEX_ENV_NAMES` and
 `WINDOWS_ESSENTIAL_ENV_NAMES`, so case variants such as `path`, `Codex_Home`,
-`home`, or `systemroot` are also rejected. On Windows only, when startup skips
-or ignores a rejected configured or stored gateway endpoint or account-proxy
-entry, the daemon records valid ASCII identifier `env:` names from that rejected
-entry only in the removal set(s) of the matching driver(s) and ACP presets for
-that entry's API(s) (using the same derived `-chat` availability and shadowing
-rules for configured account proxies, or all three driver sets when a stored
-entry has an unrecognized `Unknown` API), never in the shared set or unrelated
-drivers, and never for essential OS, runtime, or Fleet-owned variables
+`home`, or `systemroot` are also rejected. On Windows only, when startup skips or ignores a rejected configured or stored
+gateway endpoint or account-proxy entry, the daemon records valid ASCII
+identifier `env:` names from that rejected entry in the shared removal set
+across all drivers, excluding essential OS, runtime, and Fleet-owned variables
 (`WINDOWS_ESSENTIAL_ENV_NAMES`). Every spelling of `CODEX_HOME` (exact or mixed
-case) from a rejected Codex-compatible startup entry is recorded only in the
-native Codex driver's removal set. Interactive rejections on save do not record
-names. In Windows Codex launches, all essential variables stay protected from
+case) from a rejected Codex-compatible startup entry (`OpenAiResponses`,
+`OpenAiChat`, `Unknown`, a stored account proxy, or a configured account proxy
+that provides `codex` or unshadowed `-chat`) is recorded only in the native
+Codex driver's removal set. Interactive rejections on save do not record names. In Windows Codex launches, all essential variables stay protected from
 removal, while any recorded spelling of `CODEX_HOME` excludes ambient
 `CODEX_HOME` from the `Minimal` allowlist and suppresses inheritance unless set
 explicitly by the session. `GatewayEnvBinding::spawn_session` also protects

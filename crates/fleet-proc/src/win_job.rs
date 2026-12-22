@@ -1273,19 +1273,65 @@ mod tests {
 
     #[test]
     fn windows_env_key_helpers_match_compare_string_ordinal_across_all_u16() {
-        for unit in 0u16..=u16::MAX {
-            let folded = fold_win_env_unit(unit);
+        use std::os::windows::ffi::OsStringExt as _;
+
+        // Independent Win32 CompareStringOrdinal oracle (explicit cchCount = 1,
+        // never falling back to `fold_win_env_wide`).
+        let oracle_cmp = |a: u16, b: u16| -> std::cmp::Ordering {
+            // SAFETY: `&raw const a` and `&raw const b` each point to one
+            // valid readable UTF-16 code unit for `cchCount = 1`.
+            match unsafe { CompareStringOrdinal(&raw const a, 1, &raw const b, 1, 1) } {
+                CSTR_LESS_THAN => std::cmp::Ordering::Less,
+                CSTR_EQUAL => std::cmp::Ordering::Equal,
+                CSTR_GREATER_THAN => std::cmp::Ordering::Greater,
+                other => panic!(
+                    "CompareStringOrdinal returned unexpected code {other} for {a:#06x} vs {b:#06x}"
+                ),
+            }
+        };
+
+        let mut units: Vec<u16> = (0u16..=u16::MAX).collect();
+        units.sort_by(|&a, &b| oracle_cmp(a, b));
+
+        for pair in units.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let expected = oracle_cmp(a, b);
+            assert_ne!(
+                expected,
+                std::cmp::Ordering::Greater,
+                "CompareStringOrdinal order not monotonic for {a:#06x} vs {b:#06x}"
+            );
+            let oa = OsString::from_wide(&[a]);
+            let ob = OsString::from_wide(&[b]);
+            let fa = windows_env_key_fold(&oa);
+            let fb = windows_env_key_fold(&ob);
             assert_eq!(
-                compare_win_env_wide(&[unit], &[folded]),
-                std::cmp::Ordering::Equal,
-                "unit {unit:#06x} folded to {folded:#06x}"
+                windows_env_key_eq(&oa, &ob),
+                expected == std::cmp::Ordering::Equal,
+                "eq mismatch for {a:#06x} vs {b:#06x}"
             );
             assert_eq!(
-                fold_win_env_unit(folded),
-                folded,
-                "fold_win_env_unit must be idempotent for {unit:#06x}"
+                windows_env_key_cmp(&oa, &ob),
+                expected,
+                "cmp mismatch for {a:#06x} vs {b:#06x}"
+            );
+            assert_eq!(
+                fa.cmp(&fb),
+                expected,
+                "fold order mismatch for {a:#06x} ({fa:?}) vs {b:#06x} ({fb:?})"
+            );
+            assert_eq!(
+                windows_env_key_fold(&OsString::from_wide(&fa)),
+                fa,
+                "fold not idempotent for {a:#06x} ({fa:?})"
             );
         }
+        let last = OsString::from_wide(&[*units.last().unwrap()]);
+        let last_folded = windows_env_key_fold(&last);
+        assert_eq!(
+            windows_env_key_fold(&OsString::from_wide(&last_folded)),
+            last_folded
+        );
 
         for (a, b, expected_eq) in [
             ("", "", true),
