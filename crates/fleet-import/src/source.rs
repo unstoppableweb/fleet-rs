@@ -759,9 +759,6 @@ pub struct SkillIntent {
     pub member: String,
     /// The skill's directory in the source.
     pub dir: PathBuf,
-    /// Whether `SKILL.md` failed to read during the scan and may recover without
-    /// changing the source's top-level stamp.
-    pub descriptor_unreadable: bool,
 }
 
 /// One managed MCP server. A fresh scan carries only unfilled slots;
@@ -859,7 +856,6 @@ mod tests {
                 skill: "x".into(),
                 member: "x".into(),
                 dir: PathBuf::from("/s/x"),
-                descriptor_unreadable: false,
             }),
         };
         assert!(item.to_item(ImportState::New, None, None, 0).selected);
@@ -1129,65 +1125,58 @@ mod tests {
         }
 
         // Sibling paths under a known parent still probe identity.
-        let sibling_other = Path::new(r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-beta");
-        let mut sibling_miss_probes = 0usize;
-        let got_sibling_miss = labels.get_with(sibling_other, |_| {
-            sibling_miss_probes += 1;
-            Some((1, 200))
-        });
-        assert_eq!(got_sibling_miss, None);
-        assert_eq!(sibling_miss_probes, 1);
-
-        let sibling_alias =
-            Path::new(r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha-link");
-        let mut sibling_hit_probes = 0usize;
-        let got_sibling_hit = labels.get_with(sibling_alias, |_| {
-            sibling_hit_probes += 1;
-            Some((1, 100))
-        });
-        assert_eq!(got_sibling_hit, Some(&l_alpha));
-        assert_eq!(sibling_hit_probes, 1);
+        for (path, resolved, expected) in [
+            (
+                r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-beta",
+                (1, 200),
+                None,
+            ),
+            (
+                r"C:\Users\alice\.canopy\workspaces\ws1\worktrees\wt-alpha-link",
+                (1, 100),
+                Some(&l_alpha),
+            ),
+        ] {
+            let mut probes = 0usize;
+            let got = labels.get_with(Path::new(path), |_| {
+                probes += 1;
+                Some(resolved)
+            });
+            assert_eq!(got, expected, "{path}");
+            assert_eq!(probes, 1, "{path}");
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_worktree_labels_merge_keeps_distinct_missing_case_sibling() {
-        let l_missing = WorktreeLabel::fit("missing-upper").unwrap();
-        let l_live = WorktreeLabel::fit("live-lower").unwrap();
-        let missing_upper = PathBuf::from(r"C:\cs\Repo");
-        let live_lower = PathBuf::from(r"C:\cs\repo");
-        let cs_lookup = |p: &Path| (p == Path::new(r"C:\cs\repo")).then_some((1u64, 200u128));
-
-        let mut first = WorktreeLabels::default();
-        first.insert_with(missing_upper.clone(), l_missing.clone(), cs_lookup);
-        let mut second = WorktreeLabels::default();
-        second.insert_with(live_lower.clone(), l_live.clone(), cs_lookup);
-
-        first.merge(second);
-        assert_eq!(first.len(), 2);
-        assert_eq!(first.get_with(&live_lower, cs_lookup), Some(&l_live));
-        assert_eq!(first.get_with(&missing_upper, cs_lookup), Some(&l_missing));
-
-        let mut rev_first = WorktreeLabels::default();
-        rev_first.insert_with(live_lower.clone(), l_live.clone(), cs_lookup);
-        let mut rev_second = WorktreeLabels::default();
-        rev_second.insert_with(missing_upper.clone(), l_missing.clone(), cs_lookup);
-        rev_first.merge(rev_second);
-        assert_eq!(rev_first.len(), 2);
-        assert_eq!(rev_first.get_with(&live_lower, cs_lookup), Some(&l_live));
-        assert_eq!(
-            rev_first.get_with(&missing_upper, cs_lookup),
-            Some(&l_missing)
+        let (l_missing, l_live) = (
+            WorktreeLabel::fit("missing-upper").unwrap(),
+            WorktreeLabel::fit("live-lower").unwrap(),
         );
+        let (missing_upper, live_lower) =
+            (PathBuf::from(r"C:\cs\Repo"), PathBuf::from(r"C:\cs\repo"));
+        let cs = |p: &Path| (p == Path::new(r"C:\cs\repo")).then_some((1u64, 200u128));
+
+        for (a_path, a_lbl, b_path, b_lbl) in [
+            (&missing_upper, &l_missing, &live_lower, &l_live),
+            (&live_lower, &l_live, &missing_upper, &l_missing),
+        ] {
+            let (mut first, mut second) = (WorktreeLabels::default(), WorktreeLabels::default());
+            first.insert_with(a_path.clone(), a_lbl.clone(), cs);
+            second.insert_with(b_path.clone(), b_lbl.clone(), cs);
+            first.merge(second);
+            assert_eq!(first.len(), 2);
+            assert_eq!(first.get_with(&live_lower, cs), Some(&l_live));
+            assert_eq!(first.get_with(&missing_upper, cs), Some(&l_missing));
+        }
 
         // Same real checkout in a case-insensitive directory still folds with `self` winning.
         let tmp = tempfile::tempdir().unwrap();
-        let real_dir = tmp.path().join("Repo");
-        let upper_alias = tmp.path().join("REPO");
-        let mut ci_first = WorktreeLabels::default();
+        let (real_dir, upper_alias) = (tmp.path().join("Repo"), tmp.path().join("REPO"));
+        let (mut ci_first, mut ci_second) = (WorktreeLabels::default(), WorktreeLabels::default());
         ci_first.insert(upper_alias.clone(), l_missing.clone());
         std::fs::create_dir(&real_dir).unwrap();
-        let mut ci_second = WorktreeLabels::default();
         ci_second.insert(real_dir.clone(), l_live);
         ci_first.merge(ci_second);
         assert_eq!(ci_first.len(), 1);

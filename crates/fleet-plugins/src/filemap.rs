@@ -442,9 +442,11 @@ fn map_win_open(path: &Path, err: std::io::Error) -> FileMapError {
     }
 }
 
-const MAX_WALK_DEPTH: usize = 64;
+/// Maximum directory nesting depth accepted when walking a plugin or skill tree.
+pub const MAX_WALK_DEPTH: usize = 64;
 
-const MAX_WALK_ENTRIES: usize = 100_000;
+/// Maximum directory entries inspected when walking a plugin or skill tree.
+pub const MAX_WALK_ENTRIES: usize = 100_000;
 
 #[cfg(windows)]
 struct WinWalk<'a> {

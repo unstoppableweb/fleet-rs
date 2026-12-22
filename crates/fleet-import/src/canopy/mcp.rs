@@ -775,18 +775,23 @@ pub(super) fn migrations_with_notes(
     #[cfg(windows)]
     let staging = staging_buf.as_path();
     #[cfg(not(windows))]
-    if !safe_staging_path(staging) {
-        if staging
-            .ancestors()
-            .take(3)
-            .any(|p| fs::symlink_metadata(p).is_ok_and(|m| is_link_meta(&m)))
-        {
+    match check_staging_path(staging) {
+        StagingPathCheck::Ready => {}
+        StagingPathCheck::Missing => return Vec::new(),
+        StagingPathCheck::Symlink => {
             notes.warn(
                 "mcp-migrations",
                 "is a symbolic link, which fleet does not follow; skipped",
             );
+            return Vec::new();
         }
-        return Vec::new();
+        StagingPathCheck::Unreadable(kind) => {
+            notes.warn(
+                "mcp-migrations",
+                format!("could not be read ({kind}); skipped"),
+            );
+            return Vec::new();
+        }
     }
     let scanned: HashMap<&str, &SourceItem> = scan
         .items
@@ -808,6 +813,15 @@ pub(super) fn migrations_with_notes(
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(fs::DirEntry::file_name);
     let mut items = Vec::new();
+    let (mut warned, mut suppressed) = (0usize, 0usize);
+    let mut warn_wrapper = |what: &str, problem: String, notes: &mut Notes| {
+        if warned < MAX_WRAPPER_WARNINGS {
+            warned += 1;
+            notes.warn(what, problem);
+        } else {
+            suppressed += 1;
+        }
+    };
     for entry in entries {
         let Ok(plugin) = entry.file_name().into_string() else {
             continue;
@@ -819,18 +833,20 @@ pub(super) fn migrations_with_notes(
         match fs::symlink_metadata(&wrapper) {
             Ok(metadata) if metadata.is_dir() && !is_link_meta(&metadata) => {}
             Ok(metadata) if is_link_meta(&metadata) => {
-                notes.warn(
+                warn_wrapper(
                     &format!("mcp-migrations/{plugin}"),
-                    "is a symbolic link, which fleet does not follow; skipped",
+                    "is a symbolic link, which fleet does not follow; skipped".to_owned(),
+                    notes,
                 );
                 continue;
             }
             Ok(_) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
-                notes.warn(
+                warn_wrapper(
                     &format!("mcp-migrations/{plugin}"),
                     format!("could not be read ({}); skipped", err.kind()),
+                    notes,
                 );
                 continue;
             }
@@ -839,16 +855,18 @@ pub(super) fn migrations_with_notes(
             LedgerRead::Found(item) => item,
             LedgerRead::MissingOrInvalid => continue,
             LedgerRead::Symlink => {
-                notes.warn(
+                warn_wrapper(
                     &format!("mcp-migrations/{plugin}"),
-                    "is a symbolic link, which fleet does not follow; skipped",
+                    "is a symbolic link, which fleet does not follow; skipped".to_owned(),
+                    notes,
                 );
                 continue;
             }
             LedgerRead::Unreadable(kind) => {
-                notes.warn(
+                warn_wrapper(
                     &format!("mcp-migrations/{plugin}"),
                     format!("could not be read ({kind}); skipped"),
+                    notes,
                 );
                 continue;
             }
@@ -860,15 +878,62 @@ pub(super) fn migrations_with_notes(
             scanned.get(source_item.as_str()).copied(),
         ));
     }
+    if suppressed > 0 {
+        notes.warn(
+            "mcp-migrations",
+            format!("... and {suppressed} more skipped wrapper(s)"),
+        );
+    }
     items
 }
 
+/// Most individual wrapper warnings emitted per MCP migration scan.
+const MAX_WRAPPER_WARNINGS: usize = 32;
+
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingPathCheck {
+    Ready,
+    Missing,
+    Symlink,
+    Unreadable(std::io::ErrorKind),
+}
+
+#[cfg(any(not(windows), test))]
+fn classify_staging_ancestors(
+    staging: &Path,
+    mut inspect: impl FnMut(&Path) -> StagingPathCheck,
+) -> StagingPathCheck {
+    let (mut missing, mut unreadable) = (false, None);
+    for path in staging.ancestors().take(3) {
+        match inspect(path) {
+            StagingPathCheck::Symlink => return StagingPathCheck::Symlink,
+            StagingPathCheck::Ready => {}
+            StagingPathCheck::Missing => missing = true,
+            StagingPathCheck::Unreadable(kind) => {
+                unreadable.get_or_insert(kind);
+            }
+        }
+    }
+    unreadable.map_or(
+        if missing {
+            StagingPathCheck::Missing
+        } else {
+            StagingPathCheck::Ready
+        },
+        StagingPathCheck::Unreadable,
+    )
+}
+
 #[cfg(not(windows))]
-fn safe_staging_path(staging: &Path) -> bool {
-    // The staging directory is `<FLEET_HOME>/imports/canopy`; reject symlinks
-    // in those three path components so a reader cannot be redirected into
-    // Canopy's data or a user's checkout.
-    staging.ancestors().take(3).all(is_real_directory)
+fn check_staging_path(staging: &Path) -> StagingPathCheck {
+    classify_staging_ancestors(staging, |path| match fs::symlink_metadata(path) {
+        Ok(m) if is_link_meta(&m) => StagingPathCheck::Symlink,
+        Ok(m) if m.is_dir() => StagingPathCheck::Ready,
+        Ok(_) => StagingPathCheck::Unreadable(std::io::ErrorKind::NotADirectory),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StagingPathCheck::Missing,
+        Err(e) => StagingPathCheck::Unreadable(e.kind()),
+    })
 }
 
 fn is_real_directory(path: &Path) -> bool {

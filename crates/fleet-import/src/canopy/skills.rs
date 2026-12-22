@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
-use fleet_plugins::parse_frontmatter;
+use fleet_plugins::{MAX_WALK_DEPTH, MAX_WALK_ENTRIES, ReadDirOptions, parse_frontmatter};
 
 #[cfg(not(windows))]
 use super::files::is_dir;
@@ -32,79 +32,89 @@ const HOSTED_PREFIX: &str = "github:";
 const CUSTOM_SOURCE_ID: &str = "custom:app";
 /// Most skills one scan lists.
 const MAX_SKILLS: usize = 2000;
-/// Most entries counted while sizing one skill.
-const MAX_COUNTED_ENTRIES: usize = 5000;
-/// Deepest nesting counted inside one skill.
-const MAX_COUNT_DEPTH: usize = 8;
 /// How much of `SKILL.md` is read for its front matter.
 const HEAD_BYTES: u64 = 64 * 1024;
 /// Longest description shown.
 const MAX_DESCRIPTION: usize = 200;
 /// Longest skill directory name accepted (it becomes a path in a plugin).
 const MAX_SKILL_NAME: usize = 64;
-/// Most individual skipped-link warnings emitted per skill scan.
+/// Most individual skipped-link or unreadable-descriptor warnings emitted per skill scan.
 const MAX_SKIPPED_LINK_WARNINGS: usize = 32;
-/// Most individual unreadable-descriptor warnings emitted per skill scan.
 const MAX_DESCRIPTOR_WARNINGS: usize = 32;
 
 #[derive(Default)]
-struct WarningCap {
-    emitted: usize,
-    suppressed: usize,
+struct SkillWarnings {
+    links: (usize, usize),
+    descriptors: (usize, usize),
 }
 
-impl WarningCap {
-    fn warn(
-        &mut self,
+impl SkillWarnings {
+    fn emit(
+        counts: &mut (usize, usize),
         limit: usize,
         what: &str,
         problem: impl std::fmt::Display,
         notes: &mut Notes,
     ) {
-        if self.emitted < limit {
-            self.emitted += 1;
+        if counts.0 < limit {
+            counts.0 += 1;
             notes.warn(what, problem);
         } else {
-            self.suppressed += 1;
+            counts.1 += 1;
         }
     }
 
-    fn finish(self, noun: &str, notes: &mut Notes) {
-        if self.suppressed > 0 {
-            notes.warn("skills", format!("... and {} more {noun}", self.suppressed));
-        }
-    }
-}
-
-#[derive(Default)]
-struct SkillWarnings {
-    links: WarningCap,
-    descriptors: WarningCap,
-}
-
-impl SkillWarnings {
     fn warn_link(&mut self, what: &str, problem: &str, notes: &mut Notes) {
-        self.links
-            .warn(MAX_SKIPPED_LINK_WARNINGS, what, problem, notes);
+        Self::emit(
+            &mut self.links,
+            MAX_SKIPPED_LINK_WARNINGS,
+            what,
+            problem,
+            notes,
+        );
     }
 
     fn warn_descriptor(&mut self, what: &str, problem: impl std::fmt::Display, notes: &mut Notes) {
-        self.descriptors
-            .warn(MAX_DESCRIPTOR_WARNINGS, what, problem, notes);
+        Self::emit(
+            &mut self.descriptors,
+            MAX_DESCRIPTOR_WARNINGS,
+            what,
+            problem,
+            notes,
+        );
     }
 
     fn finish(self, notes: &mut Notes) {
-        self.links.finish("skipped link(s)", notes);
-        self.descriptors
-            .finish("unreadable SKILL.md descriptor(s)", notes);
+        for (suppressed, noun) in [
+            (self.links.1, "skipped link(s)"),
+            (self.descriptors.1, "unreadable SKILL.md descriptor(s)"),
+        ] {
+            if suppressed > 0 {
+                notes.warn("skills", format!("... and {suppressed} more {noun}"));
+            }
+        }
     }
 }
 
-/// Escapes control characters in a path segment before writing it into a note.
+fn is_escaped_note_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Escapes control, bidi, and Unicode line-separator characters in a path segment before writing it into a note.
 fn escape_note_segment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch.is_control() {
+        if is_escaped_note_char(ch) {
             for escaped in ch.escape_default() {
                 out.push(escaped);
             }
@@ -710,8 +720,8 @@ fn skill_item(
             )
         })
         .filter(|d| !d.is_empty());
-    let (files, truncated, nested_link) = if linked {
-        (0, false, false)
+    let (files, truncated, nested_link, too_deep) = if linked {
+        (0, false, false, false)
     } else {
         count_files(dir)
     };
@@ -757,10 +767,17 @@ fn skill_item(
         Some("The skill is (or sits in) a symbolic link, which fleet does not follow".to_owned())
     } else if nested_link {
         Some("The skill contains a symbolic link, which fleet does not follow".to_owned())
+    } else if too_deep {
+        Some(format!(
+            "The skill exceeds the maximum directory depth ({MAX_WALK_DEPTH})"
+        ))
+    } else if truncated {
+        Some(format!(
+            "The skill exceeds the maximum entry count ({MAX_WALK_ENTRIES})"
+        ))
     } else {
         descriptor_error.map(|kind| format!("SKILL.md could not be read ({kind})"))
     };
-    let descriptor_unreadable = !linked && !nested_link && descriptor_error.is_some();
     Some(SourceItem {
         id: ImportItemId::new(format!("skill:{}/{name}", source.id)),
         kind: ImportItemKind::Skill,
@@ -776,7 +793,6 @@ fn skill_item(
             skill: name.to_owned(),
             member,
             dir: dir.to_path_buf(),
-            descriptor_unreadable,
         }),
     })
 }
@@ -790,51 +806,103 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-/// Regular files under `dir`, bounded; the flags say the bound was hit and
-/// whether any non-excluded nested symbolic link was found.
-fn count_files(dir: &Path) -> (usize, bool, bool) {
-    let exclude = &fleet_plugins::ReadDirOptions::default().exclude_names;
+/// Regular files under `dir`, using the staging reader's exclusion list and walk bounds;
+/// returns `(files, truncated, nested_link, too_deep)`.
+fn count_files(dir: &Path) -> (usize, bool, bool, bool) {
+    let exclude = &ReadDirOptions::default().exclude_names;
     let mut count = 0usize;
     let mut seen = 0usize;
     let mut nested_link = false;
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((current, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
+    let mut too_deep = false;
+    #[cfg(windows)]
+    {
+        use fleet_core::win_fs as w;
+        let Ok(root_h) = super::files::open_dir_no_follow(dir) else {
+            return (0, false, false, false);
         };
-        for entry in entries.filter_map(Result::ok) {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| exclude.iter().any(|ex| ex == name))
-            {
-                continue;
+        let mut stack = vec![(root_h, 0usize)];
+        while let Some((current_h, depth)) = stack.pop() {
+            let mut subdirs = Vec::new();
+            let mut truncated = false;
+            let _ = w::visit_dir_entries(&current_h, |name, attrs| {
+                if name
+                    .to_str()
+                    .is_some_and(|n| exclude.iter().any(|ex| ex == n))
+                {
+                    return true;
+                }
+                seen += 1;
+                if seen > MAX_WALK_ENTRIES {
+                    truncated = true;
+                    return false;
+                }
+                if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & 0x0040) != 0 {
+                    nested_link = true;
+                } else if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if depth >= MAX_WALK_DEPTH {
+                        too_deep = true;
+                    } else if let Ok(name_str) = name.into_string() {
+                        subdirs.push(name_str);
+                    }
+                } else {
+                    count += 1;
+                }
+                true
+            });
+            if truncated {
+                return (count, true, nested_link, too_deep);
             }
-            seen += 1;
-            if seen > MAX_COUNTED_ENTRIES {
-                return (count, true, nested_link);
-            }
-            let child = entry.path();
-            #[cfg(windows)]
-            if is_symlink(&child) {
-                nested_link = true;
-                continue;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_symlink() {
-                nested_link = true;
-                continue;
-            }
-            if kind.is_file() {
-                count += 1;
-            } else if kind.is_dir() && depth < MAX_COUNT_DEPTH {
-                stack.push((child, depth + 1));
+            for name in subdirs {
+                match super::files::open_child_dir_no_follow(&current_h, &name) {
+                    Ok(child_h) => stack.push((child_h, depth + 1)),
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::PermissionDenied
+                            && err
+                                .get_ref()
+                                .is_some_and(|src| src.to_string() == "reparse point") =>
+                    {
+                        nested_link = true;
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
-    (count, false, nested_link)
+    #[cfg(not(windows))]
+    {
+        let mut stack = vec![(dir.to_path_buf(), 0usize)];
+        while let Some((current, depth)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| exclude.iter().any(|ex| ex == name))
+                {
+                    continue;
+                }
+                seen += 1;
+                if seen > MAX_WALK_ENTRIES {
+                    return (count, true, nested_link, too_deep);
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) {
+                    nested_link = true;
+                } else if kind.is_file() {
+                    count += 1;
+                } else if depth >= MAX_WALK_DEPTH {
+                    too_deep = true;
+                } else {
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
+    }
+    (count, false, nested_link, too_deep)
 }
 
 #[cfg(test)]
@@ -923,25 +991,30 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_junctioned_skills_warn_and_are_skipped_by_scan_and_count() {
+    fn make_test_junction(link: &Path, target: &Path) {
         use std::os::windows::process::CommandExt as _;
         use std::process::{Command, Stdio};
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", link)
+            .env("FLEET_TEST_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction creation failed: {status}");
+    }
 
-        let make_junction = |link: &Path, target: &Path| {
-            let link = link.to_string_lossy().replace('/', r"\");
-            let target = target.to_string_lossy().replace('/', r"\");
-            let status = Command::new("cmd.exe")
-                .args(["/C", "mklink", "/J", &link, &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .status()
-                .unwrap();
-            assert!(status.success(), "mklink /J failed: {status}");
-        };
-
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctioned_skills_warn_and_are_skipped_by_scan_and_count() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("canopy");
         let skills_dir = root.join("skills");
@@ -958,12 +1031,12 @@ mod tests {
         let ext_modern = tmp.path().join("ext-modern");
         fs::create_dir_all(ext_modern.join("secret-skill")).unwrap();
         fs::write(ext_modern.join("secret-skill").join("SKILL.md"), "ext").unwrap();
-        make_junction(&skills_dir.join("linked-source"), &ext_modern);
+        make_test_junction(&skills_dir.join("linked-source"), &ext_modern);
 
         let ext_v1 = tmp.path().join("ext-v1");
         fs::create_dir_all(&ext_v1).unwrap();
         fs::write(ext_v1.join("SKILL.md"), "v1").unwrap();
-        make_junction(&skills_dir.join("linked-v1"), &ext_v1);
+        make_test_junction(&skills_dir.join("linked-v1"), &ext_v1);
 
         assert_eq!(count(&root), 1);
 
@@ -1003,22 +1076,9 @@ mod tests {
         let skill_md = legacy_dir.join("SKILL.md");
         if let Err(err) = std::os::windows::fs::symlink_file(&outside, &skill_md) {
             if err.raw_os_error() == Some(1314) {
-                use std::os::windows::process::CommandExt as _;
-                use std::process::{Command, Stdio};
-
                 let outside_dir = tmp.path().join("outside-dir");
                 fs::create_dir_all(&outside_dir).unwrap();
-                let status = Command::new("cmd.exe")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(&skill_md)
-                    .arg(&outside_dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000)
-                    .status()
-                    .unwrap();
-                assert!(status.success(), "mklink /J failed: {status}");
+                make_test_junction(&skill_md, &outside_dir);
             } else {
                 panic!("symlink_file failed: {err}");
             }
@@ -1056,23 +1116,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_refused_skills_root_and_nested_links_emit_warnings() {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
-        let make_junction = |link: &Path, target: &Path| {
-            let link = link.to_string_lossy().replace('/', r"\");
-            let target = target.to_string_lossy().replace('/', r"\");
-            let status = Command::new("cmd.exe")
-                .args(["/C", "mklink", "/J", &link, &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .status()
-                .unwrap();
-            assert!(status.success(), "mklink /J failed: {status}");
-        };
-
         let tmp = tempfile::tempdir().unwrap();
 
         // Missing skills directory produces no warning.
@@ -1088,7 +1131,7 @@ mod tests {
         let outside = tmp.path().join("outside-skills");
         fs::create_dir_all(outside.join("custom%3Aapp/other")).unwrap();
         fs::write(outside.join("custom%3Aapp/other/SKILL.md"), "body").unwrap();
-        make_junction(&root_junc.join("skills"), &outside);
+        make_test_junction(&root_junc.join("skills"), &outside);
         let mut root_notes = Notes::default();
         assert!(scan(&root_junc, &mut root_notes).is_empty());
         let root_warnings: Vec<String> =
@@ -1111,9 +1154,9 @@ mod tests {
         let plain = source.join("plain");
         fs::create_dir_all(&plain).unwrap();
         fs::write(plain.join("SKILL.md"), "body").unwrap();
-        make_junction(&plain.join("nested-link"), &outside);
-        make_junction(&source.join("linked"), &outside);
-        make_junction(&source.join("invalid link name"), &outside);
+        make_test_junction(&plain.join("nested-link"), &outside);
+        make_test_junction(&source.join("linked"), &outside);
+        make_test_junction(&source.join("invalid link name"), &outside);
 
         let mut nested_notes = Notes::default();
         let items = scan(&nested_root, &mut nested_notes);
@@ -1159,58 +1202,62 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("canopy");
-        let v2_skill = root.join("skills").join("custom%3Aapp").join("locked-v2");
-        let v1_skill = root.join("skills").join("locked-v1");
-        fs::create_dir_all(&v2_skill).unwrap();
-        fs::create_dir_all(&v1_skill).unwrap();
-        let v2_md = v2_skill.join("SKILL.md");
-        let v1_md = v1_skill.join("SKILL.md");
-        fs::write(&v2_md, "---\nname: locked-v2\n---\nbody\n").unwrap();
-        fs::write(&v1_md, "---\nname: locked-v1\n---\nbody\n").unwrap();
-
-        let _lock_v2 = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&v2_md)
-            .unwrap();
-        let _lock_v1 = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&v1_md)
-            .unwrap();
-
+        let source = root.join("skills").join("custom%3Aapp");
+        let lock_skill = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            let md = dir.join("SKILL.md");
+            fs::write(&md, "body\n").unwrap();
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&md)
+                .unwrap()
+        };
+        let _lock_v2 = lock_skill(&source.join("locked-v2"));
+        let _lock_v1 = lock_skill(&root.join("skills").join("locked-v1"));
         assert_eq!(count(&root), 2);
 
         let mut notes = Notes::default();
         let items = scan(&root, &mut notes);
         for name in ["locked-v2", "locked-v1"] {
-            let item = items
-                .iter()
-                .find(|item| item.name == name)
-                .unwrap_or_else(|| panic!("unreadable skill {name} must stay listed"));
+            let item = items.iter().find(|i| i.name == name).unwrap();
             assert!(
                 item.unavailable
                     .as_deref()
-                    .is_some_and(|why| why.contains("SKILL.md could not be read")),
-                "{name}: {:?}",
-                item.unavailable
+                    .is_some_and(|w| w.contains("SKILL.md could not be read"))
             );
         }
         let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.starts_with("skills/custom%3Aapp/locked-v2/SKILL.md: could not be read")),
-            "{warnings:?}"
-        );
+        assert!(warnings.iter().any(|w| w.starts_with("skills/custom%3Aapp/locked-v2/SKILL.md: could not be read")), "{warnings:?}");
         assert!(
             warnings
                 .iter()
                 .any(|w| w.starts_with("skills/locked-v1/SKILL.md: could not be read")),
             "{warnings:?}"
         );
+
+        // Large unreadable source caps descriptor warnings with one summary note.
+        let cap_root = tmp.path().join("cap");
+        let cap_source = cap_root.join("skills").join("custom%3Aapp");
+        let locks: Vec<_> = (0..40)
+            .map(|i| lock_skill(&cap_source.join(format!("locked-{i:02}"))))
+            .collect();
+        let mut cap_notes = Notes::default();
+        let cap_items = scan(&cap_root, &mut cap_notes);
+        assert_eq!(cap_items.len(), 40);
+        assert!(cap_items.iter().all(|i| {
+            i.unavailable
+                .as_deref()
+                .is_some_and(|w| w.contains("SKILL.md could not be read"))
+        }));
+        let cap_warnings: Vec<String> = cap_notes.into_vec().into_iter().map(|n| n.text).collect();
+        assert_eq!(cap_warnings.len(), 33, "{cap_warnings:?}");
+        assert_eq!(
+            cap_warnings.last().map(String::as_str),
+            Some("skills: ... and 8 more unreadable SKILL.md descriptor(s)")
+        );
+        drop(locks);
     }
 
     #[cfg(windows)]
@@ -1261,36 +1308,28 @@ mod tests {
         let v1_skill = root.join("skills").join("no-attrs-v1");
         fs::create_dir_all(&v2_skill).unwrap();
         fs::create_dir_all(&v1_skill).unwrap();
-        let v2_md = v2_skill.join("SKILL.md");
-        let v1_md = v1_skill.join("SKILL.md");
-        fs::write(&v2_md, "---\nname: no-attrs-v2\n---\nbody\n").unwrap();
-        fs::write(&v1_md, "---\nname: no-attrs-v1\n---\nbody\n").unwrap();
-
-        let _guard_v2 = deny_descriptor_open(&v2_md);
-        let _guard_v1 = deny_descriptor_open(&v1_md);
+        let (v2_md, v1_md) = (v2_skill.join("SKILL.md"), v1_skill.join("SKILL.md"));
+        fs::write(&v2_md, "body\n").unwrap();
+        fs::write(&v1_md, "body\n").unwrap();
+        let (_guard_v2, _guard_v1) = (deny_descriptor_open(&v2_md), deny_descriptor_open(&v1_md));
 
         assert_eq!(count(&root), 2);
-
         let mut notes = Notes::default();
         let items = scan(&root, &mut notes);
         for name in ["no-attrs-v2", "no-attrs-v1"] {
-            let item = items
-                .iter()
-                .find(|item| item.name == name)
-                .unwrap_or_else(|| panic!("skill {name} must stay listed"));
+            let item = items.iter().find(|i| i.name == name).unwrap();
             assert!(
                 item.unavailable
                     .as_deref()
-                    .is_some_and(|why| why.contains("SKILL.md could not be read")),
-                "{name}: {:?}",
-                item.unavailable
+                    .is_some_and(|w| w.contains("SKILL.md could not be read"))
             );
         }
         let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
         assert!(
-            warnings.iter().any(|w| {
-                w.starts_with("skills/custom%3Aapp/no-attrs-v2/SKILL.md: could not be read")
-            }),
+            warnings
+                .iter()
+                .any(|w| w
+                    .starts_with("skills/custom%3Aapp/no-attrs-v2/SKILL.md: could not be read")),
             "{warnings:?}"
         );
         assert!(
@@ -1308,21 +1347,14 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("canopy");
+        let (root, outside) = (tmp.path().join("canopy"), tmp.path().join("outside"));
         let source = root.join("skills").join("custom%3Aapp");
-        let outside = tmp.path().join("outside");
         fs::create_dir_all(&source).unwrap();
         fs::create_dir_all(&outside).unwrap();
-
+        let script = "for ($i = 0; $i -lt 40; $i++) { $n = 'link-{0:D2}' -f $i; New-Item -ItemType Junction -Path (Join-Path $env:FLEET_TEST_SRC $n) -Target $env:FLEET_TEST_TARGET | Out-Null }";
         let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "for ($i = 0; $i -lt 40; $i++) { $n = 'link-{0:D2}' -f $i; New-Item -ItemType Junction -Path (Join-Path $env:FLEET_TEST_SRC $n) -Target $env:FLEET_TEST_TARGET | Out-Null }",
-            ])
-            .env("FLEET_TEST_SRC", &source)
-            .env("FLEET_TEST_TARGET", &outside)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .envs([("FLEET_TEST_SRC", &source), ("FLEET_TEST_TARGET", &outside)])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1348,28 +1380,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_nested_links_match_staging_rejection_and_exclusions() {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
-        let make_junction = |link: &Path, target: &Path| {
-            let status = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
-                ])
-                .env("FLEET_TEST_LINK", link)
-                .env("FLEET_TEST_TARGET", target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .status()
-                .unwrap();
-            assert!(status.success(), "junction creation failed: {status}");
-        };
-
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("canopy");
         let source = root.join("skills").join("custom%3Aapp");
@@ -1379,39 +1389,49 @@ mod tests {
         let has_link = source.join("has-link");
         fs::create_dir_all(&has_link).unwrap();
         fs::write(has_link.join("SKILL.md"), "body").unwrap();
-        make_junction(&has_link.join("refs-link"), &outside);
+        make_test_junction(&has_link.join("refs-link"), &outside);
 
         let excluded_link = source.join("excluded-link");
         fs::create_dir_all(&excluded_link).unwrap();
         fs::write(excluded_link.join("SKILL.md"), "body").unwrap();
-        make_junction(&excluded_link.join(".git"), &outside);
+        make_test_junction(&excluded_link.join(".git"), &outside);
         fs::create_dir_all(excluded_link.join("__pycache__")).unwrap();
-        make_junction(&excluded_link.join("__pycache__").join("inner"), &outside);
+        make_test_junction(&excluded_link.join("__pycache__").join("inner"), &outside);
+
+        // A nested link deeper than 8 levels (up to staging's depth limit) is also rejected.
+        let deep = source.join("d");
+        let mut deep_dir = deep.clone();
+        for _ in 0..64 {
+            deep_dir.push("a");
+        }
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::write(deep.join("SKILL.md"), "body").unwrap();
+        make_test_junction(&deep_dir.join("l"), &outside);
+        assert!(
+            fleet_plugins::read_dir(&deep, &fleet_plugins::ReadDirOptions::default()).is_err(),
+            "staging rejects a nested link at depth 64"
+        );
 
         let mut notes = Notes::default();
         let items = scan(&root, &mut notes);
-        let linked_item = items
-            .iter()
-            .find(|i| i.name == "has-link")
-            .expect("has-link is listed");
-        assert!(
-            linked_item
-                .unavailable
-                .as_deref()
-                .is_some_and(|why| why.contains("symbolic link")),
-            "{:?}",
-            linked_item.unavailable
-        );
-        assert!(
-            !linked_item
-                .to_item(fleet_core::import::ImportState::Unavailable, None, None, 0)
-                .selected
-        );
-
-        let excluded_item = items
-            .iter()
-            .find(|i| i.name == "excluded-link")
-            .expect("excluded-link is listed");
+        let item = |name: &str| items.iter().find(|i| i.name == name).unwrap();
+        for name in ["has-link", "d"] {
+            let found = item(name);
+            assert!(
+                found
+                    .unavailable
+                    .as_deref()
+                    .is_some_and(|w| w.contains("symbolic link")),
+                "{name}: {:?}",
+                found.unavailable
+            );
+            assert!(
+                !found
+                    .to_item(fleet_core::import::ImportState::Unavailable, None, None, 0)
+                    .selected
+            );
+        }
+        let excluded_item = item("excluded-link");
         assert_eq!(excluded_item.unavailable, None);
         assert!(
             excluded_item
@@ -1432,85 +1452,29 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_unreadable_descriptor_warnings_are_capped_with_summary() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("canopy");
-        let source = root.join("skills").join("custom%3Aapp");
-        let mut locks = Vec::new();
-        for idx in 0..40usize {
-            let dir = source.join(format!("locked-{idx:02}"));
-            fs::create_dir_all(&dir).unwrap();
-            let md = dir.join("SKILL.md");
-            fs::write(&md, "body").unwrap();
-            let lock = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(&md)
-                .unwrap();
-            locks.push(lock);
-        }
-
-        let mut notes = Notes::default();
-        let items = scan(&root, &mut notes);
-        assert_eq!(items.len(), 40);
-        assert!(items.iter().all(|item| {
-            item.unavailable
-                .as_deref()
-                .is_some_and(|why| why.contains("SKILL.md could not be read"))
-        }));
-        let warnings: Vec<String> = notes.into_vec().into_iter().map(|n| n.text).collect();
-        assert_eq!(warnings.len(), 33, "{warnings:?}");
-        assert_eq!(
-            warnings.last().map(String::as_str),
-            Some("skills: ... and 8 more unreadable SKILL.md descriptor(s)")
-        );
-        drop(locks);
-    }
-
     #[test]
     fn skill_note_segments_escape_control_characters() {
         assert_eq!(
             escape_note_segment("a\x1bb\rc\nd\0e\u{009b}f"),
             r"a\u{1b}b\rc\nd\u{0}e\u{9b}f"
         );
+        assert_eq!(
+            escape_note_segment(
+                "\u{061C}\u{200E}\u{200F}\u{2028}\u{2029}\u{202A}\u{202E}\u{2066}\u{2069}"
+            ),
+            r"\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}"
+        );
         assert_eq!(escape_note_segment("custom%3Aapp"), "custom%3Aapp");
 
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt as _;
-            use std::process::{Command, Stdio};
-
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("canopy");
             let source = root.join("skills").join("custom%3Aapp");
             let outside = tmp.path().join("outside");
             fs::create_dir_all(&source).unwrap();
             fs::create_dir_all(&outside).unwrap();
-            let link = source.join("bad-\u{009b}-link");
-            let status = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
-                ])
-                .env("FLEET_TEST_LINK", &link)
-                .env("FLEET_TEST_TARGET", &outside)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .status()
-                .unwrap();
-            assert!(
-                status.success(),
-                "New-Item -ItemType Junction failed: {status}"
-            );
+            make_test_junction(&source.join("bad-\u{009b}-link"), &outside);
 
             let mut notes = Notes::default();
             let _ = scan(&root, &mut notes);

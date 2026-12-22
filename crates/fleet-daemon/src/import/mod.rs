@@ -207,7 +207,8 @@ impl ImportService {
         if reused
             && scan.items.iter().any(|item| {
                 wanted.contains(item.id.as_str())
-                    && matches!(&item.intent, Intent::Skill(skill) if skill.descriptor_unreadable)
+                    && item.unavailable.is_some()
+                    && matches!(item.intent, Intent::Skill(_))
             })
         {
             scan = self.read_source(kind, root, false).await?;
@@ -538,6 +539,7 @@ pub(crate) fn short_hash(text: &str) -> String {
 }
 
 #[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, reason = "test helpers")]
 mod tests {
     use fleet_core::import::{ImportCounts, ImportInstall};
     use fleet_proc::Supervisor;
@@ -549,13 +551,11 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::secrets::sealed::VaultKeys;
 
-    #[tokio::test]
-    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
-        let base = crate::test_tempdir::tempdir().unwrap();
-        let paths = Paths::new(base.path());
+    async fn test_kernel(base: &Path) -> (Paths, Arc<Kernel>, crate::server::InstanceLock) {
+        let paths = Paths::new(base);
         let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
         let kernel = Kernel::open_after_sweep(
-            paths,
+            paths.clone(),
             DaemonConfig {
                 vault_keys: VaultKeys::Ephemeral,
                 ..DaemonConfig::default()
@@ -568,6 +568,34 @@ mod tests {
         )
         .await
         .unwrap();
+        (paths, kernel, lock)
+    }
+
+    fn make_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", link)
+            .env("FLEET_TEST_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction creation failed: {status}");
+    }
+
+    #[tokio::test]
+    async fn windows_read_source_rejects_unc_before_cache_or_stamp() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let (_paths, kernel, lock) = test_kernel(base.path()).await;
 
         let unc = PathBuf::from(r"\\192.0.2.1\share\canopy");
         let cached = Arc::new(SourceScan {
@@ -605,26 +633,8 @@ mod tests {
 
     #[tokio::test]
     async fn windows_plan_surfaces_mcp_staging_warnings() {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
         let base = crate::test_tempdir::tempdir().unwrap();
-        let paths = Paths::new(base.path());
-        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
-        let kernel = Kernel::open_after_sweep(
-            paths.clone(),
-            DaemonConfig {
-                vault_keys: VaultKeys::Ephemeral,
-                ..DaemonConfig::default()
-            },
-            DriverRegistry::new(),
-            Supervisor::new(),
-            RoutingConfig::default(),
-            &fleet_proc::SweepReport::default(),
-            &lock,
-        )
-        .await
-        .unwrap();
+        let (paths, kernel, lock) = test_kernel(base.path()).await;
 
         let canopy_root = base.path().join("canopy-root");
         std::fs::create_dir_all(canopy_root.join("workspaces")).unwrap();
@@ -643,26 +653,7 @@ mod tests {
             r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#,
         )
         .unwrap();
-        let linked = staging.join("canopy-mcp-linked");
-        let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
-            ])
-            .env("FLEET_TEST_LINK", &linked)
-            .env("FLEET_TEST_TARGET", &outside)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "New-Item -ItemType Junction failed: {status}"
-        );
+        make_junction(&staging.join("canopy-mcp-linked"), &outside);
 
         let plan = kernel
             .imports
@@ -687,28 +678,10 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
 
         let base = crate::test_tempdir::tempdir().unwrap();
-        let paths = Paths::new(base.path());
-        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
-        let kernel = Kernel::open_after_sweep(
-            paths,
-            DaemonConfig {
-                vault_keys: VaultKeys::Ephemeral,
-                ..DaemonConfig::default()
-            },
-            DriverRegistry::new(),
-            Supervisor::new(),
-            RoutingConfig::default(),
-            &fleet_proc::SweepReport::default(),
-            &lock,
-        )
-        .await
-        .unwrap();
-
+        let (_paths, kernel, lock) = test_kernel(base.path()).await;
         let canopy_root = base.path().join("canopy-root");
-        let skill_dir = canopy_root
-            .join("skills")
-            .join("custom%3Aapp")
-            .join("recovering");
+        let source_dir = canopy_root.join("skills").join("custom%3Aapp");
+        let skill_dir = source_dir.join("recovering");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::create_dir_all(canopy_root.join("workspaces")).unwrap();
         std::fs::write(
@@ -725,7 +698,6 @@ mod tests {
             .share_mode(0)
             .open(&skill_md)
             .unwrap();
-
         let plan = kernel
             .imports
             .scan(ImportSourceKind::Canopy, &canopy_root)
@@ -735,13 +707,16 @@ mod tests {
             .items
             .iter()
             .find(|item| item.name == "recovering")
-            .expect("unreadable skill is listed");
+            .unwrap();
         assert_eq!(item.state, ImportState::Unavailable);
         let skill_id = item.id.clone();
-
         drop(held);
 
         let ctx = RequestCtx::internal();
+        let opts = |dry_run| ImportOptions {
+            dry_run,
+            attach_worktrees: false,
+        };
         let dry = kernel
             .imports
             .apply(
@@ -749,21 +724,16 @@ mod tests {
                 ImportSourceKind::Canopy,
                 &canopy_root,
                 vec![skill_id.clone()],
-                ImportOptions {
-                    dry_run: true,
-                    attach_worktrees: false,
-                },
+                opts(true),
             )
             .await
             .unwrap();
-        assert_eq!(dry.results.len(), 1);
         assert_eq!(
             dry.results[0].outcome,
             ImportOutcome::WouldImport,
             "{:?}",
             dry.results[0]
         );
-
         let applied = kernel
             .imports
             .apply(
@@ -771,19 +741,54 @@ mod tests {
                 ImportSourceKind::Canopy,
                 &canopy_root,
                 vec![skill_id],
-                ImportOptions {
-                    dry_run: false,
-                    attach_worktrees: false,
-                },
+                opts(false),
             )
             .await
             .unwrap();
-        assert_eq!(applied.results.len(), 1);
         assert_eq!(
             applied.results[0].outcome,
             ImportOutcome::Imported,
             "{:?}",
             applied.results[0]
+        );
+
+        // Removing a nested link inside a cached unavailable skill recovers on apply.
+        let linked_skill = source_dir.join("unlinked");
+        let outside = base.path().join("outside-nested");
+        std::fs::create_dir_all(&linked_skill).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(linked_skill.join("SKILL.md"), "body\n").unwrap();
+        let nested_link = linked_skill.join("nested");
+        make_junction(&nested_link, &outside);
+
+        let plan2 = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy_root)
+            .await
+            .unwrap();
+        let unlinked_item = plan2
+            .items
+            .iter()
+            .find(|item| item.name == "unlinked")
+            .unwrap();
+        assert_eq!(unlinked_item.state, ImportState::Unavailable);
+        std::fs::remove_dir(&nested_link).unwrap();
+        let recovered = kernel
+            .imports
+            .apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &canopy_root,
+                vec![unlinked_item.id.clone()],
+                opts(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.results[0].outcome,
+            ImportOutcome::WouldImport,
+            "{:?}",
+            recovered.results[0]
         );
 
         kernel.deps.shutdown.cancel();

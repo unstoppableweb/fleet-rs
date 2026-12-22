@@ -907,29 +907,26 @@ fn windows_unreadable_wrapper_ledger_emits_warning_while_missing_stays_silent() 
 
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path().join("imports").join("canopy");
+    let ledger_json = r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#;
+    let lock_ledger = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let ledger = dir.join("import.json");
+        fs::write(&ledger, ledger_json).unwrap();
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&ledger)
+            .unwrap()
+    };
 
-    let locked_dir = staging.join("canopy-mcp-locked");
-    fs::create_dir_all(&locked_dir).unwrap();
-    let locked_ledger = locked_dir.join("import.json");
-    fs::write(
-        &locked_ledger,
-        r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#,
-    )
-    .unwrap();
-    let _hold = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(&locked_ledger)
-        .unwrap();
-
+    let _hold = lock_ledger(&staging.join("canopy-mcp-locked"));
     fs::create_dir_all(staging.join("canopy-mcp-missing")).unwrap();
     let invalid_dir = staging.join("canopy-mcp-invalid");
     fs::create_dir_all(&invalid_dir).unwrap();
     fs::write(invalid_dir.join("import.json"), "{not json").unwrap();
 
-    let scan = test_scan(Vec::new());
-    let (items, notes) = super::super::mcp_migrations_with_notes(&scan, &staging);
+    let (items, notes) = super::super::mcp_migrations_with_notes(&test_scan(Vec::new()), &staging);
     assert!(items.is_empty());
     let warnings: Vec<String> = notes.into_iter().map(|n| n.text).collect();
     assert!(
@@ -943,5 +940,45 @@ fn windows_unreadable_wrapper_ledger_emits_warning_while_missing_stays_silent() 
             .iter()
             .all(|w| !w.contains("canopy-mcp-missing") && !w.contains("canopy-mcp-invalid")),
         "{warnings:?}"
+    );
+
+    let capped_staging = temp.path().join("capped").join("canopy");
+    let locks: Vec<_> = (0..40)
+        .map(|i| lock_ledger(&capped_staging.join(format!("canopy-mcp-locked-{i:02}"))))
+        .collect();
+    let (capped_items, capped_notes) =
+        super::super::mcp_migrations_with_notes(&test_scan(Vec::new()), &capped_staging);
+    assert!(capped_items.is_empty());
+    let capped: Vec<String> = capped_notes.into_iter().map(|n| n.text).collect();
+    assert_eq!(capped.len(), 33, "{capped:?}");
+    assert_eq!(
+        capped.last().map(String::as_str),
+        Some("mcp-migrations: ... and 8 more skipped wrapper(s)")
+    );
+    drop(locks);
+}
+
+#[test]
+fn staging_path_classifier_reports_permission_errors_and_ignores_missing() {
+    use StagingPathCheck as S;
+    use std::io::ErrorKind as K;
+    let s = Path::new("/home/fleet/imports/canopy");
+    let p_imp = Path::new("/home/fleet/imports");
+    assert_eq!(classify_staging_ancestors(s, |_| S::Ready), S::Ready);
+    assert_eq!(
+        classify_staging_ancestors(s, |p| if p == s { S::Missing } else { S::Ready }),
+        S::Missing
+    );
+    assert_eq!(
+        classify_staging_ancestors(s, |p| if p == s {
+            S::Unreadable(K::PermissionDenied)
+        } else {
+            S::Ready
+        }),
+        S::Unreadable(K::PermissionDenied)
+    );
+    assert_eq!(
+        classify_staging_ancestors(s, |p| if p == p_imp { S::Symlink } else { S::Missing }),
+        S::Symlink
     );
 }
