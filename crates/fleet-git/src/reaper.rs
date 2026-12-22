@@ -7,6 +7,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
@@ -18,6 +20,8 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 const MAX_ENTRIES: usize = 4096;
+#[cfg(windows)]
+const MAX_OPEN_DIRS: usize = 128;
 
 /// Counters for a [`Reaper`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,13 +53,26 @@ type Scan = (Option<rustix::fs::Dir>, VecDeque<rustix::fs::DirEntry>);
 #[cfg(unix)]
 type TrashRoot = tokio::sync::OnceCell<Arc<std::fs::File>>;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct PinnedTrash {
+    dir: Arc<std::fs::File>,
+    case_sensitive: bool,
+}
+
+#[cfg(windows)]
+type TrashRoot = tokio::sync::OnceCell<PinnedTrash>;
+
+#[cfg(windows)]
+type Scan = (Option<std::fs::File>, bool, VecDeque<OsString>);
+
+#[cfg(not(any(unix, windows)))]
 type Scan = tokio::fs::ReadDir;
 
 #[derive(Debug)]
 struct Inner {
     trash_dir: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     root: Arc<TrashRoot>,
     concurrency: usize,
     state: Mutex<State>,
@@ -80,7 +97,7 @@ impl Reaper {
         let trash_dir = trash_dir.into();
         Self {
             inner: Arc::new(Inner {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 root: shared_root(&trash_dir),
                 trash_dir,
                 concurrency: concurrency.max(1),
@@ -106,6 +123,9 @@ impl Reaper {
         static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> =
             LazyLock::new(|| Mutex::new(HashMap::new()));
         let trash_dir = trash_dir.into();
+        #[cfg(windows)]
+        let key = crate::win_path::path_key_exact(&trash_dir);
+        #[cfg(not(windows))]
         let key = crate::path_key(&trash_dir);
         let mut registry = REGISTRY.lock();
         registry.retain(|_, weak| weak.strong_count() > 0);
@@ -129,32 +149,72 @@ impl Reaper {
     /// is full, a background sweep resumes when capacity returns.
     pub async fn enqueue(&self, entry: PathBuf) -> bool {
         #[cfg(windows)]
-        let inside_trash = entry.file_name().is_some()
-            && entry
-                .parent()
-                .is_some_and(|p| fleet_core::win_fs::path_eq_ci(p, self.inner.trash_dir.as_path()));
+        {
+            let Some(name) = win_reaper::direct_child_name(&entry) else {
+                tracing::warn!("refusing to reap a path outside the trash directory");
+                return false;
+            };
+            let Some(parent) = entry.parent() else {
+                tracing::warn!("refusing to reap a path outside the trash directory");
+                return false;
+            };
+            let exact_parent = parent == self.inner.trash_dir.as_path();
+            if !exact_parent
+                && !fleet_core::win_fs::path_eq_ci(parent, self.inner.trash_dir.as_path())
+            {
+                tracing::warn!("refusing to reap a path outside the trash directory");
+                return false;
+            }
+            let trash = match open_trash(&self.inner.root, self.trash_dir()).await {
+                Ok(t) => t,
+                Err(error) => {
+                    tracing::warn!(kind = ?error.kind(), "could not open trash directory");
+                    return false;
+                }
+            };
+            if !exact_parent {
+                let parent_owned = parent.to_owned();
+                let root_dir = Arc::clone(&trash.dir);
+                let same_dir = tokio::task::spawn_blocking(move || {
+                    win_reaper::same_dir_handle_identity(&parent_owned, &root_dir)
+                })
+                .await
+                .unwrap_or(false);
+                if !same_dir {
+                    tracing::warn!("refusing to reap a path outside the trash directory");
+                    return false;
+                }
+            }
+            let entry = self.inner.trash_dir.join(name);
+            self.try_enqueue(entry).unwrap_or_else(|_| {
+                self.defer_sweep(None);
+                false
+            })
+        }
         #[cfg(not(windows))]
-        let inside_trash =
-            entry.file_name().is_some() && entry.parent() == Some(self.inner.trash_dir.as_path());
-        if !inside_trash {
-            tracing::warn!("refusing to reap a path outside the trash directory");
-            return false;
+        {
+            let inside_trash = entry.file_name().is_some()
+                && entry.parent() == Some(self.inner.trash_dir.as_path());
+            if !inside_trash {
+                tracing::warn!("refusing to reap a path outside the trash directory");
+                return false;
+            }
+            #[cfg(unix)]
+            if let Err(error) = open_trash(&self.inner.root, self.trash_dir()).await {
+                tracing::warn!(kind = ?error.kind(), "could not open trash directory");
+                return false;
+            }
+            self.try_enqueue(entry).unwrap_or_else(|_| {
+                self.defer_sweep(None);
+                false
+            })
         }
-        #[cfg(unix)]
-        if let Err(error) = open_trash(&self.inner.root, self.trash_dir()).await {
-            tracing::warn!(kind = ?error.kind(), "could not open trash directory");
-            return false;
-        }
-        self.try_enqueue(entry).unwrap_or_else(|_| {
-            self.defer_sweep(None);
-            false
-        })
     }
 
     fn try_enqueue(&self, entry: PathBuf) -> Result<bool, PathBuf> {
         let spawn_worker = {
             let mut st = self.inner.state.lock();
-            let key = crate::path_key(&entry);
+            let key = entry_known_key(&self.inner, &entry);
             if st.known.len() >= MAX_ENTRIES && !st.known.contains(&key) {
                 static WARN: std::sync::Once = std::sync::Once::new();
                 drop(st);
@@ -183,9 +243,22 @@ impl Reaper {
         if tests::FAIL_SCAN.take() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             tokio::fs::read_dir(self.trash_dir()).await
+        }
+        #[cfg(windows)]
+        {
+            let root = open_trash(&self.inner.root, self.trash_dir()).await?;
+            tokio::task::spawn_blocking(move || {
+                let dir = fleet_core::win_fs::reopen_dir_handle_no_follow(
+                    root.dir.as_ref(),
+                    fleet_core::win_fs::DIR_READ_ACCESS,
+                    fleet_core::win_fs::SHARE_ALL,
+                )?;
+                Ok((Some(dir), false, VecDeque::new()))
+            })
+            .await?
         }
         #[cfg(unix)]
         {
@@ -199,10 +272,32 @@ impl Reaper {
     }
 
     async fn next_path(&self, scan: &mut Scan) -> io::Result<Option<PathBuf>> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let entry = scan.next_entry().await?;
             Ok(entry.map(|entry| self.trash_dir().join(entry.file_name())))
+        }
+        #[cfg(windows)]
+        {
+            let (cursor, started, entries) = scan;
+            if entries.is_empty() {
+                let Some(dir) = cursor.take() else {
+                    return Ok(None);
+                };
+                let restart = !*started;
+                let (dir, batch) = tokio::task::spawn_blocking(move || {
+                    let batch = win_reaper::read_dir_names_batch(&dir, restart)?;
+                    io::Result::Ok((dir, batch))
+                })
+                .await??;
+                *started = true;
+                if batch.is_empty() {
+                    return Ok(None);
+                }
+                *cursor = Some(dir);
+                *entries = batch;
+            }
+            Ok(entries.pop_front().map(|name| self.trash_dir().join(name)))
         }
         #[cfg(unix)]
         loop {
@@ -329,6 +424,18 @@ impl Reaper {
     }
 }
 
+fn entry_known_key(inner: &Inner, entry: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if inner.root.get().is_some_and(|t| t.case_sensitive) {
+            return crate::win_path::path_key_exact(entry);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = inner;
+    crate::path_key(entry)
+}
+
 async fn worker(inner: Arc<Inner>) {
     loop {
         let next = {
@@ -343,12 +450,12 @@ async fn worker(inner: Arc<Inner>) {
         };
         let Some(path) = next else { return };
         let target = path.clone();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let remove = {
             let owner = Arc::clone(&inner);
             move || remove_trash_entry(&owner, &target)
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let remove = move || remove_dir_all_repairing(&target);
         let result = tokio::task::spawn_blocking(remove).await;
         match result {
@@ -369,7 +476,7 @@ async fn worker(inner: Arc<Inner>) {
             if st.known.len() == MAX_ENTRIES {
                 inner.space.notify_one();
             }
-            st.known.remove(&crate::path_key(&path));
+            st.known.remove(&entry_known_key(&inner, &path));
             st.active -= 1;
             st.queue.is_empty() && st.active == 0
         };
@@ -386,6 +493,13 @@ fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
     remove_at(root, name)
 }
 
+#[cfg(windows)]
+fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
+    let name = entry.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let trash = inner.root.get().ok_or(io::ErrorKind::InvalidInput)?;
+    win_reaper::remove_at(trash.dir.as_ref(), name, trash.case_sensitive)
+}
+
 #[cfg(unix)]
 fn pin_root(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(test)]
@@ -393,17 +507,28 @@ fn pin_root(path: &Path) -> io::Result<std::fs::File> {
     fleet_core::attachment::paths::open_directory(&path.canonicalize()?)
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn pin_root(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(test)]
+    assert!(!tests::ON_WORKER.get(), "root open on the async worker");
+    fleet_core::win_fs::open_dir_walk_no_follow(&path.canonicalize()?)
+}
+
+#[cfg(any(unix, windows))]
 fn shared_root(path: &Path) -> Arc<TrashRoot> {
     static ROOTS: LazyLock<Mutex<HashMap<PathBuf, Weak<TrashRoot>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    #[cfg(windows)]
+    let key = crate::win_path::path_key_exact(path);
+    #[cfg(unix)]
+    let key = path.to_owned();
     let mut roots = ROOTS.lock();
-    if let Some(root) = roots.get(path).and_then(Weak::upgrade) {
+    if let Some(root) = roots.get(&key).and_then(Weak::upgrade) {
         return root;
     }
     roots.retain(|_, weak| weak.strong_count() > 0);
     let root = Arc::new(TrashRoot::new());
-    roots.insert(path.to_owned(), Arc::downgrade(&root));
+    roots.insert(key, Arc::downgrade(&root));
     root
 }
 
@@ -417,14 +542,44 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<Arc<std::fs::Fi
     .cloned()
 }
 
+#[cfg(windows)]
+async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<PinnedTrash> {
+    root.get_or_try_init(|| async {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let dir = pin_root(&path)?;
+            let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
+            Ok(PinnedTrash {
+                dir: Arc::new(dir),
+                case_sensitive,
+            })
+        })
+        .await?
+    })
+    .await
+    .cloned()
+}
+
 pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(test)]
     if tests::MISS_DESTINATION.take() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::fs::rename(src, dst).await
+    }
+    #[cfg(windows)]
+    {
+        let parent = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = win_reaper::direct_child_name(dst).ok_or(io::ErrorKind::InvalidInput)?;
+        let slot = shared_root(parent);
+        let trash = open_trash(&slot, parent).await?;
+        let source = src.to_owned();
+        tokio::task::spawn_blocking(move || {
+            win_reaper::rename_into_pinned(&source, trash.dir.as_ref(), &name)
+        })
+        .await?
     }
     #[cfg(unix)]
     {
@@ -447,59 +602,34 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
 /// `remove_dir_all` that, on `PermissionDenied`, updates owner permissions on
 /// the tree and retries (plus bounded Windows sharing-violation retries). A
 /// missing path counts as success.
-#[cfg(not(unix))]
-pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
-    remove_with_repair(path, || make_tree_writable(path))
+#[cfg(windows)]
+pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
+    let name = win_reaper::direct_child_name(root).ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = root
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match pin_root(parent) {
+        Ok(dir) => {
+            let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
+            win_reaper::remove_at(&dir, &name, case_sensitive)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
-#[cfg(not(unix))]
-fn remove_with_repair(path: &Path, repair: impl Fn() -> io::Result<()>) -> io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        match std::fs::remove_dir_all(path) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                let _ = repair();
-                std::fs::remove_dir_all(path)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
+/// `remove_dir_all` that, on `PermissionDenied`, updates owner permissions on
+/// the tree and retries. A missing path counts as success.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn remove_dir_all_repairing(path: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let _ = make_tree_writable(path);
+            std::fs::remove_dir_all(path)
         }
-    }
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        const ERROR_ACCESS_DENIED: i32 = 5;
-        let mut repaired = false;
-        for attempt in 0..=10 {
-            let result = if cfg!(test) && attempt == 0 && path.ends_with("force-repair") {
-                Err(io::ErrorKind::PermissionDenied.into())
-            } else {
-                std::fs::remove_dir_all(path)
-            };
-            match result {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e)
-                    if attempt < 9
-                        && matches!(
-                            e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !repaired => {
-                    repaired = true;
-                    let _ = repair();
-                }
-                Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::Error::other("remove_dir_all retries exhausted"))
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -682,18 +812,758 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn make_tree_writable(root: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Win32/NT handle-relative open, directory enumeration, and file attribute/status FFI"
+)]
+mod win_reaper {
+    use std::collections::VecDeque;
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::mem::{align_of, offset_of, size_of};
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use std::path::{Component, Path};
+    use std::ptr::{self, null_mut};
 
-    #[cfg(windows)]
-    const DELETE: u32 = 0x0001_0000;
-    #[cfg(windows)]
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-    #[cfg(windows)]
+    use fleet_core::win_fs::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL, SYNCHRONIZE, delete_handle, file_identity,
+        open_dir_walk_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
+    };
+
+    use super::{MAX_ENTRIES, MAX_OPEN_DIRS};
+
+    type H = *mut c_void;
+    type Iosb = [usize; 2];
+
+    const INVALID_H: H = ptr::without_provenance_mut(usize::MAX);
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_OPEN: u32 = 1;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    const FILE_STANDARD_INFO_CLASS: i32 = 1;
+    const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 14;
+    const FILE_FULL_DIRECTORY_RESTART_INFO_CLASS: i32 = 15;
+    const DIR_WALK_ACCESS: u32 =
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    const DIR_DELETE_ACCESS: u32 = DIR_WALK_ACCESS | DELETE;
 
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: H,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: H,
+        security_quality_of_service: H,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+
+    const _: () = assert!(
+        size_of::<FileStandardInfo>() == 24
+            && offset_of!(FileStandardInfo, number_of_links) == 16
+            && offset_of!(FileStandardInfo, delete_pending) == 20
+    );
+
+    #[repr(C)]
+    struct FileFullDirInfo {
+        next_entry_offset: u32,
+        file_index: u32,
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        end_of_file: i64,
+        allocation_size: i64,
+        file_attributes: u32,
+        file_name_length: u32,
+        ea_size: u32,
+        file_name: [u16; 1],
+    }
+
+    const _: () = assert!(
+        offset_of!(FileFullDirInfo, file_attributes) == 56
+            && offset_of!(FileFullDirInfo, file_name_length) == 60
+            && offset_of!(FileFullDirInfo, file_name) == 68
+    );
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
+        fn SetFileInformationByHandle(f: H, class: i32, buf: *const c_void, len: u32) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            h: *mut H,
+            acc: u32,
+            oa: *mut ObjectAttributes,
+            io: *mut Iosb,
+            al: *mut i64,
+            at: u32,
+            sh: u32,
+            dp: u32,
+            op: u32,
+            ea: H,
+            el: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    fn ntstatus_to_io_error(status: i32) -> io::Error {
+        match status.cast_unsigned() {
+            0xC000_0034 | 0xC000_003A => io::Error::from(io::ErrorKind::NotFound),
+            0xC000_0035 => io::Error::from(io::ErrorKind::AlreadyExists),
+            0xC000_0022 => io::Error::from_raw_os_error(5),
+            0xC000_0043 => io::Error::from_raw_os_error(32),
+            0xC000_0054 | 0xC000_0055 => io::Error::from_raw_os_error(33),
+            0xC000_0103 => io::Error::from(io::ErrorKind::NotADirectory),
+            0xC000_00BA => io::Error::from(io::ErrorKind::IsADirectory),
+            0xC000_0033 | 0xC000_000D => io::Error::from(io::ErrorKind::InvalidInput),
+            _ => {
+                // SAFETY: `RtlNtStatusToDosError` is a pure status mapping call.
+                let dos = unsafe { RtlNtStatusToDosError(status) };
+                if dos == 317 {
+                    io::Error::other(format!("NTSTATUS 0x{:08x}", status.cast_unsigned()))
+                } else {
+                    io::Error::from_raw_os_error(i32::try_from(dos).unwrap_or(0))
+                }
+            }
+        }
+    }
+
+    pub(super) fn direct_child_name(path: &Path) -> Option<OsString> {
+        if !matches!(path.components().next_back(), Some(Component::Normal(_))) {
+            return None;
+        }
+        let name = path.file_name()?;
+        let units: Vec<u16> = name.encode_wide().collect();
+        if units.is_empty()
+            || units == [u16::from(b'.')]
+            || units == [u16::from(b'.'), u16::from(b'.')]
+            || units.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C))
+        {
+            return None;
+        }
+        Some(name.to_os_string())
+    }
+
+    pub(super) fn same_dir_handle_identity(parent: &Path, root: &File) -> bool {
+        let Ok(canon) = parent.canonicalize() else {
+            return false;
+        };
+        let Ok(opened) = open_dir_walk_no_follow(&canon) else {
+            return false;
+        };
+        matches!(
+            (
+                file_identity(&opened).and_then(|id| id.stable_id()),
+                file_identity(root).and_then(|id| id.stable_id()),
+            ),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+
+    fn is_handle_deleted(dir: &File) -> io::Result<bool> {
+        let mut info = FileStandardInfo::default();
+        let len = u32::try_from(size_of::<FileStandardInfo>()).unwrap_or(0);
+        // SAFETY: `dir` owns a valid handle and `info` matches `FILE_STANDARD_INFO` (24 bytes).
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FILE_STANDARD_INFO_CLASS,
+                (&raw mut info).cast(),
+                len,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.number_of_links == 0 || info.delete_pending != 0)
+    }
+
+    pub(super) fn rename_into_pinned(source: &Path, root: &File, name: &OsStr) -> io::Result<()> {
+        if is_handle_deleted(root)? {
+            return Err(io::Error::other("trash directory was deleted"));
+        }
+        let src_file = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(source)?;
+        rename_handle_to(&src_file, root, name, false)
+    }
+
+    fn nt_open_child(
+        dir: &File,
+        name: &OsStr,
+        access: u32,
+        share: u32,
+        case_sensitive: bool,
+    ) -> io::Result<File> {
+        let mut wide: Vec<u16> = name.encode_wide().collect();
+        if wide.is_empty()
+            || wide == [u16::from(b'.')]
+            || wide == [u16::from(b'.'), u16::from(b'.')]
+            || wide.iter().any(|&u| matches!(u, 0 | 0x2F | 0x5C))
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let byte_len = u16::try_from(wide.len().saturating_mul(2))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut us = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: wide.as_mut_ptr(),
+        };
+        let mut oa = ObjectAttributes {
+            length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
+            root_directory: dir.as_raw_handle(),
+            object_name: &raw mut us,
+            attributes: if case_sensitive {
+                0
+            } else {
+                OBJ_CASE_INSENSITIVE
+            },
+            security_descriptor: null_mut(),
+            security_quality_of_service: null_mut(),
+        };
+        let mut iosb: Iosb = [0; 2];
+        let mut raw: H = null_mut();
+        let desired = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let opts = FILE_FLAG_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+        // SAFETY: `dir`, `oa`, and `us` remain alive for the duration of `NtCreateFile`.
+        let status = unsafe {
+            NtCreateFile(
+                &raw mut raw,
+                desired,
+                &raw mut oa,
+                &raw mut iosb,
+                null_mut(),
+                0,
+                share,
+                FILE_OPEN,
+                opts,
+                null_mut(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(ntstatus_to_io_error(status));
+        }
+        if raw.is_null() || raw == INVALID_H {
+            return Err(io::Error::other("NtCreateFile returned invalid handle"));
+        }
+        // SAFETY: `NtCreateFile` succeeded and returned a fresh owned kernel handle.
+        Ok(unsafe { File::from_raw_handle(raw) })
+    }
+
+    fn read_dir_batch(dir: &File, restart: bool) -> io::Result<VecDeque<(OsString, u32)>> {
+        let head = offset_of!(FileFullDirInfo, file_name);
+        let entry_min = size_of::<FileFullDirInfo>();
+        let align = align_of::<FileFullDirInfo>().max(8);
+        let class = if restart {
+            FILE_FULL_DIRECTORY_RESTART_INFO_CLASS
+        } else {
+            FILE_FULL_DIRECTORY_INFO_CLASS
+        };
+        let mut buf = vec![0u64; 512];
+        loop {
+            let bytes = buf.len() * size_of::<u64>();
+            let cap = u32::try_from(bytes).unwrap_or(u32::MAX);
+            // SAFETY: `dir` owns a valid directory handle; `buf` is 8-byte aligned for `cap` bytes.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    dir.as_raw_handle(),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    cap,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error().map(i32::cast_unsigned) {
+                    Some(2 | 18) => return Ok(VecDeque::new()),
+                    Some(122 | 234) if buf.len() < 65_536 => {
+                        buf.resize(buf.len().saturating_mul(2), 0);
+                        continue;
+                    }
+                    _ => return Err(err),
+                }
+            }
+            let mut out = VecDeque::new();
+            let mut off = 0usize;
+            loop {
+                if off.saturating_add(entry_min) > bytes || !off.is_multiple_of(align) {
+                    return Err(io::Error::other("invalid directory entry alignment"));
+                }
+                // SAFETY: `off` is 8-byte aligned and `off + size_of::<FileFullDirInfo>() <= bytes`.
+                let (next, attrs, nlen) = unsafe {
+                    let e = &*buf.as_ptr().add(off / 8).cast::<FileFullDirInfo>();
+                    (
+                        usize::try_from(e.next_entry_offset).unwrap_or(usize::MAX),
+                        e.file_attributes,
+                        usize::try_from(e.file_name_length).unwrap_or(usize::MAX),
+                    )
+                };
+                let start = off.saturating_add(head);
+                if nlen == 0 || ((nlen | start) & 1) != 0 || start.saturating_add(nlen) > bytes {
+                    return Err(io::Error::other("invalid directory entry name"));
+                }
+                // SAFETY: `start` is 2-byte aligned and `start + nlen <= bytes`.
+                let wide = unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), nlen / 2)
+                };
+                if wide != [u16::from(b'.')] && wide != [u16::from(b'.'), u16::from(b'.')] {
+                    out.push_back((OsString::from_wide(wide), attrs));
+                }
+                if next == 0 {
+                    break;
+                }
+                off = off
+                    .checked_add(next)
+                    .filter(|&n| n > off && n < bytes)
+                    .ok_or_else(|| io::Error::other("invalid directory entry offset"))?;
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+            if restart {
+                return read_dir_batch(dir, false);
+            }
+        }
+    }
+
+    pub(super) fn read_dir_names_batch(
+        dir: &File,
+        restart: bool,
+    ) -> io::Result<VecDeque<OsString>> {
+        Ok(read_dir_batch(dir, restart)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    fn clear_readonly_by_handle(file: &File, current_attrs: u32) -> io::Result<()> {
+        let next_attrs = current_attrs & !FILE_ATTRIBUTE_READONLY;
+        let info = crate::win_job::FileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes: if next_attrs == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                next_attrs
+            },
+        };
+        let len = u32::try_from(size_of::<crate::win_job::FileBasicInfo>()).unwrap_or(40);
+        // SAFETY: `file` owns a valid handle with `FILE_WRITE_ATTRIBUTES` and `info` matches `FILE_BASIC_INFO`.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_BASIC_INFO_CLASS,
+                (&raw const info).cast(),
+                len,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn unlink_handle(file: &File) -> io::Result<()> {
+        match crate::win_job::unlink_readonly_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) if matches!(e.raw_os_error().map(i32::cast_unsigned), Some(1 | 50 | 87)) => {
+                match delete_handle(file) {
+                    Err(e2) if e2.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    struct DirFrame {
+        dir: File,
+        started: bool,
+        pending: VecDeque<(OsString, u32)>,
+    }
+
+    fn next_frame_entry(
+        frame: &mut DirFrame,
+        total_pending: &mut usize,
+        limit_err: &'static str,
+    ) -> io::Result<Option<(OsString, u32)>> {
+        if frame.pending.is_empty() {
+            let restart = !frame.started;
+            frame.started = true;
+            let batch = read_dir_batch(&frame.dir, restart)?;
+            if total_pending.saturating_add(batch.len()) > MAX_ENTRIES {
+                return Err(io::Error::other(limit_err));
+            }
+            *total_pending += batch.len();
+            frame.pending = batch;
+        }
+        let item = frame.pending.pop_front();
+        if item.is_some() {
+            *total_pending = total_pending.saturating_sub(1);
+        }
+        Ok(item)
+    }
+
+    pub(super) fn delete_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
+        let entry = match nt_open_child(
+            parent,
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            case_sensitive,
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let id = file_identity(&entry)?;
+        if id.is_reparse_point() || !id.is_dir() {
+            return unlink_handle(&entry);
+        }
+        let root_dir = reopen_dir_handle_no_follow(&entry, DIR_DELETE_ACCESS, SHARE_ALL)?;
+        drop(entry);
+
+        let limit = MAX_OPEN_DIRS;
+        #[cfg(test)]
+        let limit = if name == "at-limit" { 1 } else { limit };
+        let mut stack = vec![DirFrame {
+            dir: root_dir,
+            started: false,
+            pending: VecDeque::new(),
+        }];
+        let mut total_pending = 0usize;
+
+        while !stack.is_empty() {
+            let depth = stack.len();
+            let next = next_frame_entry(
+                &mut stack[depth - 1],
+                &mut total_pending,
+                "directory cleanup pending queue full",
+            )?;
+            let Some((child_name, attrs)) = next else {
+                if let Some(frame) = stack.pop() {
+                    #[cfg(test)]
+                    if super::tests::REMOVE_FIRST.take() {
+                        unlink_handle(&frame.dir)?;
+                    }
+                    unlink_handle(&frame.dir)?;
+                }
+                continue;
+            };
+            let is_dir_hint = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+            if !is_dir_hint {
+                let child = match nt_open_child(
+                    &stack[depth - 1].dir,
+                    &child_name,
+                    DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    SHARE_ALL,
+                    true,
+                ) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
+                let cid = file_identity(&child)?;
+                if cid.is_reparse_point() || !cid.is_dir() {
+                    unlink_handle(&child)?;
+                    continue;
+                }
+                if depth >= limit {
+                    return Err(io::Error::other("directory cleanup depth exceeded"));
+                }
+                let sub = reopen_dir_handle_no_follow(&child, DIR_DELETE_ACCESS, SHARE_ALL)?;
+                drop(child);
+                stack.push(DirFrame {
+                    dir: sub,
+                    started: false,
+                    pending: VecDeque::new(),
+                });
+                continue;
+            }
+            if depth >= limit {
+                let child = match nt_open_child(
+                    &stack[depth - 1].dir,
+                    &child_name,
+                    DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    SHARE_ALL,
+                    true,
+                ) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
+                let cid = file_identity(&child)?;
+                if cid.is_dir() && !cid.is_reparse_point() {
+                    return Err(io::Error::other("directory cleanup depth exceeded"));
+                }
+                unlink_handle(&child)?;
+                continue;
+            }
+            let child = match nt_open_child(
+                &stack[depth - 1].dir,
+                &child_name,
+                DIR_DELETE_ACCESS,
+                SHARE_ALL,
+                true,
+            ) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            let cid = file_identity(&child)?;
+            if cid.is_reparse_point() || !cid.is_dir() {
+                unlink_handle(&child)?;
+            } else {
+                stack.push(DirFrame {
+                    dir: child,
+                    started: false,
+                    pending: VecDeque::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn repair_readonly_file(parent: &File, name: &OsStr, case_sensitive: bool) {
+        let opened = nt_open_child(
+            parent,
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            case_sensitive,
+        )
+        .or_else(|_| {
+            nt_open_child(
+                parent,
+                name,
+                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                case_sensitive,
+            )
+        });
+        let Ok(file) = opened else {
+            return;
+        };
+        let Ok(id) = file_identity(&file) else {
+            return;
+        };
+        if id.is_reparse_point() || id.is_dir() || (id.attributes & FILE_ATTRIBUTE_READONLY) == 0 {
+            return;
+        }
+        #[cfg(test)]
+        super::tests::swap_before_repair();
+        if id.links > 1 {
+            let _ = crate::win_job::unlink_readonly_file(&file);
+        } else {
+            let _ = clear_readonly_by_handle(&file, id.attributes);
+        }
+    }
+
+    fn clear_dir_readonly(dir: &File, attrs: u32) {
+        if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
+            return;
+        }
+        #[cfg(test)]
+        super::tests::swap_before_repair();
+        if let Ok(rw) = reopen_dir_handle_no_follow(
+            dir,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+        ) {
+            let _ = clear_readonly_by_handle(&rw, attrs);
+        }
+    }
+
+    pub(super) fn repair_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if super::tests::FAIL_REPAIR.take() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let entry = match nt_open_child(
+            parent,
+            name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            case_sensitive,
+        ) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let id = file_identity(&entry)?;
+        if id.is_reparse_point() {
+            return Ok(());
+        }
+        if !id.is_dir() {
+            drop(entry);
+            repair_readonly_file(parent, name, case_sensitive);
+            return Ok(());
+        }
+        clear_dir_readonly(&entry, id.attributes);
+        let root_dir = reopen_dir_handle_no_follow(&entry, DIR_WALK_ACCESS, SHARE_ALL)?;
+        drop(entry);
+
+        let limit = MAX_OPEN_DIRS;
+        #[cfg(test)]
+        let limit = if name == "at-limit" { 1 } else { limit };
+        let mut stack = vec![DirFrame {
+            dir: root_dir,
+            started: false,
+            pending: VecDeque::new(),
+        }];
+        let mut total_pending = 0usize;
+
+        while !stack.is_empty() {
+            let depth = stack.len();
+            let next = next_frame_entry(
+                &mut stack[depth - 1],
+                &mut total_pending,
+                "directory repair stack full",
+            )?;
+            let Some((child_name, attrs)) = next else {
+                stack.pop();
+                continue;
+            };
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if depth >= limit {
+                    if let Ok(child) = nt_open_child(
+                        &stack[depth - 1].dir,
+                        &child_name,
+                        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        SHARE_ALL,
+                        true,
+                    ) && let Ok(cid) = file_identity(&child)
+                        && cid.is_dir()
+                        && !cid.is_reparse_point()
+                    {
+                        return Err(io::Error::other("directory cleanup depth exceeded"));
+                    }
+                    continue;
+                }
+                let Ok(child) = nt_open_child(
+                    &stack[depth - 1].dir,
+                    &child_name,
+                    DIR_WALK_ACCESS,
+                    SHARE_ALL,
+                    true,
+                ) else {
+                    continue;
+                };
+                let Ok(cid) = file_identity(&child) else {
+                    continue;
+                };
+                if cid.is_reparse_point() || !cid.is_dir() {
+                    continue;
+                }
+                clear_dir_readonly(&child, cid.attributes);
+                stack.push(DirFrame {
+                    dir: child,
+                    started: false,
+                    pending: VecDeque::new(),
+                });
+            } else {
+                // Directory listings cache attributes per link; inspect live attributes on the opened handle.
+                repair_readonly_file(&stack[depth - 1].dir, &child_name, true);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let mut repaired = false;
+        for attempt in 0..=10 {
+            let result = if cfg!(test) && attempt == 0 && name == "force-repair" {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                delete_at(parent, name, case_sensitive)
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e)
+                    if attempt < 9
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e)
+                    if attempt < 10 && e.kind() == io::ErrorKind::PermissionDenied && !repaired =>
+                {
+                    repaired = true;
+                    let _ = repair_at(parent, name, case_sensitive);
+                }
+                Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("remove_dir_all retries exhausted"))
+    }
+}
+
+#[cfg(all(test, windows))]
+fn make_tree_writable(root: &Path) -> io::Result<()> {
+    let name = win_reaper::direct_child_name(root).ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = root
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match pin_root(parent) {
+        Ok(dir) => {
+            let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
+            win_reaper::repair_at(&dir, &name, case_sensitive)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn make_tree_writable(root: &Path) -> io::Result<()> {
     let mut stack = vec![root.to_owned()];
     while let Some(p) = stack.pop() {
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
@@ -702,36 +1572,11 @@ fn make_tree_writable(root: &Path) -> io::Result<()> {
         if meta.file_type().is_symlink() {
             continue;
         }
-        #[cfg(windows)]
-        if (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            continue;
-        }
         let mut perm = meta.permissions();
         if perm.readonly() {
-            #[cfg(windows)]
-            if !meta.is_dir() {
-                let opened = std::fs::OpenOptions::new()
-                    .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-                    .share_mode(fleet_core::win_fs::SHARE_ALL)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&p);
-                let Ok(file) = opened else {
-                    continue;
-                };
-                let Ok(id) = fleet_core::win_fs::file_identity(&file) else {
-                    continue;
-                };
-                if id.is_reparse_point() || id.is_dir() {
-                    continue;
-                }
-                if id.links > 1 {
-                    let _ = crate::win_job::unlink_readonly_file(&file);
-                    continue;
-                }
-            }
             #[expect(
                 clippy::permissions_set_readonly_false,
-                reason = "non-unix repair path"
+                reason = "fallback repair path"
             )]
             perm.set_readonly(false);
             let _ = std::fs::set_permissions(&p, perm);
@@ -768,16 +1613,46 @@ mod tests {
         pub(super) static MISS_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     thread_local! {
         pub(super) static FAIL_REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static SWAP: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
-        pub(super) static DENY_CHMOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static REMOVE_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(unix)]
+    thread_local! {
+        static SWAP: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
+        pub(super) static DENY_CHMOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(windows)]
+    enum WinSwap {
+        DirToJunction { entry: PathBuf, outside: PathBuf },
+        FileToHardLink { entry: PathBuf, external: PathBuf },
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        static WIN_SWAP: std::cell::Cell<Option<WinSwap>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(windows)]
+    pub(super) fn swap_before_repair() {
+        match WIN_SWAP.take() {
+            Some(WinSwap::DirToJunction { entry, outside }) => {
+                std::fs::rename(&entry, entry.with_extension("moved")).unwrap();
+                crate::win_test_util::create_ntfs_junction(&entry, &outside).unwrap();
+            }
+            Some(WinSwap::FileToHardLink { entry, external }) => {
+                std::fs::rename(&entry, entry.with_extension("moved")).unwrap();
+                std::fs::hard_link(&external, &entry).unwrap();
+            }
+            None => {}
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn repair_error_still_retries_deletion() {
         let tmp = tempfile::tempdir().unwrap();
@@ -786,22 +1661,6 @@ mod tests {
         FAIL_REPAIR.set(true);
         remove_dir_all_repairing(&entry).unwrap();
         assert!(!FAIL_REPAIR.take());
-        assert!(!entry.exists());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn repair_error_still_retries_deletion() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entry = tmp.path().join("force-repair");
-        build_tree(&entry);
-        let attempted = std::cell::Cell::new(false);
-        remove_with_repair(&entry, || {
-            attempted.set(true);
-            Err(io::ErrorKind::PermissionDenied.into())
-        })
-        .unwrap();
-        assert!(attempted.get());
         assert!(!entry.exists());
     }
 
@@ -830,7 +1689,7 @@ mod tests {
         assert!(!entry.exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn missing_destination_does_not_hide_existing_checkout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -847,7 +1706,7 @@ mod tests {
         assert!(source.is_dir());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn move_preserves_trash_open_error_kind() {
         let tmp = tempfile::tempdir().unwrap();
@@ -861,7 +1720,7 @@ mod tests {
         assert!(source.is_dir());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn missing_child_does_not_stop_removal() {
         let tmp = tempfile::tempdir().unwrap();
@@ -873,7 +1732,7 @@ mod tests {
         assert!(!entry.exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn first_enqueue_opens_trash_off_the_async_worker() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1092,9 +1951,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn repairing_never_traverses_ntfs_directory_junctions() {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         let tmp = tempfile::tempdir().unwrap();
         let external = tmp.path().join("external");
         std::fs::create_dir_all(&external).unwrap();
@@ -1106,31 +1962,14 @@ mod tests {
 
         let entry = tmp.path().join("trash").join("entry");
         build_tree(&entry);
-        // Make one real file read-only so `remove_dir_all_repairing` enters `make_tree_writable`.
         let ro = entry.join("a/b/f");
         let mut perm = std::fs::metadata(&ro).unwrap().permissions();
         perm.set_readonly(true);
         std::fs::set_permissions(&ro, perm).unwrap();
 
         let junction = entry.join("link-out");
-        let status = std::process::Command::new("cmd.exe")
-            .args([
-                "/c",
-                "mklink",
-                "/J",
-                junction.to_str().unwrap(),
-                external.to_str().unwrap(),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J failed");
+        crate::win_test_util::create_ntfs_junction(&junction, &external).unwrap();
 
-        // Exercise make_tree_writable directly while the junction exists: the internal
-        // read-only file becomes writable while the external target stays read-only.
         make_tree_writable(&entry).unwrap();
         assert!(
             !std::fs::metadata(&ro).unwrap().permissions().readonly(),
@@ -1154,6 +1993,161 @@ mod tests {
                 .readonly(),
             "external read-only file must remain untouched"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_enqueue_and_sweep_keep_the_original_trash_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        let target = tmp.path().join("target");
+        let moved = tmp.path().join("moved");
+        build_tree(&target.join("force-repair"));
+        build_tree(&target.join("swept"));
+        crate::win_test_util::create_ntfs_junction(&trash, &target).unwrap();
+
+        let reaper = Reaper::new(&trash, 1);
+        assert!(bounded(reaper.enqueue(trash.join("force-repair"))).await);
+        std::fs::rename(&target, &moved).unwrap();
+        build_tree(&target.join("force-repair"));
+        build_tree(&target.join("other"));
+        bounded(reaper.wait_idle()).await;
+        assert!(!moved.join("force-repair").exists());
+        assert_eq!(bounded(reaper.sweep_existing()).await.unwrap(), 1);
+        bounded(reaper.wait_idle()).await;
+        assert!(!moved.join("swept").exists());
+
+        let source = tmp.path().join("checkout");
+        build_tree(&source);
+        let dest = bounded(crate::worktree::trash_path(&source, &trash))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(moved.join(dest.file_name().unwrap()).is_dir());
+        assert!(!dest.exists());
+        assert!(target.join("force-repair/g").is_file());
+        assert!(target.join("other/g").is_file());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_enqueue_refuses_case_only_sibling_on_case_sensitive_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cs_root = tmp.path().join("cs");
+        std::fs::create_dir(&cs_root).unwrap();
+        if crate::win_test_util::set_dir_case_sensitive(&cs_root).is_err() {
+            return;
+        }
+        let lower_trash = cs_root.join("trash");
+        let upper_trash = cs_root.join("TRASH");
+        std::fs::create_dir(&lower_trash).unwrap();
+        std::fs::create_dir(&upper_trash).unwrap();
+        let _ = crate::win_test_util::set_dir_case_sensitive(&lower_trash);
+
+        let upper_secret = upper_trash.join("secret");
+        build_tree(&upper_secret);
+        let lower_same = lower_trash.join("secret");
+        build_tree(&lower_same);
+
+        let reaper = Reaper::new(&lower_trash, 1);
+        assert!(!bounded(reaper.enqueue(upper_secret.clone())).await);
+        bounded(reaper.wait_idle()).await;
+        assert!(upper_secret.join("g").is_file());
+        assert!(lower_same.join("g").is_file());
+
+        let lower_a = lower_trash.join("entry");
+        let upper_a = lower_trash.join("ENTRY");
+        build_tree(&lower_a);
+        build_tree(&upper_a);
+        assert!(bounded(reaper.enqueue(lower_a.clone())).await);
+        assert!(bounded(reaper.enqueue(upper_a.clone())).await);
+        bounded(reaper.wait_idle()).await;
+        assert!(!lower_a.exists());
+        assert!(!upper_a.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_repair_pins_handles_against_directory_and_file_swaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_dir_file = outside.join("kept.txt");
+        std::fs::write(&outside_dir_file, b"keep").unwrap();
+        let mut perm = std::fs::metadata(&outside_dir_file).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&outside_dir_file, perm).unwrap();
+
+        let entry = tmp.path().join("entry");
+        std::fs::create_dir(&entry).unwrap();
+        let mut dir_perm = std::fs::metadata(&entry).unwrap().permissions();
+        dir_perm.set_readonly(true);
+        std::fs::set_permissions(&entry, dir_perm).unwrap();
+
+        WIN_SWAP.set(Some(WinSwap::DirToJunction {
+            entry: entry.clone(),
+            outside: outside.clone(),
+        }));
+        make_tree_writable(&entry).unwrap();
+        assert!(WIN_SWAP.take().is_none());
+        assert!(
+            std::fs::metadata(&outside_dir_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "swapped junction target must remain read-only"
+        );
+
+        let seed = tmp.path().join("seed.pack");
+        std::fs::write(&seed, b"seed").unwrap();
+        let mut seed_perm = std::fs::metadata(&seed).unwrap().permissions();
+        seed_perm.set_readonly(true);
+        std::fs::set_permissions(&seed, seed_perm).unwrap();
+
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let solo = tree.join("solo.txt");
+        std::fs::write(&solo, b"solo").unwrap();
+        let mut solo_perm = std::fs::metadata(&solo).unwrap().permissions();
+        solo_perm.set_readonly(true);
+        std::fs::set_permissions(&solo, solo_perm).unwrap();
+
+        WIN_SWAP.set(Some(WinSwap::FileToHardLink {
+            entry: solo.clone(),
+            external: seed.clone(),
+        }));
+        make_tree_writable(&tree).unwrap();
+        assert!(WIN_SWAP.take().is_none());
+        assert!(
+            std::fs::metadata(&seed).unwrap().permissions().readonly(),
+            "swapped hard-link seed target must remain read-only"
+        );
+        assert!(
+            !std::fs::metadata(solo.with_extension("moved"))
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "original pinned file handle must become writable"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_depth_limit_allows_boundary_leaf_and_rejects_nested_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leaf_entry = tmp.path().join("at-limit");
+        std::fs::create_dir(&leaf_entry).unwrap();
+        std::fs::write(leaf_entry.join("file"), b"data").unwrap();
+        make_tree_writable(&leaf_entry).unwrap();
+        remove_dir_all_repairing(&leaf_entry).unwrap();
+        assert!(!leaf_entry.exists());
+
+        let deep_entry = tmp.path().join("at-limit");
+        std::fs::create_dir_all(deep_entry.join("nested")).unwrap();
+        let repair_err = make_tree_writable(&deep_entry).unwrap_err();
+        assert!(repair_err.to_string().contains("depth exceeded"));
+        let delete_err = remove_dir_all_repairing(&deep_entry).unwrap_err();
+        assert!(delete_err.to_string().contains("depth exceeded"));
     }
 
     #[cfg(windows)]
