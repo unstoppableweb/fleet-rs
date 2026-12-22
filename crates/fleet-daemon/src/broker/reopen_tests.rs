@@ -10768,6 +10768,90 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 }
 
 #[tokio::test]
+async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
+    use super::state::{Continuation, ResumeAttempt};
+    use fleet_core::Change::{Keep, Set};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        rig.probe.close_refusal.get_or_init(Arc::default);
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        let actor = sessions.mail_actor(receiver).unwrap();
+        sessions
+            .update_settings(receiver, Set("fake-deep".into()), Keep, None, None)
+            .await
+            .unwrap();
+        let inner = rig.inner();
+        let attempt = {
+            let mut state = inner.state.lock();
+            let issuer = inner.reservation_issuer.read();
+            let run = state.runs.get_mut(&receiver).unwrap();
+            let id = run.reserve_slot(issuer.as_ref().unwrap()).id();
+            let attempt = ResumeAttempt::new(run, id).unwrap();
+            state.trees.get_mut(&root).unwrap().running += 1;
+            attempt
+        };
+        let (wake, _) = inner
+            .claim_continuation(attempt, Some(Continuation::Person))
+            .await
+            .unwrap()
+            .unwrap();
+        let (parking, proceed) = sessions.close_pauses().observed.arm(receiver);
+        let ctx = RequestCtx::internal();
+        let options = fleet_protocol::request::SendOptions::default();
+        let send = sessions.send_person_continuation(
+            (&ctx, ctx.caller.open_origin()),
+            receiver,
+            TurnId::new(),
+            TurnInput::text("obsolete input"),
+            &options,
+            Arc::new(super::FollowupDispatch {
+                owner: Arc::downgrade(inner),
+                attempt,
+                capacity: None,
+                retry_cancel: None,
+                deadline: None,
+                followups: Arc::default(),
+            }),
+        );
+        let (result, ()) = tokio::join!(Box::pin(send), async {
+            parking.await.unwrap();
+            inner.restore_continuation(&wake, None).await.unwrap();
+            let jobs =
+                inner.undo_wake_locked(&mut inner.state.lock(), receiver, attempt.reservation);
+            assert!(jobs.is_empty());
+            queue_peer_mail(&rig, receiver, "pending mail");
+            proceed.send(()).unwrap();
+        });
+        let error = result.unwrap_err();
+        assert!(error.not_sent);
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+        assert_eq!(rig.state(receiver).await, SessionState::Idle);
+        assert_eq!(sessions.mail_actor(receiver), Some(actor));
+        assert_eq!(sessions.activity(receiver), crate::sessions::Activity::Free);
+        assert_eq!(mail_queue(&rig, receiver), ["pending mail"]);
+        let (ended, release) = inner.gates.turn.arm(receiver);
+        let next = retry_person_send_input(&rig, receiver, "current input")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(next, ResponseBody::TurnStarted { .. }));
+        ended.await.unwrap();
+        release.send(()).unwrap();
+        let text = rig.user_texts(receiver).await.join("\n");
+        assert!(!text.contains("obsolete input"));
+        assert_eq!(text.matches("pending mail").count(), 1);
+        assert_eq!(text.matches("current input").count(), 1);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_person_send_restarts_an_idle_waiter_and_dispatches_once() {
     use fleet_protocol::{
         RequestBody, ResponseBody,

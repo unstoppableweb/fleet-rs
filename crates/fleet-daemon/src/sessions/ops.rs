@@ -399,6 +399,17 @@ impl TurnPlan {
     const fn held_first(&self) -> bool {
         self.held_first || self.restart_continuation.is_some()
     }
+
+    fn restart_guard(&self) -> Option<SendGuard> {
+        if let Some(guard) = &self.guard {
+            return Some(Arc::clone(guard));
+        }
+        let fence = self.dispatch_fence.clone()?;
+        Some(Arc::new(move || {
+            let result = fence.check().map_err(|e| e.unsent(UnsentCause::Superseded));
+            Box::pin(std::future::ready(result))
+        }))
+    }
 }
 
 async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
@@ -646,13 +657,19 @@ impl Env {
                                     false,
                                     None,
                                     None,
-                                    Some((&live.generation, plan.guard.as_ref())),
+                                    Some((&live.generation, plan.restart_guard().as_ref())),
                                 )
                                 .await
                                 .map(|parked| restart_park = parked)
                             };
                             match parked {
                                 Ok(()) => {}
+                                Err(e)
+                                    if continuation
+                                        && e.unsent_cause == Some(UnsentCause::Superseded) =>
+                                {
+                                    return Err(e);
+                                }
                                 Err(e) if e.code == fleet_protocol::error::ErrorCode::Conflict => {
                                     // Became busy meanwhile, or the pending
                                     // handoff changed: try again.
