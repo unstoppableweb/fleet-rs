@@ -51,7 +51,7 @@ pub(crate) struct BenchEnv {
 
 pub(crate) async fn run(ctx: &Ctx, args: BenchArgs) -> Result<ExitCode> {
     if ctx.spawn.no_start && !matches!(args.command, BenchCommand::Procs(_)) {
-        anyhow::bail!("this benchmark requires starting fleetd, which is disabled");
+        return Err(fleet_client::ClientError::StartDisabled.into());
     }
     let bx = BenchEnv {
         dir: args.dir.clone(),

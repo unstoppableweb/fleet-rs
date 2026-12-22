@@ -8,9 +8,20 @@ use serde_json::Value;
 
 use crate::{cli::RunCommand, ctx::Ctx, out};
 
-#[cfg(windows)]
 async fn connect_tool_client(ctx: &Ctx) -> Result<fleet_client::Client> {
-    connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+    if ctx.spawn.no_start {
+        return ctx.client().await;
+    }
+    #[cfg(windows)]
+    {
+        connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.running_client()
+            .await?
+            .context("fleet daemon is not running")
+    }
 }
 
 #[cfg(windows)]
@@ -93,13 +104,7 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     if !args.is_object() {
         bail!("tool arguments must be a JSON object");
     }
-    #[cfg(windows)]
     let client = connect_tool_client(ctx).await?;
-    #[cfg(not(windows))]
-    let client = ctx
-        .running_client()
-        .await?
-        .context("fleet daemon is not running")?;
     let ResponseBody::ToolResult { text, is_error } =
         client.request(RequestBody::RunTool { name, args }).await?
     else {
@@ -122,6 +127,27 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     })
 }
 
+async fn connect_mcp_client(ctx: &Ctx, unavailable: &'static str) -> Result<fleet_client::Client> {
+    if ctx.spawn.no_start {
+        return match ctx.client().await {
+            Err(error)
+                if !matches!(
+                    error.downcast_ref::<fleet_client::ClientError>(),
+                    Some(fleet_client::ClientError::StartDisabled)
+                ) =>
+            {
+                Err(anyhow::anyhow!(unavailable))
+            }
+            result => result,
+        };
+    }
+    ctx.running_client()
+        .await
+        .ok()
+        .flatten()
+        .context(unavailable)
+}
+
 async fn call_mcp(
     ctx: &Ctx,
     server: String,
@@ -140,9 +166,7 @@ async fn call_mcp(
         tool,
         arguments,
     });
-    let Ok(Some(client)) = ctx.running_client().await else {
-        bail!("unavailable: cannot call managed MCP tool");
-    };
+    let client = connect_mcp_client(ctx, "unavailable: cannot call managed MCP tool").await?;
     let client = client.with_timeout(Some(std::time::Duration::from_secs(75)));
     match client.request(body).await {
         Ok(ResponseBody::SessionMcpToolResult(result)) => {
@@ -174,21 +198,21 @@ async fn call_mcp(
 
 async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
     let request = async {
-        let Ok(Some(client)) = ctx.running_client().await else {
-            return None;
-        };
-        Some(client.request(RequestBody::ListSessionMcpServers).await)
+        let client =
+            connect_mcp_client(ctx, "unavailable: cannot list managed MCP servers").await?;
+        Ok::<_, anyhow::Error>(client.request(RequestBody::ListSessionMcpServers).await)
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), request).await {
-        Ok(Some(Ok(ResponseBody::SessionMcpServers(list))))
+        Ok(Ok(Ok(ResponseBody::SessionMcpServers(list))))
             if list.servers.len() <= fleet_core::plugins::MAX_ENABLED_MCP_SERVERS =>
         {
             out::json(&list)?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Some(Err(error))) if error.code() == Some(fleet_protocol::ErrorCode::Unauthorized) => {
+        Ok(Ok(Err(error))) if error.code() == Some(fleet_protocol::ErrorCode::Unauthorized) => {
             bail!("refused: this session cannot list managed MCP servers")
         }
+        Ok(Err(error)) => Err(error),
         _ => bail!("unavailable: cannot list managed MCP servers"),
     }
 }

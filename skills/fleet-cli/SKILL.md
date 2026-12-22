@@ -344,6 +344,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.
   The option refuses foreground startup, restart, and benchmarks that require a private daemon.
+  `fleet daemon status` and `fleet daemon stop` keep their usual output and exit codes with this option.
 - `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`

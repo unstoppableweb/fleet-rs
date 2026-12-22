@@ -1038,7 +1038,7 @@ mod tests {
         // 1. Missing discovery with no holder and no marker -> exit 3.
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
 
         // 2. Missing discovery with a Starting holder (4097 only) and no marker -> exit 3.
@@ -1052,7 +1052,7 @@ mod tests {
         assert!(acl::try_lock_range(&start_lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
         drop((start_lock, dir_h));
 
