@@ -12911,10 +12911,19 @@ errors and unlinking multiply-linked read-only files via
 `FileDispositionInfoEx` `IGNORE_READONLY_ATTRIBUTE` on Windows). `fleet-github`
 suppresses console creation for its `gh` helper. `fleet-harness-acp` supports
 Windows plugin-directory projection (sealed owner-only directory and file DACLs,
-handle-relative no-reparse checks, and home path masking) and Windows `ri`
-executable identity and workspace containment checks. Remaining ACP/Claude/Codex
-harness adapter porting, daemon worktree wiring, and the GUI follow in later
-changes.
+handle-relative no-reparse checks, and home path masking), Windows `ri`
+executable identity (local `.exe` path validation, handle-relative no-reparse
+local-disk open, and 128-bit `StableFileId` verification between registration
+and launch) and workspace containment checks, owner-only catalog scratch homes
+(setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+per-segment relative path validation for registry binary commands and package
+binary paths, minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+`WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+`TEMP`, `TMP`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
+launch policies. Windows executable identity verification applies to `ri`;
+generic ACP commands and remaining Claude/Codex harness adapter porting, daemon
+worktree wiring, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain, the Linux

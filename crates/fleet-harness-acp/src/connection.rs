@@ -91,6 +91,17 @@ pub(crate) fn spawn_spec_canonical(
         .env(policy.with_harness_path())
         .label(format!("acp:{}", agent.id));
     // Each name once, unless the canonical edits already remove it.
+    #[cfg(windows)]
+    let retired: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .chain(canonical.keys().map(std::ffi::OsString::from))
+        .filter(|name| crate::env::env_key_starts_with(name, OLD_SLOT_PREFIX))
+        .filter(|name| !canonical.is_removed_os(name))
+        .map(|name| (fleet_proc::WinEnvKey::from_os(&name), name))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    #[cfg(not(windows))]
     let retired: std::collections::BTreeSet<std::ffi::OsString> = std::env::vars_os()
         .map(|(name, _)| name)
         .chain(canonical.keys().map(std::ffi::OsString::from))

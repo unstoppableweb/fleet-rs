@@ -7,12 +7,13 @@
 //! process pool key (two sessions with different effective environments never
 //! share a process).
 
-use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV};
 use fleet_harness::EnvInherit;
 use fleet_proc::{EnvPolicy, SAFE_ENV_ALLOWLIST};
+#[cfg(windows)]
+use fleet_proc::{WinEnvKey, windows_env_key_cmp, windows_env_key_eq, windows_env_key_fold};
 use sha2::{Digest as _, Sha256};
 
 #[cfg(windows)]
@@ -42,84 +43,68 @@ fn safe_env_allowlist() -> impl Iterator<Item = &'static str> {
     }
 }
 
-/// Compares environment variable names using Unicode uppercase on Windows.
-pub(crate) fn env_key_eq(a: &str, b: &str) -> bool {
-    env_key_eq_for(a, b, cfg!(windows))
+#[cfg(windows)]
+type FoldedKey = WinEnvKey;
+#[cfg(not(windows))]
+type FoldedKey = String;
+
+#[cfg(windows)]
+fn fold_key_str(key: &str) -> FoldedKey {
+    WinEnvKey::from_name(key)
 }
 
-fn env_key_eq_for(a: &str, b: &str, windows: bool) -> bool {
-    if windows {
-        env_key_fold_for(a, true) == env_key_fold_for(b, true)
-    } else {
+#[cfg(not(windows))]
+fn fold_key_str(key: &str) -> FoldedKey {
+    key.to_owned()
+}
+
+/// Compares environment variable names using Windows ordinal case-folding on
+/// Windows and exact matching on Unix.
+pub(crate) fn env_key_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_env_key_eq(OsStr::new(a), OsStr::new(b))
+    }
+    #[cfg(not(windows))]
+    {
         a == b
     }
 }
 
-/// Checks whether `name` starts with `prefix` using Unicode uppercase on Windows.
+/// Checks whether `name` starts with `prefix` using Windows ordinal
+/// case-folding on Windows and exact byte matching on Unix.
 pub(crate) fn env_key_starts_with(name: &OsStr, prefix: &str) -> bool {
-    env_key_starts_with_for(name, prefix, cfg!(windows))
-}
-
-fn env_key_starts_with_for(name: &OsStr, prefix: &str, windows: bool) -> bool {
-    if windows {
-        let folded_name = env_key_fold_bytes(name, true);
-        let folded_prefix = env_key_fold_for(prefix, true);
-        folded_name.starts_with(folded_prefix.as_bytes())
-    } else {
+    #[cfg(windows)]
+    {
+        WinEnvKey::from_os(name).starts_with(&WinEnvKey::from_name(prefix))
+    }
+    #[cfg(not(windows))]
+    {
         name.as_encoded_bytes().starts_with(prefix.as_bytes())
     }
 }
 
-fn env_key_fold_for(key: &str, windows: bool) -> Cow<'_, str> {
-    if windows {
-        Cow::Owned(key.to_uppercase())
-    } else {
-        Cow::Borrowed(key)
+#[cfg(windows)]
+fn hash_env_key(hasher: &mut Sha256, key: &OsStr) {
+    let folded = windows_env_key_fold(key);
+    hasher.update((folded.len() as u64).to_le_bytes());
+    for unit in folded {
+        hasher.update(unit.to_le_bytes());
     }
 }
 
-fn env_key_fold_bytes(key: &OsStr, windows: bool) -> Cow<'_, [u8]> {
-    if !windows {
-        return Cow::Borrowed(key.as_encoded_bytes());
-    }
-    if let Some(text) = key.to_str() {
-        return Cow::Owned(text.to_uppercase().into_bytes());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt as _;
-        let mut out = Vec::new();
-        for decoded in std::char::decode_utf16(key.encode_wide()) {
-            match decoded {
-                Ok(ch) => {
-                    for upper in ch.to_uppercase() {
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(upper.encode_utf8(&mut buf).as_bytes());
-                    }
-                }
-                Err(unpaired) => {
-                    // `0xFF` never appears in UTF-8, keeping unpaired surrogates disjoint.
-                    out.push(0xFF);
-                    out.extend_from_slice(&unpaired.unpaired_surrogate().to_le_bytes());
-                }
-            }
-        }
-        Cow::Owned(out)
-    }
-    #[cfg(not(windows))]
-    {
-        Cow::Owned(key.as_encoded_bytes().to_ascii_uppercase())
-    }
+#[cfg(not(windows))]
+fn hash_env_key(hasher: &mut Sha256, key: &OsStr) {
+    hasher.update(key.as_encoded_bytes());
 }
 
 /// Canonicalized environment edits produced by applying agent defaults and
 /// session edits in order with last-edit-wins semantics under the process
-/// launcher's case-equivalence rule (Unicode uppercase on Windows, exact on
-/// Unix).
+/// launcher's case-equivalence rule (Windows ordinal case-folding on Windows,
+/// exact on Unix).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CanonicalEnvEdits {
-    windows: bool,
-    entries: Vec<(String, String, Option<String>)>,
+    entries: Vec<(FoldedKey, String, Option<String>)>,
 }
 
 impl CanonicalEnvEdits {
@@ -129,16 +114,7 @@ impl CanonicalEnvEdits {
         agent_env: &[(String, String)],
         edits: &[(String, Option<String>)],
     ) -> Self {
-        Self::from_edits_for(agent_env, edits, cfg!(windows))
-    }
-
-    pub(crate) fn from_edits_for(
-        agent_env: &[(String, String)],
-        edits: &[(String, Option<String>)],
-        windows: bool,
-    ) -> Self {
         let mut out = Self {
-            windows,
             entries: Vec::with_capacity(agent_env.len() + edits.len()),
         };
         for (key, value) in agent_env {
@@ -162,7 +138,7 @@ impl CanonicalEnvEdits {
     }
 
     fn apply_edit(&mut self, key: String, value: Option<String>) {
-        let folded = env_key_fold_for(&key, self.windows).into_owned();
+        let folded = fold_key_str(&key);
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &folded) {
             self.entries.remove(pos);
         }
@@ -175,12 +151,15 @@ impl CanonicalEnvEdits {
         let mut sorted: Vec<(&str, Option<&str>)> = self
             .entries
             .iter()
-            .filter(|(folded, _, _)| !session_identity_for(OsStr::new(folded), self.windows))
-            .map(|(folded, _, value)| (folded.as_str(), value.as_deref()))
+            .filter(|(_, key, _)| !session_identity(OsStr::new(key)))
+            .map(|(_, key, value)| (key.as_str(), value.as_deref()))
             .collect();
+        #[cfg(windows)]
+        sorted.sort_unstable_by(|a, b| windows_env_key_cmp(OsStr::new(a.0), OsStr::new(b.0)));
+        #[cfg(not(windows))]
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (folded, value) in sorted {
-            hasher.update(folded.as_bytes());
+        for (key, value) in sorted {
+            hash_env_key(hasher, OsStr::new(key));
             hasher.update([0]);
             match value {
                 Some(v) => {
@@ -209,11 +188,21 @@ impl CanonicalEnvEdits {
     }
 
     pub(crate) fn is_removed_os(&self, name: &OsStr) -> bool {
-        let folded = env_key_fold_bytes(name, self.windows);
-        self.entries
-            .iter()
-            .find(|(k, _, _)| k.as_bytes() == folded.as_ref())
-            .is_some_and(|(_, _, value)| value.is_none())
+        #[cfg(windows)]
+        {
+            let folded = WinEnvKey::from_os(name);
+            self.entries
+                .iter()
+                .find(|(k, _, _)| k == &folded)
+                .is_some_and(|(_, _, value)| value.is_none())
+        }
+        #[cfg(not(windows))]
+        {
+            self.entries
+                .iter()
+                .find(|(k, _, _)| k.as_bytes() == name.as_encoded_bytes())
+                .is_some_and(|(_, _, value)| value.is_none())
+        }
     }
 
     pub(crate) fn to_edits(&self) -> Vec<(String, Option<String>)> {
@@ -227,16 +216,22 @@ impl CanonicalEnvEdits {
 /// Whether `name` is selected by `pattern`: an exact name, or a prefix when
 /// the pattern ends in `*` (`ANTHROPIC_*`).
 fn selects(pattern: &str, name: &OsStr) -> bool {
-    selects_for(pattern, name, cfg!(windows))
-}
-
-fn selects_for(pattern: &str, name: &OsStr, windows: bool) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    match pattern.strip_suffix('*') {
-        Some(prefix) => env_key_starts_with_for(OsStr::new(name), prefix, windows),
-        None => env_key_eq_for(name, pattern, windows),
+    #[cfg(windows)]
+    {
+        match pattern.strip_suffix('*') {
+            Some(prefix) => env_key_starts_with(name, prefix),
+            None => windows_env_key_eq(name, OsStr::new(pattern)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        match pattern.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == pattern,
+        }
     }
 }
 
@@ -278,15 +273,10 @@ impl InheritedEnv {
                 })
                 .collect(),
         };
-        if cfg!(windows) {
-            picked.sort_unstable_by(|a, b| {
-                env_key_fold_bytes(&a.0, true)
-                    .cmp(&env_key_fold_bytes(&b.0, true))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-        } else {
-            picked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
+        #[cfg(windows)]
+        picked.sort_unstable_by(|a, b| windows_env_key_cmp(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
+        #[cfg(not(windows))]
+        picked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if matches!(policy, EnvInherit::All) {
             let mut hasher = Sha256::new();
             update(&mut hasher, &picked);
@@ -335,14 +325,19 @@ impl InheritedEnv {
 }
 
 pub(crate) fn session_identity(name: &OsStr) -> bool {
-    session_identity_for(name, cfg!(windows))
-}
-
-fn session_identity_for(name: &OsStr, windows: bool) -> bool {
-    let folded = env_key_fold_bytes(name, windows);
-    [SESSION_ID_ENV, SESSION_CREDENTIAL_ENV]
-        .into_iter()
-        .any(|key| folded.as_ref() == key.as_bytes())
+    #[cfg(windows)]
+    {
+        [SESSION_ID_ENV, SESSION_CREDENTIAL_ENV]
+            .into_iter()
+            .any(|key| windows_env_key_eq(name, OsStr::new(key)))
+    }
+    #[cfg(not(windows))]
+    {
+        let bytes = name.as_encoded_bytes();
+        [SESSION_ID_ENV, SESSION_CREDENTIAL_ENV]
+            .into_iter()
+            .any(|key| bytes == key.as_bytes())
+    }
 }
 
 fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
@@ -350,7 +345,7 @@ fn update(hasher: &mut Sha256, vars: &[(OsString, OsString)]) {
         if session_identity(k) {
             continue;
         }
-        hasher.update(env_key_fold_bytes(k, cfg!(windows)).as_ref());
+        hash_env_key(hasher, k);
         hasher.update([0]);
         hasher.update(v.as_encoded_bytes());
         hasher.update([0]);
@@ -383,10 +378,10 @@ mod tests {
     fn session_identity_matches_platform_case_rules() {
         for key in ["Fleet_Session_Id", "fleet_session_credential"] {
             let name = OsStr::new(key);
-            assert!(session_identity_for(name, true), "wrong identity casing");
-            assert!(!session_identity_for(name, false));
             assert_eq!(session_identity(name), cfg!(windows));
         }
+        assert!(session_identity(OsStr::new(SESSION_ID_ENV)));
+        assert!(session_identity(OsStr::new(SESSION_CREDENTIAL_ENV)));
         assert!(!session_identity(OsStr::new("FLEET_SESSION_HOME")));
     }
 
@@ -535,30 +530,27 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn windows_env_key_folding_matches_unicode_uppercase() {
-        assert!(selects_for("PATH", OsStr::new("Path"), true));
-        assert!(selects_for("SYSTEMROOT", OsStr::new("SystemRoot"), true));
-        assert!(selects_for(
-            "ANTHROPIC_*",
-            OsStr::new("anthropic_api_key"),
-            true
-        ));
-        assert!(!selects_for("PATH", OsStr::new("Path"), false));
-        assert!(!selects_for(
-            "ANTHROPIC_*",
-            OsStr::new("anthropic_api_key"),
-            false
-        ));
-        assert!(selects_for("STRA\u{00df}E", OsStr::new("STRASSE"), true));
-        assert!(env_key_eq_for("STRA\u{00df}E", "STRASSE", true));
-        assert_eq!(
-            env_key_fold_for("STRA\u{00df}E", true),
-            env_key_fold_for("STRASSE", true)
-        );
-        assert!(env_key_eq_for("\u{00e4}", "\u{00c4}", true));
-        assert!(!env_key_eq_for("\u{00e4}", "\u{00c4}", false));
-        assert!(!env_key_eq_for("STRA\u{00df}E", "STRASSE", false));
+    fn windows_env_key_folding_uses_ordinal_case_rules() {
+        assert!(selects("PATH", OsStr::new("Path")));
+        assert!(selects("SYSTEMROOT", OsStr::new("SystemRoot")));
+        assert!(selects("ANTHROPIC_*", OsStr::new("anthropic_api_key")));
+        assert!(selects("APP_\u{1f80}*", OsStr::new("APP_\u{1f88}_VAL")));
+        assert!(env_key_eq("APP_\u{1f80}", "APP_\u{1f88}"));
+        assert!(env_key_eq("\u{00e4}", "\u{00c4}"));
+        assert!(!selects("STRA\u{00df}E", OsStr::new("STRASSE")));
+        assert!(!env_key_eq("STRA\u{00df}E", "STRASSE"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_env_key_matching_is_case_sensitive() {
+        assert!(!selects("PATH", OsStr::new("Path")));
+        assert!(!selects("ANTHROPIC_*", OsStr::new("anthropic_api_key")));
+        assert!(!env_key_eq("\u{00e4}", "\u{00c4}"));
+        assert!(!env_key_eq("APP_\u{1f80}", "APP_\u{1f88}"));
+        assert!(!env_key_eq("STRA\u{00df}E", "STRASSE"));
     }
 
     #[cfg(windows)]

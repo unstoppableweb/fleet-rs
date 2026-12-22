@@ -1162,12 +1162,12 @@ mod tests {
     fn canonical_env_edits_align_pool_key_and_launch_env() {
         let base = AcpAgentConfig::new("a", "agent");
         let inherited = InheritedEnv::Vars(Vec::new());
-        let build = |agent: &AcpAgentConfig, edits: &[(&str, Option<&str>)], windows: bool| {
+        let build = |agent: &AcpAgentConfig, edits: &[(&str, Option<&str>)]| {
             let owned: Vec<(String, Option<String>)> = edits
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
                 .collect();
-            let canonical = CanonicalEnvEdits::from_edits_for(&agent.env, &owned, windows);
+            let canonical = CanonicalEnvEdits::from_edits(&agent.env, &owned);
             let key = PoolKey::from_canonical(agent, PermissionMode::Ask, &canonical, &inherited);
             let policy = crate::connection::spawn_spec_canonical(
                 agent,
@@ -1180,109 +1180,98 @@ mod tests {
             (key, policy)
         };
 
-        // Windows: Set then Remove collapses to Remove; Remove then Set collapses to Set.
-        let (set_then_remove_key, set_then_remove_env) =
-            build(&base, &[("FOO", Some("1")), ("foo", None)], true);
-        let (only_remove_key, only_remove_env) = build(&base, &[("foo", None)], true);
-        let (upper_remove_key, _) = build(&base, &[("FOO", None)], true);
-        assert_eq!(set_then_remove_key, only_remove_key);
-        assert_eq!(set_then_remove_key, upper_remove_key);
-        assert_eq!(set_then_remove_env, only_remove_env);
+        #[cfg(windows)]
+        {
+            // Windows: Set then Remove collapses to Remove; Remove then Set collapses to Set.
+            let (set_then_remove_key, set_then_remove_env) =
+                build(&base, &[("FOO", Some("1")), ("foo", None)]);
+            let (only_remove_key, only_remove_env) = build(&base, &[("foo", None)]);
+            let (upper_remove_key, _) = build(&base, &[("FOO", None)]);
+            assert_eq!(set_then_remove_key, only_remove_key);
+            assert_eq!(set_then_remove_key, upper_remove_key);
+            assert_eq!(set_then_remove_env, only_remove_env);
 
-        let (remove_then_set_key, remove_then_set_env) =
-            build(&base, &[("FOO", None), ("foo", Some("2"))], true);
-        let (only_set_key, only_set_env) = build(&base, &[("foo", Some("2"))], true);
-        let (upper_set_key, _) = build(&base, &[("FOO", Some("2"))], true);
-        assert_eq!(remove_then_set_key, only_set_key);
-        assert_eq!(remove_then_set_key, upper_set_key);
-        assert_eq!(remove_then_set_env, only_set_env);
+            let (remove_then_set_key, remove_then_set_env) =
+                build(&base, &[("FOO", None), ("foo", Some("2"))]);
+            let (only_set_key, only_set_env) = build(&base, &[("foo", Some("2"))]);
+            let (upper_set_key, _) = build(&base, &[("FOO", Some("2"))]);
+            assert_eq!(remove_then_set_key, only_set_key);
+            assert_eq!(remove_then_set_key, upper_set_key);
+            assert_eq!(remove_then_set_env, only_set_env);
 
-        // Windows: distinct effective edits yield distinct keys and launch policies.
-        let (a_removed_key, a_removed_env) = build(&base, &[("A", Some("1")), ("a", None)], true);
-        let (a_set_key, a_set_env) = build(&base, &[("A", None), ("a", Some("1"))], true);
-        assert_ne!(a_removed_key, a_set_key);
-        assert_ne!(a_removed_env, a_set_env);
-        assert_eq!(a_removed_env, build(&base, &[("a", None)], true).1);
-        assert_eq!(a_set_env, build(&base, &[("a", Some("1"))], true).1);
+            // Windows: distinct effective edits yield distinct keys and launch policies.
+            let (a_removed_key, a_removed_env) = build(&base, &[("A", Some("1")), ("a", None)]);
+            let (a_set_key, a_set_env) = build(&base, &[("A", None), ("a", Some("1"))]);
+            assert_ne!(a_removed_key, a_set_key);
+            assert_ne!(a_removed_env, a_set_env);
+            assert_eq!(a_removed_env, build(&base, &[("a", None)]).1);
+            assert_eq!(a_set_env, build(&base, &[("a", Some("1"))]).1);
 
-        // Windows: Unicode uppercase equivalence matches the Windows launcher.
-        let (umlaut_upper_key, umlaut_upper_env) = build(
-            &base,
-            &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))],
-            true,
-        );
-        let (umlaut_final_key, umlaut_final_env) = build(&base, &[("\u{00c4}", Some("2"))], true);
-        let (umlaut_lower_key, umlaut_lower_env) = build(
-            &base,
-            &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))],
-            true,
-        );
-        assert_eq!(umlaut_upper_key, umlaut_final_key);
-        assert_eq!(umlaut_upper_env, umlaut_final_env);
-        assert_ne!(umlaut_upper_key, umlaut_lower_key);
-        assert_ne!(umlaut_upper_env, umlaut_lower_env);
+            // Windows: ordinal case-equivalent keys collapse with last-edit-wins semantics.
+            let (umlaut_upper_key, umlaut_upper_env) =
+                build(&base, &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))]);
+            let (umlaut_final_key, umlaut_final_env) = build(&base, &[("\u{00c4}", Some("2"))]);
+            let (umlaut_lower_key, umlaut_lower_env) =
+                build(&base, &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))]);
+            assert_eq!(umlaut_upper_key, umlaut_final_key);
+            assert_eq!(umlaut_upper_env, umlaut_final_env);
+            assert_ne!(umlaut_upper_key, umlaut_lower_key);
+            assert_ne!(umlaut_upper_env, umlaut_lower_env);
 
-        let (sharp_removed_key, sharp_removed_env) = build(
-            &base,
-            &[("STRA\u{00df}E", Some("1")), ("STRASSE", None)],
-            true,
-        );
-        let (sharp_set_key, sharp_set_env) = build(
-            &base,
-            &[("STRASSE", None), ("STRA\u{00df}E", Some("1"))],
-            true,
-        );
-        assert_eq!(
-            sharp_removed_key,
-            build(&base, &[("STRASSE", None)], true).0
-        );
-        assert_eq!(
-            sharp_removed_env,
-            build(&base, &[("STRASSE", None)], true).1
-        );
-        assert_eq!(
-            sharp_set_key,
-            build(&base, &[("STRA\u{00df}E", Some("1"))], true).0
-        );
-        assert_eq!(
-            sharp_set_env,
-            build(&base, &[("STRA\u{00df}E", Some("1"))], true).1
-        );
-        assert_ne!(sharp_removed_key, sharp_set_key);
-        assert_ne!(sharp_removed_env, sharp_set_env);
+            let (greek_override_key, greek_override_env) = build(
+                &base,
+                &[("APP_\u{1f80}", Some("1")), ("APP_\u{1f88}", Some("2"))],
+            );
+            let (greek_final_key, greek_final_env) = build(&base, &[("APP_\u{1f88}", Some("2"))]);
+            let (greek_reverse_key, greek_reverse_env) = build(
+                &base,
+                &[("APP_\u{1f88}", Some("2")), ("APP_\u{1f80}", Some("1"))],
+            );
+            assert_eq!(greek_override_key, greek_final_key);
+            assert_eq!(greek_override_env, greek_final_env);
+            assert_ne!(greek_override_key, greek_reverse_key);
+            assert_ne!(greek_override_env, greek_reverse_env);
 
-        // Unix: keys stay case-sensitive while identical-key overrides collapse.
-        let (unix_a_removed_key, unix_a_removed_env) =
-            build(&base, &[("A", Some("1")), ("A", None)], false);
-        let (unix_a_set_key, unix_a_set_env) =
-            build(&base, &[("A", None), ("A", Some("1"))], false);
-        assert_eq!(unix_a_removed_key, build(&base, &[("A", None)], false).0);
-        assert_eq!(unix_a_removed_env, build(&base, &[("A", None)], false).1);
-        assert_eq!(unix_a_set_key, build(&base, &[("A", Some("1"))], false).0);
-        assert_eq!(unix_a_set_env, build(&base, &[("A", Some("1"))], false).1);
-        assert_ne!(unix_a_removed_key, unix_a_set_key);
-        assert_ne!(unix_a_removed_env, unix_a_set_env);
+            // Windows: U+00DF and SS stay distinct under ordinal folding.
+            let (sharp_then_remove_ss_key, sharp_then_remove_ss_env) =
+                build(&base, &[("STRA\u{00df}E", Some("1")), ("STRASSE", None)]);
+            let (remove_ss_then_sharp_key, _) =
+                build(&base, &[("STRASSE", None), ("STRA\u{00df}E", Some("1"))]);
+            let (only_remove_ss_key, only_remove_ss_env) = build(&base, &[("STRASSE", None)]);
+            let (only_sharp_key, only_sharp_env) = build(&base, &[("STRA\u{00df}E", Some("1"))]);
+            assert_eq!(sharp_then_remove_ss_key, remove_ss_then_sharp_key);
+            assert_ne!(sharp_then_remove_ss_key, only_remove_ss_key);
+            assert_ne!(sharp_then_remove_ss_key, only_sharp_key);
+            assert_ne!(sharp_then_remove_ss_env, only_remove_ss_env);
+            assert_ne!(sharp_then_remove_ss_env, only_sharp_env);
+        }
 
-        let (unix_case_ab_key, _) = build(&base, &[("A", Some("1")), ("a", None)], false);
-        let (unix_case_ba_key, _) = build(&base, &[("A", None), ("a", Some("1"))], false);
-        assert_ne!(unix_case_ab_key, unix_case_ba_key);
+        #[cfg(not(windows))]
+        {
+            // Unix: keys stay case-sensitive while identical-key overrides collapse.
+            let (unix_a_removed_key, unix_a_removed_env) =
+                build(&base, &[("A", Some("1")), ("A", None)]);
+            let (unix_a_set_key, unix_a_set_env) = build(&base, &[("A", None), ("A", Some("1"))]);
+            assert_eq!(unix_a_removed_key, build(&base, &[("A", None)]).0);
+            assert_eq!(unix_a_removed_env, build(&base, &[("A", None)]).1);
+            assert_eq!(unix_a_set_key, build(&base, &[("A", Some("1"))]).0);
+            assert_eq!(unix_a_set_env, build(&base, &[("A", Some("1"))]).1);
+            assert_ne!(unix_a_removed_key, unix_a_set_key);
+            assert_ne!(unix_a_removed_env, unix_a_set_env);
 
-        let (unix_u1, _) = build(
-            &base,
-            &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))],
-            false,
-        );
-        let (unix_u2, _) = build(
-            &base,
-            &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))],
-            false,
-        );
-        assert_eq!(unix_u1, unix_u2);
+            let (unix_case_ab_key, _) = build(&base, &[("A", Some("1")), ("a", None)]);
+            let (unix_case_ba_key, _) = build(&base, &[("A", None), ("a", Some("1"))]);
+            assert_ne!(unix_case_ab_key, unix_case_ba_key);
+
+            let (unix_u1, _) = build(&base, &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))]);
+            let (unix_u2, _) = build(&base, &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))]);
+            assert_eq!(unix_u1, unix_u2);
+        }
     }
 
     #[cfg(windows)]
     #[test]
-    fn pool_key_merges_windows_unicode_case_env_edits() {
+    fn pool_key_merges_windows_ordinal_case_env_edits() {
         let base = AcpAgentConfig::new("a", r"C:\bin\a.exe").env("Path", r"C:\first");
         let inherited = InheritedEnv::Vars(Vec::new());
         let k1 = PoolKey::new(
@@ -1301,14 +1290,14 @@ mod tests {
 
         let plain = AcpAgentConfig::new("a", r"C:\bin\a.exe");
         let edits_a = vec![
-            ("\u{00e4}".into(), Some("1".into())),
-            ("\u{00c4}".into(), Some("2".into())),
+            ("APP_\u{1f80}".into(), Some("1".into())),
+            ("APP_\u{1f88}".into(), Some("2".into())),
         ];
         let edits_b = vec![
-            ("\u{00c4}".into(), Some("2".into())),
-            ("\u{00e4}".into(), Some("1".into())),
+            ("APP_\u{1f88}".into(), Some("2".into())),
+            ("APP_\u{1f80}".into(), Some("1".into())),
         ];
-        let edits_final = vec![("\u{00c4}".into(), Some("2".into()))];
+        let edits_final = vec![("APP_\u{1f88}".into(), Some("2".into()))];
         assert_eq!(
             PoolKey::new(&plain, PermissionMode::Ask, &edits_a, &inherited),
             PoolKey::new(&plain, PermissionMode::Ask, &edits_final, &inherited)
@@ -1328,6 +1317,173 @@ mod tests {
                 .env_policy(),
             crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_b)
                 .env_policy()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ordinal_env_folding_aligns_pool_key_and_child_env() {
+        use std::ffi::OsStr;
+
+        const CHILD_MODE: &str = "FLEET_ACP_WIN_ORDINAL_ENV_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD_MODE) {
+            match mode.to_str() {
+                Some("distinct_sharp_s") => {
+                    assert_eq!(
+                        std::env::var_os("STRA\u{00df}E").as_deref(),
+                        Some(OsStr::new("sharp"))
+                    );
+                    assert_eq!(
+                        std::env::var_os("STRASSE").as_deref(),
+                        Some(OsStr::new("double"))
+                    );
+                }
+                Some("remove_ss_keeps_sharp_s") => {
+                    assert_eq!(
+                        std::env::var_os("STRA\u{00df}E").as_deref(),
+                        Some(OsStr::new("sharp"))
+                    );
+                    assert_eq!(std::env::var_os("STRASSE"), None);
+                }
+                Some("folded_1f80_override") => {
+                    assert_eq!(
+                        std::env::var_os("APP_\u{1f80}").as_deref(),
+                        Some(OsStr::new("second"))
+                    );
+                    assert_eq!(
+                        std::env::var_os("APP_\u{1f88}").as_deref(),
+                        Some(OsStr::new("second"))
+                    );
+                }
+                Some("folded_1f80_remove") => {
+                    assert_eq!(std::env::var_os("APP_\u{1f80}"), None);
+                    assert_eq!(std::env::var_os("APP_\u{1f88}"), None);
+                }
+                other => panic!("unexpected child mode: {other:?}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let inherited = InheritedEnv::resolve(&fleet_harness::EnvInherit::Minimal, &[]);
+        let supervisor = Supervisor::new();
+        let test_name = "pool::tests::windows_ordinal_env_folding_aligns_pool_key_and_child_env";
+        let spawn_case = |agent: &AcpAgentConfig, edits: &[(String, Option<String>)]| {
+            let canonical = CanonicalEnvEdits::from_edits(&agent.env, edits);
+            let key = PoolKey::from_canonical(agent, PermissionMode::Ask, &canonical, &inherited);
+            let spec = crate::connection::spawn_spec_canonical(
+                agent,
+                &agent.command,
+                &inherited,
+                &canonical,
+            )
+            .stdin(fleet_proc::StdioMode::Null)
+            .stdout(fleet_proc::StdioMode::Null)
+            .stderr(fleet_proc::StdioMode::Null);
+            (key, spec)
+        };
+
+        let make_agent = || AcpAgentConfig::new("ordinal-env", &exe).args(["--exact", test_name]);
+
+        // Case 1: U+00DF and SS stay distinct in PoolKey and the spawned child environment.
+        let both_agent = make_agent().env("STRA\u{00df}E", "sharp");
+        let both_edits = vec![
+            ("STRASSE".into(), Some("double".into())),
+            (CHILD_MODE.into(), Some("distinct_sharp_s".into())),
+        ];
+        let (key_both, spec_both) = spawn_case(&both_agent, &both_edits);
+        let key_both_swapped = PoolKey::new(
+            &make_agent().env("STRASSE", "double"),
+            PermissionMode::Ask,
+            &[
+                ("STRA\u{00df}E".into(), Some("sharp".into())),
+                (CHILD_MODE.into(), Some("distinct_sharp_s".into())),
+            ],
+            &inherited,
+        );
+        assert_eq!(key_both, key_both_swapped);
+        let child_both = supervisor.spawn(spec_both).unwrap();
+        let status_both = child_both.wait().await.unwrap();
+        assert!(
+            status_both.success(),
+            "distinct_sharp_s failed: {status_both:?}"
+        );
+
+        // Case 2: Removing STRASSE removes only STRASSE while keeping STRA\u{00df}E.
+        let remove_ss_agent = make_agent()
+            .env("STRA\u{00df}E", "sharp")
+            .env("STRASSE", "double");
+        let remove_ss_edits = vec![
+            ("STRASSE".into(), None),
+            (CHILD_MODE.into(), Some("remove_ss_keeps_sharp_s".into())),
+        ];
+        let (key_remove_ss, spec_remove_ss) = spawn_case(&remove_ss_agent, &remove_ss_edits);
+        let key_only_remove_ss = PoolKey::new(
+            &make_agent(),
+            PermissionMode::Ask,
+            &[
+                ("STRASSE".into(), None),
+                (CHILD_MODE.into(), Some("remove_ss_keeps_sharp_s".into())),
+            ],
+            &inherited,
+        );
+        assert_ne!(key_remove_ss, key_only_remove_ss);
+        assert_ne!(key_remove_ss, key_both);
+        let child_remove_ss = supervisor.spawn(spec_remove_ss).unwrap();
+        let status_remove_ss = child_remove_ss.wait().await.unwrap();
+        assert!(
+            status_remove_ss.success(),
+            "remove_ss_keeps_sharp_s failed: {status_remove_ss:?}"
+        );
+
+        // Case 3: U+1F80 and U+1F88 fold identically in PoolKey and child override.
+        let fold_override_agent = make_agent().env("APP_\u{1f80}", "first");
+        let fold_override_edits = vec![
+            ("APP_\u{1f88}".into(), Some("second".into())),
+            (CHILD_MODE.into(), Some("folded_1f80_override".into())),
+        ];
+        let (key_fold_override, spec_fold_override) =
+            spawn_case(&fold_override_agent, &fold_override_edits);
+        let key_fold_single = PoolKey::new(
+            &make_agent(),
+            PermissionMode::Ask,
+            &[
+                ("APP_\u{1f80}".into(), Some("second".into())),
+                (CHILD_MODE.into(), Some("folded_1f80_override".into())),
+            ],
+            &inherited,
+        );
+        assert_eq!(key_fold_override, key_fold_single);
+        let child_fold_override = supervisor.spawn(spec_fold_override).unwrap();
+        let status_fold_override = child_fold_override.wait().await.unwrap();
+        assert!(
+            status_fold_override.success(),
+            "folded_1f80_override failed: {status_fold_override:?}"
+        );
+
+        // Case 4: Removing APP_\u{1f88} removes APP_\u{1f80} in PoolKey and child environment.
+        let fold_remove_agent = make_agent().env("APP_\u{1f80}", "first");
+        let fold_remove_edits = vec![
+            ("APP_\u{1f88}".into(), None),
+            (CHILD_MODE.into(), Some("folded_1f80_remove".into())),
+        ];
+        let (key_fold_remove, spec_fold_remove) =
+            spawn_case(&fold_remove_agent, &fold_remove_edits);
+        let key_fold_remove_single = PoolKey::new(
+            &make_agent(),
+            PermissionMode::Ask,
+            &[
+                ("APP_\u{1f80}".into(), None),
+                (CHILD_MODE.into(), Some("folded_1f80_remove".into())),
+            ],
+            &inherited,
+        );
+        assert_eq!(key_fold_remove, key_fold_remove_single);
+        let child_fold_remove = supervisor.spawn(spec_fold_remove).unwrap();
+        let status_fold_remove = child_fold_remove.wait().await.unwrap();
+        assert!(
+            status_fold_remove.success(),
+            "folded_1f80_remove failed: {status_fold_remove:?}"
         );
     }
 
