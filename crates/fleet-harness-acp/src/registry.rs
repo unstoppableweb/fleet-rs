@@ -342,6 +342,10 @@ fn valid_rel_segment(segment: &str) -> bool {
     {
         return false;
     }
+    #[cfg(windows)]
+    if fleet_core::win_fs::is_reserved_device_name(segment) {
+        return false;
+    }
     let mut components = Path::new(segment).components();
     matches!(components.next(), Some(Component::Normal(name)) if name == segment)
         && components.next().is_none()
@@ -730,6 +734,43 @@ mod tests {
                 ),
                 "binary to_config {with_dot:?}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_reserved_device_names_and_trailing_dots_or_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("root");
+
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "NUL.exe",
+            "COM1",
+            "LPT9.txt",
+            "bin.",
+            "bin ",
+            "bin/NUL.exe",
+            "bin./tool.exe",
+            "bin /tool.exe",
+        ] {
+            assert!(!valid_package_bin(bad), "bin {bad:?}");
+            let with_dot = format!("./{bad}");
+            assert!(!valid_package_bin(&with_dot), "dot bin {with_dot:?}");
+            assert!(!valid_binary_cmd(&with_dot), "cmd {with_dot:?}");
+            assert_eq!(push_posix_rel(&base, bad), None, "join {bad:?}");
+            assert_eq!(push_posix_rel(&base, &with_dot), None, "join {with_dot:?}");
+        }
+
+        for ok in ["bin/tool.exe", "dist/index.js", "bin/console.exe"] {
+            assert!(valid_package_bin(ok), "bin {ok:?}");
+            let with_dot = format!("./{ok}");
+            assert!(valid_binary_cmd(&with_dot), "cmd {with_dot:?}");
+            assert!(push_posix_rel(&base, ok).is_some(), "join {ok:?}");
         }
     }
 

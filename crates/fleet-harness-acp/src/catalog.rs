@@ -232,28 +232,179 @@ impl Drop for Catalog {
     }
 }
 
-struct Scratch(PathBuf, #[cfg(all(test, unix))] Option<tests::Gate>);
+#[cfg(windows)]
+struct WindowsScratch {
+    _home: fleet_core::win_fs::PinnedParent,
+    _acp: std::fs::File,
+    catalog: std::fs::File,
+    leaf_name: std::ffi::OsString,
+    leaf_id: fleet_core::win_fs::StableFileId,
+    leaf: Option<std::fs::File>,
+}
+
+struct Scratch(
+    PathBuf,
+    #[cfg(windows)] WindowsScratch,
+    #[cfg(all(test, unix))] Option<tests::Gate>,
+);
+
+#[cfg(windows)]
+fn clear_readonly_handle(file: &std::fs::File) {
+    if let Ok(info) = fleet_core::win_fs::file_identity(file)
+        && (info.is_dir() || info.links <= 1)
+        && let Ok(meta) = file.metadata()
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY on a single-link non-reparse handle"
+            )]
+            perms.set_readonly(false);
+            let _ = file.set_permissions(perms);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_scratch_tree(
+    catalog: &std::fs::File,
+    leaf_name: &std::ffi::OsStr,
+    expected_id: fleet_core::win_fs::StableFileId,
+) -> std::io::Result<()> {
+    use fleet_core::win_fs as w;
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+
+    let open_dir_del = |parent: &std::fs::File, name: &std::ffi::OsStr| {
+        w::retry_sharing_with(
+            || {
+                w::open_child_no_follow(
+                    parent,
+                    name,
+                    w::DIR_READ_ACCESS | FILE_WRITE_ATTRIBUTES | w::DELETE,
+                    w::SHARE_ALL,
+                    w::ChildDisposition::OpenExisting,
+                    w::ChildKind::Directory,
+                )
+            },
+            |_| {},
+        )
+    };
+    let root = match open_dir_del(catalog, leaf_name) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let info = w::file_identity(&root)?;
+    if info.is_reparse_point() || !info.is_dir() || info.stable_id()? != expected_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "catalog scratch directory identity changed",
+        ));
+    }
+
+    let mut stack = vec![(root, false)];
+    while let Some((dir_h, expanded)) = stack.pop() {
+        if expanded {
+            clear_readonly_handle(&dir_h);
+            w::retry_sharing_with(|| w::delete_handle(&dir_h), |_| {})?;
+            continue;
+        }
+        let mut entries = Vec::new();
+        w::visit_dir_entries(&dir_h, |name, attrs| {
+            entries.push((name, attrs));
+            true
+        })?;
+        let mut subdirs = Vec::new();
+        for (name, attrs) in entries {
+            if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                let link_h = w::retry_sharing_with(
+                    || {
+                        w::open_child_no_follow_raw(
+                            &dir_h,
+                            &name,
+                            (
+                                w::DELETE | w::SYNCHRONIZE,
+                                w::SHARE_ALL,
+                                w::ChildDisposition::OpenExisting,
+                                w::ChildKind::Any,
+                            ),
+                        )
+                    },
+                    |_| {},
+                )?;
+                w::retry_sharing_with(|| w::delete_handle(&link_h), |_| {})?;
+            } else if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                subdirs.push((open_dir_del(&dir_h, &name)?, false));
+            } else {
+                let file_h = w::retry_sharing_with(
+                    || {
+                        w::open_child_no_follow(
+                            &dir_h,
+                            &name,
+                            w::FILE_READ_ATTRIBUTES
+                                | FILE_WRITE_ATTRIBUTES
+                                | w::DELETE
+                                | w::SYNCHRONIZE,
+                            w::SHARE_ALL,
+                            w::ChildDisposition::OpenExisting,
+                            w::ChildKind::File,
+                        )
+                    },
+                    |_| {},
+                )?;
+                clear_readonly_handle(&file_h);
+                w::retry_sharing_with(|| w::delete_handle(&file_h), |_| {})?;
+            }
+        }
+        stack.push((dir_h, true));
+        stack.extend(subdirs);
+    }
+    Ok(())
+}
 
 impl Scratch {
     fn create(home: &Path, #[cfg(all(test, unix))] hooks: &Cleanup) -> Option<Self> {
         #[cfg(windows)]
-        let dir = {
+        {
+            use std::ffi::{OsStr, OsString};
+
+            use fleet_core::{win_fs as w, win_ipc_acl as acl};
+
             let abs_home = std::path::absolute(home).ok()?;
-            let home_h = fleet_core::win_fs::open_dir_walk_no_follow(&abs_home).ok()?;
-            fleet_core::win_fs::ensure_handle_on_local_disk(&home_h).ok()?;
-            drop(home_h);
-            fleet_core::win_ipc_acl::ensure_private_dir(&abs_home).ok()?;
-            let mut dir = abs_home;
-            for level in ["acp", "catalog"] {
-                dir.push(level);
-                fleet_core::win_ipc_acl::ensure_private_dir(&dir).ok()?;
-            }
-            dir.push(OperationId::new().to_string());
-            fleet_core::win_ipc_acl::ensure_private_dir(&dir).ok()?;
-            dir
-        };
+            let home_pin = w::open_dir_walk_pinned_no_follow(&abs_home).ok()?;
+            w::ensure_handle_on_local_disk(home_pin.dir()).ok()?;
+            acl::verify_private_handle(home_pin.dir(), true).ok()?;
+            let deadline = WallInstant::now() + Duration::from_secs(2);
+            let acp =
+                acl::create_private_child_dir_pinned(home_pin.dir(), OsStr::new("acp"), deadline)
+                    .ok()?;
+            w::ensure_handle_on_local_disk(&acp).ok()?;
+            let catalog =
+                acl::create_private_child_dir_pinned(&acp, OsStr::new("catalog"), deadline).ok()?;
+            w::ensure_handle_on_local_disk(&catalog).ok()?;
+            let leaf_name = OsString::from(OperationId::new().to_string());
+            let leaf_h =
+                acl::create_private_child_dir_pinned(&catalog, &leaf_name, deadline).ok()?;
+            w::ensure_handle_on_local_disk(&leaf_h).ok()?;
+            let leaf_id = w::file_identity(&leaf_h).ok()?.stable_id().ok()?;
+            let final_path = w::handle_final_path(&leaf_h).ok()?;
+            let dir = PathBuf::from(w::strip_verbatim(&final_path.to_string_lossy()));
+            Some(Self(
+                dir,
+                WindowsScratch {
+                    _home: home_pin,
+                    _acp: acp,
+                    catalog,
+                    leaf_name,
+                    leaf_id,
+                    leaf: Some(leaf_h),
+                },
+            ))
+        }
         #[cfg(not(windows))]
-        let dir = {
+        {
             let mut dir = checked_fleet_home(home).ok()?;
             for level in ["acp", "catalog"] {
                 dir.push(level);
@@ -264,18 +415,16 @@ impl Scratch {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
             builder.create(&dir).ok()?;
-            dir
-        };
-        let home = Self(
-            dir,
-            #[cfg(all(test, unix))]
-            hooks.before_remove.lock().take(),
-        );
-        #[cfg(unix)]
-        crate::plugin_dir::clear_acl(&home.0).ok()?;
-        #[cfg(not(windows))]
-        private_level(&home.0).ok()?;
-        Some(home)
+            let home = Self(
+                dir,
+                #[cfg(all(test, unix))]
+                hooks.before_remove.lock().take(),
+            );
+            #[cfg(unix)]
+            crate::plugin_dir::clear_acl(&home.0).ok()?;
+            private_level(&home.0).ok()?;
+            Some(home)
+        }
     }
 }
 
@@ -299,12 +448,24 @@ fn catalog_env(home: &Path) -> EnvPolicy {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        #[cfg(all(test, unix))]
-        if let Some(gate) = self.1.take() {
-            gate.pause();
+        #[cfg(windows)]
+        {
+            drop(self.1.leaf.take());
+            if let Err(error) =
+                remove_windows_scratch_tree(&self.1.catalog, &self.1.leaf_name, self.1.leaf_id)
+            {
+                tracing::warn!(%error, "could not remove ACP catalog scratch home");
+            }
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            tracing::warn!(%error, "could not remove ACP catalog scratch home");
+        #[cfg(not(windows))]
+        {
+            #[cfg(all(test, unix))]
+            if let Some(gate) = self.1.take() {
+                gate.pause();
+            }
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                tracing::warn!(%error, "could not remove ACP catalog scratch home");
+            }
         }
     }
 }
@@ -551,13 +712,44 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn windows_scratch_home_enforces_private_dacl() {
-        let home = tempfile::tempdir().expect("create catalog test home");
-        assert!(Scratch::create(&home.path().join("missing")).is_none());
+    fn windows_scratch_home_refuses_non_private_home_and_pins_valid_tree() {
+        let root = tempfile::tempdir().expect("create catalog test root");
+        assert!(Scratch::create(&root.path().join("missing")).is_none());
 
-        let scratch = Scratch::create(home.path()).expect("create Windows scratch home");
+        // Non-private Fleet home must be refused without mutating its DACL.
+        let unprivate = root.path().join("unprivate-home");
+        std::fs::create_dir(&unprivate).expect("create unprivate home");
+        let before = fleet_core::win_fs::open_dir_walk_no_follow(&unprivate)
+            .expect("open unprivate home before");
+        assert!(
+            fleet_core::win_ipc_acl::verify_private_handle(&before, true).is_err(),
+            "new temp subdir must start non-private"
+        );
+        drop(before);
+
+        assert!(
+            Scratch::create(&unprivate).is_none(),
+            "non-private Fleet home must be refused"
+        );
+        let after = fleet_core::win_fs::open_dir_walk_no_follow(&unprivate)
+            .expect("open unprivate home after");
+        assert!(
+            fleet_core::win_ipc_acl::verify_private_handle(&after, true).is_err(),
+            "refused non-private Fleet home DACL must remain unchanged"
+        );
+        assert!(
+            !unprivate.join("acp").exists(),
+            "refused non-private home must not create scratch directories"
+        );
+        drop(after);
+
+        // Private Fleet home creates a pinned handle chain and cleans up on drop.
+        let private_home = root.path().join("private-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&private_home).expect("create private home");
+
+        let scratch = Scratch::create(&private_home).expect("create Windows scratch home");
         let leaf = scratch.0.clone();
-        let acp_dir = home.path().join("acp");
+        let acp_dir = private_home.join("acp");
         let catalog_dir = acp_dir.join("catalog");
         for dir in [&acp_dir, &catalog_dir, &leaf] {
             let handle = fleet_core::win_fs::open_dir_walk_no_follow(dir)
@@ -565,6 +757,18 @@ mod windows_tests {
             fleet_core::win_ipc_acl::verify_private_handle(&handle, true)
                 .expect("scratch directory must carry owner-only DACL");
         }
+        assert!(
+            std::fs::rename(&leaf, catalog_dir.join("moved-leaf")).is_err(),
+            "pinned scratch leaf must resist rename while active"
+        );
+
+        let nested_dir = leaf.join("nested");
+        std::fs::create_dir(&nested_dir).expect("create nested dir inside scratch");
+        let readonly_file = nested_dir.join("ro.txt");
+        std::fs::write(&readonly_file, b"probe-data").expect("write nested file");
+        let mut perms = std::fs::metadata(&readonly_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&readonly_file, perms).unwrap();
 
         let policy = catalog_env(&leaf);
         let mut cmd = tokio::process::Command::new("unused");
@@ -599,7 +803,7 @@ mod windows_tests {
         let root = tempfile::tempdir().expect("create junction test root");
         let target = root.path().join("target");
         let junction = root.path().join("junction-home");
-        std::fs::create_dir(&target).expect("create target dir");
+        fleet_core::win_ipc_acl::ensure_private_dir(&target).expect("create private target dir");
         let status = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
