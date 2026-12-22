@@ -17513,6 +17513,20 @@ async fn retry_record(
     .await
 }
 
+/// The broker updates its records just after the store commits a settlement,
+/// and a retry wait is `Idle` too: wait for the final status.
+async fn settled_record(
+    rig: &Rig,
+    parent: SessionId,
+    child: SessionId,
+) -> fleet_core::model::Delegation {
+    wait_for("the broker's settled delegation", || async {
+        let record = retry_record(rig, parent, child).await;
+        record.status.is_terminal().then_some(record)
+    })
+    .await
+}
+
 async fn assert_retry_wait(rig: &Rig, parent: SessionId, child: SessionId) {
     assert_wait_count(rig, parent, child, 0).await;
 }
@@ -18112,7 +18126,7 @@ async fn closing_a_parked_parent_cancels_its_delegate_retry() {
     assert!(dispatch.is_none());
     assert_eq!(rig.state(parent).await, SessionState::Parked);
     assert_eq!(
-        retry_record(&rig, parent, child).await.status,
+        settled_record(&rig, parent, child).await.status,
         DelegationStatus::Failed
     );
     assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
@@ -19769,7 +19783,7 @@ async fn capacity_exhaustion_excludes_committed_child_before_report() {
     assert_eq!(rig.inner().state.lock().kids_of(parent), 6);
     end_capacity_turn(&rig, parent, turn).await;
     wait_for_retry_settlement(&rig, root, parent).await;
-    let record = retry_record(&rig, root, parent).await;
+    let record = settled_record(&rig, root, parent).await;
     apply.send(()).unwrap();
     let reason = record.results[0].reason.as_deref().unwrap();
     assert!(reason.ends_with(&format!(
@@ -19843,7 +19857,7 @@ async fn check_capacity_children(count: u32, finish_early: bool) {
         assert_eq!(inner.state.lock().kids_of(parent), 0);
     }
     release.send(()).unwrap();
-    let record = retry_record(&rig, root, parent).await;
+    let record = settled_record(&rig, root, parent).await;
     let reason = record.results[0].reason.as_deref().unwrap();
     let list = match kids.as_slice() {
         [only] => format!("{only}."),
