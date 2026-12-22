@@ -1105,12 +1105,16 @@ mod win_reaper {
         }
 
         fn pending_candidates(&self, probe: &DirIdentityProbe) -> Vec<PathBuf> {
-            if probe.exact_id.is_none() || probe.pending_chain.is_empty() {
-                return Vec::new();
-            }
             self.entries
                 .iter()
-                .filter(|e| e.value.strong_count() > 0 && e.matches_pending(probe))
+                .filter(|e| {
+                    e.value.strong_count() > 0
+                        && (e.matches_pending(probe)
+                            || (probe.exact_id.is_some()
+                                && e.exact_id.is_none()
+                                && e.pending.is_none()
+                                && e.matches_lexical(probe)))
+                })
                 .map(|e| e.orig_path.clone())
                 .collect()
         }
@@ -1156,7 +1160,10 @@ mod win_reaper {
                     return Some(val);
                 }
                 if let Some(entry) = self.entries.iter_mut().find(|e| {
-                    e.exact_id.is_none() && e.pending.is_none() && e.matches_lexical(probe)
+                    e.exact_id.is_none()
+                        && e.pending.is_none()
+                        && e.matches_lexical(probe)
+                        && verified_pending.iter().any(|p| p == &e.orig_path)
                 }) && let Some(val) = entry.value.upgrade()
                 {
                     entry.exact_id = Some(id);
@@ -1166,11 +1173,14 @@ mod win_reaper {
                 return None;
             }
             if !probe.pending_chain.is_empty() {
-                return self
-                    .entries
-                    .iter()
-                    .find(|e| e.matches_pending(probe))
-                    .and_then(|e| e.value.upgrade());
+                if let Some(entry) = self.entries.iter_mut().find(|e| {
+                    e.matches_pending(probe) && verified_pending.iter().any(|p| p == &e.orig_path)
+                }) && let Some(val) = entry.value.upgrade()
+                {
+                    entry.pending = probe.pending_chain.first().cloned();
+                    return Some(val);
+                }
+                return None;
             }
             self.entries
                 .iter()
@@ -1203,13 +1213,21 @@ mod win_reaper {
         registry: &parking_lot::Mutex<WinDirRegistry<T>>,
         probe: &DirIdentityProbe,
     ) -> Vec<PathBuf> {
-        let Some(id) = probe.exact_id else {
+        let candidates = registry.lock().pending_candidates(probe);
+        if let Some(id) = probe.exact_id {
+            return candidates
+                .into_iter()
+                .filter(|p| probe_exact_dir_id(p) == Some(id))
+                .collect();
+        }
+        let Some(nearest) = probe.pending_chain.first() else {
             return Vec::new();
         };
-        let candidates = registry.lock().pending_candidates(probe);
         candidates
             .into_iter()
-            .filter(|p| probe_exact_dir_id(p) == Some(id))
+            .filter(|p| {
+                probe_exact_dir_id(p).is_none() && probe_pending_chain(p).0.first() == Some(nearest)
+            })
             .collect()
     }
 
@@ -2617,45 +2635,37 @@ mod tests {
     #[test]
     fn windows_repair_pins_handles_against_directory_and_file_swaps() {
         let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside");
+        let (outside, entry) = (tmp.path().join("outside"), tmp.path().join("entry"));
         std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(&entry).unwrap();
         let outside_dir_file = outside.join("kept.txt");
         std::fs::write(&outside_dir_file, b"keep").unwrap();
-        set_readonly(&outside_dir_file, true);
-        set_readonly(&outside, true);
-
-        let entry = tmp.path().join("entry");
-        std::fs::create_dir(&entry).unwrap();
-        set_readonly(&entry, true);
-
+        for p in [&outside_dir_file, &outside, &entry] {
+            set_readonly(p, true);
+        }
         WIN_SWAP.set(Some(WinSwap::DirToJunction {
             entry: entry.clone(),
             outside: outside.clone(),
         }));
         make_tree_writable(&entry).unwrap();
-        assert!(WIN_SWAP.take().is_none());
-        assert!(is_readonly(&outside));
-        assert!(!is_readonly(&entry.with_extension("moved")));
-        assert!(is_readonly(&outside_dir_file));
+        assert!(WIN_SWAP.take().is_none() && is_readonly(&outside));
+        assert!(!is_readonly(&entry.with_extension("moved")) && is_readonly(&outside_dir_file));
         set_readonly(&outside, false);
 
-        let seed = tmp.path().join("seed.pack");
+        let (seed, tree) = (tmp.path().join("seed.pack"), tmp.path().join("tree"));
         std::fs::write(&seed, b"seed").unwrap();
-        set_readonly(&seed, true);
-
-        let tree = tmp.path().join("tree");
         std::fs::create_dir(&tree).unwrap();
         let solo = tree.join("solo.txt");
         std::fs::write(&solo, b"solo").unwrap();
-        set_readonly(&solo, true);
-
+        for p in [&seed, &solo] {
+            set_readonly(p, true);
+        }
         WIN_SWAP.set(Some(WinSwap::FileToHardLink {
             entry: solo.clone(),
             external: seed.clone(),
         }));
         make_tree_writable(&tree).unwrap();
-        assert!(WIN_SWAP.take().is_none());
-        assert!(is_readonly(&seed));
+        assert!(WIN_SWAP.take().is_none() && is_readonly(&seed));
         assert!(!is_readonly(&solo.with_extension("moved")));
     }
 
@@ -2728,10 +2738,7 @@ mod tests {
             win_reaper::delete_at(&parent, std::ffi::OsStr::new("pending-child"), false)
                 .unwrap_err();
         assert_eq!(first_err.kind(), io::ErrorKind::DirectoryNotEmpty);
-        assert!(
-            !sibling_a.exists(),
-            "later sibling must be removed while earlier child is delete-pending"
-        );
+        assert!(!sibling_a.exists());
 
         let sibling_b = entry.join("99_sibling_b.txt");
         std::fs::write(&sibling_b, b"remove-b").unwrap();
@@ -2755,40 +2762,34 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let norm_parent = tmp.path().join("NormBase");
         std::fs::create_dir(&norm_parent).unwrap();
-        let upper_spell = norm_parent.join("SharedTrash");
-        let lower_spell = tmp.path().join("normbase").join("sharedtrash");
+        let upper = norm_parent.join("SharedTrash");
+        let lower = tmp.path().join("normbase").join("sharedtrash");
 
-        let before_a = Reaper::shared(&upper_spell, 2);
-        let before_b = Reaper::shared(&lower_spell, 2);
+        let (before_a, before_b) = (Reaper::shared(&upper, 2), Reaper::shared(&lower, 2));
         assert!(Arc::ptr_eq(&before_a.inner, &before_b.inner));
+        std::fs::create_dir(&upper).unwrap();
+        let after = Reaper::shared(&lower, 2);
+        assert!(Arc::ptr_eq(&before_a.inner, &after.inner));
+        drop((before_a, before_b, after));
 
-        std::fs::create_dir(&upper_spell).unwrap();
-        let after_create = Reaper::shared(&lower_spell, 2);
-        assert!(Arc::ptr_eq(&before_a.inner, &after_create.inner));
-        drop((before_a, before_b, after_create));
-
-        let existing_a = Reaper::shared(&upper_spell, 2);
-        let existing_b = Reaper::shared(&lower_spell, 2);
-        assert!(Arc::ptr_eq(&existing_a.inner, &existing_b.inner));
-        drop((existing_a, existing_b));
+        let (live_a, live_b) = (Reaper::shared(&upper, 2), Reaper::shared(&lower, 2));
+        assert!(Arc::ptr_eq(&live_a.inner, &live_b.inner));
+        drop((live_a, live_b));
 
         let cs_parent = tmp.path().join("cs_shared");
         std::fs::create_dir(&cs_parent).unwrap();
         if crate::win_test_util::set_dir_case_sensitive(&cs_parent).is_err() {
             return;
         }
-        let cs_lower = cs_parent.join("trash");
-        let cs_upper = cs_parent.join("TRASH");
-        let cs_miss_a = Reaper::shared(&cs_lower, 2);
-        let cs_miss_b = Reaper::shared(&cs_upper, 2);
-        assert!(!Arc::ptr_eq(&cs_miss_a.inner, &cs_miss_b.inner));
-        drop((cs_miss_a, cs_miss_b));
+        let (cs_lo, cs_hi) = (cs_parent.join("trash"), cs_parent.join("TRASH"));
+        let (m_a, m_b) = (Reaper::shared(&cs_lo, 2), Reaper::shared(&cs_hi, 2));
+        assert!(!Arc::ptr_eq(&m_a.inner, &m_b.inner));
+        drop((m_a, m_b));
 
-        std::fs::create_dir(&cs_lower).unwrap();
-        std::fs::create_dir(&cs_upper).unwrap();
-        let cs_live_a = Reaper::shared(&cs_lower, 2);
-        let cs_live_b = Reaper::shared(&cs_upper, 2);
-        assert!(!Arc::ptr_eq(&cs_live_a.inner, &cs_live_b.inner));
+        std::fs::create_dir(&cs_lo).unwrap();
+        std::fs::create_dir(&cs_hi).unwrap();
+        let (e_a, e_b) = (Reaper::shared(&cs_lo, 2), Reaper::shared(&cs_hi, 2));
+        assert!(!Arc::ptr_eq(&e_a.inner, &e_b.inner));
     }
 
     #[cfg(windows)]
@@ -2875,18 +2876,31 @@ mod tests {
         assert!(Arc::ptr_eq(&before.inner, &after_alias.inner));
 
         let cs_parent = tmp.path().join("CsParent");
-        let cs_lower = cs_parent.join("trash");
-        let cs_upper = cs_parent.join("TRASH");
+        let (cs_lower, cs_upper) = (cs_parent.join("trash"), cs_parent.join("TRASH"));
         let cs_before = Reaper::shared(&cs_lower, 2);
         std::fs::create_dir(&cs_parent).unwrap();
         if crate::win_test_util::set_dir_case_sensitive(&cs_parent).is_ok() {
+            let cs_upper_miss = Reaper::shared(&cs_upper, 2);
+            assert!(!Arc::ptr_eq(&cs_before.inner, &cs_upper_miss.inner));
+            let cs_lower_miss = Reaper::shared(&cs_lower, 2);
+            assert!(Arc::ptr_eq(&cs_before.inner, &cs_lower_miss.inner));
             std::fs::create_dir(&cs_upper).unwrap();
             let cs_upper_reaper = Reaper::shared(&cs_upper, 2);
             assert!(!Arc::ptr_eq(&cs_before.inner, &cs_upper_reaper.inner));
+            assert!(Arc::ptr_eq(&cs_upper_miss.inner, &cs_upper_reaper.inner));
             std::fs::create_dir(&cs_lower).unwrap();
             let cs_lower_after = Reaper::shared(&cs_lower, 2);
             assert!(Arc::ptr_eq(&cs_before.inner, &cs_lower_after.inner));
             assert!(!Arc::ptr_eq(&cs_lower_after.inner, &cs_upper_reaper.inner));
+
+            let (src_a, src_b) = (tmp.path().join("sa"), tmp.path().join("sb"));
+            for (s, dst) in [(&src_a, "sub"), (&src_b, "SUB")] {
+                std::fs::create_dir_all(s.join("trash")).unwrap();
+                std::fs::rename(s, cs_parent.join(dst)).unwrap();
+            }
+            let (t_a, t_b) = (cs_parent.join("sub/trash"), cs_parent.join("SUB/trash"));
+            let (r_lex, r_other) = (Reaper::new(&t_a, 1), Reaper::shared(&t_b, 1));
+            assert!(!Arc::ptr_eq(&r_lex.inner.root, &r_other.inner.root));
         }
     }
 
