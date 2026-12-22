@@ -6353,7 +6353,7 @@ saves and gateway routes add names
 before writing or registering. Diagnostics for direct endpoints add no names.
 Failure, cancellation, and removal do not drop names. Startup rebuilds the set
 from valid configuration and stored profiles, including valid account-proxy
-client-key and management-key names even when a proxy supplies no selectable
+URL, client-key and management-key names even when a proxy supplies no selectable
 profile. A reserved key reference does not cancel removal of the other key.
 The daemon binds this set to every driver before session recovery. Neither step activates a route.
 Startup warns and ignores unreadable or invalid stored rows,
@@ -6361,7 +6361,13 @@ and warns and skips configured gateway or proxy entries that name reserved varia
 A skipped entry still shadows its profile names. Lookups for those names fail and
 refer to the startup warning. Any configured proxy still shadows the stored proxy,
 even if the names differ and the daemon skips the configured proxy.
-Gateway credentials and both account-proxy keys (client and management) cannot
+`[[account_proxy]].url` and `fleet proxy set --url` accept `env:NAME`.
+The daemon resolves active references at startup or set time. An unset or
+empty variable fails with its name only. The address stays in memory;
+profiles, saved connections, check caches and diagnostics use the reference.
+Plain URLs keep their existing behavior.
+
+Gateway credentials, proxy URL references and both account-proxy keys cannot
 use an `env:` reference to a reserved process name. The reserved names are `FLEET_SESSION_HOME`,
 `FLEET_SESSION_CREDENTIAL`, `FLEET_ENDPOINT_API_KEY`, `PATH`, `HOME`, `CODEX_HOME`,
 `USER`, `SHELL`, `TMPDIR`, and `LANG`. On Unix, matching is exact and the removal
@@ -6388,7 +6394,7 @@ explicitly by the session. `GatewayEnvBinding::spawn_session` also protects
 `WINDOWS_ESSENTIAL_ENV_NAMES` at OS spawn, and `fleet-harness-codex` and
 `fleet-proc` share `fleet_proc::WinEnvKey` for Windows environment-key folding.
 Codex, Claude (including model discovery), and ACP processes do not inherit
-variables named by a gateway credential or a proxy client or management key,
+variables named by a gateway credential or a proxy URL, client or management key,
 even for sessions with no endpoint. The filter leaves explicit session values
 and explicit ACP agent or preset values in place. Session edits take precedence
 over agent or preset values. The Claude help probe starts with the minimal Claude

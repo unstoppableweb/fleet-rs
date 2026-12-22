@@ -1995,6 +1995,10 @@ short version:
 - `fleet proxy set --url URL [--key-ref REF]|show|test|rm` connects fleet to one account proxy
   (CLIProxyAPI); its `cpa-claude`, `cpa-codex` and `cpa-chat` profiles appear in `fleet endpoint list`.
   `set` checks the proxy and saves only if it is ok; a rejected key is never retried.
+  Use `--url env:CPA_URL` for a private address (also `url = "env:CPA_URL"`
+  under `[[account_proxy]]`). Set it in the daemon environment, not just the
+  CLI shell. Only the reference is saved and shown. A missing or empty
+  variable fails the set or the next daemon start.
   `test` refreshes the displayed connection, configured defaults and matching
   explicit-only ACP proxies. It reports the displayed connection's result.
   **Google account risk.** With `[antigravity] account_proxy` or

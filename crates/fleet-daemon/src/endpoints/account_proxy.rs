@@ -27,6 +27,7 @@ use fleet_core::endpoint::{
 use fleet_core::model::HarnessKind;
 use fleet_core::{EndpointId, Timestamp};
 use fleet_gateway::{ProbeError, probe_get};
+use fleet_harness::endpoint::Secret;
 use fleet_protocol::Catalog;
 use fleet_protocol::routing::{
     AccountProxy, AccountProxyResult, EndpointSource, ProxyCheck, ProxyFailure, ProxyModel,
@@ -39,7 +40,7 @@ use super::{
     gateway_credential_env, validate_profile, validate_profile_for_write,
 };
 use crate::error::{ServiceError, ServiceResult};
-use crate::secrets::SecretSource;
+use crate::secrets::{SecretSource, SecretStore};
 
 /// The name of the stored connection (its profiles are `cpa-claude`, ...).
 pub const CONNECTION: &str = "cpa";
@@ -68,16 +69,34 @@ struct StoredRow {
     key_ref: Option<SecretRef>,
 }
 
-pub(super) fn stored_env_name(
-    conn: &fleet_store::Connection,
-) -> fleet_store::Result<Option<String>> {
+pub(super) fn stored_env_names(conn: &fleet_store::Connection) -> fleet_store::Result<Vec<String>> {
     let Some(value) = fleet_store::kv::get(conn, KV_CONNECTION)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let row: StoredRow = serde_json::from_slice(&value)?;
     Ok(row
         .key_ref
-        .and_then(|key| key.0.strip_prefix("env:").map(str::to_owned)))
+        .iter()
+        .map(|key| key.0.as_str())
+        .chain([row.url.as_str()])
+        .filter_map(|text| text.strip_prefix("env:").map(str::to_owned))
+        .collect())
+}
+
+pub(super) async fn resolve_url(raw: &str, secrets: &SecretStore) -> ServiceResult<Option<Secret>> {
+    let Some(name) = raw.strip_prefix("env:") else {
+        return Ok(None);
+    };
+    let reference = SecretRef(raw.into());
+    SecretSource::parse(&reference).map_err(|error| ServiceError::invalid(error.to_string()))?;
+    super::validate_gateway_env_name(Some(name))?;
+    let value = secrets.resolve(&reference).await.map_err(|_| {
+        ServiceError::invalid(format!(
+            "account proxy URL variable {name} is missing or empty"
+        ))
+    })?;
+    let url = normalize_url(value.expose()).map_err(ServiceError::invalid)?;
+    Ok(Some(Secret::new(url)))
 }
 
 /// The last check of the connection at `url`, and the models of the last ok
@@ -112,9 +131,20 @@ impl CachedCheck {
 pub(super) struct Connection {
     pub(super) name: CompactString,
     pub(super) url: String,
+    pub(super) resolved: Option<Secret>,
     pub(super) key: Option<SecretRef>,
     pub(super) source: EndpointSource,
     pub(super) profiles: Vec<(EndpointProfile, ProxyConnection)>,
+}
+
+impl Connection {
+    fn hide_url(&mut self) {
+        if self.resolved.is_some() {
+            for (profile, _) in &mut self.profiles {
+                profile.base_url.clone_from(&self.url);
+            }
+        }
+    }
 }
 
 /// What the service keeps about the account proxy.
@@ -132,6 +162,25 @@ pub(super) struct ProxyState {
 }
 
 impl ProxyState {
+    pub(super) fn expand(&self, profile: &mut EndpointProfile) {
+        if let Some(conn) = self.config.iter().chain(&self.stored).find(|conn| {
+            conn.url == profile.base_url
+                && conn
+                    .profiles
+                    .iter()
+                    .any(|(candidate, _)| candidate.id == profile.id)
+        }) && let Some(url) = &conn.resolved
+        {
+            url.expose().clone_into(&mut profile.base_url);
+            if matches!(
+                profile.api,
+                EndpointApi::OpenAiResponses | EndpointApi::OpenAiChat
+            ) {
+                profile.base_url.push_str("/v1");
+            }
+        }
+    }
+
     pub(super) fn current(&self) -> Option<&Connection> {
         self.config.first().or(self.stored.as_ref())
     }
@@ -220,7 +269,7 @@ pub(super) fn connection_profiles(
 }
 
 /// A stored connection at `url` (already normalized) with `key`.
-fn stored_connection(url: String, key: Option<SecretRef>) -> Connection {
+fn stored_connection(url: String, key: Option<SecretRef>, resolved: Option<Secret>) -> Connection {
     let all = Provides {
         claude: true,
         codex: true,
@@ -228,11 +277,26 @@ fn stored_connection(url: String, key: Option<SecretRef>) -> Connection {
         gemini: false,
     };
     Connection {
-        profiles: connection_profiles(CONNECTION, &url, key.as_ref(), true, all),
+        profiles: connection_profiles(
+            CONNECTION,
+            resolved.as_ref().map_or(url.as_str(), Secret::expose),
+            key.as_ref(),
+            true,
+            all,
+        ),
+        resolved,
         name: CONNECTION.into(),
         url,
         key,
         source: EndpointSource::Store,
+    }
+}
+
+fn public_url(raw: &str) -> Result<String, String> {
+    if raw.starts_with("env:") {
+        Ok(raw.to_owned())
+    } else {
+        normalize_url(raw)
     }
 }
 
@@ -509,15 +573,31 @@ async fn kv_read<T: for<'de> Deserialize<'de>>(store: &Store, key: &'static str)
 /// startup environment policy in either case.
 pub(super) async fn load(
     store: &Store,
+    secrets: &SecretStore,
     config: Vec<Connection>,
     configured_name: Option<CompactString>,
     config_names: &BTreeSet<&str>,
     startup_env_names: &mut super::StartupGatewayEnvNames,
-) -> ProxyState {
-    let stored = match kv_read::<StoredRow>(store, KV_CONNECTION).await {
-        Some(row) => match normalize_url(&row.url) {
+) -> ServiceResult<ProxyState> {
+    let row = kv_read::<StoredRow>(store, KV_CONNECTION).await;
+    let resolved = match &row {
+        Some(row) if configured_name.is_none() => resolve_url(&row.url, secrets).await?,
+        _ => None,
+    };
+    let stored = match row {
+        Some(row) if configured_name.is_some() && row.url.starts_with("env:") => {
+            startup_env_names.extend_shared(row.url.strip_prefix("env:").map(str::to_owned));
+            startup_env_names.extend_shared(
+                row.key_ref
+                    .as_ref()
+                    .and_then(|key| key.0.strip_prefix("env:"))
+                    .map(str::to_owned),
+            );
+            None
+        }
+        Some(row) => match public_url(&row.url) {
             Ok(url) => {
-                let conn = stored_connection(url, row.key_ref);
+                let mut conn = stored_connection(url, row.key_ref, resolved);
                 // The same check `set` makes: a row saved by an older daemon
                 // is never trusted as it is.
                 let invalid = conn
@@ -536,6 +616,9 @@ pub(super) async fn load(
                     );
                     None
                 } else {
+                    conn.hide_url();
+                    startup_env_names
+                        .extend_shared(conn.url.strip_prefix("env:").map(str::to_owned));
                     startup_env_names.extend_shared(
                         conn.key
                             .as_ref()
@@ -583,14 +666,14 @@ pub(super) async fn load(
             .iter()
             .any(|conn| conn.name == *name && conn.url == check.url)
     });
-    ProxyState {
+    Ok(ProxyState {
         revision: 0,
         config,
         configured_name,
         stored,
         cache,
         config_checks,
-    }
+    })
 }
 
 impl EndpointService {
@@ -712,7 +795,9 @@ impl EndpointService {
         let _writing = self.proxy_writing.lock().await;
         let started = Instant::now();
         let current = || self.account_proxy();
-        let url = match normalize_url(url) {
+        let url = url.trim();
+        let resolved = resolve_url(url, &self.secrets).await?;
+        let url = match public_url(url) {
             Ok(url) => url,
             Err(why) => {
                 let check = finish(Outcome::failed(ProxyFailure::BadUrl, why), started);
@@ -722,7 +807,7 @@ impl EndpointService {
                 });
             }
         };
-        let conn = stored_connection(url, key);
+        let mut conn = stored_connection(url, key, resolved);
         for (profile, _) in &conn.profiles {
             if let Err(e) = validate_profile_for_write(profile) {
                 let check = finish(Outcome::failed(ProxyFailure::BadUrl, e.message), started);
@@ -733,7 +818,9 @@ impl EndpointService {
             }
             self.refuse_taken_name(&profile.name).await?;
         }
-        let check = self.check_proxy(&conn.url, conn.key.as_ref()).await;
+        conn.hide_url();
+        self.record_gateway_env_name(conn.url.strip_prefix("env:"));
+        let check = self.check_proxy(&conn).await;
         if !check.ok {
             return Ok(AccountProxyResult {
                 check,
@@ -813,12 +900,8 @@ impl EndpointService {
         let summary = connections
             .first()
             .ok_or_else(|| ServiceError::not_found("account proxy (set one first)"))?;
-        let mut results = futures::future::join_all(
-            connections
-                .iter()
-                .map(|conn| self.check_proxy(&conn.url, conn.key.as_ref())),
-        )
-        .await;
+        let mut results =
+            futures::future::join_all(connections.iter().map(|conn| self.check_proxy(conn))).await;
         let _writing = self.proxy_writing.lock().await;
         if self.proxy.lock().revision != revision {
             return Err(ServiceError::conflict("account proxy changed during check"));
@@ -922,10 +1005,14 @@ impl EndpointService {
 
     /// `GET <url>/v1/models` straight from the daemon (no route), with the
     /// key `key` names as the bearer. Exactly one request, never retried.
-    async fn check_proxy(&self, url: &str, key: Option<&SecretRef>) -> ProxyCheck {
+    async fn check_proxy(&self, conn: &Connection) -> ProxyCheck {
         let started = Instant::now();
-        let host = host_of(url);
-        let bearer = match key {
+        let host = host_of(&conn.url);
+        let url = conn
+            .resolved
+            .as_ref()
+            .map_or(conn.url.as_str(), Secret::expose);
+        let bearer = match &conn.key {
             None => None,
             Some(reference) => {
                 let read = match SecretSource::parse(reference) {
@@ -960,7 +1047,17 @@ impl EndpointService {
             ),
             Err(e) => probe_failure(&e, host, self.proxy_timeout),
         };
-        let check = finish(outcome, started);
+        let mut check = finish(outcome, started);
+        if conn.resolved.is_some() {
+            check.models.retain(|model| {
+                !model.id.contains(url)
+                    && !model
+                        .owned_by
+                        .as_deref()
+                        .is_some_and(|owner| owner.contains(url))
+            });
+            check.version = check.version.filter(|version| !version.contains(url));
+        }
         tracing::info!(
             host,
             ok = check.ok,
@@ -1002,7 +1099,7 @@ mod tests {
         .await
         .unwrap();
         let endpoints = &kernel.deps.endpoints;
-        let conn = stored_connection("http://127.0.0.1:1".into(), None);
+        let conn = stored_connection("http://127.0.0.1:1".into(), None, None);
         let body = br#"{"data":[{"id":"gpt","owned_by":"openai"},
             {"id":"a","owned_by":"Anthropic"},{"id":"local","owned_by":"custom"}]}"#;
         let check = finish(classify(200, None, body, "test"), Instant::now());

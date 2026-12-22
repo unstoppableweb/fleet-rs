@@ -228,7 +228,7 @@ pub struct EndpointDefaults {
 pub struct AccountProxyConfig {
     /// Connection name (letters, digits, `.`, `_`, `-`).
     pub name: CompactString,
-    /// Base URL of the proxy (`http://127.0.0.1:8317`).
+    /// Base URL of the proxy or `env:NAME` in the daemon environment.
     pub url: String,
     /// The client key the proxy expects as `Authorization: Bearer`; omit for
     /// a proxy without client keys (an open server).
@@ -412,6 +412,12 @@ pub async fn startup_env_names(
                 .flat_map(AccountProxyConfig::keys)
                 .filter_map(|key| key.0.strip_prefix("env:")),
         )
+        .chain(
+            routing
+                .account_proxies
+                .iter()
+                .filter_map(|proxy| proxy.url.strip_prefix("env:")),
+        )
         .map(str::to_owned)
         .collect();
     let stored = tokio::task::spawn_blocking(move || -> fleet_store::Result<_> {
@@ -437,7 +443,7 @@ pub async fn startup_env_names(
                 break;
             }
         }
-        names.extend(account_proxy::stored_env_name(&conn)?);
+        names.extend(account_proxy::stored_env_names(&conn)?);
         Ok(Some(names))
     })
     .await;
@@ -1063,6 +1069,7 @@ impl EndpointService {
             config.push(profile);
         }
         let mut proxies = HashMap::new();
+        let mut addresses = HashMap::new();
         let mut skipped_proxy_names = BTreeSet::new();
         routing.account_proxies.retain(|conn| {
             let mut reserved = None;
@@ -1082,7 +1089,8 @@ impl EndpointService {
                 chat: chat_available,
                 gemini: skipped_provides.gemini,
             });
-            for key in conn.keys() {
+            let address = conn.url.starts_with("env:").then(|| SecretRef(conn.url.as_str().into()));
+            for key in conn.keys().chain(&address) {
                 if let Ok(SecretSource::Env(name)) = SecretSource::parse_stored(key) {
                     match validate_gateway_env_name(Some(&name)) {
                         Ok(()) => { startup_env_names.insert_shared(name); }
@@ -1122,6 +1130,8 @@ impl EndpointService {
                 )));
             }
             connections.push(&conn.name);
+            let resolved = account_proxy::resolve_url(&conn.url, &secrets).await?;
+            let url = resolved.as_ref().map_or(conn.url.as_str(), Secret::expose);
             // `<name>-chat` is newer than `[[account_proxy]]`: an existing
             // `[[endpoints]]` profile of that name keeps it.
             let chat_name = format!("{}-chat", conn.name);
@@ -1134,13 +1144,16 @@ impl EndpointService {
             };
             for (profile, connection) in account_proxy::connection_profiles(
                 &conn.name,
-                &conn.url,
+                url,
                 conn.client_key.as_ref(),
                 conn.keep_chat_on_one_account,
                 provides,
             ) {
                 proxies.insert(profile.id, connection);
                 config.push(profile);
+            }
+            if let Some(value) = resolved {
+                addresses.insert(conn.name.clone(), (conn.url.clone(), value));
             }
             // The client key authenticates the proxy's API, the management key
             // its management calls (a separate failure count and ban): one
@@ -1168,6 +1181,13 @@ impl EndpointService {
                 )));
             }
         }
+        for profile in &mut config {
+            if let Some(proxy) = proxies.get(&profile.id)
+                && let Some((reference, _)) = addresses.get(&proxy.name)
+            {
+                profile.base_url.clone_from(reference);
+            }
+        }
         // The connection `get_account_proxy` shows: the one a harness routes
         // through, else the first.
         let summary = routing
@@ -1189,6 +1209,7 @@ impl EndpointService {
             .map(|c| account_proxy::Connection {
                 name: c.name.clone(),
                 url: c.url.trim_end_matches('/').to_owned(),
+                resolved: addresses.get(&c.name).map(|(_, value)| value.clone()),
                 key: c.client_key.clone(),
                 source: EndpointSource::Config,
                 profiles: config
@@ -1254,12 +1275,18 @@ impl EndpointService {
             .collect();
         let proxy = account_proxy::load(
             &store,
+            &secrets,
             config_proxies,
             configured_proxy,
             &config_names,
             &mut startup_env_names,
         )
-        .await;
+        .await?;
+        for conn in &mut routing.account_proxies {
+            if let Some((_, value)) = addresses.remove(&conn.name) {
+                value.expose().clone_into(&mut conn.url);
+            }
+        }
         let labels = labels::Labels::new(&routing.account_proxies);
         let available_proxy = |name: &&str| !skipped_proxy_names.contains(*name);
         let quotas = quota::Quotas::new(
@@ -1789,17 +1816,29 @@ impl EndpointService {
     /// is read (a stored row may come from an older build that did not
     /// check it).
     async fn get_for_use(&self, id: EndpointId) -> ServiceResult<EndpointProfile> {
-        let info = self
+        Ok(self.profile_and_reference(id).await?.0)
+    }
+
+    async fn profile_and_reference(
+        &self,
+        id: EndpointId,
+    ) -> ServiceResult<(EndpointProfile, Option<String>)> {
+        let mut info = self
             .get_raw_for_route(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("endpoint profile {id}")))?;
+        let reference = info.profile.base_url.starts_with("env:").then(|| {
+            let reference = info.profile.base_url.clone();
+            self.proxy.lock().expand(&mut info.profile);
+            reference
+        });
         validate_profile(&info.profile).map_err(|e| {
             ServiceError::invalid(format!(
                 "endpoint profile `{}`: {}",
                 info.profile.name, e.message
             ))
         })?;
-        Ok(info.profile)
+        Ok((info.profile, reference))
     }
 
     /// The profile called `name` (config wins over the store). Header values
@@ -2531,7 +2570,7 @@ impl EndpointService {
     /// (unresolved secret, refused connection, timeout) is reported in the
     /// result, not as an error.
     pub async fn test(&self, id: EndpointId) -> ServiceResult<EndpointTest> {
-        let profile = self.get_for_use(id).await?;
+        let (profile, reference) = self.profile_and_reference(id).await?;
         validate_gateway_env_name(credential_env(&profile.auth))?;
         let path = probe_path(profile.api, &profile.base_url);
         let mut result = EndpointTest {
@@ -2595,7 +2634,8 @@ impl EndpointService {
                 result.models_total = answer.models_total;
                 result.failure = classify(answer.status, answer.gateway_code.as_deref());
                 result.error = result.failure.map(|failure| {
-                    failure_message(failure, answer.status, &profile.base_url, path)
+                    let address = reference.as_deref().unwrap_or(&profile.base_url);
+                    failure_message(failure, answer.status, address, path)
                 });
             }
             Ok(Err(e)) => {

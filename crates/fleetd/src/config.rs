@@ -31,7 +31,7 @@
 //!
 //! [[account_proxy]]             # a CLIProxyAPI connection -> profiles `cpa-claude`, `cpa-codex`, `cpa-chat`
 //! name = "cpa"
-//! url = "http://127.0.0.1:8317"
+//! url = "http://127.0.0.1:8317" # or "env:CPA_URL" in the daemon environment
 //! client_key = "env:CPA_CLIENT_KEY"   # omit for a proxy without client keys
 //! keep_chat_on_one_account = true     # default: X-Session-ID / X-Parent-Session-ID
 //!
@@ -1122,6 +1122,150 @@ mod tests {
 
     fn parse(text: &str) -> anyhow::Result<FileConfig> {
         FileConfig::parse(text, Path::new("test.toml"))
+    }
+
+    #[tokio::test]
+    async fn account_proxy_url_reference() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        const NAME: &str = "FLEET_TEST_PROXY_ADDRESS";
+        const MARKER: &str = "fixture-private-route";
+        if let Ok(mode) = std::env::var("FLEET_TEST_PROXY_MODE") {
+            tracing_subscriber::fmt().with_ansi(false).init();
+            return check_proxy_address(mode == "present", MARKER).await;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                let request = lines.next_line().await.unwrap().unwrap();
+                assert!(request.starts_with(&format!("GET /r/{MARKER}/v1/models ")));
+                while lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .is_some_and(|line| !line.is_empty())
+                {}
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}")
+                    .await
+                    .unwrap();
+            }
+        });
+        for mode in ["present", "missing", "empty"] {
+            let mut child = tokio::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "config::tests::account_proxy_url_reference",
+                    "--nocapture",
+                ])
+                .env("FLEET_TEST_PROXY_MODE", mode)
+                .env_remove(NAME);
+            if mode == "present" {
+                child.env(NAME, format!("http://{address}/r/{MARKER}"));
+            } else if mode == "empty" {
+                child.env(NAME, "");
+            }
+            let output = child.output().await?;
+            let text = String::from_utf8_lossy(&output.stdout).to_string()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert!(!text.contains(MARKER) && !text.contains(&address.to_string()));
+            assert!(output.status.success(), "{mode}: {text}");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await??;
+        Ok(())
+    }
+
+    async fn check_proxy_address(present: bool, marker: &str) -> anyhow::Result<()> {
+        use fleet_daemon::{Kernel, Paths, bus::Delivery, ctx::RequestCtx};
+        use fleet_protocol::{request::RequestBody, response::ResponseBody};
+
+        const REFERENCE: &str = "env:FLEET_TEST_PROXY_ADDRESS";
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for step in ["config", "set", "restart"] {
+            let text = if step == "config" {
+                format!("[[account_proxy]]\nname='cpa'\nurl='{REFERENCE}'\n")
+            } else {
+                String::new()
+            };
+            std::fs::write(&path, &text)?;
+            let cfg = FileConfig::load(&path)?;
+            let opened = Kernel::open_with(
+                Paths::new(dir.path()),
+                cfg.daemon_config(),
+                DriverRegistry::new(),
+                Supervisor::new(),
+                cfg.routing(),
+            )
+            .await;
+            if !present {
+                let Err(error) = opened else {
+                    panic!("accepted missing proxy address")
+                };
+                assert_eq!(
+                    error.message,
+                    "account proxy URL variable FLEET_TEST_PROXY_ADDRESS is missing or empty"
+                );
+                return Ok(());
+            }
+            let app = opened?;
+            let mut sub = app
+                .deps
+                .bus
+                .subscribe(fleet_protocol::SubscriptionFilter::default(), None)?;
+            let request = if step == "set" {
+                RequestBody::SetAccountProxy {
+                    url: REFERENCE.into(),
+                    key: None,
+                }
+            } else {
+                RequestBody::TestAccountProxy
+            };
+            let call = async |body| app.handle(&RequestCtx::internal(), body).await;
+            let Ok(ResponseBody::AccountProxyResult(result)) = call(request).await else {
+                panic!("proxy probe")
+            };
+            assert!(result.check.ok);
+            assert_eq!(result.proxy.unwrap().url, REFERENCE);
+            let Ok(ResponseBody::Endpoints(list)) = call(RequestBody::ListEndpoints).await else {
+                panic!("endpoint list")
+            };
+            assert!(
+                list.len() == 3
+                    && list
+                        .iter()
+                        .all(|entry| entry.profile.base_url.starts_with(REFERENCE))
+            );
+            let id = fleet_daemon::endpoints::config_profile_id("cpa-codex");
+            let Ok(ResponseBody::EndpointTest(probe)) =
+                call(RequestBody::TestEndpoint { id }).await
+            else {
+                panic!("gateway probe")
+            };
+            assert!(probe.ok);
+            while let Some(Some(Delivery::Event(event))) =
+                futures::FutureExt::now_or_never(sub.next())
+            {
+                assert!(!serde_json::to_string(event.body.as_ref())?.contains(marker));
+            }
+            app.shutdown().await;
+            assert_eq!(std::fs::read_to_string(&path)?, text);
+            for file in std::fs::read_dir(dir.path())? {
+                let file = file?;
+                if file.file_type()?.is_file() {
+                    assert!(
+                        !std::fs::read(file.path())?
+                            .windows(marker.len())
+                            .any(|part| part == marker.as_bytes())
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
