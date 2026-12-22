@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use crate::error::GitError;
 use crate::parse::{WorktreeEntry, parse_worktree_list, path_from_bytes};
 use crate::reaper::remove_dir_all_repairing;
-use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
+use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 
 // ---------------------------------------------------------------------------
 // add
@@ -129,7 +129,7 @@ async fn checkout(
             .map_err(|e| classify_add_error(e, branch, path))?;
     }
     let mut created = None;
-    let mut reap_pending = false;
+    let mut run_cleanup = RunCleanup::default();
     let result = async {
         if base.is_some() {
             // Fetch can advance the base without this lock, but never
@@ -154,7 +154,7 @@ async fn checkout(
                 .timeout(guard.long_timeout())
         };
         let mut result = guard
-            .run_until(call(), reply.closed(), &mut reap_pending)
+            .run_until(call(), reply.closed(), &mut run_cleanup)
             .await
             .map_err(|e| classify_add_error(e, branch, path));
         // Look for stale metadata only after a collision: a fresh checkout
@@ -181,7 +181,7 @@ async fn checkout(
             match retry {
                 Ok(true) => {
                     result = guard
-                        .run_until(call(), reply.closed(), &mut reap_pending)
+                        .run_until(call(), reply.closed(), &mut run_cleanup)
                         .await
                         .map_err(|e| classify_add_error(e, branch, path));
                 }
@@ -194,13 +194,16 @@ async fn checkout(
     .await;
     if let Err(error) = result {
         let cleanup = async {
-            if reap_pending {
+            if run_cleanup.reap_pending {
                 return Err(GitError::io(
                     "cannot confirm git exit",
                     io::ErrorKind::WouldBlock.into(),
                 ));
             }
-            if may_leave_checkout(&error) && !has_deliberate_lock(mirror, path).await? {
+            let may_remove_path = may_leave_checkout(&error);
+            #[cfg(windows)]
+            let may_remove_path = may_remove_path && run_cleanup.may_have_started;
+            if may_remove_path && !has_deliberate_lock(mirror, path).await? {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
                     .await
@@ -767,6 +770,335 @@ mod tests {
         let error = pending.await.unwrap_err();
         assert!(path.is_dir());
         assert!(error.to_string().contains("rollback incomplete"));
+    }
+
+    #[cfg(windows)]
+    mod windows_rollback_tests {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        use parking_lot::Mutex;
+
+        use super::*;
+        use crate::runner::RunnerConfig;
+        use crate::runner::windows_tests::{
+            AFTER_ATTACH_HOOK, AfterAttachHook, BEFORE_SPAWN_HOOK, BeforeSpawnHook, REAP_BUDGET,
+        };
+        use crate::win_job::tests::{FAIL_THREAD_ENUM, open_sync_handle, wait_handle_dead};
+
+        async fn init_bare_mirror(runner: &GitRunner, mirror: &Path) {
+            runner
+                .run(GitCall::new(["init", "--bare", "--initial-branch=main"]).arg(mirror))
+                .await
+                .unwrap();
+            let tree = runner
+                .run(GitCall::new(["mktree"]).git_dir(mirror).stdin(Vec::new()))
+                .await
+                .unwrap()
+                .stdout_trimmed();
+            let commit = runner
+                .run(
+                    GitCall::new(["commit-tree", &tree, "-m", "init"])
+                        .git_dir(mirror)
+                        .env("GIT_AUTHOR_NAME", "test")
+                        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                        .env("GIT_COMMITTER_NAME", "test")
+                        .env("GIT_COMMITTER_EMAIL", "test@example.com"),
+                )
+                .await
+                .unwrap()
+                .stdout_trimmed();
+            runner
+                .run(GitCall::new(["update-ref", "refs/heads/main", &commit]).git_dir(mirror))
+                .await
+                .unwrap();
+        }
+
+        fn is_worktree_add_cmd(cmd: &std::process::Command) -> bool {
+            let mut has_worktree = false;
+            let mut has_add = false;
+            for arg in cmd.get_args() {
+                has_worktree |= arg == "worktree";
+                has_add |= arg == "add";
+            }
+            has_worktree && has_add
+        }
+
+        fn assert_interrupted_rollback(error: &GitError) {
+            assert!(
+                matches!(error, GitError::Io { source, .. } if source.kind() == io::ErrorKind::Interrupted),
+                "expected Interrupted without rollback error, got {error}"
+            );
+            assert!(
+                !error.to_string().contains("rollback incomplete"),
+                "setup cancellation must allow branch rollback: {error}"
+            );
+        }
+
+        async fn setup_mirror() -> (tempfile::TempDir, PathBuf, PathBuf, GitRunner) {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mirror, wt_path) = (tmp.path().join("mirror.git"), tmp.path().join("wt"));
+            let runner = GitRunner::new(RunnerConfig {
+                max_concurrency: 2,
+                isolate_config: true,
+                ..RunnerConfig::default()
+            });
+            init_bare_mirror(&runner, &mirror).await;
+            (tmp, mirror, wt_path, runner)
+        }
+
+        #[tokio::test]
+        async fn windows_queued_setup_cancel_rolls_back_branch() {
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+
+            let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let armed = Arc::new(AtomicBool::new(true));
+            let hook: BeforeSpawnHook = Arc::new(move |cmd| {
+                if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = queued_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            });
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("queued-cancel");
+            let error = {
+                let (mut reply, receiver) = tokio::sync::oneshot::channel();
+                let add = checkout(
+                    &guard,
+                    &mirror,
+                    &wt_path,
+                    "queued-cancel",
+                    Some("HEAD"),
+                    Priority::Interactive,
+                    &mut reply,
+                );
+                let pending = BEFORE_SPAWN_HOOK.scope(hook, add);
+                tokio::pin!(pending);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut pending => panic!("checkout finished early: {res:?}"),
+                        signal = &mut queued_rx => signal.expect("queued hook must signal"),
+                    }
+                })
+                .await
+                .expect("timed out waiting for queued worktree add");
+                assert!(branch_ref.exists());
+                drop(receiver);
+                tokio::time::timeout(Duration::from_secs(10), pending)
+                    .await
+                    .expect("cancelled checkout did not finish rollback")
+                    .expect_err("cancelled checkout must return Err")
+            };
+            drop(guard);
+            assert_interrupted_rollback(&error);
+            assert!(!branch_ref.exists());
+            assert!(!wt_path.exists());
+            let _ = release_tx.send(());
+            let verify = runner
+                .run(
+                    GitCall::new([
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        "refs/heads/queued-cancel",
+                    ])
+                    .git_dir(&mirror)
+                    .check(false),
+                )
+                .await
+                .unwrap();
+            assert_ne!(verify.code, 0);
+        }
+
+        #[tokio::test]
+        async fn windows_unresumed_setup_cancel_rolls_back_branch() {
+            static TWO_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+
+            let pause_attach = Arc::new(AtomicBool::new(false));
+            let armed = Arc::new(AtomicBool::new(true));
+            let pause_for_spawn = Arc::clone(&pause_attach);
+            let before_hook: BeforeSpawnHook = Arc::new(move |cmd| {
+                if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                    pause_for_spawn.store(true, Ordering::Release);
+                }
+            });
+            let (pid_tx, mut pid_rx) = tokio::sync::oneshot::channel();
+            let pid_tx = Arc::new(Mutex::new(Some(pid_tx)));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let attach_hook: AfterAttachHook = Arc::new(move |pid| {
+                if pause_attach.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = pid_tx.lock().take() {
+                        let _ = tx.send(pid.expect("spawned git child pid"));
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            });
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("unresumed-cancel");
+            let sentinel = wt_path.join("keep.txt");
+            let (error, child_handle) = {
+                let (mut reply, receiver) = tokio::sync::oneshot::channel();
+                let add = checkout(
+                    &guard,
+                    &mirror,
+                    &wt_path,
+                    "unresumed-cancel",
+                    Some("HEAD"),
+                    Priority::Interactive,
+                    &mut reply,
+                );
+                let pending = REAP_BUDGET.scope(
+                    &TWO_SLOTS,
+                    BEFORE_SPAWN_HOOK.scope(before_hook, AFTER_ATTACH_HOOK.scope(attach_hook, add)),
+                );
+                tokio::pin!(pending);
+                let pid = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut pending => panic!("checkout finished early: {res:?}"),
+                        pid = &mut pid_rx => pid.expect("attach hook must report pid"),
+                    }
+                })
+                .await
+                .expect("timed out waiting for suspended worktree add");
+                let handle = open_sync_handle(pid).expect("suspended git child must exist");
+                assert!(!wait_handle_dead(&handle, 0));
+                assert!(branch_ref.exists());
+                // Create a directory with content at the target path after the
+                // initial absence check while the git child is still suspended.
+                std::fs::create_dir_all(&wt_path).unwrap();
+                std::fs::write(&sentinel, b"external content").unwrap();
+                drop(receiver);
+                // Keep the suspended child blocked past the 500 ms cleanup window:
+                // background cleanup holds one reap slot while rollback deletes the branch.
+                let err = tokio::time::timeout(Duration::from_secs(10), pending)
+                    .await
+                    .expect("cancelled checkout did not finish rollback")
+                    .expect_err("cancelled checkout must return Err");
+                (err, handle)
+            };
+            drop(guard);
+
+            assert_interrupted_rollback(&error);
+            assert!(!branch_ref.exists());
+            assert!(
+                wt_path.is_dir(),
+                "unresumed rollback must leave external directory intact"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
+            assert_eq!(TWO_SLOTS.available_permits(), 1);
+            assert!(!wait_handle_dead(&child_handle, 0));
+
+            let _ = release_tx.send(());
+            let permits = tokio::time::timeout(Duration::from_secs(5), TWO_SLOTS.acquire_many(2))
+                .await
+                .expect("background cleanup must release reap slot after child exit")
+                .unwrap();
+            assert!(wait_handle_dead(&child_handle, 0));
+            drop(permits);
+        }
+
+        #[tokio::test]
+        async fn windows_thread_enum_failure_rolls_back_branch_only() {
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+            let fail_enum = Arc::new(AtomicBool::new(false));
+            let capture_pid = Arc::new(AtomicBool::new(false));
+            let child_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
+                Arc::new(Mutex::new(None));
+            let sentinel = wt_path.join("keep.txt");
+            let before_hook: BeforeSpawnHook = {
+                let armed = Arc::new(AtomicBool::new(true));
+                let fail_enum = Arc::clone(&fail_enum);
+                let capture_pid = Arc::clone(&capture_pid);
+                let wt_path = wt_path.clone();
+                let sentinel = sentinel.clone();
+                Arc::new(move |cmd| {
+                    if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                        std::fs::create_dir_all(&wt_path).unwrap();
+                        std::fs::write(&sentinel, b"external content").unwrap();
+                        capture_pid.store(true, Ordering::Release);
+                        fail_enum.store(true, Ordering::Release);
+                    }
+                })
+            };
+            let attach_hook: AfterAttachHook = {
+                let child_handle = Arc::clone(&child_handle);
+                Arc::new(move |pid| {
+                    if capture_pid.swap(false, Ordering::AcqRel) {
+                        let handle = open_sync_handle(pid.expect("spawned git child pid"))
+                            .expect("suspended git child must exist");
+                        *child_handle.lock() = Some(handle);
+                    }
+                })
+            };
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("enum-fail");
+            let (mut reply, _receiver) = tokio::sync::oneshot::channel();
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                FAIL_THREAD_ENUM.scope(
+                    fail_enum,
+                    BEFORE_SPAWN_HOOK.scope(
+                        before_hook,
+                        AFTER_ATTACH_HOOK.scope(
+                            attach_hook,
+                            checkout(
+                                &guard,
+                                &mirror,
+                                &wt_path,
+                                "enum-fail",
+                                Some("HEAD"),
+                                Priority::Interactive,
+                                &mut reply,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .await
+            .expect("thread enum error checkout timed out")
+            .expect_err("thread enum error must return Err");
+            drop(guard);
+
+            assert!(
+                matches!(error, GitError::Spawn { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+                "expected Spawn PermissionDenied, got {error}"
+            );
+            assert!(
+                !error.to_string().contains("rollback incomplete"),
+                "prompt reap on thread enum error must allow branch rollback: {error}"
+            );
+            assert!(!branch_ref.exists());
+            assert!(
+                wt_path.is_dir(),
+                "thread enum error rollback must leave external directory intact"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
+            let handle = child_handle
+                .lock()
+                .take()
+                .expect("attach hook must record child handle");
+            assert!(
+                wait_handle_dead(&handle, 0),
+                "suspended child must already be dead after prompt reap"
+            );
+        }
     }
 
     #[test]

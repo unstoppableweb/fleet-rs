@@ -4871,15 +4871,20 @@ updates instead:
   futures kill the whole process group. The runner keeps the leader unreaped
   until pipe handling ends. It checks ownership before each group signal
   because the system can reuse the group ID after the reap.
-  On Windows, each `git` child spawns
-  suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`)
-  and is assigned to a per-invocation Job Object
-  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before its primary thread resumes (a
-  failed attach or resume terminates the job and kills and reaps the child);
-  timeouts, cancellations, pipe errors, bounded-output stops, and dropped
-  futures call `TerminateJobObject` and reap the child. At normal exit the Job
-  Object handle closes on `GroupGuard` drop and terminates surviving descendant
-  helpers in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+  On Windows, each `git` child spawns suspended (`CREATE_SUSPENDED |
+  CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) and is assigned to a
+  per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on a
+  blocking worker, and the caller resumes its primary thread through the owned
+  process handle only after receiving the attached child and Job Object without
+  cancellation, verifying that the suspend count reaches zero (a failed attach
+  or resume, or cancellation before handoff, terminates the job and kills and
+  reaps the child under the bounded reap limit without resuming it); timeouts,
+  cancellations, pipe errors, bounded-output stops, and dropped futures
+  terminate the job and reap the child. At normal exit, closing the
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object handle on `GroupGuard` drop
+  intentionally ends any surviving descendant helper processes so background
+  helpers cannot hold checkout directory or repository file locks open on
+  Windows.
   The runner flushes stdin after it writes the input. It reports write and
   flush errors unless the pipe broke after git exited. A read error stops
   the call without waiting for the other pipe. When a NUL listing exceeds
@@ -5056,13 +5061,19 @@ updates instead:
   owned branch's target from its ref listing under the same lock.
   Checkout uses the long git
   budget, and the CLI waits for it. Cancellation kills git and waits at most
-  500 ms for exit before rollback. If the runner cannot confirm that git
-  exited, it reports incomplete rollback and leaves the checkout,
-  registration, and branch intact so cleanup cannot race git. Otherwise,
+  500 ms for exit before rollback. When git may have started (on Windows, once
+  the first `ResumeThread` call is made) and exit
+  cannot be confirmed within 500 ms, rollback reports incomplete rollback
+  and leaves the checkout path, registration, and branch intact so cleanup
+  cannot race git. On Windows, when a suspended child never reaches
+  `ResumeThread` before cancellation, timeout, or a thread-enumeration error,
+  background cleanup holds any reap slot until child exit while rollback
+  deletes only the created branch and leaves the target path and any
+  registration untouched. Otherwise,
   a task retains the mirror lock through rollback even if its caller drops
   the reply. Before removing a checkout or
   registration, rollback checks for a deliberate lock. Cancellation before
-  git starts must preserve an older protected registration.
+  git starts keeps any older protected registration intact.
   Failed/timed-out/cancelled checkouts remove their
   partial directory with `remove_dir_all_repairing` (on every platform), remove
   that registration's initialization lock, prune with `--expire=now`, and

@@ -322,24 +322,38 @@ pub struct RepoGuard {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// Rollback state reported by [`RepoGuard::run_until`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RunCleanup {
+    /// Set when exit of a git process that may have started is unconfirmed
+    /// after the bounded reap wait.
+    pub(crate) reap_pending: bool,
+    /// Set on Windows once the first `ResumeThread` call is made for the child.
+    #[cfg(windows)]
+    pub(crate) may_have_started: bool,
+}
+
 impl RepoGuard {
     pub(crate) fn long_timeout(&self) -> Duration {
         self.runner.config().long_timeout
     }
 
-    /// Cancellation kills git and waits up to 500 ms for the reap before
-    /// rollback under the same repository lock. If the reap stalls after
-    /// SIGKILL, a background task waits without the lock. The caller must
-    /// skip rollback when `reap_pending` is set.
+    /// Cancellation terminates git and waits up to 500 ms for exit before
+    /// rollback under the same repository lock. When exit is unconfirmed
+    /// after termination, a background task waits without the lock and
+    /// retains the reap slot. The caller must skip rollback when
+    /// `cleanup.reap_pending` is set. On Windows, `cleanup.may_have_started`
+    /// becomes true only after the first `ResumeThread` call is made; when a
+    /// suspended child stops before any `ResumeThread` call, `reap_pending`
+    /// stays clear and `may_have_started` stays false so rollback deletes
+    /// only the created branch while leaving the target path untouched.
     pub(crate) async fn run_until(
         &self,
         call: GitCall,
         cancelled: impl Future<Output = ()>,
-        reap_pending: &mut bool,
+        cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
-        self.runner
-            .exec_until(call, true, cancelled, reap_pending)
-            .await
+        self.runner.exec_until(call, true, cancelled, cleanup).await
     }
 
     /// Runs a mutating call while holding the repository lock.
@@ -447,8 +461,13 @@ impl GitRunner {
     }
 
     async fn exec(&self, call: GitCall, mutating: bool) -> Result<GitOutput, GitError> {
-        self.exec_until(call, mutating, std::future::pending(), &mut false)
-            .await
+        self.exec_until(
+            call,
+            mutating,
+            std::future::pending(),
+            &mut RunCleanup::default(),
+        )
+        .await
     }
 
     async fn exec_until(
@@ -456,11 +475,11 @@ impl GitRunner {
         call: GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
-        reap_pending: &mut bool,
+        cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
         // Process execution is cold; keep its buffers/select state out of
         // every caller's future (notably daemon initialization).
-        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, reap_pending)).await;
+        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, cleanup)).await;
         if result.is_err() {
             self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -572,8 +591,12 @@ impl GitRunner {
         call: &GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
-        reap_pending: &mut bool,
+        cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
+        #[cfg(windows)]
+        {
+            cleanup.may_have_started = false;
+        }
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
         let timeout = call.timeout.unwrap_or(cfg.default_timeout);
@@ -586,16 +609,22 @@ impl GitRunner {
             () = &mut cancelled => return Err(cancellation_error()),
             permit = self.acquire(call.priority) => permit,
         };
+        let call_deadline = tokio::time::Instant::now().checked_add(timeout);
 
         let slots = &REAP_SLOTS;
         #[cfg(all(test, unix))]
         let slots = tests::REAP_BUDGET.try_with(|slots| *slots).unwrap_or(slots);
+        #[cfg(all(test, windows))]
+        let slots = windows_tests::REAP_BUDGET
+            .try_with(|slots| *slots)
+            .unwrap_or(slots);
         let slot = slots.try_acquire().map_err(|_| {
             GitError::io(
                 "git reap capacity exhausted; retry later",
                 std::io::ErrorKind::WouldBlock.into(),
             )
         })?;
+        #[cfg(not(windows))]
         let mut child = self
             .command(call, mutating)
             .spawn()
@@ -603,6 +632,22 @@ impl GitRunner {
                 argv: Self::argv(call),
                 source,
             })?;
+        #[cfg(windows)]
+        let spawned = self
+            .spawn_windows_child(
+                call,
+                mutating,
+                slot,
+                call_deadline,
+                timeout,
+                cancelled.as_mut(),
+            )
+            .await?;
+        #[cfg(windows)]
+        let slot = spawned.slot;
+        #[cfg(windows)]
+        let mut child = spawned.child;
+        #[cfg(not(windows))]
         c.spawned.fetch_add(1, Ordering::Relaxed);
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
@@ -610,14 +655,43 @@ impl GitRunner {
         // Declare the guard after the child so cancellation drops the process
         // group or attached Job Object first.
         #[cfg(windows)]
-        let mut group = GroupGuard::attach_and_resume(&mut child)
-            .await
-            .map_err(|source| GitError::Spawn {
-                argv: Self::argv(call),
-                source,
-            })?;
+        let mut group = spawned.group;
         #[cfg(not(windows))]
         let mut group = GroupGuard::new(&child);
+        #[cfg(all(test, windows))]
+        if let Ok(hook) = windows_tests::BEFORE_RESUME_CHECK_HOOK.try_with(Arc::clone) {
+            hook();
+        }
+        #[cfg(windows)]
+        if is_cancelled_now(cancelled.as_mut()).await {
+            // Child is still suspended and cannot mutate repository state;
+            // background reap retains the reap slot without blocking rollback.
+            group.kill_tree(child, slot, &mut false).await;
+            return Err(cancellation_error());
+        }
+        #[cfg(windows)]
+        if call_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            group.kill_tree(child, slot, &mut false).await;
+            c.timed_out.fetch_add(1, Ordering::Relaxed);
+            let argv = Self::argv(call);
+            tracing::warn!(?timeout, "git call timed out; killed");
+            tracing::debug!(%argv, "git timeout details");
+            return Err(GitError::Timeout { argv, timeout });
+        }
+        #[cfg(windows)]
+        if let Err(source) = group.resume_child(&child, &mut cleanup.may_have_started) {
+            let mut setup_reap_pending = false;
+            let reap_flag = if cleanup.may_have_started {
+                &mut cleanup.reap_pending
+            } else {
+                &mut setup_reap_pending
+            };
+            group.kill_tree(child, slot, reap_flag).await;
+            return Err(GitError::Spawn {
+                argv: Self::argv(call),
+                source,
+            });
+        }
 
         let stdout_limit = call
             .stdout_limit
@@ -626,24 +700,26 @@ impl GitRunner {
         let driven = tokio::select! {
             biased;
             () = &mut cancelled => {
-                group.kill_tree(child, slot, reap_pending).await;
+                group.kill_tree(child, slot, &mut cleanup.reap_pending).await;
                 return Err(cancellation_error());
             }
-            driven = tokio::time::timeout(
-            timeout,
-            drive(
-                &mut child,
-                &group,
-                stdout_limit,
-                call.stdout_overflow,
-                call.stdin.as_deref(),
-            ),
-        ) => driven,
+            driven = await_until_deadline(
+                call_deadline,
+                drive(
+                    &mut child,
+                    &group,
+                    stdout_limit,
+                    call.stdout_overflow,
+                    call.stdin.as_deref(),
+                ),
+            ) => driven,
         };
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
-                group.kill_tree(child, slot, reap_pending).await;
+                group
+                    .kill_tree(child, slot, &mut cleanup.reap_pending)
+                    .await;
                 c.timed_out.fetch_add(1, Ordering::Relaxed);
                 let argv = Self::argv(call);
                 tracing::warn!(?timeout, "git call timed out; killed");
@@ -654,7 +730,9 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
-                group.kill_tree(child, slot, reap_pending).await;
+                group
+                    .kill_tree(child, slot, &mut cleanup.reap_pending)
+                    .await;
                 return Err(GitError::Pipe {
                     argv: Self::argv(call),
                     source,
@@ -662,7 +740,9 @@ impl GitRunner {
             }
         };
         let Some(status) = driven.status else {
-            group.kill_tree(child, slot, reap_pending).await;
+            group
+                .kill_tree(child, slot, &mut cleanup.reap_pending)
+                .await;
             return Ok(GitOutput {
                 code: 0,
                 stdout: driven.stdout,
@@ -692,6 +772,201 @@ impl GitRunner {
             stderr: stderr_excerpt(&driven.stderr),
         })
     }
+
+    /// Spawns a suspended Windows git child and attaches it to a Job Object
+    /// without resuming it. Background cleanup retains the reap permit until
+    /// child exit while leaving caller rollback unblocked because git never
+    /// starts before caller-side resume.
+    #[cfg(windows)]
+    async fn spawn_windows_child(
+        &self,
+        call: &GitCall,
+        mutating: bool,
+        slot: tokio::sync::SemaphorePermit<'static>,
+        call_deadline: Option<tokio::time::Instant>,
+        timeout: Duration,
+        mut cancelled: std::pin::Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<WinSpawnedParts, GitError> {
+        let c = &self.inner.counters;
+        let cancellation_error =
+            || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
+        let mut setup_reap_pending = false;
+        let setup_state = Arc::new(SetupState::new(slot));
+        let mut cancel_guard = SetupCancelGuard::new(Arc::clone(&setup_state));
+        let mut spawn_handle = GroupGuard::spawn_and_attach_suspended(
+            self.command(call, mutating),
+            Arc::clone(&setup_state),
+            Some(Arc::clone(&self.inner)),
+        );
+        let setup_timeout = sleep_until_deadline(call_deadline);
+        tokio::pin!(setup_timeout);
+        let setup_select = tokio::select! {
+            biased;
+            () = &mut cancelled => SetupSelect::Stop(SetupStop::Cancelled),
+            () = &mut setup_timeout => SetupSelect::Stop(SetupStop::TimedOut),
+            outcome = &mut spawn_handle => SetupSelect::Finished(Box::new(outcome)),
+        };
+        match setup_select {
+            SetupSelect::Stop(stop) => {
+                if cancel_guard.cancel_before_spawn() {
+                    tracing::debug!("windows git setup cancelled before spawn");
+                } else {
+                    let reap_deadline = tokio::time::Instant::now() + REAP_LIMIT;
+                    match tokio::time::timeout_at(reap_deadline, &mut spawn_handle).await {
+                        Ok(Ok(Ok(spawned))) => {
+                            if let Some(parts) = spawned.into_parts() {
+                                parts
+                                    .group
+                                    .kill_tree_until(
+                                        parts.child,
+                                        parts.slot,
+                                        reap_deadline,
+                                        &mut setup_reap_pending,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(Ok(Err(
+                            WinSpawnError::PostSpawn { child, .. }
+                            | WinSpawnError::CancelledPostSpawn { child },
+                        ))) => {
+                            if let Some(parts) = child.into_parts() {
+                                reap_killed_child(
+                                    *parts.child,
+                                    parts.slot,
+                                    reap_deadline,
+                                    &mut setup_reap_pending,
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(
+                            Ok(Err(WinSpawnError::Spawn(_) | WinSpawnError::CancelledBeforeSpawn))
+                            | Err(_),
+                        ) => {}
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                "windows git spawn stopped while active, cleaning up in background"
+                            );
+                            tokio::spawn(async move {
+                                match spawn_handle.await {
+                                    Ok(Ok(spawned)) => {
+                                        if let Some(mut parts) = spawned.into_parts() {
+                                            parts.group.terminate_group();
+                                            drop(parts.group);
+                                            let _ = parts.child.start_kill();
+                                            let _ = parts.child.wait().await;
+                                            drop(parts.slot);
+                                        }
+                                    }
+                                    Ok(Err(
+                                        WinSpawnError::PostSpawn { child, .. }
+                                        | WinSpawnError::CancelledPostSpawn { child },
+                                    )) => {
+                                        if let Some(mut parts) = child.into_parts() {
+                                            let _ = parts.child.start_kill();
+                                            let _ = parts.child.wait().await;
+                                            drop(parts.slot);
+                                        }
+                                    }
+                                    Ok(Err(
+                                        WinSpawnError::Spawn(_)
+                                        | WinSpawnError::CancelledBeforeSpawn,
+                                    ))
+                                    | Err(_) => {}
+                                }
+                            });
+                        }
+                    }
+                }
+                match stop {
+                    SetupStop::Cancelled => Err(cancellation_error()),
+                    SetupStop::TimedOut => {
+                        c.timed_out.fetch_add(1, Ordering::Relaxed);
+                        let argv = Self::argv(call);
+                        tracing::warn!(?timeout, "git call timed out; killed");
+                        tracing::debug!(%argv, "git timeout details");
+                        Err(GitError::Timeout { argv, timeout })
+                    }
+                }
+            }
+            SetupSelect::Finished(outcome) => {
+                cancel_guard.disarm();
+                let result = match *outcome {
+                    Ok(result) => result,
+                    Err(join_err) => Err(WinSpawnError::Spawn(std::io::Error::other(format!(
+                        "windows git spawn task failed: {join_err}"
+                    )))),
+                };
+                match result {
+                    Ok(spawned) => spawned.into_parts().ok_or_else(|| GitError::Spawn {
+                        argv: Self::argv(call),
+                        source: std::io::Error::other("windows git child missing after handoff"),
+                    }),
+                    Err(WinSpawnError::Spawn(source)) => Err(GitError::Spawn {
+                        argv: Self::argv(call),
+                        source,
+                    }),
+                    Err(WinSpawnError::CancelledBeforeSpawn) => Err(cancellation_error()),
+                    Err(WinSpawnError::CancelledPostSpawn { child }) => {
+                        if let Some(parts) = child.into_parts() {
+                            let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+                            reap_killed_child(
+                                *parts.child,
+                                parts.slot,
+                                deadline,
+                                &mut setup_reap_pending,
+                            )
+                            .await;
+                        }
+                        Err(cancellation_error())
+                    }
+                    Err(WinSpawnError::PostSpawn { child, source }) => {
+                        if let Some(parts) = child.into_parts() {
+                            let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+                            reap_killed_child(
+                                *parts.child,
+                                parts.slot,
+                                deadline,
+                                &mut setup_reap_pending,
+                            )
+                            .await;
+                        }
+                        Err(GitError::Spawn {
+                            argv: Self::argv(call),
+                            source,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn await_until_deadline<F: Future>(
+    deadline: Option<tokio::time::Instant>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await,
+        None => Ok(future.await),
+    }
+}
+
+#[cfg(windows)]
+async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn is_cancelled_now(mut cancelled: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
+    tokio::task::unconstrained(std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(cancelled.as_mut().poll(cx).is_ready())
+    }))
+    .await
 }
 
 fn repo_lock_key(repo: &Path) -> PathBuf {
@@ -708,18 +983,253 @@ fn repo_lock_key(repo: &Path) -> PathBuf {
 /// reaped (so its pid cannot be reused), and `disarm` clears `pgid` on normal
 /// exit. On Windows the child spawns suspended (`CREATE_SUSPENDED |
 /// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) and is assigned to a
-/// per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before
-/// its primary thread resumes; dropping while armed calls
-/// `TerminateJobObject` explicitly, and `disarm` skips that explicit call,
-/// while closing the owned Job Object handle on drop at normal exit still
-/// terminates any surviving helper processes left in the job.
+/// per-invocation Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on a
+/// blocking worker, and the caller resumes its primary thread only after
+/// receiving the attached child and Job Object without cancellation. Closing
+/// the Job Object handle on drop intentionally ends any surviving descendant
+/// helper process on normal exit as well as on timeout, cancellation, pipe
+/// error, or dropped future, preventing background helpers from holding
+/// checkout directory or repository file locks open on Windows.
 struct GroupGuard {
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
     #[cfg(windows)]
     job: crate::win_job::WinJob,
-    #[cfg(windows)]
+}
+
+#[cfg(windows)]
+enum SetupPhase {
+    Queued(Option<tokio::sync::SemaphorePermit<'static>>),
+    CancelledBeforeSpawn,
+    Spawned,
+    CancelledAfterSpawn,
+}
+
+#[cfg(windows)]
+struct SetupState(Mutex<SetupPhase>);
+
+#[cfg(windows)]
+impl SetupState {
+    fn new(slot: tokio::sync::SemaphorePermit<'static>) -> Self {
+        Self(Mutex::new(SetupPhase::Queued(Some(slot))))
+    }
+
+    /// Transitions from queued to spawned and hands ownership of the reap
+    /// permit to the worker immediately before process creation.
+    fn take_slot_for_spawn(&self) -> Option<tokio::sync::SemaphorePermit<'static>> {
+        let mut phase = self.0.lock();
+        match &mut *phase {
+            SetupPhase::Queued(slot) => {
+                let taken = slot.take();
+                *phase = SetupPhase::Spawned;
+                taken
+            }
+            SetupPhase::CancelledBeforeSpawn
+            | SetupPhase::Spawned
+            | SetupPhase::CancelledAfterSpawn => None,
+        }
+    }
+
+    /// Marks setup cancelled and returns true when cancellation occurs before
+    /// process creation, releasing the queued reap permit immediately.
+    fn request_cancel(&self) -> bool {
+        let (before_spawn, released_slot) = {
+            let mut phase = self.0.lock();
+            match &mut *phase {
+                SetupPhase::Queued(slot) => {
+                    let taken = slot.take();
+                    *phase = SetupPhase::CancelledBeforeSpawn;
+                    (true, taken)
+                }
+                SetupPhase::CancelledBeforeSpawn => (true, None),
+                SetupPhase::Spawned => {
+                    *phase = SetupPhase::CancelledAfterSpawn;
+                    (false, None)
+                }
+                SetupPhase::CancelledAfterSpawn => (false, None),
+            }
+        };
+        drop(released_slot);
+        before_spawn
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(
+            *self.0.lock(),
+            SetupPhase::CancelledBeforeSpawn | SetupPhase::CancelledAfterSpawn
+        )
+    }
+}
+
+#[cfg(windows)]
+struct SetupCancelGuard {
+    state: Arc<SetupState>,
     armed: bool,
+}
+
+#[cfg(windows)]
+impl SetupCancelGuard {
+    const fn new(state: Arc<SetupState>) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn cancel_before_spawn(&mut self) -> bool {
+        self.armed = false;
+        self.state.request_cancel()
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SetupCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.state.request_cancel();
+        }
+    }
+}
+
+#[cfg(windows)]
+enum SetupStop {
+    Cancelled,
+    TimedOut,
+}
+
+#[cfg(windows)]
+enum SetupSelect {
+    Stop(SetupStop),
+    Finished(Box<Result<Result<WinSpawned, WinSpawnError>, tokio::task::JoinError>>),
+}
+
+#[cfg(windows)]
+struct PendingReapParts {
+    child: Box<Child>,
+    slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+#[cfg(windows)]
+struct PendingReapChild {
+    inner: Option<(PendingReapParts, tokio::runtime::Handle)>,
+}
+
+#[cfg(windows)]
+impl PendingReapChild {
+    fn new(
+        child: Child,
+        slot: tokio::sync::SemaphorePermit<'static>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            inner: Some((
+                PendingReapParts {
+                    child: Box::new(child),
+                    slot,
+                },
+                rt,
+            )),
+        }
+    }
+
+    fn child_id(&self) -> Option<u32> {
+        self.inner.as_ref().and_then(|(parts, _)| parts.child.id())
+    }
+
+    fn raw_handle(&self) -> Option<*mut std::ffi::c_void> {
+        self.inner
+            .as_ref()
+            .and_then(|(parts, _)| parts.child.raw_handle())
+    }
+
+    fn start_kill(&mut self) {
+        if let Some((parts, _)) = self.inner.as_mut() {
+            let _ = parts.child.start_kill();
+        }
+    }
+
+    fn into_parts(mut self) -> Option<PendingReapParts> {
+        self.inner.take().map(|(parts, _)| parts)
+    }
+
+    fn into_spawned(mut self, group: GroupGuard) -> Option<WinSpawned> {
+        self.inner.take().map(|(parts, rt)| WinSpawned {
+            inner: Some((
+                WinSpawnedParts {
+                    group,
+                    child: *parts.child,
+                    slot: parts.slot,
+                },
+                rt,
+            )),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PendingReapChild {
+    fn drop(&mut self) {
+        if let Some((mut parts, rt)) = self.inner.take() {
+            let _ = parts.child.start_kill();
+            let mut child = parts.child;
+            let slot = parts.slot;
+            rt.spawn(async move {
+                let _ = child.wait().await;
+                drop(slot);
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinSpawnedParts {
+    // Field order closes the Job Object before dropping `Child` and `slot`.
+    group: GroupGuard,
+    child: Child,
+    slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+#[cfg(windows)]
+struct WinSpawned {
+    inner: Option<(WinSpawnedParts, tokio::runtime::Handle)>,
+}
+
+#[cfg(windows)]
+impl WinSpawned {
+    fn into_parts(mut self) -> Option<WinSpawnedParts> {
+        self.inner.take().map(|(parts, _)| parts)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinSpawned {
+    fn drop(&mut self) {
+        if let Some((mut parts, rt)) = self.inner.take() {
+            parts.group.terminate_group();
+            drop(parts.group);
+            let _ = parts.child.start_kill();
+            let mut child = parts.child;
+            let slot = parts.slot;
+            rt.spawn(async move {
+                let _ = child.wait().await;
+                drop(slot);
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+enum WinSpawnError {
+    Spawn(std::io::Error),
+    CancelledBeforeSpawn,
+    CancelledPostSpawn {
+        child: PendingReapChild,
+    },
+    PostSpawn {
+        child: PendingReapChild,
+        source: std::io::Error,
+    },
 }
 
 impl GroupGuard {
@@ -742,43 +1252,123 @@ impl GroupGuard {
     }
 
     #[cfg(windows)]
-    async fn attach_and_resume(child: &mut Child) -> std::io::Result<Self> {
-        Self::attach_and_resume_with(
-            child,
-            crate::win_job::WinJob::attach,
-            crate::win_job::resume_suspended_process,
+    fn spawn_and_attach_suspended(
+        cmd: Command,
+        setup_state: Arc<SetupState>,
+        inner: Option<Arc<Inner>>,
+    ) -> tokio::task::JoinHandle<Result<WinSpawned, WinSpawnError>> {
+        #[cfg(test)]
+        let before_spawn = windows_tests::BEFORE_SPAWN_HOOK.try_with(Arc::clone).ok();
+        #[cfg(test)]
+        let after_attach = windows_tests::AFTER_ATTACH_HOOK.try_with(Arc::clone).ok();
+        let rt = tokio::runtime::Handle::current();
+        Self::spawn_and_attach_with(
+            cmd,
+            setup_state,
+            inner,
+            rt,
+            #[cfg(test)]
+            before_spawn,
+            move |handle, pid| {
+                let job = crate::win_job::WinJob::attach(handle)?;
+                #[cfg(test)]
+                if let Some(hook) = after_attach {
+                    hook(pid);
+                }
+                #[cfg(not(test))]
+                let _ = pid;
+                Ok(job)
+            },
         )
-        .await
     }
 
     #[cfg(windows)]
-    async fn attach_and_resume_with(
-        child: &mut Child,
-        attach: impl FnOnce(*mut std::ffi::c_void) -> std::io::Result<crate::win_job::WinJob>,
-        resume: impl FnOnce(u32) -> std::io::Result<()>,
-    ) -> std::io::Result<Self> {
-        let setup = (|| -> std::io::Result<crate::win_job::WinJob> {
-            let handle = child
-                .raw_handle()
-                .ok_or_else(|| std::io::Error::other("git child missing process handle"))?;
-            let pid = child
-                .id()
-                .ok_or_else(|| std::io::Error::other("git child missing pid"))?;
-            let job = attach(handle)?;
-            if let Err(err) = resume(pid) {
-                job.terminate();
-                return Err(err);
+    fn spawn_and_attach_with(
+        mut cmd: Command,
+        setup_state: Arc<SetupState>,
+        inner: Option<Arc<Inner>>,
+        rt: tokio::runtime::Handle,
+        #[cfg(test)] before_spawn: Option<windows_tests::BeforeSpawnHook>,
+        attach: impl FnOnce(
+            *mut std::ffi::c_void,
+            Option<u32>,
+        ) -> std::io::Result<crate::win_job::WinJob>
+        + Send
+        + 'static,
+    ) -> tokio::task::JoinHandle<Result<WinSpawned, WinSpawnError>> {
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = before_spawn {
+                hook(cmd.as_std());
             }
-            Ok(job)
-        })();
-        match setup {
-            Ok(job) => Ok(Self { job, armed: true }),
-            Err(err) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                Err(err)
+            let Some(slot) = setup_state.take_slot_for_spawn() else {
+                return Err(WinSpawnError::CancelledBeforeSpawn);
+            };
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(source) => {
+                    drop(slot);
+                    return Err(WinSpawnError::Spawn(source));
+                }
+            };
+            if let Some(inner) = inner {
+                inner.counters.spawned.fetch_add(1, Ordering::Relaxed);
             }
+            let mut pending = PendingReapChild::new(child, slot, rt);
+            let pid = pending.child_id();
+            let setup = (|| -> std::io::Result<crate::win_job::WinJob> {
+                let handle = pending
+                    .raw_handle()
+                    .ok_or_else(|| std::io::Error::other("git child missing process handle"))?;
+                attach(handle, pid)
+            })();
+            match setup {
+                Ok(job) => {
+                    if setup_state.is_cancelled() {
+                        job.terminate();
+                        drop(job);
+                        pending.start_kill();
+                        return Err(WinSpawnError::CancelledPostSpawn { child: pending });
+                    }
+                    pending.into_spawned(Self { job }).ok_or_else(|| {
+                        WinSpawnError::Spawn(std::io::Error::other(
+                            "git child missing after setup handoff",
+                        ))
+                    })
+                }
+                Err(source) => {
+                    pending.start_kill();
+                    Err(WinSpawnError::PostSpawn {
+                        child: pending,
+                        source,
+                    })
+                }
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn resume_child(&self, child: &Child, resumed_any_thread: &mut bool) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Ok(hook) = windows_tests::RESUME_HOOK.try_with(Arc::clone) {
+            return self.resume_child_with(child, move |handle| hook(handle, resumed_any_thread));
         }
+        self.resume_child_with(child, |handle| {
+            crate::win_job::resume_suspended_process_tracking(handle, resumed_any_thread)
+        })
+    }
+
+    #[cfg(windows)]
+    fn resume_child_with(
+        &self,
+        child: &Child,
+        resume: impl FnOnce(*mut std::ffi::c_void) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let _ = &self.job;
+        let handle = child
+            .raw_handle()
+            .ok_or_else(|| std::io::Error::other("git child missing process handle"))?;
+        resume(handle)
     }
 
     #[cfg(unix)]
@@ -819,40 +1409,41 @@ impl GroupGuard {
     }
 
     /// Terminates the process group or Job Object, then kills the child and
-    /// waits up to 500 ms to reap it. A background task finishes a stalled
+    /// waits up to 500 ms to reap it. A background task finishes a delayed
     /// reap with only the reap slot, not the call permit or repository lock.
     async fn kill_tree(
-        mut self,
-        mut child: Child,
+        self,
+        child: Child,
         slot: tokio::sync::SemaphorePermit<'static>,
         reap_pending: &mut bool,
     ) {
         let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+        self.kill_tree_until(child, slot, deadline, reap_pending)
+            .await;
+    }
+
+    async fn kill_tree_until(
+        mut self,
+        mut child: Child,
+        slot: tokio::sync::SemaphorePermit<'static>,
+        deadline: tokio::time::Instant,
+        reap_pending: &mut bool,
+    ) {
         self.terminate_group();
         self.disarm();
         let _ = child.start_kill();
-        let reap = async {
-            #[cfg(all(test, unix))]
-            if tests::STALL_REAP.try_with(|()| ()).is_ok() {
-                std::future::pending::<()>().await;
-            }
-            child.wait().await
-        };
-        if !matches!(tokio::time::timeout_at(deadline, reap).await, Ok(Ok(_))) {
-            *reap_pending = true;
-            tracing::warn!(pid = ?child.id(), "git child not reaped, waiting in background");
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-                drop(slot);
-            });
-        }
+        reap_killed_child(child, slot, deadline, reap_pending).await;
     }
 
+    /// On Unix, clears `pgid` on normal exit so `Drop` does not signal the
+    /// process group. On Windows, the per-invocation `KILL_ON_JOB_CLOSE` Job
+    /// Object closes with `GroupGuard` on normal exit too so leftover helper
+    /// processes cannot keep checkout handles open.
     #[cfg_attr(
-        not(any(unix, windows)),
+        not(unix),
         expect(
             clippy::unused_self,
-            reason = "matches the Unix/Windows signature; process-group guards are platform-specific"
+            reason = "Unix clears pgid on normal exit; Windows ends leftover helpers via KILL_ON_JOB_CLOSE"
         )
     )]
     fn disarm(&mut self) {
@@ -860,21 +1451,36 @@ impl GroupGuard {
         {
             self.pgid = None;
         }
-        #[cfg(windows)]
-        {
-            self.armed = false;
-        }
     }
 }
 
+async fn reap_killed_child(
+    mut child: Child,
+    slot: tokio::sync::SemaphorePermit<'static>,
+    deadline: tokio::time::Instant,
+    reap_pending: &mut bool,
+) {
+    let reap = async {
+        #[cfg(all(test, unix))]
+        if tests::STALL_REAP.try_with(|()| ()).is_ok() {
+            std::future::pending::<()>().await;
+        }
+        child.wait().await
+    };
+    if !matches!(tokio::time::timeout_at(deadline, reap).await, Ok(Ok(_))) {
+        *reap_pending = true;
+        tracing::warn!(pid = ?child.id(), "git child not reaped, waiting in background");
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            drop(slot);
+        });
+    }
+}
+
+#[cfg(unix)]
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
         self.terminate_group();
-        #[cfg(windows)]
-        if self.armed {
-            self.job.terminate();
-        }
     }
 }
 
@@ -1093,7 +1699,10 @@ pub(crate) mod tests {
         };
         let result = timeout(
             Duration::from_secs(5),
-            STALL_REAP.scope((), guard.run_until(call, cancel, &mut false)),
+            STALL_REAP.scope(
+                (),
+                guard.run_until(call, cancel, &mut RunCleanup::default()),
+            ),
         )
         .await
         .expect("cleanup must not wait indefinitely");
@@ -1171,59 +1780,996 @@ pub(crate) mod tests {
     }
 }
 
-#[cfg(all(test, windows))]
-mod windows_tests {
+#[cfg(test)]
+mod common_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn max_duration_timeout_omits_deadline_without_panic() {
+        let runner = GitRunner::new(RunnerConfig {
+            max_concurrency: 1,
+            isolate_config: true,
+            ..RunnerConfig::default()
+        });
+        let out = runner
+            .run(GitCall::new(["--version"]).timeout(Duration::MAX))
+            .await
+            .expect("git --version with Duration::MAX timeout must succeed");
+        assert_eq!(out.code, 0);
+        assert!(out.stdout_lossy().contains("git version"));
+        assert_eq!(runner.stats().spawned_total, 1);
+        assert_eq!(runner.stats().in_flight, 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod windows_tests {
+    use super::*;
+    use crate::win_job::tests::{open_sync_handle, wait_handle_dead};
+    use std::io::ErrorKind;
+    use std::os::windows::process::CommandExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::timeout;
+
+    pub(crate) type BeforeSpawnHook = Arc<dyn Fn(&std::process::Command) + Send + Sync>;
+    pub(crate) type AfterAttachHook = Arc<dyn Fn(Option<u32>) + Send + Sync>;
+    pub(super) type BeforeResumeCheckHook = Arc<dyn Fn() + Send + Sync>;
+    pub(super) type ResumeHook =
+        Arc<dyn Fn(*mut std::ffi::c_void, &mut bool) -> std::io::Result<()> + Send + Sync>;
+
+    tokio::task_local! {
+        pub(crate) static BEFORE_SPAWN_HOOK: BeforeSpawnHook;
+        pub(crate) static AFTER_ATTACH_HOOK: AfterAttachHook;
+        pub(super) static BEFORE_RESUME_CHECK_HOOK: BeforeResumeCheckHook;
+        pub(super) static RESUME_HOOK: ResumeHook;
+        pub(crate) static REAP_BUDGET: &'static tokio::sync::Semaphore;
+    }
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const HELPER_MODE_ENV: &str = "FLEET_GIT_RUNNER_HELPER_MODE";
+    const HELPER_PID_FILE_ENV: &str = "FLEET_GIT_RUNNER_PID_FILE";
+    const HELPER_RELEASE_FILE_ENV: &str = "FLEET_GIT_RUNNER_RELEASE_FILE";
+
+    fn win_runner(max_concurrency: usize) -> GitRunner {
+        GitRunner::new(RunnerConfig {
+            max_concurrency,
+            isolate_config: true,
+            ..RunnerConfig::default()
+        })
+    }
+
+    fn config_marker_call(marker: &Path, cwd: &Path) -> GitCall {
+        GitCall::new(["config", "--file"])
+            .arg(marker)
+            .arg("fleet.started")
+            .arg("true")
+            .cwd(cwd)
+    }
+
+    fn pause_attach_hook() -> (
+        AfterAttachHook,
+        tokio::sync::oneshot::Receiver<u32>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let pid_tx = Arc::new(Mutex::new(Some(pid_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let hook: AfterAttachHook = Arc::new(move |pid| {
+            if let (Some(tx), Some(pid)) = (pid_tx.lock().take(), pid) {
+                let _ = tx.send(pid);
+            }
+            if let Some(rx) = release_rx.lock().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        (hook, pid_rx, release_tx)
+    }
+
+    fn suspended_self_command() -> std::io::Result<Command> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(["--list"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        Ok(cmd)
+    }
+
+    fn write_pid_file_atomic(path: &Path, pid: u32) -> std::io::Result<()> {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, format!("{pid}\n"))?;
+        std::fs::rename(&tmp, path)
+    }
+
+    async fn wait_for_pid_file(path: &Path, limit: Duration) -> Option<u32> {
+        timeout(limit, async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    return pid;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .ok()
+    }
+
+    fn wait_for_pid_file_blocking(path: &Path, limit: Duration) -> Option<u32> {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return Some(pid);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    fn git_alias_call(
+        mode: &str,
+        pid_file: &Path,
+        release_file: Option<&Path>,
+    ) -> std::io::Result<GitCall> {
+        let exe = std::env::current_exe()?;
+        let exe_slash = exe.to_string_lossy().replace('\\', "/");
+        let alias = format!(
+            "alias.run=!\"{exe_slash}\" --exact runner::windows_tests::windows_runner_teardown_and_helper_lifecycle --nocapture >/dev/null 2>&1"
+        );
+        let mut call = GitCall::new(["-c", &alias, "run"])
+            .env(HELPER_MODE_ENV, mode)
+            .env(HELPER_PID_FILE_ENV, pid_file);
+        if let Some(release) = release_file {
+            call = call.env(HELPER_RELEASE_FILE_ENV, release);
+        }
+        Ok(call)
+    }
 
     #[tokio::test]
     async fn attach_or_resume_failure_terminates_and_reaps_suspended_child() {
-        let spawn_suspended = || {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--list"])
+        static ONE_RESUME_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let worker_tid = std::thread::current().id();
+
+        // 1. Job assignment failure terminates and reaps the suspended child
+        //    on a blocking thread without handing off to resume.
+        let setup_state = Arc::new(SetupState::new(REAP_SLOTS.try_acquire().unwrap()));
+        let err = timeout(
+            Duration::from_secs(5),
+            GroupGuard::spawn_and_attach_with(
+                suspended_self_command().unwrap(),
+                setup_state,
+                None,
+                tokio::runtime::Handle::current(),
+                None,
+                move |_, _| {
+                    assert_ne!(
+                        std::thread::current().id(),
+                        worker_tid,
+                        "Windows spawn and attach must execute on a blocking thread"
+                    );
+                    Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "attach failed",
+                    ))
+                },
+            ),
+        )
+        .await
+        .expect("attach failure path timed out")
+        .expect("attach blocking task panicked")
+        .err()
+        .expect("attach failure must return Err");
+        let WinSpawnError::PostSpawn { child, source } = err else {
+            panic!("expected PostSpawn error on attach failure");
+        };
+        assert_eq!(source.kind(), ErrorKind::PermissionDenied);
+        let PendingReapParts { mut child, slot } = child.into_parts().expect("pending child parts");
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("killed child reap timed out")
+            .unwrap();
+        assert!(!status.success());
+        drop(slot);
+
+        // 2. Caller-side resume failure through GitRunner terminates and reaps
+        //    the suspended child before returning the error.
+        let tmp = tempfile::tempdir().unwrap();
+        let resume_marker = tmp.path().join("resumed.cfg");
+        let runner = win_runner(1);
+        let captured_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
+            Arc::new(Mutex::new(None));
+        let attach_captured = Arc::clone(&captured_handle);
+        let attach_hook: AfterAttachHook = Arc::new(move |pid| {
+            let pid = pid.expect("spawned git child must have pid");
+            let handle =
+                open_sync_handle(pid).expect("suspended git child must exist after attach");
+            assert!(
+                !wait_handle_dead(&handle, 0),
+                "child must remain suspended before caller resume"
+            );
+            *attach_captured.lock() = Some(handle);
+        });
+        let resume_captured = Arc::clone(&captured_handle);
+        let resume_hook: ResumeHook = Arc::new(move |_, _| {
+            assert_eq!(
+                std::thread::current().id(),
+                worker_tid,
+                "caller-side resume happens after handoff"
+            );
+            let guard = resume_captured.lock();
+            let handle = guard
+                .as_ref()
+                .expect("attach hook must capture child handle before resume");
+            assert!(
+                !wait_handle_dead(handle, 0),
+                "child must still be suspended when resume fails"
+            );
+            Err(std::io::Error::other("resume failed"))
+        });
+        let call = config_marker_call(&resume_marker, tmp.path());
+        let err = timeout(
+            Duration::from_secs(10),
+            REAP_BUDGET.scope(
+                &ONE_RESUME_SLOT,
+                AFTER_ATTACH_HOOK.scope(
+                    attach_hook,
+                    RESUME_HOOK.scope(resume_hook, runner.run(call)),
+                ),
+            ),
+        )
+        .await
+        .expect("resume failure path timed out")
+        .expect_err("resume failure must return Err");
+        assert!(
+            matches!(err, GitError::Spawn { ref source, .. } if source.kind() == ErrorKind::Other),
+            "expected Spawn error on resume failure, got {err}"
+        );
+        let child_handle = captured_handle
+            .lock()
+            .take()
+            .expect("attach hook must record child handle");
+        assert!(
+            wait_handle_dead(&child_handle, 0),
+            "suspended child handle must already be signaled when GitRunner returns resume error"
+        );
+        assert!(
+            !resume_marker.exists(),
+            "failed resume must never allow git to create files"
+        );
+        assert_eq!(runner.stats().in_flight, 0);
+        assert_eq!(runner.stats().failed_total, 1);
+        assert_eq!(ONE_RESUME_SLOT.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_handoff_never_resumes_windows_git_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = win_runner(2);
+
+        // 1. Dropping a runner future during blocking spawn/attach cancels the
+        //    suspended child without resuming Git to create files.
+        let drop_dir = tmp.path().join("drop-mirror");
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        let drop_marker = drop_dir.join("resumed.cfg");
+        let (hook, mut pid_rx, release_tx) = pause_attach_hook();
+        let child_handle = {
+            let call = config_marker_call(&drop_marker, &drop_dir);
+            let run_fut = AFTER_ATTACH_HOOK.scope(hook, runner.run(call));
+            tokio::pin!(run_fut);
+            let pid = timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    res = &mut run_fut => panic!("drop-before-handoff call finished early: {res:?}"),
+                    pid = &mut pid_rx => pid.expect("attach hook must report child pid"),
+                }
+            })
+            .await
+            .expect("timed out waiting for suspended git child attach");
+            let handle = open_sync_handle(pid).expect("suspended git child must exist before drop");
+            assert!(
+                !wait_handle_dead(&handle, 0),
+                "suspended git child exited before future drop"
+            );
+            handle
+        };
+        assert!(
+            !wait_handle_dead(&child_handle, 250),
+            "git child ran or exited while setup was paused before handoff"
+        );
+        assert!(
+            !drop_marker.exists(),
+            "git child wrote marker file before handoff"
+        );
+        let _ = release_tx.send(());
+        assert!(
+            wait_handle_dead(&child_handle, 5_000),
+            "suspended git child survived dropped setup future"
+        );
+        assert!(
+            !drop_marker.exists(),
+            "dropped setup future resumed git and wrote marker file"
+        );
+        std::fs::remove_dir_all(&drop_dir).expect("mirror directory cleanup must succeed");
+        assert_eq!(runner.stats().in_flight, 0);
+
+        // 1b. Blocking setup returns the child still suspended so only the
+        //     caller can resume it after handoff.
+        let unresumed = timeout(
+            Duration::from_secs(5),
+            GroupGuard::spawn_and_attach_suspended(
+                suspended_self_command().unwrap(),
+                Arc::new(SetupState::new(REAP_SLOTS.try_acquire().unwrap())),
+                None,
+            ),
+        )
+        .await
+        .expect("spawn_and_attach_suspended timed out")
+        .expect("spawn_and_attach_suspended panicked")
+        .ok()
+        .expect("spawn_and_attach_suspended must succeed");
+        let WinSpawnedParts {
+            group: unresumed_group,
+            child: mut unresumed_child,
+            slot: unresumed_slot,
+        } = unresumed
+            .into_parts()
+            .expect("spawn_and_attach_suspended parts");
+        let mut resumed_any = false;
+        unresumed_group
+            .resume_child(&unresumed_child, &mut resumed_any)
+            .expect("spawn_and_attach_suspended must return child still suspended");
+        assert!(resumed_any);
+        let unresumed_status = timeout(Duration::from_secs(5), unresumed_child.wait())
+            .await
+            .expect("resumed self child timed out")
+            .unwrap();
+        assert!(unresumed_status.success());
+        drop(unresumed_group);
+        drop(unresumed_slot);
+
+        // 2. Cancelling RepoGuard::run_until before handoff terminates and reaps
+        //    the suspended child before returning so mirror cleanup is safe.
+        let cancel_dir = tmp.path().join("cancel-mirror");
+        std::fs::create_dir_all(&cancel_dir).unwrap();
+        let cancel_marker = cancel_dir.join("resumed.cfg");
+        let (hook2, pid_rx2, release_tx2) = pause_attach_hook();
+        let guard = runner.lock_repo(&cancel_dir).await;
+        let mut cleanup = RunCleanup::default();
+        let mut cancel_child_handle = None;
+        let call2 = config_marker_call(&cancel_marker, &cancel_dir);
+        let cancel_err = timeout(
+            Duration::from_secs(10),
+            AFTER_ATTACH_HOOK.scope(
+                hook2,
+                guard.run_until(
+                    call2,
+                    async {
+                        let pid = pid_rx2.await.expect("attach hook must report child pid");
+                        let handle = open_sync_handle(pid)
+                            .expect("suspended git child must exist before cancel");
+                        assert!(
+                            !wait_handle_dead(&handle, 0),
+                            "suspended git child exited before cancel"
+                        );
+                        cancel_child_handle = Some(handle);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(15));
+                            let _ = release_tx2.send(());
+                        });
+                    },
+                    &mut cleanup,
+                ),
+            ),
+        )
+        .await
+        .expect("cancelled setup call timed out")
+        .expect_err("cancelled setup call must return Interrupted");
+        assert!(
+            matches!(cancel_err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
+            "expected Interrupted, got {cancel_err}"
+        );
+        assert!(
+            !cleanup.reap_pending,
+            "cancelled suspended git child must reap before return"
+        );
+        assert!(!cleanup.may_have_started);
+        drop(guard);
+        assert!(
+            wait_handle_dead(
+                cancel_child_handle
+                    .as_ref()
+                    .expect("captured cancelled child handle"),
+                0
+            ),
+            "suspended git child must already be terminated when run_until returns"
+        );
+        assert!(
+            !cancel_marker.exists(),
+            "cancelled setup resumed git and wrote marker file"
+        );
+        std::fs::remove_dir_all(&cancel_dir).expect("mirror directory cleanup must succeed");
+        assert_eq!(runner.stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn windows_runner_teardown_and_helper_lifecycle() {
+        if let Ok(mode) = std::env::var(HELPER_MODE_ENV) {
+            if mode == "grandchild" {
+                loop {
+                    std::thread::park();
+                }
+            }
+            let pid_file = PathBuf::from(std::env::var_os(HELPER_PID_FILE_ENV).unwrap());
+            let exe = std::env::current_exe().unwrap();
+            let mut grandchild = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "runner::windows_tests::windows_runner_teardown_and_helper_lifecycle",
+                    "--nocapture",
+                ])
+                .env(HELPER_MODE_ENV, "grandchild")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-            cmd.spawn().unwrap()
-        };
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            write_pid_file_atomic(&pid_file, grandchild.id()).unwrap();
+            if mode == "exit_after_release" {
+                let release = PathBuf::from(std::env::var_os(HELPER_RELEASE_FILE_ENV).unwrap());
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !release.exists() && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                // Intentionally leave the grandchild alive when the helper exits 0
+                // so the runner's KILL_ON_JOB_CLOSE handle terminates it.
+                let _ = grandchild.try_wait();
+                return;
+            }
+            let _ = grandchild.wait();
+            return;
+        }
 
-        // 1. Job assignment failure terminates and reaps the suspended child
-        //    without calling resume.
-        let mut child = spawn_suspended();
-        let mut resume_called = false;
-        let err = GroupGuard::attach_and_resume_with(
-            &mut child,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "attach failed",
-                ))
-            },
-            |_| {
-                resume_called = true;
-                Ok(())
-            },
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = win_runner(2);
+
+        // 1. Timeout terminates the git invocation and its live descendant,
+        //    and clears in_flight within bounded time.
+        let timeout_pid = tmp.path().join("timeout.pid");
+        tokio::time::pause();
+        let timeout_task = tokio::spawn({
+            let runner = runner.clone();
+            let call = git_alias_call("wait", &timeout_pid, None)
+                .unwrap()
+                .timeout(Duration::from_secs(30));
+            async move { runner.run(call).await }
+        });
+        let pid_path = timeout_pid.clone();
+        let pid = tokio::task::spawn_blocking(move || {
+            wait_for_pid_file_blocking(&pid_path, Duration::from_secs(15))
+        })
+        .await
+        .expect("timeout readiness waiter panicked")
+        .expect("timed out waiting for timeout grandchild pid file");
+        let timeout_grandchild =
+            open_sync_handle(pid).expect("timeout grandchild must be alive before timeout");
+        assert!(
+            !wait_handle_dead(&timeout_grandchild, 0),
+            "timeout grandchild exited before timeout"
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let err = timeout(Duration::from_secs(10), timeout_task)
+            .await
+            .expect("GitRunner timeout call did not finish")
+            .expect("timeout task panicked")
+            .expect_err("blocking call must time out");
+        assert!(err.is_timeout(), "expected timeout error, got {err}");
+        let stats = runner.stats();
+        assert_eq!(
+            (stats.timed_out_total, stats.failed_total, stats.in_flight),
+            (1, 1, 0)
+        );
+        assert!(
+            wait_handle_dead(&timeout_grandchild, 5_000),
+            "timed-out grandchild pid {pid} survived job termination"
+        );
+
+        // 2. Cancellation via RepoGuard::run_until terminates child and grandchild.
+        let cancel_pid = tmp.path().join("cancel.pid");
+        let guard = runner.lock_repo(tmp.path()).await;
+        let mut cleanup = RunCleanup::default();
+        let mut grandchild_handle = None;
+        let cancel_err = timeout(
+            Duration::from_secs(15),
+            guard.run_until(
+                git_alias_call("wait", &cancel_pid, None).unwrap(),
+                async {
+                    let pid = wait_for_pid_file(&cancel_pid, Duration::from_secs(10))
+                        .await
+                        .expect("timed out waiting for cancel grandchild pid file");
+                    let handle = open_sync_handle(pid)
+                        .expect("cancel grandchild must be alive before cancellation");
+                    assert!(
+                        !wait_handle_dead(&handle, 0),
+                        "cancel grandchild exited before cancellation"
+                    );
+                    grandchild_handle = Some(handle);
+                },
+                &mut cleanup,
+            ),
         )
         .await
-        .err()
-        .expect("attach failure must return Err");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(!resume_called);
-        assert!(child.try_wait().unwrap().is_some());
+        .expect("cancelled GitRunner call hung")
+        .expect_err("cancelled call must return Interrupted");
+        assert!(
+            matches!(cancel_err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
+            "expected Interrupted, got {cancel_err}"
+        );
+        assert!(
+            !cleanup.reap_pending,
+            "cancelled Windows git child must reap promptly"
+        );
+        assert!(cleanup.may_have_started);
+        drop(guard);
+        assert_eq!(runner.stats().in_flight, 0);
+        assert!(
+            wait_handle_dead(
+                grandchild_handle
+                    .as_ref()
+                    .expect("captured grandchild handle"),
+                5_000
+            ),
+            "grandchild survived cancellation"
+        );
 
-        // 2. Resume failure terminates and reaps the suspended child after job attach.
-        let mut child2 = spawn_suspended();
-        let err2 =
-            GroupGuard::attach_and_resume_with(&mut child2, crate::win_job::WinJob::attach, |_| {
-                Err(std::io::Error::other("resume failed"))
+        // 3. Dropping an in-flight call future closes the Job Object and terminates descendants.
+        let drop_pid = tmp.path().join("drop.pid");
+        let dropped_grandchild = {
+            let run_fut = runner.run(git_alias_call("wait", &drop_pid, None).unwrap());
+            tokio::pin!(run_fut);
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut run_fut => panic!("drop test call finished early: {res:?}"),
+                        () = tokio::task::yield_now() => {
+                            if let Ok(text) = std::fs::read_to_string(&drop_pid)
+                                && let Ok(pid) = text.trim().parse::<u32>()
+                            {
+                                let handle = open_sync_handle(pid)
+                                    .expect("dropped-future grandchild must be alive before drop");
+                                assert!(!wait_handle_dead(&handle, 0));
+                                break handle;
+                            }
+                        }
+                    }
+                }
             })
             .await
-            .err()
-            .expect("resume failure must return Err");
-        assert_eq!(err2.kind(), std::io::ErrorKind::Other);
-        assert!(child2.try_wait().unwrap().is_some());
+            .expect("timed out starting dropped-future helper")
+        };
+        assert_eq!(runner.stats().in_flight, 0);
+        assert!(
+            wait_handle_dead(&dropped_grandchild, 5_000),
+            "grandchild survived dropped call future"
+        );
+
+        // 4. Normal exit closes the KILL_ON_JOB_CLOSE Job Object and ends surviving helpers.
+        let normal_pid = tmp.path().join("normal.pid");
+        let release_file = tmp.path().join("normal.release");
+        let normal_task = tokio::spawn({
+            let runner = runner.clone();
+            let call =
+                git_alias_call("exit_after_release", &normal_pid, Some(&release_file)).unwrap();
+            async move { runner.run(call).await }
+        });
+        let pid = wait_for_pid_file(&normal_pid, Duration::from_secs(10))
+            .await
+            .expect("timed out waiting for normal-exit grandchild pid file");
+        let normal_grandchild =
+            open_sync_handle(pid).expect("normal-exit grandchild must be alive before release");
+        assert!(!wait_handle_dead(&normal_grandchild, 0));
+        std::fs::write(&release_file, b"go").unwrap();
+        let output = timeout(Duration::from_secs(10), normal_task)
+            .await
+            .expect("normal-exit helper task hung")
+            .unwrap()
+            .expect("normal-exit git call must succeed");
+        assert_eq!(output.code, 0);
+        assert_eq!(runner.stats().in_flight, 0);
+        assert!(
+            wait_handle_dead(&normal_grandchild, 5_000),
+            "surviving helper grandchild must end when KILL_ON_JOB_CLOSE job closes at normal exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_setup_and_execution_share_one_call_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = win_runner(2);
+
+        // 1. Setup latency consumes part of the single call deadline; execution
+        //    gets only the remaining budget rather than a fresh timeout.
+        let shared_pid = tmp.path().join("shared-deadline.pid");
+        let (setup_hook, attached_rx, release_tx) = pause_attach_hook();
+
+        tokio::time::pause();
+        let call = git_alias_call("wait", &shared_pid, None)
+            .unwrap()
+            .timeout(Duration::from_secs(20));
+        let task = tokio::spawn({
+            let runner = runner.clone();
+            async move { AFTER_ATTACH_HOOK.scope(setup_hook, runner.run(call)).await }
+        });
+        let _child_pid = attached_rx
+            .await
+            .expect("setup hook must signal attached child");
+        // Consume 15 s of the 20 s call budget during setup.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        let _ = release_tx.send(());
+
+        let pid_path = shared_pid.clone();
+        let grandchild_pid = tokio::task::spawn_blocking(move || {
+            wait_for_pid_file_blocking(&pid_path, Duration::from_secs(15))
+        })
+        .await
+        .expect("grandchild pid waiter panicked")
+        .expect("timed out waiting for grandchild pid file");
+        let grandchild =
+            open_sync_handle(grandchild_pid).expect("grandchild must be alive before deadline");
+        assert!(!wait_handle_dead(&grandchild, 0));
+
+        // Advance only the remaining 5 s; a fresh 20 s execution timeout would
+        // still have 15 s left and exceed the 3 s wait below.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        let err = timeout(Duration::from_secs(3), task)
+            .await
+            .expect("shared-deadline call must expire at original deadline")
+            .expect("shared-deadline task panicked")
+            .expect_err("shared-deadline call must return Timeout");
+        assert!(err.is_timeout(), "expected Timeout, got {err}");
+        assert!(
+            wait_handle_dead(&grandchild, 5_000),
+            "grandchild survived shared-deadline timeout"
+        );
+        let stats = runner.stats();
+        assert_eq!(
+            (stats.timed_out_total, stats.failed_total, stats.in_flight),
+            (1, 1, 0)
+        );
+
+        // 2. Expiring the deadline during setup cancels and reaps the suspended
+        //    child without resuming git.
+        let setup_dir = tmp.path().join("setup-timeout");
+        std::fs::create_dir_all(&setup_dir).unwrap();
+        let marker = setup_dir.join("never-created.cfg");
+        let (hook2, pid_rx2, release_tx2) = pause_attach_hook();
+
+        tokio::time::pause();
+        let setup_call = config_marker_call(&marker, &setup_dir).timeout(Duration::from_secs(10));
+        let setup_task = tokio::spawn({
+            let runner = runner.clone();
+            async move { AFTER_ATTACH_HOOK.scope(hook2, runner.run(setup_call)).await }
+        });
+        let pid2 = pid_rx2
+            .await
+            .expect("setup timeout hook must report child pid");
+        let child_handle2 =
+            open_sync_handle(pid2).expect("suspended child must exist during setup");
+        assert!(!wait_handle_dead(&child_handle2, 0));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let _ = release_tx2.send(());
+        tokio::time::resume();
+        let err2 = timeout(Duration::from_secs(5), setup_task)
+            .await
+            .expect("setup timeout call did not finish")
+            .expect("setup timeout task panicked")
+            .expect_err("setup timeout call must return Timeout");
+        assert!(err2.is_timeout(), "expected Timeout, got {err2}");
+        assert!(
+            wait_handle_dead(&child_handle2, 0),
+            "suspended child must already be dead after setup timeout"
+        );
+        assert!(
+            !marker.exists(),
+            "timed-out setup must never resume git to create files"
+        );
+        let stats2 = runner.stats();
+        assert_eq!(
+            (
+                stats2.timed_out_total,
+                stats2.failed_total,
+                stats2.in_flight
+            ),
+            (2, 2, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_windows_setup_future_holds_reap_slot_until_reap() {
+        static ONE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("dropped-slot.cfg");
+        let runner = win_runner(2);
+        let (hook, mut pid_rx, release_tx) = pause_attach_hook();
+
+        let child_handle = {
+            let call = config_marker_call(&marker, tmp.path());
+            let fut = REAP_BUDGET.scope(&ONE_SLOT, AFTER_ATTACH_HOOK.scope(hook, runner.run(call)));
+            tokio::pin!(fut);
+            let pid = timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => panic!("setup future finished before drop: {res:?}"),
+                    pid = &mut pid_rx => pid.expect("attach hook must report child pid"),
+                }
+            })
+            .await
+            .expect("timed out waiting for suspended child attach");
+            let handle =
+                open_sync_handle(pid).expect("suspended child must exist before future drop");
+            assert!(!wait_handle_dead(&handle, 0));
+            assert_eq!(ONE_SLOT.available_permits(), 0);
+            handle
+        };
+
+        // Future is dropped while setup worker owns the suspended child: the
+        // reap slot must stay occupied until termination and reap finish, and
+        // the spawn counter must already include the created child.
+        assert_eq!(runner.stats().spawned_total, 1);
+        assert_eq!(
+            ONE_SLOT.available_permits(),
+            0,
+            "dropping setup future must not release reap slot while worker owns suspended child"
+        );
+        let denied = REAP_BUDGET
+            .scope(&ONE_SLOT, runner.run(GitCall::new(["--version"])))
+            .await;
+        assert!(
+            matches!(denied, Err(GitError::Io { ref source, .. }) if source.kind() == ErrorKind::WouldBlock),
+            "expected WouldBlock while reap slot is held, got {denied:?}"
+        );
+        assert!(
+            !wait_handle_dead(&child_handle, 100),
+            "suspended child exited before setup worker release"
+        );
+
+        let _ = release_tx.send(());
+        let permit = timeout(Duration::from_secs(5), ONE_SLOT.acquire())
+            .await
+            .expect("reap slot must be released after child reap")
+            .unwrap();
+        assert!(
+            wait_handle_dead(&child_handle, 0),
+            "suspended child must already be dead when reap slot is released"
+        );
+        assert!(
+            !marker.exists(),
+            "dropped setup future must never resume git"
+        );
+        assert_eq!(runner.stats().spawned_total, 1);
+        drop(permit);
+
+        REAP_BUDGET
+            .scope(&ONE_SLOT, runner.run(GitCall::new(["--version"])))
+            .await
+            .expect("subsequent call must succeed after reap slot release");
+        assert_eq!(runner.stats().spawned_total, 2);
+    }
+
+    #[tokio::test]
+    async fn windows_cancel_at_resume_decision_skips_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("cancel-at-resume.cfg");
+        let runner = win_runner(1);
+        let guard = runner.lock_repo(tmp.path()).await;
+        let (mut reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let reply_rx = Arc::new(Mutex::new(Some(reply_rx)));
+        let child_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
+            Arc::new(Mutex::new(None));
+        let attach_handle = Arc::clone(&child_handle);
+        let attach_hook: AfterAttachHook = Arc::new(move |pid| {
+            let handle = open_sync_handle(pid.expect("spawned git child pid"))
+                .expect("suspended git child must exist after attach");
+            *attach_handle.lock() = Some(handle);
+        });
+        let close_rx = Arc::clone(&reply_rx);
+        let before_resume_hook: BeforeResumeCheckHook = Arc::new(move || {
+            // Exhaust Tokio cooperative budget and close the reply receiver
+            // after setup handoff and before the caller-side resume check.
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                let (mut tx, rx) = tokio::sync::oneshot::channel::<()>();
+                drop(rx);
+                if tx.poll_closed(&mut cx).is_pending() {
+                    break;
+                }
+            }
+            drop(close_rx.lock().take());
+        });
+        let resume_called = Arc::new(AtomicBool::new(false));
+        let resume_called_flag = Arc::clone(&resume_called);
+        let resume_hook: ResumeHook = Arc::new(move |handle, resumed| {
+            resume_called_flag.store(true, Ordering::Release);
+            crate::win_job::resume_suspended_process_tracking(handle, resumed)
+        });
+        let call = config_marker_call(&marker, tmp.path());
+        let mut cleanup = RunCleanup::default();
+        let err = timeout(
+            Duration::from_secs(10),
+            AFTER_ATTACH_HOOK.scope(
+                attach_hook,
+                BEFORE_RESUME_CHECK_HOOK.scope(
+                    before_resume_hook,
+                    RESUME_HOOK.scope(
+                        resume_hook,
+                        guard.run_until(call, reply_tx.closed(), &mut cleanup),
+                    ),
+                ),
+            ),
+        )
+        .await
+        .expect("cancel at resume decision timed out")
+        .expect_err("closed reply at resume decision must return Interrupted");
+        assert!(
+            matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
+            "expected Interrupted, got {err}"
+        );
+        assert!(
+            !cleanup.reap_pending,
+            "suspended child must reap within limit"
+        );
+        assert!(!cleanup.may_have_started);
+        assert!(
+            !resume_called.load(Ordering::Acquire),
+            "caller must not resume child after reply closes"
+        );
+        let handle = child_handle
+            .lock()
+            .take()
+            .expect("attach hook must record child handle");
+        assert!(
+            wait_handle_dead(&handle, 0),
+            "cancelled suspended child must already be dead on return"
+        );
+        assert!(!marker.exists(), "cancelled child must not write files");
+        assert_eq!(runner.stats().spawned_total, 1);
+        assert_eq!(runner.stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn windows_background_setup_cleanup_counts_spawned_child() {
+        static ONE_BG_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = win_runner(1);
+        let (hook, pid_rx, release_tx) = pause_attach_hook();
+        let guard = runner.lock_repo(tmp.path()).await;
+        let mut cleanup = RunCleanup::default();
+        let mut child_handle = None;
+        let err = timeout(
+            Duration::from_secs(10),
+            REAP_BUDGET.scope(
+                &ONE_BG_SLOT,
+                AFTER_ATTACH_HOOK.scope(
+                    hook,
+                    guard.run_until(
+                        GitCall::new(["--version"]).cwd(tmp.path()),
+                        async {
+                            let pid = pid_rx.await.expect("attach hook must report pid");
+                            child_handle =
+                                Some(open_sync_handle(pid).expect("suspended child must exist"));
+                        },
+                        &mut cleanup,
+                    ),
+                ),
+            ),
+        )
+        .await
+        .expect("background cleanup handoff timed out")
+        .expect_err("cancelled call must return Interrupted");
+        assert!(
+            matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
+            "expected Interrupted, got {err}"
+        );
+        assert!(
+            !cleanup.reap_pending,
+            "unresumed suspended child must not block caller rollback"
+        );
+        assert!(!cleanup.may_have_started);
+        assert_eq!(
+            ONE_BG_SLOT.available_permits(),
+            0,
+            "background cleanup must retain the reap slot until child exit"
+        );
+        assert_eq!(
+            runner.stats().spawned_total,
+            1,
+            "spawned child must be counted even when cleanup hands off to background"
+        );
+        let _ = release_tx.send(());
+        let permit = timeout(Duration::from_secs(5), ONE_BG_SLOT.acquire())
+            .await
+            .expect("background cleanup must release reap slot after child exit")
+            .unwrap();
+        let handle = child_handle.expect("captured child handle");
+        assert!(
+            wait_handle_dead(&handle, 0),
+            "background cleanup must terminate and reap suspended child before releasing slot"
+        );
+        drop(permit);
+        assert_eq!(runner.stats().spawned_total, 1);
+    }
+
+    #[tokio::test]
+    async fn windows_queued_setup_cancel_releases_reap_slot() {
+        static ONE_QUEUED_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = win_runner(1);
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+        let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let hook: BeforeSpawnHook = Arc::new(move |_| {
+            if let Some(tx) = queued_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        let guard = runner.lock_repo(tmp.path()).await;
+        let mut cleanup = RunCleanup::default();
+        let err = timeout(
+            Duration::from_secs(5),
+            REAP_BUDGET.scope(
+                &ONE_QUEUED_SLOT,
+                BEFORE_SPAWN_HOOK.scope(
+                    hook,
+                    guard.run_until(
+                        GitCall::new(["--version"]).cwd(tmp.path()),
+                        async {
+                            queued_rx.await.expect("queued hook must signal");
+                            assert_eq!(ONE_QUEUED_SLOT.available_permits(), 0);
+                        },
+                        &mut cleanup,
+                    ),
+                ),
+            ),
+        )
+        .await
+        .expect("pre-spawn cancel must return promptly")
+        .expect_err("cancelled call must return Interrupted");
+        assert!(
+            matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
+            "expected Interrupted, got {err}"
+        );
+        assert!(!cleanup.reap_pending);
+        assert!(!cleanup.may_have_started);
+        drop(guard);
+
+        // Queued worker is still blocked before spawn: reap permit must already
+        // be free so follow-up git calls succeed without WouldBlock.
+        assert_eq!(ONE_QUEUED_SLOT.available_permits(), 1);
+        let out = REAP_BUDGET
+            .scope(
+                &ONE_QUEUED_SLOT,
+                runner.run(GitCall::new(["--version"]).cwd(tmp.path())),
+            )
+            .await
+            .expect("follow-up call must acquire released reap permit");
+        assert_eq!(out.code, 0);
+        let _ = release_tx.send(());
+        assert_eq!(runner.stats().spawned_total, 1);
+        assert_eq!(ONE_QUEUED_SLOT.available_permits(), 1);
     }
 }
