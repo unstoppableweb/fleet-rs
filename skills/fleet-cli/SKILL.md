@@ -105,8 +105,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session show <ses>` has a `last turn` row (`failed: <message> (5m ago)`,
   `interrupted`, `completed`; absent before any turn ended), `fleet session list` a LAST
   TURN column (`failed`, `interrupted`, `limit`, `completed`, `-`), and `--json` carries
-  `last_turn` (`{turn, ended_at, outcome}`). A definite Codex start refusal is also
-  a visible outcome. It does not change the native fork point. A local stop or crash
+  `last_turn` (`{turn, ended_at, outcome}`). For native Antigravity usage-limit
+  stops inferred from assistant text, both commands show that source and the
+  provider reset time in UTC. This is not a retry time. Use `fleet scheduled list`
+  to check for a pending retry. A definite Codex start refusal is also a visible
+  outcome. It does not change the native fork point. A local stop or crash
   does not replace the outcome. The transcript has a line where it happened
   (below). Read these before re-sending a prompt to a session that "ignores" you.
   `fleet session show <ses>` prints `dispatch blocked` with the reason and

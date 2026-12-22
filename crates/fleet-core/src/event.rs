@@ -156,6 +156,9 @@ pub enum TurnOutcome {
 pub const MAX_OUTCOME_CHARS: usize = 2_000;
 
 impl TurnOutcome {
+    /// Failure reason for a native quota stop inferred from assistant text.
+    pub const ASSISTANT_TEXT_LIMIT: &str = "Usage-limit stop detected from assistant text";
+
     /// Whether the turn ended without finishing its work: anything but
     /// [`Completed`](Self::Completed).
     #[must_use]

@@ -36,7 +36,10 @@ failures retain `resume_error`. Per-session `restart_resumed`, `restart_continue
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
-seconds, absent when the reset is unknown. Fleet schedules a retry shortly after the reset.
+seconds, absent when the reset is unknown. For native Antigravity stops detected from
+assistant text, the last turn's reason names that source and the provider reset time
+in UTC. This is not a retry time. It remains visible even if the retry is cancelled.
+When enabled, Fleet schedules a retry shortly after the reset.
 When the reset is unknown, it retries on a ladder: 5, 10, 20 and 40 minutes, then every 60
 minutes (each with a small per-session offset). At daemon start, fleet does not resume a
 usage-limit stop at once. The pending retry is cancelled (`superseded`) when the session moves

@@ -1971,13 +1971,23 @@ the harness gives one:
   `gateway.usage_limit.captured` with the header names, the reset and the kind.
   It never logs header values.
 - **ACP.** Only an agent whose config sets `limit_stops` (the `antigravity`
-  preset) reports limit stops; others report none. The adapter reads only the
+  preset) reports limit stops; others report none. The adapter reads the
   agent's own structured error: a `session/prompt` error (its message and
   `error.data`; string data as its decoded text, other data as JSON).
-  Assistant text is never read: `agy` also ends a limited turn with a
-  `⚠ <error>` chunk and `end_turn` (agy#1485, agy#1684, live P9), but a model
-  can write the same text, so the text alone leaves the turn completed and
-  starts no continuation. `fleet_harness_acp::limits::classify_error` reads the error.
+  Native `agy` sometimes sends no error. For a single unsteered prompt with
+  no earlier prompt outstanding at dispatch, `end_turn`, no prompt usage
+  and no other output, the adapter accepts exactly
+  `\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in HhMmSs.\n`
+  as an account limit. The line feeds are literal; the fields are unpadded
+  decimal integers with positive hours, minutes and seconds each below 60,
+  and a total of at most eight days. A model could copy the warning, so even
+  a zero prompt usage report, prior work or surrounding prose rules it out.
+  A context snapshot with zero used tokens and no cost does not count as
+  prompt usage or output. The daemon records the assistant-text source and
+  the provider reset time in the failed turn. This time describes the stop,
+  not a scheduled retry. Generic `⚠ <error>` text never triggers a
+  retry. Routed sessions use gateway evidence.
+  `fleet_harness_acp::limits::classify_error` reads the structured error.
   The structured outer status of `error.data` decides first (a top-level
   `code` or `status`, else that of an `error` object; also when `data` is a
   string that holds a JSON object, whose nested codes are then never read),

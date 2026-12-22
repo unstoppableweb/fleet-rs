@@ -11323,9 +11323,13 @@ async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume()
         ..DaemonConfig::default()
     })
     .await;
+    let reset = fleet_core::Timestamp::now().as_millis() / 1000 + 3600;
+    let marker = "Usage-limit stop detected from assistant text";
+    let quota = format!("!limit 100 {reset}\n!fail {marker}");
     for (prompt, reason) in [
         ("!limit 100\n!fail limit", "limit"),
         ("!fail-retry 429", "429"),
+        (quota.as_str(), marker),
     ] {
         let root = rig.root("fake").await;
         rig.send(
@@ -11344,12 +11348,19 @@ async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume()
                 .map(|record| record.child)
         })
         .await;
-        wait_for("the delegate's turn failed", || async {
+        let failure = wait_for("the delegate's turn failed", || async {
             let row = rig.kernel.sessions.get(child).await.ok()?;
-            matches!(row.last_turn?.outcome, TurnOutcome::Failed { message, .. } if message == reason)
-                .then_some(())
+            match row.last_turn?.outcome {
+                TurnOutcome::Failed { message, .. } => Some(message),
+                _ => None,
+            }
         })
         .await;
+        if reason == marker {
+            crate::scheduled_sends::assert_provider_reset(&rig.kernel, child, reset).await;
+        } else {
+            assert_eq!(failure, reason);
+        }
         if reason == "limit" {
             assert_eq!(
                 rig.reported(root.id, child).await.status,
