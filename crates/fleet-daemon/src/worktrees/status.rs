@@ -2357,6 +2357,8 @@ mod tracking_tests {
     #[cfg(windows)]
     #[test]
     fn windows_unknown_packed_refs_triggers_refresh_when_recorded_absent() -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt as _;
+
         let tmp = tempfile::tempdir()?;
         let common = tmp.path().join("common");
         std::fs::create_dir_all(&common)?;
@@ -2403,6 +2405,48 @@ mod tracking_tests {
             None,
             &mut cache
         ));
+        std::fs::remove_dir(&packed)?;
+
+        // Ordinary directory at a former loose ref (`refs/heads/release` with
+        // `release/v2`) resolves as Absent and does not trigger a refresh when
+        // recorded oid is None.
+        let nested_dir = common.join("refs").join("heads").join("release");
+        std::fs::create_dir_all(&nested_dir)?;
+        std::fs::write(nested_dir.join("v2"), format!("{oid}\n"))?;
+        assert!(!local_ref_probe_changed(
+            &common,
+            "refs/heads/release",
+            None,
+            &mut cache
+        ));
+
+        // Reparse point (junction) at the loose-ref path resolves as Unknown
+        // and triggers a refresh when recorded oid is None.
+        std::fs::remove_dir_all(&nested_dir)?;
+        let loose_target = tmp.path().join("loose-target");
+        std::fs::create_dir_all(&loose_target)?;
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", &nested_dir)
+            .env("FLEET_TEST_TARGET", &loose_target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()?;
+        assert!(status.success(), "loose junction creation failed: {status}");
+        assert!(local_ref_probe_changed(
+            &common,
+            "refs/heads/release",
+            None,
+            &mut cache
+        ));
+        std::fs::remove_dir(&nested_dir)?;
         Ok(())
     }
 
