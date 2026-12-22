@@ -1901,7 +1901,7 @@ impl Inner {
         deadline: Option<tokio::time::Instant>,
     ) -> ServiceResult<()> {
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
+            return Err(ServiceError::conflict("reopen_timeout").not_sent());
         }
         self.check_resume_owner(attempt)
     }

@@ -158,6 +158,7 @@ pub use routes::ToolRoutes;
 pub use state::ResumeAttempt;
 use state::{GrantedJob, Job, State};
 
+#[derive(Clone)]
 pub(crate) struct FollowupDispatch {
     pub(crate) capacity: Option<Arc<state::CapacitySettings>>,
     pub(crate) retry_cancel: Option<tokio_util::sync::CancellationToken>,

@@ -469,10 +469,8 @@ impl Env {
         let mut attempts = 0;
         let mut restart_park = None;
         let mut park_retry_until = None;
-        let park_timeout = || {
-            ServiceError::conflict("the session did not finish reopening")
-                .unsent(UnsentCause::OpeningInProgress)
-        };
+        let park_timeout =
+            || ServiceError::conflict("reopen_timeout").unsent(UnsentCause::OpeningInProgress);
         while attempts < MAX_ATTEMPTS {
             if let Some(until) = park_retry_until {
                 if request.caller.is_cancelled() || self.is_closing() {
@@ -599,11 +597,13 @@ impl Env {
                         self.scheduled_waiting_for_actor.signal(id);
                         let parked =
                             Box::pin(self.wait_for_parked_actor(id, &live, request.caller));
-                        if continuation {
+                        if continuation && let Some(fence) = &mut plan.dispatch_fence {
                             let until = request
                                 .wait
                                 .response_deadline()
                                 .map_or(settling_deadline, |at| at.min(settling_deadline));
+                            let until = fence.deadline.map_or(until, |at| at.min(until));
+                            Arc::make_mut(fence).deadline = Some(until);
                             park_retry_until = Some(until);
                             tokio::select! {
                                 () = self.deps.shutdown.cancelled() => return Err(ServiceError::shutting_down()),

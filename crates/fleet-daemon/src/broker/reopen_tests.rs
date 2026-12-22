@@ -10850,6 +10850,93 @@ async fn person_send_across_mailbox_close(concurrent_resume: bool) {
 }
 
 #[tokio::test]
+async fn cutover_person_send_deadline_survives_park_and_mailbox_wait() {
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+    use fleet_store::broker_delivery::OwnerPhase;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        let inner = rig.inner();
+        let before = retry_owner(&rig, receiver).await;
+        let input_count = || async {
+            inner
+                .deps
+                .store
+                .read(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT count(*) FROM broker_delivery_inputs WHERE parent_id = ?1",
+                        [receiver.as_uuid()],
+                        |row| row.get::<_, u32>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        };
+        let inputs = input_count().await;
+        let (closing, queued) = sessions.start_mailbox_gates();
+        let (at_close, close) = closing.arm(receiver);
+        let (enqueued, _first) = queued.arm(receiver);
+        let (claimed, proceed) = inner.gates.person_wake_claimed.arm(receiver);
+        let (parked, retry) = sessions.reopen_gate().arm(receiver);
+        let mut ctx = RequestCtx::internal();
+        let deadline_ms = 5_000;
+        ctx.meta.deadline_ms = Some(deadline_ms);
+        let send = rig.kernel.handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: receiver,
+                input: TurnInput::text("conditional continuation"),
+                options: SendOptions::default(),
+                if_busy: SendTurnIfBusy::Reject,
+                source_label: None,
+            },
+        );
+        let (result, ()) = tokio::join!(send, async {
+            claimed.await.unwrap();
+            let (closed, until) = tokio::join!(sessions.park(receiver), async {
+                at_close.await.unwrap();
+                proceed.send(()).unwrap();
+                enqueued.await.unwrap();
+                close.send(()).unwrap();
+                tokio::time::Instant::now() + Duration::from_millis(deadline_ms)
+            });
+            closed.unwrap();
+            parked.await.unwrap();
+            rig.resume(receiver).await;
+            let (editing, release) = crate::sessions::BEFORE_EDIT_REPLY.arm(receiver);
+            let (pending, _second) = queued.arm(receiver);
+            let edit = sessions.update(receiver, Some("resumed".into()), None, None);
+            let (edited, ()) = tokio::join!(edit, async {
+                editing.await.unwrap();
+                retry.send(()).unwrap();
+                pending.await.unwrap();
+                tokio::time::sleep_until(until).await;
+                release.send(()).unwrap();
+            });
+            edited.unwrap();
+        });
+        let error = result.unwrap_err();
+        assert!(error.not_sent);
+        assert_eq!(error.message, "reopen_timeout");
+        assert_eq!(input_count().await, inputs);
+        let restored = retry_owner(&rig, receiver).await;
+        assert_eq!(restored.phase, OwnerPhase::Waiting);
+        assert_eq!(restored.turn, before.turn);
+        assert_eq!(restored.wait, before.wait);
+        assert_eq!(restored.key.reservation, before.key.reservation);
+        assert!(!restored.slot_held);
+        assert!(inner.state.lock().runs[&receiver].reservation.is_none());
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
     use super::state::{Continuation, ResumeAttempt};
     use fleet_core::Change::{Keep, Set};
