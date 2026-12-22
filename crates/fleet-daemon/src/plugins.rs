@@ -716,7 +716,7 @@ impl PluginService {
                 }
                 _ => continue,
             };
-            writes.push(WriteCmd::PutPluginSelection { scope, record });
+            writes.push(WriteCmd::UpdatePluginSelection { scope, record });
         }
         self.db.write(WriteCmd::Batch(writes)).await?;
         for project in projects {
@@ -1240,12 +1240,17 @@ impl PluginService {
         &self,
         session: SessionId,
     ) -> ServiceResult<Option<SelectionRecord>> {
-        let stored = self.session_selection(session).await?;
-        if stored
-            .as_ref()
-            .is_none_or(|record| record.selection.extensions.is_empty())
+        let Some(mut record) = self.session_selection(session).await? else {
+            return Ok(None);
+        };
+        let selection = &mut record.selection;
+        if !selection
+            .extensions
+            .iter()
+            .any(|approval| !approval.stale && selection.is_enabled(&approval.id))
         {
-            return Ok(stored);
+            selection.extensions.clear();
+            return Ok(Some(record));
         }
         let _guard = self.selection_lock.lock().await;
         self.checked_selection_locked(SelectionScope::Session(session))
@@ -2780,6 +2785,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_open_does_not_wait_for_selection_writes() {
+        use fleet_core::plugins::{ExtensionConsent, ExtensionMode};
+
         let tmp = tempfile::tempdir().unwrap();
         let drivers =
             crate::DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::default()));
@@ -2792,6 +2799,23 @@ mod tests {
         .await
         .unwrap();
         let service = &kernel.deps.plugins;
+        let inactive = SessionId::new();
+        let mut record = SelectionRecord::default();
+        record.selection.extensions.push(ExtensionConsent {
+            id: "notes".into(),
+            digest: "1".repeat(64),
+            grants: vec![],
+            mode: ExtensionMode::Declared,
+            stale: false,
+        });
+        service
+            .db
+            .write(WriteCmd::PutPluginSelection {
+                scope: SelectionScope::Session(inactive),
+                record: record.clone(),
+            })
+            .await
+            .unwrap();
         let lock = service.selection_lock();
         let held = lock.lock().await;
         let ctx = crate::ctx::RequestCtx::internal();
@@ -2801,6 +2825,10 @@ mod tests {
             let session = kernel.sessions.create(&ctx, request).await.unwrap();
             let stored = service.selection_for_open(session.id).await.unwrap();
             assert!(stored.is_none());
+            let opened = service.selection_for_open(inactive).await.unwrap().unwrap();
+            assert_eq!(opened.selection.extensions.len(), 0);
+            let saved = service.session_selection(inactive).await.unwrap();
+            assert_eq!(saved, Some(record));
             let project = Some(ProjectId::new());
             let target = Target::for_kind(HarnessKind::Fake);
             let empty = SelectionRecord::default();

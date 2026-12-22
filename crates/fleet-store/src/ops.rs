@@ -559,6 +559,10 @@ pub enum WriteCmd {
         /// The selection.
         record: SelectionRecord,
     },
+    UpdatePluginSelection {
+        scope: SelectionScope,
+        record: SelectionRecord,
+    },
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
     /// Set a key-value entry.
@@ -1034,6 +1038,11 @@ pub(crate) enum Op {
     PutPluginSelection {
         scope: &'static str,
         id: IdBytes,
+        data: String,
+        updated_at: i64,
+    },
+    UpdatePluginSelection {
+        scope: SelectionScope,
         data: String,
         updated_at: i64,
     },
@@ -1750,6 +1759,11 @@ impl WriteCmd {
             Self::PutPluginSelection { scope, record } => Op::PutPluginSelection {
                 scope: scope.tag(),
                 id: scope.id_bytes(),
+                data: serde_json::to_string(&record)?,
+                updated_at: now.as_millis(),
+            },
+            Self::UpdatePluginSelection { scope, record } => Op::UpdatePluginSelection {
+                scope,
                 data: serde_json::to_string(&record)?,
                 updated_at: now.as_millis(),
             },
@@ -2959,6 +2973,12 @@ impl Op {
                      updated_at = excluded.updated_at",
                 )?
                 .execute(params![scope, id, data, updated_at])?,
+            Self::UpdatePluginSelection { scope, data, updated_at } => conn
+                .prepare_cached(
+                    "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
+                     WHERE scope = ?1 AND scope_id = ?2",
+                )?
+                .execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?,
             Self::DeletePluginSelection { scope, id } => conn
                 .prepare_cached("DELETE FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2")?
                 .execute(params![scope, id])?,

@@ -256,6 +256,54 @@ fn profile(id: EndpointId, url: &str) -> EndpointProfile {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_update_keeps_deleted_project_selection_absent() {
+    use crate::plugins::{install_notes, notes_patch};
+    use fleet_daemon::plugins::SelectionChange;
+    use fleet_store::forks::{CommitFence, CommitPause, CommitStage};
+    use fleet_store::{SelectionScope, WriteCmd};
+
+    let rig = rig().await;
+    let project = rig.project;
+    let source = TempDir::new().unwrap();
+    let dir = source.path().join("notes");
+    let digest = install_notes(&rig.kernel, &dir).await;
+    let plugins = &rig.kernel.deps.plugins;
+    let change = SelectionChange::Patch(notes_patch(&digest, "declared"));
+    plugins
+        .change_project_selection(project, change)
+        .await
+        .unwrap();
+    std::fs::write(dir.join("README"), "new root").unwrap();
+
+    let store = &rig.kernel.deps.store;
+    let limit = Duration::from_secs(10);
+    let fence = Arc::new(CommitFence::new(tokio::time::Instant::now() + limit));
+    let (pause, (entered, release)) = CommitPause::new(CommitStage::BeforeClaim);
+    fence.set_pause(pause);
+    let delete = store.write_fork(WriteCmd::DeleteProject(project), fence, None);
+    let update = async {
+        tokio::time::timeout(limit, entered).await.unwrap().unwrap();
+        let queued = async {
+            crate::wait::wait_for_within("catalog batch", limit, || async {
+                (store.stats().queue_depth > 0).then_some(())
+            })
+            .await;
+            release.send(()).unwrap();
+        };
+        let (updated, ()) = tokio::join!(plugins.update("notes"), queued);
+        assert!(updated.unwrap().0.changed);
+    };
+    let (deleted, ()) = tokio::join!(delete, update);
+    assert_eq!(deleted.unwrap().rows, 2);
+    let scope = SelectionScope::Project(project);
+    let saved = store
+        .read(move |conn| fleet_store::plugins::selection(conn, scope))
+        .await
+        .unwrap();
+    assert!(saved.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_events() {
     use crate::plugins::{install_notes, notes_patch};
     use serde_json::json;
