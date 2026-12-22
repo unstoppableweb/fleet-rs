@@ -258,9 +258,10 @@ fn validate_dispose(r: &DisposeRecord, scope: OpDir) -> bool {
     let src =
         r.source_dir == Some(OpDir::Root) && r.source_name.as_deref().is_some_and(is_claim_name);
     let sess = !r.is_dir && r.source_dir.is_none() && r.source_name.is_none();
+    let sess_stage = matches!(r.stage_dir, OpDir::Session | OpDir::SessionOps);
     base && match scope {
         OpDir::RootOps => root && src,
-        OpDir::SessionOps => sess && r.claim_dir == OpDir::SessionOps && in_sess(r.stage_dir),
+        OpDir::SessionOps => sess && r.claim_dir == OpDir::SessionOps && sess_stage,
         OpDir::Root | OpDir::Session | OpDir::Staged => false,
     }
 }
@@ -523,7 +524,7 @@ impl SweepCtx<'_> {
                     let s = fi.stable_id().map_or_else(|_| fmt_nt(self.vol, 0), fmt_sid);
                     return Err(("reparse_point", s));
                 }
-                if try_recover_empty_dacl_verified(dir, name, is_dir, expected).is_err() {
+                if is_dir || try_recover_empty_dacl_verified(dir, name, false, expected).is_err() {
                     return Err(("dacl_mismatch", z_sid()));
                 }
                 match open() {
@@ -692,13 +693,10 @@ impl SweepCtx<'_> {
         stage_fd: Option<&File>,
         source_fd: Option<&File>,
     ) {
-        let mut targets = vec![
+        let targets = [
             (rec.stage_dir, stage_fd, rec.stage_name.as_str()),
             (rec.claim_dir, Some(self.ops_fd), rec.claim_name.as_str()),
         ];
-        if let (Some(sd), Some(sn)) = (rec.source_dir, rec.source_name.as_deref()) {
-            targets.push((sd, source_fd, sn));
-        }
         for (dir, fd_opt, name) in targets {
             let Some(fd) = fd_opt else {
                 continue;
@@ -706,6 +704,10 @@ impl SweepCtx<'_> {
             match self.dispose_target(fd, OsStr::new(name), rec.is_dir, rec.id) {
                 Outcome::Handled => {
                     self.summary.disposed += 1;
+                    if fl_err(source_fd) {
+                        self.note_kept(scope, None, "flush_failed", &fmt_sid(rec.id));
+                        return;
+                    }
                     let _ = self.clear_record(rec_file);
                     return;
                 }
@@ -715,6 +717,13 @@ impl SweepCtx<'_> {
                 }
                 Outcome::Absent => {}
             }
+        }
+        if let (Some(sd), Some(sn), Some(sfd)) =
+            (rec.source_dir, rec.source_name.as_deref(), source_fd)
+            && !is_absent(sfd, OsStr::new(sn))
+        {
+            let sid = sid_or_nt(self.vol, sfd, OsStr::new(sn), 0);
+            self.note_kept(sd, Some(sn), "root_source_retained", &sid);
         }
         let stg = (rec.stage_dir != scope).then_some(stage_fd).flatten();
         self.flush_and_clear(scope, rec.id, rec_file, &[stg, source_fd]);
@@ -988,10 +997,11 @@ mod tests {
     use crate::config::Paths;
     use crate::server::InstanceLock;
     use crate::win_fs::{
-        MoveCrashPoint as Cp, arm_flush_dir_failure, arm_move_crash, arm_move_rollback_failure,
-        clear_flush_dir_failure, clear_move_crash, clear_move_rollback_failure,
-        create_private_child_dir, create_private_file_new_in, create_test_junction,
-        is_simulated_crash, test_apply_sddl, test_sd_snapshot,
+        MoveCrashPoint as Cp, arm_before_publish_staged, arm_dacl_rollback_failure,
+        arm_flush_dir_failure, arm_move_crash, arm_move_rollback_failure, clear_flush_dir_failure,
+        clear_move_crash, clear_move_rollback_failure, create_private_child_dir,
+        create_private_file_new_in, create_test_junction, is_simulated_crash, test_apply_sddl,
+        test_sd_snapshot,
     };
     use std::fs;
     const POINTS: [Cp; 5] = [Cp::M0, Cp::M1, Cp::M2, Cp::M3, Cp::M4];
@@ -1207,37 +1217,57 @@ mod tests {
         let (leaf, copied, _, _) = copy_file(File::open(&src).unwrap(), &norm, "src.txt").unwrap();
         drop(copied);
         assert!(fs::read(norm.path.join(&leaf)).unwrap() == b"copied" && ops_count(&norm) == 0);
-        let (root, _) = env.root_ops();
         for pt in POINTS {
-            let (_, dir) = env.session();
+            let env_p = Env::new().await;
+            let (_, dir) = env_p.session();
             let _ = create_file(&dir, "keep.txt", b"sib");
             run_crash(0, pt, || {
                 copy_file(File::open(&src).unwrap(), &dir, "fresh.txt")
             });
             let disp = usize::from(matches!(pt, Cp::M0 | Cp::M1 | Cp::M2));
-            assert_eq!(tally(env.sweep(), &dir), (disp, 0, 1, 0, 0));
+            assert_eq!(tally(env_p.sweep(), &dir), (disp, 0, 1, 0, 0));
             assert!(read_f(&dir, "keep.txt") == b"sib" && ex(&dir, "fresh.txt") == (disp == 0));
-            let (_, d4) = env.session();
+            let (_, d4) = env_p.session();
             let t4 = create_file(&d4, "s4.txt", b"s4");
             run_crash(0, pt, || {
                 d4.with_claim_dispose(OsStr::new("s4.txt"), &t4, &d4, Claim::discard)
             });
             let in_ops = usize::from(matches!(pt, Cp::M2 | Cp::M3 | Cp::M4));
-            assert_eq!(tally(env.sweep(), &d4), (in_ops, 0, 1, 0, 0));
+            assert_eq!(tally(env_p.sweep(), &d4), (in_ops, 0, 1, 0, 0));
             assert_eq!(ex(&d4, "s4.txt"), in_ops == 0);
-            let (_, d5) = env.session();
+            let (rt, _) = env_p.root_ops();
+            let (_, d5) = env_p.session();
             let t5 = create_file(&d5, "s5.txt", b"s5");
+            let s5_id = id_f(&d5, "s5.txt");
             run_crash(0, pt, || {
-                d5.claim_in(OsStr::new("s5.txt"), &t5, root.clone(), |c| c.dispose(&t5))
+                d5.claim_in(OsStr::new("s5.txt"), &t5, rt.clone(), |c| c.dispose(&t5))
             });
-            assert_eq!(tally(env.sweep(), &root), (1, 0, 1, 0, 0));
+            let root_claims = || -> Vec<_> {
+                fs::read_dir(&rt.path)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(CLAIM_PREFIX))
+                    .collect()
+            };
+            if in_ops == 1 {
+                assert_eq!(tally(env_p.sweep(), &rt), (1, 0, 1, 0, 0));
+                assert!(root_claims().is_empty());
+            } else {
+                assert_eq!(tally(env_p.sweep(), &rt), (0, 0, 1, 1, 0));
+                let kept = root_claims();
+                assert_eq!(kept.len(), 1);
+                assert_eq!(
+                    (id_of(&kept[0].path()), fs::read(kept[0].path()).unwrap()),
+                    (s5_id, b"s5".to_vec())
+                );
+            }
         }
     }
     #[tokio::test]
     async fn dispose_record_directory_handles_empty_nonempty_and_rollback() {
-        let env = Env::new().await;
-        let (root, d2) = env.root_ops();
-        for pt in [Cp::M1, Cp::M2] {
+        for pt in [Cp::M0, Cp::M2] {
+            let env = Env::new().await;
+            let (root, _) = env.root_ops();
             let (_, se) = env.session();
             let ed = se.child(STAGED).unwrap();
             let etok = EntryToken::from_file(&ed.fd).unwrap();
@@ -1246,24 +1276,50 @@ mod tests {
             run_crash(0, pt, || {
                 se.claim_in(OsStr::new(STAGED), &etok, root.clone(), disp)
             });
-            assert_eq!(tally(env.sweep(), &root), (1, 0, 1, 0, 0));
+            let exp = if pt == Cp::M2 {
+                (1, 0, 1, 0, 0)
+            } else {
+                (0, 0, 1, 1, 0)
+            };
+            assert_eq!(tally(env.sweep(), &root), exp);
         }
-        // Non-empty D1/.claim-* root source stays kept and deduped from D1 unrecorded scan.
-        let src_claim = ".claim-00000000-0000-7000-8000-000000000077";
-        let ne = create_private_child_dir(&root.fd, OsStr::new("ne_seed")).unwrap();
+        let env = Env::new().await;
+        let (root, d2) = env.root_ops();
+        let stg_ne = new_stage_name();
+        let ne = create_private_child_dir(&d2.fd, OsStr::new("ne_seed")).unwrap();
         drop(create_private_file_new_in(&ne, OsStr::new("inner.txt")).unwrap());
         let ne_id = w::file_identity(&ne).unwrap().stable_id().unwrap();
         drop(ne);
-        fs::rename(root.path.join("ne_seed"), root.path.join(src_claim)).unwrap();
-        test_apply_sddl(&root.path.join(src_claim), "D:P(A;;FR;;;OW)", true);
-        let rf = root_dispose(&d2, ne_id, true, src_claim, &new_stage_name());
+        fs::rename(d2.path.join("ne_seed"), d2.path.join(&stg_ne)).unwrap();
+        test_apply_sddl(&d2.path.join(&stg_ne), "D:P(A;;FR;;;OW)", true);
+        let rf = root_dispose(&d2, ne_id, true, CL, &stg_ne);
         let logs = crate::secrets::log_capture::logs();
         let (sb, text) = (env.sweep(), logs.text());
         assert!(sb.disposed == 0 && sb.kept_leftovers == 1 && text.contains("non_empty_dir"));
-        assert_path_free(&text, env.base.path(), &[src_claim, "inner.txt"]);
-        assert!(root.path.join(src_claim).join("inner.txt").exists());
+        assert_path_free(&text, env.base.path(), &[&stg_ne, "inner.txt"]);
+        assert!(d2.path.join(&stg_ne).join("inner.txt").exists());
         rf.remove().unwrap();
-        fs::remove_dir_all(root.path.join(src_claim)).unwrap();
+        fs::remove_dir_all(d2.path.join(&stg_ne)).unwrap();
+        // Empty-DACL non-empty dir in .operations is refused without changing its DACL.
+        let stg_ep = new_stage_name();
+        let ep = create_private_child_dir(&d2.fd, OsStr::new("ep_seed")).unwrap();
+        drop(create_private_file_new_in(&ep, OsStr::new("inner.txt")).unwrap());
+        let ep_id = w::file_identity(&ep).unwrap().stable_id().unwrap();
+        drop(ep);
+        fs::rename(d2.path.join("ep_seed"), d2.path.join(&stg_ep)).unwrap();
+        test_apply_sddl(&d2.path.join(&stg_ep), "D:P", true);
+        let rf_ep = root_dispose(&d2, ep_id, true, CL, &stg_ep);
+        let sep = env.sweep();
+        assert_eq!((sep.disposed, sep.kept_leftovers), (0, 1));
+        let list_acc = w::FILE_LIST_DIRECTORY | w::SYNCHRONIZE;
+        let list_err = open_existing(&d2.fd, OsStr::new(&stg_ep), list_acc, w::SHARE_ALL, Ck::Any)
+            .unwrap_err()
+            .kind();
+        assert_eq!(list_err, io::ErrorKind::PermissionDenied);
+        try_recover_empty_dacl_verified(&d2.fd, OsStr::new(&stg_ep), true, ep_id).unwrap();
+        assert!(d2.path.join(&stg_ep).join("inner.txt").exists());
+        rf_ep.remove().unwrap();
+        fs::remove_dir_all(d2.path.join(&stg_ep)).unwrap();
         let (_, sne) = env.session();
         let st = sne.child(STAGED).unwrap();
         let _ = create_file(&st, "keep.txt", b"k");
@@ -1708,5 +1764,73 @@ mod tests {
                 }
             }
         }
+    }
+    #[tokio::test]
+    async fn collision_rollback_post_move_flush_and_staged_dispose_fail_closed() {
+        // Mid-move publish collision with failed rollback keeps rec_b and stops retry.
+        let env_col = Env::new().await;
+        let (dir, stg, _) = env_col.sess3();
+        let tok = create_file(&stg, "up.txt", b"orig");
+        let race_dir = dir.clone();
+        let attempts = std::cell::Cell::new(0usize);
+        let err = with_rst(&stg, &dir, "up.txt", &tok, |e| {
+            arm_before_publish_staged(move || {
+                let _ = create_file(&race_dir, "up.txt", b"raced");
+            });
+            arm_dacl_rollback_failure();
+            let r = with_free_name("up.txt", |n| {
+                attempts.set(attempts.get() + 1);
+                e.move_to(&dir, n.as_ref())
+            });
+            clear_move_rollback_failure();
+            assert_eq!((attempts.get(), ops_count(&dir)), (1, 3));
+            r
+        })
+        .unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(ops_count(&dir), 4);
+        assert_eq!(read_f(&dir, "up.txt"), b"raced");
+        assert!(!ex(&dir, "up-2.txt") && !ex(&stg, "up.txt"));
+        // Normal publish collision with clean rollback retries to suffixed leaf.
+        let env_ok = Env::new().await;
+        let (d_ok, stg_ok, _) = env_ok.sess3();
+        let tok_ok = create_file(&stg_ok, "up.txt", b"second");
+        let _ = mk_file(&d_ok, "up.txt", b"first");
+        let mv = |e: &Claim| with_free_name("up.txt", |n| e.move_to(&d_ok, n.as_ref()));
+        let (chosen, ()) = with_rst(&stg_ok, &d_ok, "up.txt", &tok_ok, mv).unwrap();
+        assert_eq!(
+            (chosen.as_os_str(), ops_count(&d_ok)),
+            (OsStr::new("up-2.txt"), 0)
+        );
+        assert_eq!(read_f(&d_ok, "up-2.txt"), b"second");
+        // Post-rename dst and src_parent flush errors retain intent records for sweep.
+        for skip in [1usize, 2usize] {
+            let env_fl = Env::new().await;
+            let (df, stgf, _) = env_fl.sess3();
+            let tf = create_file(&stgf, "fl.txt", b"fl-body");
+            let res = with_rst(&stgf, &df, "fl.txt", &tf, |e| {
+                arm_flush_dir_failure(skip);
+                let r = e.move_to(&df, OsStr::new("fl.txt"));
+                clear_flush_dir_failure();
+                r
+            });
+            assert!(res.is_err() && ops_count(&df) >= 2 && read_f(&df, "fl.txt") == b"fl-body");
+            assert_eq!(tally(env_fl.sweep(), &df), (0, 0, 3, 0, 0));
+        }
+        // Session dispose records pointing to staged/ are rejected without deleting the file.
+        let env_sd = Env::new().await;
+        let (dsd, stg_sd, d5_sd) = env_sd.sess3();
+        let stg_m = new_stage_name();
+        plant_move(&stg_sd, &stg_m, b"staged-move", false);
+        let sid_m = id_f(&stg_sd, &stg_m);
+        let _rsd = sess_disp(&d5_sd, sid_m, OpDir::Staged, &stg_m);
+        let logs = crate::secrets::log_capture::logs();
+        let (s_sd, text) = (env_sd.sweep(), logs.text());
+        assert_eq!(
+            (s_sd.disposed, s_sd.records_cleared, ops_count(&dsd)),
+            (0, 0, 1)
+        );
+        assert!(text.contains("invalid_record"));
+        chk(&stg_sd, &stg_m, sid_m, b"staged-move");
     }
 }

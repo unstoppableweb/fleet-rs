@@ -406,18 +406,24 @@ impl Directory {
             if crate::win_fs::is_simulated_crash(&err) {
                 return Err(err);
             }
-            let intact = err.kind() == io::ErrorKind::AlreadyExists
-                || if expected.is_dir {
-                    self.existing(name)
-                        .is_ok_and(|d| file_ino(&d.fd).ok() == Some(expected.id))
-                } else {
-                    self.open_verified_entry(name)
-                        .is_ok_and(|f| file_ino(&f).ok() == Some(expected.id))
-                };
-            if intact {
+            let src_ok = if expected.is_dir {
+                self.existing(name)
+                    .is_ok_and(|d| file_ino(&d.fd).ok() == Some(expected.id))
+            } else {
+                self.open_verified_entry(name)
+                    .is_ok_and(|f| file_ino(&f).ok() == Some(expected.id))
+            };
+            let flushed = crate::win_fs::flush_dir_if_supported(&self.fd).is_ok()
+                && crate::win_fs::flush_dir_if_supported(&claim.private.fd).is_ok();
+            if src_ok && flushed {
                 claim.clear_pending_record();
+                return Err(err);
             }
-            return Err(err);
+            return Err(if err.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::other(err)
+            } else {
+                err
+            });
         }
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.claim_hook {
@@ -1105,6 +1111,7 @@ impl Claim {
             to,
             name,
         )?;
+        crate::win_fs::flush_dir_if_supported(&to.fd)?;
         crate::win_fs::flush_dir_if_supported(&self.private.fd)?;
         Ok(())
     }
@@ -1121,14 +1128,28 @@ impl Claim {
                 _ => None,
             };
             if let Some(stage) = created_stage {
-                self.private.move_child_verified_staged(
+                let res = self.private.move_child_verified_staged(
                     key,
                     self.is_dir,
                     self.expected_id,
                     to,
                     name,
                     OsStr::new(&stage),
-                )?;
+                );
+                if let Err(err) = res {
+                    #[cfg(test)]
+                    if crate::win_fs::is_simulated_crash(&err) {
+                        return Err(err);
+                    }
+                    let intact = self.open_file().is_ok()
+                        && crate::win_fs::flush_dir_if_supported(&self.private.fd).is_ok()
+                        && crate::win_fs::flush_dir_if_supported(&to.fd).is_ok();
+                    return Err(if !intact && err.kind() == io::ErrorKind::AlreadyExists {
+                        io::Error::other(err)
+                    } else {
+                        err
+                    });
+                }
                 self.clear_pending_record();
                 return Ok(());
             }
@@ -1174,10 +1195,18 @@ impl Claim {
                         if crate::win_fs::is_simulated_crash(&err) {
                             return Err(err);
                         }
-                        if err.kind() == io::ErrorKind::AlreadyExists || self.open_file().is_ok() {
+                        let intact = self.open_file().is_ok()
+                            && crate::win_fs::flush_dir_if_supported(&self.private.fd).is_ok()
+                            && crate::win_fs::flush_dir_if_supported(&to.fd).is_ok();
+                        if intact {
                             rec_b_file.remove_best_effort();
+                            return Err(err);
                         }
-                        return Err(err);
+                        return Err(if err.kind() == io::ErrorKind::AlreadyExists {
+                            io::Error::other(err)
+                        } else {
+                            err
+                        });
                     }
                 }
             }

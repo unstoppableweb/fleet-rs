@@ -578,6 +578,13 @@ thread_local! {
     static MOVE_CRASH_POINT: std::cell::Cell<Option<(usize, MoveCrashPoint)>> =
         const { std::cell::Cell::new(None) };
     static FAIL_FLUSH_DIR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static BEFORE_PUBLISH_STAGED: std::cell::RefCell<Option<PostRenameBackHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_before_publish_staged(hook: impl FnOnce() + 'static) {
+    BEFORE_PUBLISH_STAGED.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(test)]
@@ -618,6 +625,11 @@ pub(crate) fn clear_move_crash() {
 #[cfg(test)]
 pub(crate) fn arm_move_rollback_failure() {
     FAIL_OW_LOCKED_SEC.with(|f| f.set(true));
+    FAIL_RESTORE_DACL.with(|f| f.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn arm_dacl_rollback_failure() {
     FAIL_RESTORE_DACL.with(|f| f.set(true));
 }
 
@@ -948,25 +960,33 @@ pub(crate) fn create_private_op_record_in(dir: &File, name: &OsStr) -> io::Resul
     })
 }
 
+fn is_flush_dir_unsupported(e: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    e.kind() == ErrorKind::Unsupported
+        || matches!(
+            e.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        )
+}
+
+fn classify_flush_dir_result(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(ref e) if is_flush_dir_unsupported(e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Flushes directory metadata where supported by the underlying Windows filesystem.
 pub(crate) fn flush_dir_if_supported(dir: &File) -> io::Result<()> {
     #[cfg(test)]
     if take_flush_dir_failure() {
-        return Err(io::Error::other("simulated flush failure"));
+        return classify_flush_dir_result(Err(io::Error::from_raw_os_error(5)));
     }
-    let ignore = |e: &io::Error| {
-        matches!(
-            e.kind(),
-            ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidInput
-        ) || matches!(e.raw_os_error(), Some(1 | 5 | 87))
-    };
     let res = reopen_dir_handle_no_follow(dir, wfs::FILE_WRITE_DATA | SYNCHRONIZE, SHARE_ALL)
         .and_then(|h| h.sync_all());
-    match res {
-        Ok(()) => Ok(()),
-        Err(ref e) if ignore(e) => Ok(()),
-        Err(e) => Err(e),
-    }
+    classify_flush_dir_result(res)
 }
 
 /// Walks parents without following reparse points and creates a brand-new private regular file.
@@ -2238,6 +2258,9 @@ fn move_private_child_into_staged_with(
     }
     if preset_stage.is_some() {
         flush_dir_if_supported(dst)?;
+        if file_identity(src_parent)?.stable_id()? != file_identity(dst)?.stable_id()? {
+            flush_dir_if_supported(src_parent)?;
+        }
     }
     #[cfg(test)]
     if crash_at == Some(MoveCrashPoint::M4) {
@@ -2306,7 +2329,13 @@ pub(crate) fn move_private_child_into_staged(
         |_| Ok(()),
         || Ok(()),
         file_identity,
-        |_: &OsStr| Ok(()),
+        |_: &OsStr| {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_PUBLISH_STAGED.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
+            Ok(())
+        },
         default_post_probe,
     );
     move_private_child_into_staged_with(
@@ -6313,6 +6342,40 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&target).unwrap(), b"swapped");
+    }
+
+    #[test]
+    fn flush_dir_classifier_propagates_denied_and_flushes_ntfs_dir() {
+        assert!(classify_flush_dir_result(Ok(())).is_ok());
+        assert!(classify_flush_dir_result(Err(io::Error::from(ErrorKind::Unsupported))).is_ok());
+        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(1))).is_ok());
+        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(50))).is_ok());
+        assert_eq!(
+            classify_flush_dir_result(Err(io::Error::from(ErrorKind::PermissionDenied)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_flush_dir_result(Err(io::Error::from_raw_os_error(5)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(87))).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = create_private_dir(&tmp.path().join("fl")).unwrap();
+        flush_dir_if_supported(&dir).unwrap();
+        let ro_path = tmp.path().join("fl_ro");
+        let ro_dir = create_private_dir(&ro_path).unwrap();
+        let ro_wd =
+            reopen_dir_handle_no_follow(&ro_dir, wfs::WRITE_DAC | SYNCHRONIZE, SHARE_ALL).unwrap();
+        test_apply_sddl(&ro_path, "D:P(A;;FR;;;OW)", true);
+        let ro_err = flush_dir_if_supported(&ro_dir).unwrap_err();
+        assert_eq!(ro_err.kind(), ErrorKind::PermissionDenied);
+        let ow_sd = owner_only_sd(true).unwrap();
+        apply_protected_dacl(ro_wd.as_handle(), ow_sd.raw_descriptor()).unwrap();
     }
 
     #[test]
