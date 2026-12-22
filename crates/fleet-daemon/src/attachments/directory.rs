@@ -80,6 +80,10 @@ impl EntryToken {
         Ok(Self(Arc::new(file.try_clone()?)))
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "Windows reads the file identity here"
+    )]
     pub(super) fn from_owned(file: File) -> io::Result<Self> {
         Ok(Self(Arc::new(file)))
     }
