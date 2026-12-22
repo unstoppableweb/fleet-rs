@@ -22,7 +22,9 @@ use serde_json::json;
 use tokio::process::Command;
 
 use super::BenchEnv;
-use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts};
+use super::daemon::{
+    BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, SHUTDOWN_TO_EXIT_FLUSH_LABEL,
+};
 use super::report::{Report, Section, Slo};
 use super::sample::Sampler;
 use super::sessions::{kib_mib, ms};
@@ -30,27 +32,36 @@ use super::stats::{Summary, per_sec};
 use crate::cli::{WorktreeMode, WorktreesArgs};
 use crate::out::note;
 
-async fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=bench",
-            "-c",
-            "user.email=bench@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let null_path = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let hooks_path = format!("core.hooksPath={null_path}");
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "user.name=bench",
+        "-c",
+        "user.email=bench@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        &hooks_path,
+    ]);
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
+    cmd.args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_path)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(super::daemon::CREATE_NO_WINDOW);
+    cmd
+}
+
+async fn git(dir: &Path, args: &[&str]) -> Result<()> {
+    let out = git_command(dir, args).output().await?;
     if !out.status.success() {
         bail!(
             "git {args:?} failed: {}",
@@ -341,28 +352,24 @@ pub(super) async fn run(args: WorktreesArgs, bx: &BenchEnv) -> Result<Report> {
     }
     let cold_summary = Summary::of_durations(&cold);
     let mut sec = Section::new(format!("restart with {m_actual} worktrees"));
-    sec.num(
-        "SIGTERM to exit (flushes the status snapshot)",
-        ms(term),
-        "ms",
-    )
-    .num(
-        "first start (empty data root): spawn to ping",
-        ms(first_start),
-        "ms",
-    )
-    .num(
-        "cold start: spawn to first ping, p50 of 3",
-        cold_summary.p50_ms,
-        "ms",
-    )
-    .num("cold start: slowest of 3", cold_summary.max_ms, "ms")
-    .num(
-        "spawn to every worktree listed with a status, p50 of 3",
-        Summary::of_durations(&cached).p50_ms,
-        "ms",
-    )
-    .int("git spawns after the restart", spawns_after_restart, "");
+    sec.num(SHUTDOWN_TO_EXIT_FLUSH_LABEL, ms(term), "ms")
+        .num(
+            "first start (empty data root): spawn to ping",
+            ms(first_start),
+            "ms",
+        )
+        .num(
+            "cold start: spawn to first ping, p50 of 3",
+            cold_summary.p50_ms,
+            "ms",
+        )
+        .num("cold start: slowest of 3", cold_summary.max_ms, "ms")
+        .num(
+            "spawn to every worktree listed with a status, p50 of 3",
+            Summary::of_durations(&cached).p50_ms,
+            "ms",
+        )
+        .int("git spawns after the restart", spawns_after_restart, "");
     report.sections.push(sec);
 
     report.slo.push(Slo::below(
@@ -436,4 +443,36 @@ async fn wait_for_statuses(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsStr;
+
+    use fleet_test_tempdir as tempfile;
+
+    use super::git_command;
+
+    #[tokio::test]
+    async fn windows_git_command_enables_core_longpaths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cmd = git_command(dir.path(), &["status"]);
+        let args: Vec<&OsStr> = cmd.as_std().get_args().collect();
+        let longpaths_pos = args
+            .windows(2)
+            .position(|pair| pair == [OsStr::new("-c"), OsStr::new("core.longpaths=true")])
+            .expect("git command must pass -c core.longpaths=true");
+        let subcmd_pos = args
+            .iter()
+            .position(|arg| *arg == OsStr::new("status"))
+            .expect("git subcommand must be present");
+        assert!(longpaths_pos + 1 < subcmd_pos);
+
+        let out = git_command(dir.path(), &["config", "--get", "core.longpaths"])
+            .output()
+            .await
+            .expect("run git config --get core.longpaths");
+        assert!(out.status.success(), "git config query failed");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+    }
 }

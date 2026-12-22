@@ -620,12 +620,16 @@ impl Pool {
         key.dedicated = credential.is_some();
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
+        #[cfg(windows)]
+        let mut verified_command: Option<PathBuf> = None;
         loop {
             let reaped = inner.reaped.notified();
             tokio::pin!(reaped);
             reaped.as_mut().enable();
             // Release the placement lock before logging on unwind, too.
             let spawn_step;
+            #[cfg(windows)]
+            let mut verify_launch = false;
             let settings = {
                 let mut state = inner.state.lock();
                 let removals = inner.gateway_env.get().map(|names| names.read());
@@ -724,6 +728,10 @@ impl Pool {
                                 .count()
                                 >= MAX_POOLED_CHILDREN_PER_KEY
                     };
+                    #[cfg(windows)]
+                    let verify_now = agent.ri_fleet_home.is_some() && verified_command.is_none();
+                    #[cfg(not(windows))]
+                    let verify_now = false;
                     if at_capacity {
                         let reap_pending = list
                             .iter()
@@ -733,6 +741,13 @@ impl Pool {
                                 return Err(HarnessError::Unavailable(POOL_FULL.into()));
                             };
                             idle.retire();
+                        }
+                        None
+                    } else if verify_now {
+                        check_admission(build_check)?;
+                        #[cfg(windows)]
+                        {
+                            verify_launch = true;
                         }
                         None
                     } else {
@@ -754,6 +769,8 @@ impl Pool {
                                 id: inner.next_id.fetch_add(1, Ordering::Relaxed),
                                 key: key.clone(),
                                 agent: Arc::clone(agent),
+                                #[cfg(windows)]
+                                launch_command: verified_command.take(),
                                 env: canonical_env,
                                 inherited,
                                 supervisor: inner.supervisor.clone(),
@@ -778,6 +795,25 @@ impl Pool {
                     }
                 }
             };
+            #[cfg(windows)]
+            if verify_launch {
+                let verify = Arc::clone(agent);
+                let resolved = tokio::time::timeout_at(
+                    deadline,
+                    tokio::task::spawn_blocking(move || {
+                        verify.launch_command().map(std::path::Path::to_path_buf)
+                    }),
+                )
+                .await
+                .map_err(|_| HarnessError::Timeout("checking ri executable"))?
+                .map_err(|error| HarnessError::Unavailable(error.to_string()))??;
+                verified_command = Some(resolved);
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                verified_command = None;
+            }
             if let Some((native, fence)) = settings {
                 if let Some(sink) = model_choice {
                     let watched = Arc::clone(&fence);
@@ -1987,5 +2023,106 @@ mod tests {
                 &InheritedEnv::All { digest: [0; 32] }
             )
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn windows_ri_launch_check_runs_outside_pool_lock() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ri_exe = dir.path().join("ri.exe");
+        std::fs::write(&ri_exe, b"ri-v1").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = Arc::new(test_pool(supervisor.clone()));
+        let other = Arc::new(
+            AcpAgentConfig::new("other", "unused")
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let existing = test_connections(&pool, &other, 1).pop().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let mut ri = AcpAgentConfig::ri(&ri_exe, &home);
+        ri.launch_check_gate = Some(Arc::new(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
+        }));
+        let ri = Arc::new(ri);
+        let release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let ri_task = {
+            let pool = Arc::clone(&pool);
+            let ri = Arc::clone(&ri);
+            tokio::spawn(async move { pool.acquire(test_placement(&ri, None)).await })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ri launch check should enter blocking worker");
+
+        let other_acquire = {
+            let pool = Arc::clone(&pool);
+            let other = Arc::clone(&other);
+            tokio::spawn(async move { pool.acquire(test_placement(&other, None)).await })
+        };
+        let slot = tokio::time::timeout(Duration::from_millis(250), other_acquire)
+            .await
+            .expect("unrelated pool admission must not wait on ri launch check")
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(slot.connection(), &existing));
+        drop(slot);
+
+        let remove_task = {
+            let inner = Arc::clone(&pool.inner);
+            let key = existing.key.clone();
+            let id = existing.id;
+            tokio::task::spawn_blocking(move || inner.remove(&key, id))
+        };
+        tokio::time::timeout(Duration::from_millis(250), remove_task)
+            .await
+            .expect("unrelated connection removal must not wait on ri launch check")
+            .unwrap();
+        assert_eq!(pool.process_count(), 0);
+
+        drop(release_guard);
+        let intact = ri_task.await.unwrap().err();
+        assert!(
+            matches!(intact, Some(HarnessError::Launch { .. })),
+            "intact executable reaches spawn; got {intact:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let ri_replace = Arc::new(AcpAgentConfig::ri(&ri_exe, &home));
+        std::fs::rename(&ri_exe, dir.path().join("ri-old.exe")).unwrap();
+        std::fs::write(&ri_exe, b"ri-v2").unwrap();
+        let replaced = pool.acquire(test_placement(&ri_replace, None)).await.err();
+        assert!(
+            matches!(
+                replaced,
+                Some(HarnessError::Unavailable(ref msg))
+                    if msg.contains("Check [ri].binary and restart fleetd")
+            ),
+            "replaced executable must fail identity check; got {replaced:?}"
+        );
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.shutdown().await;
     }
 }

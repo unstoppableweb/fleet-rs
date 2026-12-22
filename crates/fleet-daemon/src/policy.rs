@@ -139,7 +139,7 @@ pub enum PersonOnly {
     /// proxy, managed MCP servers and their secrets.
     Routing,
     /// Code that loads into the person's sessions: the plugin catalog,
-    /// project plugin defaults, the Claude settings sources (hooks and
+    /// extension consent, project defaults, the Claude settings sources (hooks and
     /// permission allow rules), and imports (which can add all of these).
     Code,
     /// The daemon's own lifecycle: shutdown (after which a daemon started by
@@ -212,6 +212,9 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::RemoveMcpServer { .. }
         | R::SetMcpServerSecret { .. }
         | R::ClearMcpServerSecret { .. } => Authority::Person(PersonOnly::Routing),
+        R::UpdateSessionPlugins { patch, .. } if !patch.extensions.is_empty() => {
+            Authority::Person(PersonOnly::Code)
+        }
         R::AddPlugin { .. }
         | R::RemovePlugin { .. }
         | R::AddMarketplace { .. }

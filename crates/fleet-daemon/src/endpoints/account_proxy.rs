@@ -512,7 +512,7 @@ pub(super) async fn load(
     config: Vec<Connection>,
     configured_name: Option<CompactString>,
     config_names: &BTreeSet<&str>,
-    startup_env_names: &mut BTreeSet<String>,
+    startup_env_names: &mut super::StartupGatewayEnvNames,
 ) -> ProxyState {
     let stored = match kv_read::<StoredRow>(store, KV_CONNECTION).await {
         Some(row) => match normalize_url(&row.url) {
@@ -525,13 +525,18 @@ pub(super) async fn load(
                     .iter()
                     .find_map(|(p, _)| validate_profile(p).err());
                 if let Some(error) = invalid {
+                    #[cfg(windows)]
+                    startup_env_names.record_rejected(
+                        super::RejectedSource::StoredProxy,
+                        conn.key.as_ref().and_then(|key| key.0.strip_prefix("env:")),
+                    );
                     tracing::warn!(
                         reason = %error.message,
                         "the stored account proxy is ignored: its address fails the check `set` makes"
                     );
                     None
                 } else {
-                    startup_env_names.extend(
+                    startup_env_names.extend_shared(
                         conn.key
                             .as_ref()
                             .and_then(|key| key.0.strip_prefix("env:"))
@@ -557,6 +562,13 @@ pub(super) async fn load(
                 }
             }
             Err(error) => {
+                #[cfg(windows)]
+                startup_env_names.record_rejected(
+                    super::RejectedSource::StoredProxy,
+                    row.key_ref
+                        .as_ref()
+                        .and_then(|key| key.0.strip_prefix("env:")),
+                );
                 tracing::warn!(%error, "ignoring a stored account proxy with an unusable address");
                 None
             }

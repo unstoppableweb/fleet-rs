@@ -339,9 +339,16 @@ impl Link {
         let _ = rx.wait_for(|done| *done).await;
     }
 
-    /// Stops the actor immediately without emitting anything further.
-    pub(crate) fn abort(&self) {
+    /// Stops the actor immediately and waits for its task and exit guard to
+    /// drop without emitting anything further.
+    pub(crate) async fn abort_and_wait(self) {
         self.actor.abort();
+        let _ = self.actor.await;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.actor.abort_handle()
     }
 
     /// Spawns a watchdog that kills the process and the actor when a close
@@ -463,10 +470,11 @@ where
     };
     let guard = ExitGuard(Some(on_exit));
     let task = tokio::spawn(async move {
-        // Runs `on_exit` even when the task is aborted.
-        let _guard = guard;
+        // Runs `on_exit` even when the task is aborted, and before waiters see
+        // `finished` on a normal exit.
         let _managed = guard_managed;
         actor.run().await;
+        drop(guard);
         let _ = finished_tx.send(true);
     });
     Link {

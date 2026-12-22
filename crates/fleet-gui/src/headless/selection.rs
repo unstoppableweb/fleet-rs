@@ -407,8 +407,13 @@ fn caret_at_wraps(
     app: &mut HeadlessApp,
     shoot: &mut dyn FnMut(&mut HeadlessApp, &str) -> Result<()>,
 ) -> Result<()> {
+    const DOC_START: &str = if cfg!(target_os = "macos") {
+        "cmd-up"
+    } else {
+        "ctrl-home"
+    };
     app.type_in_composer(&format!("{LONG} {LONG}"));
-    app.press("cmd-up")?;
+    app.press(DOC_START)?;
     let probe = probe_of(app)?;
     let wraps = wrapped_rows(&probe);
     let visible = rows_in(probe.bounds.size.height, probe.line_height);
@@ -504,7 +509,7 @@ fn caret_at_wraps(
 
     // A selection across wrap starts paints the rows it covers.
     app.type_in_composer(&format!("{LONG} {LONG}"));
-    app.press("cmd-up")?;
+    app.press(DOC_START)?;
     let probe = probe_of(app)?;
     let (a, b) = (row_point(&probe, r1, 0.), row_point(&probe, r3, 0.));
     app.drag(a, b);

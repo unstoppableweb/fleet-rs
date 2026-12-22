@@ -229,6 +229,8 @@ pub(crate) struct ConnParams {
     pub(crate) id: u64,
     pub(crate) key: PoolKey,
     pub(crate) agent: Arc<AcpAgentConfig>,
+    #[cfg(windows)]
+    pub(crate) launch_command: Option<std::path::PathBuf>,
     /// Final canonicalized environment edits (`None` = remove), already merged
     /// with `agent.env`.
     pub(crate) env: CanonicalEnvEdits,
@@ -499,6 +501,8 @@ impl Connection {
             id,
             key,
             agent,
+            #[cfg(windows)]
+            launch_command,
             mut env,
             inherited,
             supervisor,
@@ -516,6 +520,14 @@ impl Connection {
             env.set(SESSION_CREDENTIAL_ENV.into(), value.clone());
             Secret::new(value)
         });
+        #[cfg(windows)]
+        let command = match launch_command {
+            Some(command) => command,
+            None => agent.launch_command()?.to_path_buf(),
+        };
+        #[cfg(windows)]
+        let spec = spawn_spec_canonical(&agent, &command, &inherited, &env);
+        #[cfg(not(windows))]
         let spec = spawn_spec_canonical(&agent, agent.launch_command()?, &inherited, &env);
         let spec = if key.routed {
             spec.stderr(fleet_proc::StdioMode::Null)
