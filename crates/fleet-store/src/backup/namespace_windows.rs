@@ -75,6 +75,7 @@ thread_local! {
     static FORCE_FILE_SYNC_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
     static FORCE_HIGH_FILE_ID: Cell<HighFileIdMode> = const { Cell::new(HighFileIdMode::Off) };
     static ZERO_SLEEP_RETRY: Cell<bool> = const { Cell::new(false) };
+    static INJECT_TARGET: Cell<Option<&'static str>> = const { Cell::new(None) };
     static INJECT_OPEN_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
     static INJECT_ADS_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
     static INJECT_ANY_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
@@ -84,7 +85,13 @@ thread_local! {
 #[cfg(test)]
 fn take_injected_os_err(
     slot: &'static std::thread::LocalKey<Cell<(i32, usize)>>,
+    leaf: Option<&OsStr>,
 ) -> io::Result<()> {
+    if let Some(want) = INJECT_TARGET.with(Cell::get)
+        && leaf != Some(OsStr::new(want))
+    {
+        return Ok(());
+    }
     let code = slot.with(|c| {
         let (code, rem) = c.get();
         if rem > 0 {
@@ -200,7 +207,7 @@ fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::R
     let leaf = name.as_ref();
     retry_sharing_open(|| {
         #[cfg(test)]
-        take_injected_os_err(&INJECT_OPEN_ERR)?;
+        take_injected_os_err(&INJECT_OPEN_ERR, Some(leaf))?;
         win_fs::open_child_no_follow(dir, leaf, acc, share, OE, ChildKind::File)
     })
 }
@@ -214,7 +221,7 @@ fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
     let leaf = name.as_ref();
     retry_sharing_open(|| {
         #[cfg(test)]
-        take_injected_os_err(&INJECT_ANY_ERR)?;
+        take_injected_os_err(&INJECT_ANY_ERR, Some(leaf))?;
         win_fs::open_child_no_follow(dir, leaf, acc, SHARE_ALL, OE, ChildKind::Any)
     })
 }
@@ -291,7 +298,9 @@ fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Resu
     let _ = is_dir;
     retry_sharing_open(|| {
         #[cfg(test)]
-        take_injected_os_err(&INJECT_ADS_ERR)?;
+        if !is_dir {
+            take_injected_os_err(&INJECT_ADS_ERR, Some(OsStr::new("file-ads")))?;
+        }
         win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
     })
 }
@@ -972,6 +981,7 @@ impl Namespace {
         live: &LiveFiles,
         hook: Hook<'_>,
     ) -> Result<Option<Self>> {
+        let _dl = with_deadline(active_deadline());
         let parent_path = fs::canonicalize(parent(database)).bctx(database, "resolve parent")?;
         let parent =
             win_fs::open_dir_walk_pinned_no_follow(&parent_path).bctx(database, "pin parent")?;
@@ -1670,7 +1680,7 @@ impl Namespace {
         self.ensure_registry_durable(l)?;
         retry_sharing_open(|| {
             #[cfg(test)]
-            take_injected_os_err(&INJECT_DELETE_ERR)?;
+            take_injected_os_err(&INJECT_DELETE_ERR, Some(n))?;
             win_fs::delete_handle(&file)
         })
         .bctx(&ep, "unlink owned file")?;
@@ -2360,7 +2370,7 @@ mod tests {
                 self.0.with(|c| c.set((0, 0)));
             }
         }
-        let _zs = set_flag(&ZERO_SLEEP_RETRY);
+        let zs = set_flag(&ZERO_SLEEP_RETRY);
         let dir = tempfile::tempdir().unwrap();
         let (db, live) = init_db(dir.path());
         let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
@@ -2424,17 +2434,20 @@ mod tests {
         let lock_err = LockedNamespace::acquire(&ns.directory, false, &live).unwrap_err();
         assert_eq!(lock_err.kind(), io::ErrorKind::WouldBlock);
 
-        // 6. One shared deadline governs open, ADS read, identity recheck, and delete during unlink.
-        for slot in [
-            &INJECT_OPEN_ERR,
-            &INJECT_ADS_ERR,
-            &INJECT_ANY_ERR,
-            &INJECT_DELETE_ERR,
+        // 6. One shared deadline governs open, ADS read, identity recheck, and delete on "stage".
+        for (slot, target, expected_op) in [
+            (&INJECT_OPEN_ERR, "stage", "open managed file"),
+            (&INJECT_ADS_ERR, "file-ads", "read managed gen"),
+            (&INJECT_ANY_ERR, "stage", "os error 32"),
+            (&INJECT_DELETE_ERR, "stage", "unlink owned file"),
         ] {
             let _dl = with_deadline(Instant::now());
+            INJECT_TARGET.with(|c| c.set(Some(target)));
             let _g = ErrGuard(slot);
             slot.with(|c| c.set((32, 1)));
-            assert!(ns.unlink(OsStr::new("stage"), id, &live).is_err());
+            let err = ns.unlink(OsStr::new("stage"), id, &live).unwrap_err();
+            INJECT_TARGET.with(|c| c.set(None));
+            assert!(err.to_string().contains(expected_op), "unexpected: {err}");
             assert_eq!(slot.with(Cell::get).1, 0);
             assert!(ns.path.join("stage").exists());
         }
@@ -2447,6 +2460,21 @@ mod tests {
             assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
             assert!(!ns.path.join("stage").exists());
         }
+
+        // 8. open_with_hook sets one shared deadline across all nested opens.
+        drop(zs);
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, live2) = init_db(dir2.path());
+        let _g = ErrGuard(&INJECT_OPEN_ERR);
+        let mut expire_and_inject = |bound, _: &Path| {
+            if bound == Boundary::NamespaceCreated {
+                std::thread::sleep(win_ipc_acl::SHARING_RETRY_BUDGET + Duration::from_millis(20));
+                INJECT_OPEN_ERR.with(|c| c.set((32, 1)));
+            }
+            Ok(())
+        };
+        assert!(Namespace::open_with_hook(&db2, true, &live2, &mut expire_and_inject).is_err());
+        assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 0);
     }
 
     fn seed_reopen_db(dir: &Path) -> (PathBuf, Connection, PathBuf) {
@@ -2594,9 +2622,30 @@ mod tests {
             assert!(b.copy_with_hook(&conn, 2, &mut stop).is_err());
         }
         assert!(failed.exists() && replacement.exists() && replacement != failed);
+        // Materialize a matching leftover stage file for the completed entry so reopen
+        // exercises the leftover-stage unlink path in Backups::recover.
+        let reg: Registry =
+            serde_json::from_slice(&fs::read(ns_dir.join("registry.json")).unwrap()).unwrap();
+        let completed = reg
+            .entries
+            .iter()
+            .find(|e| e.phase == Phase::Complete && ns_dir.join(&e.destination) == replacement)
+            .unwrap();
+        let leftover_stage = ns_dir.join(&completed.stage);
+        let stage_f = win_ipc_acl::create_private_file_new(&leftover_stage).unwrap();
+        stamp_ads(
+            &stage_f,
+            false,
+            completed.identity.generation.unwrap(),
+            false,
+        )
+        .unwrap();
+        drop(stage_f);
+        assert!(leftover_stage.exists());
+
         let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
         reopened.recover().unwrap();
-        assert!(!failed.exists());
+        assert!(!leftover_stage.exists() && !failed.exists());
         assert_eq!(read_rows(&prior), vec!["v1-row"]);
         assert_eq!(read_rows(&replacement), vec!["v1-row", "v2-row"]);
         assert!(!has_stage_file(&ns_dir));
