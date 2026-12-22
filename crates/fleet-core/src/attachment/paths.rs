@@ -1063,6 +1063,8 @@ pub fn reject_unc_or_device(path: &Path) -> io::Result<()> {
             Prefix::VerbatimDisk(drive) if raw.starts_with(br"\\?\") => drive,
             _ => return Err(non_local()),
         };
+        #[cfg(test)]
+        DRIVE_CLASSIFY_COUNT.with(|count| count.set(count.get() + 1));
         crate::win_fs::ensure_local_drive_letter(drive).map_err(|_| non_local())?;
     }
     Ok(())
@@ -1100,6 +1102,7 @@ impl<'a> SourceLocation<'a> {
 
     #[cfg(windows)]
     fn resolve_with_budget(path: &'a Path, budget: &ProbeBudget<'_>) -> io::Result<Self> {
+        budget.check()?;
         reject_unc_or_device(path)?;
         budget.check()?;
         let (mut handle, mut deferred_error, mut traversed_dirs) = (None, None, Vec::new());
@@ -3473,7 +3476,17 @@ impl PreparedAttachment {
         hook: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<(u64, Vec<u8>)> {
         let budget = ProbeBudget::system();
-        let guard = self.verify_windows_bounded(true, &budget)?;
+        self.prefix_windows_with_hook_bounded(limit, hook, &budget)
+    }
+
+    #[cfg(windows)]
+    fn prefix_windows_with_hook_bounded(
+        &self,
+        limit: usize,
+        hook: impl FnOnce(&Path) -> io::Result<()>,
+        budget: &ProbeBudget<'_>,
+    ) -> io::Result<(u64, Vec<u8>)> {
+        let guard = self.verify_windows_bounded(true, budget)?;
         let size = guard.size;
         let cap = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
         hook(&self.path)?;
@@ -3489,6 +3502,7 @@ impl PreparedAttachment {
         budget.check()?;
         let copy = self.clone();
         let parent_clone = clone_probe_handle(guard.parent.dir())?;
+        budget.check()?;
         let entry_clone = clone_probe_handle(&guard.entry)?;
         budget.run_cancellable_in(lane, move |cancelled, deadline| {
             let chk = || probe_step_check(cancelled, deadline);
@@ -3501,7 +3515,7 @@ impl PreparedAttachment {
             )
             .map(|_| ())
         })?;
-        let recheck = self.verify_windows_bounded(true, &budget)?;
+        let recheck = self.verify_windows_bounded(true, budget)?;
         if recheck.size != size {
             return Err(invalid_copy());
         }
@@ -3597,7 +3611,10 @@ fn bind_expected_parent_id_bounded(
     budget: &ProbeBudget<'_>,
 ) -> io::Result<(crate::win_fs::StableFileId, PathBuf)> {
     budget.check()?;
-    let lane = combine_no_follow_lane(classify_no_follow_lane(home), classify_no_follow_lane(path));
+    let home_lane = classify_no_follow_lane(home);
+    budget.check()?;
+    let path_lane = classify_no_follow_lane(path);
+    let lane = combine_no_follow_lane(home_lane, path_lane);
     let owned_home = home.to_path_buf();
     let owned_session = session_name.to_owned();
     let owned_path = path.to_path_buf();
@@ -7623,6 +7640,11 @@ mod tests {
         assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
         assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
 
+        // Expired source resolution returns TimedOut before reject_unc_or_device drive query.
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        assert_timeout(SourceLocation::resolve_with_budget(&note, &expired_budget).unwrap_err());
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 0);
+
         // Expiring after drive classification skips handle duplication in bounded_file_identity.
         let now_base = Instant::now();
         let clock_calls = std::sync::atomic::AtomicUsize::new(0);
@@ -7642,6 +7664,53 @@ mod tests {
         assert_timeout(bounded_file_identity(&opened, &note, &expiring_budget).unwrap_err());
         assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 1);
         assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 0);
+
+        // Expiring between consecutive drive queries in bind_expected_parent_id_bounded stops before the second.
+        let session_dir = fleet.join("attachments").join(sid.to_string());
+        fs::create_dir_all(&session_dir)?;
+        let stored_copy = session_dir.join("copy.txt");
+        fs::write(&stored_copy, b"ok")?;
+        let bind_clock_calls = std::sync::atomic::AtomicUsize::new(0);
+        let bind_clock = || {
+            if bind_clock_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                now_base
+            } else {
+                now_base + Duration::from_secs(5)
+            }
+        };
+        let bind_budget = ProbeBudget {
+            now: &bind_clock,
+            deadline: now_base + Duration::from_secs(1),
+        };
+        DRIVE_CLASSIFY_COUNT.with(|c| c.set(0));
+        assert_timeout(
+            bind_expected_parent_id_bounded(&fleet, &sid.to_string(), &stored_copy, &bind_budget)
+                .unwrap_err(),
+        );
+        assert_eq!(DRIVE_CLASSIFY_COUNT.with(std::cell::Cell::get), 1);
+
+        // Expiring between consecutive handle clones in PreparedAttachment::prefix skips the second clone.
+        let stored_file = fs::File::open(&stored_copy)?;
+        let prepared = PreparedAttachment::bind(&fleet, sid, &stored_copy, stored_file)?;
+        let prefix_deadline = Instant::now() + Duration::from_secs(5);
+        let prefix_clock = || {
+            if HANDLE_DUP_COUNT.with(std::cell::Cell::get) >= 1 {
+                prefix_deadline + Duration::from_secs(5)
+            } else {
+                Instant::now()
+            }
+        };
+        let prefix_budget = ProbeBudget {
+            now: &prefix_clock,
+            deadline: prefix_deadline,
+        };
+        HANDLE_DUP_COUNT.with(|c| c.set(0));
+        assert_timeout(
+            prepared
+                .prefix_windows_with_hook_bounded(2, |_| Ok(()), &prefix_budget)
+                .unwrap_err(),
+        );
+        assert_eq!(HANDLE_DUP_COUNT.with(std::cell::Cell::get), 1);
 
         // Prefix read stops before seek_read when the step check reports TimedOut.
         let id_checks = std::sync::atomic::AtomicUsize::new(0);
@@ -7842,6 +7911,7 @@ mod tests {
 
         let far_deadline = Instant::now() + Duration::from_secs(30);
         let full_opens = AtomicUsize::new(0);
+        crate::win_fs::reset_native_open_count();
         let _ = crate::win_fs::open_entry_walk_pinned_no_follow_counted_checked(
             &note,
             false,
@@ -7852,12 +7922,14 @@ mod tests {
         )?;
         let total_opens = full_opens.load(Ordering::Acquire);
         assert!(total_opens >= 6, "expected multi-component path walk");
+        assert_eq!(crate::win_fs::native_open_count(), total_opens);
 
-        // Cancel on component k = 3; components k+1..N perform zero OS opens.
+        // Cancel on attempt k = 3 before NtCreateFile; only the two earlier native opens run.
         let stop_at = 3usize;
         let cancelled = AtomicBool::new(false);
         let entry_opens = AtomicUsize::new(0);
         let chk_entry = || probe_step_check(&cancelled, far_deadline);
+        crate::win_fs::reset_native_open_count();
         let entry_err = crate::win_fs::open_entry_walk_pinned_no_follow_counted_checked(
             &note,
             false,
@@ -7872,12 +7944,14 @@ mod tests {
         assert_eq!(entry_err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(entry_err.to_string(), "attachment path check timed out");
         assert_eq!(entry_opens.load(Ordering::Acquire), stop_at);
+        assert_eq!(crate::win_fs::native_open_count(), 2);
         assert!(entry_opens.load(Ordering::Acquire) < total_opens);
 
         // Same stop rule applies to prefix walk and ancestor lookup.
         cancelled.store(false, Ordering::Release);
         let prefix_opens = AtomicUsize::new(0);
         let chk_prefix = || probe_step_check(&cancelled, far_deadline);
+        crate::win_fs::reset_native_open_count();
         let prefix_err =
             crate::win_fs::walk_existing_prefix_pinned_no_follow_no_retry_allow_short_counted_checked(
                 &note,
@@ -7891,6 +7965,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(prefix_err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(prefix_opens.load(Ordering::Acquire), stop_at);
+        assert_eq!(crate::win_fs::native_open_count(), 2);
 
         // Elapsed deadline stops before the first OS open even when cancellation flag is false.
         let expired = Instant::now()
@@ -7899,6 +7974,7 @@ mod tests {
         let not_cancelled = AtomicBool::new(false);
         let zero_opens = AtomicUsize::new(0);
         let chk_expired = || probe_step_check(&not_cancelled, expired);
+        crate::win_fs::reset_native_open_count();
         let expired_err = crate::win_fs::open_entry_walk_pinned_no_follow_counted_checked(
             &note,
             false,
@@ -7910,6 +7986,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(expired_err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(zero_opens.load(Ordering::Acquire), 0);
+        assert_eq!(crate::win_fs::native_open_count(), 0);
 
         let expired_budget = ProbeBudget::from_deadline(expired);
         let same_dir_err =

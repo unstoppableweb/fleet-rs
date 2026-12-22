@@ -458,6 +458,8 @@ unsafe fn open_rel_raw_checked(
     let a = if is_dir { 0x10 } else { 0x80 };
     let (hp, oap, ip, dp) = (&raw mut h, &raw mut oa, &raw mut iosb, disp as u32);
     chk()?;
+    #[cfg(test)]
+    NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
     // SAFETY: `dir`, `oa`, `us`, and caller-supplied `sd` remain valid across the call.
     let st = unsafe { NtCreateFile(hp, acc, oap, ip, null_mut(), a, share, dp, opt, n0, 0) };
     if st < 0 {
@@ -477,6 +479,18 @@ unsafe fn open_rel_raw_checked(
 
 pub(crate) type Step<'a> = &'a dyn Fn() -> io::Result<()>;
 const NOOP: Step<'static> = &|| Ok(());
+#[cfg(test)]
+thread_local! {
+    static NATIVE_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn reset_native_open_count() {
+    NATIVE_OPEN_COUNT.with(|c| c.set(0));
+}
+#[cfg(test)]
+pub(crate) fn native_open_count() -> usize {
+    NATIVE_OPEN_COUNT.with(std::cell::Cell::get)
+}
 pub(crate) fn open_rel_checked(
     dir: &File,
     name: Option<&OsStr>,
@@ -722,6 +736,8 @@ fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
 fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
     let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
     chk()?;
+    #[cfg(test)]
+    NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
     // SAFETY: `root_w` is NUL-terminated UTF-16.
     let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
     if raw == INVALID_H {
