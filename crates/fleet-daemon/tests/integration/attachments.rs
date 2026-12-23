@@ -1066,7 +1066,7 @@ async fn uploads_expire_without_restart() {
         let old = rig.stage(id, name, vec![2]).await.unwrap();
         let folder = std::fs::File::open(rig.dir(id)).unwrap();
         mark_old(&old.path);
-        tokio::time::advance(Duration::from_hours(1)).await;
+        tokio::time::advance(Duration::from_secs(3_601)).await;
         let deadline = Instant::now() + WAIT;
         while old.path.exists() || folder.try_lock_shared().is_err() {
             assert!(Instant::now() < deadline, "{name} did not expire");

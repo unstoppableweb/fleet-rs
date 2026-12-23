@@ -500,14 +500,11 @@ async fn direct_live_request_obeys_reach() {
             call(&mut higher.io, action(session)).await.unwrap(),
             ResponseBody::Ok
         );
-        match action(session) {
-            RequestBody::Interrupt { .. } => {
-                assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
-            }
-            _ => {
-                assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
-                assert!(staged.exists());
-            }
+        if matches!(action(session), RequestBody::Interrupt { .. }) {
+            assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
+        } else {
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+            assert!(staged.exists());
         }
     }
     let sessions = &fixture.rig.kernel.sessions;
