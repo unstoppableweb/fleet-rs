@@ -16485,6 +16485,11 @@ async fn busy_codex_requeues_only_unread_reports_after_completion() {
 }
 
 #[tokio::test]
+async fn busy_codex_delivers_once_after_a_slow_release_commit() {
+    busy_codex_command("slow").await;
+}
+
+#[tokio::test]
 async fn busy_codex_keeps_an_interrupted_report_fenced() {
     busy_codex_command("interrupt").await;
 }
@@ -16668,8 +16673,43 @@ async fn busy_codex_command(case: &str) {
                 .await
                 .unwrap();
             }
-            end(turn).await.unwrap();
-            if case == "unread" {
+            if case == "slow" {
+                use fleet_store::WriteCmd;
+
+                let sessions = &rig.kernel.sessions;
+                let (ending, proceed) = sessions.turn_settlement_gate().arm(parent);
+                let (past_release, finish) = sessions.turn_end_pause().arm(parent);
+                end(turn).await.unwrap();
+                ending.await.unwrap();
+                store.write(WriteCmd::Batch(Vec::new())).await.unwrap();
+                let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                store.try_write_nowait(WriteCmd::Batch(Vec::new())).unwrap();
+                wait_for("blocked writer", || async {
+                    (store.stats().queue_depth == 0).then_some(())
+                })
+                .await;
+                proceed.send(()).unwrap();
+                wait_for("release in writer queue", || async {
+                    (store.stats().queue_depth > 0).then_some(())
+                })
+                .await;
+                advance_retry_time(Duration::from_secs(6)).await;
+                past_release.await.unwrap();
+                let identity = pending[0].0;
+                let resolution = store
+                    .read(move |conn| steer::resolution(conn, identity))
+                    .await
+                    .unwrap();
+                assert_eq!(resolution, None);
+                assert!(inner.state.lock().notices[&parent].delivering);
+                assert!(sends.try_recv().is_err());
+                db.execute_batch("COMMIT").unwrap();
+                finish.send(()).unwrap();
+            } else {
+                end(turn).await.unwrap();
+            }
+            if matches!(case, "unread" | "slow") {
                 let wake = retry_dispatch(&mut sends).await;
                 assert_eq!(wake.session, parent);
                 let [ContentBlock::Text { text }] = wake.input.content.as_slice() else {
@@ -16679,8 +16719,7 @@ async fn busy_codex_command(case: &str) {
                     text.lines().next(),
                     Some("This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.")
                 );
-                let second = later.unwrap();
-                for id in [child, second] {
+                for id in [Some(child), later].into_iter().flatten() {
                     assert_eq!(text.matches(&format!("({id}) finished:")).count(), 1);
                 }
                 wake.reply.send(Ok(())).unwrap();
@@ -16691,7 +16730,7 @@ async fn busy_codex_command(case: &str) {
                 .await
                 .unwrap();
                 rig.finish_start_batch(parent, wake.turn).await;
-                for id in [child, second] {
+                for id in [Some(child), later].into_iter().flatten() {
                     let receipt = accepted_test_report(
                         store,
                         GenerationId {

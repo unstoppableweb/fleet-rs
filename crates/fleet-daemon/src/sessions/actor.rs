@@ -6243,14 +6243,41 @@ impl Actor {
             } else {
                 steer::Verdict::Unresolved
             };
+            if retry {
+                let store = self.env.deps.store.clone();
+                let shutdown = self.env.deps.shutdown.clone();
+                let identity = pending.identity;
+                tokio::spawn(async move {
+                    let command = steer_write(steer::Write::Resolve { identity, verdict });
+                    let mut write = std::pin::pin!(store.write(command));
+                    let release = async {
+                        let result = tokio::select! {
+                            result = &mut write => result,
+                            () = tokio::time::sleep(STEER_WRITE_BUDGET) => {
+                                tracing::warn!(parent = %identity.parent, "Codex report release still pending");
+                                write.await
+                            }
+                        };
+                        if result.is_err() {
+                            let read = store.read(move |conn| steer::resolution(conn, identity));
+                            let resolution = read.await.ok().flatten();
+                            return resolution.unwrap_or(steer::Resolution::Unresolved);
+                        }
+                        steer::Resolution::Released
+                    };
+                    if let Some(result) = shutdown.run_until_cancelled(release).await {
+                        let outcome = match result {
+                            steer::Resolution::Released => ReportSteerOutcome::ReleasedWithoutEcho,
+                            other => ReportSteerOutcome::Resolved(other),
+                        };
+                        let _ = pending.reply.send(Ok(outcome));
+                    }
+                });
+                return;
+            }
             let result = self.resolve_report_steer(pending.identity, verdict).await;
             self.note_report_steer_result(pending.identity, &pending.acceptance.reports, result);
-            let outcome = if retry && result == steer::Resolution::Released {
-                ReportSteerOutcome::ReleasedWithoutEcho
-            } else {
-                ReportSteerOutcome::Resolved(result)
-            };
-            let _ = pending.reply.send(Ok(outcome));
+            let _ = pending.reply.send(Ok(ReportSteerOutcome::Resolved(result)));
         }
     }
 

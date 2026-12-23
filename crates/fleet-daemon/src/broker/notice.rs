@@ -1168,6 +1168,7 @@ impl Inner {
                 }
                 Delivery::Later
             }
+            _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
                 if method == steer::Method::NativeWait
