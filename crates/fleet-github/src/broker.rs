@@ -495,7 +495,7 @@ impl Github {
             }
 
             self.if_current(generation, || {
-                self.observe_quota(&raw.headers, resource, Timestamp::now())
+                self.observe_quota(&raw.headers, resource, Timestamp::now());
             });
             if status.is_success()
                 && let Some(key) = etag_key.as_deref()
@@ -527,7 +527,7 @@ impl Github {
                 .flatten();
             if let Some(quota) = graphql_quota {
                 self.if_current(generation, || {
-                    self.observe_graphql_quota(quota.snapshot, Timestamp::now())
+                    self.observe_graphql_quota(quota.snapshot, Timestamp::now());
                 });
             }
             let remaining = if resource == Resource::Graphql {
