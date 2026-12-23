@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-struct SlowGithub {
+pub(crate) struct SlowGithub {
     url: String,
     started: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -28,7 +28,7 @@ impl Drop for SlowGithub {
 }
 
 impl SlowGithub {
-    async fn start() -> TestResult<Self> {
+    pub(crate) async fn start() -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let started = Arc::new(Semaphore::new(0));
@@ -69,6 +69,9 @@ impl SlowGithub {
                                             "isInMergeQueue": false, "mergeQueueEntry": null,
                                         });
                                         json!({"data": {
+                                            "repository": {"nameWithOwner":"acme/widgets", "pullRequest":{
+                                                "number":99, "headRefOid":"a".repeat(40), "title":"Live view"
+                                            }},
                                             "r0": {"b0": {"nodes": [pr.clone()]}, "b0_latest": {"nodes": [pr]}},
                                             "rateLimit": {"cost": 1, "limit": 5000, "remaining": 4321, "resetAt": "2099-01-01T00:00:00Z"},
                                         }})
@@ -102,12 +105,38 @@ impl SlowGithub {
         })
     }
 
-    fn config(&self) -> fleet_github::Config {
+    pub(crate) fn config(&self) -> fleet_github::Config {
         fleet_github::Config {
             api_base: self.url.clone(),
             graphql_url: format!("{}/graphql", self.url),
             ..Default::default()
         }
+    }
+
+    pub(crate) async fn track_local(&self, kernel: &crate::Kernel, path: &Path) -> TestResult {
+        let service = &kernel.deps.github;
+        until(|| service.status().auth == GithubAuth::Ready).await?;
+        kernel
+            .deps
+            .git
+            .run(GitCall::new(["init", "-q"]).cwd(path))
+            .await?;
+        set_origin(kernel, path, "widgets").await?;
+        let project = test_project(
+            path,
+            ProjectSource::Local {
+                path: path.to_owned(),
+            },
+        )?;
+        let id = project.id;
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertProject(project))
+            .await?;
+        service.track_repo(id, None, Some(&RepoId::new("acme", "widgets")));
+        self.release.add_permits(2);
+        Ok(())
     }
 
     async fn sweep_started(&self) -> TestResult {
@@ -116,6 +145,54 @@ impl SlowGithub {
             .forget();
         Ok(())
     }
+}
+
+pub(crate) async fn set_origin(
+    kernel: &crate::Kernel,
+    path: &Path,
+    repo: &str,
+) -> crate::ServiceResult<()> {
+    let url = format!("https://github.com/acme/{repo}.git");
+    kernel
+        .deps
+        .git
+        .run(GitCall::new(["config", "remote.origin.url", &url]).cwd(path))
+        .await
+        .map_err(|_| ServiceError::unavailable("cannot set fixture origin"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn github_pr_view_before_project_indexing() -> TestResult {
+    let stub = SlowGithub::start().await?;
+    let (_home, kernel, _driver, _row, _token) = driver_fixture_with_config(stub.config()).await?;
+    assert!(
+        kernel
+            .deps
+            .github
+            .inner
+            .projection
+            .read()
+            .repositories
+            .is_empty()
+    );
+    stub.release.add_permits(1);
+    let mut ctx = crate::ctx::RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let reply = kernel
+        .handle(
+            &ctx,
+            fleet_protocol::RequestBody::GithubPrView {
+                repo: "acme/widgets".into(),
+                number: 99,
+                fields: vec!["title".into()],
+            },
+        )
+        .await?;
+    assert!(matches!(reply, fleet_protocol::ResponseBody::GithubRead(
+        fleet_protocol::response::GithubRead::View { fields }) if fields["title"] == "Live view"));
+    kernel.shutdown().await;
+    Ok(())
 }
 
 async fn until(mut condition: impl FnMut() -> bool) -> TestResult {

@@ -1513,11 +1513,18 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     impl Fixture {
         async fn open(kind: HarnessKind, mode: PermissionMode, grant: bool) -> Self {
-            Self::open_with(kind, mode, grant, false).await
+            Self::open_with(kind, mode, grant, false, None).await
         }
 
         async fn for_calls() -> Self {
-            Self::open_with(HarnessKind::Claude, PermissionMode::FullAccess, true, true).await
+            Self::open_with(
+                HarnessKind::Claude,
+                PermissionMode::FullAccess,
+                true,
+                true,
+                None,
+            )
+            .await
         }
 
         async fn open_with(
@@ -1525,6 +1532,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             mode: PermissionMode,
             grant: bool,
             callable: bool,
+            github: Option<fleet_github::Config>,
         ) -> Self {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -1544,16 +1552,27 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                     });
                 }
             }
-            let kernel = crate::test_support::open(
-                Paths::new(dir.path().join("home")),
-                config,
-                DriverRegistry::new().with(Arc::new(LocalDriver(
-                    kind,
-                    FakeDriver::new(FakeConfig::default()),
-                ))),
-                fleet_proc::Supervisor::new(),
-            )
-            .await
+            let paths = Paths::new(dir.path().join("home"));
+            let drivers = DriverRegistry::new().with(Arc::new(LocalDriver(
+                kind,
+                FakeDriver::new(FakeConfig::default()),
+            )));
+            let supervisor = fleet_proc::Supervisor::new();
+            let kernel = if let Some(github) = github {
+                Kernel::open_with_github(
+                    paths,
+                    config,
+                    drivers,
+                    supervisor,
+                    github,
+                    Arc::new(fleet_github::StaticToken(Some(fleet_github::Token::new(
+                        "fixture",
+                    )))),
+                )
+                .await
+            } else {
+                crate::test_support::open(paths, config, drivers, supervisor).await
+            }
             .unwrap();
             let missing = dir.path().join("absent");
             for name in names {
@@ -2377,19 +2396,130 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         rig.kernel.shutdown().await;
     }
 
+    fn github_view() -> RequestBody {
+        RequestBody::GithubPrView {
+            repo: "acme/widgets".into(),
+            number: 99,
+            fields: vec!["title".into()],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_read_pending_first_write() {
+        use crate::github::tests::inflight::{SlowGithub, set_origin};
+        use fleet_core::Change;
+
+        let stub = SlowGithub::start().await.unwrap();
+        let rig = Fixture::open_with(
+            HarnessKind::Claude,
+            PermissionMode::FullAccess,
+            false,
+            false,
+            Some(stub.config()),
+        )
+        .await;
+        let kernel = &rig.kernel;
+        let path = rig.dir.path();
+        stub.track_local(kernel, path).await.unwrap();
+        for expected in [ErrorCode::NotFound, ErrorCode::Unauthorized] {
+            set_origin(kernel, path, "widgets").await.unwrap();
+            let change = async {
+                if expected == ErrorCode::NotFound {
+                    set_origin(kernel, path, "other").await?;
+                } else {
+                    let row = kernel
+                        .sessions
+                        .update_settings(
+                            rig.id,
+                            Change::Keep,
+                            Change::Keep,
+                            Some(PermissionMode::Ask),
+                            None,
+                        )
+                        .await?;
+                    assert_eq!(row.permission_mode, PermissionMode::Ask);
+                }
+                Ok(())
+            };
+            let reply = Box::pin(queued_reply(
+                Arc::clone(kernel),
+                rig.ctx.clone(),
+                github_view(),
+                false,
+                false,
+                Some(change),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(reply.result.unwrap_err().code, expected);
+        }
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_read_lower_mode_delegate() {
+        use fleet_core::Change;
+
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+        let sessions = &rig.kernel.sessions;
+        let request = serde_json::from_value(json!({
+            "harness":{"kind":"claude"}, "cwd":rig.dir.path(), "permission_mode":"ask", "no_endpoint":true
+        })).unwrap();
+        let child = sessions
+            .create_child(&RequestCtx::internal(), rig.id, request)
+            .await
+            .unwrap();
+        assert_eq!(child.parent, Some(rig.id));
+        assert_eq!(child.permission_mode, PermissionMode::Ask);
+        sessions
+            .update_settings(
+                rig.id,
+                Change::Keep,
+                Change::Keep,
+                Some(PermissionMode::Ask),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            sessions
+                .update_settings(
+                    child.id,
+                    Change::Keep,
+                    Change::Keep,
+                    Some(PermissionMode::FullAccess),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        let ctx = RequestCtx {
+            caller: Caller::Session(SessionCaller {
+                session: Some(child.id),
+                harness: Some(rig.root),
+                evidence: Evidence::Both,
+            }),
+            tool_credential_generation: sessions.run_tool_generation(child.id),
+            ..rig.ctx.clone()
+        };
+        assert!(ctx.tool_credential_generation.is_some());
+        assert_eq!(
+            rig.kernel
+                .handle(&ctx, github_view())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn github_read_caller_and_scope() {
         let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
         let read = async |ctx: &RequestCtx| {
             rig.kernel
-                .handle(
-                    ctx,
-                    RequestBody::GithubPrView {
-                        repo: "acme/untracked".into(),
-                        number: 42,
-                        fields: vec!["title".into()],
-                    },
-                )
+                .handle(ctx, github_view())
                 .await
                 .unwrap_err()
                 .code

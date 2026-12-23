@@ -1275,12 +1275,12 @@ fn auth_refresh_deadline(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::test_tempdir as tempfile;
 
     use super::*;
 
-    mod inflight;
+    pub(crate) mod inflight;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1315,6 +1315,22 @@ mod tests {
         .await
     }
 
+    fn test_project(home: &Path, source: ProjectSource) -> TestResult<Project> {
+        Ok(Project {
+            id: ProjectId::new(),
+            slug: fleet_core::Slug::parse("pr-review").ok_or("invalid fixture slug")?,
+            name: "PR review".into(),
+            source,
+            mirror_path: home.join("mirror.git"),
+            default_branch: "main".into(),
+            local_repo: None,
+            state: fleet_core::model::ProjectState::Ready,
+            created_at: fleet_core::Timestamp::now(),
+            rank: None,
+            reuse: fleet_core::model::WorktreeReuse::default(),
+        })
+    }
+
     async fn driver_fixture_with_config(mut github: fleet_github::Config) -> TestResult<Fixture> {
         github.token_cache = Duration::ZERO;
         let home = tempfile::tempdir()?;
@@ -1344,21 +1360,12 @@ mod tests {
             }
         })
         .await?;
-        let project = Project {
-            id: ProjectId::new(),
-            slug: fleet_core::Slug::parse("pr-review").ok_or("invalid fixture slug")?,
-            name: "PR review".into(),
-            source: ProjectSource::Remote {
+        let project = test_project(
+            home.path(),
+            ProjectSource::Remote {
                 url: "https://github.com/acme/widgets.git".into(),
             },
-            mirror_path: home.path().join("mirror.git"),
-            default_branch: "main".into(),
-            local_repo: None,
-            state: fleet_core::model::ProjectState::Ready,
-            created_at: fleet_core::Timestamp::now(),
-            rank: None,
-            reuse: fleet_core::model::WorktreeReuse::default(),
-        };
+        )?;
         let row = Worktree {
             pinned: false,
             base_branch: None,
