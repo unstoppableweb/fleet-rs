@@ -414,7 +414,7 @@ async fn environment_and_global_flags() -> Result<()> {
     assert!(read.contains("GIT_PAGER=cat"));
     assert!(read.contains("GIT_CONFIG_GLOBAL=/dev/null"));
     assert!(read.contains(
-        "ARGS -c core.fsmonitor=false -c core.hooksPath=/dev/null --git-dir=/m.git status"
+        "ARGS -c core.fsmonitor=false -c core.preloadIndex=false -c core.hooksPath=/dev/null --git-dir=/m.git status"
     ));
     let write = runner
         .run_mut(Path::new("/m.git"), GitCall::new(["config", "a", "b"]))
