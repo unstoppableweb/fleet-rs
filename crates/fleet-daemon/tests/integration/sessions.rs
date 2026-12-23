@@ -15918,7 +15918,7 @@ mod leases {
                     .unwrap();
                 collect_until(&mut events, |label| label == "turn_ended:completed").await;
             }
-            assert!(sessions.get(owner).await.unwrap().background.is_empty());
+            assert_eq!(sessions.get(owner).await.unwrap().background, Vec::new());
             assert_eq!(sessions.run_idle_park().await, 0);
             assert!(sessions.park(owner).await.is_err());
             for (index, job) in [second, first].into_iter().enumerate() {
