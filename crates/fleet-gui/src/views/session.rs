@@ -123,6 +123,7 @@ struct ApprovalText {
 fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> ApprovalText {
     use serde_json::Value;
     let mut text = ApprovalText::default();
+    let mut omitted = Vec::new();
     let ApprovalSubject::Tool { input, title, .. } = &request.subject else {
         return text;
     };
@@ -134,9 +135,11 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
             // Keep even null, false and empty fields: only the tool knows if absence means the same.
             for (key, value) in map {
                 let raw = value.as_str().filter(|s| !s.is_empty());
+                let mut listed = false;
                 if let Some(files) = value.as_array()
                     && (key == "changes" || files.iter().any(|file| file["path"].is_string()))
                 {
+                    listed = !files.is_empty() && files.iter().all(|file| file["path"].is_string());
                     targets.extend(files.iter().map(|file| {
                         let kind = file["kind"].as_str().unwrap_or("File");
                         let path = file["path"].as_str().map(str::escape_debug);
@@ -170,7 +173,9 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                     "! Not shown" => "Not shown",
                     _ if key.ends_with("ermissions") && value.is_object() => "Extra access",
                     _ => {
-                        fields.push(format!("{}: {value}", key.escape_debug()));
+                        let fold = listed && !expanded;
+                        let dest = if fold { &mut omitted } else { &mut fields };
+                        dest.push(format!("{}: {value}", key.escape_debug()));
                         continue;
                     }
                 };
@@ -189,7 +194,8 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         other => text.main = other.to_string(),
     }
     let mut left = 64 * 1024;
-    let mut hidden = 0;
+    let newlines = omitted.len().saturating_sub(text.fields.is_empty().into());
+    let mut hidden = newlines + omitted.iter().map(|raw| raw.chars().count()).sum::<usize>();
     let first = [&mut text.warnings, &mut text.targets];
     let rest = [&mut text.main, &mut text.fields];
     for (index, part) in first.into_iter().chain(rest).enumerate() {
@@ -204,6 +210,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
             part.truncate(end);
         }
     }
+    text.limited |= omitted.iter().map(String::len).sum::<usize>() + newlines > left;
     if hidden > 0 {
         let count = crate::format::int(hidden as u64);
         let suffix = if hidden == 1 { "" } else { "s" };
@@ -4007,6 +4014,14 @@ mod tests {
         assert!(text.main.len() + text.fields.len() + text.warnings.len() <= 65_536);
         let note = "Not shown: 328,183 characters. The complete text cannot be shown here.";
         assert_eq!(text.hidden.as_deref(), Some(note));
+        let files = sample::approval_with(serde_json::json!({"changes":[{"path":"界"}]}));
+        let short = approval_text(&files, cwd, false);
+        assert!(short.fields.is_empty());
+        assert_eq!(short.hidden.unwrap(), "Not shown: 23 characters");
+        let raw = r#"changes: [{"path":"界"}]"#;
+        assert_eq!(approval_text(&files, cwd, true).fields, raw);
+        let mixed = sample::approval_with(serde_json::json!({"changes":[{"path":"a"},{}]}));
+        assert!(!approval_text(&mixed, cwd, false).fields.is_empty());
     }
 
     #[cfg(debug_assertions)]
