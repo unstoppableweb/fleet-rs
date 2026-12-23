@@ -72,6 +72,10 @@ fn with_budget(overall: Option<Duration>, step: Option<Duration>) -> BudgetScope
         Some(_) => BudgetScope(0),
     })
 }
+pub(super) fn with_migration_wait_budget<T>(f: impl FnOnce() -> T) -> T {
+    let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+    f()
+}
 fn remaining_wait() -> Duration {
     WAIT_BUDGET.with(|c| match c.get() {
         Some(WaitBudget(o, s)) => s.map_or(o, |s| s.min(o)),
@@ -80,12 +84,9 @@ fn remaining_wait() -> Duration {
 }
 fn consume_wait(d: Duration) {
     WAIT_BUDGET.with(|c| {
-        if let Some(WaitBudget(o, s)) = c.get() {
-            c.set(Some(WaitBudget(
-                o.saturating_sub(d),
-                s.map(|x| x.saturating_sub(d)),
-            )));
-        }
+        c.set(c.get().map(|WaitBudget(o, s)| {
+            WaitBudget(o.saturating_sub(d), s.map(|x| x.saturating_sub(d)))
+        }));
     });
 }
 fn spend_wait(delay_ms: &mut u64, pause: &mut impl FnMut(Duration)) -> bool {
@@ -93,6 +94,7 @@ fn spend_wait(delay_ms: &mut u64, pause: &mut impl FnMut(Duration)) -> bool {
     if rem.is_zero() {
         return false;
     }
+    // The initial yield_now() is not charged against the wait budget.
     if *delay_ms == 0 {
         std::thread::yield_now();
         *delay_ms = 1;
@@ -130,6 +132,7 @@ thread_local! {
     static ON_DELETE_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static ON_OPEN_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static ON_DOTGEN_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static ON_DOTGEN_REOPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn try_mut_op(leaf: &OsStr, op: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -317,9 +320,13 @@ fn is_refs_volume(handle: &File) -> io::Result<bool> {
     win_fs::volume_is_refs(handle)
 }
 
+pub(super) fn refs_unsupported_err() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, REFS_UNSUPPORTED)
+}
+
 fn require_not_refs(handle: &File) -> io::Result<()> {
     if is_refs_volume(handle)? {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, REFS_UNSUPPORTED));
+        return Err(refs_unsupported_err());
     }
     Ok(())
 }
@@ -375,7 +382,7 @@ fn classify_generation(b: &[u8]) -> io::Result<DirGen> {
     if let Some(id) = decode_generation(b) {
         Ok(DirGen::Valid(id))
     } else if b.is_empty() || (b.len() < 17 && b[0] == 2) {
-        Ok(DirGen::Incomplete)
+        Ok(DirGen::Incomplete(None))
     } else {
         Err(invalid("malformed ownership generation"))
     }
@@ -421,7 +428,10 @@ fn stamp_ads(handle: &File, is_dir: bool, token: Uuid, recover: bool) -> io::Res
     let acc = win_fs::FILE_WRITE_DATA | if recover { win_fs::FILE_READ_DATA } else { 0 };
     let mut s = open_ads(handle, is_dir, acc, !recover)?;
     if recover {
-        if classify_generation(&read_bounded_from_zero(&s, 18)?)? != DirGen::Incomplete {
+        if !matches!(
+            classify_generation(&read_bounded_from_zero(&s, 18)?)?,
+            DirGen::Incomplete(_)
+        ) {
             return Err(invalid("existing generation is not incomplete"));
         }
         s.set_len(0)?;
@@ -434,7 +444,7 @@ fn stamp_ads(handle: &File, is_dir: bool, token: Uuid, recover: bool) -> io::Res
 enum DirGen {
     Missing,
     Valid(Uuid),
-    Incomplete,
+    Incomplete(Option<StableFileId>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirGenMode {
@@ -465,11 +475,16 @@ fn inspect_dir_generation(dir: &File, live: &LiveFiles) -> io::Result<(DirGen, D
                 Err(e) => return Err(e),
             };
             verify_private_handle(&file, false)?;
-            if live.protects(handle_identity(&file)?.1)? {
+            let (dot_stable, dot_id) = handle_identity(&file)?;
+            if live.protects(dot_id)? {
                 return Err(invalid(".generation aliases live file"));
             }
             let b = read_bounded_from_zero(&file, 18)?;
-            Ok((classify_generation(&b)?, DirGenMode::DotGeneration))
+            let state = match classify_generation(&b)? {
+                DirGen::Incomplete(_) => DirGen::Incomplete(Some(dot_stable)),
+                other => other,
+            };
+            Ok((state, DirGenMode::DotGeneration))
         }
         Err(e) => Err(e),
     }
@@ -520,7 +535,7 @@ type Hook<'a> = &'a mut dyn FnMut(Boundary, &Path) -> Result<()>;
 fn stamp_dir_generation(
     dir: &File,
     m: DirGenMode,
-    recover: bool,
+    prior: DirGen,
     p: &Path,
     lock: &LockedNamespace,
     live: &LiveFiles,
@@ -529,7 +544,8 @@ fn stamp_dir_generation(
     let token = Uuid::now_v7();
     let mut id = id_from_stable(stable_id_of(dir).bctx(p, "ns id")?)?;
     match m {
-        DirGenMode::Ads => stamp_ads(dir, true, token, recover).bctx(p, "stamp dir generation")?,
+        DirGenMode::Ads => stamp_ads(dir, true, token, matches!(prior, DirGen::Incomplete(_)))
+            .bctx(p, "stamp dir generation")?,
         DirGenMode::DotGeneration => {
             let (gp, np) = (p.join(DOT_GEN), p.join("registry.next"));
             if let Some((old, _, _, _)) =
@@ -554,30 +570,33 @@ fn stamp_dir_generation(
             if cur_id != staged_id {
                 return fail(&np, "verify gen scratch", "scratch changed");
             }
-            if recover {
-                let acc = DEL_ACC | win_fs::FILE_READ_DATA;
-                let (cur_f, _, cur_dot_id, _) = open_verified_file_with(
-                    dir,
-                    p,
-                    OsStr::new(DOT_GEN),
-                    acc,
-                    SHARE_NO_DELETE,
-                    live,
-                )?
-                .ok_or_else(|| error(&gp, "verify incomplete .generation", "missing"))?;
+            if let DirGen::Incomplete(expected_id) = prior {
+                let Some(expected_id) = expected_id else {
+                    return fail(&gp, "verify incomplete .generation", "missing id");
+                };
+                #[cfg(test)]
+                if let Some(cb) = ON_DOTGEN_REOPEN.with(|c| c.borrow_mut().take()) {
+                    cb();
+                }
+                let (dot, acc) = (OsStr::new(DOT_GEN), DEL_ACC | win_fs::FILE_READ_DATA);
+                let Some((cur_f, _, cur_dot_id, _)) =
+                    open_verified_file_with(dir, p, dot, acc, SHARE_NO_DELETE, live)?
+                else {
+                    return fail(&gp, "verify incomplete .generation", "missing");
+                };
+                if cur_dot_id != expected_id {
+                    return fail(&gp, "verify incomplete .generation", ".generation changed");
+                }
                 let cur_b = read_bounded_from_zero(&cur_f, 18).bctx(&gp, "read .generation")?;
-                if classify_generation(&cur_b).bctx(&gp, "classify .generation")?
-                    != DirGen::Incomplete
-                {
+                let kind = classify_generation(&cur_b).bctx(&gp, "classify .generation")?;
+                if !matches!(kind, DirGen::Incomplete(_)) {
                     return fail(&gp, "verify incomplete .generation", "not incomplete");
                 }
                 if stable_at(dir, DOT_GEN).bctx(&gp, "recheck .generation")? != Some(cur_dot_id) {
                     return fail(&gp, "recheck .generation", ".generation changed");
                 }
-                retry_sharing_open(|| {
-                    try_mut_op(OsStr::new(DOT_GEN), || win_fs::delete_handle(&cur_f))
-                })
-                .bctx(&gp, "remove incomplete .generation")?;
+                retry_sharing_open(|| try_mut_op(dot, || win_fs::delete_handle(&cur_f)))
+                    .bctx(&gp, "remove incomplete .generation")?;
                 drop(cur_f);
             }
             #[cfg(test)]
@@ -880,7 +899,7 @@ fn read_pending_marker(dir: &File, path: &Path, live: &LiveFiles) -> Result<Opti
     let mut dir_id = id_from_stable(stable_id_of(dir).bctx(path, "read journal dir id")?)?;
     dir_id.generation = match dir_gen {
         DirGen::Valid(token) => Some(token),
-        DirGen::Missing | DirGen::Incomplete => None,
+        DirGen::Missing | DirGen::Incomplete(_) => None,
     };
     if binding.format != 2 || !binding.namespace.same_generation(dir_id) {
         return fail(&jp, "validate binding journal", "namespace gen mismatch");
@@ -1116,6 +1135,10 @@ pub(super) struct Namespace {
 }
 
 impl Namespace {
+    pub(super) fn require_not_refs(&self) -> io::Result<()> {
+        require_not_refs(&self.directory)
+    }
+
     pub(super) fn open(database: &Path, create: bool, live: &LiveFiles) -> Result<Option<Self>> {
         Self::open_with_hook(database, create, live, &mut |_, _| Ok(()))
     }
@@ -1174,9 +1197,11 @@ impl Namespace {
                 Err(e) => (None, None, Some(e)),
             };
         let (bootstrap, no_err) = (binding.is_none(), parse_error.is_none());
+        if create {
+            require_not_refs(parent.dir())?;
+        }
         let (directory, dir_stable, mut dir_base_id) = if bootstrap && create && no_err {
             require_named_streams(parent.dir()).bctx(&path, "check volume named streams")?;
-            require_not_refs(parent.dir())?;
             id_from_stable(parent_stable)?;
             match win_ipc_acl::create_private_child_dir_new(parent.dir(), &dir_name) {
                 Ok(fresh) => {
@@ -1276,13 +1301,12 @@ impl Namespace {
                     dir_base_id.generation = Some(token);
                     dir_base_id
                 }
-                DirGen::Missing | DirGen::Incomplete => {
+                DirGen::Missing | DirGen::Incomplete(_) => {
                     verify_pins(&pin, &directory).bctx(&path, "verify before stamping")?;
-                    let recover = dir_gen == DirGen::Incomplete;
                     stamp_dir_generation(
                         &directory,
                         dir_gen_mode,
-                        recover,
+                        dir_gen,
                         &path,
                         &lock,
                         live,
@@ -2752,11 +2776,8 @@ mod tests {
             assert_ne!(after.inode, new_id.inode);
 
             // Same-generation replacement during open_file sharing retry is spared.
-            let (_og, sp3, alt3) = (
-                ErrGuard(&INJECT_OPEN_ERR),
-                ns.path.join("stage"),
-                ns.path.join("stage.alt2"),
-            );
+            let _og = ErrGuard(&INJECT_OPEN_ERR);
+            let (sp3, alt3) = (ns.path.join("stage"), ns.path.join("stage.alt2"));
             INJECT_TARGET.with(|c| c.set(Some("stage")));
             INJECT_OPEN_ERR.with(|c| c.set((32, 1)));
             ON_OPEN_RETRY.with(|c| {
@@ -2771,31 +2792,29 @@ mod tests {
             assert!(!ns.unlink(OsStr::new("stage"), after, &live).unwrap());
             INJECT_TARGET.with(|c| c.set(None));
             let after = ns.identity(OsStr::new("stage"), &live).unwrap().unwrap();
-            assert_eq!(after.generation, new_id.generation);
-            assert_ne!(after.inode, new_id.inode);
+            assert!(after.generation == new_id.generation && after.inode != new_id.inode);
 
             INJECT_DELETE_ERR.with(|c| c.set((32, 2)));
             assert!(ns.unlink(OsStr::new("stage"), after, &live).unwrap());
-            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
-            assert!(!ns.path.join("stage").exists());
+            assert!(INJECT_DELETE_ERR.with(Cell::get).1 == 0 && !ns.path.join("stage").exists());
         }
 
         // 8a-b. 2s wait-between-tries cap halts retries; slow flushes (> 2s) do not consume it.
         {
             let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+            let err32 = || Err::<(), _>(io::Error::from_raw_os_error(32));
             for _ in 0..8 {
-                let e = retry_sharing_open(|| Err::<(), _>(io::Error::from_raw_os_error(32)));
-                assert_eq!(e.unwrap_err().raw_os_error(), Some(32));
+                assert_eq!(
+                    retry_sharing_open(err32).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
             }
-            let mut late = 0usize;
-            assert!(
-                retry_sharing_open(|| {
-                    late += 1;
-                    Err::<(), _>(io::Error::from_raw_os_error(32))
-                })
-                .is_err()
-            );
-            assert!(remaining_wait().is_zero() && late == 1);
+            let late = Cell::new(0usize);
+            let hit = retry_sharing_open(|| {
+                late.set(late.get() + 1);
+                err32()
+            });
+            assert!(hit.is_err() && remaining_wait().is_zero() && late.get() == 1);
         }
         drop(zs);
         let dir2 = tempfile::tempdir().unwrap();
@@ -3018,151 +3037,150 @@ mod tests {
 
     #[test]
     fn dot_generation_recovery_retries_and_refs_checks() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::{Arc, atomic::*};
+        use tracing::{Event, Level, Metadata, Subscriber, field::*, span::*};
         struct WarnCount(Arc<AtomicUsize>);
-        impl tracing::field::Visit for WarnCount {
-            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        impl Visit for WarnCount {
+            fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
                 if f.name() == "message" && format!("{v:?}").contains("ReFS") {
                     self.0.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
-        impl tracing::Subscriber for WarnCount {
-            fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
-                *m.level() == tracing::Level::WARN
+        impl Subscriber for WarnCount {
+            fn enabled(&self, m: &Metadata<'_>) -> bool {
+                *m.level() == Level::WARN
             }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
             }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, e: &tracing::Event<'_>) {
-                if *e.metadata().level() == tracing::Level::WARN {
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, e: &Event<'_>) {
+                if *e.metadata().level() == Level::WARN {
                     e.record(&mut WarnCount(Arc::clone(&self.0)));
                 }
             }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
         }
-        let mk_inc = |dir: &Path| {
-            let (db, live) = init_db(dir);
-            let (ns_p, dh) = mk_ns_dir(&db);
-            drop(dh);
+        let dir = tempfile::tempdir().unwrap();
+        let wr_priv = |p: &Path, b: &[u8]| {
+            let mut f = win_ipc_acl::create_private_file_new(p).unwrap();
+            f.write_all(b).unwrap();
+            f
+        };
+        let mk_inc = |tag: &str| {
+            let sub = dir.path().join(tag);
+            fs::create_dir(&sub).unwrap();
+            let (db, live) = init_db(&sub);
+            let (ns_p, _) = mk_ns_dir(&db);
             let gp = ns_p.join(DOT_GEN);
-            win_ipc_acl::create_private_file_new(&gp)
-                .unwrap()
-                .write_all(&[2u8])
-                .unwrap();
+            drop(wr_priv(&gp, &[2u8]));
             (db, live, ns_p, gp)
         };
+        let open_ok = |db: &Path, l: &LiveFiles| Namespace::open(db, true, l).unwrap().unwrap();
+        let set_del = |t, c, n| {
+            INJECT_TARGET.with(|x| x.set(t));
+            INJECT_DELETE_ERR.with(|e| e.set((c, n)));
+        };
+        let is_refs_err = |e: &StoreError| {
+            matches!(e, StoreError::Io(i) if i.kind() == io::ErrorKind::Unsupported)
+                && e.to_string().contains(REFS_UNSUPPORTED)
+        };
+        macro_rules! cb {
+            ($s:ident, $b:expr) => {
+                $s.with(|c| *c.borrow_mut() = Some(Box::new($b)));
+            };
+        }
         let _zs = set_flag(&ZERO_SLEEP_RETRY);
         {
             let _fb = set_flag(&FORCE_NO_DIR_ADS);
             // 1. Swapping .generation before publish stops with AlreadyExists.
-            let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let (db, live, _, gp) = mk_inc(d1.path());
+            let (db, live, _, gp) = mk_inc("d1");
             let (swapped, gp_h) = (encode_generation(Uuid::now_v7()), gp.clone());
-            ON_DOTGEN_PUBLISH.with(|c| {
-                *c.borrow_mut() = Some(Box::new(move || {
-                    win_ipc_acl::create_private_file_new(&gp_h)
-                        .unwrap()
-                        .write_all(&swapped)
-                        .unwrap();
-                }));
-            });
+            cb!(ON_DOTGEN_PUBLISH, move || drop(wr_priv(&gp_h, &swapped)));
             let err = Namespace::open(&db, true, &live).unwrap_err().to_string();
-            assert!(
-                (err.contains("already exists") || err.contains("183"))
-                    && fs::read(&gp).unwrap() == swapped,
-                "{err}"
-            );
-
+            assert!(err.contains("already exists") || err.contains("183"));
+            assert_eq!(fs::read(&gp).unwrap(), swapped);
             // 2. Failed rename after delete leaves DirGen::Missing and next open repairs.
-            let (db, live, _, gp) = mk_inc(d2.path());
-            ON_DOTGEN_PUBLISH.with(|c| {
-                *c.borrow_mut() = Some(Box::new(|| {
-                    INJECT_TARGET.with(|t| t.set(Some(DOT_GEN)));
-                    INJECT_DELETE_ERR.with(|e| e.set((5, 1)));
-                }));
-            });
+            let (db, live, _, gp) = mk_inc("d2");
+            cb!(ON_DOTGEN_PUBLISH, move || set_del(Some(DOT_GEN), 5, 1));
             assert!(Namespace::open(&db, true, &live).is_err());
-            INJECT_TARGET.with(|t| t.set(None));
-            INJECT_DELETE_ERR.with(|e| e.set((0, 0)));
-            assert!(
-                !gp.exists()
-                    && Namespace::open(&db, true, &live)
-                        .unwrap()
-                        .unwrap()
-                        .directory_identity
-                        .generation
-                        .is_some()
-                    && gp.is_file()
-            );
-
+            set_del(None, 0, 0);
+            assert!(!gp.exists() && open_ok(&db, &live).directory_identity.generation.is_some());
+            assert!(gp.is_file());
             // 3. Sharing retries on scratch delete, .generation delete & publish, recover_slots.
-            let (d3, d4) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let (db, live, ns_p, _) = mk_inc(d3.path());
+            let (db, live, ns_p, _) = mk_inc("d3");
             drop(win_ipc_acl::create_private_file_new(&ns_p.join("registry.next")).unwrap());
-            INJECT_TARGET.with(|t| t.set(Some("registry.next")));
-            INJECT_DELETE_ERR.with(|e| e.set((32, 2)));
-            ON_DOTGEN_PUBLISH.with(|c| {
-                *c.borrow_mut() = Some(Box::new(|| {
-                    assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
-                    INJECT_TARGET.with(|t| t.set(Some(DOT_GEN)));
-                    INJECT_DELETE_ERR.with(|e| e.set((32, 2)));
-                }));
+            set_del(Some("registry.next"), 32, 2);
+            cb!(ON_DOTGEN_PUBLISH, move || {
+                assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
+                set_del(Some(DOT_GEN), 32, 2);
             });
-            let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+            let ns = open_ok(&db, &live);
             assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
             drop(mk(&ns, "stage", &live).0);
-            INJECT_TARGET.with(|t| t.set(Some("stage")));
-            INJECT_DELETE_ERR.with(|e| e.set((32, 2)));
+            set_del(Some("stage"), 32, 2);
             ns.recover_slots(&Registry::default(), &live).unwrap();
-            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
-            assert!(!ns.path.join("stage").exists());
-
-            let (db, live, _, _) = mk_inc(d4.path());
-            INJECT_TARGET.with(|t| t.set(Some(DOT_GEN)));
-            INJECT_DELETE_ERR.with(|e| e.set((32, 2)));
-            assert!(
-                Namespace::open(&db, true, &live)
-                    .unwrap()
-                    .unwrap()
-                    .directory_identity
-                    .generation
-                    .is_some()
-            );
-            INJECT_TARGET.with(|t| t.set(None));
-            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
+            assert!(INJECT_DELETE_ERR.with(Cell::get).1 == 0 && !ns.path.join("stage").exists());
+            let (db, live, _, _) = mk_inc("d4");
+            set_del(Some(DOT_GEN), 32, 2);
+            assert!(open_ok(&db, &live).directory_identity.generation.is_some());
+            set_del(None, 0, 0);
+            // 4. Swapping .generation with another incomplete file before reopen refuses without delete.
+            let (db, live, _, gp) = mk_inc("d5");
+            let (gp_sw, sw_id) = (gp.clone(), std::rc::Rc::new(Cell::new(None)));
+            let sw_c = std::rc::Rc::clone(&sw_id);
+            cb!(ON_DOTGEN_REOPEN, move || {
+                fs::remove_file(&gp_sw).unwrap();
+                sw_c.set(Some(stable_id_of(&wr_priv(&gp_sw, &[2u8, 9u8])).unwrap()));
+            });
+            let err = Namespace::open(&db, true, &live).unwrap_err().to_string();
+            assert!(err.contains(".generation changed") && fs::read(&gp).unwrap() == [2u8, 9u8]);
+            let cur_id = stable_id_of(&File::open(&gp).unwrap()).unwrap();
+            assert_eq!(cur_id, sw_id.get().unwrap());
         }
-        // 4. FORCE_REFS_VOLUME refuses non-empty migration with zero folder, warns on empty start.
+        // 5. FORCE_REFS_VOLUME refuses non-empty migrations (unbound & bound before recover), warns on empty.
+        let st = |sql| crate::migrate::Step { sql };
         let steps = [
-            crate::migrate::Step {
-                sql: "CREATE TABLE t(x INT); INSERT INTO t VALUES (1);",
-            },
-            crate::migrate::Step {
-                sql: "ALTER TABLE t ADD COLUMN y INT NOT NULL DEFAULT 0;",
-            },
+            st("CREATE TABLE t(x INT); INSERT INTO t VALUES (1);"),
+            st("ALTER TABLE t ADD COLUMN y INT NOT NULL DEFAULT 0;"),
+            st("ALTER TABLE t ADD COLUMN z INT NOT NULL DEFAULT 0;"),
         ];
-        let dir = tempfile::tempdir().unwrap();
         let mdb = dir.path().join("mig.db");
         let mut conn = Connection::open(&mdb).unwrap();
-        crate::migrate::run(&mut conn, &mdb, &steps[..1]).unwrap();
-        let _rf = set_flag(&FORCE_REFS_VOLUME);
-        let err = crate::migrate::run(&mut conn, &mdb, &steps).unwrap_err();
-        assert!(
-            matches!(&err, StoreError::Io(e) if e.kind() == io::ErrorKind::Unsupported)
-                && err.to_string().contains(REFS_UNSUPPORTED)
-                && !namespace_path(&mdb).exists()
-        );
-        let (empty_db, warns) = (dir.path().join("empty.db"), Arc::new(AtomicUsize::new(0)));
-        tracing::subscriber::with_default(WarnCount(Arc::clone(&warns)), || {
-            drop(crate::Store::open(&empty_db, crate::StoreConfig::default()).unwrap());
+        let mig = |c: &mut Connection, n| crate::migrate::run(c, &mdb, &steps[..n]);
+        mig(&mut conn, 1).unwrap();
+        {
+            let _rf = set_flag(&FORCE_REFS_VOLUME);
+            assert!(is_refs_err(&mig(&mut conn, 2).unwrap_err()) && !namespace_path(&mdb).exists());
+            let (empty_db, warns) = (dir.path().join("empty.db"), Arc::new(AtomicUsize::new(0)));
+            tracing::subscriber::with_default(WarnCount(Arc::clone(&warns)), || {
+                drop(crate::Store::open(&empty_db, crate::StoreConfig::default()).unwrap());
+            });
+            assert!(warns.load(Ordering::Relaxed) == 1 && !namespace_path(&empty_db).exists());
+        }
+        // Bind namespace on NTFS, seed leftover registry.next, then refuse ReFS before recover runs.
+        mig(&mut conn, 2).unwrap();
+        let leftover = namespace_path(&mdb).join("registry.next");
+        drop(win_ipc_acl::create_private_file_new(&leftover).unwrap());
+        {
+            let _rf = set_flag(&FORCE_REFS_VOLUME);
+            assert!(is_refs_err(&mig(&mut conn, 3).unwrap_err()) && leftover.exists());
+        }
+        // 6. open + recover + copy share one 2 s overall wait cap across migrate::run.
+        INJECT_TARGET.with(|t| t.set(Some("registry.json")));
+        INJECT_OPEN_ERR.with(|e| e.set((32, 1)));
+        cb!(ON_OPEN_RETRY, move || {
+            let cut = Duration::from_millis(1950);
+            let sub = |WaitBudget(o, s)| WaitBudget(o.saturating_sub(cut), s);
+            WAIT_BUDGET.with(|b| b.set(b.get().map(sub)));
+            set_del(Some("stage"), 32, 8);
         });
-        assert_eq!(warns.load(Ordering::Relaxed), 1);
-        assert!(!namespace_path(&empty_db).exists());
+        assert!(mig(&mut conn, 3).is_err());
+        let rem_del = INJECT_DELETE_ERR.with(Cell::get).1;
+        set_del(None, 0, 0);
+        assert!(rem_del > 0 && !leftover.exists() && INJECT_OPEN_ERR.with(Cell::get).1 == 0);
     }
 }

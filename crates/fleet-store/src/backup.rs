@@ -19,6 +19,11 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 
+#[cfg(windows)]
+pub(crate) fn with_migration_wait_budget<T>(f: impl FnOnce() -> T) -> T {
+    namespace::with_migration_wait_budget(f)
+}
+
 #[cfg(unix)]
 mod namespace;
 #[cfg(windows)]
@@ -684,6 +689,16 @@ impl Backups {
             .ok_or_else(|| invalid("missing private backup namespace"))?;
         self.registry_identity =
             Some(namespace.write_registry(&bytes, self.registry_identity, self.live()?)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn require_not_refs(&self) -> Result<()> {
+        if let Some(ns) = &self.namespace {
+            ns.require_not_refs()?;
+        } else if self.live.as_ref().is_some_and(|l| l.on_refs) {
+            return Err(namespace::refs_unsupported_err().into());
+        }
         Ok(())
     }
 

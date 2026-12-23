@@ -173,6 +173,13 @@ pub(crate) fn check_version(conn: &Connection, steps: &[Step]) -> Result<u32> {
 
 /// Brings the database to the newest version in `steps`.
 pub(crate) fn run(conn: &mut Connection, path: &Path, steps: &[Step]) -> Result<()> {
+    #[cfg(windows)]
+    return crate::backup::with_migration_wait_budget(|| run_inner(conn, path, steps));
+    #[cfg(not(windows))]
+    run_inner(conn, path, steps)
+}
+
+fn run_inner(conn: &mut Connection, path: &Path, steps: &[Step]) -> Result<()> {
     let current = check_version(conn, steps)?;
     let target = version_of(steps);
     // Store::open holds OpenLock across recovery, snapshot and migration.
@@ -188,9 +195,14 @@ pub(crate) fn run(conn: &mut Connection, path: &Path, steps: &[Step]) -> Result<
         return Ok(());
     }
     // A required migration keeps refusing unsafe backup state before any SQL.
+    let empty = is_empty(conn)?;
     let mut backups = Backups::open(path, Some(conn))?;
+    #[cfg(windows)]
+    if !empty {
+        backups.require_not_refs()?;
+    }
     backups.recover()?;
-    let snapshot = if is_empty(conn)? {
+    let snapshot = if empty {
         #[cfg(windows)]
         backups.warn_if_refs();
         None
