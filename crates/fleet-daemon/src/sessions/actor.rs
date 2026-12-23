@@ -9837,21 +9837,26 @@ impl Actor {
         let turn = request.turn;
         let pending = PendingApproval::of(&request);
         if !scrub::displayable_approval(&mut request) {
-            self.on_notice(Notice {
+            let notice = Notice {
                 severity: Severity::Warning,
                 code: "approval_not_displayable".into(),
                 message: "Fleet could not show a request in full, so it was cancelled".into(),
                 limit: None,
                 compaction: None,
-            })
-            .await;
+            };
+            self.flush_items().await;
+            let store = self.env.store();
+            if let Err(error) = self.emitter.retain_notice(store, notice.clone()).await {
+                tracing::warn!(session = %self.id, %error, "approval warning not kept");
+                self.on_notice(notice).await;
+            }
             let id = request.id;
             let handle = Arc::clone(&self.live.handle);
             if pending.blocks()
-                && self
+                && let Err(error) = self
                     .drive_approval(async move { handle.respond(id, Decision::Cancelled).await })
                     .await
-                    .is_err()
+                && !matches!(error, HarnessError::UnknownRequest(_))
             {
                 self.fault = Some("could not cancel an approval with a private reply key".into());
             }
@@ -9895,6 +9900,7 @@ impl Actor {
             if let Err(error) = self
                 .drive_approval(async move { handle.respond(id, Decision::Cancelled).await })
                 .await
+                && !matches!(error, HarnessError::UnknownRequest(_))
             {
                 tracing::warn!(session = %self.id, request = %id, %error, "cannot cancel approval beyond the limit");
                 self.fault = Some(

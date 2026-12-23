@@ -16088,6 +16088,10 @@ async fn blocking_questions_are_checked_answered_and_secrets_never_reach_events(
     })
     .await;
     assert_eq!(resolved_decision(&events), Decision::Cancelled);
+    assert!(rig.items(session.id).await.iter().any(|item| {
+        matches!(&item.body, ItemBody::Notice(notice)
+            if notice.message == "Fleet could not show a request in full, so it was cancelled")
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -20409,6 +20413,18 @@ async fn review_regression_withdrawn_request_does_not_fault_an_active_full_acces
         .await
         .unwrap();
     collect_until(&mut sub, |l| l == "approval_resolved").await;
+    probe.unknown_on_cancel.store(true, Ordering::Relaxed);
+    let key = format!("{}.{}", SessionId::new(), "d".repeat(64));
+    let subject = ApprovalSubject::Question {
+        prompt: "Which branch?".into(),
+    };
+    let option = offered(&key, DecisionEffect::AllowOnce);
+    let request = approval(turn, subject, vec![option]);
+    let sink = probe.sink(session.id);
+    sink.emit(EventKind::ApprovalRequested { request })
+        .await
+        .unwrap();
+    collect_until(&mut sub, |l| l == "notice:approval_not_displayable").await;
     let row = rig
         .kernel
         .sessions
@@ -20420,6 +20436,7 @@ async fn review_regression_withdrawn_request_does_not_fault_an_active_full_acces
         "a withdrawn request must not fail its active turn: {:?}",
         row.state
     );
+    assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
     probe
         .sink(session.id)
         .emit(EventKind::TurnEnded {

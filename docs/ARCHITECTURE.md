@@ -4771,8 +4771,9 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
 
 For new transcript items, Fleet replaces the secret in a printed Fleet session
 credential with `[redacted]` before storing or publishing the whole item.
-This applies to any session ID. Streaming deltas remain lossy and unchanged.
-A live view can show the value for a moment; stored and remote text is clean.
+This applies to complete values from any session. The check does not cover
+text shortened before it reaches this step, the reason a session failed to
+start, or live streaming pieces. A live view can show the value briefly.
 
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
