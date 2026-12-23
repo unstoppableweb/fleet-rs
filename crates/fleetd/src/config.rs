@@ -57,7 +57,7 @@
 //! incremental = false           # CARGO_INCREMENTAL=0 for agents (true: add no override)
 //!
 //! [claude]
-//! disable_native_subagents = false
+//! disable_native_subagents = false # true denies Agent, Task and Workflow at launch
 //! enabled = true                # default
 //! account_proxy = "cpa"         # route Claude sessions through the connection (or: endpoint = "<profile>")
 //! quota_account_proxy = "cpa"   # read the account quota of Claude sessions routed through

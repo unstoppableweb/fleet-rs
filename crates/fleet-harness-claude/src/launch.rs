@@ -317,7 +317,7 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
         push("--strict-mcp-config");
     }
     if spec.native_subagents.disabled(cfg.disable_native_subagents) {
-        push("--disallowedTools=Agent,Task");
+        push("--disallowedTools=Agent,Task,Workflow");
     }
 
     let model = spec
@@ -700,7 +700,7 @@ mod tests {
                 "--thinking-display=summarized",
                 "--setting-sources=",
                 "--strict-mcp-config",
-                "--disallowedTools=Agent,Task",
+                "--disallowedTools=Agent,Task,Workflow",
                 "--permission-mode=default",
                 &format!("--session-id={id}"),
             ]
@@ -729,7 +729,7 @@ mod tests {
             let deny = args.iter().find(|arg| arg.starts_with("--disallowedTools"));
             assert_eq!(
                 deny.map(String::as_str),
-                denied.then_some("--disallowedTools=Agent,Task")
+                denied.then_some("--disallowedTools=Agent,Task,Workflow")
             );
         }
     }

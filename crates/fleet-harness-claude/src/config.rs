@@ -36,6 +36,7 @@ pub struct ClaudeConfig {
     /// Pass `--strict-mcp-config` so MCP servers from the user's own config
     /// are not started (each would be an extra process per session).
     pub strict_mcp_config: bool,
+    /// Deny Agent, Task and Workflow at launch. Off by default for plugin compatibility.
     pub disable_native_subagents: bool,
     /// Value of `CLAUDE_CODE_ENTRYPOINT`.
     pub entrypoint: String,

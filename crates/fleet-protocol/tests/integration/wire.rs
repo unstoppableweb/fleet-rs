@@ -123,6 +123,39 @@ fn legacy_create_choices_decode_in_both_codecs() {
 }
 
 #[test]
+fn null_harness_choices_are_absent_in_requests_and_rows() {
+    use fleet_core::model::Session;
+    use serde_json::json;
+
+    for (select, disable) in [
+        (json!(null), json!(null)),
+        (json!({"id":"other","value":"tiny"}), json!(null)),
+        (json!(null), json!(false)),
+        (json!(null), json!(true)),
+    ] {
+        let mut request = json!({"harness":{"kind":"codex"}});
+        let mut row = serde_json::to_value(session()).unwrap();
+        for raw in [&mut request, &mut row] {
+            raw["select"] = select.clone();
+            raw["disable_native_subagents"] = disable.clone();
+        }
+        let requests = across::<_, request::CreateSession>(&request);
+        let rows = across::<_, Session>(&row);
+        for raw in [&mut request, &mut row] {
+            raw.as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+        }
+        for decoded in requests {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+        for decoded in rows {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), row);
+        }
+    }
+}
+
+#[test]
 fn conflicting_or_malformed_harness_choices_are_rejected() {
     use serde_json::json;
     for (mut raw, message) in [

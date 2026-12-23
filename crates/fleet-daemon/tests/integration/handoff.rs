@@ -197,6 +197,7 @@ impl HarnessDriver for Probe {
             caps.attachments = false;
         }
         caps.fork |= self.kind == HarnessKind::Claude;
+        caps.native_subagents = self.kind == HarnessKind::Codex;
         caps
     }
 
@@ -2499,6 +2500,46 @@ fn transitions(items: &[Item]) -> Vec<(usize, &fleet_core::handoff::HarnessTrans
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn fork_uses_the_native_override_after_a_round_trip_handoff() {
+    use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
+
+    let rig = rig().await;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = CODEX;
+    request.select = Some(Box::new(DisableNativeSubagents(false)));
+    let source = sessions.create(&ctx, request).await.unwrap().id;
+    rig.turn(source, "before handoff").await.unwrap();
+    let before = rig.get(source).await;
+    let first = sessions.fork(&ctx, source).await.unwrap();
+    assert_eq!(
+        first.select.as_deref(),
+        Some(&DisableNativeSubagents(false))
+    );
+
+    let (admitted, release) = sessions.fork_admitted_pause().arm(source);
+    let fork = sessions.fork(&ctx, source);
+    tokio::pin!(fork);
+    tokio::select! {
+        result = &mut fork => panic!("fork finished before admission: {result:?}"),
+        ready = admitted => { ready.unwrap(); }
+    }
+    rig.queue(source, FAKE, None, false).await.unwrap();
+    rig.turn(source, "without native agents").await.unwrap();
+    rig.queue(source, CODEX, None, false).await.unwrap();
+    rig.turn(source, "back on codex").await.unwrap();
+    let after = rig.get(source).await;
+    assert_eq!(after.harness, CODEX);
+    assert_eq!(after.native.id, before.native.id);
+    assert!(after.select.is_none());
+    release.send(()).unwrap();
+    let child = fork.await.unwrap();
+    rig.kernel.shutdown().await;
+    assert_eq!(child.select, after.select);
 }
 
 /// D1, D19: the next turn parks the old harness, opens the new one fresh with

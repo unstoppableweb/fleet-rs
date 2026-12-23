@@ -1119,7 +1119,7 @@ fleet session new --harness claude --worktree app/fix-x \
 - Use `fleet_delegate` for delegation. In Fleet's `config.toml`, set
   `disable_native_subagents` by harness: `[codex]` defaults to `true`
   (no native spawn or wait tools); `[claude]` defaults to `false`
-  (leave `Agent` and `Task` available to plugins). On `fleet session new`,
+  (leave `Agent`, `Task` and `Workflow` available to plugins). On `fleet session new`,
   `--disable-native-subagents true|false` overrides that setting for the session.
   `false` leaves the harness's tools alone. The choice applies at launch and
   on reopen, never to a running session. Omit the flag to inherit the setting.

@@ -134,13 +134,11 @@ impl HarnessSelection {
             disable_native_subagents: Option<bool>,
         }
         fn acp<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<SelectChoice>, D::Error> {
-            SelectChoice::deserialize(de)
-                .map(Some)
+            Option::<SelectChoice>::deserialize(de)
                 .map_err(|err| D::Error::custom(format!("invalid select: {err}")))
         }
         fn native<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
-            bool::deserialize(de)
-                .map(Some)
+            Option::<bool>::deserialize(de)
                 .map_err(|err| D::Error::custom(format!("invalid disable_native_subagents: {err}")))
         }
         let fields = Fields::deserialize(deserializer)?;

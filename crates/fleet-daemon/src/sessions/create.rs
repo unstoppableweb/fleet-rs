@@ -787,21 +787,20 @@ impl Env {
                                    no_endpoint,
                                    model: Option<&str>,
                                    effort: Option<&str>,
+                                   select: Option<&HarnessSelection>,
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
-            if matches!(
-                select.as_deref(),
-                Some(HarnessSelection::DisableNativeSubagents(_))
-            ) && !driver
-                .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
-                .native_subagents
+            if matches!(select, Some(HarnessSelection::DisableNativeSubagents(_)))
+                && !driver
+                    .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
+                    .native_subagents
             {
                 return Err(ServiceError::unsupported(
                     "this harness does not support disable_native_subagents",
                 ));
             }
-            if let Some(HarnessSelection::Acp(choice)) = select.as_deref()
+            if let Some(HarnessSelection::Acp(choice)) = select
                 && (harness.kind != HarnessKind::Acp
                     || !choice.offered_by(&self.deps.endpoints.select_options(
                         driver,
@@ -850,6 +849,7 @@ impl Env {
                 no_endpoint,
                 model.as_deref(),
                 reasoning_effort.as_deref(),
+                select.as_deref(),
                 speed,
             )
             .await?
@@ -957,6 +957,12 @@ impl Env {
             } else {
                 (None, None, None)
             };
+            let select = match &mut fork {
+                Some(source) => source.select.take().filter(|choice| {
+                    matches!(**choice, HarnessSelection::DisableNativeSubagents(_))
+                }),
+                None => select,
+            };
             let latest_only = harness.kind == HarnessKind::Acp;
             let mut fork_mode = None;
             let (model, reasoning_effort, speed, endpoint) = if let Some(source) = &mut fork {
@@ -975,6 +981,7 @@ impl Env {
                     source_endpoint.is_none(),
                     model.as_deref(),
                     effort.as_deref(),
+                    select.as_deref(),
                     speed,
                 )
                 .await?;
@@ -1159,7 +1166,7 @@ impl Env {
                 harness,
                 model,
                 reasoning_effort,
-                select: select.clone(),
+                select,
                 speed: speed.unwrap_or_default(),
                 permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
                 endpoint: endpoint_id,

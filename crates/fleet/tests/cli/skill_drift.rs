@@ -582,6 +582,7 @@ fn session_skills_document_native_subagent_defaults() {
         let text = squash(&text);
         for required in [
             "disable_native_subagents",
+            "`Workflow`",
             "`[codex]` defaults to `true`",
             "`[claude]` defaults to `false`",
             "`fleet_delegate`",

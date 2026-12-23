@@ -5931,16 +5931,19 @@ GUI disables the control with that reason as its tooltip.
 **Native subagents.** Use `fleet_delegate` to start tracked delegates. The
 `disable_native_subagents` boolean in `config.toml` defaults to `true` under
 `[codex]` and `false` under `[claude]`. Some Claude plugins still require
-`Agent`. `fleet session new --disable-native-subagents true|false` and
+`Agent`. When disabled, Claude cannot use `Agent`, `Task` or `Workflow`.
+`fleet session new --disable-native-subagents true|false` and
 `fleet_session_create` set the optional `create_session.disable_native_subagents`
 override. Clients require `session.disable_native_subagents` for an explicit
 choice so older daemons cannot silently ignore it. Harnesses without native
 subagents refuse the override. `Capabilities.native_subagents` describes the
 harness mechanism, not whether this launch permits it.
 
-The session row stores the override, not the resolved default. An omitted
-field (including older rows) uses the driver's default on each launch. Forks
-copy the choice; handoff to a harness without native subagents clears it.
+The session row stores the override, not the resolved default. In requests
+and rows, null or nil means absent for either `select` or
+`disable_native_subagents`. An absent override uses the driver's default on
+each launch. Native forks copy the source's choice after admission; handoff
+to a harness without native subagents clears it.
 Fleet applies the policy only when opening a process or thread, never to a
 running session. `false` leaves native configuration alone. `true` removes
 the native delegation path independently of whether Fleet tools are granted.
@@ -6146,7 +6149,7 @@ started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
 --permission-prompt-tool stdio --thinking-display=summarized
-[--disallowedTools=Agent,Task]
+[--disallowedTools=Agent,Task,Workflow]
 [--resume <id> | --session-id <uuid>]
 [--model …] [--permission-mode …] [--plugin-dir <root>]… [--setting-sources …]
 [--mcp-config <json> --strict-mcp-config]`. `initialize` control_request

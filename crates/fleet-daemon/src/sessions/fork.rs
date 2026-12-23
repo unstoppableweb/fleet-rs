@@ -1180,7 +1180,7 @@ impl Env {
                 labels: fleet_core::session_labels::SessionLabels::default(),
                 select: source
                     .select
-                    .filter(|choice| matches!(**choice, DisableNativeSubagents(_))),
+                    .filter(|choice| fresh && matches!(**choice, DisableNativeSubagents(_))),
                 harness: source.harness.clone(),
                 worktree: source.worktree_id,
                 cwd: source.worktree_id.is_none().then(|| source.cwd.clone()),
