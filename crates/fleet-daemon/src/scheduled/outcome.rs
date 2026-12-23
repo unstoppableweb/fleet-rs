@@ -53,7 +53,7 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
                 | UnsentCause::WakeOpenRefused
                 | UnsentCause::OpeningInProgress,
             ) => DeliveryOutcome::Rejected,
-            Some(UnsentCause::Busy) => DeliveryOutcome::Busy,
+            Some(UnsentCause::Busy | UnsentCause::SteerBlocked) => DeliveryOutcome::Busy,
             None | Some(UnsentCause::OpenFailed) if error.not_sent => DeliveryOutcome::Rejected,
             None | Some(UnsentCause::OpenFailed) => DeliveryOutcome::Unknown,
         },

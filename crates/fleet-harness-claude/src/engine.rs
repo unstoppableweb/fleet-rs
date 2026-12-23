@@ -1342,7 +1342,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 Err("the turn is being interrupted")
             }
             Some(_) if self.steers.len() >= MAX_STEERS => {
-                Err("too many steering messages are waiting to be taken into the turn")
+                let _ = reply.send(Err(HarnessError::SteerFull));
+                return;
             }
             Some(turn) => Ok(turn),
         };

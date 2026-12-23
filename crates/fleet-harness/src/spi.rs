@@ -432,6 +432,9 @@ pub enum HarnessError {
     /// A turn is already running and the harness cannot accept another.
     #[error("session busy")]
     Busy,
+    /// The steer queue was full. The harness did not take this input.
+    #[error("steer queue full; message not sent. Send it again later.")]
+    SteerFull,
     /// The request id is unknown or already resolved.
     #[error("unknown request {0}")]
     UnknownRequest(RequestId),

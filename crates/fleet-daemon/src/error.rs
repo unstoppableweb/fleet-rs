@@ -16,6 +16,7 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    SteerBlocked,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
 }
@@ -198,6 +199,7 @@ impl From<fleet_harness::HarnessError> for ServiceError {
             }
             H::RestoreRefused(source) => Self::from(*source).not_sent(),
             H::Busy => Self::conflict("session busy"),
+            H::SteerFull => Self::conflict(e.to_string()).unsent(UnsentCause::SteerBlocked),
             H::UnknownRequest(id) => Self::not_found(id),
             H::Closed => Self::unavailable("session closed"),
             H::Auth(m) => Self::new(ErrorCode::Unauthorized, fleet_core::private_paths::hide(&m)),

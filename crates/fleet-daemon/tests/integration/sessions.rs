@@ -4012,6 +4012,7 @@ struct Probe {
     opened_fork_route: std::sync::Mutex<Option<String>>,
     discarded_fork_route: std::sync::Mutex<Option<String>>,
     steers: std::sync::Mutex<Vec<TurnInput>>,
+    steer_failure: std::sync::Mutex<Option<HarnessError>>,
     steer_gate: Option<Gate>,
     starts: AtomicU64,
     pause_after_start: Option<bool>,
@@ -4670,6 +4671,9 @@ impl HarnessSession for ProbeSession {
     }
 
     async fn steer(&self, input: TurnInput) -> Result<(), HarnessError> {
+        if let Some(error) = self.probe.steer_failure.lock().unwrap().take() {
+            return Err(error);
+        }
         self.probe.steers.lock().unwrap().push(input);
         if let Some(gate) = &self.probe.steer_gate {
             gate.entered.add_permits(1);
@@ -5733,6 +5737,109 @@ async fn next_turn_rig(
         EventKind::TurnStarted { .. }
     ));
     (rig, probe, session, active, starts)
+}
+
+fn steer_request(session: SessionId, text: &str) -> RequestBody {
+    let mut request = hold_request(session, TurnInput::text(text));
+    if let RequestBody::SendTurn { options, .. } = &mut request {
+        options.steer = true;
+        options.if_state = Some(vec![SessionStateKind::Running, SessionStateKind::Idle]);
+    }
+    request
+}
+
+fn steer_sender() -> RequestCtx {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    let mut sender = hold_person();
+    sender.client.kind = fleet_protocol::ClientKind::Cli;
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(SessionId::new()),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    sender
+}
+
+#[tokio::test]
+async fn ninth_steer_waits_once_and_the_tenth_cannot_pass_it() {
+    let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+    let sender = steer_sender();
+    let send = async |text: &str| {
+        hold_send(&rig, sender.clone(), steer_request(session, text), true).await
+    };
+    for _ in 0..8 {
+        assert!(
+            matches!(send("waiting").await.unwrap(), ResponseBody::TurnStarted { turn } if turn == active)
+        );
+    }
+    *probe.steer_failure.lock().unwrap() = Some(HarnessError::SteerFull);
+    let mut expected = Vec::new();
+    for text in ["ninth", "tenth"] {
+        let ResponseBody::TurnHeld { turn, .. } = send(text).await.unwrap() else {
+            panic!("{text} must wait");
+        };
+        expected.push((turn, text));
+    }
+    assert_eq!(probe.steers.lock().unwrap().len(), 8);
+    assert!(starts.try_recv().is_err());
+    let mut events = rig.subscribe();
+    let mut previous = active;
+    for (turn, text) in expected {
+        hold_end(&probe, session, previous, TurnOutcome::Completed).await;
+        let (actual, input) = tokio::time::timeout(WAIT, starts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, turn);
+        assert_eq!(input.content, TurnInput::text(text).content);
+        assert_eq!(input.meta.source(), sender.sent_source(None).as_ref());
+        hold_start_event(&probe, session, turn).await;
+        assert!(matches!(
+            held_dispatch_event(&mut events, turn).await,
+            EventKind::TurnStarted { .. }
+        ));
+        assert!(starts.try_recv().is_err());
+        previous = turn;
+    }
+}
+
+#[tokio::test]
+async fn steer_overflow_requires_capacity_consent_and_certain_refusal() {
+    use fleet_protocol::request::SendTurnIfBusy;
+
+    let (rig, probe, session, _, _starts) = next_turn_rig(HarnessKind::Codex).await;
+    let request = steer_request(session, "note");
+    let send = async |failure| {
+        *probe.steer_failure.lock().unwrap() = Some(failure);
+        hold_send(&rig, hold_person(), request.clone(), true).await
+    };
+    let unknown = HarnessError::Protocol("unknown".into());
+    let (error, unsent) = send(unknown).await.unwrap_err();
+    assert!(!unsent && error.code == ErrorCode::Internal);
+    assert!(send(HarnessError::Busy.not_dispatched()).await.is_err());
+    let conflict = async |sender, body, consent| {
+        *probe.steer_failure.lock().unwrap() = Some(HarnessError::SteerFull);
+        let (error, unsent) = hold_send(&rig, sender, body, consent).await.unwrap_err();
+        assert!(unsent && error.code == ErrorCode::Conflict, "{error:?}");
+        assert!(error.message.contains("again later"));
+    };
+    let mut reject = request.clone();
+    if let RequestBody::SendTurn { if_busy, .. } = &mut reject {
+        *if_busy = SendTurnIfBusy::Reject;
+    }
+    conflict(hold_person(), reject, true).await;
+    let mut legacy = hold_person();
+    legacy.held_turn_replies = false;
+    conflict(legacy, request.clone(), true).await;
+    conflict(hold_person(), request.clone(), false).await;
+    let mut person = hold_person();
+    person.meta.next_turn = true;
+    for _ in 0..64 {
+        let body = hold_request(session, TurnInput::text("queued"));
+        rig.kernel.handle(&person, body).await.unwrap();
+    }
+    conflict(steer_sender(), request, true).await;
 }
 
 #[tokio::test]

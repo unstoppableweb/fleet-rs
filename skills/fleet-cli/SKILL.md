@@ -694,7 +694,7 @@ A send or steer that an agent runs (and a `fleet session schedule` an agent made
 the person's: it does not reopen a stopped session (a `Conflict`; use `fleet session
 resume`) and does not settle the target's open questions or plan.
 `running` and `awaiting-approval` in the predicate require `--steer`; approvals
-remain pending until answered. The result identifies the new or steered turn;
+remain pending until answered. The result identifies the new, held or steered turn;
 `--wait` follows that turn (Claude may consume guidance in its following turn).
 If the turn already awaits approval, it prints the pending requests immediately
 and keeps following until the turn ends. With `--json`, those existing requests
@@ -1184,7 +1184,14 @@ A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
 later records that outcome.
 
-Without `--next-turn`, only a person's plain send without `--wait` to a
+`send --steer` can return the same `held` receipt when the steer queue
+is full or the sender already has a held message. Claude can have eight
+waiting for a tool boundary, Codex eight waiting for the turn ID. This
+fallback requires plain text, a top-level target and a predicate allowing
+idle if supplied. `--wait`, `--if-busy reject`, a key or `--attach` prevents
+it. Direct `session steer` never holds. On a `not sent` conflict, retry later.
+
+Without either flag, only a person's plain send without `--wait` to a
 top-level Antigravity session can be held. A key, `--attach`, `--steer`,
 `--if-busy reject`, non-text input, a deadline, an agent caller, or MCP
 prevents this implicit hold. So does any `--if-state` other than

@@ -3778,7 +3778,10 @@ async fn steering_is_refused_without_a_turn_while_interrupting_and_past_the_cap(
     for i in 0..8 {
         let _ = steer(&mut r, &format!("note {i}")).await;
     }
-    assert!(unsent(r.session.steer(TurnInput::text("one more")).await));
+    assert!(matches!(
+        r.session.steer(TurnInput::text("one more")).await,
+        Err(HarnessError::SteerFull)
+    ));
     // Once the turn is being interrupted a message is not part of it.
     r.session.interrupt().await.unwrap();
     let _req = r.cli.recv().await;

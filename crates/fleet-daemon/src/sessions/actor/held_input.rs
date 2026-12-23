@@ -103,6 +103,12 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn has_sender(&self, sender: &Provenance) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.sender.provenance == *sender)
+    }
+
     pub(super) fn waits_for(&self, turn: TurnId) -> bool {
         self.predecessor == turn && self.completed.is_none()
     }

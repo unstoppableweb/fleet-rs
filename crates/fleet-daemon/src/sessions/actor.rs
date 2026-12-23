@@ -2563,19 +2563,19 @@ impl Actor {
                     .await;
                 let _ = reply.send(result);
             }
-            Command::Steer(c) => {
+            Command::Steer(mut c) => {
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
-                            Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
+                            Ok(()) => self.steer(&mut c.input, &c.provenance, c.guard).await,
                             Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
                     },
-                    _ => self.steer(c.input, &c.provenance, c.guard).await,
+                    _ => self.steer(&mut c.input, &c.provenance, c.guard).await,
                 };
                 // A person's steer is them writing into the running turn.
                 if result.is_ok() && c.provenance == Provenance::Human {
@@ -3355,7 +3355,7 @@ impl Actor {
                 row.parent.is_none(),
                 fleet_protocol::SessionStateKind::from(&row.state),
                 match hold_policy {
-                    HoldPolicy::Never => false,
+                    HoldPolicy::Never | HoldPolicy::SteerOverflow => false,
                     _ if !self.is_busy() || row.parent.is_some() => false,
                     HoldPolicy::ImplicitAntigravity => self.implicit_hold_receiver(&row),
                     HoldPolicy::NextTurn => true,
@@ -3477,7 +3477,7 @@ impl Actor {
         if marked {
             self.publish_row().await;
         }
-        let (input, undo) = if options.is_some() {
+        let (mut input, undo) = if options.is_some() {
             let receiver = {
                 let row = self.live.row.lock();
                 crate::attachments::ReferenceScope::new(&row, row.harness.kind)
@@ -3510,8 +3510,25 @@ impl Actor {
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
             {
-                self.steer(input, &provenance, guard)
-                    .await
+                let result = self.steer(&mut input, &provenance, guard.clone()).await;
+                if hold_policy == HoldPolicy::SteerOverflow
+                    && let Err(CallError::Rejected(error)) = &result
+                    && error.unsent_cause == Some(UnsentCause::SteerBlocked)
+                    && let Some(options) = options
+                    && !cancel.is_cancelled()
+                    && self.started_turn_for_hold() == Some(active)
+                {
+                    let sender = held_input::Sender {
+                        provenance: provenance.clone(),
+                        guard,
+                        interactive_person,
+                        origin,
+                    };
+                    if self.hold_input(turn, input, options, sender) {
+                        return Ok(StartTurnOutcome::Held(turn));
+                    }
+                }
+                result
                     .inspect_err(|error| {
                         known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
                             || matches!(error, CallError::Busy(_));
@@ -6339,12 +6356,12 @@ impl Actor {
 
     async fn steer(
         &mut self,
-        mut input: TurnInput,
+        input: &mut TurnInput,
         provenance: &Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> Result<(), CallError> {
         self.check_steer_available()?;
-        self.check_input_references(&mut input)
+        self.check_input_references(input)
             .await
             .map_err(ServiceError::not_sent)?;
         if !self.caps.steer_mid_turn {
@@ -6387,6 +6404,17 @@ impl Actor {
                     .await
                     .map_err(ServiceError::not_sent)?;
                 epoch = Some(self.env.deps.credentials.authority_epoch(generation));
+            }
+            if self
+                .held_input
+                .as_ref()
+                .is_some_and(|queue| queue.has_sender(provenance))
+            {
+                return Err(ServiceError::conflict(
+                    "earlier message held; message not sent. Send it again later.",
+                )
+                .unsent(UnsentCause::SteerBlocked)
+                .into());
             }
             let handle = Arc::clone(&self.live.handle);
             // As for a turn: recorded when the harness's user item for this
@@ -6445,8 +6473,10 @@ impl Actor {
                 self.forget_echo(echo);
             }
             let ended = turn.filter(|turn| !self.has_turn(*turn));
-            if !matches!(steered, Err(HarnessError::AuthorityChanged))
-                && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
+            if !matches!(
+                steered,
+                Err(HarnessError::AuthorityChanged | HarnessError::SteerFull)
+            ) && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
             {
                 if ended.is_some() {
                     self.history_quiet = None;
@@ -7351,7 +7381,7 @@ impl Actor {
     /// Sends the answer to an async question as the person's message:
     /// steered into the running turn, else starting one (with whatever the
     /// broker holds for the person, like any message of theirs).
-    async fn deliver_answer(&mut self, input: TurnInput) -> Result<(), CallError> {
+    async fn deliver_answer(&mut self, mut input: TurnInput) -> Result<(), CallError> {
         if self.is_busy() {
             if !self.caps.steer_mid_turn {
                 return Err(ServiceError::conflict(
@@ -7359,7 +7389,7 @@ impl Actor {
                 )
                 .into());
             }
-            return self.steer(input, &Provenance::Human, None).await;
+            return self.steer(&mut input, &Provenance::Human, None).await;
         }
         self.start_person_turn(TurnId::new(), input)
             .await
