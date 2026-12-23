@@ -137,16 +137,25 @@ jobs:
           import json
           from pathlib import Path
           import subprocess
+          import tomllib
 
           metadata = json.loads(subprocess.check_output([
               'cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'
           ]))
           for package in metadata['packages']:
               name = package['name']
+              if name == 'fleet-ext-host' and package['id'] in metadata['workspace_default_members']:
+                  raise SystemExit('fleet-ext-host must not be a default member')
               for dependency in package['dependencies']:
                   target = dependency['name']
                   if target == 'fleet-ext-host' or (target == 'wasmtime' and name != 'fleet-ext-host'):
                       raise SystemExit(f'{name} must not depend on {target}')
+          for package in tomllib.loads(Path('Cargo.lock').read_text())['package']:
+              name = package['name']
+              if name in ('fleet-ext-host', 'wasmtime', 'wasmtime-environ') or name.startswith('wasmtime-internal-'):
+                  continue
+              if any(dep.split()[0] == 'wasmtime' for dep in package.get('dependencies', [])):
+                  raise SystemExit(f'{name} must not depend on wasmtime in Cargo.lock')
           if 'fleet-ext-host' in Path('scripts/build.sh').read_text():
               raise SystemExit('scripts/build.sh must not package fleet-ext-host')
           PY
