@@ -132,7 +132,12 @@ pub(crate) const STEPS: &[Step] = &[
         sql: include_str!("migrations/0034_recurring_schedules.sql"),
     },
     Step { sql: "" },
+    Step {
+        sql: include_str!("migrations/0036_person_wake.sql"),
+    },
 ];
+
+pub(crate) const PERSON_WAKE_VERSION: usize = 36;
 
 /// Highest schema version this build understands.
 #[expect(
@@ -736,6 +741,58 @@ mod tests {
             "{err:?}"
         );
         assert!(is_empty(&conn).unwrap());
+    }
+
+    #[test]
+    fn person_send_migrates_a_copy_without_backfilling_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut old) = open(&dir);
+        let previous = &STEPS[..PERSON_WAKE_VERSION - 1];
+        run(&mut old, &path, previous).unwrap();
+        old.execute_batch(
+            "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at)
+             VALUES (X'01', X'01', 'fake', 'parked', '{}', 0, 0);
+             INSERT INTO broker_delivery_owner_operations
+             (operation_id, session_id, session_incarnation, kind, outcome)
+             VALUES (X'02', X'01', 1, 'claim_wake', 'input_committed');",
+        )
+        .unwrap();
+        drop(old);
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let reopen = || drop(crate::Store::open(&copy, crate::StoreConfig::default()).unwrap());
+        reopen();
+        let conn = Connection::open(&copy).unwrap();
+        let retained = || {
+            conn.query_row(
+                "SELECT person_key IS NULL AND person_request IS NULL AND person_turn IS NULL
+                    AND person_ended_at IS NULL AND person_verdict IS NULL
+                 FROM broker_delivery_owner_operations
+                 WHERE operation_id = X'02' AND outcome = 'input_committed'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(retained());
+        for ended in [Some(1_i64), None] {
+            conn.execute(
+                "UPDATE broker_delivery_owner_operations SET person_key = zeroblob(32),
+                 person_request = zeroblob(32), person_turn = zeroblob(16), person_ended_at = ?1
+                 WHERE operation_id = X'02'",
+                [ended],
+            )
+            .unwrap();
+            reopen();
+            assert_eq!(retained(), ended.is_some());
+        }
+        conn.execute("DELETE FROM sessions WHERE id = X'01'", [])
+            .unwrap();
+        assert!(retained());
+        assert_eq!(
+            user_version(&Connection::open(path).unwrap()).unwrap(),
+            version_of(previous)
+        );
     }
 
     #[test]

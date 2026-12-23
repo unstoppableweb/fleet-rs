@@ -3860,6 +3860,17 @@ that harness is gone or at its usage limit and costs no model call.
   mid-flight): retry mutations with the idempotency key. Session admission
   waits for strictly less than `deadline_ms` and gives up when the client's
   connection is gone.
+- When the broker charges a slot for a keyed person send to a waiting
+  delegate, the claim also records the receiver, key hash, input and options
+  fingerprint, and turn. Both send routes check this receipt after restart.
+  A confirmed submission returns the original turn. An unconfirmed one
+  does not submit again. An exact undo or a definitive unsent End clears
+  the stored binding. Different input still conflicts while a live receipt
+  exists; once that receipt is gone, a freed key starts a new send.
+  Otherwise the binding lasts until seven days after the turn ends, when
+  the key can be reused. Without an end it does not expire. Removing the
+  receiver clears it. Ordinary originals and uncharged queue entries do
+  not create a binding.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.

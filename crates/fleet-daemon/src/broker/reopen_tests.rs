@@ -10768,6 +10768,330 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 }
 
 #[tokio::test]
+async fn person_send_replays_after_a_missing_reply() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let (accepted, proceed) = rig.kernel.sessions.dispatch_pause().arm(receiver);
+        let send = retry_person_send(&rig, receiver);
+        accepted.await.unwrap();
+        let turn = retry_owner(&rig, receiver).await.turn.unwrap().turn;
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+        proceed.send(()).unwrap();
+        rig.finish_start_batch(receiver, turn).await;
+        rig.end_person_send_wait(receiver).await;
+        rig.kernel.sessions.stop(receiver).await.unwrap();
+        wait_for("the receiver can take ordinary sends", || async {
+            rig.delegation_settled(root, receiver).await.then_some(())
+        })
+        .await;
+        rig.restart().await;
+        rig.resume(receiver).await;
+        rig.actor_idle(receiver).await;
+        assert!(!rig.inner().state.lock().runs.contains_key(&receiver));
+        let inputs = delivery_input_count(rig.inner(), receiver).await;
+        let first = retry_person_send(&rig, receiver);
+        let second = retry_person_send(&rig, receiver);
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(delivery_input_count(rig.inner(), receiver).await, inputs);
+        for retry in [first, second] {
+            let result = retry.unwrap().unwrap();
+            assert!(matches!(result, ResponseBody::TurnStarted { turn: id } if id == turn));
+        }
+        let error = retry_person_send_input(&rig, receiver, "different")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message.contains("operation_mismatch"));
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_send_expires_seven_days_after_end() {
+    use crate::scheduled::Clock;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let ResponseBody::TurnStarted { turn } = retry_person_send(&rig, receiver)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected a turn");
+        };
+        rig.finish_start_batch(receiver, turn).await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let ended = || {
+            db.query_row(
+                "SELECT person_ended_at FROM broker_delivery_owner_operations WHERE person_turn = ?1",
+                [turn.as_uuid()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ended(), None);
+        rig.end_person_send_wait(receiver).await;
+        let end = ended().unwrap();
+        let clock = ManualClock::new(Timestamp(0));
+        for advance in [167, 1] {
+            clock.advance(Duration::from_hours(advance));
+            db.execute(
+                "UPDATE broker_delivery_owner_operations SET person_ended_at = ?1 WHERE person_turn = ?2",
+                rusqlite::params![end - clock.now().0, turn.as_uuid()],
+            )
+            .unwrap();
+            rig.inner().state.lock().person_receipts.clear();
+            let result = retry_person_send(&rig, receiver).await.unwrap().unwrap();
+            let ResponseBody::TurnStarted { turn: replay } = result else {
+                panic!("expected a turn");
+            };
+            assert_eq!(replay == turn, advance == 167);
+        }
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM broker_delivery_owner_operations WHERE person_key IS NOT NULL",
+            [], |row| row.get::<_, u32>(0),
+        ).unwrap(), 1);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_send_checks_crash_receipts_before_routing() {
+    use super::person_send::PersonSendResponse;
+    use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
+    use fleet_store::broker_delivery::cutover;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let (record, wait) = {
+            let state = rig.inner().state.lock();
+            let run = &state.runs[&receiver];
+            (run.rec.clone(), run.wait_completion.clone().unwrap())
+        };
+        let snapshot = || {
+            let copy = TempDir::new().unwrap();
+            let paths = Paths::new(copy.path());
+            rusqlite::Connection::open(Paths::new(&rig.home).db)
+                .unwrap()
+                .execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()])
+                .unwrap();
+            copy
+        };
+        let before = snapshot();
+        let (claimed, accept) = rig.inner().gates.person_wake_claimed.arm(receiver);
+        let (accepted, dispatch) = rig.kernel.sessions.dispatch_pause().arm(receiver);
+        let send = retry_person_send(&rig, receiver);
+        claimed.await.unwrap();
+        let reserved = snapshot();
+        accept.send(()).unwrap();
+        accepted.await.unwrap();
+        let committed = snapshot();
+        let unsent = snapshot();
+        let turn = retry_owner(&rig, receiver).await.turn.unwrap().turn;
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+        dispatch.send(()).unwrap();
+        rig.finish_start_batch(receiver, turn).await;
+        let sent = snapshot();
+        rig.end_person_send_wait(receiver).await;
+        let ended = snapshot();
+        rig.kernel.shutdown().await;
+
+        let db = Paths::new(unsent.path()).db;
+        let store = fleet_store::Store::open(db, fleet_store::StoreConfig::default()).unwrap();
+        let import = cutover::activate_store(&store).await.unwrap();
+        let errors =
+            cutover::recover_generations_after_restart(&store, import, Timestamp::now(), [])
+                .await
+                .unwrap();
+        store.close().await.unwrap();
+        assert!(errors.is_empty());
+
+        let ctx = RequestCtx {
+            caller: crate::ctx::Caller::Person,
+            meta: RequestMeta::idempotent("stopped-send"),
+            ..RequestCtx::internal()
+        };
+        let mut input = TurnInput::text("!wait");
+        input.meta.set_source(ctx.sent_source(None).unwrap());
+        for (stage, copy) in [
+            ("sent", sent),
+            ("ended", ended),
+            ("claimed", reserved),
+            ("committed", committed),
+            ("unsent", unsent),
+            ("before", before),
+        ] {
+            let kernel = open_kernel_with_clock(copy.path(), quiet(), Arc::default(), None).await;
+            let inner = &kernel.broker.inner;
+            let inputs = delivery_input_count(inner, receiver).await;
+            let parked = kernel.sessions.get(receiver).await.unwrap().state == SessionState::Parked;
+            for waiting in [false, true] {
+                if waiting {
+                    let mut run = super::state::Run::new(record.clone());
+                    run.wait_completion = Some(wait.clone());
+                    run.reserve_slot(inner.reservation_issuer.read().as_ref().unwrap());
+                    inner.state.lock().insert_run(run);
+                } else {
+                    inner.state.lock().remove_run(receiver);
+                }
+                let result = kernel
+                    .broker
+                    .send_waiting_continuation(
+                        &ctx,
+                        receiver,
+                        &input,
+                        &SendOptions::default(),
+                        SendTurnIfBusy::Reject,
+                    )
+                    .await;
+                match stage {
+                    "before" | "claimed" | "unsent" if waiting && parked => {
+                        assert!(matches!(result,
+                        Err(error) if error.message.starts_with("receiver_busy:")))
+                    }
+                    "before" | "claimed" | "unsent" => assert!(matches!(result, Ok(None))),
+                    "committed" => assert!(matches!(result,
+                        Err(error) if !error.not_sent && error.message.contains("not confirmed"))),
+                    _ => assert!(
+                        matches!(result, Ok(Some(PersonSendResponse::Started(id))) if id == turn)
+                    ),
+                }
+            }
+            inner.state.lock().remove_run(receiver);
+            assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+            kernel.shutdown().await;
+        }
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_send_reclaims_only_an_undone_key() {
+    use fleet_store::broker_delivery::{WakeReservation, Write};
+    use fleet_store::{StoreError, WriteCmd};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let inputs = delivery_input_count(inner, receiver).await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let open_claim = || {
+            let (json, key, request, turn): (String, Vec<u8>, Vec<u8>, uuid::Uuid) = db
+                .query_row(
+                    "SELECT outcome, person_key, person_request, person_turn
+                     FROM broker_delivery_owner_operations WHERE session_id = ?1
+                       AND kind = 'claim_wake' AND json_valid(outcome)",
+                    [receiver.as_uuid()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            (
+                serde_json::from_str::<WakeReservation>(&json).unwrap(),
+                key,
+                request,
+                turn,
+            )
+        };
+        let (claimed, late) = inner.gates.person_wake_claimed.arm(receiver);
+        let original = retry_person_send(&rig, receiver);
+        claimed.await.unwrap();
+        let first = open_claim();
+        let wake = first.0;
+        let owner = retry_owner(&rig, receiver).await;
+        let mut stale = owner.key;
+        stale.revision -= 1;
+        let refused = inner
+            .deps
+            .store
+            .write(WriteCmd::BrokerDelivery(Box::new(Write::UndoWake {
+                operation: uuid::Uuid::now_v7(),
+                wake,
+                owner: stale,
+            })))
+            .await;
+        assert!(matches!(refused, Err(StoreError::Refused(_))));
+        assert_eq!(open_claim(), first);
+        assert_eq!(retry_owner(&rig, receiver).await, owner);
+
+        inner.restore_continuation(&wake, None).await.unwrap();
+        let jobs = inner.undo_wake_locked(&mut inner.state.lock(), receiver, wake.reservation);
+        assert!(jobs.is_empty());
+        assert!(
+            db.query_row(
+                "SELECT outcome = 'unused' AND person_key IS NULL AND person_request IS NULL
+                    AND person_turn IS NULL AND person_verdict IS NULL AND person_ended_at IS NULL
+             FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                [wake.operation],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
+        inner.state.lock().person_receipts.clear();
+        let (reclaimed, submit) = inner.gates.person_wake_claimed.arm(receiver);
+        let left = retry_person_send(&rig, receiver);
+        let right = retry_person_send(&rig, receiver);
+        reclaimed.await.unwrap();
+        wait_for("both callers joined the new claim", || async {
+            let state = inner.state.lock();
+            let receipt = state.person_receipts.values().next()?;
+            (Arc::strong_count(receipt) >= 4).then_some(())
+        })
+        .await;
+        let second = open_claim();
+        assert_ne!(second.0.reservation, wake.reservation);
+        assert_eq!(second.1, first.1);
+        assert_eq!(second.2, first.2);
+        assert_ne!(second.3, first.3);
+        let replacement = retry_owner(&rig, receiver).await;
+        late.send(()).unwrap();
+        assert!(original.await.unwrap().is_err());
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+        assert_eq!(retry_owner(&rig, receiver).await, replacement);
+        assert_eq!(open_claim(), second);
+        submit.send(()).unwrap();
+        for send in [left, right] {
+            let result = send.await.unwrap().unwrap();
+            assert!(
+                matches!(result, ResponseBody::TurnStarted { turn } if turn.as_uuid() == second.3)
+            );
+        }
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs + 1);
+        let claims: u32 = db
+            .query_row(
+                "SELECT count(*) FROM broker_delivery_owner_operations
+             WHERE session_id = ?1 AND kind = 'claim_wake' AND sequence >
+                   (SELECT sequence FROM broker_delivery_owner_operations WHERE operation_id = ?2)",
+                rusqlite::params![receiver.as_uuid(), wake.operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claims, 1);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_person_send_restores_wait_on_mailbox_close() {
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
@@ -10806,6 +11130,20 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
         assert_eq!(restored.key.reservation, before.key.reservation);
         assert!(!restored.slot_held);
         assert!(inner.state.lock().runs[&receiver].reservation.is_none());
+        let replay = retry_person_send_input(&rig, receiver, "message across park")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(replay.unsent_cause, error.unsent_cause);
+        let conflict = retry_person_send(&rig, receiver)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(conflict.message.contains("operation_mismatch"));
+        inner.state.lock().person_receipts.clear();
+        let next = retry_person_send(&rig, receiver).await.unwrap().unwrap();
+        assert!(matches!(next, ResponseBody::TurnStarted { .. }));
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs + 1);
         rig.kernel.shutdown().await;
     }))
     .await

@@ -1985,6 +1985,7 @@ async fn unused_wake_restores_the_predecessor_wait_on_a_new_actor_life() {
         reservation: grant.id(),
     };
     let claim = Write::ClaimWake {
+        person: None,
         wake,
         proof: grant.proof(),
     };
@@ -2123,6 +2124,7 @@ async fn unused_wake_restores_the_predecessor_wait_on_a_new_actor_life() {
     write(
         &store,
         Write::ClaimWake {
+            person: None,
             wake: next_wake,
             proof: next_grant.proof(),
         },
@@ -3386,6 +3388,7 @@ async fn restart_undoes_an_unused_charged_wake_and_restores_its_wait_once() {
     write(
         &store,
         Write::ClaimWake {
+            person: None,
             wake: WakeReservation {
                 operation: Uuid::now_v7(),
                 receiver: child,
@@ -3759,6 +3762,7 @@ async fn confirmed_owned_end_releases_charge_and_retains_exact_wait_for_settleme
     write(
         &store,
         Write::ClaimWake {
+            person: None,
             wake,
             proof: grant.proof(),
         },
@@ -4595,6 +4599,7 @@ mod parked_timeout {
         write(
             &parked.store,
             Write::ClaimWake {
+                person: None,
                 wake: WakeReservation {
                     operation: Uuid::now_v7(),
                     receiver: parked.id.child,

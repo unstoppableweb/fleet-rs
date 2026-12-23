@@ -1190,6 +1190,12 @@ The CLI generates an idempotency key. To retry a queued send after a timeout or
 disconnect, specify `--idempotency-key KEY` on the first call and reuse it for
 the same input. Use a different key for a separate send, even with the same
 text. A disconnect does not cancel a queued send; stopping the session does.
+Once the broker assigns a slot to a waiting delegate's send, the same key
+works across restarts until seven days after the turn ends. After that it
+starts a new send. If submission is not confirmed, check the transcript
+before using a new key. Changing the input conflicts while the key is
+bound. If Fleet proves nothing was submitted, the key is reusable once
+the live receipt expires or the daemon restarts.
 
 `--attach PATH` (repeatable; at most 10 files, 32 MB each, 64 MB together; a relative path is
 the caller's) attaches files. The daemon copies each into the session's folder
