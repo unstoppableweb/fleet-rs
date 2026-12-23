@@ -1553,6 +1553,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                 "unset", "docs", "hidden", "relative", "import", "http", "old", "other",
             ];
             if grant {
+                crate::secrets::log_capture::logs();
                 for name in names.into_iter().filter(|name| *name != "hidden") {
                     config.agent_grants.mcp_cli_read.push(McpCliReadGrant {
                         server: name.parse().unwrap(),
