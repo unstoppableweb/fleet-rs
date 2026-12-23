@@ -479,7 +479,7 @@ async fn move_checkout(
     path: &Path,
     trash_dir: &Path,
     deleted: &mut bool,
-    pin: Option<DirectoryPin>,
+    check: Option<(&GitRunner, DirectoryPin)>,
 ) -> TrashResult {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(GitError::InvalidInput(format!(
@@ -489,16 +489,28 @@ async fn move_checkout(
     }
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => {}
-        Err(e) if pin.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if check.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(GitError::io(format!("stat {}", path.display()), e)),
     }
+    if let Some((_, pin)) = &check
+        && !DirectoryPin::open(path)
+            .await
+            .is_ok_and(|now| now.handle == pin.handle)
+    {
+        return Err(GitError::InvalidInput("checkout directory changed".into()));
+    }
     if !is_linked_worktree(path).await {
+        if check.is_some() {
+            return Err(GitError::RemovalRefused(
+                "could not verify checkout link".into(),
+            ));
+        }
         return Err(GitError::InvalidInput(format!(
             "{} is not a linked git worktree; refusing to remove it",
             path.display()
         )));
     }
-    move_path(path, trash_dir, deleted, pin).await
+    move_path(path, trash_dir, deleted, check).await
 }
 
 /// Moves the directory at `path` into `trash_dir` with one atomic `rename`,
@@ -510,11 +522,23 @@ pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>
     move_path(path, trash_dir, &mut false, None).await
 }
 
+async fn last_removal_check(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
+    let (status, names) = crate::status::status_for_removal(runner, path)
+        .await
+        .map_err(|_| GitError::RemovalRefused("could not read git status".into()))?;
+    if status.is_dirty() {
+        return Err(GitError::RemovalRefused(format!(
+            "uncommitted changes: {names:?}"
+        )));
+    }
+    Ok(())
+}
+
 async fn move_path(
     path: &Path,
     trash_dir: &Path,
     deleted: &mut bool,
-    pin: Option<DirectoryPin>,
+    check: Option<(&GitRunner, DirectoryPin)>,
 ) -> TrashResult {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(GitError::InvalidInput(format!(
@@ -526,6 +550,12 @@ async fn move_path(
         .await
         .map_err(|e| GitError::io(format!("create {}", trash_dir.display()), e))?;
     let dest = trash_dir.join(unique_trash_name(path));
+    let pin = if let Some((runner, pin)) = check {
+        last_removal_check(runner, path).await?;
+        Some(pin)
+    } else {
+        None
+    };
     match rename_for_trash(path, &dest, pin.clone()).await {
         Ok(()) => Ok(Some(dest)),
         Err(e) if pin.is_none() && e.kind() == io::ErrorKind::NotFound => {
@@ -692,7 +722,8 @@ pub async fn remove_checked(
     let admin = proof.await.ok().flatten();
     let reaper = crate::Reaper::shared_async(trash_dir, 2).await;
     let mut deleted = false;
-    let trashed = move_checkout(path, trash_dir, &mut deleted, pin).await?;
+    let check = pin.map(|pin| (runner, pin));
+    let trashed = move_checkout(path, trash_dir, &mut deleted, check).await?;
     if trashed.is_some() || deleted {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;

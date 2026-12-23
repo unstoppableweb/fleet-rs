@@ -5243,8 +5243,12 @@ updates instead:
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
-  row leaves the path and registration alone. Files written
-  between the status check and the move go to the trash with the checkout.
+  row leaves the path and registration alone. Without force, Fleet checks Git
+  status again under the repository lock just before moving the checkout.
+  Changes or an unreadable status stop the move and restore the previous row
+  state. Only the running daemon knows that state. A write between the end of
+  the second check and the move, or through an open file after the move, can
+  still be lost.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If deleting the row fails, the same daemon retries only the row cleanup.
   Only a restart calls for a fresh decision on an interrupted removal.
