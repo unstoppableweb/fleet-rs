@@ -25,7 +25,7 @@ pub(crate) enum EnvBase {
     Allowlist(Vec<OsString>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum EnvOp {
     Set(OsString, OsString),
     Remove(OsString),
@@ -38,6 +38,7 @@ pub(crate) enum EnvOp {
 pub struct EnvPolicy {
     base: EnvBase,
     ops: Vec<EnvOp>,
+    inherited: usize,
 }
 
 impl EnvPolicy {
@@ -52,8 +53,60 @@ impl EnvPolicy {
     pub fn clean() -> Self {
         Self {
             base: EnvBase::Clean,
-            ops: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub fn snapshot(vars: &[(OsString, OsString)]) -> Self {
+        let mut policy = Self::clean();
+        for (name, value) in vars {
+            policy = policy.set(name, value);
+        }
+        policy.inherited = vars.len();
+        policy
+    }
+
+    pub(crate) fn stderr_values(self) -> Vec<(String, String)> {
+        let mut values = Vec::new();
+        let mut add = |name: OsString, value: OsString, inherited: bool| {
+            let name = name.to_string_lossy();
+            if inherited {
+                let lower = name.to_ascii_lowercase();
+                if !["key", "token", "secret", "password", "credential"]
+                    .iter()
+                    .any(|part| lower.contains(part))
+                {
+                    return;
+                }
+            }
+            let value = value
+                .into_string()
+                .unwrap_or_else(|raw| raw.to_string_lossy().into_owned());
+            if value.chars().nth(7).is_some() {
+                values.push((name.into_owned(), value));
+            }
+        };
+        for (index, op) in self.ops.into_iter().enumerate() {
+            if let EnvOp::Set(name, value) = op {
+                add(name, value, index < self.inherited);
+            }
+        }
+        match self.base {
+            EnvBase::Clean => {}
+            EnvBase::Inherit => {
+                for (name, value) in std::env::vars_os() {
+                    add(name, value, true);
+                }
+            }
+            EnvBase::Allowlist(names) => {
+                for name in names {
+                    if let Some(value) = std::env::var_os(&name) {
+                        add(name, value, true);
+                    }
+                }
+            }
+        }
+        values
     }
 
     /// Start empty, then copy only the named variables from the parent.
@@ -69,7 +122,7 @@ impl EnvPolicy {
             .collect();
         Self {
             base: EnvBase::Allowlist(names),
-            ops: Vec::new(),
+            ..Self::default()
         }
     }
 

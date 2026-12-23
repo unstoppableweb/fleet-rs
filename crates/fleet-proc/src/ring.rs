@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 ///
 /// Memory is allocated lazily as bytes arrive (most children write little to
 /// stderr), and never exceeds `capacity`.
-#[derive(Debug)]
 pub(crate) struct Ring {
     buf: VecDeque<u8>,
     capacity: usize,
@@ -41,6 +40,10 @@ impl Ring {
         self.buf.extend(chunk);
     }
 
+    pub(crate) fn replace(&mut self, tail: String) {
+        self.buf = tail.into_bytes().into();
+    }
+
     /// Bytes discarded so far because the ring was full.
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
@@ -64,6 +67,11 @@ impl Ring {
             && nl + 1 < bytes.len()
         {
             start = nl + 1;
+        }
+        if self.dropped > 0 && start == 0 {
+            while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+                start += 1;
+            }
         }
         String::from_utf8_lossy(&bytes[start..]).into_owned()
     }

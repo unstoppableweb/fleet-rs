@@ -1777,6 +1777,14 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashcredential" => {
+            if let Ok(value) = std::env::var("FLEET_SESSION_CREDENTIAL")
+                && let Some((_, bare)) = value.split_once('.')
+            {
+                eprintln!("crash {value} / {}\n{}", &bare[..23], &bare[23..]);
+            }
+            std::process::exit(17);
+        }
         "crashroute" => {
             if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
                 eprintln!("{value}");

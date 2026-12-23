@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::ring::Ring;
+use crate::spec::EnvPolicy;
 
 /// `tracing` target for forwarded child stderr lines.
 pub(crate) const STDERR_TARGET: &str = "fleet_proc::stderr";
@@ -17,9 +18,64 @@ const MAX_LOG_LINE: usize = 2048;
 const BURST: u32 = 50;
 const WINDOW: Duration = Duration::from_secs(1);
 
+struct Values(Vec<(String, String)>);
+
+impl Values {
+    fn redact(&self, text: &str, cut: bool, limit: usize) -> String {
+        let end = text.floor_char_boundary(limit);
+        if self.0.is_empty() {
+            return text[..end].to_owned();
+        }
+        let mut output = String::new();
+        let mut through = 0;
+        for (start, _) in text[..end].char_indices() {
+            for (name, value) in &self.0 {
+                let len = if text[start..].starts_with(value) {
+                    value.len()
+                } else if cut && start == 0 {
+                    let Some(suffix) = value
+                        .char_indices()
+                        .map(|(offset, _)| &value[offset..])
+                        .find(|suffix| text.starts_with(suffix) && suffix.chars().nth(7).is_some())
+                    else {
+                        continue;
+                    };
+                    suffix.len()
+                } else {
+                    continue;
+                };
+                if start >= through {
+                    output.push_str(&text[through..start]);
+                    output.push_str("[value of ");
+                    output.push_str(name);
+                    output.push(']');
+                }
+                through = through.max(start + len);
+            }
+        }
+        output.push_str(&text[through.min(end)..end]);
+        output
+    }
+}
+
+struct Capture {
+    ring: Ring,
+    values: Option<Arc<Values>>,
+}
+
+impl Capture {
+    fn tail(&self, private: bool) -> String {
+        let Some(values) = &self.values else {
+            return self.ring.to_tail_string(false);
+        };
+        let text = self.ring.to_tail_string(!private);
+        values.redact(&text, self.ring.dropped() > 0, text.len())
+    }
+}
+
 /// Shared view of a child's captured stderr.
 pub(crate) struct StderrBuf {
-    ring: Mutex<Ring>,
+    capture: Mutex<Capture>,
     truncated: AtomicBool,
     pub(crate) private: bool,
 }
@@ -33,22 +89,38 @@ impl std::fmt::Debug for StderrBuf {
 impl StderrBuf {
     pub(crate) fn new(capacity: usize, private: bool) -> Arc<Self> {
         Arc::new(Self {
-            ring: Mutex::new(Ring::new(capacity)),
+            capture: Mutex::new(Capture {
+                ring: Ring::new(capacity),
+                values: None,
+            }),
             truncated: false.into(),
             private,
         })
     }
 
+    pub(crate) fn start(&self, policy: EnvPolicy, log: Option<Arc<str>>) -> Option<LineLogger> {
+        let values = Arc::new(Values(policy.stderr_values()));
+        self.capture.lock().values = Some(Arc::clone(&values));
+        log.map(|label| LineLogger::new(label, values))
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut capture = self.capture.lock();
+        let tail = capture.tail(self.private);
+        capture.ring.replace(tail);
+        capture.values = None;
+    }
+
     pub(crate) fn push(&self, chunk: &[u8]) {
-        self.ring.lock().push(chunk);
+        self.capture.lock().ring.push(chunk);
     }
 
     pub(crate) fn tail(&self) -> String {
-        self.ring.lock().to_tail_string(!self.private)
+        self.capture.lock().tail(self.private)
     }
 
     pub(crate) fn dropped(&self) -> u64 {
-        self.ring.lock().dropped()
+        self.capture.lock().ring.dropped()
     }
 
     pub(crate) fn mark_truncated(&self) {
@@ -64,6 +136,8 @@ impl StderrBuf {
 /// [`BURST`] per [`WINDOW`]. Does nothing (not even buffering) unless debug
 /// logging for [`STDERR_TARGET`] is enabled.
 pub(crate) struct LineLogger {
+    values: Arc<Values>,
+    limit: usize,
     label: Arc<str>,
     pending: Vec<u8>,
     window_start: Instant,
@@ -72,8 +146,12 @@ pub(crate) struct LineLogger {
 }
 
 impl LineLogger {
-    pub(crate) fn new(label: Arc<str>) -> Self {
+    fn new(label: Arc<str>, values: Arc<Values>) -> Self {
+        let lengths = values.0.iter().map(|(_, value)| value.len());
+        let limit = MAX_LOG_LINE + lengths.max().unwrap_or(0);
         Self {
+            values,
+            limit,
             label,
             pending: Vec::new(),
             window_start: Instant::now(),
@@ -118,7 +196,7 @@ impl LineLogger {
     }
 
     fn extend_pending(&mut self, bytes: &[u8]) {
-        let room = MAX_LOG_LINE.saturating_sub(self.pending.len());
+        let room = self.limit.saturating_sub(self.pending.len());
         self.pending
             .extend_from_slice(&bytes[..bytes.len().min(room)]);
     }
@@ -147,7 +225,8 @@ impl LineLogger {
             return;
         }
         self.emitted += 1;
-        let line = &line[..line.len().min(MAX_LOG_LINE)];
-        tracing::debug!(target: STDERR_TARGET, child = %self.label, line = %String::from_utf8_lossy(line));
+        let text = String::from_utf8_lossy(line);
+        let line = self.values.redact(&text, false, MAX_LOG_LINE);
+        tracing::debug!(target: STDERR_TARGET, child = %self.label, line = %&line[..line.floor_char_boundary(MAX_LOG_LINE)]);
     }
 }

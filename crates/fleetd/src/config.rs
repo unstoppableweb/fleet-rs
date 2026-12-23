@@ -408,7 +408,7 @@ impl Default for AntigravitySection {
 }
 
 /// `[[acp.custom]]`.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustomAgent {
     pub(crate) id: String,
@@ -428,6 +428,15 @@ pub(crate) struct CustomAgent {
     #[serde(default)]
     model_select: bool,
     required_account_proxy: Option<RequiredAccountProxy>,
+}
+
+impl std::fmt::Debug for CustomAgent {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("CustomAgent")
+            .field("id", &self.id)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -606,8 +615,17 @@ impl FileConfig {
 
     /// Parses `text`; `origin` names it in errors.
     pub(crate) fn parse(text: &str, origin: &Path) -> anyhow::Result<Self> {
-        let config: Self =
-            toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))?;
+        let config: Self = toml::from_str(text).map_err(|error: toml::de::Error| {
+            let position = error.span().map_or_else(String::new, |span| {
+                let before = &text[..text.floor_char_boundary(span.start)];
+                let line = before.matches('\n').count() + 1;
+                let last = before.rsplit_once('\n').map_or(before, |(_, last)| last);
+                let column = last.chars().count() + 1;
+                format!(" at line {line}, column {column}")
+            });
+            let path = origin.display();
+            anyhow::anyhow!("invalid config {path}{position}: {}", error.message())
+        })?;
         if config.ri.binary.as_deref().is_some_and(Path::is_relative) {
             bail!("[ri] binary must be an absolute path");
         }
@@ -1122,6 +1140,22 @@ mod tests {
 
     fn parse(text: &str) -> anyhow::Result<FileConfig> {
         FileConfig::parse(text, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn custom_debug_lists_only_environment_names() {
+        let config =
+            parse("[[acp.custom]]\nid='mock'\ncommand='mock'\nenv.COLOR='fake-lavender'").unwrap();
+        let text = format!("{:?}", config.acp.custom[0]);
+        assert!(text.contains("COLOR") && !text.contains("fake-lavender"));
+    }
+
+    #[test]
+    fn parse_error_omits_source_line() {
+        let error = parse("[[acp.custom]]\nenv.COLOR = fake-lavender").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("test.toml") && text.contains("line 2"));
+        assert!(!text.contains("fake-lavender"));
     }
 
     #[test]

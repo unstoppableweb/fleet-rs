@@ -378,6 +378,42 @@ async fn stderr_ring_is_bounded_and_child_never_blocks() {
 }
 
 #[tokio::test]
+async fn stderr_masks_cut_values_but_keeps_short_ones() {
+    let child = Supervisor::new()
+        .spawn(
+            sh(r#"printf '%s %s' "$COLOR" "$SHORT" >&2"#)
+                .set_env("COLOR", "fake-turquoise")
+                .set_env("SHORT", "ééééééé")
+                .stderr_tail_bytes("urquoise ééééééé".len()),
+        )
+        .unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of COLOR] ééééééé");
+}
+
+#[tokio::test]
+async fn stderr_masks_inherited_credentials() {
+    const NAME: &str = "FIXTURE_Credential";
+    if std::env::var_os(NAME).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::stderr_masks_inherited_credentials"])
+            .env_clear()
+            .env(NAME, "fake-lavender")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for policy in [EnvPolicy::inherit(), EnvPolicy::allowlist([NAME])] {
+        let child = Supervisor::new()
+            .spawn(sh("echo $FIXTURE_Credential >&2").env(policy))
+            .unwrap();
+        child.wait().await.unwrap();
+        assert_eq!(child.stderr_tail(), "[value of FIXTURE_Credential]\n");
+    }
+}
+
+#[tokio::test]
 async fn per_spec_stderr_capacity() {
     let sup = Supervisor::new();
     let child = sup

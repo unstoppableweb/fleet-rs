@@ -1,6 +1,7 @@
 //! The [`Supervisor`]: spawns children into their own process groups and
 //! tracks them until reaped.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::child::{Child, ChildShared, ExitResult, ShutdownLadder, ShutdownStage
 use crate::error::{ProcError, Result};
 use crate::orphan::{OrphanRecord, OrphanRegistry};
 use crate::reaper::{self, Leader, ReaperKind};
-use crate::spec::{Priority, SpawnSpec};
+use crate::spec::{EnvPolicy, Priority, SpawnSpec};
 use crate::sys;
 
 /// Pauses before each retry of a spawn whose executable is busy, about 30 ms
@@ -340,7 +341,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
-        self.spawn_inner(&spec, removals, protected_env, |start| {
+        self.spawn_inner(Cow::Owned(spec), removals, protected_env, |start| {
             start();
             Ok(())
         })
@@ -351,12 +352,12 @@ impl Supervisor {
         spec: &SpawnSpec,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(spec, None, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), None, &[], guard)
     }
 
     fn spawn_inner(
         &self,
-        spec: &SpawnSpec,
+        spec: Cow<'_, SpawnSpec>,
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
@@ -452,7 +453,7 @@ impl Supervisor {
             use std::os::windows::io::AsHandle;
             let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
             start_windows_with_retry(
-                spec,
+                &spec,
                 removals,
                 protected_env,
                 outer_job,
@@ -526,8 +527,11 @@ impl Supervisor {
                 orphans.record_tracked(record)
             })
         });
-        let lines = spec.log_stderr.then(|| LineLogger::new(label));
-        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, lines));
+        let log = spec.log_stderr.then_some(label);
+        let env = stderr
+            .as_ref()
+            .map_or_else(EnvPolicy::clean, |_| spec.into_owned().env);
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, log, env));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
@@ -649,8 +653,11 @@ async fn run_child(
     buf: Arc<StderrBuf>,
     tx: watch::Sender<Option<ExitResult>>,
     deregister: Deregister,
-    mut lines: Option<LineLogger>,
+    mut log: Option<Arc<str>>,
+    policy: EnvPolicy,
 ) {
+    let mut env = Some(policy);
+    let mut lines: Option<LineLogger> = None;
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -679,6 +686,9 @@ async fn run_child(
                         stderr = None;
                     }
                     Ok(n) => {
+                        if let Some(policy) = env.take() {
+                            lines = buf.start(policy, log.take());
+                        }
                         buf.push(&chunk[..n]);
                         if let Some(lines) = &mut lines {
                             lines.feed(&chunk[..n]);
@@ -699,6 +709,9 @@ async fn run_child(
     }
     if let Some(mut lines) = lines {
         lines.finish();
+    }
+    if env.is_none() {
+        buf.finish();
     }
     // Deregister before publishing so that `wait()` returning implies the
     // supervisor no longer counts the child as live.

@@ -46,6 +46,8 @@ mod sessions;
 mod setting_sources;
 mod settings;
 mod shutdown_resume;
+#[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
+mod steer_agent;
 mod tabs_transcripts;
 mod turn_outcomes;
 #[path = "../common/wait.rs"]
