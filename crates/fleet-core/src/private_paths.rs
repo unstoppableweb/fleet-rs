@@ -174,6 +174,14 @@ fn apply_spans(text: &str, mut spans: Vec<(usize, usize, &'static str, bool)>) -
         return text.to_owned();
     }
     spans.sort_by_key(|&(s, e, _, fl)| (s, std::cmp::Reverse(e - s), !fl));
+    spans.dedup_by(|next, cur| {
+        if next.0 < cur.1 {
+            cur.1 = cur.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
     let (mut out, mut cursor) = (String::with_capacity(text.len()), 0);
     for (start, end, rep, _) in spans {
         if start >= cursor {
@@ -342,7 +350,7 @@ fn scan_windows_spans(
 /// `text` with every `needle` followed by the end of the text, `/`,
 /// whitespace or a quote (`"` `'` `` ` ``) replaced by `with`; `/u/me` in
 /// `/u/meter` or `/u/me+work` stays.
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn replace_bounded(text: &str, needle: &str, with: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -553,29 +561,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let fh = [f0, "//srv/team/.fleet", "/u/me/.fleet"].map(String::from);
         let uh = [u0, "//srv/u/alice", "/u/me"].map(String::from);
-        for s in [
-            r"a C:\Users\alice\.fleet\k b C:\Users\alice\r c /u/me/.fleet/d -I/u/me/inc",
-            r"\\srv\team\.fleet\z \\?\C:\Users\alice\w c:/users/alice/.fleet/q /u/me",
-            "-I//srv/u/alice/inc file://srv/u/alice/y //srv/team/.fleet?x //srv/u/alice",
+        for (inp, exp) in [
+            (
+                r"a C:\Users\alice\.fleet\k b C:\Users\alice\r c /u/me/.fleet/d -I/u/me/inc",
+                r"a $FLEET_HOME\k b ~\r c $FLEET_HOME/d -I~/inc",
+            ),
+            (
+                r"\\srv\team\.fleet\z \\?\C:\Users\alice\w c:/users/alice/.fleet/q /u/me",
+                r"$FLEET_HOME\z ~\w $FLEET_HOME/q ~",
+            ),
+            (
+                "-I//srv/u/alice/inc file://srv/u/alice/y //srv/team/.fleet?x //srv/u/alice",
+                "-I~/inc file:~/y $FLEET_HOME?x ~",
+            ),
         ] {
-            let mut ov = s.to_owned();
-            for (src, rep, bnd) in [(&fh[..], "$FLEET_HOME", false), (&uh[..], "~", true)] {
-                for p in src.iter().filter(|x| x.starts_with('/')) {
-                    ov = if bnd {
-                        replace_bounded(&ov, p, rep)
-                    } else {
-                        ov.replace(p, rep)
-                    };
-                }
-                for v in collect_windows_variants(src) {
-                    ov = replace_windows_bounded(&ov, &v, rep, true);
-                }
-            }
-            let ov = ov.to_lowercase();
-            let nv = hide_with_users(s, &fh, &uh).to_lowercase();
-            for tok in ["alice", ".fleet", "/u/me", "srv"] {
-                assert!(ov.contains(tok) || !nv.contains(tok), "exposed {tok}: {nv}");
-            }
+            assert_eq!(hide_with_users(inp, &fh, &uh), exp, "{inp}");
         }
+        let (o1, o2) = (r"in C:/Users/alice/work/f", "in /a/b/c/f");
+        assert_eq!(hw(o1, &same, Some("/Users/alice/work")), "in $FLEET_HOME/f");
+        assert_eq!(hw(o2, &["/b/c".to_owned()], Some("/a/b")), "in ~/f");
     }
 }
