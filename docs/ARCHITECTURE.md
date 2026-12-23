@@ -11094,6 +11094,7 @@ values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 patch changes all choices together or none. Empty lists have no wire cost.
 Selection reads preserve unfamiliar approval fields and mode names. Such
 approvals stay inactive. Replacement helpers send only ordinary choices.
+An older daemon that writes to the same database can lose an unfamiliar approval.
 Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
