@@ -5201,7 +5201,16 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count, then does the dirty check. A
+  atomically with checking the lease count. Without force it checks fresh
+  Git status regardless of the row's state and verifies a clean checkout's
+  registration in the mirror. A failed registration check requires force.
+  Removal checks even ignored submodule changes and requires force for local submodule data.
+  If Fleet cannot resolve the worktrees directory or read Git status, only
+  the row of a missing checkout can be removed without force. The decision
+  only reads and precedes the `Removing` record. An order to remove only the
+  row leaves the path alone; only a move to trash requests a prune. Files written
+  between the status check and the move go to the trash with the checkout.
+  Recovery decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
@@ -5250,11 +5259,18 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged. On Windows, the sweep detects
-     active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target, inspecting each process's live
-     duplicated working-directory handle and 128-bit directory file identity,
-     and walking handle-relative components without following reparse points),
+     stop reuse and leave the old row unchanged. On Windows, the sweep checks
+     executable and live working-directory holders (matching Linux and macOS;
+     processes holding only open file handles or non-cwd directory handles are
+     outside the sweep scope and, when `git` hits a held file during reset,
+     reuse fails closed with the row marked `Failed` and the directory kept).
+     The Windows sweep resolves local disk roots to their validated
+     `HarddiskVolume` target, pins a read-attributes checkout root handle
+     across the scan and re-verifies its 128-bit directory file identity before
+     returning (dropping the handle before `git` runs), inspects each process's
+     live duplicated working-directory handle and 128-bit directory file
+     identity, walks handle-relative components without following reparse
+     points under a single overall sweep deadline and explicit loop bounds,
      reports each PID, executable image name, and static refusal reason for
      unverified processes, and returns conflict without terminating processes.
      Only processes proven to have exited, proven to belong to a different
@@ -5268,9 +5284,10 @@ updates instead:
      empty, drifted, or unverified live working-directory handle, denied
      handle-relative path traversal, or network or directory-mounted volume
      working directory) is classified as `Unknown` and refuses reuse. An
-     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
-     incomplete ancestor walk (for example, a recycled launcher PID) also
-     refuses reuse.
+     empty, truncated, self-missing, duplicate-PID, or unrepresentable-PID
+     snapshot, a sweep timeout or cancellation, a changed checkout root
+     identity, an unconverged rescan, or an incomplete ancestor walk (for
+     example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -5279,7 +5296,11 @@ updates instead:
      rank, a new id, branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
      `WorktreeUpserted(new)`.
-  7. The reset: quit any in-progress operation, disable a sparse checkout and
+  7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
+     run a locked pre-reset holder sweep, run the reset steps under the held
+     lock, and run a locked post-reset holder sweep before dropping the lock
+     and marking the row `Ready`. Quit any in-progress
+     operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch --discard-changes`,
      `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
@@ -7028,7 +7049,7 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   environment file setting if it refers to the old shim setup.
   When the build guard is enabled, a gateway credential cannot use a build
   environment variable as its source.
-  It lets harnesses inherit ferric's owner-level switches without changing
+  By default, harnesses inherit ferric's owner-level switches without changing
   their values. The daemon uses the same
   edits for all harness opens, including a resume after a graceful restart.
   Other processes, such as git and managed MCP servers, do not get these edits.
@@ -7069,14 +7090,17 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   `CARGO_INCREMENTAL=0` to reduce build disk use. Set
   `incremental = true` to omit that edit. This release accepts and ignores the
   old `jobs` and `slots` keys and logs a warning for each key it finds.
-- **Cutover.** Set `[agents.build] enabled = true` and start fleetd with
-  `FERRIC_PRUNE_SWEEP=0`. Confirm that `fleet status` shows no startup refusal.
+  With the guard enabled, `prune_sweep = false` sets `FERRIC_PRUNE_SWEEP=0`
+  and `true` sets `1`, so that ferric's own config decides. Both override
+  fleetd's environment. Omit the key to inherit. A change needs a restart.
+- **Cutover.** Set `enabled = true` and `prune_sweep = false` in `[agents.build]`.
+  Restart fleetd. Confirm that `fleet status` shows no startup refusal.
   In a new guarded session, verify `test "$FERRIC_PRUNE_SWEEP" = 0`. Check that
   `[prune] incremental_delete = false` in the active ferric configuration.
   Keep both settings in place for this step.
 - **Rollback.** Stop fleetd and its agents. Restore the matching previous
-  Fleet binaries and daemon configuration. The previous daemon rejects the
-  `ferric_home` key. Restore the previous session environment, including
+  Fleet binaries and daemon configuration. Older daemons reject keys they
+  predate (`prune_sweep`, `ferric_home`). Restore the session environment, including
   `PATH`, before starting fleetd and reopening agents. Check that a new
   session uses the previous build guard.
 
@@ -12951,10 +12975,15 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
-In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
-explicitly before the last deadline or stop check, and no later
-`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
-again.
+In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
+normalization attempt and each path open checks the deadline and stop flag
+before running, path opens pass validated verbatim (`\\?\`) paths, and
+canonicalization opens first request zero desired access and retry with
+`SYNCHRONIZE` when access is denied. Each probe lane caps
+concurrency at eight workers and prunes expired queued jobs; a synchronous
+Win32 call already in flight holds its worker, handles, and lane slot until
+Windows returns (if all eight slots stay occupied until the caller's deadline,
+the lane returns `TimedOut`).
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
@@ -12977,12 +13006,18 @@ Windows plugin-directory projection (sealed owner-only directory and file DACLs,
 handle-relative no-reparse checks, and home path masking), Windows `ri`
 executable identity (local `.exe` path validation, handle-relative no-reparse
 local-disk open, and 128-bit `StableFileId` verification between registration
-and launch) and workspace containment checks, owner-only catalog scratch homes
-(setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+and launch) and workspace containment checks, handle-pinned owner-only catalog
+scratch homes (verifying the Fleet home without mutating its DACL, pinning the
+scratch directory chain across probe launch and handle-relative cleanup, and
+setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
 per-segment relative path validation for registry binary commands and package
-binary paths, minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+binary paths (rejecting Windows reserved device names and trailing dots or
+spaces when building Windows host paths), minimal inheritance of essential
+Windows variables (`SYSTEMROOT`,
 `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
-`TEMP`, `TMP`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`TEMP`, `TMP`, `SYSTEMDRIVE`, `HOMEDRIVE`, `HOMEPATH`, `PROGRAMFILES`,
+`PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `NUMBER_OF_PROCESSORS`,
+`PROCESSOR_ARCHITECTURE`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
 `CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
 launch policies. Windows executable identity verification applies to `ri`;
 generic ACP commands and remaining Claude/Codex harness adapter porting, daemon

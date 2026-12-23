@@ -158,7 +158,11 @@ impl Inner {
             }
         }
         if snapshot.provider_fence.is_some() {
-            self.arm_notice(session);
+            let mut state = self.state.lock();
+            if let Some(run) = state.runs.get(&session) {
+                run.notify_wake_undo();
+            }
+            self.arm_notice_locked(&mut state, session);
         }
         Ok(())
     }
@@ -304,6 +308,9 @@ impl Broker {
                         },
                         Write::ProviderFence(_) => {
                             let mut state = self.inner.state.lock();
+                            if let Some(run) = state.runs.get(&session) {
+                                run.notify_wake_undo();
+                            }
                             state.hold_startup_wake(session);
                             self.inner.arm_notice_locked(&mut state, session);
                         }

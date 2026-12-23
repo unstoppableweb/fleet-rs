@@ -131,7 +131,7 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
 }
 
 type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
-type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<fleet_git::attach::PackedRefsCache>>>;
+type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<status::LocalRefCache>>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
 
 /// Aborts the wrapped task when dropped.
@@ -161,6 +161,8 @@ struct Inner {
     state: RwLock<Index>,
     /// Canonical checkout root, fixed when the service is constructed.
     owned_root: PathBuf,
+    #[cfg(feature = "test-support")]
+    unresolved_worktrees_root: std::sync::atomic::AtomicBool,
     /// Flips to `true` once the index is loaded.
     ready: watch::Sender<bool>,
     /// A failed boot read must never advertise a complete empty hint snapshot.
@@ -332,6 +334,8 @@ impl WorktreeService {
                 deps: deps.clone(),
                 state: RwLock::new(Index::default()),
                 owned_root,
+                #[cfg(feature = "test-support")]
+                unresolved_worktrees_root: std::sync::atomic::AtomicBool::new(false),
                 ready: watch::channel(false).0,
                 index_complete: std::sync::atomic::AtomicBool::new(false),
                 scheduler: StatusScheduler::with_diff_inputs(runner, concurrency, tx, diff_inputs),
@@ -774,6 +778,25 @@ impl WorktreeService {
     #[cfg(feature = "test-support")]
     pub fn change_admin(&self, id: WorktreeId, name: Option<&str>) {
         self.inner.state.write().set_admin(id, name.map(Into::into));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_unresolved_worktrees_root(&self, unresolved: bool) {
+        self.inner
+            .unresolved_worktrees_root
+            .store(unresolved, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Holds the project's order lock: a removal stops between its check and
+    /// its record. Also returns whether one waits there.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_order(
+        &self,
+        project: ProjectId,
+    ) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
+        let guard = self.inner.order_lock(project).await;
+        let waits = guard.contended();
+        (guard, waits)
     }
 
     #[cfg(feature = "test-support")]

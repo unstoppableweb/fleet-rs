@@ -910,7 +910,7 @@ and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
 preserved and explained. If a `Failed` worktree still reserves the slug, retry
 with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
-to remove the failed worktree before reusing its slug. No manual edits under
+to remove the failed worktree, with `--force` if files are left at the path. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
 
 To use checkouts you already have:
@@ -929,8 +929,10 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   explicitly when you want fewer.
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.
-- `fleet wt rm <wt>` refuses while sessions are live or changes are uncommitted; `--force`
-  overrides and uncommitted work is lost. Confirm with the user first.
+- Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
+  are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
+  refuses if something is there and Fleet cannot verify the folder or read Git status.
+  `--force` can discard uncommitted work. Confirm with the user first.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;
@@ -2375,7 +2377,9 @@ Always stop the daemon you started.
 - Builds: ferric is off by default. With `[agents.build] enabled = true`, the
   ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
-  `[agents.build] incremental = true`. A compiling command can print a wait
+  `[agents.build] incremental = true`. Set `prune_sweep` there to override
+  `FERRIC_PRUNE_SWEEP` (false: `0`, true: `1`; omit to inherit). Restart
+  fleetd after edits. A compiling command can print a wait
   line while all machine-wide slots are in use. Use `ferric slots` to see who
   holds the slots. Do not bypass the shim with another cargo or a `PATH` edit.
   Ferric exit codes include `70` (admission or internal error), `86` (shim loop

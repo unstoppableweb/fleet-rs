@@ -2308,7 +2308,10 @@ impl Actor {
                     {
                         return error.unsent(UnsentCause::Busy);
                     }
-                    if retry.scheduled || (announce && self.live.row.lock().parent.is_none()) {
+                    if retry.scheduled
+                        || retry.dispatch_fence.is_some()
+                        || (announce && self.live.row.lock().parent.is_none())
+                    {
                         error.delivery_error(self.id)
                     } else {
                         CallError::from(error).into_service(self.id)
@@ -2489,7 +2492,7 @@ impl Actor {
                     let _ = reply.send(Err(CallError::Gone));
                 }
                 Command::StartTurn(c) => {
-                    let error = if c.scheduled {
+                    let error = if c.dequeued.is_some() {
                         self.live.undispatched_start_error(true).into()
                     } else {
                         CallError::Gone

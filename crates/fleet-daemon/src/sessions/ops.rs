@@ -139,6 +139,16 @@ tokio::task_local! {
     pub(super) static IGNORE_IMPLEMENT_DEADLINE: ();
 }
 
+#[cfg(test)]
+impl super::SessionManager {
+    pub(crate) fn start_mailbox_gates(&self) -> (&crate::test_gate::Gate, &crate::test_gate::Gate) {
+        (
+            &self.env.before_actor_mailbox_close,
+            &self.env.scheduled_command_queued,
+        )
+    }
+}
+
 /// The answer for an attempt that ended.
 fn attempt_report(outcome: super::env::AttemptOutcome, attempt: u64) -> ServiceResult<()> {
     match outcome {
@@ -477,8 +487,7 @@ impl Env {
                             super::check_wait_expiry(self.store(), id).await?;
                         }
                         let mut queued = false;
-                        let dequeued = plan
-                            .scheduled
+                        let dequeued = (plan.scheduled || continuation)
                             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
                         let sent = live
                             .call_then(
@@ -510,7 +519,7 @@ impl Env {
                                 || {
                                     queued = true;
                                     #[cfg(test)]
-                                    if plan.scheduled {
+                                    if plan.scheduled || continuation {
                                         self.scheduled_command_queued.signal(id);
                                     }
                                 },

@@ -977,7 +977,6 @@ impl Inner {
             timer: timer.abort_handle(),
             phase: ExpiryPhase::Armed,
             proof: run.owned_wait,
-            wake_undo: None,
         });
     }
 
@@ -1283,13 +1282,13 @@ impl Inner {
         state.idle_wait_grants.retain(|child, (proof, _)| {
             (*child, proof.key.incarnation, proof.key.life) != (session, life.0, Some(life.1))
         });
-        if let Some(run) = state.runs.get_mut(&session)
-            && let Some(wait) = &mut run.background_wait
-            && let Some(proof) = wait.proof
-            && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
-        {
-            wait.wake_undo = None;
-            if !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying) {
+        if let Some(run) = state.runs.get_mut(&session) {
+            run.notify_wake_undo();
+            if let Some(wait) = &run.background_wait
+                && let Some(proof) = wait.proof
+                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
+                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
+            {
                 run.background_wait = None;
             }
         }
@@ -1333,6 +1332,7 @@ impl Inner {
         let mut st = self.state.lock();
         let scope = if delivery {
             EndScope::Delivery(st.runs.get_mut(&ev.session).map(|run| {
+                run.notify_wake_undo();
                 let stamp = Uuid::now_v7();
                 run.pending_end = Some(stamp);
                 (GenerationId::from(&run.rec), stamp)
@@ -1546,6 +1546,19 @@ impl Inner {
         outcome: Outcome,
         proof: Option<OwnedEnd>,
     ) {
+        if let Some(run) = st.runs.get_mut(&child)
+            && !run.settlement_pending
+            && proof.is_some()
+            && proof == run.owned_wait
+            && let Some(undo) = &mut run.wake_undo
+            && !undo.notify.is_closed()
+        {
+            run.settling = true;
+            run.settlement_pending = true;
+            run.settlement_status = outcome.status;
+            undo.settlement = Some(Box::new(outcome));
+            return;
+        }
         self.begin_durable_settlement_proved(st, child, outcome, proof.map(SettlementProof::Turn));
     }
 

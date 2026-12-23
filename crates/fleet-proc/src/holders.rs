@@ -1,4 +1,8 @@
 //! Processes whose working directory or executable is inside a worktree.
+//!
+//! On all platforms, this sweep inspects process working directories and
+//! executables only; processes holding only open file handles or non-cwd
+//! directory handles are outside the sweep scope.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashSet;
@@ -8,8 +12,14 @@ use std::io;
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Component, PathBuf};
+#[cfg(windows)]
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use std::time::Instant;
 
 #[cfg(windows)]
 use crate::error::HolderProcess;
@@ -113,30 +123,111 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
 /// Check for or stop same-user processes whose cwd or executable is inside `path`.
 ///
 /// The caller's process, its verified ancestors, and on Unix its process group
-/// are excluded. On Unix, paths are canonicalized before component-wise
+/// are excluded. On all platforms, the sweep checks process working directories
+/// and executables only (open file handles and non-cwd directory handles are
+/// outside the sweep scope). On Unix, paths are canonicalized before component-wise
 /// comparison, and matching processes receive SIGTERM, up to two seconds to
 /// exit, then SIGKILL, returning [`ProcError::HoldersRemain`] if any remain.
 /// On Windows, this function detects active or unverifiable processes holding
-/// `path` by resolving validated local volume roots, walking handle-relative
-/// components without following reparse points, and matching 128-bit directory
-/// file identity without terminating processes, returning
-/// [`ProcError::HoldersDetected`] with each process ID, executable image name,
-/// and static refusal reason when unverified (Fleet-owned children inside Job
-/// Objects are stopped through their Job Object). Reuse clears only when every
-/// process on the host is proven exited, another user account, a verified
-/// `(pid, start_time)` ancestor (plus kernel PIDs `0` and `4`), or outside the
-/// checkout across a converged rescan; any other access-denied, unreadable, or
-/// unproven process, network or directory-mounted volume path, or failed
-/// enumeration or ancestor verification refuses reuse.
+/// `path` by resolving validated local volume roots, pinning and re-verifying
+/// checkout root identity (dropping the pin before returning), walking
+/// handle-relative components without following reparse points under an overall
+/// sweep deadline and loop bounds, and matching 128-bit directory file identity
+/// without terminating processes, returning [`ProcError::HoldersDetected`] with
+/// each process ID, executable image name, and static refusal reason when
+/// unverified (Fleet-owned children inside Job Objects are stopped through
+/// their Job Object). Reuse clears only when every process on the host is
+/// proven exited, another user account, a verified `(pid, start_time)` ancestor
+/// (plus kernel PIDs `0` and `4`), or outside the checkout across a converged
+/// rescan; any other access-denied, unreadable, or unproven process, network or
+/// directory-mounted volume path, duplicate or unrepresentable snapshot PID,
+/// timeout or cancellation, or failed enumeration or ancestor verification
+/// refuses reuse.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub async fn sweep(path: &Path) -> crate::Result<()> {
+    #[cfg(windows)]
+    {
+        sweep_windows(path).await
+    }
+    #[cfg(not(windows))]
+    {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || sweep_blocking(&path))
+            .await
+            .map_err(|error| ProcError::Io {
+                context: "joining worktree holder sweep",
+                source: io::Error::other(error),
+            })?
+    }
+}
+
+#[cfg(windows)]
+async fn sweep_windows(path: &Path) -> crate::Result<()> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || sweep_blocking(&path))
-        .await
-        .map_err(|error| ProcError::Io {
+    sweep_windows_with(Arc::new(Instant::now), move |deadline, now, cancelled| {
+        sweep_blocking(&path, deadline, now.as_ref(), &cancelled)
+    })
+    .await
+}
+
+#[cfg(windows)]
+async fn sweep_windows_with<W>(
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    worker: W,
+) -> crate::Result<()>
+where
+    W: FnOnce(
+            Instant,
+            Arc<dyn Fn() -> Instant + Send + Sync>,
+            Arc<AtomicBool>,
+        ) -> crate::Result<()>
+        + Send
+        + 'static,
+{
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let deadline = now() + platform::SWEEP_DEADLINE;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+    let task_cancelled = Arc::clone(&cancelled);
+    let task_now = Arc::clone(&now);
+    let outer = platform::SWEEP_DEADLINE + platform::ASYNC_SWEEP_GRACE;
+    let result = match tokio::time::timeout(
+        outer,
+        tokio::task::spawn_blocking(move || {
+            platform::SweepDeadline::new(deadline, task_now.as_ref(), &task_cancelled)
+                .check("blocking worker dispatch")?;
+            worker(deadline, task_now, task_cancelled)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(ProcError::Io {
             context: "joining worktree holder sweep",
             source: io::Error::other(error),
-        })?
+        }),
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            tracing::warn!("Windows worktree holder sweep exceeded outer timeout");
+            Err(ProcError::Io {
+                context: "scanning Windows process holders",
+                source: io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Windows holder sweep exceeded outer timeout",
+                ),
+            })
+        }
+    };
+    if result.is_ok() {
+        platform::SweepDeadline::new(deadline, now.as_ref(), &cancelled)
+            .check("async completion")?;
+    }
+    result
 }
 
 /// The holder sweep requires process enumeration and start-time identities.
@@ -150,11 +241,29 @@ pub async fn sweep(_path: &std::path::Path) -> crate::Result<()> {
 }
 
 #[cfg(windows)]
-fn sweep_blocking(path: &Path) -> crate::Result<()> {
-    let checkout_id = platform::checkout_file_id(path)?;
+fn sweep_blocking(
+    path: &Path,
+    deadline: Instant,
+    now: &(dyn Fn() -> Instant + Sync),
+    cancelled: &AtomicBool,
+) -> crate::Result<()> {
+    let deadline = platform::SweepDeadline::new(deadline, now, cancelled);
+    deadline.check("checkout root resolution")?;
+    let (checkout_id, pinned_root) = platform::pin_checkout_dir(path, &deadline)?;
+    deadline.check("ancestor walk")?;
     let excluded = platform::excluded_processes()?;
+    deadline.check("token identity")?;
     let current_identity = platform::current_token_identity()?;
-    platform::sweep_converged(checkout_id, &excluded, &current_identity)
+    deadline.check("process scan")?;
+    let result =
+        platform::sweep_converged(checkout_id, &excluded, &current_identity, &deadline, || {
+            platform::verify_pinned_checkout_root(path, checkout_id, &pinned_root, &deadline)
+        });
+    drop(pinned_root);
+    if result.is_ok() {
+        deadline.check("sweep completion")?;
+    }
+    result
 }
 
 #[cfg(windows)]
@@ -1004,6 +1113,8 @@ mod platform {
     };
     use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     #[cfg(not(target_pointer_width = "64"))]
     use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
@@ -1051,9 +1162,15 @@ mod platform {
     use crate::identity::{self, ParentChain, ParentChainStop, StartTime};
     use crate::win_job;
 
+    pub(super) const SWEEP_DEADLINE: Duration = Duration::from_secs(10);
+    pub(super) const ASYNC_SWEEP_GRACE: Duration = Duration::from_secs(1);
     const SYSTEM_PID: u32 = 4;
     const ANCESTOR_WALK_DEPTH: usize = 64;
     const MAX_SCAN_PASSES: usize = 5;
+    #[cfg(target_pointer_width = "64")]
+    const MAX_SNAPSHOT_ATTEMPTS: usize = 8;
+    const MAX_SNAPSHOT_PROCESSES: usize = 65_536;
+    const MAX_PATH_WALK_STEPS: usize = 256;
     const INITIAL_IMAGE_NAME_CAP: usize = 1024;
     const MAX_IMAGE_NAME_CAP: usize = 32_768;
     const INITIAL_DOS_DEVICE_CAP: usize = 1024;
@@ -1324,6 +1441,61 @@ mod platform {
             buffer_length: u32,
             return_length: *mut u32,
         ) -> i32;
+    }
+
+    pub(super) struct SweepDeadline<'a> {
+        deadline: Instant,
+        now: &'a dyn Fn() -> Instant,
+        cancelled: &'a AtomicBool,
+    }
+
+    impl<'a> SweepDeadline<'a> {
+        pub(super) fn new(
+            deadline: Instant,
+            now: &'a dyn Fn() -> Instant,
+            cancelled: &'a AtomicBool,
+        ) -> Self {
+            Self {
+                deadline,
+                now,
+                cancelled,
+            }
+        }
+
+        pub(super) fn check(&self, stage: &'static str) -> Result<()> {
+            if self.cancelled.load(Ordering::Acquire) || (self.now)() >= self.deadline {
+                return Err(ProcError::Io {
+                    context: "scanning Windows process holders",
+                    source: io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Windows holder sweep timed out during {stage}"),
+                    ),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(test)]
+    fn test_deadline() -> SweepDeadline<'static> {
+        SweepDeadline::new(
+            Instant::now() + Duration::from_secs(60),
+            &Instant::now,
+            &NEVER_CANCELLED,
+        )
+    }
+
+    fn insert_unique_pid(seen: &mut HashSet<u32>, pid: u32, context: &'static str) -> Result<()> {
+        if !seen.insert(pid) {
+            return Err(ProcError::Io {
+                context,
+                source: io::Error::other("duplicate Windows process ID in snapshot"),
+            });
+        }
+        Ok(())
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2248,11 +2420,16 @@ mod platform {
         }
     }
 
-    fn checkout_file_id_with<O: WalkOps>(path: &Path, ops: &O) -> Result<FileId> {
+    fn pin_checkout_dir_with<O: WalkOps>(
+        path: &Path,
+        ops: &O,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<(FileId, O::Handle)> {
         let invalid = |msg: String| ProcError::Io {
             context: "querying checkout directory identity",
             source: io::Error::new(io::ErrorKind::InvalidInput, msg),
         };
+        deadline.check("checkout root resolution")?;
         let mut hops = 0usize;
         let Some(parsed) = parse_input_local_path(path)
             .and_then(|p| validate_and_resolve_local_root(p, &mut hops, ops))
@@ -2262,9 +2439,11 @@ mod platform {
                 path.display()
             )));
         };
-
         let mut current = parsed;
+
+        let mut steps = 0usize;
         'restart: loop {
+            deadline.check("checkout root resolution")?;
             let mut cur_handle = ops.open_root(&current.root).map_err(|code| ProcError::Io {
                 context: "querying checkout directory identity",
                 source: io::Error::from_raw_os_error(code.cast_signed()),
@@ -2289,14 +2468,23 @@ mod platform {
                         path.display()
                     )));
                 }
-                return ops.file_id(&cur_handle).map_err(|code| ProcError::Io {
+                let id = ops.file_id(&cur_handle).map_err(|code| ProcError::Io {
                     context: "querying checkout directory identity",
                     source: io::Error::from_raw_os_error(code.cast_signed()),
-                });
+                })?;
+                return Ok((id, cur_handle));
             }
 
             let mut idx = 0usize;
             while idx < current.comps.len() {
+                deadline.check("checkout root resolution")?;
+                steps = steps.saturating_add(1);
+                if steps > MAX_PATH_WALK_STEPS {
+                    return Err(invalid(format!(
+                        "{}: path walk step limit exceeded",
+                        path.display()
+                    )));
+                }
                 let is_leaf = idx + 1 == current.comps.len();
                 let next_handle =
                     open_relative_step(ops, &cur_handle, &current.comps[idx], is_leaf).map_err(
@@ -2364,10 +2552,11 @@ mod platform {
                             path.display()
                         )));
                     }
-                    return ops.file_id(&next_handle).map_err(|code| ProcError::Io {
+                    let id = ops.file_id(&next_handle).map_err(|code| ProcError::Io {
                         context: "querying checkout directory identity",
                         source: io::Error::from_raw_os_error(code.cast_signed()),
-                    });
+                    })?;
+                    return Ok((id, next_handle));
                 }
                 cur_handle = next_handle;
                 idx += 1;
@@ -2375,6 +2564,51 @@ mod platform {
         }
     }
 
+    pub(super) fn pin_checkout_dir(
+        path: &Path,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<(FileId, OwnedHandle)> {
+        pin_checkout_dir_with(path, &WinFsOps, deadline)
+    }
+
+    fn verify_pinned_checkout_root_with<O: WalkOps>(
+        path: &Path,
+        expected_id: FileId,
+        pinned: &O::Handle,
+        ops: &O,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<()> {
+        deadline.check("checkout root verification")?;
+        let pinned_id = ops.file_id(pinned).map_err(|code| ProcError::Io {
+            context: "verifying checkout directory identity",
+            source: io::Error::from_raw_os_error(code.cast_signed()),
+        })?;
+        let (recheck_id, recheck_handle) = pin_checkout_dir_with(path, ops, deadline)?;
+        drop(recheck_handle);
+        if pinned_id != expected_id || recheck_id != expected_id {
+            return Err(ProcError::Io {
+                context: "verifying checkout directory identity",
+                source: io::Error::other("checkout directory identity changed during sweep"),
+            });
+        }
+        deadline.check("checkout root verification")
+    }
+
+    pub(super) fn verify_pinned_checkout_root(
+        path: &Path,
+        expected_id: FileId,
+        pinned: &OwnedHandle,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<()> {
+        verify_pinned_checkout_root_with(path, expected_id, pinned, &WinFsOps, deadline)
+    }
+
+    #[cfg(test)]
+    fn checkout_file_id_with<O: WalkOps>(path: &Path, ops: &O) -> Result<FileId> {
+        pin_checkout_dir_with(path, ops, &test_deadline()).map(|(id, _)| id)
+    }
+
+    #[cfg(test)]
     pub(super) fn checkout_file_id(path: &Path) -> Result<FileId> {
         checkout_file_id_with(path, &WinFsOps)
     }
@@ -2396,39 +2630,59 @@ mod platform {
         }
     }
 
+    #[cfg(test)]
     fn classify_path_against_checkout(path: &Path, checkout_id: FileId) -> Containment {
         classify_path_against_checkout_with(path, checkout_id, &WinFsOps)
     }
 
+    fn classify_path_against_checkout_bounded<O: WalkOps>(
+        path: &Path,
+        checkout_id: FileId,
+        ops: &O,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<Containment> {
+        Ok(
+            match walk_path_against_checkout_with(path, checkout_id, ops, deadline)? {
+                WalkContainment::Inside => Containment::Inside,
+                WalkContainment::Outside { .. } => Containment::Outside,
+                WalkContainment::Unknown => Containment::Unknown,
+            },
+        )
+    }
+
+    #[cfg(test)]
     fn classify_path_against_checkout_with<O: WalkOps>(
         path: &Path,
         checkout_id: FileId,
         ops: &O,
     ) -> Containment {
-        match walk_path_against_checkout_with(path, checkout_id, ops) {
-            WalkContainment::Inside => Containment::Inside,
-            WalkContainment::Outside { .. } => Containment::Outside,
-            WalkContainment::Unknown => Containment::Unknown,
-        }
+        classify_path_against_checkout_bounded(path, checkout_id, ops, &test_deadline())
+            .expect("unbounded test deadline")
     }
 
-    fn classify_live_cwd(live: &LiveCwdObject, checkout_id: FileId) -> Containment {
-        classify_live_cwd_with(live, checkout_id, &WinFsOps)
+    fn classify_live_cwd(
+        live: &LiveCwdObject,
+        checkout_id: FileId,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<Containment> {
+        classify_live_cwd_bounded(live, checkout_id, &WinFsOps, deadline)
     }
 
-    fn classify_live_cwd_with<O: WalkOps>(
+    fn classify_live_cwd_bounded<O: WalkOps>(
         live: &LiveCwdObject,
         checkout_id: FileId,
         ops: &O,
-    ) -> Containment {
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<Containment> {
+        deadline.check("classifying live working directory")?;
         if !live.local_disk_volume {
-            return Containment::Unknown;
+            return Ok(Containment::Unknown);
         }
         if live.file_id == checkout_id {
-            return Containment::Inside;
+            return Ok(Containment::Inside);
         }
         if live.peb_dos_path.as_os_str().is_empty() {
-            return Containment::Unknown;
+            return Ok(Containment::Unknown);
         }
         let matches_leaf = |walk: WalkContainment| {
             matches!(
@@ -2441,177 +2695,209 @@ mod platform {
         };
         if live.file_id.volume_serial == checkout_id.volume_serial {
             let Some(nt_path) = live.live_nt_path.as_deref() else {
-                return Containment::Unknown;
+                return Ok(Containment::Unknown);
             };
-            let nt_walk = walk_path_against_checkout_with(nt_path, checkout_id, ops);
+            let nt_walk = walk_path_against_checkout_with(nt_path, checkout_id, ops, deadline)?;
             if matches!(nt_walk, WalkContainment::Inside) {
-                return Containment::Inside;
+                return Ok(Containment::Inside);
             }
             if !matches_leaf(nt_walk) {
-                return Containment::Unknown;
+                return Ok(Containment::Unknown);
             }
-            let peb_walk = walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops);
+            let peb_walk =
+                walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops, deadline)?;
             if matches!(peb_walk, WalkContainment::Inside) {
-                return Containment::Inside;
+                return Ok(Containment::Inside);
             }
-            return if matches_leaf(peb_walk) {
+            return Ok(if matches_leaf(peb_walk) {
                 Containment::Outside
             } else {
                 Containment::Unknown
-            };
+            });
         }
 
         // Different volume: never fall back to `live_nt_path`. Check positive
         // `Inside` containment on DOS and PEB paths before gating `Outside` on
         // MountMgr volume mount paths.
-        let dos_walk = live
-            .live_dos_path
-            .as_deref()
-            .map(|p| walk_path_against_checkout_with(p, checkout_id, ops));
+        let dos_walk = match live.live_dos_path.as_deref() {
+            Some(p) => Some(walk_path_against_checkout_with(
+                p,
+                checkout_id,
+                ops,
+                deadline,
+            )?),
+            None => None,
+        };
         if matches!(dos_walk, Some(WalkContainment::Inside)) {
-            return Containment::Inside;
+            return Ok(Containment::Inside);
         }
-        let peb_walk = walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops);
+        let peb_walk =
+            walk_path_against_checkout_with(&live.peb_dos_path, checkout_id, ops, deadline)?;
         if matches!(peb_walk, WalkContainment::Inside) {
-            return Containment::Inside;
+            return Ok(Containment::Inside);
         }
         let Some(dos_walk) = dos_walk else {
-            return Containment::Unknown;
+            return Ok(Containment::Unknown);
         };
         if !matches_leaf(dos_walk) || !matches_leaf(peb_walk) {
-            return Containment::Unknown;
+            return Ok(Containment::Unknown);
         }
         let Some(vol_guid) = live
             .live_guid_path
             .as_deref()
             .and_then(extract_volume_guid_prefix)
         else {
-            return Containment::Unknown;
+            return Ok(Containment::Unknown);
         };
+        deadline.check("querying volume mount paths")?;
         let Some(mounts) = ops.volume_mount_paths(&vol_guid) else {
-            return Containment::Unknown;
+            return Ok(Containment::Unknown);
         };
-        if !mounts.is_empty() && mounts.iter().all(|mp| is_plain_drive_root_mount(mp)) {
-            Containment::Outside
-        } else {
-            Containment::Unknown
-        }
+        Ok(
+            if !mounts.is_empty() && mounts.iter().all(|mp| is_plain_drive_root_mount(mp)) {
+                Containment::Outside
+            } else {
+                Containment::Unknown
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn classify_live_cwd_with<O: WalkOps>(
+        live: &LiveCwdObject,
+        checkout_id: FileId,
+        ops: &O,
+    ) -> Containment {
+        classify_live_cwd_bounded(live, checkout_id, ops, &test_deadline())
+            .expect("unbounded test deadline")
     }
 
     fn walk_path_against_checkout_with<O: WalkOps>(
         path: &Path,
         checkout_id: FileId,
         ops: &O,
-    ) -> WalkContainment {
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<WalkContainment> {
+        deadline.check("path containment walk")?;
         let mut hops = 0usize;
         let Some(mut current) = parse_input_local_path(path)
             .and_then(|p| validate_and_resolve_local_root(p, &mut hops, ops))
         else {
-            return WalkContainment::Unknown;
+            return Ok(WalkContainment::Unknown);
         };
 
+        let mut steps = 0usize;
         'restart: loop {
+            deadline.check("path containment walk")?;
             let Ok(mut cur_handle) = ops.open_root(&current.root) else {
-                return WalkContainment::Unknown;
+                return Ok(WalkContainment::Unknown);
             };
             if !ops.is_local_disk_volume(&cur_handle) {
-                return WalkContainment::Unknown;
+                return Ok(WalkContainment::Unknown);
             }
             let Ok(root_id) = ops.file_id(&cur_handle) else {
-                return WalkContainment::Unknown;
+                return Ok(WalkContainment::Unknown);
             };
             if root_id == checkout_id {
-                return WalkContainment::Inside;
+                return Ok(WalkContainment::Inside);
             }
             if current.comps.is_empty() {
-                return WalkContainment::Outside {
+                return Ok(WalkContainment::Outside {
                     leaf_id: Some(root_id),
                     leaf_is_dir: true,
-                };
+                });
             }
 
             let mut idx = 0usize;
             while idx < current.comps.len() {
+                deadline.check("path containment walk")?;
+                steps = steps.saturating_add(1);
+                if steps > MAX_PATH_WALK_STEPS {
+                    return Err(ProcError::Io {
+                        context: "walking Windows process path",
+                        source: io::Error::other("Windows path walk exceeded step limit"),
+                    });
+                }
                 let is_leaf = idx + 1 == current.comps.len();
                 let step_handle =
                     match open_relative_step(ops, &cur_handle, &current.comps[idx], is_leaf) {
                         Ok(handle) => handle,
                         Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                            return WalkContainment::Outside {
+                            return Ok(WalkContainment::Outside {
                                 leaf_id: None,
                                 leaf_is_dir: false,
-                            };
+                            });
                         }
-                        Err(_) => return WalkContainment::Unknown,
+                        Err(_) => return Ok(WalkContainment::Unknown),
                     };
 
                 let Ok(attr_tag) = ops.attr_tag(&step_handle) else {
-                    return WalkContainment::Unknown;
+                    return Ok(WalkContainment::Unknown);
                 };
                 if (attr_tag.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
                     let Ok(id) = ops.file_id(&step_handle) else {
-                        return WalkContainment::Unknown;
+                        return Ok(WalkContainment::Unknown);
                     };
                     if id == checkout_id {
-                        return WalkContainment::Inside;
+                        return Ok(WalkContainment::Inside);
                     }
                     let is_dir = (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     if !is_leaf {
                         if !is_dir {
-                            return WalkContainment::Unknown;
+                            return Ok(WalkContainment::Unknown);
                         }
                         cur_handle = step_handle;
                         idx += 1;
                         continue;
                     }
-                    return WalkContainment::Outside {
+                    return Ok(WalkContainment::Outside {
                         leaf_id: Some(id),
                         leaf_is_dir: is_dir,
-                    };
+                    });
                 }
 
                 match attr_tag.reparse_tag {
                     IO_REPARSE_TAG_WOF => {
                         if !is_leaf || (attr_tag.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            return WalkContainment::Unknown;
+                            return Ok(WalkContainment::Unknown);
                         }
                         let Ok(id) = ops.file_id(&step_handle) else {
-                            return WalkContainment::Unknown;
+                            return Ok(WalkContainment::Unknown);
                         };
-                        return if id == checkout_id {
+                        return Ok(if id == checkout_id {
                             WalkContainment::Inside
                         } else {
                             WalkContainment::Outside {
                                 leaf_id: Some(id),
                                 leaf_is_dir: false,
                             }
-                        };
+                        });
                     }
                     IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT => {
                         hops = hops.saturating_add(1);
                         if hops > MAX_REPARSE_HOPS {
-                            return WalkContainment::Unknown;
+                            return Ok(WalkContainment::Unknown);
                         }
                         let Some(target) =
                             ops.read_reparse_target(&step_handle, attr_tag.reparse_tag)
                         else {
-                            return WalkContainment::Unknown;
+                            return Ok(WalkContainment::Unknown);
                         };
                         let Some(next_path) =
                             resolve_reparse_path(&current, idx, target, &mut hops, ops)
                         else {
-                            return WalkContainment::Unknown;
+                            return Ok(WalkContainment::Unknown);
                         };
                         current = next_path;
                         continue 'restart;
                     }
-                    _ => return WalkContainment::Unknown,
+                    _ => return Ok(WalkContainment::Unknown),
                 }
             }
-            return WalkContainment::Outside {
+            return Ok(WalkContainment::Outside {
                 leaf_id: None,
                 leaf_is_dir: false,
-            };
+            });
         }
     }
 
@@ -2790,27 +3076,28 @@ mod platform {
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn snapshot_processes() -> Result<Vec<SnapshotProcess>> {
-        let mut cap_bytes = INITIAL_SPI_BUFFER_BYTES;
+    fn snapshot_spi_with(
+        initial_cap_bytes: usize,
+        deadline: &SweepDeadline<'_>,
+        mut query: impl FnMut(&mut [u64], &mut u32) -> i32,
+    ) -> Result<Vec<SnapshotProcess>> {
+        let mut cap_bytes = initial_cap_bytes;
+        let mut attempts = 0usize;
         let (buf, valid_len) = loop {
+            deadline.check("process snapshot query")?;
+            attempts = attempts.saturating_add(1);
             let words = cap_bytes.div_ceil(size_of::<u64>());
             let mut buf = vec![0u64; words];
             let byte_len = buf.len().saturating_mul(size_of::<u64>());
-            let buf_len_u32 = u32::try_from(byte_len).map_err(|_| ProcError::Io {
-                context: "sizing Windows process snapshot buffer",
-                source: io::Error::other("process snapshot buffer size overflow"),
-            })?;
             let mut ret_len: u32 = 0;
-            // SAFETY: `buf` is 8-byte aligned and writable for `buf_len_u32` bytes.
-            let status = unsafe {
-                NtQuerySystemInformation(
-                    SYSTEM_PROCESS_INFORMATION_CLASS,
-                    buf.as_mut_ptr().cast(),
-                    buf_len_u32,
-                    &raw mut ret_len,
-                )
-            };
+            let status = query(&mut buf, &mut ret_len);
             if status == STATUS_INFO_LENGTH_MISMATCH {
+                if attempts >= MAX_SNAPSHOT_ATTEMPTS {
+                    return Err(ProcError::Io {
+                        context: "querying Windows process snapshot",
+                        source: io::Error::other("Windows process snapshot exceeded retry limit"),
+                    });
+                }
                 let needed = usize::try_from(ret_len).unwrap_or(0).saturating_add(65_536);
                 let next_cap = cap_bytes.saturating_mul(2).max(needed);
                 if next_cap > MAX_SPI_BUFFER_BYTES {
@@ -2840,11 +3127,34 @@ mod platform {
                 })?;
             break (buf, valid_len);
         };
-        parse_spi_snapshot(&buf, valid_len)
+        parse_spi_snapshot(&buf, valid_len, deadline)
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn parse_spi_snapshot(buf: &[u64], valid_len: usize) -> Result<Vec<SnapshotProcess>> {
+    fn snapshot_processes(deadline: &SweepDeadline<'_>) -> Result<Vec<SnapshotProcess>> {
+        snapshot_spi_with(INITIAL_SPI_BUFFER_BYTES, deadline, |buf, ret_len| {
+            let byte_len = buf.len().saturating_mul(size_of::<u64>());
+            let Ok(buf_len_u32) = u32::try_from(byte_len) else {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            };
+            // SAFETY: `buf` is 8-byte aligned and writable for `buf_len_u32` bytes.
+            unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    buf_len_u32,
+                    ret_len,
+                )
+            }
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn parse_spi_snapshot(
+        buf: &[u64],
+        valid_len: usize,
+        deadline: &SweepDeadline<'_>,
+    ) -> Result<Vec<SnapshotProcess>> {
         let spi_err = |msg| ProcError::Io {
             context: "querying Windows process snapshot",
             source: io::Error::other(msg),
@@ -2861,6 +3171,12 @@ mod platform {
         let mut seen = HashSet::new();
         let mut offset = 0usize;
         loop {
+            if processes.len() >= MAX_SNAPSHOT_PROCESSES {
+                return Err(spi_err("Windows process snapshot exceeded process limit"));
+            }
+            if processes.len().is_multiple_of(256) {
+                deadline.check("parsing process snapshot")?;
+            }
             if offset
                 .checked_add(SPI_FIXED_STRUCT_SIZE)
                 .is_none_or(|end| end > valid_len)
@@ -2884,43 +3200,40 @@ mod platform {
             {
                 return Err(spi_err("truncated Windows process snapshot"));
             }
-            if let Ok(pid) = u32::try_from(header.unique_process_id)
-                && seen.insert(pid)
+            let pid = u32::try_from(header.unique_process_id)
+                .map_err(|_| spi_err("unrepresentable Windows process ID in snapshot"))?;
+            insert_unique_pid(&mut seen, pid, "querying Windows process snapshot")?;
+            let image = if header.image_name.length > 0
+                && header.image_name.length.is_multiple_of(2)
+                && !header.image_name.buffer.is_null()
             {
-                let image = if header.image_name.length > 0
-                    && header.image_name.length.is_multiple_of(2)
-                    && !header.image_name.buffer.is_null()
+                let img_start = header.image_name.buffer as usize;
+                let img_bytes = usize::from(header.image_name.length);
+                if img_start >= buf_start
+                    && img_start
+                        .checked_add(img_bytes)
+                        .is_some_and(|end| end <= buf_end)
                 {
-                    let img_start = header.image_name.buffer as usize;
-                    let img_bytes = usize::from(header.image_name.length);
-                    if img_start >= buf_start
-                        && img_start
-                            .checked_add(img_bytes)
-                            .is_some_and(|end| end <= buf_end)
-                    {
-                        let units = img_bytes / 2;
-                        // SAFETY: `img_start..img_start+img_bytes` lies within `buf[..valid_len]`.
-                        let wide: Vec<u16> = (0..units)
-                            .map(|i| unsafe {
-                                ptr::read_unaligned(header.image_name.buffer.add(i))
-                            })
-                            .collect();
-                        let name = OsString::from_wide(&wide).to_string_lossy().into_owned();
-                        (!name.is_empty()).then_some(name)
-                    } else {
-                        None
-                    }
+                    let units = img_bytes / 2;
+                    // SAFETY: `img_start..img_start+img_bytes` lies within `buf[..valid_len]`.
+                    let wide: Vec<u16> = (0..units)
+                        .map(|i| unsafe { ptr::read_unaligned(header.image_name.buffer.add(i)) })
+                        .collect();
+                    let name = OsString::from_wide(&wide).to_string_lossy().into_owned();
+                    (!name.is_empty()).then_some(name)
                 } else {
                     None
-                };
-                let create_time = u64::try_from(header.create_time).ok().filter(|&t| t > 0);
-                processes.push(SnapshotProcess {
-                    pid,
-                    image,
-                    session_id: Some(header.session_id),
-                    create_time,
-                });
-            }
+                }
+            } else {
+                None
+            };
+            let create_time = u64::try_from(header.create_time).ok().filter(|&t| t > 0);
+            processes.push(SnapshotProcess {
+                pid,
+                image,
+                session_id: Some(header.session_id),
+                create_time,
+            });
             if header.next_entry_offset == 0 {
                 break;
             }
@@ -2954,7 +3267,8 @@ mod platform {
     }
 
     #[cfg(not(target_pointer_width = "64"))]
-    fn snapshot_processes() -> Result<Vec<SnapshotProcess>> {
+    fn snapshot_processes(deadline: &SweepDeadline<'_>) -> Result<Vec<SnapshotProcess>> {
+        deadline.check("creating process snapshot")?;
         // SAFETY: `CreateToolhelp32Snapshot` accepts integer flags and returns
         // either null, `INVALID_HANDLE_VALUE`, or a fresh owned snapshot handle.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -2990,14 +3304,26 @@ mod platform {
         let mut processes = Vec::new();
         let mut seen = HashSet::new();
         loop {
-            if seen.insert(entry.th32ProcessID) {
-                processes.push(SnapshotProcess {
-                    pid: entry.th32ProcessID,
-                    image: snapshot_image_name(&entry),
-                    session_id: None,
-                    create_time: None,
+            if processes.len() >= MAX_SNAPSHOT_PROCESSES {
+                return Err(ProcError::Io {
+                    context: "reading Windows process snapshot",
+                    source: io::Error::other("Windows process snapshot exceeded process limit"),
                 });
             }
+            if processes.len().is_multiple_of(256) {
+                deadline.check("reading process snapshot")?;
+            }
+            insert_unique_pid(
+                &mut seen,
+                entry.th32ProcessID,
+                "reading Windows process snapshot",
+            )?;
+            processes.push(SnapshotProcess {
+                pid: entry.th32ProcessID,
+                image: snapshot_image_name(&entry),
+                session_id: None,
+                create_time: None,
+            });
             entry.dwSize = struct_size;
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             let next_ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
@@ -3577,7 +3903,7 @@ mod platform {
         ctx: CwdDecisionContext,
         read_cwd: impl FnOnce() -> Result<CwdRead>,
         pinned_exited: impl FnOnce() -> bool,
-        classify_cwd: impl FnOnce(&LiveCwdObject) -> Containment,
+        classify_cwd: impl FnOnce(&LiveCwdObject) -> Result<Containment>,
     ) -> Result<HolderState> {
         match ctx.exe_state {
             Containment::Inside => {
@@ -3630,7 +3956,7 @@ mod platform {
             } else {
                 HolderState::Unknown(REASON_CWD_UNREADABLE)
             }),
-            CwdRead::Live(live) => Ok(match classify_cwd(&live) {
+            CwdRead::Live(live) => Ok(match classify_cwd(&live)? {
                 Containment::Inside => HolderState::Holder,
                 Containment::Unknown => HolderState::Unknown(REASON_CWD_UNVERIFIED),
                 Containment::Outside => HolderState::Clear,
@@ -3652,7 +3978,7 @@ mod platform {
     trait ProcessScanOps {
         type Handle;
 
-        fn snapshot(&self) -> Result<Vec<SnapshotProcess>>;
+        fn snapshot(&self, deadline: &SweepDeadline<'_>) -> Result<Vec<SnapshotProcess>>;
         fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>>;
         fn liveness(&self, handle: &Self::Handle) -> ProcessLiveness;
         fn creation_time(&self, handle: &Self::Handle) -> Option<StartTime>;
@@ -3664,8 +3990,18 @@ mod platform {
             expected_start: StartTime,
             current_identity: &TokenIdentity,
         ) -> Result<CwdRead>;
-        fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment;
-        fn classify_live_cwd(&self, live: &LiveCwdObject, checkout_id: FileId) -> Containment;
+        fn classify_path(
+            &self,
+            path: &Path,
+            checkout_id: FileId,
+            deadline: &SweepDeadline<'_>,
+        ) -> Result<Containment>;
+        fn classify_live_cwd(
+            &self,
+            live: &LiveCwdObject,
+            checkout_id: FileId,
+            deadline: &SweepDeadline<'_>,
+        ) -> Result<Containment>;
     }
 
     struct WinProcessOps;
@@ -3673,8 +4009,8 @@ mod platform {
     impl ProcessScanOps for WinProcessOps {
         type Handle = (OwnedHandle, bool);
 
-        fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
-            snapshot_processes()
+        fn snapshot(&self, deadline: &SweepDeadline<'_>) -> Result<Vec<SnapshotProcess>> {
+            snapshot_processes(deadline)
         }
 
         fn open_limited(&self, pid: u32) -> Result<LimitedOpen<Self::Handle>> {
@@ -3721,17 +4057,28 @@ mod platform {
             read_process_cwd(pid, expected_start, current_identity)
         }
 
-        fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment {
-            classify_path_against_checkout(path, checkout_id)
+        fn classify_path(
+            &self,
+            path: &Path,
+            checkout_id: FileId,
+            deadline: &SweepDeadline<'_>,
+        ) -> Result<Containment> {
+            classify_path_against_checkout_bounded(path, checkout_id, &WinFsOps, deadline)
         }
 
-        fn classify_live_cwd(&self, live: &LiveCwdObject, checkout_id: FileId) -> Containment {
-            classify_live_cwd(live, checkout_id)
+        fn classify_live_cwd(
+            &self,
+            live: &LiveCwdObject,
+            checkout_id: FileId,
+            deadline: &SweepDeadline<'_>,
+        ) -> Result<Containment> {
+            classify_live_cwd(live, checkout_id, deadline)
         }
     }
 
     type SnapshotIdSet = HashSet<(u32, Option<u64>)>;
 
+    #[derive(Debug)]
     struct PassResult {
         holders: Vec<HolderProcess>,
         start_set: SnapshotIdSet,
@@ -3781,14 +4128,17 @@ mod platform {
         excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
         ops: &O,
+        deadline: &SweepDeadline<'_>,
     ) -> Result<PassResult> {
-        let processes = ops.snapshot()?;
+        deadline.check("opening snapshot")?;
+        let processes = ops.snapshot(deadline)?;
         validate_snapshot_with(&processes, excluded.self_id(), ops)?;
         let start_set = snapshot_identity_set(&processes);
         let mut holders = Vec::new();
         let mut pending_denied = Vec::new();
 
         for proc_entry in processes {
+            deadline.check("process inspection")?;
             let pid = proc_entry.pid;
             let snapshot_image = proc_entry.image;
             if pid == 0 {
@@ -3880,11 +4230,13 @@ mod platform {
                 .as_deref()
                 .and_then(image_basename)
                 .or(snapshot_image);
-            let exe_state = exe_path.as_deref().map_or(Containment::Unknown, |exe| {
-                ops.classify_path(exe, checkout_id)
-            });
+            let exe_state = match exe_path.as_deref() {
+                Some(exe) => ops.classify_path(exe, checkout_id, deadline)?,
+                None => Containment::Unknown,
+            };
             let pinned_exited = || ops.liveness(&handle) == ProcessLiveness::Exited;
 
+            deadline.check("reading working directory")?;
             let state = decide_cwd_holder(
                 CwdDecisionContext {
                     same_logon,
@@ -3892,7 +4244,7 @@ mod platform {
                 },
                 || ops.read_cwd(pid, start_time, current_identity),
                 pinned_exited,
-                |live| ops.classify_live_cwd(live, checkout_id),
+                |live| ops.classify_live_cwd(live, checkout_id, deadline),
             )?;
             drop(handle);
 
@@ -3914,7 +4266,8 @@ mod platform {
         let post_set = if pending_denied.is_empty() && !holders.is_empty() {
             None
         } else {
-            let post_snapshot = ops.snapshot()?;
+            deadline.check("closing snapshot")?;
+            let post_snapshot = ops.snapshot(deadline)?;
             validate_snapshot_with(&post_snapshot, excluded.self_id(), ops)?;
             let post_ids = snapshot_identity_set(&post_snapshot);
             let post_map: HashMap<u32, (Option<u64>, Option<u32>)> = if pending_denied.is_empty() {
@@ -3925,6 +4278,7 @@ mod platform {
                     .map(|p| (p.pid, (p.create_time, p.session_id)))
                     .collect()
             };
+            deadline.check("denied confirmation")?;
             for cand in pending_denied {
                 let bound = post_map.get(&cand.pid).copied()
                     == Some((Some(cand.create_time), Some(cand.session_id)));
@@ -3946,9 +4300,14 @@ mod platform {
         })
     }
 
-    fn sweep_converged_with(mut run_pass: impl FnMut() -> Result<PassResult>) -> Result<()> {
+    fn sweep_converged_checked(
+        deadline: &SweepDeadline<'_>,
+        mut run_pass: impl FnMut() -> Result<PassResult>,
+        mut verify_root: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let mut prev_set: Option<SnapshotIdSet> = None;
         for pass in 1..=MAX_SCAN_PASSES {
+            deadline.check("convergence pass")?;
             let result = run_pass()?;
             if !result.holders.is_empty() {
                 return Err(ProcError::HoldersDetected {
@@ -3961,6 +4320,9 @@ mod platform {
                 continue;
             };
             if pass >= 2 && start_matches_prev && post == result.start_set {
+                deadline.check("checkout root verification")?;
+                verify_root()?;
+                deadline.check("checkout root verification")?;
                 return Ok(());
             }
             prev_set = Some(post);
@@ -3971,14 +4333,31 @@ mod platform {
         })
     }
 
+    #[cfg(test)]
+    fn sweep_converged_with(run_pass: impl FnMut() -> Result<PassResult>) -> Result<()> {
+        sweep_converged_checked(&test_deadline(), run_pass, || Ok(()))
+    }
+
     pub(super) fn sweep_converged(
         checkout_id: FileId,
         excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
+        deadline: &SweepDeadline<'_>,
+        verify_root: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        sweep_converged_with(|| {
-            scan_pass_with(checkout_id, excluded, current_identity, &WinProcessOps)
-        })
+        sweep_converged_checked(
+            deadline,
+            || {
+                scan_pass_with(
+                    checkout_id,
+                    excluded,
+                    current_identity,
+                    &WinProcessOps,
+                    deadline,
+                )
+            },
+            verify_root,
+        )
     }
 
     #[cfg(test)]
@@ -3987,8 +4366,15 @@ mod platform {
         excluded: &ExcludedProcesses,
         current_identity: &TokenIdentity,
     ) -> Result<Vec<HolderProcess>> {
-        scan_pass_with(checkout_id, excluded, current_identity, &WinProcessOps)
-            .map(|pass| pass.holders)
+        let deadline = test_deadline();
+        scan_pass_with(
+            checkout_id,
+            excluded,
+            current_identity,
+            &WinProcessOps,
+            &deadline,
+        )
+        .map(|pass| pass.holders)
     }
 
     #[cfg(test)]
@@ -4362,7 +4748,7 @@ mod platform {
         }
 
         impl WalkOps for MockFsOps {
-            type Handle = String;
+            type Handle = (String, FileId);
 
             fn drive_type(&self, drive: u8) -> u32 {
                 self.drive_types.get(&drive).copied().unwrap_or(0)
@@ -4386,15 +4772,16 @@ mod platform {
                 self.root_opens.set(self.root_opens.get() + 1);
                 let key = Self::root_key(root);
                 self.opened_roots.borrow_mut().push(key.clone());
-                if self.nodes.contains_key(&key) {
-                    Ok(key)
-                } else {
-                    Err(ERROR_INVALID_PARAMETER)
-                }
+                self.nodes
+                    .get(&key)
+                    .map(|node| (key, node.id))
+                    .ok_or(ERROR_INVALID_PARAMETER)
             }
 
             fn is_local_disk_volume(&self, handle: &Self::Handle) -> bool {
-                self.nodes.get(handle).is_some_and(|node| node.local_volume)
+                self.nodes
+                    .get(&handle.0)
+                    .is_some_and(|node| node.local_volume)
             }
 
             fn open_relative(
@@ -4416,7 +4803,7 @@ mod platform {
                 let name_str = OsString::from_wide(name)
                     .to_string_lossy()
                     .to_ascii_uppercase();
-                let key = format!("{parent}\\{name_str}");
+                let key = format!("{}\\{name_str}", parent.0);
                 let Some(node) = self.nodes.get(&key) else {
                     return Err(STATUS_OBJECT_NAME_NOT_FOUND);
                 };
@@ -4426,11 +4813,11 @@ mod platform {
                 if let Some(err) = node.open_err {
                     return Err(err);
                 }
-                Ok(key)
+                Ok((key, node.id))
             }
 
             fn attr_tag(&self, handle: &Self::Handle) -> std::result::Result<HandleAttrTag, u32> {
-                let Some(node) = self.nodes.get(handle) else {
+                let Some(node) = self.nodes.get(&handle.0) else {
                     return Err(ERROR_INVALID_DATA);
                 };
                 Ok(HandleAttrTag {
@@ -4440,10 +4827,7 @@ mod platform {
             }
 
             fn file_id(&self, handle: &Self::Handle) -> std::result::Result<FileId, u32> {
-                self.nodes
-                    .get(handle)
-                    .map(|node| node.id)
-                    .ok_or(ERROR_INVALID_DATA)
+                Ok(handle.1)
             }
 
             fn read_reparse_target(
@@ -4452,7 +4836,7 @@ mod platform {
                 expected_tag: u32,
             ) -> Option<ReparseTarget> {
                 self.reparse_reads.set(self.reparse_reads.get() + 1);
-                let node = self.nodes.get(handle)?;
+                let node = self.nodes.get(&handle.0)?;
                 (node.reparse_tag == expected_tag)
                     .then(|| node.reparse_target.clone())
                     .flatten()
@@ -5078,13 +5462,14 @@ mod platform {
             current: &TokenIdentity,
             ops: &MockProcessOps,
         ) -> Result<()> {
-            sweep_converged_with(|| scan_pass_with(wt_id, excluded, current, ops))
+            sweep_converged_with(|| scan_pass_with(wt_id, excluded, current, ops, &test_deadline()))
         }
 
         impl ProcessScanOps for MockProcessOps {
             type Handle = u32;
 
-            fn snapshot(&self) -> Result<Vec<SnapshotProcess>> {
+            fn snapshot(&self, deadline: &SweepDeadline<'_>) -> Result<Vec<SnapshotProcess>> {
+                deadline.check("mock snapshot")?;
                 if let Some(next) = self.snapshot_queue.borrow_mut().pop_front() {
                     return Ok(next);
                 }
@@ -5168,12 +5553,22 @@ mod platform {
                 })
             }
 
-            fn classify_path(&self, path: &Path, checkout_id: FileId) -> Containment {
-                classify_path_against_checkout_with(path, checkout_id, &self.fs)
+            fn classify_path(
+                &self,
+                path: &Path,
+                checkout_id: FileId,
+                deadline: &SweepDeadline<'_>,
+            ) -> Result<Containment> {
+                classify_path_against_checkout_bounded(path, checkout_id, &self.fs, deadline)
             }
 
-            fn classify_live_cwd(&self, live: &LiveCwdObject, checkout_id: FileId) -> Containment {
-                classify_live_cwd_with(live, checkout_id, &self.fs)
+            fn classify_live_cwd(
+                &self,
+                live: &LiveCwdObject,
+                checkout_id: FileId,
+                deadline: &SweepDeadline<'_>,
+            ) -> Result<Containment> {
+                classify_live_cwd_bounded(live, checkout_id, &self.fs, deadline)
             }
         }
 
@@ -5338,7 +5733,7 @@ mod platform {
                     },
                     || Ok(CwdRead::AccessDenied),
                     || false,
-                    |_| Containment::Outside,
+                    |_| Ok(Containment::Outside),
                 )
                 .unwrap(),
                 HolderState::Unknown(REASON_CWD_ACCESS_DENIED)
@@ -5351,7 +5746,7 @@ mod platform {
                     },
                     || panic!("cross-logon must fail closed before PROCESS_VM_READ"),
                     || false,
-                    |_| Containment::Outside,
+                    |_| Ok(Containment::Outside),
                 )
                 .unwrap(),
                 HolderState::Unknown(REASON_CROSS_LOGON_PROCESS)
@@ -5364,7 +5759,7 @@ mod platform {
                     },
                     || Ok(CwdRead::DifferentUser),
                     || false,
-                    |_| Containment::Outside,
+                    |_| Ok(Containment::Outside),
                 )
                 .unwrap(),
                 HolderState::Clear
@@ -5377,7 +5772,7 @@ mod platform {
                     },
                     || panic!("inside exe must return Holder before reading CWD"),
                     || false,
-                    |_| Containment::Outside,
+                    |_| Ok(Containment::Outside),
                 )
                 .unwrap(),
                 HolderState::Holder
@@ -5843,26 +6238,28 @@ mod platform {
             }
             #[cfg(target_pointer_width = "64")]
             {
+                let dl = test_deadline();
                 // Buffer shorter than full 0x100 SYSTEM_PROCESS_INFORMATION fails closed.
-                assert!(parse_spi_snapshot(&[0u64; 16], 16).is_err());
+                assert!(parse_spi_snapshot(&[0u64; 16], 16, &dl).is_err());
                 let mut buf = [0u64; 64];
                 buf[10] = 42; // unique_process_id at 0x50
                 buf[4] = 99; // create_time at 0x20
                 assert!(
-                    parse_spi_snapshot(&buf, size_of::<SystemProcessInformationHeader>()).is_err()
+                    parse_spi_snapshot(&buf, size_of::<SystemProcessInformationHeader>(), &dl)
+                        .is_err()
                 );
                 // Final record missing thread array (1 thread needs 0x150, only 0x100 available).
                 buf[0] = 1u64 << 32;
-                assert!(parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE).is_err());
+                assert!(parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE, &dl).is_err());
                 // Thread count overflow / exceeds buffer length.
                 buf[0] = u64::from(u32::MAX) << 32;
-                assert!(parse_spi_snapshot(&buf, buf.len() * 8).is_err());
+                assert!(parse_spi_snapshot(&buf, buf.len() * 8, &dl).is_err());
                 // Non-final next_entry_offset smaller than record_min (0x100 < 0x150).
                 buf[0] = (1u64 << 32) | u64::try_from(SPI_FIXED_STRUCT_SIZE).unwrap();
-                assert!(parse_spi_snapshot(&buf, buf.len() * 8).is_err());
+                assert!(parse_spi_snapshot(&buf, buf.len() * 8, &dl).is_err());
                 // Valid final record covering 0x100 + 1 * 0x50 succeeds.
                 buf[0] = 1u64 << 32;
-                let parsed = parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE + STI_STRUCT_SIZE)
+                let parsed = parse_spi_snapshot(&buf, SPI_FIXED_STRUCT_SIZE + STI_STRUCT_SIZE, &dl)
                     .expect("complete single SPI record parses");
                 assert_eq!(parsed.len(), 1);
                 assert_eq!(parsed[0].pid, 42);
@@ -6777,6 +7174,265 @@ mod platform {
                 }
                 other => panic!("expected HoldersDetected, got {other:?}"),
             }
+        }
+
+        #[test]
+        fn parse_spi_snapshot_rejects_unrepresentable_and_duplicate_pids() {
+            let mut seen = HashSet::new();
+            insert_unique_pid(&mut seen, 42, "test").expect("first PID inserts");
+            assert!(
+                insert_unique_pid(&mut seen, 42, "test")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate Windows process ID")
+            );
+            #[cfg(target_pointer_width = "64")]
+            {
+                let dl = test_deadline();
+                let mut unrep = [0u64; 32];
+                unrep[10] = u64::from(u32::MAX) + 1;
+                assert!(
+                    parse_spi_snapshot(&unrep, SPI_FIXED_STRUCT_SIZE, &dl)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unrepresentable Windows process ID")
+                );
+                let mut dup = [0u64; 64];
+                dup[0] = u64::try_from(SPI_FIXED_STRUCT_SIZE).unwrap();
+                dup[10] = 77;
+                dup[SPI_FIXED_STRUCT_SIZE / 8 + 10] = 77;
+                assert!(
+                    parse_spi_snapshot(&dup, SPI_FIXED_STRUCT_SIZE * 2, &dl)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("duplicate Windows process ID")
+                );
+            }
+        }
+
+        #[test]
+        fn sweep_deadline_and_cancel_fail_closed_at_each_stage() {
+            let (fs, wt_id) = mock_fs_with_checkout();
+            let (cur, excl) = (mock_current_identity(), mock_excluded(&[]));
+            let base = Instant::now();
+            let is_timeout = |err: ProcError| matches!(err, ProcError::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut);
+            // Pre-pass cancellation fails closed immediately.
+            let cancelled = AtomicBool::new(true);
+            let now_base = || base;
+            let dl_c = SweepDeadline::new(base + Duration::from_secs(10), &now_base, &cancelled);
+            assert!(is_timeout(
+                sweep_converged_checked(&dl_c, || panic!("pass must not run"), || Ok(()))
+                    .unwrap_err()
+            ));
+            // Expiry after opening one component inside walk_path_against_checkout_with
+            // aborts before the second component open and skips remaining processes.
+            let mut p1 = MockProcessEntry::base(7301, "a.exe");
+            p1.image_path = Some(PathBuf::from(r"C:\OUT\TOOL.EXE"));
+            let mut p2 = MockProcessEntry::base(7302, "b.exe");
+            p2.open = MockOpenBehavior::AccessDenied;
+            let ops = MockProcessOps::with_fs(vec![p1, p2], fs);
+            let now_walk = || {
+                if ops.fs.relative_opens.get() >= 1 {
+                    base + Duration::from_secs(11)
+                } else {
+                    base
+                }
+            };
+            let not_c = AtomicBool::new(false);
+            let dl_w = SweepDeadline::new(base + Duration::from_secs(10), &now_walk, &not_c);
+            let walk_err = scan_pass_with(wt_id, &excl, &cur, &ops, &dl_w).unwrap_err();
+            assert!(walk_err.to_string().contains("path containment walk"));
+            assert!(is_timeout(walk_err));
+            assert_eq!(ops.fs.relative_opens.get(), 1);
+            assert_eq!(
+                ops.liveness_calls.borrow().get(&7302).copied().unwrap_or(0),
+                0
+            );
+            // Expiry before final root verification fails closed instead of returning Ok(()).
+            let vcalls = Cell::new(0usize);
+            let now_v = || {
+                vcalls.set(vcalls.get() + 1);
+                if vcalls.get() >= 3 {
+                    base + Duration::from_secs(11)
+                } else {
+                    base
+                }
+            };
+            let dl_v = SweepDeadline::new(base + Duration::from_secs(10), &now_v, &not_c);
+            let stable: SnapshotIdSet = [(MOCK_SELF_ID.0, Some(MOCK_SELF_ID.1))].into();
+            let make_stable = || {
+                Ok(PassResult {
+                    holders: Vec::new(),
+                    start_set: stable.clone(),
+                    post_set: Some(stable.clone()),
+                })
+            };
+            let err = sweep_converged_checked(&dl_v, make_stable, || {
+                panic!("verify_root must not run after deadline expiry")
+            })
+            .unwrap_err();
+            assert!(is_timeout(err));
+            let expired = Cell::new(false);
+            let now_post = || {
+                if expired.get() {
+                    base + Duration::from_secs(11)
+                } else {
+                    base
+                }
+            };
+            let dl_post = SweepDeadline::new(base + Duration::from_secs(10), &now_post, &not_c);
+            let post_err = sweep_converged_checked(&dl_post, make_stable, || {
+                expired.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(is_timeout(post_err));
+        }
+
+        #[test]
+        fn path_walk_and_snapshot_caps_fail_closed() {
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            let dl = test_deadline();
+            let mut deep = String::from(r"C:\OUT");
+            for i in 0..=MAX_PATH_WALK_STEPS {
+                use std::fmt::Write as _;
+                let _ = write!(deep, r"\D{i}");
+                fs.add_node(&deep, MockNode::dir(u8::try_from((i % 200) + 20).unwrap()));
+            }
+            assert!(
+                walk_path_against_checkout_with(Path::new(&deep), wt_id, &fs, &dl)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("step limit")
+            );
+            #[cfg(target_pointer_width = "64")]
+            {
+                let mut attempts = 0usize;
+                let err = snapshot_spi_with(4096, &dl, |_buf, ret_len| {
+                    attempts += 1;
+                    *ret_len = 4096;
+                    STATUS_INFO_LENGTH_MISMATCH
+                })
+                .unwrap_err();
+                assert_eq!(attempts, MAX_SNAPSHOT_ATTEMPTS);
+                assert!(err.to_string().contains("retry limit"));
+                let count = MAX_SNAPSHOT_PROCESSES + 1;
+                let words = SPI_FIXED_STRUCT_SIZE / 8;
+                let mut big = vec![0u64; count * words];
+                for i in 0..count {
+                    if i + 1 < count {
+                        big[i * words] = u64::try_from(SPI_FIXED_STRUCT_SIZE).unwrap();
+                    }
+                    big[i * words + 10] = u64::try_from(i + 1).unwrap();
+                }
+                assert!(
+                    parse_spi_snapshot(&big, big.len() * 8, &dl)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("process limit")
+                );
+            }
+        }
+
+        #[test]
+        fn sweep_fails_closed_when_checkout_root_changes_during_scan() {
+            let (mut fs, wt_id) = mock_fs_with_checkout();
+            let dl = test_deadline();
+            let (pinned_id, pinned_handle) =
+                pin_checkout_dir_with(Path::new(r"C:\WT"), &fs, &dl).expect("pin checkout");
+            assert_eq!(pinned_id, wt_id);
+            fs.add_node("C:\\WT", MockNode::dir(250));
+            let stable: SnapshotIdSet = [(MOCK_SELF_ID.0, Some(MOCK_SELF_ID.1))].into();
+            let err = sweep_converged_checked(
+                &dl,
+                || {
+                    Ok(PassResult {
+                        holders: Vec::new(),
+                        start_set: stable.clone(),
+                        post_set: Some(stable.clone()),
+                    })
+                },
+                || {
+                    verify_pinned_checkout_root_with(
+                        Path::new(r"C:\WT"),
+                        pinned_id,
+                        &pinned_handle,
+                        &fs,
+                        &dl,
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("checkout directory identity changed")
+            );
+            // Live handle drop check: pinning and dropping releases the checkout directory.
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("checkout");
+            std::fs::create_dir(&dir).expect("create dir");
+            let (live_id, live_pin) = pin_checkout_dir(&dir, &dl).expect("pin live checkout");
+            verify_pinned_checkout_root(&dir, live_id, &live_pin, &dl).expect("recheck live pin");
+            drop(live_pin);
+            std::fs::remove_dir(&dir).expect("remove dir after pinned handle drops");
+        }
+
+        #[tokio::test]
+        async fn sweep_windows_enforces_single_deadline_across_queue_and_return() {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicUsize;
+
+            let base = Instant::now();
+            // (a) Queue delay past deadline before worker runs fails with TimedOut.
+            let q_calls = Arc::new(AtomicUsize::new(0));
+            let q_now: Arc<dyn Fn() -> Instant + Send + Sync> = Arc::new({
+                let q_calls = Arc::clone(&q_calls);
+                move || {
+                    if q_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        base
+                    } else {
+                        base + SWEEP_DEADLINE + Duration::from_secs(1)
+                    }
+                }
+            });
+            let q_err = super::super::sweep_windows_with(q_now, |_, _, _| {
+                panic!("worker must not run after queue wait exceeds deadline");
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(q_err, ProcError::Io { ref source, .. } if source.kind() == io::ErrorKind::TimedOut),
+                "expected TimedOut, got {q_err:?}"
+            );
+            assert!(q_err.to_string().contains("blocking worker dispatch"));
+
+            // (b) Clock advancing past deadline before async return fails with TimedOut.
+            let elapsed = Arc::new(AtomicBool::new(false));
+            let r_now: Arc<dyn Fn() -> Instant + Send + Sync> = Arc::new({
+                let elapsed = Arc::clone(&elapsed);
+                move || {
+                    if elapsed.load(Ordering::Acquire) {
+                        base + SWEEP_DEADLINE + Duration::from_secs(1)
+                    } else {
+                        base
+                    }
+                }
+            });
+            let r_err = super::super::sweep_windows_with(r_now, {
+                let elapsed = Arc::clone(&elapsed);
+                move |deadline, _, _| {
+                    assert_eq!(deadline, base + SWEEP_DEADLINE);
+                    elapsed.store(true, Ordering::Release);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(r_err, ProcError::Io { ref source, .. } if source.kind() == io::ErrorKind::TimedOut),
+                "expected TimedOut, got {r_err:?}"
+            );
+            assert!(r_err.to_string().contains("async completion"));
         }
     }
 }
