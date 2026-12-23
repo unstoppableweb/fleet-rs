@@ -157,6 +157,7 @@ unsafe extern "system" {
     -> u32;
     fn GetLogicalDrives() -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
+    fn GetShortPathNameW(long: *const u16, short: *mut u16, cap: u32) -> u32;
     fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
     fn GetVolumeInformationByHandleW(
         f: H,
@@ -2852,6 +2853,29 @@ fn full_win32_path_wide(raw: &[u16]) -> io::Result<Vec<u16>> {
         }
         buf.resize(len + 1, 0);
     }
+}
+
+/// Queries the Windows 8.3 short path form for an existing local path, stripping `\\?\`.
+pub(crate) fn short_path_name(path: &Path) -> Option<PathBuf> {
+    let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if input.is_empty() || input.contains(&0) {
+        return None;
+    }
+    input.push(0);
+    let mut buf = vec![0u16; input.len().max(260)];
+    for _ in 0..4 {
+        let cap = u32::try_from(buf.len()).ok()?;
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buf` holds `cap` writable `u16` units.
+        let n = unsafe { GetShortPathNameW(input.as_ptr(), buf.as_mut_ptr(), cap) };
+        let len = usize::try_from(n).ok().filter(|&l| l > 0)?;
+        if len < buf.len() {
+            buf.truncate(len);
+            let s = String::from_utf16(&buf).ok()?;
+            return Some(PathBuf::from(strip_verbatim(&s)));
+        }
+        buf.resize(len + 1, 0);
+    }
+    None
 }
 
 fn split_local_drive_steps(path: &Path) -> io::Result<(u8, Vec<WalkStep>, bool)> {
