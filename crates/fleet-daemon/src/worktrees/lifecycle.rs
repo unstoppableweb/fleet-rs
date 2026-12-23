@@ -57,7 +57,7 @@ pub(super) enum Teardown {
     /// Drop only the row. Whatever is at the path stays.
     RowOnly,
     /// Trash the checkout, which has no changes.
-    Checkout(fleet_git::reaper::DirectoryPin, bool),
+    Checkout(fleet_git::reaper::DirectoryPin),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
 }
@@ -213,10 +213,46 @@ impl Inner {
         {
             op.id = prior.id;
             op.created_at = prior.created_at;
-            if let Some(id) = ledger::recorded_id::<WorktreeId>(&prior, "worktree")
-                && let Some(entry) = self.replay_create(id, prior.state, &op).await?
-            {
-                return Ok(entry);
+            if let Some(id) = ledger::recorded_id::<WorktreeId>(&prior, "worktree") {
+                // A crash can leave the recorded row `Creating`; boot
+                // recovery may not have reached it yet. Settle it here so
+                // the retry sees its true outcome instead of creating a
+                // second worktree under the same operation.
+                self.settle_recorded(id, &prior).await?;
+                if self.ready_entry(id).is_some() {
+                    if prior.state != OperationState::Succeeded
+                        && let Some(cmd) = op.cmd(OperationState::Succeeded, id)
+                        && let Err(e) = self.deps.store.write(cmd).await
+                    {
+                        tracing::warn!(error = %e, "could not mark recovered create as succeeded");
+                    }
+                    return self
+                        .ready_entry(id)
+                        .ok_or_else(|| ServiceError::not_found(id));
+                }
+                if let Some(row) = self.worktree_row(id).await? {
+                    let retry = matches!(
+                        prior.state,
+                        OperationState::Running | OperationState::Failed
+                    ) && matches!(row.state, WorktreeState::Failed { .. })
+                        && tokio::fs::symlink_metadata(&row.path)
+                            .await
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+                    if !retry {
+                        let reason = match row.state {
+                            WorktreeState::Failed { reason } => reason,
+                            WorktreeState::Removing { .. } => {
+                                "worktree removal already in progress".into()
+                            }
+                            WorktreeState::Creating { .. } => {
+                                "worktree is still being created".into()
+                            }
+                            WorktreeState::Archived => "recorded worktree is archived".into(),
+                            _ => "recorded worktree is not ready".into(),
+                        };
+                        return Err(ServiceError::conflict(reason));
+                    }
+                }
             }
         }
 
@@ -277,49 +313,7 @@ impl Inner {
         };
         match added {
             Ok(()) => self.finish_create(&project, &op, row).await,
-            Err(e) => Err(self.fail_create(&project, &op, row, e).await),
-        }
-    }
-
-    async fn replay_create(
-        self: &Arc<Self>,
-        id: WorktreeId,
-        state: OperationState,
-        op: &CreateOp<'_>,
-    ) -> ServiceResult<Option<WorktreeEntry>> {
-        self.settle_interrupted(id).await;
-        let Some(row) = self.worktree_row(id).await? else {
-            return Ok(None);
-        };
-        match row.state {
-            WorktreeState::Ready => {
-                if state != OperationState::Succeeded
-                    && let Some(cmd) = op.cmd(OperationState::Succeeded, id)
-                    && let Err(e) = self.deps.store.write(cmd).await
-                {
-                    tracing::warn!(error = %e, "could not mark recovered create as succeeded");
-                }
-                self.ready_entry(id)
-                    .map(Some)
-                    .ok_or_else(|| ServiceError::not_found(id))
-            }
-            WorktreeState::Failed { reason } => {
-                if matches!(state, OperationState::Running | OperationState::Failed)
-                    && tokio::fs::symlink_metadata(&row.path)
-                        .await
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return Ok(None);
-                }
-                Err(ServiceError::conflict(reason))
-            }
-            WorktreeState::Archived => Err(ServiceError::conflict("recorded worktree is archived")),
-            WorktreeState::Creating { .. } => {
-                Err(ServiceError::conflict("worktree is still being created"))
-            }
-            WorktreeState::Removing { .. } => Err(ServiceError::conflict(
-                "worktree removal already in progress",
-            )),
+            Err(e) => Err(self.fail_create(&op, row, e).await),
         }
     }
 
@@ -618,12 +612,58 @@ impl Inner {
         })
     }
 
+    async fn rollback_create(
+        &self,
+        row: &Worktree,
+        operation: Option<WriteCmd>,
+        error: ServiceError,
+    ) -> ServiceError {
+        let empty = {
+            let _order = self.order_lock(row.project_id).await;
+            let current = self
+                .state
+                .read()
+                .get(row.id)
+                .map_or_else(|| row.clone(), |entry| entry.row.clone());
+            let group_change = self.plan_group_leave(&current);
+            let mut cmds: Vec<WriteCmd> = group_change
+                .as_ref()
+                .map(super::groups::GroupChange::command)
+                .into_iter()
+                .collect();
+            cmds.extend(operation);
+            cmds.push(WriteCmd::DeleteWorktree(row.id));
+            if let Err(err) = self.deps.store.write(WriteCmd::Batch(cmds)).await {
+                tracing::error!(worktree = %row.id, error = %err, "could not release reserved worktree row");
+                if let Some(entry) = self.state.write().get_mut(row.id) {
+                    entry.rollback_error = Some(Box::new(error.clone()));
+                }
+                return error;
+            }
+            if let Some(change) = &group_change {
+                self.apply_group_change(change);
+            }
+            let empty = self.state.write().remove(row.id).is_some_and(|(_, e)| e);
+            self.deps.bus.publish(EventBody::WorktreeRemoved {
+                id: row.id,
+                project: row.project_id,
+            });
+            if let Some(change) = &group_change {
+                self.publish_group_removals(change);
+            }
+            empty
+        };
+        if empty {
+            self.drop_watcher(row.project_id).await;
+        }
+        error
+    }
+
     /// Phase 2 failed. Operational failures leave a `Failed` row for the
     /// user to inspect or remove; request errors (taken branch, bad ref)
     /// give the reservation back, as nothing happened that needs attention.
     async fn fail_create(
         &self,
-        project: &Project,
         op: &CreateOp<'_>,
         mut row: Worktree,
         error: GitError,
@@ -637,39 +677,8 @@ impl Inner {
                 | GitError::PathExists(_)
         );
         if request_error {
-            let order = self.order_lock(row.project_id).await;
-            let current = self
-                .state
-                .read()
-                .get(row.id)
-                .map_or_else(|| row.clone(), |entry| entry.row.clone());
-            let group_change = self.plan_group_leave(&current);
-            let mut cmds: Vec<WriteCmd> = group_change
-                .as_ref()
-                .map(super::groups::GroupChange::command)
-                .into_iter()
-                .collect();
-            cmds.extend(op.cmd(OperationState::Failed, row.id));
-            cmds.push(WriteCmd::DeleteWorktree(row.id));
-            if let Err(err) = self.deps.store.write(WriteCmd::Batch(cmds)).await {
-                tracing::error!(worktree = %row.id, error = %err, "could not release reserved worktree row");
-                return map_git(error);
-            }
-            if let Some(change) = &group_change {
-                self.apply_group_change(change);
-            }
-            let empty = self.state.write().remove(row.id).is_some_and(|(_, e)| e);
-            self.deps.bus.publish(EventBody::WorktreeRemoved {
-                id: row.id,
-                project: project.id,
-            });
-            if let Some(change) = &group_change {
-                self.publish_group_removals(change);
-            }
-            drop(order);
-            if empty {
-                self.drop_watcher(project.id).await;
-            }
+            let cmd = op.cmd(OperationState::Failed, row.id);
+            self.rollback_create(&row, cmd, map_git(error)).await
         } else {
             tracing::warn!(worktree = %row.id, error = %error, "worktree creation failed");
             row.state = WorktreeState::Failed {
@@ -732,8 +741,8 @@ impl Inner {
             if stored && let Some(change) = &group_change {
                 self.publish_group_removals(change);
             }
+            map_git(error)
         }
-        map_git(error)
     }
 
     // ---- remove ---------------------------------------------------------
@@ -822,17 +831,10 @@ impl Inner {
             .ok_or_else(|| ServiceError::not_found(id))?
             .row
             .clone();
-        let op = OperationId::new();
-        if matches!(teardown, Teardown::Checkout(..)) && row.state != WorktreeState::Ready {
-            let prior = row.path.with_file_name(format!(".look-{op}.json"));
-            let bytes = serde_json::to_vec(&row.state)
-                .map_err(|e| ServiceError::internal(e.to_string()))?;
-            tokio::fs::write(prior, bytes)
-                .await
-                .map_err(|e| ServiceError::internal(e.to_string()))?;
-        }
         let mut removing = Worktree {
-            state: WorktreeState::Removing { op },
+            state: WorktreeState::Removing {
+                op: OperationId::new(),
+            },
             ..row
         };
         self.preserve_rank(&mut removing).await?;
@@ -849,7 +851,8 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing, teardown).await
+        self.finish_removal(&project, &removing, teardown, Some(row.state))
+            .await
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
@@ -908,7 +911,7 @@ impl Inner {
                             {
                                 return Err(refuse("checkout directory changed"));
                             }
-                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin), false));
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",
@@ -936,6 +939,7 @@ impl Inner {
         project: &Project,
         row: &Worktree,
         teardown: Teardown,
+        previous: Option<WorktreeState>,
     ) -> ServiceResult<()> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -946,23 +950,17 @@ impl Inner {
             )));
         }
         self.scheduler.forget(&row.id);
-        let WorktreeState::Removing { op } = row.state else {
-            unreachable!()
-        };
-        let held = row.path.with_file_name(format!(".look-{op}"));
-        let prior = held.with_extension("json");
-        let checked = matches!(teardown, Teardown::Checkout(..));
         let force = matches!(teardown, Teardown::Force);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
-            Teardown::Checkout(..) | Teardown::Force => match self.check_dir(project, row).await {
+            Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
                 Ok(true) => worktree::remove_checked(
                     &self.deps.git,
                     &project.mirror_path,
                     &row.path,
                     &self.deps.paths.trash,
                     match teardown {
-                        Teardown::Checkout(pin, moved) => Some((pin, held.as_path(), moved)),
+                        Teardown::Checkout(pin) => Some(pin),
                         _ => None,
                     },
                 )
@@ -980,21 +978,12 @@ impl Inner {
                 }
             },
         };
-        if checked && !matches!(trashed, Err(GitError::Restored(_))) {
-            let _ = tokio::fs::remove_file(&prior).await;
-        }
         match trashed {
-            Err(GitError::Restored(reason)) => {
-                let failed = WorktreeState::Failed {
+            Err(GitError::RemovalRefused(reason)) => {
+                let state = previous.unwrap_or_else(|| WorktreeState::Failed {
                     reason: reason.clone(),
-                };
-                let state = match tokio::fs::read(&prior).await {
-                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(failed),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorktreeState::Ready,
-                    Err(_) => failed,
-                };
+                });
                 self.settle_row(row, state, false).await;
-                let _ = tokio::fs::remove_file(prior).await;
                 self.scheduler
                     .mark_dirty(row.id, row.path.clone(), Priority::Visible);
                 return Err(ServiceError::conflict(reason));
@@ -1106,13 +1095,13 @@ impl Inner {
     }
 
     async fn settle_row(&self, row: &Worktree, state: WorktreeState, leave_group: bool) {
-        let mut failed = Worktree {
+        let mut next = Worktree {
             state,
             ..row.clone()
         };
-        let _order = self.order_lock(failed.project_id).await;
-        if let Err(e) = self.preserve_rank(&mut failed).await {
-            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before recording failure");
+        let _order = self.order_lock(next.project_id).await;
+        if let Err(e) = self.preserve_rank(&mut next).await {
+            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before settling the row");
             return;
         }
         let current = self
@@ -1126,10 +1115,10 @@ impl Inner {
         let persisted = if leave_group {
             Worktree {
                 group: None,
-                ..failed.clone()
+                ..next.clone()
             }
         } else {
-            failed.clone()
+            next.clone()
         };
         let command = group_change.as_ref().map_or_else(
             || WriteCmd::UpsertWorktree(persisted.clone()),
@@ -1146,11 +1135,11 @@ impl Inner {
                 // Still settle it in memory: a row left `Creating`/`Removing`
                 // until a restart is worse than one the store has not caught up
                 // with (the next write of the row or recovery persists it).
-                tracing::error!(worktree = %row.id, error = %e, "could not persist failed worktree");
+                tracing::error!(worktree = %row.id, error = %e, "could not persist settled worktree");
                 false
             }
         };
-        let settled = if stored { persisted } else { failed };
+        let settled = if stored { persisted } else { next };
         let published = {
             let mut state = self.state.write();
             state.set_row(settled.clone());
@@ -1246,23 +1235,16 @@ impl Inner {
                     tracing::warn!(worktree = %row.id, "recovered interrupted create: marked failed");
                 }
             }
-            WorktreeState::Removing { op } => {
-                let held = row.path.with_file_name(format!(".look-{op}"));
+            WorktreeState::Removing { .. } => {
                 let plan = if removal_path_done {
                     Ok(Teardown::RowOnly)
                 } else {
-                    match fleet_git::reaper::DirectoryPin::open(&held).await {
-                        Ok(pin) => Ok(Teardown::Checkout(pin, true)),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            self.plan_removal(project, &row).await
-                        }
-                        Err(_) => Err(ServiceError::conflict(format!("Check {}", held.display()))),
-                    }
+                    self.plan_removal(project, &row).await
                 };
                 match plan {
                     Err(e) => self.mark_failed(&row, e.message).await,
                     Ok(teardown) => {
-                        if let Err(e) = self.finish_removal(project, &row, teardown).await {
+                        if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
                             tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                         }
                     }
@@ -1273,11 +1255,31 @@ impl Inner {
         true
     }
 
+    pub(super) async fn settle_recorded(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        prior: &fleet_store::Operation,
+    ) -> ServiceResult<()> {
+        let rollback = self.state.read().get(id).and_then(|entry| {
+            let error = entry.rollback_error.as_deref()?;
+            Some((error.clone(), entry.row.clone()))
+        });
+        if let Some((error, row)) = rollback {
+            let mut op = prior.clone();
+            op.state = OperationState::Failed;
+            op.updated_at = Timestamp::now();
+            let cmd = Some(WriteCmd::UpsertOperation(op));
+            return Err(self.rollback_create(&row, cmd, error).await);
+        }
+        self.settle_interrupted(id).await;
+        Ok(())
+    }
+
     /// Settles `id` if a previous run left it `Creating`/`Removing`, waiting
     /// for a concurrent settler (boot recovery) if there is one. Used by a
     /// retried idempotent create, which must see the final state of the row
     /// its first attempt recorded.
-    pub(super) async fn settle_interrupted(self: &Arc<Self>, id: WorktreeId) {
+    async fn settle_interrupted(self: &Arc<Self>, id: WorktreeId) {
         let deadline = tokio::time::Instant::now() + SETTLE_WAIT;
         loop {
             let Some(row) = self.state.read().get(id).map(|e| e.row.clone()) else {

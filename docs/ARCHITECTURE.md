@@ -5146,7 +5146,9 @@ updates instead:
   ready worktree or reports a conflict with the recorded failure or pending
   operation. It can reserve again after deletion. For a `Failed` row, a new
   reservation requires both a `Running` or `Failed` create operation and a
-  confirmed missing checkout path.
+  confirmed missing checkout path. When the store refuses to roll back a
+  rejected add, the same daemon retries only the database transaction and
+  returns the original error. It does not inspect or clean the reserved path.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
   Interrupted create cleanup and missing checkout recovery clear only a
@@ -5241,11 +5243,11 @@ updates instead:
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
   row leaves the path and registration alone. Without force, Fleet checks Git
-  status again in a sibling `.look-<op>` before moving to trash or deleting
-  in place. Restart resumes the check. Changes or an unclear result restore
-  the checkout without overwriting anything. If that fails, Fleet reports the
-  path and locks the verified Git registration to protect staged changes.
-  A write through an open file after this check can still be lost.
+  status again under the repository lock just before moving the checkout.
+  Changes or an unreadable status stop the move and restore the previous row
+  state. Only the running daemon knows that state. A write between the end of
+  the second check and the move, or through an open file after the move, can
+  still be lost.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If deleting the row fails, the same daemon retries only the row cleanup.
   Only a restart calls for a fresh decision on an interrupted removal.
