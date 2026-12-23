@@ -679,7 +679,7 @@ impl Inner {
                     tracing::warn!(project = %id, "{note}");
                     (self.clone_from_url(&clone_source, mirror_path).await?, None)
                 }
-                SeedTry::CleanupAborted => return Err(cleanup_aborted_error(&name)),
+                SeedTry::CleanupAborted => return Err(cleanup_aborted_error(&name, mirror_path)),
             },
             Seeding::Missing(note) => {
                 tracing::warn!(project = %id, "{note}");
@@ -1207,7 +1207,7 @@ impl Inner {
         let (cloned, origin) = match attempt {
             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
             Some(SeedTry::CleanupAborted) => {
-                return Err(cleanup_aborted_error(project.slug.as_str()));
+                return Err(cleanup_aborted_error(project.slug.as_str(), mirror_path));
             }
             Some(SeedTry::Fallback(note)) => {
                 tracing::warn!(project = %id, "{note}");
@@ -1340,7 +1340,8 @@ impl Inner {
             .await?
             .ok_or_else(|| ServiceError::not_found(id))?;
         if state_cleanup_aborted(&project.state) {
-            return Err(cleanup_aborted_error(project.slug.as_str()));
+            let mirror = &project.mirror_path;
+            return Err(cleanup_aborted_error(project.slug.as_str(), mirror));
         }
         if !matches!(project.state, ProjectState::Failed { .. }) {
             return Err(ServiceError::conflict(format!(
@@ -2122,18 +2123,19 @@ enum SeedTry {
     CleanupAborted,
 }
 
-const CLEANUP_ABORTED_NOTE: &str = "mirror cleanup aborted because the directory could not be verified; add the project again to use a new mirror";
+const CLEANUP_NOTE: &str = "could not be verified, so Fleet left it on the disk; add the project again to use a new mirror";
 
-fn cleanup_aborted_error(project: &str) -> ServiceError {
-    ServiceError::conflict(format!("project {project}: {CLEANUP_ABORTED_NOTE}"))
+fn cleanup_aborted_error(project: &str, mirror: &Path) -> ServiceError {
+    let at = mirror.display();
+    ServiceError::conflict(format!("project {project}: folder {at} {CLEANUP_NOTE}"))
 }
 
 fn is_cleanup_aborted(e: &ServiceError) -> bool {
-    e.code == ErrorCode::Conflict && e.message.ends_with(CLEANUP_ABORTED_NOTE)
+    e.code == ErrorCode::Conflict && e.message.ends_with(CLEANUP_NOTE)
 }
 
 fn state_cleanup_aborted(state: &ProjectState) -> bool {
-    matches!(state, ProjectState::Failed { reason } if reason.ends_with(CLEANUP_ABORTED_NOTE))
+    matches!(state, ProjectState::Failed { reason } if reason.ends_with(CLEANUP_NOTE))
 }
 
 /// How a mirror came to be.
@@ -4705,9 +4707,9 @@ mod tests {
         };
         let mut ctx = RequestCtx::internal();
         ctx.meta.idempotency_key = Some("k1".into());
-        let hs = home.to_string_lossy();
         let chk = |msg: &str, n: &str, d: &Path| {
-            assert!(msg.contains(n) && !msg.contains(hs.as_ref()) && d.join("k").is_file());
+            let at = d.display().to_string();
+            assert!(msg.contains(n) && msg.contains(&at) && d.join("k").is_file());
         };
         *SEED_ABORT_CAP.lock() = (Some(home.clone()), None);
         let e = add(ctx.clone(), "demo", false).await.unwrap_err();
