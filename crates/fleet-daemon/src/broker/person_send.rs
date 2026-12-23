@@ -419,9 +419,12 @@ impl Inner {
             }
             Err(error) => (None, Err(error)),
         };
-        let Some(error) = sent.as_ref().err().filter(|error| error.not_sent) else {
+        let Err(error) = &sent else {
             return sent;
         };
+        if claim.is_none() && !error.not_sent {
+            return sent;
+        }
         let (blocked, waiting) = tokio::sync::oneshot::channel();
         let restore = tokio::spawn(async move {
             if let Some(claim) = &claim
@@ -434,7 +437,8 @@ impl Inner {
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
         });
-        if error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck) {
+        if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
+        {
             tokio::select! {
                 _ = restore => {}
                 Ok(()) = waiting => {}
