@@ -378,6 +378,7 @@ pub struct ClosePauses {
     pub observed: TestPause,
     pub retrying: TestPause,
     pub job_inspection: TestPause,
+    pub job_closing: TestPause,
     pub job_start: Arc<TestPause>,
 }
 

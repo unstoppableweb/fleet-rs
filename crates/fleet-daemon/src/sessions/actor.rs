@@ -7626,6 +7626,8 @@ impl Actor {
         }
         #[cfg(test)]
         self.env.close_started_gate.pause(self.id).await;
+        #[cfg(feature = "test-support")]
+        self.env.close_pauses.job_closing.pause(self.id).await;
         if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
             self.env.jobs.stop(self.id).await;
         }

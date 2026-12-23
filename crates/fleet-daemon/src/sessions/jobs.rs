@@ -91,6 +91,8 @@ pub(super) struct Pool {
     shutdown: CancellationToken,
     #[cfg(test)]
     simulate_reap_timeout: bool,
+    #[cfg(feature = "test-support")]
+    reap_pause: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
 impl Pool {
@@ -102,6 +104,8 @@ impl Pool {
             shutdown: shutdown.child_token(),
             #[cfg(test)]
             simulate_reap_timeout: false,
+            #[cfg(feature = "test-support")]
+            reap_pause: Arc::default(),
         }
     }
 
@@ -266,6 +270,13 @@ async fn authorize(
 }
 
 impl SessionManager {
+    #[cfg(feature = "test-support")]
+    pub fn delay_next_job_reap(&self) -> oneshot::Sender<()> {
+        let (release, wait) = oneshot::channel();
+        *self.env.jobs.reap_pause.lock() = Some(wait);
+        release
+    }
+
     pub(crate) async fn stop_worktree_jobs(&self, worktree: WorktreeId) {
         self.env.jobs.stop_in_worktree(worktree).await;
     }
@@ -902,9 +913,17 @@ async fn collect(
     let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
     let mut stderr = child.stderr_tail();
     let stderr_cut = child.stderr_truncated();
+    #[cfg(feature = "test-support")]
+    let delay = pool.reap_pause.lock().take();
+    #[cfg(feature = "test-support")]
+    let status = delay.as_ref().map_or(status, |_| Status::ReapUnconfirmed);
     if status == Status::ReapUnconfirmed {
         tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
         tokio::spawn(async move {
+            #[cfg(feature = "test-support")]
+            if let Some(release) = delay {
+                let _ = release.await;
+            }
             if child.wait().await.is_err() {
                 tracing::warn!("background job reap failed; forfeiting both capacity slots");
                 permit.forget();

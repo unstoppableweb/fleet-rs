@@ -15673,11 +15673,17 @@ mod leases {
         use fleet_protocol::response::JobStatus;
 
         enum Race {
+            DelayedReap,
             CloseRead,
             ReplaceRead,
             LowerStop,
             CloseStart,
             ShareTree,
+        }
+
+        #[tokio::test]
+        async fn checkout_waits_for_exit_confirmation() {
+            Box::pin(exercise(Race::DelayedReap)).await;
         }
 
         #[tokio::test]
@@ -15866,8 +15872,10 @@ mod leases {
             });
             let cwd = rig.path.join("subdir");
             std::fs::create_dir(&cwd).unwrap();
+            let short = matches!(race, Race::DelayedReap | Race::CloseRead | Race::CloseStart);
+            let input = if short { "/dev/null" } else { "gate" };
             let start = |dir: &Path| BackgroundCommand::Start {
-                argv: vec!["/bin/cat".into(), "gate".into()],
+                argv: vec!["/bin/cat".into(), input.into()],
                 cwd: dir.to_owned(),
                 path: None,
                 timeout: None,
@@ -15900,13 +15908,38 @@ mod leases {
             let mut fifo = Command::new("/usr/bin/mkfifo");
             assert!(fifo.arg(cwd.join("gate")).status().unwrap().success());
             let pauses = kernel.sessions.close_pauses();
+            let finished = async |id: &str| {
+                let started = Instant::now();
+                let get = || run(BackgroundCommand::Get(id.to_owned()));
+                while get().await.unwrap().status == JobStatus::Running {
+                    assert!(started.elapsed() < WAIT);
+                }
+                get().await.unwrap().status
+            };
+            if matches!(race, Race::DelayedReap) {
+                let release = kernel.sessions.delay_next_job_reap();
+                let job = run(start(&cwd)).await.unwrap();
+                assert_eq!(finished(&job.id).await, JobStatus::ReapUnconfirmed);
+                kernel.sessions.park(other).await.unwrap();
+                kernel.sessions.park(owner).await.unwrap();
+                assert_eq!(rig.leases(), 1);
+                let error = rig.remove(false).await.unwrap_err();
+                assert!(error.message.contains("in use"));
+                release.send(()).unwrap();
+                rig.wait_leases(0).await;
+                kernel.shutdown().await;
+                return;
+            }
             let (request, pause) = if matches!(race, Race::CloseStart) {
                 (start(&cwd), pauses.job_start.as_ref())
             } else {
                 let job = run(start(&cwd)).await.unwrap();
                 assert_eq!(job.status, JobStatus::Running);
                 let get = BackgroundCommand::Get(job.id.clone());
-                assert_eq!(run(get).await.unwrap().status, JobStatus::Running);
+                assert_eq!(run(get).await.unwrap().id, job.id);
+                if short {
+                    assert_eq!(finished(&job.id).await, JobStatus::Exited(0));
+                }
                 let request = match race {
                     Race::LowerStop => BackgroundCommand::Stop(job.id),
                     _ => BackgroundCommand::Get(job.id),
@@ -15915,15 +15948,29 @@ mod leases {
             };
             let before = supervisor.spawned_total();
             let (queued, release) = pause.arm(owner);
-            let act = run(request);
+            let gate = match race {
+                Race::CloseStart => &pauses.job_closing,
+                _ => kernel.sessions.slot_released_pause(),
+            };
+            let (closed, resume) = gate.arm(owner);
+            let act = async {
+                let _resume = resume;
+                run(request).await
+            };
             let change = async {
                 queued.await.unwrap();
                 let mut extra = None;
                 let mut replacement = None;
                 match race {
                     Race::CloseStart | Race::CloseRead => {
-                        kernel.sessions.park(owner).await.unwrap();
+                        let check = async {
+                            closed.await.unwrap();
+                            release.send(()).unwrap();
+                        };
+                        tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
+                        return (extra, replacement);
                     }
+                    Race::DelayedReap => unreachable!(),
                     Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
                     Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
                     Race::ShareTree => {
@@ -15940,12 +15987,12 @@ mod leases {
             };
             let joined = async { tokio::join!(act, change) };
             let (result, _extra) = Box::pin(tokio::time::timeout(WAIT, joined)).await.unwrap();
+            if matches!(race, Race::CloseRead) {
+                assert_eq!(result.as_ref().unwrap_err().message, "session closed");
+            }
             assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
             assert_eq!(supervisor.spawned_total(), before);
-            assert_eq!(
-                supervisor.live_count(),
-                usize::from(!matches!(race, Race::CloseStart))
-            );
+            assert_eq!(supervisor.live_count(), usize::from(!short));
             kernel.shutdown().await;
         }
     }
