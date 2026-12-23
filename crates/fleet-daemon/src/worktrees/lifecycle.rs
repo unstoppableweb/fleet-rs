@@ -838,6 +838,13 @@ impl Inner {
 
     /// Decides what a removal without force may touch. Reads only.
     async fn plan_removal(&self, project: &Project, row: &Worktree) -> ServiceResult<Teardown> {
+        let refuse = |problem: &str| {
+            ServiceError::conflict(format!(
+                "worktree {} at {} was not removed: {problem}. Use --force to remove it anyway",
+                row.slug,
+                row.path.display()
+            ))
+        };
         let problem = match self.check_dir(project, row).await {
             // Only the directory fleet allocated for this row is ever removed;
             // a row whose path points anywhere else (a hand-edited or corrupt
@@ -858,7 +865,9 @@ impl Inner {
                         if self.is_own_checkout(project, row).await {
                             return Ok(Teardown::Checkout);
                         }
-                        "it is not the checkout that fleet made for this worktree".to_owned()
+                        return Err(refuse(
+                            "it is not the checkout that fleet made for this worktree",
+                        ));
                     }
                     Err(e) => format!("could not read git status: {e}"),
                 }
@@ -870,11 +879,7 @@ impl Inner {
         {
             return Ok(Teardown::RowOnly);
         }
-        Err(ServiceError::conflict(format!(
-            "worktree {} at {} was not removed: {problem}. Use --force to remove it anyway",
-            row.slug,
-            row.path.display()
-        )))
+        Err(refuse(&problem))
     }
 
     /// Trash the checkout, reap it in the background, drop the row. The
@@ -898,17 +903,18 @@ impl Inner {
         self.scheduler.forget(&row.id);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
-            Teardown::Checkout | Teardown::Force if self.owns_dir(project, row).await => {
-                worktree::trash_checkout(&row.path, &self.deps.paths.trash).await
-            }
-            Teardown::Checkout | Teardown::Force => {
-                tracing::warn!(
-                    path = %row.path.display(),
-                    worktree = %row.id,
-                    "worktree path is not the directory fleet allocated for it; leaving it in place"
-                );
-                Ok(None)
-            }
+            Teardown::Checkout | Teardown::Force => match self.check_dir(project, row).await {
+                Ok(true) => worktree::trash_checkout(&row.path, &self.deps.paths.trash).await,
+                check => {
+                    tracing::warn!(
+                        path = %row.path.display(),
+                        worktree = %row.id,
+                        reason = %check.err().map_or_else(|| "path differs from allocated directory".to_owned(), |e| e.to_string()),
+                        "could not confirm the worktree directory; leaving it in place"
+                    );
+                    Ok(None)
+                }
+            },
         };
         match trashed {
             Ok(Some(entry)) => {
@@ -917,7 +923,7 @@ impl Inner {
             Ok(None) => {}
             Err(GitError::InvalidInput(_)) if teardown == Teardown::Force => {
                 // Not a linked worktree: the leftovers of a failed create.
-                // `owns_dir` held above, so the directory is the one fleet
+                // `check_dir` held above, so the directory is the one fleet
                 // allocated for this row: clear it (otherwise its slug stays
                 // blocked forever).
                 match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
@@ -974,21 +980,30 @@ impl Inner {
     /// Whether `row.path` is exactly the directory fleet allocates for this
     /// row: `<worktrees>/<project slug>/<slug>`.
     pub(super) async fn owns_dir(&self, project: &Project, row: &Worktree) -> bool {
-        self.check_dir(project, row).await.unwrap_or(false)
+        let root = &self.deps.paths.worktrees;
+        self.check_dir(project, row).await.unwrap_or_else(|_| {
+            row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        })
     }
 
     /// Like [`Self::owns_dir`]; fails when the worktrees directory cannot be
     /// resolved, so that a path in it cannot be told from any other.
     async fn check_dir(&self, project: &Project, row: &Worktree) -> std::io::Result<bool> {
         let root = &self.deps.paths.worktrees;
-        let is_in = |root: &std::path::Path| {
-            row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        let resolved = tokio::fs::canonicalize(root).await;
+        #[cfg(feature = "test-support")]
+        let resolved = if self
+            .unresolved_worktrees_root
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            resolved
         };
-        match tokio::fs::canonicalize(root).await {
-            Ok(root) => Ok(is_in(&root)),
-            Err(_) if is_in(root) => Ok(true),
-            Err(e) => Err(e),
-        }
+        Ok(row.path
+            == resolved?
+                .join(project.slug.as_str())
+                .join(row.slug.as_str()))
     }
 
     /// Persists and announces `Failed{reason}`.

@@ -1504,6 +1504,118 @@ async fn removal_that_skipped_the_status_check_keeps_the_checkout() -> TestResul
 }
 
 #[tokio::test]
+async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.create_wt(project.id).await?.worktree;
+    svc.set_unresolved_worktrees_root(true);
+    let err = svc
+        .remove(wt.id, false)
+        .await
+        .expect_err("cannot resolve root");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("could not check its directory"));
+    assert!(err.message.contains("--force"));
+    assert!(wt.path.join("README").is_file());
+    svc.remove(wt.id, true).await?;
+    assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
+    assert!(wt.path.join("README").is_file());
+
+    svc.set_unresolved_worktrees_root(false);
+    let wt = env.create_wt(project.id).await?.worktree;
+    let (order, waits) = svc.hold_order(project.id).await;
+    let kernel = Arc::clone(&env.kernel);
+    let id = wt.id;
+    let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+    eventually("the clean checkout is checked", || async { waits() }).await?;
+    svc.set_unresolved_worktrees_root(true);
+    drop(order);
+    removal.await??;
+    assert_eq!(code(svc.get(id).await), ErrorCode::NotFound);
+    assert!(wt.path.join("README").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_of_missing_checkout_stays_row_only() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for unresolved in [false, true] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        eventually("initial status", || async {
+            env.kernel.worktrees.status(wt.id).is_some()
+        })
+        .await?;
+        let held = wt.path.with_extension("held");
+        std::fs::rename(&wt.path, &held)?;
+        env.kernel
+            .worktrees
+            .set_unresolved_worktrees_root(unresolved);
+        let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
+        let failures = env.kernel.deps.git.stats().failed_total;
+        let kernel = Arc::clone(&env.kernel);
+        let id = wt.id;
+        let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+        eventually("the removal is checked", || async { waits() }).await?;
+        let checked_failures = env.kernel.deps.git.stats().failed_total;
+        std::fs::rename(held, &wt.path)?;
+        drop(order);
+        removal.await??;
+        assert!(wt.path.join("README").is_file());
+        assert_eq!(
+            code(env.kernel.worktrees.get(id).await),
+            ErrorCode::NotFound
+        );
+        // A Git status in a missing directory counts as a failed call.
+        if unresolved {
+            assert_eq!(checked_failures, failures);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Archived;
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
+        .await?;
+    let (kernel, _paths, _tmp, log) = restart_logged(env).await?;
+    let script = std::fs::read_to_string(&log.wrapper)?;
+    let (setup, command) = script.split_once("exec ").expect("git wrapper");
+    let held = wt.path.with_extension("held");
+    std::fs::write(
+        &log.wrapper,
+        format!(
+            "{setup}if [ \"$PWD\" = '{path}' ]; then\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?\nfi\nexec {command}\n",
+            path = wt.path.display(),
+            held = held.display(),
+            command = command.trim_end(),
+        ),
+    )?;
+    let err = kernel
+        .worktrees
+        .remove(wt.id, false)
+        .await
+        .expect_err("ownership is unproved");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("not the checkout that fleet made"));
+    assert!(err.message.contains("--force"));
+    assert!(held.join("README").is_file());
+    assert_eq!(
+        kernel.worktrees.get(wt.id).await?.state,
+        WorktreeState::Archived
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -1877,6 +1989,8 @@ async fn recovery_never_trashes_attached_or_foreign_directories() -> TestResult 
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     assert!(user_checkout.join("precious.txt").exists());
+    kernel.worktrees.remove(misplaced_create.id, true).await?;
+    assert!(stray.join("precious.txt").exists());
     Ok(())
 }
 
@@ -2822,6 +2936,9 @@ async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() ->
         assert!(std::fs::symlink_metadata(&failed.path).is_ok());
     };
     std::os::unix::fs::symlink("nowhere", &failed.path)?;
+    refused().await;
+    std::fs::remove_file(&failed.path)?;
+    std::fs::write(&failed.path, "a file at the checkout path")?;
     refused().await;
     std::fs::remove_file(&failed.path)?;
     std::fs::create_dir(&failed.path)?;
