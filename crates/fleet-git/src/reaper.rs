@@ -721,6 +721,7 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<PinnedTrash> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryPin {
     pub(crate) handle: Arc<same_file::Handle>,
+    worktree_lock: Option<PathBuf>,
     #[cfg(windows)]
     id: fleet_core::win_fs::StableFileId,
 }
@@ -740,7 +741,25 @@ impl DirectoryPin {
             #[cfg(windows)]
             id: fleet_core::win_fs::file_identity(&file)?.stable_id()?,
             handle: Arc::new(same_file::Handle::from_file(file)?),
+            worktree_lock: None,
         })
+    }
+
+    #[must_use]
+    pub fn require_unlocked(mut self, admin: &Path) -> Self {
+        self.worktree_lock = Some(admin.join("locked"));
+        self
+    }
+
+    fn check_unlocked(&self) -> io::Result<()> {
+        let Some(lock) = &self.worktree_lock else {
+            return Ok(());
+        };
+        match lock.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other("Git worktree is locked")),
+        }
     }
 
     #[cfg(unix)]
@@ -799,6 +818,7 @@ pub(crate) async fn rename_checked(
                 let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
                 let dir = fleet_core::attachment::paths::open_directory(parent)?;
                 let leaf = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                pin.check_unlocked()?;
                 pin.verify(&dir, leaf)?;
                 return rustix::fs::renameat(&dir, leaf, root.as_ref(), name).map_err(Into::into);
             }
@@ -809,6 +829,7 @@ pub(crate) async fn rename_checked(
 }
 
 pub(crate) fn delete_pinned(path: &Path, pin: &DirectoryPin) -> io::Result<()> {
+    pin.check_unlocked()?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let parent = DirectoryPin::read(parent)?;
     let dir = parent.handle.as_file();
@@ -1599,6 +1620,7 @@ mod win_reaper {
             if current.is_reparse_point() || current.stable_id()? != pin.id {
                 return Err(io::Error::other("directory identity changed"));
             }
+            pin.check_unlocked()?;
         }
         rename_handle_to(&src_file, root, name, false)
     }

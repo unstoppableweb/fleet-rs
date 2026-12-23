@@ -1539,6 +1539,34 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_respects_a_lock_created_after_proof() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let svc = &env.kernel.worktrees;
+    let (order, waits) = svc.hold_order(project.id).await;
+    let kernel = Arc::clone(&env.kernel);
+    let id = wt.id;
+    let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+    eventually("checkout checked", || async { waits() }).await?;
+    std::fs::write(admin.join("locked"), "portable disk")?;
+    drop(order);
+    let error = removal.await?.expect_err("locked checkout");
+    assert!(error.message.contains("locked"), "{error:?}");
+    assert!(wt.path.join("README").is_file());
+    assert_eq!(
+        std::fs::read_to_string(admin.join("locked"))?,
+        "portable disk"
+    );
+    assert!(matches!(
+        svc.get(id).await?.state,
+        WorktreeState::Failed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn removal_keeps_a_replacement_after_proof() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
