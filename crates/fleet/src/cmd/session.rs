@@ -393,7 +393,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     if ctx.json {
                         json(&serde_json::json!({"session": id, "turn": turn, "status": status}))?;
                     } else {
-                        line(&format!("turn {turn} {status}"))?;
+                        line(&render::terminal_safe(&format!("turn {turn} {status}")))?;
                     }
                     return Ok(ExitCode::SUCCESS);
                 }

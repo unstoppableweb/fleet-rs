@@ -249,7 +249,8 @@ async fn follow_submission(
     if matches!(outcome, TurnOutcome::Completed) {
         Ok(ExitCode::SUCCESS)
     } else {
-        note(&format!("turn {turn} {}", render::outcome(&outcome)));
+        let text = format!("turn {turn} {}", render::outcome(&outcome));
+        note(&render::terminal_safe(&text));
         Ok(ExitCode::FAILURE)
     }
 }

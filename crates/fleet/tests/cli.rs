@@ -3395,8 +3395,13 @@ async fn session_send_replayed_turn() {
         ("end_unknown", true, 1),
         ("completed", true, 0),
         ("interrupted", true, 1),
+        ("failed", false, 0),
+        ("failed", true, 1),
     ] {
         let mut args = vec!["--json", "session", "send", &session, "hi"];
+        if status == "failed" {
+            args.remove(0);
+        }
         args.extend(["--idempotency-key", "retry"]);
         if wait {
             args.push("--wait");
@@ -3412,7 +3417,7 @@ async fn session_send_replayed_turn() {
                     RequestBody::Subscribe { .. } => json!({"type":"subscribed","data":{"sub":1,"cursor":{"epoch":1,"seq":0}}}),
                     RequestBody::SendTurn { .. } if status == "legacy" => json!({"type":"turn_started","data":{"turn":turn}}),
                     RequestBody::SendTurn { .. } => {
-                        let state = if matches!(status, "end_unknown" | "running") { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status}}) };
+                        let state = if matches!(status, "end_unknown" | "running") { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status,"message":"bad\u{1b}[2J\u{7}","retryable":false}}) };
                         json!({"type":"turn_replayed","data":{"turn":turn,"state":state}})
                     }
                     RequestBody::GetSessionDetail { .. } => json!({"type":"ok"}),
@@ -3428,6 +3433,9 @@ async fn session_send_replayed_turn() {
         if wait && status == "end_unknown" {
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(error.contains("sent before; the end is not known"));
+        } else if status == "failed" {
+            let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+            assert!(text.contains("bad?[2J?") && !text.contains('\u{1b}'));
         } else {
             let result: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(result["turn"], turn.to_string());
