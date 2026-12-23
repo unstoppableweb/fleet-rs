@@ -5205,10 +5205,11 @@ updates instead:
   atomically with checking the lease count. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
+  Removal checks even ignored submodule changes and requires force for local submodule data.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
-  row leaves the path alone, whatever appears there later. Files written
+  row leaves the path alone; only a move to trash requests a prune. Files written
   between the status check and the move go to the trash with the checkout.
   Recovery decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
@@ -7056,7 +7057,7 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   environment file setting if it refers to the old shim setup.
   When the build guard is enabled, a gateway credential cannot use a build
   environment variable as its source.
-  It lets harnesses inherit ferric's owner-level switches without changing
+  By default, harnesses inherit ferric's owner-level switches without changing
   their values. The daemon uses the same
   edits for all harness opens, including a resume after a graceful restart.
   Other processes, such as git and managed MCP servers, do not get these edits.
@@ -7097,14 +7098,17 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   `CARGO_INCREMENTAL=0` to reduce build disk use. Set
   `incremental = true` to omit that edit. This release accepts and ignores the
   old `jobs` and `slots` keys and logs a warning for each key it finds.
-- **Cutover.** Set `[agents.build] enabled = true` and start fleetd with
-  `FERRIC_PRUNE_SWEEP=0`. Confirm that `fleet status` shows no startup refusal.
+  With the guard enabled, `prune_sweep = false` sets `FERRIC_PRUNE_SWEEP=0`
+  and `true` sets `1`, so that ferric's own config decides. Both override
+  fleetd's environment. Omit the key to inherit. A change needs a restart.
+- **Cutover.** Set `enabled = true` and `prune_sweep = false` in `[agents.build]`.
+  Restart fleetd. Confirm that `fleet status` shows no startup refusal.
   In a new guarded session, verify `test "$FERRIC_PRUNE_SWEEP" = 0`. Check that
   `[prune] incremental_delete = false` in the active ferric configuration.
   Keep both settings in place for this step.
 - **Rollback.** Stop fleetd and its agents. Restore the matching previous
-  Fleet binaries and daemon configuration. The previous daemon rejects the
-  `ferric_home` key. Restore the previous session environment, including
+  Fleet binaries and daemon configuration. Older daemons reject keys they
+  predate (`prune_sweep`, `ferric_home`). Restore the session environment, including
   `PATH`, before starting fleetd and reopening agents. Check that a new
   session uses the previous build guard.
 
@@ -12979,10 +12983,15 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
-In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
-explicitly before the last deadline or stop check, and no later
-`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
-again.
+In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
+normalization attempt and each path open checks the deadline and stop flag
+before running, path opens pass validated verbatim (`\\?\`) paths, and
+canonicalization opens first request zero desired access and retry with
+`SYNCHRONIZE` when access is denied. Each probe lane caps
+concurrency at eight workers and prunes expired queued jobs; a synchronous
+Win32 call already in flight holds its worker, handles, and lane slot until
+Windows returns (if all eight slots stay occupied until the caller's deadline,
+the lane returns `TimedOut`).
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns

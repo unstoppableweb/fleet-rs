@@ -287,7 +287,6 @@ async fn start_daemon(home: &Path, ferric_home: Option<&str>) -> (super::Daemon,
         .env("FERRIC_HOME", home.join("must-not-use"))
         .env("FERRIC_REAL_CARGO", REAL_CARGO_SAMPLE)
         .env("FERRIC_KACHE", KACHE_SAMPLE)
-        .env("FERRIC_PRUNE_SWEEP", "0")
         .env("LC_CTYPE", "C")
         .env("LC_FLEET_FIXTURE", "sample")
         .env("UNRELATED_TEST_KEY", "sample")
@@ -312,6 +311,27 @@ async fn start_daemon(home: &Path, ferric_home: Option<&str>) -> (super::Daemon,
 }
 
 #[tokio::test]
+async fn prune_sweep_false() {
+    check_sweep("prune_sweep = false", "0").await;
+}
+
+#[tokio::test]
+async fn prune_sweep_true() {
+    check_sweep("prune_sweep = true", "1").await;
+}
+
+async fn check_sweep(build: &str, expected: &str) {
+    let mut rig = Rig::start(build, |_, _| {}).await;
+    rig.open().await.unwrap();
+    rig.stop().await;
+    let root = rig.dir.path();
+    let observed = fs::read_to_string(root.join("observed")).unwrap();
+    assert_eq!(observed.lines().nth(7), Some(expected));
+    let script = fs::read_to_string(root.join("claude-env.sh")).unwrap();
+    assert!(script.contains(&format!("export FERRIC_PRUNE_SWEEP='{expected}'")));
+}
+
+#[tokio::test]
 async fn ferric_exports_are_applied_and_old_config_keys_only_warn() {
     let mut rig = Rig::start_with_acp("jobs = 15\nslots = 2", |_, _| {}, true).await;
     let opened = rig.open().await;
@@ -331,7 +351,10 @@ async fn ferric_exports_are_applied_and_old_config_keys_only_warn() {
     );
     assert_eq!(lines[1], root.join("ferric's home").to_str().unwrap());
     assert_eq!(lines[2..4], ["6", "0"]);
-    assert_eq!(lines[5..], [REAL_CARGO_SAMPLE, "owner", "0", KACHE_SAMPLE]);
+    assert_eq!(
+        lines[5..],
+        [REAL_CARGO_SAMPLE, "owner", "owner", KACHE_SAMPLE]
+    );
     let file = Path::new(lines[4]);
     assert_eq!(
         fs::metadata(file).unwrap().permissions().mode() & 0o777,
@@ -745,7 +768,7 @@ async fn codex_thread_start_uses_the_guarded_process_environment() {
         root.join("ferric's home/bin").display()
     );
     assert_eq!(lines.next(), Some(path.as_str()));
-    assert_eq!(lines.next(), Some("0"));
+    assert_eq!(lines.next(), Some("owner"));
     assert!(lines.eq(std::iter::repeat_n("unset", STALE_VARIABLES.len() + 1)));
 }
 

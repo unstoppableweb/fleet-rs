@@ -78,7 +78,7 @@ fn refuse_dirty(row: &Worktree, st: &fleet_core::model::WorktreeStatus) -> Servi
     }
     Err(ServiceError::conflict(format!(
         "worktree {} has uncommitted changes ({} staged, {} unstaged, {} untracked, \
-         {} conflicted); use force to remove it anyway",
+         {} conflicted); use --force to remove it anyway",
         row.slug, st.staged, st.unstaged, st.untracked, st.conflicted
     )))
 }
@@ -516,7 +516,7 @@ impl Inner {
         {
             return ServiceError::conflict(format!(
                 "retained failed worktree {}/{} reserves this slug; retry with another slug \
-                 or remove it with `fleet wt rm {}`",
+                 or run `fleet wt rm {}`, with --force if files are left at the path",
                 project.slug, row.slug, row.id
             ));
         }
@@ -859,10 +859,15 @@ impl Inner {
             }
             Err(e) => format!("could not check its directory: {e}"),
             Ok(true) => {
-                match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
+                match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
                     Ok(st) => {
                         refuse_dirty(row, &st)?;
-                        if self.is_own_checkout(project, row).await {
+                        if let Some(admin) = self.owned_admin(project, row).await {
+                            if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
+                                .await
+                            {
+                                return Err(refuse("it has or may have local submodule data"));
+                            }
                             return Ok(Teardown::Checkout);
                         }
                         return Err(refuse(
@@ -919,6 +924,7 @@ impl Inner {
         match trashed {
             Ok(Some(entry)) => {
                 self.reaper.enqueue(entry).await;
+                self.pruner.request(project.id, project.mirror_path.clone());
             }
             Ok(None) => {}
             Err(GitError::InvalidInput(_)) if teardown == Teardown::Force => {
@@ -929,6 +935,7 @@ impl Inner {
                 match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
                     Ok(Some(entry)) => {
                         self.reaper.enqueue(entry).await;
+                        self.pruner.request(project.id, project.mirror_path.clone());
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -942,7 +949,6 @@ impl Inner {
                 return Err(map_git(e));
             }
         }
-        self.pruner.request(project.id, project.mirror_path.clone());
         let order = self.order_lock(row.project_id).await;
         let current = self
             .state
