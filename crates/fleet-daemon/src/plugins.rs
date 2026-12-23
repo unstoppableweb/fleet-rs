@@ -797,13 +797,17 @@ impl PluginService {
                     .base()
                     .join("tmp")
                     .join(format!("clone-{}", uuid::Uuid::now_v7()));
+                let git_url = fleet_git::git_clone_source_arg(url.as_str())
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
+                let git_clone = fleet_git::git_path_arg(&clone)
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 let mut call = GitCall::new(["clone", "--quiet", "--depth=1"])
                     .priority(Priority::Interactive)
                     .timeout(CLONE_TIMEOUT);
                 if let Some(rev) = rev {
                     call = call.arg("--branch").arg(rev.as_str());
                 }
-                let call = call.arg("--").arg(url.as_str()).arg(&clone);
+                let call = call.arg("--").arg(&git_url).arg(&git_clone);
                 if let Err(e) = self.git.run(call).await {
                     discard_dir(clone).await;
                     tracing::debug!(error = %e, "plugin clone failed");
