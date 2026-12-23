@@ -337,12 +337,16 @@ impl Inner {
             if retry.is_closed() || self.closing() {
                 return Err(stale());
             }
-            let current = match self
-                .deps
-                .store
-                .read(move |conn| owner_snapshot(conn, session))
-                .await
-            {
+            #[cfg(test)]
+            self.gates.wake_probing.pause(session).await;
+            #[cfg(test)]
+            self.gates.wake_reading.signal(session);
+            let snapshot = tokio::select! {
+                biased;
+                () = self.deps.shutdown.cancelled() => return Err(stale()),
+                result = self.deps.store.read(move |conn| owner_snapshot(conn, session)) => result,
+            };
+            let current = match snapshot {
                 Ok(Some(current)) => current,
                 Ok(None) => return Err(stale()),
                 Err(error) => {
@@ -383,6 +387,8 @@ impl Inner {
                             | "reopen_in_progress"
                             | "reopen_revision_changed"
                             | "turn_owner_mismatch" => {
+                                let error = StoreError::Refused(reason);
+                                warn_wake_retry(session, &mut failures, &error);
                                 self.retry_wake(&mut delay, blocked.take()).await?;
                                 continue 'probe;
                             }
@@ -402,9 +408,9 @@ impl Inner {
             #[cfg(all(test, feature = "test-support"))]
             self.gates.wake_blocked.pause_bounded(session).await;
             let notice = retry.recv();
-            #[cfg(all(test, feature = "test-support"))]
+            #[cfg(test)]
             let mut pending = std::pin::pin!(notice);
-            #[cfg(all(test, feature = "test-support"))]
+            #[cfg(test)]
             let notice = std::future::poll_fn(|cx| {
                 let result = pending.as_mut().poll(cx);
                 self.gates.wake_waiting.signal(session);

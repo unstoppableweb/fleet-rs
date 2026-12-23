@@ -3760,6 +3760,7 @@ struct ControlledFake {
     next_pid: Mutex<Option<u32>>,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
+    opening: crate::test_gate::Gate,
     fail_open: Mutex<Option<SessionId>>,
     open_floor_change: Mutex<Option<(Arc<crate::credentials::Credentials>, bool)>>,
     refuse_open_launch: Mutex<Option<SessionId>>,
@@ -3811,6 +3812,7 @@ impl HarnessDriver for ControlledFake {
             credentials.floor_lowered();
             check()?;
         }
+        self.opening.pause(spec.session).await;
         if self
             .fail_open
             .lock()
@@ -10836,6 +10838,142 @@ async fn delivery_input_count(inner: &Inner, receiver: SessionId) -> u32 {
 }
 
 #[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_open_failure() {
+    cold_person_open_error(false, false).await;
+}
+
+#[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_open_timeout() {
+    cold_person_open_error(true, false).await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_attachment_rollback_error() {
+    cold_person_open_error(false, true).await;
+}
+
+async fn cold_person_open_error(timeout: bool, rollback: bool) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let receiver = rig.idle_waiting_delegate(root).await;
+    rig.kernel.sessions.park(receiver).await.unwrap();
+    let inner = rig.inner();
+    let before = retry_owner(&rig, receiver).await;
+    let (opening, proceed) = rig.probe.opening.arm(receiver);
+    let mut input = TurnInput::text("after parking");
+    let staged = if rollback {
+        let store = rig.kernel.sessions.attachment_store();
+        let file = store
+            .stage(receiver, "note.txt".into(), vec![1])
+            .await
+            .unwrap();
+        input
+            .attachments
+            .push(fleet_core::attachment::AttachmentRequest::new(&file.path));
+        Some(file.path)
+    } else {
+        None
+    };
+    let send = retry_person_turn(&rig, receiver, input);
+    tokio::time::timeout(WAIT, opening).await.unwrap().unwrap();
+    if let Some(path) = staged {
+        std::fs::File::create_new(path).unwrap();
+        *rig.probe.refuse_open_launch.lock() = Some(receiver);
+    } else if !timeout {
+        *rig.probe.fail_open.lock() = Some(receiver);
+    }
+    if timeout {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+    } else {
+        proceed.send(()).unwrap();
+    }
+    let error = tokio::time::timeout(WAIT, send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(!error.not_sent, "{error:?}");
+    if timeout {
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+    } else if rollback {
+        assert!(error.message.contains("attachment rollback"), "{error:?}");
+    } else {
+        assert!(error.message.contains("open failed in test"));
+    }
+    wait_for_wake_restore(inner, receiver).await;
+    let restored = retry_owner(&rig, receiver).await;
+    assert_eq!(restored.turn, before.turn);
+    assert_eq!(restored.wait, before.wait);
+    assert_eq!(restored.key.reservation, before.key.reservation);
+    assert!(!restored.slot_held);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_cold_person_send_keeps_slot_after_lost_dispatch_reply() {
+    lost_dispatch_reply(false).await;
+}
+
+#[tokio::test]
+async fn cutover_stop_during_lost_dispatch_reply_undo() {
+    lost_dispatch_reply(true).await;
+}
+
+async fn lost_dispatch_reply(stop_during_undo: bool) {
+    use fleet_store::broker_delivery::OwnerPhase;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig
+            .delegate(root, "fake:chunks=1,steer=1,dispatch_gate=1", "!wait")
+            .await;
+        rig.long_delegate(receiver).await;
+        rig.end_person_send_wait(receiver).await;
+        rig.kernel.sessions.park(receiver).await.unwrap();
+        let inner = rig.inner();
+        let inputs = delivery_input_count(inner, receiver).await;
+        let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let (probing, proceed) = inner.gates.wake_probing.arm(receiver);
+        let send = retry_person_send_input(&rig, receiver, "first input after parking");
+        let attempt = attempts.recv().await.unwrap();
+        let accepted = retry_owner(&rig, receiver).await;
+        assert_eq!(accepted.phase, OwnerPhase::Submitting);
+        assert_eq!(accepted.turn.unwrap().turn, attempt.turn);
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs + 1);
+        drop(attempt.reply);
+        let error = send.await.unwrap().unwrap_err();
+        assert!(!error.not_sent, "{error:?}");
+        assert_eq!(error.message, "session closed");
+        probing.await.unwrap();
+        let mut proceed = Some(proceed);
+        if !stop_during_undo {
+            proceed.take().unwrap().send(()).unwrap();
+            wait_for_undo_exit(inner, receiver).await;
+        }
+        let current = retry_owner(&rig, receiver).await;
+        assert_eq!(current.phase, OwnerPhase::Unresolved);
+        assert_eq!(current.turn, accepted.turn);
+        assert_eq!(current.key, accepted.key);
+        assert!(current.slot_held);
+        assert!(inner.state.lock().runs[&receiver].matches_owner(current.key));
+        rig.kernel.sessions.stop(receiver).await.unwrap();
+        wait_for_retry_settlement(&rig, root, receiver).await;
+        drop(proceed);
+        assert!(!retry_owner(&rig, receiver).await.slot_held);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_cold_person_send_restores_wait_on_owner_read_error() {
     use fleet_core::Change::{Keep, Set};
     use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
@@ -11617,7 +11755,22 @@ async fn cutover_person_restore_outlives_the_caller() {
             ) => panic!("send returned before restore"),
             reached = undoing => reached.unwrap(),
         }
+        let native = native_start(&rig, receiver).await;
+        let (waiting, _) = inner.gates.wake_waiting.arm(receiver);
+        let output = rig.home.join("wake-retry");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&output).unwrap())
+            .with_ansi(false)
+            .finish();
+        let capture = tracing::subscriber::set_default(subscriber);
         proceed.send(()).unwrap();
+        waiting.await.unwrap();
+        drop(capture);
+        let warnings = std::fs::read_to_string(output).unwrap();
+        assert!(warnings.lines().any(|line| line.contains("receiver_busy")
+            && line.contains("failures=1")
+            && line.contains(&receiver.to_string())));
+        native_end(&rig, receiver, native).await;
         wait_for("the reservation is released", || async {
             inner.state.lock().runs[&receiver]
                 .reservation
@@ -11638,15 +11791,28 @@ async fn cutover_person_restore_outlives_the_caller() {
 
 #[tokio::test]
 async fn cutover_ordinary_wait_restores_person_wake_after_native_end() {
-    person_wake_after_native_end(false).await;
+    person_wake_after_native_end(false, false).await;
 }
 
 #[tokio::test]
 async fn cutover_refused_close_restores_person_wake_after_native_end() {
-    person_wake_after_native_end(true).await;
+    person_wake_after_native_end(true, false).await;
 }
 
-async fn person_wake_after_native_end(refuse_close: bool) {
+#[tokio::test]
+async fn cutover_shutdown_drops_queued_wake_probe() {
+    person_wake_after_native_end(false, true).await;
+}
+
+async fn wait_for_undo_exit(inner: &Inner, receiver: SessionId) {
+    wait_for("wake undo unregistered", || async {
+        let state = inner.state.lock();
+        state.runs[&receiver].wake_undo.is_none().then_some(())
+    })
+    .await;
+}
+
+async fn person_wake_after_native_end(refuse_close: bool, shutdown: bool) {
     use fleet_protocol::request::{SendOptions, SendTurnIfBusy, SessionStateKind};
 
     Box::pin(tokio::time::timeout(WAIT, async {
@@ -11659,6 +11825,7 @@ async fn person_wake_after_native_end(refuse_close: bool) {
         let before = retry_owner(&rig, receiver).await;
         assert!(inner.state.lock().runs[&receiver].background_wait.is_none());
         let (claimed, proceed) = inner.gates.person_wake_claimed.arm(receiver);
+        let (waiting, _) = inner.gates.wake_waiting.arm(receiver);
         let ctx = RequestCtx::internal();
         let send = rig.kernel.handle(
             &ctx,
@@ -11682,9 +11849,48 @@ async fn person_wake_after_native_end(refuse_close: bool) {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::StateMismatch);
         assert!(error.not_sent);
+        waiting.await.unwrap();
         let reserved = retry_owner(&rig, receiver).await;
         assert!(reserved.slot_held);
         assert_eq!(reserved.provider_fence, Some(native.as_uuid()));
+        if shutdown {
+            use tokio::sync::oneshot;
+
+            let (probing, proceed) = inner.gates.wake_probing.arm(receiver);
+            let mut readers = Vec::new();
+            for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+                let (leased, ready) = oneshot::channel();
+                let (release, hold) = oneshot::channel::<()>();
+                let store = inner.deps.store.clone();
+                let reader = tokio::spawn(async move {
+                    store
+                        .read(move |_| {
+                            let _ = leased.send(());
+                            let _ = hold.blocking_recv();
+                            Ok(())
+                        })
+                        .await
+                });
+                readers.push((release, reader));
+                ready.await.unwrap();
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tokio::time::resume();
+            probing.await.unwrap();
+            let (reading, _) = inner.gates.wake_reading.arm(receiver);
+            proceed.send(()).unwrap();
+            reading.await.unwrap();
+            inner.deps.shutdown.cancel();
+            wait_for_undo_exit(inner, receiver).await;
+            for (release, reader) in readers {
+                release.send(()).unwrap();
+                reader.await.unwrap().unwrap();
+            }
+            assert!(retry_owner(&rig, receiver).await.slot_held);
+            rig.kernel.shutdown().await;
+            return;
+        }
         if refuse_close {
             let (closing, refuse) = rig.probe.close_without_exit.arm(receiver);
             *refusal.lock() = Some(receiver);
@@ -18789,10 +18995,17 @@ fn retry_person_send_input(
     child: SessionId,
     text: &str,
 ) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
+    retry_person_turn(rig, child, TurnInput::text(text))
+}
+
+fn retry_person_turn(
+    rig: &Rig,
+    child: SessionId,
+    input: TurnInput,
+) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
     use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
 
     let kernel = Arc::clone(&rig.kernel);
-    let input = TurnInput::text(text);
     tokio::spawn(async move {
         kernel
             .handle(
