@@ -67,9 +67,31 @@ impl EnvPolicy {
     }
 
     pub(crate) fn stderr_values(self) -> Vec<(String, String)> {
+        const READABLE: &[&str] = &[
+            "FLEET_HOME",
+            "FLEET_SESSION_HOME",
+            "FLEET_SESSION_ID",
+            "PATH",
+            "HOME",
+            "PWD",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "WINDIR",
+            "FERRIC_HOME",
+            "FERRIC_PRUNE_SWEEP",
+            "CARGO_BUILD_JOBS",
+            "CARGO_INCREMENTAL",
+            "CLAUDE_ENV_FILE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+            "MODEL_PROVIDER",
+        ];
         let mut values = Vec::new();
         let mut add = |name: OsString, value: OsString, inherited: bool| {
             let name = name.to_string_lossy();
+            if READABLE.contains(&name.as_ref()) {
+                return;
+            }
             if inherited {
                 let lower = name.to_ascii_lowercase();
                 if !["key", "token", "secret", "password", "credential"]

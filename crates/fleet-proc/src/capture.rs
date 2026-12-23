@@ -29,21 +29,21 @@ impl Values {
         let mut output = String::new();
         let mut through = 0;
         for (start, _) in text[..end].char_indices() {
-            for (name, value) in &self.0 {
+            let matches = self.0.iter().filter_map(|(name, value)| {
                 let len = if text[start..].starts_with(value) {
                     value.len()
                 } else if cut && start == 0 {
-                    let Some(suffix) = value
+                    value
                         .char_indices()
                         .map(|(offset, _)| &value[offset..])
-                        .find(|suffix| text.starts_with(suffix) && suffix.chars().nth(7).is_some())
-                    else {
-                        continue;
-                    };
-                    suffix.len()
+                        .find(|suffix| text.starts_with(suffix) && suffix.chars().nth(7).is_some())?
+                        .len()
                 } else {
-                    continue;
+                    return None;
                 };
+                Some((name, len))
+            });
+            if let Some((name, len)) = matches.max_by_key(|&(_, len)| len) {
                 if start >= through {
                     output.push_str(&text[through..start]);
                     output.push_str("[value of ");

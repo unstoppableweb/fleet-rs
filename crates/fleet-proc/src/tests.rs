@@ -378,6 +378,27 @@ async fn stderr_ring_is_bounded_and_child_never_blocks() {
 }
 
 #[tokio::test]
+async fn stderr_keeps_fleet_paths_and_short_values() {
+    let spec = sh(r#"echo "$FLEET_HOME/run/x.sock" true 11 >&2"#)
+        .set_env("FLEET_HOME", "/fixture/fleet")
+        .set_env("FLAG", "true")
+        .set_env("COUNT", "1");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "/fixture/fleet/run/x.sock true 11\n");
+}
+
+#[tokio::test]
+async fn stderr_names_the_longest_match() {
+    let spec = sh("echo $DYE $CARGO_NEW >&2")
+        .set_env("DYE", "fake-blue")
+        .set_env("CARGO_NEW", "fake-blue-violet");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of DYE] [value of CARGO_NEW]\n");
+}
+
+#[tokio::test]
 async fn stderr_masks_cut_values_but_keeps_short_ones() {
     let child = Supervisor::new()
         .spawn(
