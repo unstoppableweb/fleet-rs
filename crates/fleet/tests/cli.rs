@@ -56,12 +56,20 @@ fn run_gh_pr_view_usage_and_offline() {
     let args = ["run", "gh", "pr", "view", "42", "-R", "acme/widgets"];
     let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
     let help = invoke(&["--help"]);
-    let help = String::from_utf8_lossy(&help.stdout);
+    let help = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains(
+        "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
+    ));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
-    let offline = invoke(&["--json", "title"]);
-    assert_eq!(offline.status.code(), Some(70));
-    assert_eq!(offline.stdout, b"");
+    for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
+        let offline = invoke(extra);
+        assert_eq!(offline.status.code(), Some(70));
+        assert_eq!(offline.stdout, b"");
+    }
     assert!(fleet.daemon_pid().is_none());
     let unknown = invoke(&["--json", "title,body"]);
     assert_eq!(unknown.status.code(), Some(2));
@@ -146,7 +154,11 @@ async fn run_gh_pr_view_output() {
         } else {
             assert_eq!(output.stdout, b"");
             assert_ne!(output.stderr, b"");
-            if code == 75 {
+            if code == 70 {
+                assert!(String::from_utf8_lossy(&output.stderr).contains(
+                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
+                ));
+            } else if code == 75 {
                 assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
             }
         }

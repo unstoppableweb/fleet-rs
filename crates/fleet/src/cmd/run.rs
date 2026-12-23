@@ -168,7 +168,7 @@ async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
     let result = tokio::time::timeout(std::time::Duration::from_secs(65), request).await;
     let Ok(Some(Ok(ResponseBody::GithubRead(read)))) = result else {
         out::note(
-            "Cannot read the pull request. Check the running daemon, local access and GitHub account.",
+            "Cannot read the pull request. Check the running daemon, local access and GitHub account.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
         );
         return ExitCode::from(70);
     };

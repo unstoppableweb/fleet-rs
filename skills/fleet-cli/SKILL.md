@@ -263,6 +263,7 @@ Use `fleet run gh pr view <number> -R OWNER/REPO --json <fields>` with a running
 For example, `fleet run gh pr view 42 --repo acme/widgets --json state,mergeCommit,statusCheckRollup`.
 You can read any repository the daemon GitHub account can read. The CLI prints the account login on stderr on success.
 Only a local person or a verified local session with full access can use this command.
+For session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.
 The session needs a matching credential and process tree. It still needs full access when the answer starts.
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
@@ -373,6 +374,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   With `--json`, stderr carries one object with `code: "daemon_not_running"` and
   `message`. Connection failures while fleetd is starting, shutting down, or
   unresponsive keep the ordinary failure exit code 1.
+  `fleet run gh` never starts fleetd. If fleetd is down, it exits 70 even with `--no-start`.
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.
   The option refuses foreground startup, restart, and benchmarks that require a private daemon.

@@ -78,8 +78,9 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
 - **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
-  uses the existing connection attempt and skips launch admission. A missing
-  daemon returns exit `3` with `daemon_not_running` on stderr in JSON mode.
+  uses the existing connection attempt and skips launch admission. If the daemon
+  is down, commands that would start it return exit `3` with `daemon_not_running`
+  on stderr in JSON mode. `fleet run gh` never starts the daemon and returns `70` instead.
   A held instance lock without a serving socket is a connection failure.
   A CLI MCP server applies the same policy on tool calls and reconnects.
   Pass the flag for fail-closed behavior with older clients, which ignore the variable.
@@ -5588,11 +5589,11 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   The CLI prints the GitHub login from `viewer.login` on stderr on success.
   Standard output contains only the requested JSON fields and `headRefOid`.
 
-  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
+  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. This works only in Claude sessions now. Support for Codex and ACP sessions comes later. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
   2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
   3. One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
   4. Windows sessions are refused. The local person keeps the path of today.
-  5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off. Also as a check in code if it costs less than 15 lines: a session that was started by a Slack turn is refused (tell me if main has no way to know that).
+  5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off.
 
   Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
   This includes every delegate in that tree. An independent session has a new
