@@ -126,7 +126,19 @@ fn token_user_sid_checked(proc_h: Raw, step: Step<'_>) -> io::Result<(Box<[usize
     ok.then_some((buf, sid))
         .ok_or_else(|| io::Error::other("bad TOKEN_USER"))
 }
+#[cfg(test)]
+thread_local! {
+    static TEST_USER_SID_OVERRIDE: std::cell::Cell<Raw> =
+        const { std::cell::Cell::new(ptr::null_mut()) };
+}
 fn current_user_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
+    #[cfg(test)]
+    {
+        let ov = TEST_USER_SID_OVERRIDE.with(std::cell::Cell::get);
+        if !ov.is_null() {
+            return Ok((Box::new([0usize; 32]), ov));
+        }
+    }
     current_user_sid_checked(&|| Ok(()))
 }
 fn current_user_sid_checked(step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw)> {
@@ -3281,6 +3293,24 @@ mod tests {
         let (_ab, admin_sid) = sid_from_str("S-1-5-32-544");
         let (_sb, system_sid) = sid_from_str("S-1-5-18");
         let (_ob2, other_user_sid) = sid_from_str("S-1-5-21-1-2-3-1001");
+
+        // Verify public verify_handle_owner_current_user accepts real TokenOwner when TokenUser
+        // differs (override TokenUser only; TokenOwner remains real).
+        {
+            struct UserSidGuard;
+            impl Drop for UserSidGuard {
+                fn drop(&mut self) {
+                    TEST_USER_SID_OVERRIDE.with(|c| c.set(ptr::null_mut()));
+                }
+            }
+            let _ug = UserSidGuard;
+            TEST_USER_SID_OVERRIDE.with(|c| c.set(other_user_sid));
+            verify_handle_owner_current_user(&deny_h).unwrap();
+            assert_eq!(
+                verify_handle_owner_current_user(&sys_h).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
 
         // Verify real GetSecurityInfo handle owner queries when TokenOwner differs from TokenUser
         // and is not BUILTIN\Administrators (using real kernel32.dll and user-owned handles).
