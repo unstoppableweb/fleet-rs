@@ -488,6 +488,14 @@ impl HarnessDriver for CodexDriver {
         conn.on_account_updated(Arc::new(move || catalog.invalidate()));
 
         let mut config = plan.config.clone();
+        let version = conn.server_info().and_then(|info| {
+            let mut parts = info.user_agent.split_once('/')?.1.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            Some((major, parts.next()?.parse::<u32>().ok()?))
+        });
+        if version.is_none_or(|version| version < (0, 145)) {
+            config.0.remove("agents.enabled");
+        }
         // Codex persists the provider separately from thread config. Omitting
         // it on a native resume can restore a previous Fleet proxy provider.
         let native_provider = spec.endpoint.is_none()
@@ -1099,6 +1107,7 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     if spec.native_subagents.disabled(cfg.disable_native_subagents) {
         config.set("features.multi_agent", false);
         config.set("features.multi_agent_v2", false);
+        config.set("agents.enabled", false);
     }
 
     let mut model = spec.model.as_ref().map(ToString::to_string);

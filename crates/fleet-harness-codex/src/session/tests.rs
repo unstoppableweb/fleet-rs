@@ -79,6 +79,7 @@ struct ChannelConnector {
     writer_queue: usize,
     stop_fails: Arc<AtomicBool>,
     home_reply: parking_lot::Mutex<HomeReply>,
+    user_agent: parking_lot::Mutex<&'static str>,
 }
 
 #[async_trait]
@@ -90,6 +91,7 @@ impl Connector for ChannelConnector {
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
         let mut server = Server::new(LineReader::new(sr, 1 << 20), sw);
+        server.user_agent = *self.user_agent.lock();
         server.auto_config();
         let cfg = ConnectionConfig {
             stall_timeout: Duration::from_millis(500),
@@ -164,6 +166,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         writer_queue,
         stop_fails: Arc::default(),
         home_reply: parking_lot::Mutex::new(HomeReply::default()),
+        user_agent: parking_lot::Mutex::new("fake/0.144.0"),
     });
     let driver = CodexDriver::with_connector(cfg, Arc::clone(&connector) as Arc<dyn Connector>);
     Rig {
@@ -2823,6 +2826,7 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
         extra_env: vec![("PATH".into(), None)],
         ..test_config()
     });
+    *rig.connector.user_agent.lock() = "fake/0.164.0 (test)";
     let mut server = None;
     let mut opened = Vec::new();
     let parent = SessionId::new();
@@ -2857,6 +2861,7 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
             .await;
         opened.push((open.await.unwrap().unwrap(), events));
         assert_eq!(request["params"]["config"][SHELL_KEY], expected, "{method}");
+        assert_eq!(request["params"]["config"]["agents.enabled"], false);
         for key in ["features.multi_agent", "features.multi_agent_v2"] {
             assert_eq!(request["params"]["config"][key], false, "{method}");
         }

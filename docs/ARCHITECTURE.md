@@ -5947,6 +5947,7 @@ each launch. Native forks copy the source's choice after admission. An
 explicit `true` survives every handoff, including through ACP, where it
 sets no ACP option. A handoff to a harness without native subagents clears
 an explicit `false`.
+Delegates use their own harness setting, not a parent's explicit `true`.
 Fleet applies the policy only when opening a process or thread, never to a
 running session. `false` leaves native configuration alone. `true` removes
 the native delegation path independently of whether Fleet tools are granted.
@@ -6373,6 +6374,7 @@ With `disable_native_subagents`, Fleet sets `features.multi_agent=false` and
 `features.multi_agent_v2=false` in the dotted `config` map of `thread/start`,
 `thread/resume` and `thread/fork`. Both switches are independent. They belong
 to the thread, not the shared app-server process.
+On Codex 0.145.0 and later, Fleet also sets `agents.enabled=false` to override saved agent modes.
 Thread-scoped config (`model_provider`, `model_providers.<id>.*`) for
 endpoint routing. One builder applies the daemon's app-server environment
 policy to session and model discovery profiles. After any thread waits, pool
