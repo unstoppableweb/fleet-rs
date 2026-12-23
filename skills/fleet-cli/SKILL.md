@@ -546,7 +546,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   Human tables are for humans and change freely.
 - Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
-  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`;
+  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`
+  (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
   an active turn (`details.feature` says which; see "Conditional sends and steering").

@@ -46,14 +46,22 @@ impl Ctx {
             && matches!(cli.command, crate::cli::Command::Run { .. }))
         .then(fleet_core::session_credential::session_homes_from_env)
         .and_then(|homes| homes.into_iter().next());
+        let spawn = SpawnOptions {
+            no_start: cli.no_start,
+            fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
+            ..SpawnOptions::default()
+        };
+        // Without a start there is no start to wait for.
+        #[cfg(windows)]
+        let spawn = if cli.no_start {
+            spawn.timeout(Self::RUNNING_CONNECT_BUDGET)
+        } else {
+            spawn
+        };
         Self {
             paths: Paths::resolve(home.or(session_home.as_deref())),
             json: cli.json,
-            spawn: SpawnOptions {
-                no_start: cli.no_start,
-                fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
-                ..SpawnOptions::default()
-            },
+            spawn,
         }
     }
 
