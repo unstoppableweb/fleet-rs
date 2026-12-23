@@ -293,9 +293,7 @@ impl Inner {
 
     fn visible_messaging(&self) -> RemoteMessaging {
         let mut settings = self.messaging.settings.clone();
-        if let Some(row) = settings.channels.get_mut("slack") {
-            row.permission_mode = self.slack_mode().as_str().into();
-        }
+        settings.set_slack_mode(self.slack_mode());
         settings
     }
 }

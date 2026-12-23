@@ -2378,11 +2378,15 @@ fn messaging_permission_defaults_to_ask_and_preserves_unknown_values() {
     use serde_json::json;
 
     let old: ChannelSettings = serde_json::from_value(json!({"enabled":true})).unwrap();
-    assert_eq!(json!(old)["permission_mode"], "ask", "Missing Slack mode");
+    assert_eq!(old.mode().as_str(), "ask", "Missing Slack mode");
+    assert!(
+        json!(old).get("permission_mode").is_none(),
+        "Absent channel mode"
+    );
     for mode in [json!("plan"), json!("unknown"), json!(null)] {
         let settings = json!({"permission_mode":mode});
         let row: ChannelSettings = serde_json::from_value(settings).expect("Stored channel mode");
-        assert_eq!(json!(row)["permission_mode"], mode);
+        assert_eq!(json!(row).get("permission_mode"), Some(&mode));
     }
 }
 

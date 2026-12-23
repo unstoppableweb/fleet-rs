@@ -247,6 +247,7 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
         "webhook":{"enabled":true, "worktree":WorktreeId::new(), "extra":1},
         "other":{"model":"small", "options":{"mode":"quiet"}, "permission_mode":{"custom":1}},
         "telegram":{"permission_mode":false},
+        "discord":{"permission_mode":null},
         "slack":{"tags":["team"], "permission_mode":"future"}
     }});
     kernel
@@ -285,6 +286,14 @@ async fn messaging_keeps_unknown_channels_across_store_reopen() {
         );
         assert_eq!(channels["other"].extra["options"], json!({"mode":"quiet"}));
         let visible = json!(channels);
+        assert!(
+            visible["webhook"].get("permission_mode").is_none(),
+            "Absent webhook mode"
+        );
+        assert_eq!(
+            visible["discord"].get("permission_mode"),
+            Some(&Value::Null)
+        );
         assert_eq!(visible["other"]["permission_mode"], json!({"custom":1}));
         assert_eq!(visible["telegram"]["permission_mode"], false);
         assert_eq!(visible["slack"]["permission_mode"], "ask");

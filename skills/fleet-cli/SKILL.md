@@ -2267,10 +2267,12 @@ Sign in with the same account to use the raise again. A new raise replaces it. S
 `ask` is the default. A Slack message can read files. Edits and untrusted commands need approval.
 `accept_edits` permits edits and commands in the workspace without approval.
 With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.
+Everyone who can start a turn from your Slack channel gets this level.
 Fleet checks the hosted Slack client, not the Slack author.
 Fleet refuses a send above the limit. It does not change an existing chat's mode.
 A lower limit or either switch in the off position cancels pending sends. A running turn continues.
 Each command shows the master switch and the three supported channels. Use `--json` for the full record.
+Only Slack has a permission mode. The table shows `-` for the other services.
 Only Slack delivers messages. Slack limits are 4,000 characters, 3 sessions and 1 attempt per 2 seconds.
 
 The person runs `fleet remote pair` in their own terminal.

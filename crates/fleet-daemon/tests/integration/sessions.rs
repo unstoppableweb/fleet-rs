@@ -4027,6 +4027,7 @@ struct Probe {
     cancel_response: std::sync::atomic::AtomicBool,
     response_delay: Option<Duration>,
     reject_duplicate_response: std::sync::atomic::AtomicBool,
+    interrupts: AtomicU64,
     interrupt_refused: std::sync::atomic::AtomicBool,
     interrupt_approval: std::sync::Mutex<Option<ApprovalRequest>>,
     response_recorded: tokio::sync::Notify,
@@ -4679,6 +4680,7 @@ impl HarnessSession for ProbeSession {
     }
 
     async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.probe.interrupts.fetch_add(1, Ordering::Relaxed);
         if self.probe.interrupt_refused.load(Ordering::Relaxed) {
             return Err(HarnessError::Busy);
         }
@@ -14949,8 +14951,10 @@ mod leases {
         let (rig, provider) = slack_rig().await;
         let kernel = &rig.kernel;
         let remote = kernel.remote_control();
-        let mode =
-            || serde_json::json!(remote.get_remote_messaging().channels["slack"].permission_mode);
+        let mode = || {
+            serde_json::json!(remote.get_remote_messaging().channels["slack"])["permission_mode"]
+                .clone()
+        };
         sign_in(&kernel.deps.canopy).await;
         set_slack_mode(kernel, "full_access").await;
         assert_eq!(mode(), "full_access");
@@ -15039,8 +15043,14 @@ mod leases {
             (kernel.sessions.get(id).await.unwrap().state == running).then_some(())
         })
         .await;
+        let interrupts = || probe.interrupts.load(Ordering::Relaxed);
+        let before = interrupts();
         set_slack_mode(kernel, "ask").await;
-        slack_settings(kernel, rig.worktree, false, false).await;
+        assert_eq!(interrupts(), before, "Mode interrupt");
+        for (channel, master) in [(false, true), (true, true), (true, false)] {
+            slack_settings(kernel, rig.worktree, channel, master).await;
+            assert_eq!(interrupts(), before, "channel={channel} master={master}");
+        }
         let row = kernel.sessions.get(id).await.unwrap();
         assert_eq!(row.permission_mode, PermissionMode::FullAccess);
         assert_eq!(row.state, running);

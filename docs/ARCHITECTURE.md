@@ -12444,6 +12444,7 @@ controller code over the stub relay.
   `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
   `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access` changes only the Slack mode.
   With `full_access`, a Slack message that reaches this computer can run any command with the user's account without approval.
+  Everyone who can start a turn from your Slack channel gets this level.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.

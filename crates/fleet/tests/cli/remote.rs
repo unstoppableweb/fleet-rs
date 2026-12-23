@@ -71,6 +71,13 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
         line.split_whitespace()
             .eq(["slack", "on", &tree, "chat?model", "accept_edits"])
     }));
+    for service in ["telegram", "discord"] {
+        let row = text.lines().find(|line| line.starts_with(service)).unwrap();
+        assert!(
+            row.split_whitespace().eq([service, "off", "-", "-", "-"]),
+            "Non-Slack mode"
+        );
+    }
     assert_eq!(
         fleet.json(&["remote", "messaging", "master", "on"]),
         updated
@@ -86,6 +93,18 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
         json!({"enabled": true, "worktree": null, "model": null, "permission_mode":"accept_edits"})
     );
     assert_eq!(fleet.json(&["remote", "messaging", "show"]), no_tree);
+}
+
+#[test]
+fn messaging_raise_names_who_gets_the_level() {
+    let (fleet, _stub) = signed_in_person();
+    let slack = ["remote", "messaging", "channel", "slack"];
+    let warning = "Everyone who can start a turn from your Slack channel gets this level.";
+    let output = fleet.ok(&[&slack[..], &["--permission-mode", "full_access"]].concat());
+    assert!(output.contains(warning), "Slack raise warning");
+    let help = fleet.ok(&[&slack[..], &["--help"]].concat());
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(words.matches(warning).count(), 2);
 }
 
 #[test]
