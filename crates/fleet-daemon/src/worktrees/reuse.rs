@@ -320,7 +320,7 @@ impl Inner {
         else {
             return Ok(None);
         };
-        self.settle_interrupted(id).await;
+        self.settle_recorded(id, &op).await?;
         if let Some(entry) = self.ready_entry(id) {
             return Ok(Some(entry));
         }

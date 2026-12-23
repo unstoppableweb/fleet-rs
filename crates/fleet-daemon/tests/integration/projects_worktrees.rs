@@ -2611,6 +2611,77 @@ async fn rewind_create(kernel: &Kernel, key: &str, wt: &fleet_core::model::Workt
 }
 
 #[tokio::test]
+async fn retried_create_after_git_failure_keeps_the_failed_row() -> TestResult {
+    let shim = tempfile::tempdir_in("/tmp")?;
+    let git_bin = super::worktree_groups::install_failing_git(&shim.path().canonicalize()?)?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(git_bin),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("retry-failed-add"));
+    let svc = &env.kernel.worktrees;
+    let error = svc
+        .create(&ctx, project.id, None, None, None)
+        .await
+        .expect_err("git worktree add must fail");
+    assert!(error.message.contains("intentional worktree add failure"));
+    let mut rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let failed = rows.items.pop().expect("failed reservation").worktree;
+    assert!(matches!(failed.state, WorktreeState::Failed { .. }));
+    assert!(!failed.path.try_exists()?);
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let svc = &kernel.worktrees;
+    let retry = svc.create(&ctx, project.id, None, None, None).await?;
+    assert_ne!(retry.worktree.id, failed.id);
+    assert_eq!(retry.worktree.state, WorktreeState::Ready);
+    assert!(retry.worktree.path.join("README").is_file());
+    assert_eq!(svc.get(failed.id).await?.state, failed.state);
+    assert_eq!(svc.count(), 2);
+    let dirs = std::fs::read_dir(failed.path.parent().expect("parent"))?.count();
+    assert_eq!(dirs, 1, "one checkout on disk");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retried_create_after_refused_rollback_leaves_the_path_alone() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let svc = &env.kernel.worktrees;
+    let ctx = Env::ctx(Some("refused-rollback"));
+    let add = || svc.create(&ctx, project.id, Slug::parse("reserved"), None, None);
+    let db = rusqlite::Connection::open(&env.paths.db)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+         BEGIN SELECT RAISE(ABORT, 'test refused rollback'); END;",
+    )?;
+    let lock = env.kernel.deps.git.lock_repo(&project.mirror_path).await;
+    let parent = env.paths.worktrees.join(project.slug.as_str());
+    let path = parent.join("reserved");
+    let marker = path.join("personal.txt");
+    let occupy = async {
+        eventually("reserved", || async { svc.count() == 1 }).await?;
+        std::fs::create_dir(&path)?;
+        std::fs::write(&marker, "mine")?;
+        drop(lock);
+        TestResult::Ok(())
+    };
+    let (first, occupied) = tokio::join!(add(), occupy);
+    occupied?;
+    let error = first.expect_err("occupied path");
+    assert!(error.message.contains("path already exists"), "{error:?}");
+    assert_eq!(svc.count(), 1);
+    db.execute_batch("DROP TRIGGER refuse_delete")?;
+    let retry = add().await;
+    assert_eq!(std::fs::read_to_string(marker)?, "mine");
+    assert_eq!(retry.expect_err("original refusal"), error);
+    assert_eq!(svc.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
