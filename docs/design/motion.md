@@ -92,7 +92,7 @@ How it is kept:
   `DaemonReadout`, which compares equal from poll to poll while the daemon
   idles: memory follows the daemon's RSS only once it moved by 5 % (shown
   without decimals from 10 MB up), "events/s" is said only while there are
-  some (like "background" and "awaiting"), and uptime is not in it at all.
+  some (like "background" and "needs you"), and uptime is not in it at all.
 - **Clock text asks for one wake.** Text that reads the time ("Last active
   3m ago"; the background drawer's elapsed times; the Daemon settings'
   uptime, minutes at most) is read on `clock::now` and
