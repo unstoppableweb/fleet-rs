@@ -202,28 +202,30 @@ async fn sweep_yields_to_live_late_and_promoted_keys() -> Result<()> {
         let next = tokio::time::timeout(SIGNAL_WAIT, starts.recv()).await?;
         assert_eq!(next, Some(expected));
     }
-    for (key, priority) in [(13, Priority::Background), (12, Priority::Visible)] {
-        sched.mark_dirty(key, path.clone(), priority);
+    sched.mark_dirty(13, path.clone(), Priority::Background);
+    sched.mark_dirty(12, path.clone(), Priority::Visible);
+    for key in [12, 13] {
         let next = tokio::time::timeout(SIGNAL_WAIT, starts.recv()).await?;
         assert_eq!(next, Some(key));
     }
+    sched.mark_sweep(0, path.clone());
+    sched.mark_sweep(0, path.clone());
     sched.mark_sweep(1, path.clone());
     sched.mark_dirty(1, path, Priority::Background);
     drop(gate);
-    let mut keys: Vec<_> = collect(&mut updates, 15)
+    let mut keys: Vec<_> = collect(&mut updates, 16)
         .await
         .into_iter()
         .map(|update| update.key)
         .collect();
     tokio::time::timeout(SIGNAL_WAIT, sched.wait_idle()).await?;
     keys.sort_unstable();
-    assert_eq!(keys, [0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(keys, [0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     assert!(updates.try_recv().is_err());
-    sched.mark_sweep(14, rig.dir("checkout")?);
-    assert!(sched.stats().sweep_active);
-    sched.mark_dirty(14, rig.dir("checkout")?, Priority::Visible);
-    assert!(!sched.stats().sweep_active);
-    tokio::time::timeout(SIGNAL_WAIT, sched.wait_idle()).await?;
+    let sweeps: Vec<_> = std::iter::from_fn(|| starts.try_recv().ok())
+        .filter(|&key| key != 1)
+        .collect();
+    assert_eq!(sweeps, [3, 4, 5, 6, 7, 8, 9, 10, 11, 0]);
     Ok(())
 }
 

@@ -5475,6 +5475,8 @@ updates instead:
   and the initial boot batch, leased rows keep Background priority. Other rows
   use the lowest status queue. At most two sweep scans run at once so a batch
   cannot fill a large Git budget. A normal mark promotes a queued sweep key.
+  After lost file events, the status of an idle worktree can be old until its
+  page is opened or gets the focus.
   The resolved base is kept per repository, so a worktree created into a
   repository that already has one copies it with no ref walk (only the first
   worktree of a repository pays a tracking pass), and creates do that work

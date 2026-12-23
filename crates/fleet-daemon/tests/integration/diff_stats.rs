@@ -2045,7 +2045,6 @@ async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResul
         waves.contains("cause=\"overflow\" background=1 sweep=4"),
         "{waves}"
     );
-    assert!(waves.contains("sweep_runs=4"), "{waves}");
     drop(lease);
     env.kernel.shutdown().await;
     Ok(())

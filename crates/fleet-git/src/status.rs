@@ -8,7 +8,6 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use compact_str::CompactString;
 use fleet_core::Timestamp;
@@ -539,8 +538,6 @@ pub struct StatusUpdate<K> {
 /// Scheduler counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchedulerStats {
-    /// Whether a low-priority sweep is still open.
-    pub sweep_active: bool,
     /// Worktrees waiting for a worker.
     pub pending: usize,
     /// Refreshes executing now.
@@ -572,7 +569,6 @@ struct State<K> {
     /// when popped. At most one live slot per pending key.
     queues: [VecDeque<(K, u64)>; SWEEP + 1],
     sweeping: usize,
-    sweep: Option<(Instant, u64)>,
     /// Running keys; `Some` means marked dirty again while running.
     running: HashMap<K, Option<Entry>>,
     workers: usize,
@@ -589,9 +585,6 @@ impl<K: Eq + Hash + Clone> State<K> {
     fn enqueue(&mut self, key: K, path: PathBuf, priority: usize) {
         let ticket = self.ticket();
         self.queues[priority].push_back((key.clone(), ticket));
-        if priority == SWEEP {
-            self.sweep.get_or_insert_with(|| (Instant::now(), 0));
-        }
         self.pending.insert(
             key,
             Entry {
@@ -600,24 +593,6 @@ impl<K: Eq + Hash + Clone> State<K> {
                 ticket,
             },
         );
-    }
-
-    fn drain_sweep(st: &mut parking_lot::MutexGuard<'_, Self>) {
-        if st.sweeping != 0 {
-            return;
-        }
-        while let Some((key, ticket)) = st.queues[SWEEP].front() {
-            if st.pending.get(key).is_some_and(|job| job.ticket == *ticket) {
-                return;
-            }
-            st.queues[SWEEP].pop_front();
-        }
-        if let Some((start, sweep_runs)) = st.sweep.take() {
-            let elapsed_ms = start.elapsed().as_millis();
-            parking_lot::MutexGuard::unlocked(st, || {
-                tracing::info!(sweep_runs, elapsed_ms, "status sweep drained");
-            });
-        }
     }
 
     /// Best pending job; stale queue slots (upgraded, forgotten or taken) are
@@ -732,7 +707,6 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
                     pending: HashMap::new(),
                     queues: Default::default(),
                     sweeping: 0,
-                    sweep: None,
                     running: HashMap::new(),
                     workers: 0,
                     next_ticket: 0,
@@ -783,7 +757,6 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
                 existing.priority = priority;
                 existing.ticket = ticket;
                 queues[priority].push_back((key, ticket));
-                State::drain_sweep(&mut st);
             } else {
                 st.enqueue(key, path, priority);
             }
@@ -809,7 +782,6 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
         if let Some(rerun) = st.running.get_mut(key) {
             *rerun = None;
         }
-        State::drain_sweep(&mut st);
     }
 
     /// Completes when nothing is pending or running.
@@ -833,7 +805,6 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
     pub fn stats(&self) -> SchedulerStats {
         let st = self.inner.state.lock();
         SchedulerStats {
-            sweep_active: st.sweep.is_some(),
             pending: st.pending.len(),
             running: st.running.len(),
             refreshed_total: self.inner.refreshed.load(Ordering::Relaxed),
@@ -846,8 +817,7 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
     loop {
         let job = {
             let mut st = inner.state.lock();
-            let job = st.pop(inner.sweep_limit);
-            if let Some((key, entry)) = job {
+            if let Some((key, entry)) = st.pop(inner.sweep_limit) {
                 st.running.insert(key.clone(), None);
                 Some((key, entry))
             } else {
@@ -902,9 +872,6 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
             let mut st = inner.state.lock();
             if entry.priority == SWEEP {
                 st.sweeping -= 1;
-                if let Some((_, runs)) = &mut st.sweep {
-                    *runs += 1;
-                }
             }
             if let Some(Some(again)) = st.running.remove(&key)
                 && delivered
@@ -916,7 +883,6 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
                 st.pending.clear();
                 st.queues.iter_mut().for_each(VecDeque::clear);
             }
-            State::drain_sweep(&mut st);
             st.pending.is_empty() && st.running.is_empty()
         };
         if idle {
