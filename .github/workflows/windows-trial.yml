@@ -1,0 +1,93 @@
+name: Measure a Windows test build
+
+on:
+  push:
+    branches: [tirish/2026-12-23-windows-ci-trial]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_OPT_LEVEL: 0
+
+jobs:
+  windows-daemon-tests:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Report initial free disk
+        shell: pwsh
+        run: |
+          Write-Output "Workspace: $env:GITHUB_WORKSPACE"
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free -AutoSize
+          Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, @{N='SizeGB';E={[math]::Round($_.Size/1GB,2)}}, @{N='FreeGB';E={[math]::Round($_.SizeRemaining/1GB,2)}}, @{N='FreeMB';E={[math]::Round($_.SizeRemaining/1MB,0)}} | Format-Table -AutoSize
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - name: Build fleet-daemon test binaries
+        shell: pwsh
+        run: cargo test --locked -p fleet-daemon --lib --test drills --test memory --no-run
+      - name: Report free disk after build
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, @{N='FreeGB';E={[math]::Round($_.SizeRemaining/1GB,2)}}, @{N='FreeMB';E={[math]::Round($_.SizeRemaining/1MB,0)}} | Format-Table -AutoSize
+          if (Test-Path target) {
+            $bytes = (Get-ChildItem target -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            if ($null -eq $bytes) { $bytes = 0 }
+            Write-Output ("target size: {0:N2} GB ({1:N0} MB)" -f ($bytes / 1GB), ($bytes / 1MB))
+          } else {
+            Write-Output "target size: 0.00 GB (0 MB)"
+          }
+      - name: Run fleet-daemon tests
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = Join-Path $env:RUNNER_TEMP 'daemon-tests.log'
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          try {
+            & cargo test --locked -p fleet-daemon --lib --test drills --test memory --no-fail-fast -- --test-threads=2 --color never *> $log
+            $rc = $LASTEXITCODE
+            $sw.Stop()
+            if (Test-Path $log) {
+              Get-Content -LiteralPath $log | ForEach-Object {
+                $clean = [regex]::Replace($_, '\x1b\[[0-9;]*[A-Za-z]', '')
+                if ($clean -match '^test result:|^test .+ \.\.\. FAILED$') {
+                  Write-Output $clean
+                }
+              }
+            }
+            Write-Output ("Elapsed: {0:N1}s ({1:N2}m)" -f $sw.Elapsed.TotalSeconds, $sw.Elapsed.TotalMinutes)
+          } finally {
+            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+          }
+          exit $rc
+      - name: Report final free disk and target size
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, @{N='FreeGB';E={[math]::Round($_.SizeRemaining/1GB,2)}}, @{N='FreeMB';E={[math]::Round($_.SizeRemaining/1MB,0)}} | Format-Table -AutoSize
+          if (Test-Path target) {
+            $bytes = (Get-ChildItem target -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            if ($null -eq $bytes) { $bytes = 0 }
+            Write-Output ("target size: {0:N2} GB ({1:N0} MB)" -f ($bytes / 1GB), ($bytes / 1MB))
+          } else {
+            Write-Output "target size: 0.00 GB (0 MB)"
+          }
