@@ -449,8 +449,7 @@ pub async fn list(
 }
 
 /// `git worktree prune` on the mirror: drops admin entries whose checkout is
-/// gone. Idempotent; the finishing step of [`remove`] and the recovery step
-/// after a crash between rename and prune.
+/// gone, including those on temporarily unavailable volumes.
 pub async fn prune(runner: &GitRunner, mirror: &Path, priority: Priority) -> Result<(), GitError> {
     runner
         .run_mut(
@@ -495,6 +494,12 @@ async fn is_linked_worktree(path: &Path) -> bool {
 /// was already gone (a resumed removal), or it sat on another filesystem
 /// (`EXDEV`) and was deleted in place instead.
 pub async fn trash_checkout(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, GitError> {
+    move_checkout(path, trash_dir, &mut false).await
+}
+
+type TrashResult = Result<Option<PathBuf>, GitError>;
+
+async fn move_checkout(path: &Path, trash_dir: &Path, deleted: &mut bool) -> TrashResult {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(GitError::InvalidInput(format!(
             "worktree path must be absolute: {}",
@@ -512,7 +517,7 @@ pub async fn trash_checkout(path: &Path, trash_dir: &Path) -> Result<Option<Path
             path.display()
         )));
     }
-    trash_path(path, trash_dir).await
+    move_path(path, trash_dir, deleted).await
 }
 
 /// Moves the directory at `path` into `trash_dir` with one atomic `rename`,
@@ -521,6 +526,10 @@ pub async fn trash_checkout(path: &Path, trash_dir: &Path) -> Result<Option<Path
 /// directory fleet allocated for it). Same return contract as
 /// [`trash_checkout`].
 pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, GitError> {
+    move_path(path, trash_dir, &mut false).await
+}
+
+async fn move_path(path: &Path, trash_dir: &Path, deleted: &mut bool) -> TrashResult {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(GitError::InvalidInput(format!(
             "path must be absolute: {}",
@@ -542,7 +551,7 @@ pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             tracing::warn!(path = %path.display(), "trash is on another filesystem; deleting in place");
             let target = path.to_owned();
-            tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
+            *deleted = tokio::task::spawn_blocking(move || delete_checkout(&target))
                 .await
                 .map_err(|e| GitError::io("delete task", io::Error::other(e)))?
                 .map_err(|e| GitError::io(format!("delete {}", path.display()), e))?;
@@ -563,23 +572,86 @@ pub struct Removal {
     pub trashed: Option<PathBuf>,
 }
 
-/// Removes a worktree fast: rename the checkout into `trash_dir`, then
-/// `git worktree prune` on the mirror (the checkout is gone, so the admin
-/// directory is stale). Deleting the trashed bytes is the
-/// [`Reaper`](crate::reaper::Reaper)'s job.
-///
-/// Resumable: if the path is already gone this just prunes, so a journal
-/// entry `Removing{op}` can be replayed after a crash at any point. The
-/// branch is left in place.
+fn delete_checkout(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    let pin = same_file::Handle::from_path(path).ok();
+    remove_dir_all_repairing(path)?;
+    #[cfg(unix)]
+    let links = pin.and_then(|dir| dir.as_file().metadata().ok().map(|meta| meta.nlink()));
+    #[cfg(windows)]
+    let links =
+        pin.and_then(|dir| Some(fleet_core::win_fs::file_identity(dir.as_file()).ok()?.links));
+    Ok(links == Some(0))
+}
+
+#[derive(PartialEq)]
+struct Registration {
+    dir: PathBuf,
+    pin: same_file::Handle,
+    backlink: Vec<u8>,
+}
+
+impl Registration {
+    fn read(dir: PathBuf) -> Option<Self> {
+        let reverse = dir.join("gitdir");
+        if dir.canonicalize().ok()? != dir
+            || !reverse.symlink_metadata().ok()?.is_file()
+            || dir.join("locked").symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
+        {
+            return None;
+        }
+        let pin = same_file::Handle::from_path(&dir).ok()?;
+        let backlink = crate::attach::read_small_file(&reverse)?;
+        Some(Self { dir, pin, backlink })
+    }
+
+    fn prove(mirror: &Path, path: &Path) -> Option<Self> {
+        let dotgit = path.join(".git");
+        let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(path) else {
+            return None;
+        };
+        if !path.symlink_metadata().ok()?.is_dir()
+            || !dotgit.symlink_metadata().ok()?.is_file()
+            || dir.parent()? != mirror.canonicalize().ok()?.join("worktrees")
+        {
+            return None;
+        }
+        let admin = Self::read(dir)?;
+        let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
+        (admin.dir.join(back).canonicalize().ok()? == dotgit.canonicalize().ok()?).then_some(admin)
+    }
+}
+
+/// Trash the checkout and only its proven, unlocked registration.
 pub async fn remove(
     runner: &GitRunner,
     mirror: &Path,
     path: &Path,
     trash_dir: &Path,
-    priority: Priority,
+    _priority: Priority,
 ) -> Result<Removal, GitError> {
-    let trashed = trash_checkout(path, trash_dir).await?;
-    prune(runner, mirror, priority).await?;
+    let _guard = runner.lock_repo(mirror).await;
+    let (repo, checkout) = (mirror.to_owned(), path.to_owned());
+    let proof = tokio::task::spawn_blocking(move || Registration::prove(&repo, &checkout));
+    let admin = proof.await.ok().flatten();
+    let reaper = crate::Reaper::shared_async(trash_dir, 2).await;
+    let mut deleted = false;
+    let trashed = move_checkout(path, trash_dir, &mut deleted).await?;
+    if trashed.is_some() || deleted {
+        let verified = tokio::task::spawn_blocking(move || {
+            let admin = admin?;
+            (Registration::read(admin.dir.clone())? == admin).then_some(admin)
+        });
+        if let Ok(Some(admin)) = verified.await
+            && let dest = trash_dir.join(unique_trash_name(&admin.dir))
+            && rename_for_trash(&admin.dir, &dest).await.is_ok()
+        {
+            reaper.enqueue(dest).await;
+        } else {
+            tracing::warn!(path = %path.display(), "left worktree registration in place");
+        }
+    }
     Ok(Removal { trashed })
 }
 

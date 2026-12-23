@@ -551,6 +551,18 @@ impl Inner {
         self.reset_reuse(&project, row, &intent, &mut op).await
     }
 
+    pub(super) async fn owned_admin(&self, project: &Project, row: &Worktree) -> Option<PathBuf> {
+        let path = row.path.clone();
+        let link =
+            tokio::task::spawn_blocking(move || fleet_git::attach::resolve_link(&path)).await;
+        let Ok(fleet_git::attach::CheckoutLink::GitDir(dir)) = link else {
+            return None;
+        };
+        let admin = dir.file_name()?.to_str()?;
+        self.prove_reuse_ownership(project, row, admin).await.ok()?;
+        Some(fleet_git::worktree::admin_dir(&project.mirror_path, admin))
+    }
+
     async fn prove_reuse_ownership(
         &self,
         project: &Project,

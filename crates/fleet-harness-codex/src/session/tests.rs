@@ -4897,27 +4897,34 @@ async fn a_failed_replay_drops_the_new_thread_and_leaves_the_old_one_alone() {
 #[tokio::test]
 async fn a_missing_history_file_is_an_error_before_anything_is_started() {
     let home = tempfile::tempdir().unwrap();
-    let mut cfg = home_config(home.path());
+    assert_history_refusal(home.path(), 4, "history file was not found").await;
+    write_rollout(&home.path().join("sessions"), TRANSITION_SOURCE_ID, &[]);
+    assert_history_refusal(home.path(), 0, "search limit of 0 entries in the sessions").await;
+    assert_history_refusal(home.path(), 4, "first record does not identify this thread").await;
+}
+
+async fn assert_history_refusal(home: &std::path::Path, budget: usize, expected: &str) {
+    let mut cfg = home_config(home);
     cfg.extra_env
         .push(("PATH".into(), Some("/fixture/bin".into())));
     let mut rig = rig(cfg);
+    rig.driver.rollout_entry_budget = budget;
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
     let mut open = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     // History validation precedes both config reads and thread requests.
     let outcome = tokio::select! {
-        result = &mut open => result.unwrap(),
+        biased;
         request = server.recv() => panic!("request before history validation: {}", request["method"]),
+        result = &mut open => result.unwrap(),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("open must fail promptly"),
     };
     let message = match outcome {
-        Err(HarnessError::Protocol(m)) => m,
-        other => panic!("expected a protocol error, got {other:?}"),
+        Err(HarnessError::HistoryUnavailable(m)) => m,
+        other => panic!("expected unavailable history, got {other:?}"),
     };
-    assert!(message.contains("history file was not found"), "{message}");
-    let quiet = tokio::time::timeout(Duration::from_millis(100), server.recv()).await;
-    assert!(quiet.is_err(), "no request expected, got {quiet:?}");
+    assert!(message.contains(expected), "{message}");
 }
 
 #[tokio::test]
@@ -6245,8 +6252,10 @@ async fn assert_transition_rejects_home_reply(reply: HomeReply) {
         request = server.recv() => panic!("unexpected request before refusing transition: {}", request["method"]),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("transition did not fail promptly"),
     };
-    assert!(matches!(result, Err(HarnessError::Protocol(ref error))
-        if error.contains("Codex did not report CODEX_HOME")));
+    assert!(
+        matches!(result, Err(HarnessError::HistoryUnavailable(ref error))
+        if error.contains("Codex did not report CODEX_HOME"))
+    );
 }
 
 #[tokio::test]

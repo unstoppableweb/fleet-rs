@@ -2227,6 +2227,7 @@ dependencies = [
  "notify",
  "parking_lot 0.13.0",
  "rustix",
+ "same-file",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

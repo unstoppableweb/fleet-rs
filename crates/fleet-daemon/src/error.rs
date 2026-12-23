@@ -13,6 +13,7 @@ pub(crate) enum UnsentCause {
     AntigravityLaunchDisabled,
     WakeOpenRefused,
     OpenFailed,
+    HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
@@ -197,6 +198,10 @@ impl From<fleet_harness::HarnessError> for ServiceError {
                 Self::from(*error).unsent(UnsentCause::StartupEffortRefused)
             }
             H::RestoreRefused(source) => Self::from(*source).not_sent(),
+            H::HistoryUnavailable(message) => {
+                Self::unavailable(fleet_core::private_paths::hide(&message))
+                    .unsent(UnsentCause::HistoryUnavailable)
+            }
             H::Busy => Self::conflict("session busy"),
             H::UnknownRequest(id) => Self::not_found(id),
             H::Closed => Self::unavailable("session closed"),

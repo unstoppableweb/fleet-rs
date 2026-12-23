@@ -1595,6 +1595,7 @@ pub(crate) enum WorktreeCommand {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
         /// Remove even with uncommitted changes or live sessions.
+        /// Local submodule data requires --force even after git submodule deinit.
         #[arg(long)]
         force: bool,
     },

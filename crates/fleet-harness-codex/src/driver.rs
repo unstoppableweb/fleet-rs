@@ -966,7 +966,7 @@ impl CodexDriver {
             .filter(|home| !home.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| {
-                HarnessError::Protocol(
+                HarnessError::HistoryUnavailable(
                     "Codex did not report CODEX_HOME at initialize; cannot carry over history"
                         .to_owned(),
                 )
@@ -975,20 +975,34 @@ impl CodexDriver {
         tokio::task::spawn_blocking(move || {
             let message = match transition::find_rollout(&home, &source, budget) {
                 Found(path) => {
-                    return transition::read_seed(&home, &path)
-                        .map_err(|e| HarnessError::Protocol(e.to_string()));
+                    return transition::read_seed(&home, &path).map_err(|error| {
+                        HarnessError::HistoryUnavailable(match error {
+                            transition::SeedError::Io(_) => {
+                                "Cannot read the thread's history file.".to_owned()
+                            }
+                            other => other.to_string(),
+                        })
+                    });
                 }
                 NotFound => format!(
                     "cannot carry thread `{source}` over to the new plugin selection: its history file was not found under CODEX_HOME"
                 ),
-                LimitReached(root) => format!("The rollout search reached its limit in {root}."),
+                LimitReached(root) => format!(
+                    "Fleet reached its search limit of {budget} entries in the {root} history \
+                     folder before finding this conversation's history. Move old files out of \
+                     that folder, or start a new session."
+                ),
                 Unreadable(root) => format!("Cannot complete the rollout search in {root}."),
-                InvalidId => "Use a canonical lowercase UUID for the thread ID.".to_owned(),
+                InvalidId => {
+                    return Err(HarnessError::Protocol(
+                        "Use a canonical lowercase UUID for the thread ID.".to_owned(),
+                    ));
+                }
             };
-            Err(HarnessError::Protocol(message))
+            Err(HarnessError::HistoryUnavailable(message))
         })
         .await
-        .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
+        .map_err(|_| HarnessError::HistoryUnavailable("History read task failed.".to_owned()))?
     }
 }
 
@@ -1322,7 +1336,11 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         for (name, value) in &spec.env {
             if matches!(
                 name.as_str(),
-                "PATH" | "FERRIC_HOME" | "CARGO_BUILD_JOBS" | "CARGO_INCREMENTAL"
+                "PATH"
+                    | "FERRIC_HOME"
+                    | "FERRIC_PRUNE_SWEEP"
+                    | "CARGO_BUILD_JOBS"
+                    | "CARGO_INCREMENTAL"
             ) && let Some(value) = value
             {
                 config.set(

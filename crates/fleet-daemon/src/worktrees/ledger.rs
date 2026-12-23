@@ -64,6 +64,16 @@ impl KeyedLocks {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl KeyGuard {
+    /// Tells whether a task waits for this lock.
+    pub(crate) fn contended(&self) -> impl Fn() -> bool + use<> {
+        let lock = Arc::downgrade(&self.lock);
+        // Map entry, our handle and our guard.
+        move || lock.strong_count() > 3
+    }
+}
+
 impl Drop for KeyGuard {
     fn drop(&mut self) {
         drop(self.guard.take());
