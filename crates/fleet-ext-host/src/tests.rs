@@ -175,7 +175,7 @@ fn enforces_the_one_mib_frame_limit_including_the_tag() {
     let oversized = 1_048_577_u32.to_be_bytes();
     let error = serve(&oversized[..], &mut output).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(output.is_empty());
+    assert_eq!(output.as_slice(), b"");
 
     let mut input = 1_048_576_u32.to_be_bytes().to_vec();
     input.push(Codec::TAG_JSON);
