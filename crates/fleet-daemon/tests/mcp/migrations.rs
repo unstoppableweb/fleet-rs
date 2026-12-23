@@ -621,7 +621,11 @@ async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() 
             ImportOutcome::Failed,
             "{step}"
         );
-        assert!(rig.kernel.deps.mcp_servers.list().await.unwrap().is_empty());
+        assert_eq!(
+            rig.kernel.deps.mcp_servers.list().await.unwrap(),
+            [] as [McpServerEntry; 0],
+            "{step}"
+        );
         let plugins = &rig.kernel.deps.plugins;
         assert!(plugins.get(PLUGIN).await.is_ok(), "{step}");
         assert_eq!(
