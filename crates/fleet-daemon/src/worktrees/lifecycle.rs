@@ -261,11 +261,6 @@ impl Inner {
         } else {
             self.resolve_base(&project, base_ref).await?
         };
-        // A pending prune only matters when the new checkout can collide with
-        // a stale registration: a caller-chosen slug (path) or branch.
-        // Generated slugs and `fleet/<slug>` branches are fresh by
-        // construction, so the common create never pays the O(worktrees)
-        // prune.
         let reuses_name = explicit_slug || branch.is_some();
         let row = self
             .reserve(&project, &op, slug, branch, base, base_branch)
@@ -1279,6 +1274,12 @@ impl Inner {
                 Err(e) => tracing::warn!(error = %e, "partial checkout cleanup task failed"),
             }
         }
-        self.pruner.request(project.id, project.mirror_path.clone());
+        if owned {
+            let mirror = &project.mirror_path;
+            let _guard = self.deps.git.lock_repo(mirror).await;
+            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
+                self.pruner.request(project.id, mirror.clone(), admin);
+            }
+        }
     }
 }

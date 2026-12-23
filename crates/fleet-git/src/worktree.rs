@@ -22,14 +22,9 @@ use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 ///
 /// Refuses an existing `path`. If git's exit is unconfirmed after 500 ms,
 /// rollback stops before it can race a live checkout. Otherwise, on failure
-/// the partial checkout is removed and, if git may have registered it, the
-/// stale admin entry (including its initialization lock) and owned branch
-/// are removed. Cancellation runs the same rollback asynchronously under the
+/// rollback removes the partial checkout, its verified registration and
+/// the unused branch it created. Cancellation runs asynchronously under the
 /// repository lock. Missing initialization debris is recovered on retry.
-/// Request errors that git rejects before it
-/// creates anything (existing branch, branch in use, bad ref, existing path)
-/// skip both: `git worktree prune` is O(worktrees in the mirror) (about 9 s at
-/// 1,000) and must not be paid for a typo.
 pub async fn add(
     runner: &GitRunner,
     mirror: &Path,
@@ -203,13 +198,23 @@ async fn checkout(
             let may_remove_path = may_leave_checkout(&error);
             #[cfg(windows)]
             let may_remove_path = may_remove_path && run_cleanup.may_have_started;
-            if may_remove_path && !has_deliberate_lock(mirror, path).await? {
+            let remove_partial = may_remove_path
+                && match has_deliberate_lock(mirror, path).await {
+                    Ok(locked) => !locked,
+                    Err(err) => {
+                        tracing::warn!(path = %path.display(), %err, "could not verify worktree lock");
+                        return Ok(());
+                    }
+                };
+            if remove_partial {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
                     .await
                     .map_err(|e| GitError::io("remove partial checkout task", io::Error::other(e)))?
                     .map_err(|e| GitError::io("remove partial checkout", e))?;
-                clear_registration(guard, mirror, path, priority).await?;
+                if !clear_registration(guard, mirror, path).await {
+                    tracing::warn!(path = %path.display(), "could not verify or clear registration");
+                }
             }
             if base.is_some() {
                 let mut oid = created;
@@ -308,7 +313,7 @@ async fn recover_missing(
     guard: &RepoGuard,
     mirror: &Path,
     path: &Path,
-    priority: Priority,
+    _priority: Priority,
 ) -> Result<bool, GitError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => return Ok(false),
@@ -332,8 +337,13 @@ async fn recover_missing(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(GitError::io("read worktree lock", e)),
     }
-    clear_registration(guard, mirror, path, priority).await?;
-    Ok(true)
+    if clear_registration(guard, mirror, path).await {
+        return Ok(true);
+    }
+    Err(GitError::InvalidInput(format!(
+        "{} has an old Git registration that could not be verified; nothing was changed; use another name or branch",
+        path.display()
+    )))
 }
 
 // A cancelled call may never have acquired a git permit. In that case
@@ -352,31 +362,11 @@ async fn has_deliberate_lock(mirror: &Path, path: &Path) -> Result<bool, GitErro
     }
 }
 
-async fn clear_registration(
-    guard: &RepoGuard,
-    mirror: &Path,
-    path: &Path,
-    priority: Priority,
-) -> Result<(), GitError> {
-    if let Some(admin) = admin_for_path(mirror, path)
-        .await
-        .map_err(|e| GitError::io("find partial registration", e))?
-    {
-        match tokio::fs::remove_file(admin_dir(mirror, &admin).join("locked")).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(GitError::io("remove initialization lock", e)),
-        }
-        guard
-            .run(
-                GitCall::new(["worktree", "prune", "--expire=now"])
-                    .git_dir(mirror)
-                    .priority(priority)
-                    .timeout(guard.long_timeout()),
-            )
-            .await?;
+async fn clear_registration(guard: &RepoGuard, mirror: &Path, path: &Path) -> bool {
+    match Registration::missing(mirror, path, true).await {
+        Some(admin) => admin.clear_missing(guard).await,
+        None => false,
     }
-    Ok(())
 }
 
 /// Whether a failed `worktree add` may have left a directory or an admin
@@ -429,7 +419,7 @@ fn check_ref_arg(what: &str, value: &str) -> Result<(), GitError> {
 }
 
 // ---------------------------------------------------------------------------
-// list / prune
+// list
 // ---------------------------------------------------------------------------
 
 /// `git worktree list --porcelain -z` (includes the bare repository entry).
@@ -446,20 +436,6 @@ pub async fn list(
         )
         .await?;
     Ok(parse_worktree_list(&out.stdout)?)
-}
-
-/// `git worktree prune` on the mirror: drops admin entries whose checkout is
-/// gone, including those on temporarily unavailable volumes.
-pub async fn prune(runner: &GitRunner, mirror: &Path, priority: Priority) -> Result<(), GitError> {
-    runner
-        .run_mut(
-            mirror,
-            GitCall::new(["worktree", "prune"])
-                .git_dir(mirror)
-                .priority(priority),
-        )
-        .await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -605,25 +581,74 @@ fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bo
     Ok(links == Some(0))
 }
 
-#[derive(PartialEq)]
-struct Registration {
+#[derive(Debug, PartialEq)]
+pub struct Registration {
+    initializing: bool,
     dir: PathBuf,
     pin: DirectoryPin,
     backlink: Vec<u8>,
 }
 
 impl Registration {
-    fn read(dir: PathBuf) -> Option<Self> {
+    fn read(dir: PathBuf, initializing: bool) -> Option<Self> {
         let reverse = dir.join("gitdir");
+        let lock = dir.join("locked");
+        let allowed = match lock.symlink_metadata() {
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+            Ok(meta) => {
+                initializing
+                    && meta.is_file()
+                    && crate::attach::read_small_file(&lock)?.trim_ascii() == b"initializing"
+            }
+        };
         if dir.canonicalize().ok()? != dir
             || !reverse.symlink_metadata().ok()?.is_file()
-            || dir.join("locked").symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
+            || !allowed
         {
             return None;
         }
         let pin = DirectoryPin::read(&dir).ok()?;
         let backlink = crate::attach::read_small_file(&reverse)?;
-        Some(Self { dir, pin, backlink })
+        Some(Self {
+            initializing,
+            dir,
+            pin,
+            backlink,
+        })
+    }
+
+    /// The registration of a missing checkout. Only a retry of its create may
+    /// accept Git's `initializing` lock; a person can use the same word.
+    pub async fn missing(mirror: &Path, path: &Path, initializing: bool) -> Option<Self> {
+        if tokio::fs::symlink_metadata(path).await.err()?.kind() != io::ErrorKind::NotFound {
+            return None;
+        }
+        let target = admin_for_path(mirror, path).await.ok()??;
+        for (name, checkout) in list_admin_dirs(mirror).await.ok()? {
+            if name != target && same_path(&checkout, path).await {
+                return None;
+            }
+        }
+        let dir = admin_dir(&tokio::fs::canonicalize(mirror).await.ok()?, &target);
+        let admin = tokio::task::spawn_blocking(move || Self::read(dir, initializing))
+            .await
+            .ok()??;
+        let back = path_from_bytes(admin.backlink.trim_ascii_end());
+        same_path(&back, &path.join(".git")).await.then_some(admin)
+    }
+
+    pub async fn clear_missing(self, _guard: &RepoGuard) -> bool {
+        tokio::task::spawn_blocking(move || {
+            let back = path_from_bytes(self.backlink.trim_ascii_end());
+            if Self::read(self.dir.clone(), self.initializing)? != self
+                || back.parent()?.symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
+            {
+                return None;
+            }
+            crate::reaper::delete_pinned(&self.dir, &self.pin).ok()
+        })
+        .await
+        .is_ok_and(|result| result.is_some())
     }
 
     fn prove(mirror: &Path, path: &Path) -> Option<Self> {
@@ -637,7 +662,7 @@ impl Registration {
         {
             return None;
         }
-        let admin = Self::read(dir)?;
+        let admin = Self::read(dir, false)?;
         let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
         (admin.dir.join(back).canonicalize().ok()? == dotgit.canonicalize().ok()?).then_some(admin)
     }
@@ -671,7 +696,7 @@ pub async fn remove_checked(
     if trashed.is_some() || deleted {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;
-            (Registration::read(admin.dir.clone())? == admin).then_some(admin)
+            (Registration::read(admin.dir.clone(), false)? == admin).then_some(admin)
         });
         if let Ok(Some(admin)) = verified.await
             && let dest = trash_dir.join(unique_trash_name(&admin.dir))
