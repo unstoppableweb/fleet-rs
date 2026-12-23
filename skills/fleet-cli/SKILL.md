@@ -1194,9 +1194,12 @@ Once the broker assigns a slot to a waiting delegate's send, the same key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
 before using a new key. Changing the input conflicts while the key is
-bound. A provider start refusal frees the key immediately. Otherwise,
-if Fleet proves nothing was submitted, the key is reusable once
-the live receipt expires or the daemon restarts.
+bound. If Codex refuses the start of the turn in time, the key is free
+immediately. A late refusal, or one from an ACP agent, does not free it
+immediately. Otherwise, if Fleet proves nothing was submitted, the key is
+reusable once the live receipt expires or the daemon restarts.
+"Started" does not mean that the agent accepted the turn: use `--wait`
+or read how the turn ended.
 
 `--attach PATH` (repeatable; at most 10 files, 32 MB each, 64 MB together; a relative path is
 the caller's) attaches files. The daemon copies each into the session's folder
