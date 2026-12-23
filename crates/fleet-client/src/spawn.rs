@@ -790,10 +790,18 @@ async fn connect_or_spawn_inner(
     };
     #[cfg(windows)]
     let mut retry_delay = POLL_START;
+    // Without a start, outdated discovery needs the final lock check, also when
+    // a later connection attempt uses up the remaining time.
+    #[cfg(windows)]
+    let mut classify = false;
     loop {
         match tokio::time::timeout_at(deadline, connect_before(connector, deadline, &mut budget))
             .await
         {
+            #[cfg(windows)]
+            Err(_) if classify => break,
+            #[cfg(windows)]
+            Ok(Err(ClientError::Timeout { .. })) if classify && Instant::now() >= deadline => break,
             Err(_) => return Err(timeout_error()),
             Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
                 return Err(timeout_error());
@@ -817,7 +825,7 @@ async fn connect_or_spawn_inner(
                         ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
                     ) =>
             {
-                let classify = spawn.no_start && error.is_outdated_discovery();
+                classify |= spawn.no_start && error.is_outdated_discovery();
                 if Instant::now() >= deadline && !classify {
                     return Err(timeout_error());
                 }
