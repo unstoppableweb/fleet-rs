@@ -1747,10 +1747,14 @@ pub(crate) mod tests {
         })
     }
 
+    /// A call for [`shell`]. An interactive call gets no Git setting before its arguments.
+    fn script(text: &str) -> GitCall {
+        GitCall::new(["-c", text]).priority(Priority::Interactive)
+    }
+
     #[tokio::test]
     async fn capped_listing_keeps_records_with_one_reap_limit() {
-        let call = GitCall::new(["-c", "printf 'one\\0two\\0partial'; kill -STOP $$"])
-            .stdout_nul_records(10);
+        let call = script("printf 'one\\0two\\0partial'; kill -STOP $$").stdout_nul_records(10);
         STOP_TIME
             .scope(Cell::new(None), async {
                 let result = RECORD_SIGNAL
@@ -1773,7 +1777,7 @@ pub(crate) mod tests {
     async fn detached_reap_holds_capacity_until_completion() {
         static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let runner = shell();
-        let call = || GitCall::new(["-c", "exit 0"]);
+        let call = || script("exit 0");
         REAP_BUDGET
             .scope(&ONE, async {
                 tokio::time::pause();
@@ -1800,7 +1804,7 @@ pub(crate) mod tests {
         let repo = tmp.path();
         let runner = shell();
         let guard = runner.lock_repo(repo).await;
-        let call = GitCall::new(["-c", "trap '' TERM; : > ready; kill -STOP $$"]).cwd(repo);
+        let call = script("trap '' TERM; : > ready; kill -STOP $$").cwd(repo);
         let cancel = async {
             while !repo.join("ready").exists() {
                 tokio::task::yield_now().await;
@@ -1821,7 +1825,7 @@ pub(crate) mod tests {
         drop(guard);
         timeout(
             Duration::from_secs(5),
-            runner.run_mut(repo, GitCall::new(["-c", "exit 0"])),
+            runner.run_mut(repo, script("exit 0")),
         )
         .await
         .expect("the next call needs both the lock and the permit")
@@ -1862,7 +1866,7 @@ pub(crate) mod tests {
     async fn run_with_held_stdin(
         buffer_capacity: usize,
     ) -> Result<Result<GitOutput, GitError>, tokio::time::error::Elapsed> {
-        let call = GitCall::new(["-c", "read -r line"]).stdin(vec![1]);
+        let call = script("read -r line").stdin(vec![1]);
         timeout(
             Duration::from_secs(5),
             HOLD_STDIN.scope((Cell::new(None), buffer_capacity), shell().run(call)),
@@ -1876,7 +1880,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn read_error_does_not_wait_for_stderr() {
-        let call = GitCall::new(["-c", "kill -STOP $$"]);
+        let call = script("kill -STOP $$");
         let result = timeout(
             Duration::from_secs(5),
             FAIL_READ.scope((), shell().run(call)),
