@@ -1248,8 +1248,9 @@ fn create_staging_dir(base: &CheckedBase) -> Result<StagingDir, String> {
     let stage_name = format!(".tmp-{}", unique());
     let stage = base.join(&stage_name);
     tests::before_create_stage(&stage);
-    let stage_h = acl::create_private_child_dir_new(base.dir(), std::ffi::OsStr::new(&stage_name))
-        .map_err(|e| format!("creating {}: {e}", stage.display()))?;
+    let stage_h =
+        acl::create_sealable_private_child_dir_new(base.dir(), std::ffi::OsStr::new(&stage_name))
+            .map_err(|e| format!("creating {}: {e}", stage.display()))?;
     let id = w::file_identity(&stage_h)
         .and_then(|info| info.stable_id())
         .map_err(|e| {
@@ -1420,7 +1421,8 @@ fn write_and_seal_stage(stage: &StagingDir, files: &FileMap) -> std::io::Result<
             ),
             None => (&stage.stage_h, folder.as_str()),
         };
-        let dir_h = acl::create_private_child_dir_new(parent_h, std::ffi::OsStr::new(leaf))?;
+        let dir_h =
+            acl::create_sealable_private_child_dir_new(parent_h, std::ffi::OsStr::new(leaf))?;
         dirs.insert(folder.clone(), dir_h);
     }
     for (path, bytes) in files {
@@ -1434,7 +1436,8 @@ fn write_and_seal_stage(stage: &StagingDir, files: &FileMap) -> std::io::Result<
             ),
             None => (&stage.stage_h, rel),
         };
-        let mut file_h = acl::create_private_file_new_in(parent_h, std::ffi::OsStr::new(leaf))?;
+        let mut file_h =
+            acl::create_sealable_private_file_new_in(parent_h, std::ffi::OsStr::new(leaf))?;
         file_h.write_all(bytes)?;
         file_h.sync_all()?;
         seal_open_handle(&file_h, false)?;
