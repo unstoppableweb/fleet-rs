@@ -1081,7 +1081,7 @@ async fn stop_during_a_refused_turn_start_quarantines_instead_of_retiring() {
 async fn a_turn_codex_starts_during_or_after_teardown_retires_the_process() {
     // Codex starts a goal follow-up turn on its own when the stopped thread
     // is archived: during the archive wait, then after the session left.
-    // Only a stop of the process can end that turn.
+    // Only the first one ends in time, so its sibling goes on.
     for during in [true, false] {
         let factory = factory(Archive::Hang);
         let rig = Rig::new(drivers(&factory, 64)).await;
@@ -1095,14 +1095,14 @@ async fn a_turn_codex_starts_during_or_after_teardown_retires_the_process() {
             .expect("stop exceeded the Codex exit grace")
             .unwrap();
         assert_eq!(rig.state(goal.id).await, SessionState::Stopped);
+        // Quarantined at first. A turn after the stop retires it.
+        assert_eq!(factory.stops.load(Ordering::SeqCst), 0);
         if during {
-            // Seen in teardown: retired behind the stop barrier.
-            assert_eq!(factory.stops.load(Ordering::SeqCst), 1);
-        } else {
-            // Quarantined at first, then retired from the background.
-            assert_eq!(factory.stops.load(Ordering::SeqCst), 0);
-            stopped(&factory, 1).await;
+            finish_gated(&rig, &factory, busy.id).await;
+            rig.kernel.shutdown().await;
+            continue;
         }
+        stopped(&factory, 1).await;
         rig.wait_state(busy.id, "parked sibling", |s| *s == SessionState::Parked)
             .await;
         let row = rig.kernel.sessions.get(busy.id).await.unwrap();
