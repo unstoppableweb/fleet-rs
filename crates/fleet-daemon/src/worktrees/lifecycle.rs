@@ -651,14 +651,11 @@ impl Inner {
                 .collect();
             cmds.extend(op.cmd(OperationState::Failed, row.id));
             cmds.push(WriteCmd::DeleteWorktree(row.id));
-            let stored = match self.deps.store.write(WriteCmd::Batch(cmds)).await {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::error!(worktree = %row.id, error = %e, "could not release reserved worktree row");
-                    false
-                }
-            };
-            if stored && let Some(change) = &group_change {
+            if let Err(err) = self.deps.store.write(WriteCmd::Batch(cmds)).await {
+                tracing::error!(worktree = %row.id, error = %err, "could not release reserved worktree row");
+                return map_git(error);
+            }
+            if let Some(change) = &group_change {
                 self.apply_group_change(change);
             }
             let empty = self.state.write().remove(row.id).is_some_and(|(_, e)| e);
@@ -666,7 +663,7 @@ impl Inner {
                 id: row.id,
                 project: project.id,
             });
-            if stored && let Some(change) = &group_change {
+            if let Some(change) = &group_change {
                 self.publish_group_removals(change);
             }
             drop(order);

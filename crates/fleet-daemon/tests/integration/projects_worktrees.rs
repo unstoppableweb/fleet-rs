@@ -2670,7 +2670,7 @@ async fn retried_create_after_git_failure_keeps_the_failed_row() -> TestResult {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     );
 
-    let (kernel, _paths, _tmp) = restart(env).await?;
+    let (kernel, paths, _tmp) = restart(env).await?;
     let svc = &kernel.worktrees;
     let retry = svc.create(&ctx, project.id, None, None, None).await?;
     assert_ne!(retry.worktree.id, id);
@@ -2684,6 +2684,24 @@ async fn retried_create_after_git_failure_keeps_the_failed_row() -> TestResult {
     );
     let dirs = std::fs::read_dir(failed.path.parent().expect("parent"))?.count();
     assert_eq!(dirs, 1, "one checkout on disk");
+
+    let db = rusqlite::Connection::open(&paths.db)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+         BEGIN SELECT RAISE(ABORT, 'test refused rollback'); END;",
+    )?;
+    let key = "retry-rollback";
+    let ctx = Env::ctx(Some(key));
+    let branch = retry.worktree.branch;
+    let add = || svc.create(&ctx, project.id, None, None, Some(branch.clone()));
+    let taken = add().await.expect_err("branch taken");
+    let op = create_operation(&kernel, key).await?;
+    assert_eq!(op.state, fleet_store::OperationState::Running);
+    let id: WorktreeId = serde_json::from_value(op.data["worktree"].clone())?;
+    db.execute_batch("DROP TRIGGER refuse_delete")?;
+    assert_eq!(add().await.expect_err("branch still taken"), taken);
+    let state = svc.get(id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }));
     Ok(())
 }
 
