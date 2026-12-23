@@ -62,7 +62,7 @@ const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Rollouts bigger than this are refused without reading.
 const MAX_ROLLOUT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum number of directory entries to check in each history root.
-pub(crate) const MAX_SCANNED_ENTRIES: usize = 50_000;
+pub(crate) const MAX_SCANNED_ENTRIES: usize = 1_000_000;
 /// Start of a rollout file name, and the length of the timestamp after it.
 const ROLLOUT_PREFIX: &str = "rollout-";
 const ROLLOUT_STAMP_LEN: usize = "2026-11-02T10-00-00".len();
@@ -517,6 +517,33 @@ pub(crate) enum RolloutLookup {
     InvalidId,
 }
 
+fn rollout_time(id: Uuid) -> Option<jiff::Zoned> {
+    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let (seconds, _) = id.get_timestamp()?.to_unix();
+    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
+    Some(timestamp.to_zoned(jiff::tz::TimeZone::system()))
+}
+
+fn rollout_day(home: &Path, id: Uuid) -> Option<PathBuf> {
+    rollout_time(id).map(|local| home.join(local.strftime("sessions/%Y/%m/%d").to_string()))
+}
+
+fn sort_rollout_dirs<T: AsRef<Path> + Ord>(dirs: &mut [T], dir: &Path, day: Option<&Path>) {
+    // The date branch pops first, followed by the newest remaining siblings.
+    dirs.sort();
+    if let Some(name) = day
+        .and_then(|day| day.strip_prefix(dir).ok())
+        .and_then(|tail| tail.iter().next())
+        && let Some(index) = dirs
+            .iter()
+            .position(|child| child.as_ref().file_name() == Some(name))
+    {
+        dirs[index..].rotate_left(1);
+    }
+}
+
 #[cfg(not(windows))]
 fn exact_rollout(
     home: &Path,
@@ -524,12 +551,7 @@ fn exact_rollout(
     suffix: &str,
     mut metadata: impl FnMut(&Path) -> io::Result<std::fs::Metadata>,
 ) -> Option<PathBuf> {
-    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
-        return None;
-    }
-    let (seconds, _) = id.get_timestamp()?.to_unix();
-    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
-    let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let local = rollout_time(id)?;
     let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
     let name = format!("{ROLLOUT_PREFIX}{stamp}{suffix}");
     let day = Path::new("sessions").join(local.strftime("%Y/%m/%d").to_string());
@@ -564,12 +586,7 @@ fn exact_rollout_win(
         open_child_no_follow,
     };
 
-    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
-        return None;
-    }
-    let (seconds, _) = id.get_timestamp()?.to_unix();
-    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
-    let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let local = rollout_time(id)?;
     let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
     let name = format!("{ROLLOUT_PREFIX}{stamp}{suffix}");
     let year = local.strftime("%Y").to_string();
@@ -773,6 +790,7 @@ fn find_rollout_win(codex_home: &Path, thread_id: &str, budget: usize) -> Rollou
     if let Some(path) = exact_rollout_win(home_dir, codex_home, id, &suffix) {
         return RolloutLookup::Found(path);
     }
+    let day = rollout_day(codex_home, id);
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
     let mut limited = None;
     let mut unreadable = None;
@@ -840,8 +858,7 @@ fn find_rollout_win(codex_home: &Path, thread_id: &str, budget: usize) -> Rollou
                     stack.pop();
                     continue;
                 }
-                // Pushed so the lexically greatest (newest date) pops first.
-                subdirs.sort();
+                sort_rollout_dirs(&mut subdirs, dir_path, day.as_deref());
                 frame.children = Some(subdirs);
             }
             let Some(child_name) = frame.children.as_mut().and_then(Vec::pop) else {
@@ -890,6 +907,7 @@ fn find_rollout_with(
     if let Some(path) = exact_rollout(codex_home, id, &suffix, metadata) {
         return RolloutLookup::Found(path);
     }
+    let day = rollout_day(codex_home, id);
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
     let mut limited = None;
     let mut unreadable = None;
@@ -929,8 +947,7 @@ fn find_rollout_with(
                     EntryAction::DescendDir => subdirs.push(entry.path()),
                 }
             }
-            // Pushed so the lexically greatest (newest date) pops first.
-            subdirs.sort();
+            sort_rollout_dirs(&mut subdirs, &dir, day.as_deref());
             stack.extend(subdirs.into_iter().map(|d| (d, depth + 1)));
         }
     }

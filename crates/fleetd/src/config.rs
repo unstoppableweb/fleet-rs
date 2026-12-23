@@ -55,6 +55,7 @@
 //! enabled = false               # default; set true to use ferric for agent builds
 //! # ferric_home = "..."         # absolute path; defaults to FERRIC_HOME or $HOME/.ferric
 //! incremental = false           # CARGO_INCREMENTAL=0 for agents (true: add no override)
+//! # prune_sweep = false         # FERRIC_PRUNE_SWEEP=0 (true: 1; omit to inherit); restart fleetd
 //!
 //! [claude]
 //! enabled = true                # default
