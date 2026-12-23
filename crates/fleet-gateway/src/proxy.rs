@@ -679,6 +679,9 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
     }
     .filter(|secret| !secret.is_empty())
     .map(Finder::new);
+    let extra: &[Finder<'_>] = &route.extra_secrets;
+    let secrets = || secret.iter().chain(extra);
+    let protected = secret.is_some() || !route.extra_secrets.is_empty();
 
     let mut counted = CountingBody::new(body, meter.clone(), Direction::In, None);
     // Holds this request's share of the buffer budget until the exchange ends
@@ -832,19 +835,8 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
                 for name in connection_nominated(resp.headers()) {
                     resp.headers_mut().remove(name);
                 }
-                if let Some(secret) = &secret {
-                    strip_credential_headers(resp.headers_mut(), secret);
-                }
-                if let Some(allowed) = &route.response_text_allowed {
-                    let remove: Vec<_> = resp
-                        .headers()
-                        .iter()
-                        .filter(|(_, value)| !value.to_str().is_ok_and(|text| allowed(text)))
-                        .map(|(name, _)| name.clone())
-                        .collect();
-                    for name in remove {
-                        resp.headers_mut().remove(name);
-                    }
+                for value in secrets() {
+                    strip_credential_headers(resp.headers_mut(), value);
                 }
                 if let Some(observer) = &route.on_response
                     && !(gemini_generation && resp.status() == StatusCode::TOO_MANY_REQUESTS)
@@ -989,14 +981,13 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
     let mut body = ProxyBody::upstream(
         CountingBody::new(resp_body, meter, Direction::Out, Some(guard)),
         shared.config.stream_idle_timeout,
-        secret.is_some() || route.response_text_allowed.is_some(),
+        protected,
     );
     let gemini_observer = route
         .on_response
         .as_ref()
         .filter(|_| gemini_generation && status == 429);
-    let check_error = !resp_parts.status.is_success()
-        && (secret.is_some() || route.response_text_allowed.is_some());
+    let check_error = protected && !resp_parts.status.is_success();
     if gemini_observer.is_some() || check_error {
         let (replay, mut error_body) = if inspectable {
             body.inspect().await
@@ -1005,15 +996,7 @@ pub(crate) async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Respo
         };
         body = replay;
         if check_error {
-            let allowed = |text: &str| {
-                secret
-                    .as_ref()
-                    .is_none_or(|s| s.find(text.as_bytes()).is_none())
-                    && route
-                        .response_text_allowed
-                        .as_ref()
-                        .is_none_or(|filter| filter(text))
-            };
+            let allowed = |text: &str| secrets().all(|value| value.find(text.as_bytes()).is_none());
             error_body = error_body.and_then(|bytes| checked_error_json(&bytes, &allowed));
         }
         if let Some(observer) = gemini_observer

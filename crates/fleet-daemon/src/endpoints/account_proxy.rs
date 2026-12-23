@@ -86,7 +86,7 @@ pub(super) fn stored_env_name(
 pub(super) struct Address {
     pub(super) reference: String,
     value: Secret,
-    host: Secret,
+    pub(super) tokens: Vec<Secret>,
 }
 
 impl Address {
@@ -94,24 +94,10 @@ impl Address {
         self.value.expose()
     }
 
-    pub(super) fn allows(&self, text: &str) -> bool {
-        let contains = |part: &str| {
-            !part.is_empty()
-                && text
-                    .as_bytes()
-                    .windows(part.len())
-                    .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
-        };
-        let path = self
-            .url()
-            .split_once("://")
-            .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]));
-        !contains(self.host.expose().trim_end_matches('.')) && !path.is_some_and(contains)
-    }
-
-    pub(super) fn protect(self: &Arc<Self>, spec: &mut fleet_gateway::RouteSpec) {
-        let address = Arc::clone(self);
-        spec.response_text_allowed = Some(Arc::new(move |text| address.allows(text)));
+    pub(super) fn echoed(&self, text: &str) -> bool {
+        self.tokens
+            .iter()
+            .any(|token| super::rejected_keys::redact_key(text, token) != text)
     }
 }
 
@@ -132,16 +118,14 @@ pub(super) async fn resolve_url(
     })?;
     super::parse_base_url(value.expose()).map_err(ServiceError::invalid)?;
     let url = value.expose().trim_end_matches('/');
-    let authority = host_of(url)
-        .parse::<http::uri::Authority>()
-        .map_err(|_| ServiceError::invalid("invalid account proxy authority"))?;
-    let host = authority.host().trim_matches(['[', ']']);
-    if host.trim_end_matches('.').is_empty() {
-        return Err(ServiceError::invalid("missing account proxy host"));
-    }
     Ok(Some(Arc::new(Address {
         reference: raw.to_owned(),
-        host: Secret::new(host),
+        tokens: url
+            .split('/')
+            .skip(3)
+            .filter(|part| part.chars().count() >= 16)
+            .map(Secret::new)
+            .collect(),
         value: Secret::new(url),
     })))
 }
@@ -904,7 +888,13 @@ impl EndpointService {
                 check: cache.check.clone(),
                 proxy: Some(self.proxy_view(summary, Some(cache))),
             };
-            self.store.write(kv_put(KV_CONFIG_CHECKS, &caches)?).await?;
+            let stored: BTreeMap<_, _> = caches
+                .iter()
+                .filter(|(name, _)| !self.addresses.contains_key(*name))
+                .collect();
+            if !stored.is_empty() {
+                self.store.write(kv_put(KV_CONFIG_CHECKS, &stored)?).await?;
+            }
             {
                 let mut state = self.proxy.lock();
                 state.config_checks = caches;
@@ -1034,14 +1024,10 @@ impl EndpointService {
         let mut check = finish(outcome, started);
         if let Some(address) = private {
             check.models.retain(|model| {
-                address.allows(&model.id)
-                    && model
-                        .owned_by
-                        .as_deref()
-                        .is_none_or(|owner| address.allows(owner))
+                !address.echoed(&model.id)
+                    && !address.echoed(model.owned_by.as_deref().unwrap_or_default())
             });
-            check.version = check.version.filter(|version| address.allows(version));
-            check.message = check.message.filter(|message| address.allows(message));
+            check.version = check.version.filter(|version| !address.echoed(version));
         }
         tracing::info!(
             host,
@@ -1112,28 +1098,6 @@ mod tests {
             assert_eq!(choices[1].id, "local");
         }
         kernel.shutdown().await;
-    }
-
-    #[test]
-    fn private_proxy_tls_diagnostics() {
-        let address = Address {
-            reference: "env:PROXY_URL".into(),
-            value: Secret::new("https://Private.Example.:8443/r/mock"),
-            host: Secret::new("Private.Example."),
-        };
-        for text in [
-            address.url(),
-            "PRIVATE.example:8443",
-            "private.example",
-            "/r/mock/next",
-        ] {
-            let error = ProbeError::Tls(format!("certificate mismatch: {text}"));
-            let message = probe_failure(&error, "env:443", Duration::ZERO)
-                .message
-                .unwrap();
-            assert!(message.contains(text));
-            assert!(!address.allows(&message));
-        }
     }
 
     #[test]

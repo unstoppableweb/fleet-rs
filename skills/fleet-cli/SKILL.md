@@ -1997,7 +1997,9 @@ short version:
   `set` checks the proxy and saves only if it is ok; a rejected key is never retried.
   For a private address, use `url = "env:CPA_URL"` under `[[account_proxy]]`
   in `config.toml`. Set `CPA_URL` in the daemon environment before startup.
-  Run `fleet proxy test` after a restart to refresh models for that address.
+  Checks stay in memory: run `fleet proxy test` after a restart. Only path
+  segments of 16 or more characters are secret, not the host or port.
+  Fleet filters exact echoes in checks, labels, quota, headers and error JSON.
   `test` refreshes the displayed connection, configured defaults and matching
   explicit-only ACP proxies. It reports the displayed connection's result.
   **Google account risk.** With `[antigravity] account_proxy` or

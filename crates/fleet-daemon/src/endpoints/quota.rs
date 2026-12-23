@@ -751,9 +751,11 @@ impl EndpointService {
             .await?;
         let mut listed = Vec::new();
         let mut accounts = Vec::new();
+        let address = self.addresses.get(&source.connection);
         for credential in credentials(&answer.body, harness, source.account.as_deref())
             .ok_or(Stop::Failed)?
             .into_iter()
+            .filter(|entry| address.is_none_or(|url| !url.echoed(&entry.index)))
             .take(MAX_ACCOUNTS)
         {
             let read_at = Instant::now();
@@ -848,15 +850,11 @@ impl EndpointService {
             QuotaHarness::Codex => codex_windows(&call.body),
         }
         .ok_or(Stop::Failed)?;
-        let address = self.addresses.get(&source.connection);
-        if let Some(address) = address {
+        if let Some(address) = self.addresses.get(&source.connection) {
             quota.windows.retain(|window| {
-                address.allows(&window.name)
-                    && address.allows(&window.label)
-                    && window
-                        .scope
-                        .as_deref()
-                        .is_none_or(|scope| address.allows(scope))
+                !address.echoed(&window.name)
+                    && !address.echoed(&window.label)
+                    && !address.echoed(window.scope.as_deref().unwrap_or_default())
             });
         }
         Ok(quota)

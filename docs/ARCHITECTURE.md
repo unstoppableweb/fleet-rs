@@ -6363,7 +6363,7 @@ refer to the startup warning. Any configured proxy still shadows the stored prox
 even if the names differ and the daemon skips the configured proxy.
 In `[[account_proxy]]`, `url = "env:NAME"` reads the address at startup.
 An unset or empty variable fails with its name only. The address stays
-in memory; profiles and checks use the reference.
+in memory; profiles show the reference and checks stay in memory only.
 
 Gateway credentials, proxy URL references and both account-proxy keys cannot
 use an `env:` reference to a reserved process name. The reserved names are `FLEET_SESSION_HOME`,
@@ -8874,13 +8874,15 @@ one connection. It comes from one of two places:
 - *Storage.* `kv` `account_proxy` holds `{url, key_ref}` (the reference, never
   the key). The last check is `kv` `account_proxy.check.v2` = `{url, check,
   models}`, keyed to the URL; `models` are those of that check (a failed
-  re-check drops them). Config connections keep the last successful list by
+  re-check drops them). Literal config URLs keep the last successful list by
   name and URL in `account_proxy.config_checks.v2`. Neither cache reads checks
   saved before plain-http `localhost` was pinned. A restart restores checks
   only for literal addresses, without a network call. `remove` deletes
   both stored rows.
-- *Private addresses.* Probes and route diagnostics omit text that echoes
-  the private host or path, including response header values and error JSON.
+- *Environment URLs.* Each path segment of 16 or more characters is a
+  secret. Fleet checks for exact echoes in probe and management results,
+  and treats these segments like the key in response headers and error
+  JSON. Hosts, ports and shorter segments are not secrets.
   Both daemon log sinks suppress debug and trace from Hyper's legacy client
   for every route because its pool and connector print destinations.
 - *Precedence.* A `[[account_proxy]]` connection is the one in force: the API

@@ -14,6 +14,7 @@ use fleet_harness::endpoint::{ResolvedAuth, ResolvedEndpoint, Secret, affinity_h
 use http::header::{HeaderName, HeaderValue};
 use http::uri::{Authority, Scheme};
 use http::{Method, Uri};
+use memchr::memmem::Finder;
 use parking_lot::Mutex;
 
 use crate::credential::CredentialSource;
@@ -30,8 +31,6 @@ use crate::stats::{AttributionStat, RouteStats, Stats};
 /// the credential that was rejected. Runs on the request path; keep it cheap
 /// (send on a channel, flip a flag).
 pub type CredentialRejectedFn = Arc<dyn Fn(u16, u64) + Send + Sync>;
-
-type ResponseFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The timing of the request that produced an upstream response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +102,7 @@ pub struct RouteSpec {
     pub on_credential_rejected: Option<CredentialRejectedFn>,
     /// Called for every upstream response.
     pub on_response: Option<ResponseObserverFn>,
-    pub response_text_allowed: Option<ResponseFilter>,
+    pub extra_secrets: Option<Vec<Secret>>,
     /// Query strings the route accepts (exact match of the whole query; a
     /// request without a query is always fine). `None` = any query.
     pub allowed_queries: Option<Vec<String>>,
@@ -146,7 +145,7 @@ impl RouteSpec {
             attribution_headers: Vec::new(),
             on_credential_rejected: None,
             on_response: None,
-            response_text_allowed: None,
+            extra_secrets: None,
             allowed_queries: (api == EndpointApi::Gemini).then(|| vec!["alt=sse".to_owned()]),
             forward_headers: None,
             strip_cache_control: false,
@@ -236,7 +235,7 @@ impl fmt::Debug for RouteSpec {
             .field("parent", &self.parent)
             .field(
                 "upstream_base",
-                &if self.response_text_allowed.is_some() {
+                &if self.extra_secrets.is_some() {
                     "<redacted>"
                 } else {
                     &self.upstream_base
@@ -372,7 +371,7 @@ pub(crate) struct RouteInner {
     pub(crate) attribution: Vec<AttrSlot>,
     pub(crate) on_rejected: Option<CredentialRejectedFn>,
     pub(crate) on_response: Option<ResponseObserverFn>,
-    pub(crate) response_text_allowed: Option<ResponseFilter>,
+    pub(crate) extra_secrets: Vec<Finder<'static>>,
     pub(crate) allowed_queries: Option<Vec<String>>,
     pub(crate) forward_only: Option<Vec<HeaderName>>,
     pub(crate) strip_cache_control: bool,
@@ -442,7 +441,13 @@ impl RouteInner {
             attribution,
             on_rejected: spec.on_credential_rejected,
             on_response: spec.on_response,
-            response_text_allowed: spec.response_text_allowed,
+            extra_secrets: spec
+                .extra_secrets
+                .into_iter()
+                .flatten()
+                .filter(|value| !value.expose().is_empty())
+                .map(|value| Finder::new(value.expose()).into_owned())
+                .collect(),
             allowed_queries: spec.allowed_queries,
             forward_only: spec.forward_headers,
             strip_cache_control: spec.strip_cache_control,

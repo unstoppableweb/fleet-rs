@@ -2327,7 +2327,7 @@ impl EndpointService {
         let mut spec = RouteSpec::new(session, profile.api, profile.base_url.clone(), credential)
             .strip_harness_session_headers();
         if let Some(address) = self.config_address(profile.id) {
-            address.protect(&mut spec);
+            spec.extra_secrets = Some(address.tokens.clone());
         }
         spec.parent = parent;
         spec.attribution_headers
@@ -2668,9 +2668,7 @@ impl EndpointService {
         }
         result.attribution = attribution_of(&handle.stats());
         if let Some(private) = address {
-            result.models.retain(|model| private.allows(model));
-            result.proxy_version = result.proxy_version.filter(|text| private.allows(text));
-            result.error = result.error.filter(|text| private.allows(text));
+            result.models.retain(|model| !private.echoed(model));
         }
         Ok(result)
     }

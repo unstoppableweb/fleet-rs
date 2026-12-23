@@ -147,7 +147,7 @@ impl Source {
             .and_then(|answer| parse(&answer.body, &key))
             .map(|mut labels| {
                 if let Some(address) = address {
-                    labels.retain(|_, text| address.allows(text));
+                    labels.retain(|index, text| !address.echoed(index) && !address.echoed(text));
                 }
                 labels
             })
