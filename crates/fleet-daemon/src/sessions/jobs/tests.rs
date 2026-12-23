@@ -255,7 +255,10 @@ async fn agent_job_exports_only_the_permitted_environment() {
     assert!(!result.stdout_cut && result.stderr.is_empty());
     let mut lines: Vec<_> = result.stdout.lines().collect();
     lines.sort_unstable();
-    assert!(lines == ["FLEET_BACKGROUND_JOB=1", "PROBE=kept"]);
+    assert!(matches!(
+        lines.as_slice(),
+        ["FLEET_BACKGROUND_JOB=1", "PROBE=kept"]
+    ));
     rig.drained();
 }
 
