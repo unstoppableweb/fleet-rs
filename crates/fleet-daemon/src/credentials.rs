@@ -830,6 +830,10 @@ impl Credentials {
         })
     }
 
+    pub(crate) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.generation.fork_claim.lock()
+    }
+
     pub(crate) fn with_job_authority<T>(
         &self,
         session: SessionId,
@@ -843,7 +847,7 @@ impl Credentials {
         let bound = inner.processes.get(&root)?;
         // Agent jobs stat the directory before these locks. Hold inner then the
         // epoch claim through one /usr/bin/env start, never through the job.
-        let _claim = self.generation.fork_claim.lock();
+        let _claim = self.job_claim();
         (inner.issued.get(&session)?.generation == generation
             && inner.checked_floor(root, status) == Some(PermissionMode::FullAccess)
             && bound.iter().any(|(id, _)| *id == session)

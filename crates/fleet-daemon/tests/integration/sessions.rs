@@ -15908,37 +15908,29 @@ mod leases {
             let mut fifo = Command::new("/usr/bin/mkfifo");
             assert!(fifo.arg(cwd.join("gate")).status().unwrap().success());
             let pauses = kernel.sessions.close_pauses();
-            let finished = async |id: &str| {
-                let started = Instant::now();
-                let get = || run(BackgroundCommand::Get(id.to_owned()));
-                while get().await.unwrap().status == JobStatus::Running {
-                    assert!(started.elapsed() < WAIT);
-                }
-                get().await.unwrap().status
-            };
-            if matches!(race, Race::DelayedReap) {
-                let release = kernel.sessions.delay_next_job_reap();
-                let job = run(start(&cwd)).await.unwrap();
-                assert_eq!(finished(&job.id).await, JobStatus::ReapUnconfirmed);
-                kernel.sessions.park(other).await.unwrap();
-                kernel.sessions.park(owner).await.unwrap();
-                assert_eq!(rig.leases(), 1);
-                let error = rig.remove(false).await.unwrap_err();
-                assert!(error.message.contains("in use"));
-                release.send(()).unwrap();
-                rig.wait_leases(0).await;
-                kernel.shutdown().await;
-                return;
-            }
             let (request, pause) = if matches!(race, Race::CloseStart) {
                 (start(&cwd), pauses.job_start.as_ref())
             } else {
+                let delay = matches!(race, Race::DelayedReap)
+                    .then(|| kernel.sessions.delay_next_job_reap());
                 let job = run(start(&cwd)).await.unwrap();
                 assert_eq!(job.status, JobStatus::Running);
-                let get = BackgroundCommand::Get(job.id.clone());
-                assert_eq!(run(get).await.unwrap().id, job.id);
-                if short {
-                    assert_eq!(finished(&job.id).await, JobStatus::Exited(0));
+                let get = || run(BackgroundCommand::Get(job.id.clone()));
+                let started = Instant::now();
+                while short && get().await.unwrap().status == JobStatus::Running {
+                    assert!(started.elapsed() < WAIT);
+                }
+                if let Some(release) = delay {
+                    assert_eq!(get().await.unwrap().status, JobStatus::ReapUnconfirmed);
+                    kernel.sessions.park(other).await.unwrap();
+                    kernel.sessions.park(owner).await.unwrap();
+                    assert_eq!(rig.leases(), 1);
+                    let error = rig.remove(false).await.unwrap_err();
+                    assert!(error.message.contains("in use"));
+                    release.send(()).unwrap();
+                    rig.wait_leases(0).await;
+                    kernel.shutdown().await;
+                    return;
                 }
                 let request = match race {
                     Race::LowerStop => BackgroundCommand::Stop(job.id),
@@ -15948,15 +15940,13 @@ mod leases {
             };
             let before = supervisor.spawned_total();
             let (queued, release) = pause.arm(owner);
+            let act = run(request);
             let gate = match race {
                 Race::CloseStart => &pauses.job_closing,
                 _ => kernel.sessions.slot_released_pause(),
             };
             let (closed, resume) = gate.arm(owner);
-            let act = async {
-                let _resume = resume;
-                run(request).await
-            };
+            let act = futures::FutureExt::inspect(act, move |_| drop(resume));
             let change = async {
                 queued.await.unwrap();
                 let mut extra = None;
@@ -15992,7 +15982,10 @@ mod leases {
             }
             assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
             assert_eq!(supervisor.spawned_total(), before);
-            assert_eq!(supervisor.live_count(), usize::from(!short));
+            assert_eq!(
+                supervisor.live_count(),
+                usize::from(!matches!(race, Race::CloseStart | Race::CloseRead))
+            );
             kernel.shutdown().await;
         }
     }

@@ -6351,6 +6351,16 @@ does not prevent this. Lowering a session's permission mode cancels that
 session's jobs and starts supervised shutdown. It does not change the
 rights of a running process in place or cancel another session's jobs.
 
+| Event | Running job | Start still waiting for authority |
+| --- | --- | --- |
+| Stop | Fleet starts supervised shutdown. | Refused. |
+| Park (manual or automatic) | Continues. A new open can read retained results until they expire. | Refused for the old open. |
+| Close | Fleet starts supervised shutdown. | Refused. |
+| Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
+
+The detached waiter keeps the agent job's checkout lease with both slots.
+Removal reports the checkout in use until Fleet confirms exit.
+
 Fleet uses the base environment for session open, before harness settings,
 identity and routes. It keeps HOME, permitted owner variables and build edits.
 The only caller environment field is `path` (PATH, at most 16 KiB). Fleet

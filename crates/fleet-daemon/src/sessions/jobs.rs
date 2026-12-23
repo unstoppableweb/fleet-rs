@@ -127,6 +127,7 @@ impl Pool {
 }
 
 struct Reservation {
+    checkout: Option<Arc<super::env::Hold>>,
     open: OwnedSemaphorePermit,
     global: OwnedSemaphorePermit,
 }
@@ -142,7 +143,9 @@ enum Action {
 
 enum JobAccess {
     Local,
+    LocalStart(Arc<super::index::Live>),
     Session {
+        live: Arc<super::index::Live>,
         credentials: Arc<crate::credentials::Credentials>,
         session: SessionId,
         generation: u64,
@@ -154,8 +157,20 @@ enum JobAccess {
 
 impl JobAccess {
     fn checked<T>(&self, action: impl FnOnce() -> ServiceResult<T>) -> ServiceResult<T> {
+        let action = || {
+            if let Self::Session { live, .. } | Self::LocalStart(live) = self
+                && !matches!(live.phase(), Phase::Idle | Phase::Busy)
+            {
+                return Err(ServiceError::unavailable("session closed"));
+            }
+            action()
+        };
         match self {
             Self::Local => action(),
+            Self::LocalStart(live) => {
+                let _claim = live.job_claim();
+                action()
+            }
             Self::Session {
                 credentials,
                 session,
@@ -163,6 +178,7 @@ impl JobAccess {
                 root,
                 tree_only,
                 epoch,
+                ..
             } => credentials
                 .with_job_authority(*session, *generation, *root, *tree_only, *epoch, action)
                 .ok_or_else(stopped)?,
@@ -177,7 +193,7 @@ enum Inspection {
 }
 
 enum Command {
-    Start(Vec<String>, Authorize, super::env::Hold, Reply),
+    Start(Vec<String>, Authorize, Arc<super::env::Hold>, Reply),
     Inspect {
         id: String,
         kind: Inspection,
@@ -314,7 +330,10 @@ impl SessionManager {
             .settled_check(|| authorize(reach, caller, session, agent))
             .await?;
         let access = if caller.is_person() && !agent {
-            JobAccess::Local
+            match action {
+                Action::Start(..) => JobAccess::LocalStart(live.clone().ok_or_else(stopped)?),
+                _ => JobAccess::Local,
+            }
         } else {
             let current = live
                 .as_ref()
@@ -329,6 +348,7 @@ impl SessionManager {
                 _ => return Err(stopped()),
             };
             JobAccess::Session {
+                live: live.clone().ok_or_else(stopped)?,
                 credentials: Arc::clone(&self.env.deps.credentials),
                 session,
                 generation: current,
@@ -372,7 +392,7 @@ impl SessionManager {
                         row.harness.kind,
                     )
                 });
-                let hold = self.env.hold(checkout)?;
+                let hold = Arc::new(self.env.hold(checkout)?);
                 let mut prepared = if let Some(mut launch) = launch {
                     let outside = || {
                         ServiceError::invalid(
@@ -403,6 +423,7 @@ impl SessionManager {
                 } else {
                     Launch::legacy(cwd)
                 };
+                prepared.checkout = agent.then(|| Arc::clone(&hold));
                 prepared.access = access;
                 #[cfg(feature = "test-support")]
                 {
@@ -464,6 +485,7 @@ impl SessionManager {
 
 impl Reservation {
     fn forget(self) {
+        std::mem::forget(self.checkout);
         self.open.forget();
         self.global.forget();
     }
@@ -508,7 +530,7 @@ impl Registry {
     async fn serve(mut self, sessions: Arc<SessionManager>, mut rx: mpsc::Receiver<Command>) {
         let session = self.owner.0;
         let mut replies = HashMap::<String, Reply>::new();
-        let mut hold = None::<super::env::Hold>;
+        let mut hold = None::<Arc<super::env::Hold>>;
         loop {
             self.expire();
             if self.active.is_empty() {
@@ -606,6 +628,7 @@ impl Registry {
         }
         let pool = self.pool.clone();
         let permit = Reservation {
+            checkout: None,
             open: Arc::clone(&self.slots)
                 .try_acquire_owned()
                 .map_err(|_| full())?,
@@ -644,6 +667,7 @@ impl Registry {
             let closing = pool.shutdown.clone();
             let supervisor = pool.supervisor.clone();
             let Launch {
+                checkout,
                 cwd,
                 env,
                 limit,
@@ -653,6 +677,7 @@ impl Registry {
                 #[cfg(feature = "test-support")]
                 pause,
             } = launch;
+            let permit = Reservation { checkout, ..permit };
             let (child, permit) = tokio::task::spawn_blocking(move || {
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")

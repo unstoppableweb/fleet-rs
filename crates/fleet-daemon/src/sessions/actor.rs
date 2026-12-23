@@ -1324,6 +1324,7 @@ impl Registration {
     }
 
     fn unregister(&mut self) {
+        self.live.set_phase(Phase::Closing);
         let close = self.live.acp_close.lock();
         self.env.index.remove_live(&self.live);
         drop(close);
