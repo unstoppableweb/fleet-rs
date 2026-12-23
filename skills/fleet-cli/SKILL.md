@@ -929,10 +929,10 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   explicitly when you want fewer.
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.
-- `fleet wt rm <wt>` refuses while sessions are live, changes are uncommitted,
-  or Git status is unreadable for a nonempty checkout or a directory Fleet
-  cannot read. `--force` overrides these checks and discards uncommitted
-  work. Confirm with the user first.
+- Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
+  are uncommitted, or another repository is in the checkout's place. It also
+  refuses if something is there and Fleet cannot verify the folder or read Git status.
+  `--force` can discard uncommitted work. Confirm with the user first.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;

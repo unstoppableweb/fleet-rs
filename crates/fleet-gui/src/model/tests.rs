@@ -1295,6 +1295,62 @@ fn an_idle_session_with_background_work_is_waiting_not_idle() {
     assert!(!Model::default().is_waiting(&super::SessionRow::from(s)));
 }
 
+#[test]
+fn needs_you_counts_projects_and_reveals_the_blocked_delegate() {
+    let first = project("first");
+    let second = project("second");
+    let tree = worktree(&first);
+    let mut parent = session(Some(&first), Some(&tree), SessionState::Idle);
+    parent.pinned = true;
+    let approval = || SessionState::AwaitingApproval {
+        turn: TurnId::new(),
+    };
+    let delegate = child_of(&parent, approval());
+    let blocked = session(Some(&second), None, approval());
+    let mut stopped = session(Some(&first), Some(&tree), SessionState::Stopped);
+    stopped.pending_plan = Some(fleet_core::plan::PendingPlan {
+        request: fleet_core::RequestId::new(),
+        turn: TurnId::new(),
+        item: fleet_core::ItemId::new(),
+        implementing: None,
+        claim: None,
+    });
+    let mut other = unassigned_session("/srv/other", SessionState::Parked);
+    other.pending_plan = stopped.pending_plan;
+    let mut model = Model::default();
+    model.apply_all([
+        EventBody::ProjectUpserted(first.clone()),
+        EventBody::ProjectUpserted(second.clone()),
+        EventBody::WorktreeUpserted(tree),
+        EventBody::SessionUpserted(parent.clone()),
+        EventBody::SessionUpserted(delegate.clone()),
+        EventBody::SessionUpserted(blocked.clone()),
+        EventBody::SessionUpserted(stopped.clone()),
+        EventBody::SessionUpserted(other.clone()),
+    ]);
+    assert!(kinds(&model).contains('o'), "folded Other Sessions");
+    let needs = super::StateKind::AwaitingApproval;
+    let total =
+        model.project_counts(first.id).attention + model.project_counts(second.id).attention;
+    assert_eq!(total, 3);
+    let options = model.nav_options();
+    assert!(options.states.contains(&(needs, total as usize)));
+    assert!(options.states.contains(&(super::StateKind::Stopped, 1)));
+    model.update_nav_filter(|filter| filter.states.push(needs));
+    assert_eq!(model.nav_counts(), Some((4, 5)));
+    let rows = || model.rows().iter().map(|row| row.key);
+    for id in [parent.id, delegate.id, blocked.id, stopped.id, other.id] {
+        assert_eq!(rows().filter(|key| *key == NodeKey::Session(id)).count(), 1);
+    }
+    model.update_nav_filter(|filter| filter.projects.push(first.id));
+    assert_eq!(model.nav_counts(), Some((2, 5)));
+    model.apply_all([state_event(&delegate, SessionState::Idle)]);
+    assert_eq!(model.nav_counts(), Some((1, 5)));
+    assert_eq!(model.project_counts(first.id).attention, 1);
+    let parent_key = NodeKey::Session(parent.id);
+    assert!(!model.rows().iter().any(|row| row.key == parent_key));
+}
+
 /// A plan waiting for review needs the user (the attention count) but is no
 /// turn in flight: the restart-daemon dialog does not count it as one.
 #[test]

@@ -13,7 +13,9 @@ use std::path::Path;
 use fleet_core::WorktreeLabel;
 use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
 
-use super::files::{Loaded, Notes, is_dir, is_safe_segment, read_versioned};
+#[cfg(not(windows))]
+use super::files::is_dir;
+use super::files::{Loaded, Notes, is_safe_segment, read_versioned};
 use super::model::{
     IndexEntry, PluginRef, RepoEntry, Selections, WorkspaceConfig, WorkspaceIndex, WorkspaceKind,
     WorktreesFile,
@@ -187,7 +189,7 @@ fn workspace_items(
                 },
                 label: wt.label.clone(),
             })
-            .filter(|wt| is_dir(&wt.path) && wt.path.join(".git").exists())
+            .filter(|wt| is_checkout_dir(&wt.path))
             .collect()
     };
     match entry.kind {
@@ -247,9 +249,191 @@ struct ItemSpec<'a> {
     org: bool,
 }
 
+#[cfg(windows)]
+fn is_local_windows_drive(drive: u8) -> bool {
+    fleet_core::win_fs::ensure_fixed_local_drive_letter(drive).is_ok()
+}
+
+#[cfg(windows)]
+const POINTER_LIMIT: u64 = 16 * 1024;
+
+#[cfg(windows)]
+fn resolve_windows_entry_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> std::io::Result<(
+    std::path::PathBuf,
+    fleet_core::win_fs::StableFileId,
+    bool,
+    bool,
+)> {
+    use std::path::{Component, Prefix};
+
+    let handle = fleet_core::win_fs::resolve_local_reparse_handle_with(path, is_local_drive)?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&handle)?;
+    let id = fleet_core::win_fs::file_identity(&handle)?.stable_id()?;
+    let meta = handle.metadata()?;
+    let canon = fleet_core::win_fs::handle_final_path(&handle)?;
+    let out_drive = match canon.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    };
+    if !out_drive.is_some_and(is_local_drive) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must resolve to a local drive",
+        ));
+    }
+    Ok((canon, id, meta.is_file(), meta.is_dir()))
+}
+
+#[cfg(windows)]
+fn resolve_windows_dir_with(
+    path: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> std::io::Result<std::path::PathBuf> {
+    let (canon, _, _, is_dir) = resolve_windows_entry_with(path, is_local_drive)?;
+    if !is_dir {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
+    }
+    Ok(canon)
+}
+
+#[cfg(windows)]
+fn read_verified_git_pointer(
+    canon: &Path,
+    expected_id: fleet_core::win_fs::StableFileId,
+    prefix: &[u8],
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::io::Read as _;
+
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
+        canon,
+        fleet_core::win_fs::FILE_GENERIC_READ | fleet_core::win_fs::SYNCHRONIZE,
+        fleet_core::win_fs::SHARE_ALL,
+    )?;
+    if fleet_core::win_fs::file_identity(&file)?.stable_id()? != expected_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "git pointer changed during check",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(POINTER_LIMIT).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == POINTER_LIMIT {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+    let Some(rest) = line.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let raw = std::str::from_utf8(rest)
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?
+        .trim();
+    if raw.is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(Some(std::path::PathBuf::from(raw)))
+}
+
+#[cfg(windows)]
+fn ordinary_base_path(canon: &Path) -> std::io::Result<std::path::PathBuf> {
+    let raw = canon.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok(std::path::PathBuf::from(
+        fleet_core::win_fs::strip_verbatim(raw),
+    ))
+}
+
+#[cfg(windows)]
+fn verify_windows_git_entry_with(
+    canon: &Path,
+    is_local_drive: &mut dyn FnMut(u8) -> bool,
+) -> std::io::Result<()> {
+    let dot_git = resolve_windows_entry_with(&canon.join(".git"), is_local_drive)?;
+    let git_dir = if dot_git.2 {
+        let Some(target) = read_verified_git_pointer(&dot_git.0, dot_git.1, b"gitdir:")? else {
+            return Ok(());
+        };
+        let joined = ordinary_base_path(canon)?.join(target);
+        match resolve_windows_entry_with(&joined, is_local_drive) {
+            Ok((dir, _, _, _)) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    } else {
+        dot_git.0
+    };
+    let common_dir = match resolve_windows_entry_with(&git_dir.join("commondir"), is_local_drive) {
+        Ok((common_file, common_id, true, _)) => {
+            let Some(rel) = read_verified_git_pointer(&common_file, common_id, b"")? else {
+                return Ok(());
+            };
+            let joined = ordinary_base_path(&git_dir)?.join(rel);
+            match resolve_windows_entry_with(&joined, is_local_drive) {
+                Ok((dir, _, _, _)) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(_) => git_dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
+        Err(e) => return Err(e),
+    };
+    match resolve_windows_entry_with(&common_dir.join("config"), is_local_drive) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn is_checkout_dir_with(path: &Path, mut is_local_drive: impl FnMut(u8) -> bool) -> bool {
+    resolve_windows_dir_with(path, &mut is_local_drive)
+        .and_then(|canon| verify_windows_git_entry_with(&canon, &mut is_local_drive))
+        .is_ok()
+}
+
+fn is_checkout_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        is_checkout_dir_with(path, is_local_windows_drive)
+    }
+    #[cfg(not(windows))]
+    {
+        is_dir(path) && path.join(".git").exists()
+    }
+}
+
+enum CheckoutProbe {
+    Valid(Option<std::path::PathBuf>),
+    Missing,
+    NotGit,
+    #[cfg(windows)]
+    Disallowed,
+}
+
 /// Builds one project item and decides, from the files alone, whether the
 /// source can provide it.
 fn item(spec: ItemSpec<'_>, canonical_root: &Path, worktrees: Vec<WorktreeIntent>) -> SourceItem {
+    #[cfg(windows)]
+    {
+        item_with(spec, canonical_root, worktrees, is_local_windows_drive)
+    }
+    #[cfg(not(windows))]
+    {
+        item_with(spec, canonical_root, worktrees)
+    }
+}
+
+fn item_with(
+    spec: ItemSpec<'_>,
+    canonical_root: &Path,
+    worktrees: Vec<WorktreeIntent>,
+    #[cfg(windows)] mut is_local_drive: impl FnMut(u8) -> bool,
+) -> SourceItem {
     let ItemSpec {
         id,
         name,
@@ -268,30 +452,67 @@ fn item(spec: ItemSpec<'_>, canonical_root: &Path, worktrees: Vec<WorktreeIntent
 
     if repo_path.is_empty() || !path.is_absolute() {
         unavailable = Some("Canopy does not record a repository path for it".to_owned());
-    } else if !is_dir(path) {
-        facts.push(ImportFact::new("Repository", repo_path));
-        if remote_hint.is_none() {
-            unavailable = Some("The checkout no longer exists on disk".to_owned());
-        } else {
-            notes.push(ImportNote::info(
-                "The checkout is gone; fleet will clone it from the manifest's URL",
-            ));
-        }
-    } else if !path.join(".git").exists() {
-        facts.push(ImportFact::new("Repository", repo_path));
-        unavailable = Some("The folder is not a git repository".to_owned());
     } else {
-        managed = std::fs::canonicalize(path).is_ok_and(|p| path_within(&p, canonical_root));
-        facts.push(ImportFact::new("Repository", repo_path));
-        facts.push(ImportFact::new(
-            "Storage",
-            if managed {
-                "Clone kept by Canopy in its data directory"
-            } else {
-                "Your own checkout"
+        #[cfg(windows)]
+        let probed = match resolve_windows_dir_with(path, &mut is_local_drive) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                CheckoutProbe::Missing
+            }
+            Err(_) => CheckoutProbe::Disallowed,
+            Ok(canon) => match verify_windows_git_entry_with(&canon, &mut is_local_drive) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckoutProbe::NotGit,
+                Err(_) => CheckoutProbe::Disallowed,
+                Ok(()) => CheckoutProbe::Valid(Some(canon)),
             },
-        ));
-        repo = Some(path.to_path_buf());
+        };
+        #[cfg(not(windows))]
+        let probed = if !is_dir(path) {
+            CheckoutProbe::Missing
+        } else if !path.join(".git").exists() {
+            CheckoutProbe::NotGit
+        } else {
+            CheckoutProbe::Valid(std::fs::canonicalize(path).ok())
+        };
+        match probed {
+            CheckoutProbe::Missing => {
+                facts.push(ImportFact::new("Repository", repo_path));
+                if remote_hint.is_none() {
+                    unavailable = Some("The checkout no longer exists on disk".to_owned());
+                } else {
+                    notes.push(ImportNote::info(
+                        "The checkout is gone; fleet will clone it from the manifest's URL",
+                    ));
+                }
+            }
+            CheckoutProbe::NotGit => {
+                facts.push(ImportFact::new("Repository", repo_path));
+                unavailable = Some("The folder is not a git repository".to_owned());
+            }
+            #[cfg(windows)]
+            CheckoutProbe::Disallowed => {
+                facts.push(ImportFact::new("Repository", repo_path));
+                unavailable =
+                    Some("The checkout path must stay on a non-removable local drive".to_owned());
+            }
+            CheckoutProbe::Valid(canon) => {
+                managed = canon.is_some_and(|p| path_within(&p, canonical_root));
+                facts.push(ImportFact::new("Repository", repo_path));
+                facts.push(ImportFact::new(
+                    "Storage",
+                    if managed {
+                        "Clone kept by Canopy in its data directory"
+                    } else {
+                        "Your own checkout"
+                    },
+                ));
+                repo = Some(path.to_path_buf());
+            }
+        }
     }
     if org {
         facts.push(ImportFact::new("Origin", "Organization project"));
@@ -303,7 +524,13 @@ fn item(spec: ItemSpec<'_>, canonical_root: &Path, worktrees: Vec<WorktreeIntent
     // counts as inside.
     let (private, worktrees): (Vec<WorktreeIntent>, Vec<WorktreeIntent>) =
         worktrees.into_iter().partition(|wt| {
-            !std::fs::canonicalize(&wt.path).is_ok_and(|dir| !path_within(&dir, canonical_root))
+            #[cfg(windows)]
+            let dir = resolve_windows_dir_with(&wt.path, &mut is_local_drive)
+                .and_then(|d| verify_windows_git_entry_with(&d, &mut is_local_drive).map(|()| d))
+                .ok();
+            #[cfg(not(windows))]
+            let dir = std::fs::canonicalize(&wt.path).ok();
+            dir.is_none_or(|dir| path_within(&dir, canonical_root))
         });
     if !private.is_empty() {
         notes.push(ImportNote::info(format!(
@@ -377,5 +604,142 @@ mod tests {
             "git@github.com:o/r.git"
         );
         assert_eq!(strip_credentials(" ssh://git@h.test "), "ssh://h.test");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_item_refuses_disallowed_checkout_without_clone_fallback() {
+        fn make_spec(repo_path: &str) -> ItemSpec<'_> {
+            ItemSpec {
+                id: "project:demo".to_owned(),
+                name: "demo",
+                group: None,
+                repo_path,
+                remote_hint: Some("https://example.invalid/o/demo.git"),
+                org: false,
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_root =
+            std::fs::canonicalize(tmp.path().join("canopy")).unwrap_or_else(|_| {
+                std::fs::create_dir_all(tmp.path().join("canopy")).unwrap();
+                std::fs::canonicalize(tmp.path().join("canopy")).unwrap()
+            });
+        let local_repo = tmp.path().join("repo");
+        std::fs::create_dir_all(local_repo.join(".git")).unwrap();
+
+        // UNC checkout path is refused without touching disk or offering a manifest clone.
+        let unc = item_with(
+            make_spec(r"\\192.0.2.1\share\demo"),
+            &canonical_root,
+            Vec::new(),
+            is_local_windows_drive,
+        );
+        assert!(unc.unavailable.is_some());
+        assert!(matches!(&unc.intent, Intent::Project(p) if p.repo.is_none()));
+        assert_eq!(unc.notes.len(), 0);
+
+        // Existing checkout on a rejected drive is refused without offering a manifest clone.
+        let rejected = item_with(
+            make_spec(&local_repo.to_string_lossy()),
+            &canonical_root,
+            Vec::new(),
+            |_| false,
+        );
+        assert!(rejected.unavailable.is_some());
+        assert!(matches!(&rejected.intent, Intent::Project(p) if p.repo.is_none()));
+        assert_eq!(rejected.notes.len(), 0);
+
+        // Valid local checkout is accepted cleanly.
+        let ok = item_with(
+            make_spec(&local_repo.to_string_lossy()),
+            &canonical_root,
+            Vec::new(),
+            is_local_windows_drive,
+        );
+        assert!(ok.unavailable.is_none());
+        assert!(
+            matches!(&ok.intent, Intent::Project(p) if p.repo.as_deref() == Some(local_repo.as_path()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_linked_worktree_preflight_rejects_disallowed_gitdir_and_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canopy_dir = tmp.path().join("canopy");
+        std::fs::create_dir_all(&canopy_dir).unwrap();
+        let canonical_root = std::fs::canonicalize(&canopy_dir).unwrap();
+        let unc = r"\\192.0.2.1\share\repo\.git";
+
+        // Linked worktree whose `.git` file points `gitdir:` to UNC.
+        let bad_gitdir = tmp.path().join("bad_gitdir_wt");
+        std::fs::create_dir_all(&bad_gitdir).unwrap();
+        std::fs::write(bad_gitdir.join(".git"), format!("gitdir: {unc}\n")).unwrap();
+
+        // Linked worktree whose local `gitdir:` has `commondir` pointing to UNC.
+        let bad_common = tmp.path().join("bad_common_wt");
+        let bad_admin = tmp.path().join("bad_admin");
+        std::fs::create_dir_all(&bad_common).unwrap();
+        std::fs::create_dir_all(&bad_admin).unwrap();
+        std::fs::write(bad_common.join(".git"), "gitdir: ../bad_admin\n").unwrap();
+        std::fs::write(bad_admin.join("commondir"), format!("{unc}\n")).unwrap();
+
+        // Valid local linked worktree (`gitdir:` + `commondir` + local `config`).
+        let ok_repo = tmp.path().join("ok_repo");
+        let ok_admin = ok_repo.join(".git").join("worktrees").join("wt1");
+        let ok_wt = tmp.path().join("ok_wt");
+        std::fs::create_dir_all(&ok_admin).unwrap();
+        std::fs::create_dir_all(&ok_wt).unwrap();
+        std::fs::write(
+            ok_wt.join(".git"),
+            "gitdir: ../ok_repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(ok_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            ok_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
+        )
+        .unwrap();
+
+        assert!(!is_checkout_dir_with(&bad_gitdir, is_local_windows_drive));
+        assert!(!is_checkout_dir_with(&bad_common, is_local_windows_drive));
+        assert!(is_checkout_dir_with(&ok_wt, is_local_windows_drive));
+
+        // Rejecting the drive of a local linked worktree also skips it.
+        assert!(!is_checkout_dir_with(&ok_wt, |_| false));
+
+        // `item_with` retains only the valid local linked worktree.
+        let spec = ItemSpec {
+            id: "project:ok".to_owned(),
+            name: "ok",
+            group: None,
+            repo_path: &ok_repo.to_string_lossy(),
+            remote_hint: None,
+            org: false,
+        };
+        let worktrees = vec![
+            WorktreeIntent {
+                path: bad_gitdir,
+                label: None,
+            },
+            WorktreeIntent {
+                path: bad_common,
+                label: None,
+            },
+            WorktreeIntent {
+                path: ok_wt.clone(),
+                label: None,
+            },
+        ];
+        let built = item_with(spec, &canonical_root, worktrees, is_local_windows_drive);
+        assert!(built.unavailable.is_none());
+        let Intent::Project(p) = built.intent else {
+            panic!("expected project intent");
+        };
+        assert_eq!(p.worktrees.len(), 1);
+        assert_eq!(p.worktrees[0].path, ok_wt);
     }
 }

@@ -407,9 +407,9 @@ pub struct InstanceLock {
     swept_shared_session: bool,
 }
 
-/// Owned handle keeping the Windows instance lock alive across a blocking vault startup sweep.
+/// Owned handle keeping the Windows instance lock alive across blocking startup sweeps.
 #[cfg(windows)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct VaultSweepGuard {
     #[cfg_attr(
         not(test),

@@ -171,6 +171,8 @@ fn contextual_error(path: &Path, operation: &'static str, error: StoreError) -> 
     match error {
         // Filesystem boundaries already name the actual failing path and remedy.
         StoreError::Backup { .. } => error,
+        #[cfg(windows)]
+        StoreError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Unsupported => error,
         _ => namespace::error(path, operation, error),
     }
 }
@@ -378,7 +380,7 @@ fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
 #[derive(Debug)]
 struct LiveFiles {
     paths: Vec<PathBuf>,
-    pinned: Vec<Identity>,
+    pinned: Vec<namespace::LiveId>,
 }
 
 impl LiveFiles {
@@ -406,7 +408,7 @@ impl LiveFiles {
             pinned: Vec::new(),
         };
         for path in &live.paths {
-            if let Some(id) = namespace::path_identity(path)? {
+            if let Some(id) = namespace::path_live_id(path)? {
                 live.pinned.push(id);
             }
         }
@@ -417,15 +419,27 @@ impl LiveFiles {
         if self
             .pinned
             .iter()
-            .any(|id| id.device == identity.device && id.inode == identity.inode)
+            .any(|id| namespace::live_id_matches(*id, identity))
         {
             return Ok(true);
         }
         for path in &self.paths {
-            if let Some(weak) = namespace::path_identity(path)?
-                && weak.device == identity.device
-                && weak.inode == identity.inode
+            if let Some(weak) = namespace::path_live_id(path)?
+                && namespace::live_id_matches(weak, identity)
             {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(windows)]
+    fn protects_stable(&self, target: fleet_core::win_fs::StableFileId) -> io::Result<bool> {
+        if self.pinned.contains(&target) {
+            return Ok(true);
+        }
+        for path in &self.paths {
+            if namespace::path_live_id(path)? == Some(target) {
                 return Ok(true);
             }
         }

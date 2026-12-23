@@ -304,6 +304,7 @@ pub(super) fn read_head(path: &Path, limit: u64) -> std::io::Result<String> {
 }
 
 /// Whether `path` is an existing directory (symlinks followed).
+#[cfg(not(windows))]
 pub(super) fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
