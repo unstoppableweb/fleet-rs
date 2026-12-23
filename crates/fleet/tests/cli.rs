@@ -157,7 +157,7 @@ fn daemon_job_refuses_nested_fleet_before_connecting() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("no session credential"));
     assert!(fleet.daemon_pid().is_none());
 }

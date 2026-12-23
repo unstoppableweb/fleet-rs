@@ -257,6 +257,7 @@ mod tests {
         let text = format!("🔒{token}{token}a{other}");
         assert!(mask.contains(text.as_bytes()));
         assert!(!mask.contains(other.as_bytes()));
-        assert!(mask.apply(text) == format!("🔒[redacted][redacted]a{other}"));
+        let masked = mask.apply(text) == format!("🔒[redacted][redacted]a{other}");
+        assert!(masked);
     }
 }
