@@ -30,8 +30,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{
-    CallError, ClosePolicy, Command, Emitter, FirstTurn, HandoffParkCmd, RespondCmd, StartTurnCmd,
-    StartTurnOutcome, initial_prompt_failed,
+    CallError, ClosePolicy, Command, Emitter, FirstTurn, HandoffParkCmd, ParkGuard, RespondCmd,
+    StartTurnCmd, StartTurnOutcome, initial_prompt_failed,
 };
 use super::admission::Wait;
 use super::endpoint;
@@ -137,6 +137,16 @@ const ATTEMPT_WAIT: Duration = Duration::from_secs(3);
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static IGNORE_IMPLEMENT_DEADLINE: ();
+}
+
+#[cfg(test)]
+impl super::SessionManager {
+    pub(crate) fn start_mailbox_gates(&self) -> (&crate::test_gate::Gate, &crate::test_gate::Gate) {
+        (
+            &self.env.before_actor_mailbox_close,
+            &self.env.scheduled_command_queued,
+        )
+    }
 }
 
 /// The answer for an attempt that ended.
@@ -399,6 +409,13 @@ impl TurnPlan {
     const fn held_first(&self) -> bool {
         self.held_first || self.restart_continuation.is_some()
     }
+
+    fn restart_guard(&self) -> ParkGuard {
+        ParkGuard {
+            reach: self.guard.clone(),
+            dispatch_fence: self.dispatch_fence.clone(),
+        }
+    }
 }
 
 async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
@@ -470,8 +487,7 @@ impl Env {
                             super::check_wait_expiry(self.store(), id).await?;
                         }
                         let mut queued = false;
-                        let dequeued = plan
-                            .scheduled
+                        let dequeued = (plan.scheduled || continuation)
                             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
                         let sent = live
                             .call_then(
@@ -503,7 +519,7 @@ impl Env {
                                 || {
                                     queued = true;
                                     #[cfg(test)]
-                                    if plan.scheduled {
+                                    if plan.scheduled || continuation {
                                         self.scheduled_command_queued.signal(id);
                                     }
                                 },
@@ -646,13 +662,19 @@ impl Env {
                                     false,
                                     None,
                                     None,
-                                    Some((&live.generation, plan.guard.as_ref())),
+                                    Some((&live.generation, Some(&plan.restart_guard()))),
                                 )
                                 .await
                                 .map(|parked| restart_park = parked)
                             };
                             match parked {
                                 Ok(()) => {}
+                                Err(e)
+                                    if continuation
+                                        && e.unsent_cause == Some(UnsentCause::Superseded) =>
+                                {
+                                    return Err(e);
+                                }
                                 Err(e) if e.code == fleet_protocol::error::ErrorCode::Conflict => {
                                     // Became busy meanwhile, or the pending
                                     // handoff changed: try again.

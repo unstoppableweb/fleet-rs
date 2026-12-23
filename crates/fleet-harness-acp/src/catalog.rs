@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant as WallInstant};
 
 use compact_str::CompactString;
 use fleet_core::OperationId;
 use fleet_core::capabilities::SelectValueInfo;
 use fleet_harness::spi::{SelectTemplate, SelectTemplateSource};
-use fleet_proc::{Child, EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, EnvPolicy, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
@@ -17,14 +19,17 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use crate::AcpAgentConfig;
 use crate::driver::Changed;
-use crate::{AcpAgentConfig, checked_fleet_home, private_level};
+#[cfg(not(windows))]
+use crate::{checked_fleet_home, private_level};
 
 type Key = (CompactString, [u8; 32]);
 const WORKERS: usize = 2;
 const QUEUE: usize = 32;
 pub(crate) const MAX_CHOICES: usize = 1024;
 const HELPERS: usize = 8;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const LADDER: ShutdownLadder = ShutdownLadder {
     grace_stdin: Duration::ZERO,
     grace_term: Duration::from_millis(100),
@@ -231,16 +236,36 @@ struct Scratch(PathBuf, #[cfg(all(test, unix))] Option<tests::Gate>);
 
 impl Scratch {
     fn create(home: &Path, #[cfg(all(test, unix))] hooks: &Cleanup) -> Option<Self> {
-        let mut dir = checked_fleet_home(home).ok()?;
-        for level in ["acp", "catalog"] {
-            dir.push(level);
-            private_level(&dir).ok()?;
-        }
-        dir.push(OperationId::new().to_string());
-        let builder = &mut std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-        builder.create(&dir).ok()?;
+        #[cfg(windows)]
+        let dir = {
+            let abs_home = std::path::absolute(home).ok()?;
+            let home_h = fleet_core::win_fs::open_dir_walk_no_follow(&abs_home).ok()?;
+            fleet_core::win_fs::ensure_handle_on_local_disk(&home_h).ok()?;
+            drop(home_h);
+            fleet_core::win_ipc_acl::ensure_private_dir(&abs_home).ok()?;
+            let mut dir = abs_home;
+            for level in ["acp", "catalog"] {
+                dir.push(level);
+                fleet_core::win_ipc_acl::ensure_private_dir(&dir).ok()?;
+            }
+            dir.push(OperationId::new().to_string());
+            fleet_core::win_ipc_acl::ensure_private_dir(&dir).ok()?;
+            dir
+        };
+        #[cfg(not(windows))]
+        let dir = {
+            let mut dir = checked_fleet_home(home).ok()?;
+            for level in ["acp", "catalog"] {
+                dir.push(level);
+                private_level(&dir).ok()?;
+            }
+            dir.push(OperationId::new().to_string());
+            let builder = &mut std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+            builder.create(&dir).ok()?;
+            dir
+        };
         let home = Self(
             dir,
             #[cfg(all(test, unix))]
@@ -248,9 +273,28 @@ impl Scratch {
         );
         #[cfg(unix)]
         crate::plugin_dir::clear_acl(&home.0).ok()?;
+        #[cfg(not(windows))]
         private_level(&home.0).ok()?;
         Some(home)
     }
+}
+
+#[cfg(windows)]
+fn catalog_env(home: &Path) -> EnvPolicy {
+    let mut policy = EnvPolicy::clean()
+        .set("HOME", home)
+        .set("USERPROFILE", home);
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            policy = policy.set(key, val);
+        }
+    }
+    policy
+}
+
+#[cfg(not(windows))]
+fn catalog_env(home: &Path) -> EnvPolicy {
+    EnvPolicy::clean().set("HOME", home)
 }
 
 impl Drop for Scratch {
@@ -270,6 +314,34 @@ struct Helper {
     _lifetime: TaskTrackerToken,
 }
 
+fn wait_for_reap(reaped: impl Future<Output = Option<ExitKind>>, deadline: WallInstant) -> bool {
+    struct ReapWake(SyncSender<()>);
+
+    impl Wake for ReapWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let (wake, notified) = sync_channel(1);
+    let waker = Waker::from(Arc::new(ReapWake(wake)));
+    let mut context = Context::from_waker(&waker);
+    let mut reaped = std::pin::pin!(reaped);
+    loop {
+        if let Poll::Ready(status) = reaped.as_mut().poll(&mut context) {
+            return status.is_some();
+        }
+        let remaining = deadline.saturating_duration_since(WallInstant::now());
+        if remaining.is_zero() || notified.recv_timeout(remaining).is_err() {
+            return false;
+        }
+    }
+}
+
 async fn probe(
     agent: Arc<AcpAgentConfig>,
     spawn: impl FnOnce(SpawnSpec) -> Option<Child> + Send + 'static,
@@ -277,7 +349,12 @@ async fn probe(
     cleanup: Arc<Cleanup>,
     helper: Arc<Helper>,
 ) -> Option<Vec<SelectTemplate>> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let probe_reap_deadline = WallInstant::now()
+        + PROBE_TIMEOUT
+        + LADDER.grace_stdin
+        + LADDER.grace_term
+        + LADDER.grace_kill;
     let cancel = stop.clone();
     if !cleanup.agents.lock().insert(agent.id.clone()) {
         return None;
@@ -303,7 +380,7 @@ async fn probe(
             .args(&agent.catalog_args)
             .arg("--fleet-catalog-v1")
             .arg(agent.id.as_str())
-            .env(EnvPolicy::clean().set("HOME", &home.0))
+            .env(catalog_env(&home.0))
             .cwd(&home.0)
             .stdin(StdioMode::Null)
             .stderr(StdioMode::Null)
@@ -318,20 +395,14 @@ async fn probe(
         let child = spawn(spec)?;
         quarantine.unreaped = true;
         let reaped = child.reap_notification();
-        quarantine.unreaped = if let Err(child) = ready.send(child) {
-            // Child drop requests a gated kill. Bound the wait even if the
-            // runtime stopped driving the supervisor's reap task.
+        let reap_deadline = if let Err(child) = ready.send(child) {
             drop(child);
-            let (done, status) = std::sync::mpsc::sync_channel(1);
-            let waiter = tokio::spawn(async move {
-                let _ = done.send(reaped.await);
-            });
-            let confirmed = matches!(status.recv_timeout(LADDER.grace_kill), Ok(Some(_)));
-            waiter.abort();
-            !confirmed
+            WallInstant::now() + LADDER.grace_kill
         } else {
-            futures::executor::block_on(reaped).is_none()
+            // A successful handoff still needs time to run the probe and shutdown ladder.
+            probe_reap_deadline
         };
+        quarantine.unreaped = !wait_for_reap(reaped, reap_deadline);
         Some(())
     };
     let thread = std::thread::Builder::new().name("acp-catalog".into());
@@ -459,27 +530,110 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
 }
 
 #[cfg(test)]
+#[test]
+fn static_select_choice_limit() {
+    let choices: Vec<_> = (0..1025)
+        .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
+        .collect();
+    let offers = |count: usize| {
+        let doc = serde_json::json!({"version": 1, "configOptions": [{
+            "id": "extra", "name": "Extra", "type": "select", "category": "model",
+            "options": &choices[..count]
+        }]});
+        parse(doc.to_string().as_bytes())
+    };
+    assert!(offers(1024).is_some());
+    assert!(offers(1025).is_none());
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_scratch_home_enforces_private_dacl() {
+        let home = tempfile::tempdir().expect("create catalog test home");
+        assert!(Scratch::create(&home.path().join("missing")).is_none());
+
+        let scratch = Scratch::create(home.path()).expect("create Windows scratch home");
+        let leaf = scratch.0.clone();
+        let acp_dir = home.path().join("acp");
+        let catalog_dir = acp_dir.join("catalog");
+        for dir in [&acp_dir, &catalog_dir, &leaf] {
+            let handle = fleet_core::win_fs::open_dir_walk_no_follow(dir)
+                .expect("open scratch directory without reparse");
+            fleet_core::win_ipc_acl::verify_private_handle(&handle, true)
+                .expect("scratch directory must carry owner-only DACL");
+        }
+
+        let policy = catalog_env(&leaf);
+        let mut cmd = tokio::process::Command::new("unused");
+        policy.apply(&mut cmd);
+        let env: HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("HOME")),
+            Some(&Some(leaf.as_os_str().to_os_string()))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("USERPROFILE")),
+            Some(&Some(leaf.as_os_str().to_os_string()))
+        );
+        if std::env::var_os("SYSTEMROOT").is_some() {
+            assert!(env.contains_key(std::ffi::OsStr::new("SYSTEMROOT")));
+        }
+
+        drop(scratch);
+        assert!(!leaf.exists(), "scratch leaf must be removed on drop");
+    }
+
+    #[test]
+    fn windows_scratch_home_refuses_junction_root() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = tempfile::tempdir().expect("create junction test root");
+        let target = root.path().join("target");
+        let junction = root.path().join("junction-home");
+        std::fs::create_dir(&target).expect("create target dir");
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_JUNC_PATH -Target $env:FLEET_JUNC_TARGET | Out-Null",
+            ])
+            .env("FLEET_JUNC_PATH", &junction)
+            .env("FLEET_JUNC_TARGET", &target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("create junction via PowerShell");
+        assert!(status.success(), "junction creation failed: {status}");
+
+        let created = Scratch::create(&junction);
+        let _ = std::fs::remove_dir(&junction);
+        assert!(created.is_none(), "junction home must be refused");
+        assert!(
+            !target.join("acp").exists(),
+            "refused junction must not write into target"
+        );
+    }
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
     use std::sync::mpsc;
     use tokio::time::advance;
-
-    #[test]
-    fn static_select_choice_limit() {
-        let choices: Vec<_> = (0..1025)
-            .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
-            .collect();
-        let offers = |count: usize| {
-            let doc = serde_json::json!({"version": 1, "configOptions": [{
-                "id": "extra", "name": "Extra", "type": "select", "category": "model",
-                "options": &choices[..count]
-            }]});
-            parse(doc.to_string().as_bytes())
-        };
-        assert!(offers(1024).is_some());
-        assert!(offers(1025).is_none());
-    }
 
     #[derive(Debug)]
     pub(super) struct Gate {
@@ -810,6 +964,89 @@ mod tests {
             assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
             until(|| catalog.task_count() == 0, "retry did not finish").await;
             assert_eq!(catalog.supervisor.spawned_total(), 2);
+        });
+    }
+
+    #[test]
+    fn late_handoff_releases_quarantine_after_reap() {
+        late_handoff(true);
+    }
+
+    #[test]
+    fn late_handoff_times_out_without_reap() {
+        late_handoff(false);
+    }
+
+    fn late_handoff(confirm_reap: bool) {
+        let (_home, agent, catalog) = fixture();
+        let reaper = paused_runtime();
+        let handle = reaper.handle().clone();
+        let supervisor = catalog.supervisor.clone();
+        let (resume, gate) = mpsc::channel();
+        let workers = paused_runtime();
+        let mut reap_notification = None;
+        workers.block_on(async {
+            let (ready, started) = oneshot::channel();
+            catalog.warm_with(&agent, Arc::default(), move |spec| {
+                let _entered = handle.enter();
+                let child = supervisor.spawn(spec).unwrap();
+                ready.send(child.reap_notification()).ok()?;
+                gate.recv().ok()?;
+                Some(child)
+            });
+            // Keep the clock paused until the spawn hook reaches the gate.
+            until(|| !started.is_empty(), "spawn hook did not reach its gate").await;
+            let reaped = started.await.expect("spawn hook lost its reap observer");
+            advance(Duration::from_millis(3_001)).await;
+            until(|| catalog.tasks.is_empty(), "setup held a catalog worker").await;
+            assert_eq!(catalog.slots.available_permits(), WORKERS);
+            reap_notification = Some(reaped);
+        });
+        drop(workers);
+
+        let workers = paused_runtime();
+        workers.block_on(async {
+            advance(Duration::from_secs(120)).await;
+            catalog.warm(&agent, Arc::default());
+            assert_eq!(catalog.tasks.len(), 0, "restarted before confirmed reap");
+        });
+        if confirm_reap {
+            let reaped = reap_notification.expect("spawn hook did not publish reap observer");
+            let mut reaped = std::pin::pin!(reaped);
+            reaper.block_on(until(
+                || match reaped.as_mut().now_or_never() {
+                    Some(status) => {
+                        assert!(status.is_some(), "supervisor lost reap proof");
+                        true
+                    }
+                    None => false,
+                },
+                "supervisor did not deliver reap proof",
+            ));
+        }
+        resume.send(()).unwrap();
+        workers.block_on(async {
+            until(
+                || catalog.task_count() == 0,
+                "late handoff helper did not drain",
+            )
+            .await;
+            assert_eq!(catalog.helpers.available_permits(), HELPERS);
+            catalog.warm(&agent, Arc::default());
+            if confirm_reap {
+                assert_eq!(catalog.tasks.len(), 1, "retry blocked after reap");
+            } else {
+                assert_eq!(
+                    catalog.supervisor.live_count(),
+                    1,
+                    "reaper unexpectedly ran"
+                );
+                assert!(
+                    catalog.cleanup.agents.lock().contains(&agent.id),
+                    "reap timeout cleared quarantine"
+                );
+                assert_eq!(catalog.tasks.len(), 0, "retry admitted without reap proof");
+            }
         });
     }
 }

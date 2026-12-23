@@ -1603,6 +1603,19 @@ impl Rig {
         }
     }
 
+    /// Forks a source whose last turn is done. The daemon settles the history
+    /// just after the committed row reads idle; until then a fork is refused.
+    async fn fork_settled(&self, id: SessionId) -> Session {
+        wait::wait_for("fork of a settled history", || async {
+            match self.fork(id).await {
+                Ok(fork) => Some(fork),
+                Err(error) if error.message.contains("unsettled history") => None,
+                Err(error) => panic!("fork refused: {error}"),
+            }
+        })
+        .await
+    }
+
     /// A tab that has finished one turn.
     async fn tab_with_history(&self, agent: &str, prompt: &str) -> Session {
         let session = self.tab(agent).await;
@@ -1610,6 +1623,169 @@ impl Rig {
         self.wait_turn_done(session.id, turn).await;
         self.kernel.sessions.get(session.id).await.unwrap()
     }
+
+    async fn record_label_change(&self, id: SessionId, phase: &str) -> Item {
+        // Creation is the only label API. Seed the row and its history together
+        // while the session is parked so there is no live row to overwrite it.
+        self.kernel.sessions.park(id).await.unwrap();
+        let mut row = self.kernel.sessions.get(id).await.unwrap();
+        row.labels = serde_json::from_value(serde_json::json!({"phase": phase})).unwrap();
+        let item = Item {
+            id: ItemId::new(),
+            turn: None,
+            native_id: None,
+            body: ItemBody::SessionLabels {
+                at: fleet_core::Timestamp::now(),
+                labels: row.labels.clone(),
+            },
+            parent: None,
+            order: None,
+            created_at: None,
+            source: None,
+        };
+        self.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::Batch(vec![
+                fleet_store::WriteCmd::UpsertSession(row),
+                fleet_store::WriteCmd::UpsertItem {
+                    session: id,
+                    item: item.clone(),
+                },
+            ]))
+            .await
+            .unwrap();
+        item
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_reports_a_legacy_itemless_turn_as_conflict() {
+    let rig = rig().await;
+    let source = rig
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            request("fake:chunks=2,interval_ms=0", Some(rig.worktree), None),
+        )
+        .await
+        .unwrap();
+    let mut sub = subscribe(&rig.kernel);
+    let turn = rig
+        .send(source.id, "record a native fork point")
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let Some(Delivery::Event(entry)) = sub.next().await else {
+                panic!("expected the committed idle row");
+            };
+            if matches!(entry.body.as_ref(), EventBody::SessionUpserted(row)
+                if row.id == source.id && row.state == SessionState::Idle
+                    && row.last_turn.as_ref().is_some_and(|last| last.turn == turn))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    rig.kernel.sessions.park(source.id).await.unwrap();
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.execute(
+        "INSERT INTO turns (session_id, turn_id, started_at, ended_at) VALUES (?1, ?2, 1, 2)",
+        rusqlite::params![source.id.as_bytes(), TurnId::new().as_bytes()],
+    )
+    .unwrap();
+
+    let error = rig.fork(source.id).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+    assert!(error.message.contains("legacy turn"), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_inherits_labels_without_their_transcript_items() {
+    let rig = rig().await;
+    let mut req = request("fake:chunks=2,interval_ms=0", Some(rig.worktree), None);
+    req.labels = serde_json::from_value(serde_json::json!({"phase": "plan"})).unwrap();
+    let source = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    let mut sub = subscribe(&rig.kernel);
+    let turn = rig
+        .send(source.id, "remember session_labels")
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let Some(Delivery::Event(entry)) = sub.next().await else {
+                panic!("expected the committed idle row");
+            };
+            if matches!(entry.body.as_ref(), EventBody::SessionUpserted(row)
+                if row.id == source.id && row.state == SessionState::Idle
+                    && row.last_turn.as_ref().is_some_and(|last| last.turn == turn))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let source_change = rig.record_label_change(source.id, "build").await;
+    let history = rig.transcript(source.id).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|item| matches!(item.body, ItemBody::SessionLabels { .. }))
+            .count(),
+        2
+    );
+    assert!(history.iter().any(|item| item.id == source_change.id));
+
+    let fork = rig.fork_settled(source.id).await;
+    let fork_id = fork.id;
+    let fork_row = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::sessions::get(conn, fork_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fork_row.labels.get("phase"), Some("build"));
+    assert_eq!(fork.labels, fork_row.labels);
+    assert_eq!(fork.last_turn.as_ref().map(|last| last.turn), Some(turn));
+    let messages = |items: &[Item]| {
+        items
+            .iter()
+            .filter(|item| matches!(item.body, ItemBody::Message { .. }))
+            .map(|item| (item.id, item.turn, item.body.clone()))
+            .collect::<Vec<_>>()
+    };
+    let inherited = rig.transcript(fork_id).await;
+    assert_ne!(messages(&history).len(), 0);
+    assert_eq!(messages(&inherited), messages(&history));
+    assert!(
+        inherited
+            .iter()
+            .all(|item| !matches!(item.body, ItemBody::SessionLabels { .. }))
+    );
+
+    let change = rig.record_label_change(fork_id, "review").await;
+    let fork_history = rig.transcript(fork_id).await;
+    let label_items: Vec<_> = fork_history
+        .iter()
+        .filter(|item| matches!(item.body, ItemBody::SessionLabels { .. }))
+        .map(|item| (item.id, &item.body))
+        .collect();
+    assert_eq!(label_items, [(change.id, &change.body)]);
+    let fork_row = rig.kernel.sessions.get(fork_id).await.unwrap();
+    assert_eq!(fork_row.labels.get("phase"), Some("review"));
+    assert_eq!(rig.transcript(source.id).await, history);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1623,7 +1799,7 @@ async fn a_fork_carries_the_history_into_a_new_tab_beside_its_source() {
     assert_ne!(history.len(), 0);
     let mut sub = subscribe(&rig.kernel);
 
-    let fork = rig.fork(source.id).await.unwrap();
+    let fork = rig.fork_settled(source.id).await;
 
     assert_ne!(fork.id, source.id);
     assert_eq!(fork.title, format!("{} (fork)", source.title));
@@ -1696,7 +1872,7 @@ async fn a_fork_carries_the_history_into_a_new_tab_beside_its_source() {
     assert!(forked.windows(2).all(|w| w[0].order < w[1].order));
     assert_eq!(texts(&rig.transcript(source.id).await), texts(&history));
     // A fork of a fork is not suffixed twice.
-    assert_eq!(rig.fork(fork.id).await.unwrap().title, fork.title);
+    assert_eq!(rig.fork_settled(fork.id).await.title, fork.title);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

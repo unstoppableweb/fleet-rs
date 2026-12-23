@@ -3972,6 +3972,7 @@ struct Probe {
     mcp_http: bool,
     opened_forks: std::sync::Mutex<Vec<(SessionId, NativeRef, fleet_harness::ResumeMode)>>,
     acp: bool,
+    acp_journal: bool,
     claude: bool,
     codex: bool,
     acp_latest_fork: std::sync::Mutex<Option<TurnId>>,
@@ -4177,6 +4178,10 @@ fn probe_registry(probe: &Arc<Probe>, resume: bool) -> DriverRegistry {
 
 #[async_trait]
 impl HarnessDriver for ProbeDriver {
+    fn uses_acp_journal(&self) -> bool {
+        self.probe.acp_journal
+    }
+
     fn agents(&self) -> Vec<fleet_harness::AgentInfo> {
         if !self.probe.antigravity_preset {
             return Vec::new();
@@ -12704,6 +12709,18 @@ async fn model_guard_gate_fork_restart_discards_an_unpublished_copy_and_known_na
         id: Some("synthetic-unpublished-child".into()),
         ..NativeRef::default()
     };
+    let copy = rig
+        .kernel
+        .deps
+        .store
+        .prepare_transcript_copy(
+            source,
+            child,
+            Some(original.last_turn.as_ref().unwrap().turn),
+            None,
+        )
+        .await
+        .unwrap();
     rig.kernel
         .deps
         .store
@@ -12714,11 +12731,7 @@ async fn model_guard_gate_fork_restart_discards_an_unpublished_copy_and_known_na
                 endpoint: original.endpoint,
             },
             WriteCmd::RecordForkNative(child, native.clone()),
-            WriteCmd::CopyTranscript {
-                from: source,
-                to: child,
-                through: Some(original.last_turn.as_ref().unwrap().turn),
-            },
+            copy,
             WriteCmd::RecordForkCommit(child),
         ]))
         .await
@@ -14823,19 +14836,198 @@ mod leases {
 
     #[tokio::test]
     async fn slack_account_owns_threads_and_replies() {
+        use fleet_store::WriteCmd::UpsertTurn;
+        use serde_json::json;
         let (rig, provider) = slack_rig().await;
         let remote = rig.kernel.remote_control();
         let send = || remote.deliver_slack("one", "thread", "msg", "hi", || true);
         sign_in(&rig.kernel.deps.canopy).await;
         slack_settings(&rig.kernel, rig.worktree, true, true).await;
         let first = send().await.unwrap();
-        slack_idle(&rig.kernel, &first, None).await;
+        let kernel = &rig.kernel;
+        let turn = slack_idle(kernel, &first, None).await;
+        let raw = first["entityId"].as_str().unwrap();
+        let id = raw.parse().unwrap();
+        let read = async |chat: &str, message: &str| {
+            let result = remote.read_slack(None, chat, message, || true);
+            result.await.map(|(reply, access)| {
+                let value = reply.to_json();
+                if value["state"] == "not_found" {
+                    assert!(access(), "Missing reply");
+                }
+                value
+            })
+        };
+        let missing = Ok(json!({"state":"not_found"}));
+        assert_eq!(read(raw, "msg").await, missing, "Direct session");
+        assert_eq!(read("thread", "other").await, missing);
+        let stale = Some((0, String::new()));
+        let unknown = remote.read_slack(stale, "thread", "other", || true);
+        assert!(unknown.await.is_err(), "Unknown message owner");
+        let checks = AtomicU64::new(0);
+        let open = || checks.fetch_add(1, Ordering::SeqCst) == 0;
+        let late = remote.read_slack(None, "thread", "msg", open);
+        assert!(late.await.is_err(), "Late disconnect");
+        remote.advance_slack_time();
+        let next = remote.deliver_slack("two", "thread", "next", "!fail test", || true);
+        next.await.unwrap();
+        let failed = slack_idle(kernel, &first, Some(turn)).await;
+        wait::turn_ended(kernel, id, failed).await;
+        let done = json!({"state":"completed","worktreeId":rig.worktree});
+        assert_eq!(read("thread", "msg").await.unwrap(), done);
+        let failure = read("thread", "next").await.unwrap();
+        assert_eq!(failure["state"], "failed");
+        let store = &kernel.deps.store;
+        for (key, message, expected) in [(failed, "next", "failed"), (turn, "msg", "queued")] {
+            let record = store.read(move |db| fleet_store::turns::get(db, id, key));
+            let saved = record.await.unwrap().unwrap();
+            let mut entry = saved.clone();
+            entry.outcome = Some(TurnOutcome::Interrupted);
+            store.write(UpsertTurn(entry.clone())).await.unwrap();
+            let status = read("thread", message).await.unwrap();
+            assert_eq!(status["state"], "cancelled", "Stored outcome {message}");
+            entry.outcome = None;
+            entry.ended_at = None;
+            entry.native_end = None;
+            store.write(UpsertTurn(entry)).await.unwrap();
+            let status = read("thread", message).await.unwrap();
+            assert_eq!(status["state"], expected, "Pending outcome {message}");
+            store.write(UpsertTurn(saved)).await.unwrap();
+        }
+        remote.advance_slack_time();
+        let next = remote.deliver_slack("three", "other", "msg", "hi", || true);
+        slack_idle(kernel, &next.await.unwrap(), None).await;
+        let other = remote.read_slack(None, "other", "msg", || true);
+        let (_, visible) = other.await.unwrap();
+        let prepare = || remote.read_slack(None, "thread", "msg", || true);
+        let (_, access) = prepare().await.unwrap();
+        wait_for("Open tab", || async { access().then_some(()) }).await;
+        let mut pending = std::pin::pin!(prepare());
+        assert!(futures::poll!(&mut pending).is_pending());
+        let tab = |hidden| kernel.sessions.update(id, None, Some(hidden), None);
+        let mut close = std::pin::pin!(tab(true));
+        assert!(futures::poll!(&mut close).is_pending());
+        assert!(!access(), "Status at tab close");
+        wait_for("Other tab", || async { visible().then_some(()) }).await;
+        assert!(prepare().await.is_err(), "Status during close");
+        assert_eq!(read("thread", "other").await, missing, "Closing tab");
+        close.await.unwrap();
+        assert_eq!(read("thread", "other").await, missing, "Hidden tab");
+        assert!(prepare().await.is_err(), "Hidden status");
+        tab(false).await.unwrap();
+        assert!(pending.await.is_err(), "Status across close");
+        let (_, fresh) = prepare().await.expect("Status on reopen");
+        wait_for("Open tab", || async { fresh().then_some(()) }).await;
+        assert!(!access(), "Status before reopen");
+        for (enabled, master) in [(false, true), (true, false)] {
+            slack_settings(kernel, rig.worktree, enabled, master).await;
+            let off = Err("This computer isn't listening for Slack mentions yet.");
+            assert_eq!(read("thread", "msg").await, off, "Read switch");
+            assert_eq!(read("thread", "other").await, off, "Unknown message switch");
+        }
+        slack_settings(kernel, rig.worktree, true, true).await;
         provider.second_account.store(true, Ordering::SeqCst);
         sign_in(&rig.kernel.deps.canopy).await;
+        assert_eq!(read("thread", "msg").await, missing, "Foreign thread");
         let second = send().await.unwrap();
         assert_eq!(second["outcome"], "applied");
         assert_ne!(first["entityId"], second["entityId"], "Slack account");
         rig.kernel.shutdown().await;
+    }
+
+    async fn slack_thread(kernel: &Kernel, target: WorktreeId) -> SessionId {
+        sign_in(&kernel.deps.canopy).await;
+        slack_settings(kernel, target, true, true).await;
+        let remote = kernel.remote_control();
+        let send = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let first = send.await.unwrap();
+        let id = first["entityId"].as_str().unwrap().parse().unwrap();
+        let turn = slack_idle(kernel, &first, None).await;
+        wait::turn_ended(kernel, id, turn).await;
+        id
+    }
+
+    #[tokio::test]
+    async fn slack_status_tracks_thread_changes() {
+        let (rig, _provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let id = slack_thread(kernel, rig.worktree).await;
+        let remote = kernel.remote_control();
+        let prepare = async || {
+            let status = remote.read_slack(None, "thread", "msg", || true);
+            let (reply, access) = status.await.unwrap();
+            assert_eq!(reply.to_json()["state"], "completed");
+            wait_for("Open checkout", || async { access().then_some(()) }).await;
+            access
+        };
+        let before = prepare().await;
+        remote.advance_slack_time();
+        let (ready, resume) = remote.pause_slack();
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let open = active.clone();
+        let send = remote.deliver_slack("two", "other", "msg", "hi", move || {
+            open.load(Ordering::Acquire)
+        });
+        let change = async {
+            tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+            assert!(remote.slack_slots_match(2).await);
+            assert!(!before(), "Thread insert");
+            let during = prepare().await;
+            active.store(false, Ordering::Release);
+            resume.send(()).unwrap();
+            during
+        };
+        let (reply, during) = tokio::join!(send, change);
+        let off = Err("This computer isn't listening for Slack mentions yet.");
+        assert_eq!(reply, off);
+        assert!(remote.slack_slots_match(1).await);
+        assert!(!during(), "Thread rollback");
+        kernel.sessions.stop(id).await.unwrap();
+        let stopped = prepare().await;
+        remote.advance_slack_time();
+        let next = remote.deliver_slack("three", "thread", "msg", "hi", || false);
+        assert_eq!(next.await, off);
+        assert!(remote.slack_slots_match(0).await);
+        assert!(!stopped(), "Thread prune");
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_status_starts_empty_with_invalid_turn_data() {
+        let (rig, provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let id = slack_thread(kernel, rig.worktree).await;
+        let remote = kernel.remote_control();
+        let status = remote.read_slack(None, "thread", "msg", || true);
+        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutKv {
+                key: format!("remote.slack-turns/{}", provider.origin.key()),
+                value: b"[".to_vec(),
+            })
+            .await
+            .unwrap();
+        kernel.shutdown().await;
+        let open = fleet_daemon::test_support::open(
+            Paths::new(&kernel.deps.paths.home),
+            (*kernel.deps.config).clone(),
+            slack_drivers(),
+            Supervisor::new(),
+        );
+        let reopened = tokio::time::timeout(WAIT, open)
+            .await
+            .unwrap()
+            .expect("Local startup with invalid Slack turns");
+        assert_eq!(reopened.sessions.get(id).await.unwrap().id, id);
+        let restored = reopened.remote_control();
+        assert!(restored.slack_slots_match(1).await);
+        let status = restored.read_slack(None, "thread", "msg", || true);
+        let (reply, access) = status.await.unwrap();
+        assert!(access());
+        assert_eq!(reply.to_json(), serde_json::json!({"state":"not_found"}));
+        reopened.shutdown().await;
     }
 
     #[tokio::test]
@@ -14843,6 +15035,25 @@ mod leases {
         let (rig, _provider) = slack_rig().await;
         let credentials = &rig.kernel.deps.credentials;
         sign_in(&rig.kernel.deps.canopy).await;
+        let remote = rig.kernel.remote_control();
+        let send = async |command: &str| {
+            remote.advance_slack_time();
+            let send = remote.deliver_slack(command, "thread", "msg", "hi", || true);
+            let reply = send.await.unwrap();
+            let turn = slack_idle(&rig.kernel, &reply, None).await;
+            let id = reply["entityId"].as_str().unwrap().parse().unwrap();
+            wait::turn_ended(&rig.kernel, id, turn).await;
+            id
+        };
+        let prepare = async || {
+            let status = remote.read_slack(None, "thread", "msg", || true);
+            let (reply, access) = status.await.unwrap();
+            assert_eq!(reply.to_json()["state"], "completed");
+            wait_for("Open checkout", || async { access().then_some(()) }).await;
+            access
+        };
+        slack_settings(&rig.kernel, rig.worktree, true, true).await;
+        let id = send("one").await;
         for (target, enabled, master) in [
             (WorktreeId::new(), true, true),
             (rig.worktree, false, true),
@@ -14851,9 +15062,37 @@ mod leases {
             slack_settings(&rig.kernel, rig.worktree, true, true).await;
             let before = credentials.authority_generation();
             assert!(credentials.authority_settled(before));
+            let access = prepare().await;
             slack_settings(&rig.kernel, target, enabled, master).await;
+            assert!(!access(), "Queued Slack {enabled} {master}");
             assert!(credentials.authority_settled(before), "Slack authority");
         }
+        slack_settings(&rig.kernel, rig.worktree, true, true).await;
+        let trees = &rig.kernel.worktrees;
+        let current = prepare().await;
+        trees.set_draining(rig.worktree, true).unwrap();
+        assert!(!current(), "Status during drain");
+        let known = remote.read_slack(None, "thread", "msg", || true);
+        assert!(known.await.is_err(), "Checkout status");
+        let unknown = remote.read_slack(None, "thread", "other", || true);
+        let (reply, access) = unknown.await.expect("Unknown message during drain");
+        assert_eq!(reply.to_json(), serde_json::json!({"state":"not_found"}));
+        assert!(access(), "Unknown message reply");
+        trees.set_draining(rig.worktree, false).unwrap();
+        rig.kernel.sessions.park(id).await.unwrap();
+        let src = rig.tmp.path().join("src");
+        let ctx = RequestCtx::internal();
+        let target = trees.attach(&ctx, rig.project, src, None).await.unwrap();
+        slack_settings(&rig.kernel, target.worktree.id, true, true).await;
+        let id = send("two").await;
+        rig.kernel.sessions.park(id).await.unwrap();
+        let attached = prepare().await;
+        trees.detach(target.worktree.id, false).await.unwrap();
+        assert!(!attached(), "Status after detach");
+        slack_settings(&rig.kernel, rig.worktree, true, true).await;
+        let parked = prepare().await;
+        rig.remove(true).await.unwrap();
+        assert!(!parked(), "Status after removal");
         rig.kernel.shutdown().await;
     }
 
@@ -15210,6 +15449,8 @@ mod leases {
         assert_eq!(more.await, full, "Slack capacity");
         let index = &reopened.worktrees;
         assert!(index.observe_checkout(rig.worktree, || {}).await);
+        let check = restored.read_slack(None, &thread, "m", || true);
+        assert_eq!(check.await.unwrap().0.to_json()["state"], "completed");
         restored.advance_slack_time();
         let again = restored.deliver_slack("again", &thread, "m", "hi", || true);
         let resumed = again.await.unwrap();
@@ -15217,6 +15458,8 @@ mod leases {
         assert_eq!(resumed["entityId"], reply["entityId"], "Slack restart");
         slack_idle(&reopened, &resumed, parked.last_turn.map(|last| last.turn)).await;
         reopened.sessions.stop(id).await.unwrap();
+        let stopped = restored.read_slack(None, &thread, "m", || true);
+        assert_eq!(stopped.await.unwrap().0.to_json()["closed"], true);
         restored.advance_slack_time();
         let fresh = restored.deliver_slack("fresh", &thread, "m", "hi", || true);
         assert_ne!(fresh.await.unwrap()["entityId"], reply["entityId"]);
@@ -15231,6 +15474,39 @@ mod leases {
             Supervisor::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn failed_acp_start_discards_inherited_consent() {
+        use crate::plugins::{install_notes, notes_patch};
+        use fleet_daemon::plugins::SelectionChange;
+
+        let probe = Arc::new(Probe {
+            acp: true,
+            acp_journal: true,
+            ..Probe::default()
+        });
+        *probe.open_failure.lock().unwrap() = Some(HarnessError::Unavailable("offline".into()));
+        let rig = wt_rig(Limits::default(), probe_registry(&probe, true)).await;
+        let kernel = &rig.kernel;
+        let digest = install_notes(kernel, &rig.tmp.path().join("notes")).await;
+        let plugins = &kernel.deps.plugins;
+        let change = SelectionChange::Patch(notes_patch(&digest, "declared"));
+        let project = rig.project;
+        let defaults = plugins
+            .change_project_selection(project, change)
+            .await
+            .unwrap();
+        let mut request = rig.create_in_worktree(Some("synthetic"));
+        request.harness.kind = HarnessKind::Acp;
+        let ctx = RequestCtx::internal();
+        assert!(kernel.sessions.create(&ctx, request).await.is_err());
+        assert!(probe.open_failure.lock().unwrap().is_none());
+        let store = &kernel.deps.store;
+        let selections = store.read(fleet_store::plugins::selections).await.unwrap();
+        assert_eq!(selections.len(), 1);
+        assert_eq!(plugins.project_selection(project).await.unwrap(), defaults);
+        kernel.shutdown().await;
     }
 
     async fn wt_rig_at(limits: Limits, drivers: DriverRegistry, canopy_origin: Origin) -> WtRig {

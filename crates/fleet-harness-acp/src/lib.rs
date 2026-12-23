@@ -44,9 +44,9 @@ mod env;
 mod guard;
 mod lifecycle;
 mod limits;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod plugin_dir;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod plugin_dir {
     use std::path::{Path, PathBuf};
 
@@ -78,6 +78,10 @@ mod plugin_dir {
     pub(crate) fn is_same_folder(_dir: &Path, _id: (u64, u64)) -> bool {
         false
     }
+
+    pub(crate) fn hide_home(error: &str, _home: &Path) -> String {
+        error.to_owned()
+    }
 }
 mod pool;
 mod question_form;
@@ -100,5 +104,5 @@ pub use env::spawn_env_for_test;
 pub use plugin_dir::{checked_fleet_home, private_level};
 pub use session::AcpSession;
 
-#[cfg(all(unix, test))]
+#[cfg(all(any(unix, windows), test))]
 use ::tempfile as test_tempdir;

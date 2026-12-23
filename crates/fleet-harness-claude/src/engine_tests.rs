@@ -782,6 +782,11 @@ async fn attachments_reach_the_cli_and_the_transcript_keeps_their_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let mut r = rig(RigOptions::default());
     let owner = r.shared.session;
+    #[cfg(windows)]
+    let home = std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(
+        &dir.path().canonicalize().unwrap().to_string_lossy(),
+    ));
+    #[cfg(not(windows))]
     let home = dir.path().canonicalize().unwrap();
     let folder = home.join("attachments").join(owner.to_string());
     std::fs::create_dir_all(&folder).unwrap();
@@ -975,6 +980,12 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
     for version in [None, Some("2.1.247"), Some("2.1.248")] {
         let mut rig = rig(RigOptions::default());
         let owner = rig.shared.session;
+        #[cfg(windows)]
+        let home = std::path::PathBuf::from(fleet_core::win_fs::strip_verbatim(
+            &dir.path().canonicalize().unwrap().to_string_lossy(),
+        ))
+        .join("copy@home");
+        #[cfg(not(windows))]
         let home = dir.path().canonicalize().unwrap().join("copy@home");
         let path = home
             .join("attachments")

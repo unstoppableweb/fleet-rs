@@ -643,14 +643,20 @@ fn fork_write_result(
     source: SessionId,
     written: fleet_store::Result<fleet_store::WriteOutcome>,
 ) -> ServiceResult<()> {
-    match written {
-        Err(StoreError::GuardRefused) => Err(ServiceError::new(
+    written
+        .map(|_| ())
+        .map_err(|error| fork_store_error(source, error))
+}
+
+pub(super) fn fork_store_error(source: SessionId, error: StoreError) -> ServiceError {
+    match error {
+        StoreError::GuardRefused => ServiceError::new(
             fleet_protocol::error::ErrorCode::Unauthorized,
             format!("fork authorization for session {source} changed before saving; retry"),
         )
-        .not_sent()),
-        Err(StoreError::Refused(reason)) => Err(ServiceError::conflict(reason)),
-        result => result.map(|_| ()).map_err(ServiceError::from),
+        .not_sent(),
+        StoreError::Refused(reason) => ServiceError::conflict(reason),
+        error => ServiceError::from(error),
     }
 }
 
@@ -1160,8 +1166,8 @@ impl Env {
             } else {
                 None
             };
-            // The source's own selection, not the project's current default: the
-            // fork carries on the same conversation with the same tools.
+            // Copy ordinary choices only. At admission the fork gets the project's
+            // current extension approvals, not the source session's decisions.
             let selection = self
                 .deps
                 .plugins

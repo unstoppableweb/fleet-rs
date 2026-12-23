@@ -25,7 +25,7 @@
 //! before `initialize` completes. Concurrent `open`s therefore pile onto the
 //! starting process rather than each spawning their own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,7 +48,7 @@ use tokio::time::Instant;
 use crate::agents::AcpAgentConfig;
 use crate::connection::{ConnParams, Connection, OnDead};
 use crate::driver::OpenStep;
-use crate::env::InheritedEnv;
+use crate::env::{CanonicalEnvEdits, InheritedEnv};
 use crate::session::CONFIRM_BUDGET;
 
 const MAX_POOLED_CHILDREN_PER_KEY: usize = 16;
@@ -75,37 +75,27 @@ impl PoolKey {
     /// Builds the key for `agent` sessions opened in `mode`, launched with
     /// the inherited daemon variables `inherited` and the environment edits
     /// `env`.
+    #[cfg(test)]
     pub(crate) fn new(
         agent: &AcpAgentConfig,
         mode: PermissionMode,
         env: &[(String, Option<String>)],
         inherited: &InheritedEnv,
     ) -> Self {
-        // Later edits win; sorted so ordering never splits a pool.
-        let mut merged: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-        for (k, v) in &agent.env {
-            merged.insert(k, Some(v));
-        }
-        for (k, v) in env {
-            merged.insert(k, v.as_deref());
-        }
+        let canonical = CanonicalEnvEdits::from_edits(&agent.env, env);
+        Self::from_canonical(agent, mode, &canonical, inherited)
+    }
+
+    /// Builds the key from already canonicalized environment edits.
+    pub(crate) fn from_canonical(
+        agent: &AcpAgentConfig,
+        mode: PermissionMode,
+        env: &CanonicalEnvEdits,
+        inherited: &InheritedEnv,
+    ) -> Self {
         let mut hasher = Sha256::new();
         inherited.hash_into(&mut hasher);
-        for (k, v) in merged {
-            if crate::env::session_identity(k.as_ref()) {
-                continue;
-            }
-            hasher.update(k.as_bytes());
-            hasher.update([0]);
-            match v {
-                Some(v) => {
-                    hasher.update([1]);
-                    hasher.update(v.as_bytes());
-                }
-                None => hasher.update([2]),
-            }
-            hasher.update([0]);
-        }
+        env.hash_into(&mut hasher);
         Self {
             agent: agent.id.clone(),
             mode,
@@ -621,19 +611,25 @@ impl Pool {
             model_choice,
         } = placement;
         let inner = &self.inner;
-        let mut key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
+        let canonical_env = CanonicalEnvEdits::from_edits(&agent.env, &env);
+        let mut key =
+            PoolKey::from_canonical(agent, mode, &canonical_env, &inherited).with_plugins(plugins);
         key.routed = routed;
         let max = agent.effective_sessions_per_process();
         let credential = credential.filter(|_| max == 1);
         key.dedicated = credential.is_some();
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
+        #[cfg(windows)]
+        let mut verified_command: Option<crate::agents::VerifiedLaunch> = None;
         loop {
             let reaped = inner.reaped.notified();
             tokio::pin!(reaped);
             reaped.as_mut().enable();
             // Release the placement lock before logging on unwind, too.
             let spawn_step;
+            #[cfg(windows)]
+            let mut verify_launch = false;
             let settings = {
                 let mut state = inner.state.lock();
                 let removals = inner.gateway_env.get().map(|names| names.read());
@@ -732,6 +728,10 @@ impl Pool {
                                 .count()
                                 >= MAX_POOLED_CHILDREN_PER_KEY
                     };
+                    #[cfg(windows)]
+                    let verify_now = agent.ri_fleet_home.is_some() && verified_command.is_none();
+                    #[cfg(not(windows))]
+                    let verify_now = false;
                     if at_capacity {
                         let reap_pending = list
                             .iter()
@@ -741,6 +741,12 @@ impl Pool {
                                 return Err(HarnessError::Unavailable(POOL_FULL.into()));
                             };
                             idle.retire();
+                        }
+                        None
+                    } else if verify_now {
+                        #[cfg(windows)]
+                        {
+                            verify_launch = true;
                         }
                         None
                     } else {
@@ -762,7 +768,9 @@ impl Pool {
                                 id: inner.next_id.fetch_add(1, Ordering::Relaxed),
                                 key: key.clone(),
                                 agent: Arc::clone(agent),
-                                env,
+                                #[cfg(windows)]
+                                launch_command: verified_command.take(),
+                                env: canonical_env,
                                 inherited,
                                 supervisor: inner.supervisor.clone(),
                                 ladder: inner.config.ladder,
@@ -786,6 +794,23 @@ impl Pool {
                     }
                 }
             };
+            #[cfg(windows)]
+            if verify_launch {
+                let verify = Arc::clone(agent);
+                let resolved = tokio::time::timeout_at(
+                    deadline,
+                    tokio::task::spawn_blocking(move || verify.launch_command()),
+                )
+                .await
+                .map_err(|_| HarnessError::Timeout("checking ri executable"))?
+                .map_err(|error| HarnessError::Unavailable(error.to_string()))??;
+                verified_command = Some(resolved);
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                verified_command = None;
+            }
             if let Some((native, fence)) = settings {
                 if let Some(sink) = model_choice {
                     let watched = Arc::clone(&fence);
@@ -1020,8 +1045,12 @@ mod tests {
         tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        for (command, ok) in [("true".into(), true), (dir.path().join("absent"), false)] {
-            let agent = Arc::new(AcpAgentConfig::new("synthetic", command));
+        let (ok_cmd, ok_args) = noop_command();
+        for (command, args, ok) in [
+            (ok_cmd, ok_args, true),
+            (dir.path().join("absent"), Vec::new(), false),
+        ] {
+            let agent = Arc::new(AcpAgentConfig::new("synthetic", command).args(args));
             let result = Box::pin(pool.acquire_with_open_id(
                 test_placement(&agent, None),
                 None,
@@ -1104,6 +1133,357 @@ mod tests {
         assert!(!router.eligible(true));
     }
 
+    #[test]
+    fn noop_child() {}
+
+    fn noop_command() -> (PathBuf, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                std::env::current_exe().unwrap(),
+                vec!["--exact".into(), "pool::tests::noop_child".into()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            ("true".into(), Vec::new())
+        }
+    }
+
+    fn noop_agent(id: &str) -> AcpAgentConfig {
+        let (cmd, args) = noop_command();
+        AcpAgentConfig::new(id, cmd).args(args)
+    }
+
+    #[test]
+    fn canonical_env_edits_align_pool_key_and_launch_env() {
+        let base = AcpAgentConfig::new("a", "agent");
+        let inherited = InheritedEnv::Vars(Vec::new());
+        let build = |agent: &AcpAgentConfig, edits: &[(&str, Option<&str>)]| {
+            let owned: Vec<(String, Option<String>)> = edits
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+                .collect();
+            let canonical = CanonicalEnvEdits::from_edits(&agent.env, &owned);
+            let key = PoolKey::from_canonical(agent, PermissionMode::Ask, &canonical, &inherited);
+            let policy = crate::connection::spawn_spec_canonical(
+                agent,
+                &agent.command,
+                &inherited,
+                &canonical,
+            )
+            .env_policy()
+            .clone();
+            (key, policy)
+        };
+
+        #[cfg(windows)]
+        {
+            // Windows: Set then Remove collapses to Remove; Remove then Set collapses to Set.
+            let (set_then_remove_key, set_then_remove_env) =
+                build(&base, &[("FOO", Some("1")), ("foo", None)]);
+            let (only_remove_key, only_remove_env) = build(&base, &[("foo", None)]);
+            let (upper_remove_key, _) = build(&base, &[("FOO", None)]);
+            assert_eq!(set_then_remove_key, only_remove_key);
+            assert_eq!(set_then_remove_key, upper_remove_key);
+            assert_eq!(set_then_remove_env, only_remove_env);
+
+            let (remove_then_set_key, remove_then_set_env) =
+                build(&base, &[("FOO", None), ("foo", Some("2"))]);
+            let (only_set_key, only_set_env) = build(&base, &[("foo", Some("2"))]);
+            let (upper_set_key, _) = build(&base, &[("FOO", Some("2"))]);
+            assert_eq!(remove_then_set_key, only_set_key);
+            assert_eq!(remove_then_set_key, upper_set_key);
+            assert_eq!(remove_then_set_env, only_set_env);
+
+            // Windows: distinct effective edits yield distinct keys and launch policies.
+            let (a_removed_key, a_removed_env) = build(&base, &[("A", Some("1")), ("a", None)]);
+            let (a_set_key, a_set_env) = build(&base, &[("A", None), ("a", Some("1"))]);
+            assert_ne!(a_removed_key, a_set_key);
+            assert_ne!(a_removed_env, a_set_env);
+            assert_eq!(a_removed_env, build(&base, &[("a", None)]).1);
+            assert_eq!(a_set_env, build(&base, &[("a", Some("1"))]).1);
+
+            // Windows: ordinal case-equivalent keys collapse with last-edit-wins semantics.
+            let (umlaut_upper_key, umlaut_upper_env) =
+                build(&base, &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))]);
+            let (umlaut_final_key, umlaut_final_env) = build(&base, &[("\u{00c4}", Some("2"))]);
+            let (umlaut_lower_key, umlaut_lower_env) =
+                build(&base, &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))]);
+            assert_eq!(umlaut_upper_key, umlaut_final_key);
+            assert_eq!(umlaut_upper_env, umlaut_final_env);
+            assert_ne!(umlaut_upper_key, umlaut_lower_key);
+            assert_ne!(umlaut_upper_env, umlaut_lower_env);
+
+            let (greek_override_key, greek_override_env) = build(
+                &base,
+                &[("APP_\u{1f80}", Some("1")), ("APP_\u{1f88}", Some("2"))],
+            );
+            let (greek_final_key, greek_final_env) = build(&base, &[("APP_\u{1f88}", Some("2"))]);
+            let (greek_reverse_key, greek_reverse_env) = build(
+                &base,
+                &[("APP_\u{1f88}", Some("2")), ("APP_\u{1f80}", Some("1"))],
+            );
+            assert_eq!(greek_override_key, greek_final_key);
+            assert_eq!(greek_override_env, greek_final_env);
+            assert_ne!(greek_override_key, greek_reverse_key);
+            assert_ne!(greek_override_env, greek_reverse_env);
+
+            // Windows: U+00DF and SS stay distinct under ordinal folding.
+            let (sharp_then_remove_ss_key, sharp_then_remove_ss_env) =
+                build(&base, &[("STRA\u{00df}E", Some("1")), ("STRASSE", None)]);
+            let (remove_ss_then_sharp_key, _) =
+                build(&base, &[("STRASSE", None), ("STRA\u{00df}E", Some("1"))]);
+            let (only_remove_ss_key, only_remove_ss_env) = build(&base, &[("STRASSE", None)]);
+            let (only_sharp_key, only_sharp_env) = build(&base, &[("STRA\u{00df}E", Some("1"))]);
+            assert_eq!(sharp_then_remove_ss_key, remove_ss_then_sharp_key);
+            assert_ne!(sharp_then_remove_ss_key, only_remove_ss_key);
+            assert_ne!(sharp_then_remove_ss_key, only_sharp_key);
+            assert_ne!(sharp_then_remove_ss_env, only_remove_ss_env);
+            assert_ne!(sharp_then_remove_ss_env, only_sharp_env);
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Unix: keys stay case-sensitive while identical-key overrides collapse.
+            let (unix_a_removed_key, unix_a_removed_env) =
+                build(&base, &[("A", Some("1")), ("A", None)]);
+            let (unix_a_set_key, unix_a_set_env) = build(&base, &[("A", None), ("A", Some("1"))]);
+            assert_eq!(unix_a_removed_key, build(&base, &[("A", None)]).0);
+            assert_eq!(unix_a_removed_env, build(&base, &[("A", None)]).1);
+            assert_eq!(unix_a_set_key, build(&base, &[("A", Some("1"))]).0);
+            assert_eq!(unix_a_set_env, build(&base, &[("A", Some("1"))]).1);
+            assert_ne!(unix_a_removed_key, unix_a_set_key);
+            assert_ne!(unix_a_removed_env, unix_a_set_env);
+
+            let (unix_case_ab_key, _) = build(&base, &[("A", Some("1")), ("a", None)]);
+            let (unix_case_ba_key, _) = build(&base, &[("A", None), ("a", Some("1"))]);
+            assert_ne!(unix_case_ab_key, unix_case_ba_key);
+
+            let (unix_u1, _) = build(&base, &[("\u{00e4}", Some("1")), ("\u{00c4}", Some("2"))]);
+            let (unix_u2, _) = build(&base, &[("\u{00c4}", Some("2")), ("\u{00e4}", Some("1"))]);
+            assert_eq!(unix_u1, unix_u2);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pool_key_merges_windows_ordinal_case_env_edits() {
+        let base = AcpAgentConfig::new("a", r"C:\bin\a.exe").env("Path", r"C:\first");
+        let inherited = InheritedEnv::Vars(Vec::new());
+        let k1 = PoolKey::new(
+            &base,
+            PermissionMode::Ask,
+            &[("PATH".into(), Some(r"C:\second".into()))],
+            &inherited,
+        );
+        let k2 = PoolKey::new(
+            &AcpAgentConfig::new("a", r"C:\bin\a.exe"),
+            PermissionMode::Ask,
+            &[("path".into(), Some(r"C:\second".into()))],
+            &inherited,
+        );
+        assert_eq!(k1, k2);
+
+        let plain = AcpAgentConfig::new("a", r"C:\bin\a.exe");
+        let edits_a = vec![
+            ("APP_\u{1f80}".into(), Some("1".into())),
+            ("APP_\u{1f88}".into(), Some("2".into())),
+        ];
+        let edits_b = vec![
+            ("APP_\u{1f88}".into(), Some("2".into())),
+            ("APP_\u{1f80}".into(), Some("1".into())),
+        ];
+        let edits_final = vec![("APP_\u{1f88}".into(), Some("2".into()))];
+        assert_eq!(
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_a, &inherited),
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_final, &inherited)
+        );
+        assert_ne!(
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_a, &inherited),
+            PoolKey::new(&plain, PermissionMode::Ask, &edits_b, &inherited)
+        );
+        assert_eq!(
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_a)
+                .env_policy(),
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_final)
+                .env_policy()
+        );
+        assert_ne!(
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_a)
+                .env_policy(),
+            crate::connection::spawn_spec(&plain, &plain.command, &inherited, &edits_b)
+                .env_policy()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ordinal_env_folding_aligns_pool_key_and_child_env() {
+        use std::ffi::OsStr;
+
+        const CHILD_MODE: &str = "FLEET_ACP_WIN_ORDINAL_ENV_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD_MODE) {
+            match mode.to_str() {
+                Some("distinct_sharp_s") => {
+                    assert_eq!(
+                        std::env::var_os("STRA\u{00df}E").as_deref(),
+                        Some(OsStr::new("sharp"))
+                    );
+                    assert_eq!(
+                        std::env::var_os("STRASSE").as_deref(),
+                        Some(OsStr::new("double"))
+                    );
+                }
+                Some("remove_ss_keeps_sharp_s") => {
+                    assert_eq!(
+                        std::env::var_os("STRA\u{00df}E").as_deref(),
+                        Some(OsStr::new("sharp"))
+                    );
+                    assert_eq!(std::env::var_os("STRASSE"), None);
+                }
+                Some("folded_1f80_override") => {
+                    assert_eq!(
+                        std::env::var_os("APP_\u{1f80}").as_deref(),
+                        Some(OsStr::new("second"))
+                    );
+                    assert_eq!(
+                        std::env::var_os("APP_\u{1f88}").as_deref(),
+                        Some(OsStr::new("second"))
+                    );
+                }
+                Some("folded_1f80_remove") => {
+                    assert_eq!(std::env::var_os("APP_\u{1f80}"), None);
+                    assert_eq!(std::env::var_os("APP_\u{1f88}"), None);
+                }
+                other => panic!("unexpected child mode: {other:?}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let inherited = InheritedEnv::resolve(&fleet_harness::EnvInherit::Minimal, &[]);
+        let supervisor = Supervisor::new();
+        let test_name = "pool::tests::windows_ordinal_env_folding_aligns_pool_key_and_child_env";
+        let spawn_case = |agent: &AcpAgentConfig, edits: &[(String, Option<String>)]| {
+            let canonical = CanonicalEnvEdits::from_edits(&agent.env, edits);
+            let key = PoolKey::from_canonical(agent, PermissionMode::Ask, &canonical, &inherited);
+            let spec = crate::connection::spawn_spec_canonical(
+                agent,
+                &agent.command,
+                &inherited,
+                &canonical,
+            )
+            .stdin(fleet_proc::StdioMode::Null)
+            .stdout(fleet_proc::StdioMode::Null)
+            .stderr(fleet_proc::StdioMode::Null);
+            (key, spec)
+        };
+
+        let make_agent = || AcpAgentConfig::new("ordinal-env", &exe).args(["--exact", test_name]);
+
+        // Case 1: U+00DF and SS stay distinct in PoolKey and the spawned child environment.
+        let both_agent = make_agent().env("STRA\u{00df}E", "sharp");
+        let both_edits = vec![
+            ("STRASSE".into(), Some("double".into())),
+            (CHILD_MODE.into(), Some("distinct_sharp_s".into())),
+        ];
+        let (key_both, spec_both) = spawn_case(&both_agent, &both_edits);
+        let key_both_swapped = PoolKey::new(
+            &make_agent().env("STRASSE", "double"),
+            PermissionMode::Ask,
+            &[
+                ("STRA\u{00df}E".into(), Some("sharp".into())),
+                (CHILD_MODE.into(), Some("distinct_sharp_s".into())),
+            ],
+            &inherited,
+        );
+        assert_eq!(key_both, key_both_swapped);
+        let child_both = supervisor.spawn(spec_both).unwrap();
+        let status_both = child_both.wait().await.unwrap();
+        assert!(
+            status_both.success(),
+            "distinct_sharp_s failed: {status_both:?}"
+        );
+
+        // Case 2: Removing STRASSE removes only STRASSE while keeping STRA\u{00df}E.
+        let remove_ss_agent = make_agent()
+            .env("STRA\u{00df}E", "sharp")
+            .env("STRASSE", "double");
+        let remove_ss_edits = vec![
+            ("STRASSE".into(), None),
+            (CHILD_MODE.into(), Some("remove_ss_keeps_sharp_s".into())),
+        ];
+        let (key_remove_ss, spec_remove_ss) = spawn_case(&remove_ss_agent, &remove_ss_edits);
+        let key_only_remove_ss = PoolKey::new(
+            &make_agent(),
+            PermissionMode::Ask,
+            &[
+                ("STRASSE".into(), None),
+                (CHILD_MODE.into(), Some("remove_ss_keeps_sharp_s".into())),
+            ],
+            &inherited,
+        );
+        assert_ne!(key_remove_ss, key_only_remove_ss);
+        assert_ne!(key_remove_ss, key_both);
+        let child_remove_ss = supervisor.spawn(spec_remove_ss).unwrap();
+        let status_remove_ss = child_remove_ss.wait().await.unwrap();
+        assert!(
+            status_remove_ss.success(),
+            "remove_ss_keeps_sharp_s failed: {status_remove_ss:?}"
+        );
+
+        // Case 3: U+1F80 and U+1F88 fold identically in PoolKey and child override.
+        let fold_override_agent = make_agent().env("APP_\u{1f80}", "first");
+        let fold_override_edits = vec![
+            ("APP_\u{1f88}".into(), Some("second".into())),
+            (CHILD_MODE.into(), Some("folded_1f80_override".into())),
+        ];
+        let (key_fold_override, spec_fold_override) =
+            spawn_case(&fold_override_agent, &fold_override_edits);
+        let key_fold_single = PoolKey::new(
+            &make_agent(),
+            PermissionMode::Ask,
+            &[
+                ("APP_\u{1f80}".into(), Some("second".into())),
+                (CHILD_MODE.into(), Some("folded_1f80_override".into())),
+            ],
+            &inherited,
+        );
+        assert_eq!(key_fold_override, key_fold_single);
+        let child_fold_override = supervisor.spawn(spec_fold_override).unwrap();
+        let status_fold_override = child_fold_override.wait().await.unwrap();
+        assert!(
+            status_fold_override.success(),
+            "folded_1f80_override failed: {status_fold_override:?}"
+        );
+
+        // Case 4: Removing APP_\u{1f88} removes APP_\u{1f80} in PoolKey and child environment.
+        let fold_remove_agent = make_agent().env("APP_\u{1f80}", "first");
+        let fold_remove_edits = vec![
+            ("APP_\u{1f88}".into(), None),
+            (CHILD_MODE.into(), Some("folded_1f80_remove".into())),
+        ];
+        let (key_fold_remove, spec_fold_remove) =
+            spawn_case(&fold_remove_agent, &fold_remove_edits);
+        let key_fold_remove_single = PoolKey::new(
+            &make_agent(),
+            PermissionMode::Ask,
+            &[
+                ("APP_\u{1f80}".into(), None),
+                (CHILD_MODE.into(), Some("folded_1f80_remove".into())),
+            ],
+            &inherited,
+        );
+        assert_eq!(key_fold_remove, key_fold_remove_single);
+        let child_fold_remove = supervisor.spawn(spec_fold_remove).unwrap();
+        let status_fold_remove = child_fold_remove.wait().await.unwrap();
+        assert!(
+            status_fold_remove.success(),
+            "folded_1f80_remove failed: {status_fold_remove:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn policy_growth_before_spawn_keeps_the_new_child_reusable() {
         let supervisor = Supervisor::new();
@@ -1116,7 +1496,7 @@ mod tests {
                 .insert("FLEET_TEST_SYNTHETIC_LATE_REMOVAL".into());
         }));
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic", "true")
+            noop_agent("synthetic")
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1157,7 +1537,7 @@ mod tests {
         let names = fleet_harness::endpoint::GatewayEnvNames::default();
         pool.gateway_env().bind(&names).unwrap();
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic", "true")
+            noop_agent("synthetic")
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1182,7 +1562,7 @@ mod tests {
     async fn draining_placements_do_not_charge_other_keys() {
         let supervisor = Supervisor::new();
         let pool = test_pool(supervisor.clone());
-        let agent = Arc::new(AcpAgentConfig::new("synthetic", "true"));
+        let agent = Arc::new(noop_agent("synthetic"));
         let draining = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
         for conn in &draining {
             conn.retire();
@@ -1321,7 +1701,7 @@ mod tests {
         let supervisor = Supervisor::new();
         let pool = test_pool(supervisor.clone());
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic-agent", "true")
+            noop_agent("synthetic-agent")
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1796,5 +2176,274 @@ mod tests {
                 &InheritedEnv::All { digest: [0; 32] }
             )
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn windows_ri_launch_check_runs_outside_pool_lock() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ri_exe = dir.path().join("ri.exe");
+        std::fs::write(&ri_exe, b"ri-v1").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = Arc::new(test_pool(supervisor.clone()));
+        let other = Arc::new(
+            AcpAgentConfig::new("other", "unused")
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let existing = test_connections(&pool, &other, 1).pop().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let mut ri = AcpAgentConfig::ri(&ri_exe, &home);
+        ri.launch_check_gate = Some(Arc::new(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
+        }));
+        let ri = Arc::new(ri);
+        let release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let ri_task = {
+            let pool = Arc::clone(&pool);
+            let ri = Arc::clone(&ri);
+            tokio::spawn(async move { pool.acquire(test_placement(&ri, None)).await })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ri launch check should enter blocking worker");
+
+        let other_acquire = {
+            let pool = Arc::clone(&pool);
+            let other = Arc::clone(&other);
+            tokio::spawn(async move { pool.acquire(test_placement(&other, None)).await })
+        };
+        let slot = tokio::time::timeout(Duration::from_millis(250), other_acquire)
+            .await
+            .expect("unrelated pool admission must not wait on ri launch check")
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(slot.connection(), &existing));
+        drop(slot);
+
+        let remove_task = {
+            let inner = Arc::clone(&pool.inner);
+            let key = existing.key.clone();
+            let id = existing.id;
+            tokio::task::spawn_blocking(move || inner.remove(&key, id))
+        };
+        tokio::time::timeout(Duration::from_millis(250), remove_task)
+            .await
+            .expect("unrelated connection removal must not wait on ri launch check")
+            .unwrap();
+        assert_eq!(pool.process_count(), 0);
+
+        drop(release_guard);
+        let intact = ri_task.await.unwrap().err();
+        assert!(
+            matches!(intact, Some(HarnessError::Launch { .. })),
+            "intact executable reaches spawn; got {intact:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let ri_replace = Arc::new(AcpAgentConfig::ri(&ri_exe, &home));
+        std::fs::rename(&ri_exe, dir.path().join("ri-old.exe")).unwrap();
+        std::fs::write(&ri_exe, b"ri-v2").unwrap();
+        let replaced = pool.acquire(test_placement(&ri_replace, None)).await.err();
+        assert!(
+            matches!(
+                replaced,
+                Some(HarnessError::Unavailable(ref msg))
+                    if msg.contains("Check [ri].binary and restart fleetd")
+            ),
+            "replaced executable must fail identity check; got {replaced:?}"
+        );
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_ri_launch_pins_executable_and_ancestors_across_spawn() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let grandparent = dir.path().join("grandparent");
+        let parent = grandparent.join("parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let ri_exe = parent.join("ri.exe");
+        let other_exe = dir.path().join("other.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &ri_exe).unwrap();
+        std::fs::write(&other_exe, b"replacement").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let mut ri = AcpAgentConfig::ri(&ri_exe, &home);
+        ri.args = vec!["--exact".into(), "__nonexistent_probe__".into()];
+        let ri = Arc::new(ri);
+
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_hook = Arc::clone(&checked);
+        let ri_check = ri_exe.clone();
+        let other_check = other_exe.clone();
+        let parent_check = parent.clone();
+        let grandparent_check = grandparent.clone();
+        let parent_moved = grandparent.join("parent-moved");
+        let grandparent_moved = dir.path().join("grandparent-moved");
+        let gp_moved_hook = grandparent_moved.clone();
+        *pool.inner.before_spawn.lock() = Some(Box::new(move || {
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&ri_check)
+                    .is_err(),
+                "pinned executable must deny write opens"
+            );
+            assert!(
+                std::fs::remove_file(&ri_check).is_err(),
+                "pinned executable must deny delete"
+            );
+            assert!(
+                std::fs::rename(&other_check, &ri_check).is_err(),
+                "pinned executable must deny replace"
+            );
+            assert!(
+                std::fs::rename(&parent_check, &parent_moved).is_err(),
+                "pinned parent directory must deny rename"
+            );
+            assert!(
+                std::fs::rename(&grandparent_check, &gp_moved_hook).is_err(),
+                "pinned grandparent directory must deny rename"
+            );
+            checked_hook.store(true, Ordering::SeqCst);
+        }));
+
+        let slot = pool.acquire(test_placement(&ri, None)).await.unwrap();
+        assert!(checked.load(Ordering::SeqCst));
+        assert_eq!(supervisor.spawned_total(), 1);
+        drop(slot);
+        pool.shutdown().await;
+
+        // After spawn returns and the child exits, handles are dropped so
+        // writing the binary and renaming the grandparent succeed again.
+        let unlock_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .open(&ri_exe)
+                .is_ok()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < unlock_deadline,
+                "executable must unlock after spawn completes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            if std::fs::rename(&grandparent, &grandparent_moved).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < unlock_deadline,
+                "grandparent must unlock after spawn completes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_ri_authority_change_during_launch_check_leaves_uncommitted() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ri_exe = dir.path().join("ri.exe");
+        std::fs::write(&ri_exe, b"ri-v1").unwrap();
+
+        let supervisor = Supervisor::new();
+        let pool = Arc::new(test_pool(supervisor.clone()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let mut ri = AcpAgentConfig::ri(&ri_exe, &home);
+        ri.launch_check_gate = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
+        }));
+        let ri = Arc::new(ri);
+        let release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let epoch = Arc::new(AtomicU64::new(1));
+        let committed = Arc::new(AtomicBool::new(false));
+        let check: OpenCheck = {
+            let epoch = Arc::clone(&epoch);
+            let committed = Arc::clone(&committed);
+            Arc::new(move || {
+                if epoch.load(Ordering::Acquire) != 1 {
+                    return Err(HarnessError::AuthorityChanged);
+                }
+                committed.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        };
+
+        let task = {
+            let pool = Arc::clone(&pool);
+            let ri = Arc::clone(&ri);
+            tokio::spawn(async move {
+                pool.acquire_checked(test_placement(&ri, None), Some(&check))
+                    .await
+                    .err()
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ri launch check should enter blocking worker");
+        assert!(
+            !committed.load(Ordering::Relaxed),
+            "committed must stay false during out-of-lock launch check"
+        );
+        epoch.store(2, Ordering::Release);
+        drop(release_guard);
+
+        let err = task.await.unwrap();
+        assert!(
+            matches!(err, Some(HarnessError::AuthorityChanged)),
+            "expected AuthorityChanged, got {err:?}"
+        );
+        assert!(
+            !committed.load(Ordering::Relaxed),
+            "authority change before spawn must leave committed false"
+        );
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.shutdown().await;
     }
 }

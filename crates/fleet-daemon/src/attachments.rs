@@ -26,8 +26,12 @@
 
 mod cleanup;
 mod directory;
+#[cfg(windows)]
+mod ops;
 
 pub(crate) use directory::Directory;
+#[cfg(windows)]
+pub use ops::AttachmentSweepSummary;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
@@ -325,6 +329,28 @@ impl Attachments {
         self.root.join(session.to_string())
     }
 
+    /// Reconciles recorded move leftovers under proof that this process holds
+    /// the daemon [`crate::server::InstanceLock`] for the matching data root.
+    ///
+    /// # Errors
+    /// Fails closed when the locked data root does not match or the attachments
+    /// root is non-private or contains a reparse point.
+    #[cfg(windows)]
+    pub fn sweep_startup_leftovers(
+        &self,
+        lock: &crate::server::InstanceLock,
+    ) -> io::Result<AttachmentSweepSummary> {
+        self.sweep_startup_leftovers_with_guard(&lock.vault_sweep_guard())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sweep_startup_leftovers_with_guard(
+        &self,
+        guard: &crate::server::VaultSweepGuard,
+    ) -> io::Result<AttachmentSweepSummary> {
+        ops::sweep_startup_leftovers_with_guard(&self.home, &self.root, guard)
+    }
+
     pub(crate) async fn hold_create(&self, session: SessionId) -> KeyGuard {
         self.creates.lock(session.to_string()).await
     }
@@ -453,7 +479,19 @@ impl Attachments {
                         )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
-                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            #[cfg(windows)]
+                            if kind == HarnessKind::Claude {
+                                let path_str = path.to_str().ok_or_else(refused_reference)?;
+                                fleet_core::file_uri::try_path_to_literal_uri(path_str)
+                                    .filter(|uri| uri.starts_with("file:///"))
+                                    .ok_or_else(refused_reference)?
+                            } else {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            }
                         } else {
                             url::Url::from_file_path(path)
                                 .map_err(|()| refused_reference())?
@@ -766,6 +804,23 @@ impl Attachments {
                 drop(source);
                 #[cfg(not(any(unix, windows)))]
                 let source = Arc::new(source);
+                #[cfg(windows)]
+                let (to, ()) = staged
+                    .with_claim_restore(
+                        was,
+                        &expected,
+                        &dir,
+                        ops::OpDir::Staged,
+                        ops::OpDir::Session,
+                        |entry| {
+                            with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
+                        },
+                    )
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::AlreadyExists => ServiceError::conflict(error.to_string()),
+                        _ => read_failure(error),
+                    })?;
+                #[cfg(not(windows))]
                 let (to, ()) = staged
                     .with_claim(was, &expected, &dir, |entry| {
                         with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
@@ -905,6 +960,10 @@ impl Attachments {
                 let expected =
                     directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
                 drop(file);
+                #[cfg(windows)]
+                dir.with_claim_dispose(&leaf, &expected, &parent, directory::Claim::discard)
+                    .map_err(|_| rollback_conflict())?;
+                #[cfg(not(windows))]
                 dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard)
                     .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
@@ -1109,7 +1168,14 @@ impl Undo {
         for step in self.0.into_iter().rev() {
             let applied = match step {
                 Step::Remove(dir, name, file, workspace) => {
-                    dir.claim_in(&name, &file, workspace, directory::Claim::discard)
+                    #[cfg(windows)]
+                    {
+                        dir.claim_in_dispose(&name, &file, workspace, directory::Claim::discard)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        dir.claim_in(&name, &file, workspace, directory::Claim::discard)
+                    }
                 }
                 Step::Restore {
                     dir,
@@ -1117,7 +1183,23 @@ impl Undo {
                     staged,
                     was,
                     expected,
-                } => dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was)),
+                } => {
+                    #[cfg(windows)]
+                    {
+                        dir.with_claim_restore(
+                            &now,
+                            &expected,
+                            &dir,
+                            ops::OpDir::Session,
+                            ops::OpDir::Staged,
+                            |entry| entry.move_to(&staged, &was),
+                        )
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was))
+                    }
+                }
             };
             if let Err(error) = applied {
                 tracing::warn!(kind = ?error.kind(), "attachment rollback did not finish");
@@ -1204,6 +1286,98 @@ fn check_reference_for(
         .ok_or_else(refused_reference)
 }
 
+#[cfg(windows)]
+fn windows_claude_relative_literal(trimmed: &str) -> Option<PathBuf> {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let literal = &trimmed[7..];
+    if literal.is_empty()
+        || literal.contains(['\\', ':', '%', '?', '#'])
+        || literal.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if literal == "." || literal.starts_with("./") {
+        let path = Path::new(literal);
+        if path.is_absolute()
+            || !path.components().all(|component| match component {
+                std::path::Component::CurDir => true,
+                std::path::Component::Normal(seg) => seg
+                    .to_str()
+                    .is_some_and(|s| !fleet_core::file_uri::is_invalid_windows_component(s)),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        return Some(path.to_path_buf());
+    }
+    if !literal.contains('/') && !fleet_core::file_uri::is_invalid_windows_component(literal) {
+        return Some(PathBuf::from(literal));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_claude_drive_uri(trimmed: &str) -> Option<PathBuf> {
+    let rest = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &trimmed[7..])?;
+    let rest = if rest
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    let after_slash = rest.strip_prefix('/')?;
+    if !fleet_core::file_uri::is_windows_drive_path(after_slash)
+        || after_slash.contains(['\\', '?', '#'])
+        || after_slash.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let hex = |b: u8| u8::try_from(char::from(b).to_digit(16)?).ok();
+    let bytes = after_slash.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let val = (bytes.get(i + 1).copied().and_then(hex)? << 4)
+                | bytes.get(i + 2).copied().and_then(hex)?;
+            if val == 0 || matches!(val, b'/' | b'\\') {
+                return None;
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) || decoded[2..].contains('\\') {
+        return None;
+    }
+    let tail = &decoded[3..];
+    if !tail.is_empty()
+        && tail
+            .strip_suffix('/')
+            .unwrap_or(tail)
+            .split('/')
+            .any(fleet_core::file_uri::is_invalid_windows_component)
+    {
+        return None;
+    }
+    Some(PathBuf::from(decoded.replace('/', r"\")))
+}
+
 fn reference_path(
     uri: &str,
     kind: fleet_core::model::HarnessKind,
@@ -1212,6 +1386,18 @@ fn reference_path(
     use fleet_core::model::HarnessKind::{Claude, Codex};
     if uri.trim().is_empty() || uri.eq_ignore_ascii_case("file://") {
         return Err(refused_reference());
+    }
+    #[cfg(windows)]
+    if kind == Claude {
+        let trimmed = uri.trim_start();
+        if trimmed
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        {
+            return windows_claude_relative_literal(trimmed)
+                .or_else(|| windows_claude_drive_uri(trimmed))
+                .ok_or_else(refused_reference);
+        }
     }
     let target = if matches!(kind, Claude | Codex)
         && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
@@ -1267,6 +1453,10 @@ fn display_name(name: &str) -> ServiceResult<CompactString> {
         return Err(ServiceError::invalid(format!(
             "an attachment's name must be 1 to {MAX_NAME_BYTES} bytes without control characters"
         )));
+    }
+    #[cfg(windows)]
+    if ops::is_reserved_user_name(OsStr::new(name)) {
+        return Err(ServiceError::invalid("an attachment's name is reserved"));
     }
     Ok(name.into())
 }
@@ -1394,7 +1584,7 @@ fn copy_file_with_reopen(
                             Arc::new(reopened)
                         }
                         Err(err) => {
-                            return match dir.claim_in(
+                            return match dir.claim_in_dispose(
                                 &leaf,
                                 &expected,
                                 workspace,
@@ -1421,6 +1611,10 @@ fn copy_file_with_reopen(
         )),
         Err(e) => e,
     };
+    #[cfg(all(test, windows))]
+    if crate::win_fs::is_simulated_crash(&error) {
+        return Err(error);
+    }
     entry.discard()?;
     Err(error)
 }
@@ -1579,6 +1773,16 @@ mod tests {
             let literal = dir.path().join(name);
             fs::write(&literal, b"synthetic").unwrap();
             let uri = format!("file://{}", literal.display());
+            #[cfg(windows)]
+            {
+                let claude_uri =
+                    fleet_core::file_uri::try_path_to_literal_uri(literal.to_str().unwrap())
+                        .unwrap();
+                check_reference_for(&claude_uri, &home, Claude, |_| Ok(None)).unwrap();
+                assert!(check_reference_for(&uri, &home, Claude, |_| Ok(None)).is_err());
+                check_reference_for(&uri, &home, Codex, |_| Ok(None)).unwrap();
+            }
+            #[cfg(not(windows))]
             for kind in [Claude, Codex] {
                 check_reference_for(&uri, &home, kind, |_| Ok(None)).unwrap();
             }
@@ -2263,5 +2467,454 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, fleet_protocol::ErrorCode::Conflict, "{err:?}");
+    }
+
+    #[cfg(windows)]
+    async fn test_claude_kernel(
+        home: &Path,
+    ) -> (Arc<crate::kernel::Kernel>, crate::server::InstanceLock) {
+        let paths = Paths::new(home);
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let kernel = crate::kernel::Kernel::open_after_sweep(
+            paths,
+            crate::config::DaemonConfig {
+                vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                ..crate::config::DaemonConfig::default()
+            },
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig::default(),
+            &fleet_proc::SweepReport::default(),
+            &lock,
+        )
+        .await
+        .unwrap();
+        (kernel, lock)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_bound_resource_renders_as_at_mention_with_client_composed() {
+        use std::os::windows::process::CommandExt as _;
+
+        use fleet_core::TurnId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{CloseMode, HarnessDriver as _, SessionSpec};
+        use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let note = work.join("note#appendix.md");
+        fs::write(&note, b"synthetic").unwrap();
+        let expected_native =
+            fleet_core::file_uri::strip_verbatim(&note.canonicalize().unwrap().to_string_lossy());
+        let input_uri =
+            fleet_core::file_uri::try_path_to_literal_uri(note.to_str().unwrap()).unwrap();
+        let scope = ReferenceScope {
+            kind: HarnessKind::Claude,
+            owner: None,
+            cwd: work.clone(),
+        };
+        let receiver = Some((Arc::clone(&kernel.worktrees), scope));
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+
+        // Reject unverified backslash, UNC, and traversal URIs for Claude.
+        for bad in [
+            format!("file://{}", note.display()),
+            "file://filesrv/share/note.md".to_owned(),
+            "file:///C:/work/../other.md".to_owned(),
+        ] {
+            let bad_input = TurnInput::blocks(vec![ContentBlock::resource(bad.clone())]);
+            assert!(
+                attachments
+                    .reference_blocks(&bad_input, receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        let mut turn_input = TurnInput::blocks(vec![
+            ContentBlock::Text {
+                text: "/compact".into(),
+            },
+            ContentBlock::resource(&input_uri),
+        ]);
+        let bound = attachments
+            .reference_blocks(&turn_input, receiver, false)
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1);
+        let (idx, block) = bound.into_iter().next().unwrap();
+        assert_eq!(idx, 1);
+        let ContentBlock::Resource { ref uri, .. } = block else {
+            panic!("expected bound resource block");
+        };
+        assert!(
+            uri.starts_with("file:///"),
+            "bound URI must be canonical: {uri}"
+        );
+        assert!(
+            !uri.contains('\\'),
+            "bound URI must not contain backslashes: {uri}"
+        );
+        turn_input.content[idx] = block;
+
+        // Send the daemon-bound TurnInput through a real ClaudeSession and inspect
+        // the exact NDJSON user frame written to Claude's stdin.
+        let frame_path = base.path().join("user-frame.json");
+        let fixture_src = base.path().join("claude_echo_fixture.rs");
+        let fixture_exe = base.path().join("claude_echo_fixture.exe");
+        fs::write(
+            &fixture_src,
+            r#"
+use std::io::{BufRead as _, Write as _};
+
+fn main() {
+    let frame_path = std::path::PathBuf::from(__FRAME_PATH__);
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.expect("stdin line");
+        if line.contains("\"subtype\":\"initialize\"") {
+            let key = "\"request_id\":\"";
+            let start = line.find(key).expect("request_id") + key.len();
+            let end = line[start..].find('"').expect("closing quote") + start;
+            let req_id = &line[start..end];
+            writeln!(
+                stdout,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{req_id}\",\"response\":{{\"claude_code_version\":\"2.1.248\"}}}}}}"
+            )
+            .expect("write init ok");
+            stdout.flush().expect("flush");
+        } else if line.contains("\"type\":\"user\"") {
+            std::fs::write(&frame_path, &line).expect("write captured user frame");
+            writeln!(
+                stdout,
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"total_cost_usd\":0.0,\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}"
+            )
+            .expect("write result");
+            stdout.flush().expect("flush");
+        }
+    }
+}
+"#
+            .replace("__FRAME_PATH__", &format!("{frame_path:?}")),
+        )
+        .unwrap();
+        let output = std::process::Command::new("rustc")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["--edition=2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(&fixture_exe)
+            .output()
+            .expect("compile claude echo fixture");
+        assert!(
+            output.status.success(),
+            "rustc echo fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let driver = ClaudeDriver::new(
+            ClaudeConfig {
+                binary: fixture_exe,
+                runtime_dir: Some(home.join("run")),
+                ..ClaudeConfig::default()
+            },
+            fleet_proc::Supervisor::new(),
+        );
+        let (sink, mut events) = fleet_harness::sink::channel(32);
+        let spec = SessionSpec::new(SessionId::new(), HarnessKind::Claude, work);
+        let session = driver.open(spec, sink).await.unwrap();
+        session.start_turn(TurnId::new(), turn_input).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(
+                    ev,
+                    fleet_harness::HarnessEvent::Event(
+                        fleet_core::event::EventKind::TurnEnded { .. }
+                    )
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn completed");
+        let _ = session.close(CloseMode::Stop).await;
+        driver.shutdown().await;
+
+        let wire: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&frame_path).unwrap()).unwrap();
+        assert_eq!(
+            wire.get("client_composed"),
+            Some(&serde_json::Value::Bool(true)),
+            "daemon-bound Windows resource must set client_composed: {wire}"
+        );
+        assert_eq!(
+            wire["message"]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "/compact"},
+                {"type": "text", "text": format!("@{expected_native}")}
+            ])
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_cwd_relative_file_uri_binds_to_canonical_drive_uri() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let notes = work.join("notes.md");
+        let readme = work.join("README");
+        let spaced = work.join("my file.txt");
+        let cafe = work.join("caf\u{00e9}.txt");
+        let nested = sub.join("notes.md");
+        let protected = home.join("daemon-state.txt");
+        fs::write(&notes, b"synthetic").unwrap();
+        fs::write(&readme, b"synthetic").unwrap();
+        fs::write(&spaced, b"synthetic").unwrap();
+        fs::write(&cafe, b"synthetic").unwrap();
+        fs::write(&nested, b"synthetic").unwrap();
+        fs::write(&protected, b"synthetic").unwrap();
+
+        let expected_work = fleet_core::file_uri::try_path_to_literal_uri(
+            work.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_notes = fleet_core::file_uri::try_path_to_literal_uri(
+            notes.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_readme = fleet_core::file_uri::try_path_to_literal_uri(
+            readme.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_spaced = fleet_core::file_uri::try_path_to_literal_uri(
+            spaced.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_cafe = fleet_core::file_uri::try_path_to_literal_uri(
+            cafe.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let expected_nested = fleet_core::file_uri::try_path_to_literal_uri(
+            nested.canonicalize().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let trimmed_upper_drive = format!("  {}", expected_notes.replacen("file://", "FILE://", 1));
+        let encoded_upper_spaced = format!("FILE://{}/my%20file.txt", &expected_work[7..]);
+        let encoded_cafe = format!("{expected_work}/caf%C3%A9.txt");
+        let encoded_localhost_spaced =
+            format!("file://localhost{}/my%20file.txt", &expected_work[7..]);
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+        let sub_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: sub.clone(),
+            },
+        ));
+        let protected_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: home.clone(),
+            },
+        ));
+
+        for (raw, receiver, expected) in [
+            ("file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://notes.md", &work_receiver, &expected_notes),
+            ("  file://notes.md", &work_receiver, &expected_notes),
+            ("FILE://README", &work_receiver, &expected_readme),
+            ("  file://my file.txt", &work_receiver, &expected_spaced),
+            ("file://./notes.md", &work_receiver, &expected_notes),
+            ("FILE://./notes.md", &work_receiver, &expected_notes),
+            ("file://./sub/notes.md", &work_receiver, &expected_nested),
+            ("file://notes.md", &sub_receiver, &expected_nested),
+            ("file://.", &work_receiver, &expected_work),
+            ("file://./", &work_receiver, &expected_work),
+            (
+                trimmed_upper_drive.as_str(),
+                &work_receiver,
+                &expected_notes,
+            ),
+            (
+                encoded_upper_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+            (encoded_cafe.as_str(), &work_receiver, &expected_cafe),
+            (
+                encoded_localhost_spaced.as_str(),
+                &work_receiver,
+                &expected_spaced,
+            ),
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            let bound = attachments
+                .reference_blocks(&input, receiver.clone(), false)
+                .await
+                .unwrap_or_else(|err| panic!("expected cwd-relative literal {raw} to bind: {err}"));
+            assert_eq!(bound.len(), 1, "{raw}");
+            let (idx, ContentBlock::Resource { uri, .. }) = &bound[0] else {
+                panic!("expected bound resource block for {raw}");
+            };
+            assert_eq!(*idx, 0);
+            assert_eq!(uri, expected, "{raw}");
+            assert!(uri.starts_with("file:///"), "{uri}");
+            assert!(!uri.contains('\\'), "{uri}");
+        }
+
+        for bad in [
+            "file://CON",
+            "file://CONIN$",
+            "file://notes.md.",
+            "file://notes.md ",
+            "file://..",
+            "file://../notes.md",
+            "file://./sub/../notes.md",
+            "file://notes.md:ads",
+            "file://%2e%2e",
+            "file://notes.md?x=1",
+            "file://notes.md#frag",
+            r"file://.\notes.md",
+            r"file://./sub\notes.md",
+            "file://missing.md",
+            "file://./missing.md",
+            "file://./pipe/x",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Protected-store checks apply to bare and dot-prefixed cwd-relative literals.
+        for protected_raw in ["file://daemon-state.txt", "file://./daemon-state.txt"] {
+            let protected_input = TurnInput::blocks(vec![ContentBlock::resource(protected_raw)]);
+            assert!(
+                attachments
+                    .reference_blocks(&protected_input, protected_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected protected-store refusal for {protected_raw}"
+            );
+        }
+
+        // Without a cwd receiver, cwd-relative literals are refused.
+        for raw in ["file://notes.md", "file://./notes.md", "file://."] {
+            let no_cwd = TurnInput::blocks(vec![ContentBlock::resource(raw)]);
+            assert!(
+                attachments
+                    .reference_blocks(&no_cwd, None, false)
+                    .await
+                    .is_err(),
+                "expected refusal without cwd for {raw}"
+            );
+        }
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_claude_unc_and_verbatim_file_uris_refused_with_zero_probes() {
+        use fleet_core::model::HarnessKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("fleet");
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("notes.md"), b"synthetic").unwrap();
+        let (kernel, lock) = test_claude_kernel(&home).await;
+
+        let attachments = Attachments::new(&kernel.deps.paths);
+        let work_receiver = Some((
+            Arc::clone(&kernel.worktrees),
+            ReferenceScope {
+                kind: HarnessKind::Claude,
+                owner: None,
+                cwd: work.clone(),
+            },
+        ));
+
+        for bad in [
+            "file://server/share/notes.md",
+            "file://sub/notes.md",
+            "file:////server/share/notes.md",
+            r"file:///\\server\share\notes.md",
+            r"file:///\\?\C:\work\notes.md",
+            "file://CON",
+            "file://notes.md.",
+            "file://..",
+            "file://../notes.md",
+            "file://notes.md:ads",
+            "file://%2e%2e",
+            "file://notes.md?x=1",
+            "file://notes.md#frag",
+            "file:///C:/work/my%2",
+            "file:///C:/work/my%ZZ",
+            "file:///C:/work/my%00file.txt",
+            "file:///C:/work/a%2Fb.txt",
+            "file:///C:/work/a%5Cb.txt",
+            "file:///C:/work/bad%FF.txt",
+            "file:///C:/work/%2e%2e/other.txt",
+            "file:///C:/work/notes.md%3Aads",
+            "file:///C:/work/C%4FN",
+        ] {
+            let input = TurnInput::blocks(vec![ContentBlock::resource(bad)]);
+            assert!(
+                attachments
+                    .reference_blocks(&input, work_receiver.clone(), false)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad}"
+            );
+            assert_eq!(
+                attachments.access_counts(),
+                (0, 0),
+                "expected zero filesystem probes for {bad}"
+            );
+        }
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 }

@@ -303,6 +303,7 @@ pub(crate) struct Gates {
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
+    pub(crate) wake_undo_lost: crate::test_gate::FailOnce,
     #[cfg(feature = "test-support")]
     pub(crate) background_observed: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
@@ -339,6 +340,7 @@ pub(crate) struct Gates {
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
+    pub(crate) followup_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
     /// A follow-up that observed a reopen, while it waits for that reopen.
     pub(crate) reopening: crate::test_gate::Gate,
@@ -705,6 +707,7 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
@@ -715,7 +718,6 @@ impl SessionHooks for Hooks {
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
-                let _ = wait.wake_undo.as_ref().map(|sender| sender.try_send(()));
                 wait.notify_expiry()
             });
             if let Some((proof, epoch)) = check {

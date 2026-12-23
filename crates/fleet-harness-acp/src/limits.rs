@@ -2,12 +2,10 @@
 //! ([`AcpAgentConfig::limit_stops`](crate::agents::AcpAgentConfig::limit_stops),
 //! the `agy` profile).
 //!
-//! Only the agent's own structured error is read: a `session/prompt` error
-//! (agy changelog 1.5.9), its message and `data`. Assistant text is never
-//! read: `agy` also reports a limit as a `⚠ <error>` chunk before `end_turn`
-//! (live P9; agy#1485, agy#1684), but a model can write the same text, so
-//! such a turn stays a completed turn. The error text is a Go rendering of
-//! the upstream error:
+//! Native `agy` can send a standalone individual quota warning instead of
+//! an error. Only `standalone_quota` handles that exact message. The rules
+//! below apply to structured `session/prompt` errors (message and `data`),
+//! which contain a Go rendering of the upstream error:
 //!
 //! - It is a limit only with positive evidence: an HTTP 429 or a quota status
 //!   in the text. Anything else (a refusal, a 404, an expired sign-in) is not.
@@ -119,6 +117,32 @@ fn structured_status(data: &serde_json::Value) -> Option<u16> {
     };
     let object = data.as_object()?;
     status(object).or_else(|| status(object.get("error")?.as_object()?))
+}
+
+pub(crate) fn standalone_quota(text: &str, now: i64) -> Option<LimitNotice> {
+    fn component(digits: &str) -> Option<u8> {
+        if (digits.len() > 1 && digits.starts_with('0'))
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse().ok()
+    }
+
+    let duration = text
+        .strip_prefix(
+            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your \
+             limits. Resets in ",
+        )?
+        .strip_suffix("s.\n")?;
+    let (hours, rest) = duration.split_once('h')?;
+    let (minutes, seconds) = rest.split_once('m')?;
+    if component(hours)? == 0 || component(minutes)? >= 60 || component(seconds)? >= 60 {
+        return None;
+    }
+    let limit = notice(text, now);
+    limit.resets_at?;
+    Some(limit)
 }
 
 /// The `rate_limited` notice of a limit error `text`.

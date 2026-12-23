@@ -163,6 +163,11 @@ impl ImportService {
             found: u32::try_from(worktrees.len()).unwrap_or(u32::MAX),
             ..ImportWorktrees::default()
         };
+        #[cfg(windows)]
+        let checked_worktrees =
+            filter_windows_worktrees_with(worktrees, &mut stats, notes, None).await;
+        #[cfg(windows)]
+        let worktrees = checked_worktrees.as_slice();
         for chunk in worktrees.chunks(MAX_ATTACH_PATHS) {
             let labelled = chunk
                 .iter()
@@ -364,13 +369,14 @@ impl ImportService {
             })
             .collect();
         let seed = self.catalog_copy(plugin).await;
-        let (staging, name, description) = (
-            run.staging.clone(),
+        let (home, source, name, description) = (
+            run.home.clone(),
+            run.source,
             plugin.to_owned(),
             first.plugin_description.clone(),
         );
         let staged = tokio::task::spawn_blocking(move || {
-            wrapper::stage_skills(&staging, &name, &description, &inputs, seed)
+            wrapper::stage_skills(&home, source, &name, &description, &inputs, seed)
         })
         .await;
         let staged = match staged {
@@ -555,9 +561,13 @@ async fn migrate_mcp_atomic(
             .disabled_skills
             .iter()
             .any(|skill| skill.plugin == plugin);
-        if !enables_plugin && !disables_skill {
+        if !enables_plugin && !disables_skill && record.selection.consent(&plugin).is_none() {
             continue;
         }
+        record
+            .selection
+            .extensions
+            .retain(|approval| approval.id.as_str() != plugin);
         if enables_plugin {
             record
                 .selection
@@ -802,5 +812,114 @@ pub(super) fn skill_plugin(item: &SourceItem) -> Option<&str> {
     match &item.intent {
         Intent::Skill(s) => Some(s.plugin.as_str()),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+async fn filter_windows_worktrees_with(
+    worktrees: &[WorktreeIntent],
+    stats: &mut ImportWorktrees,
+    notes: &mut Vec<ImportNote>,
+    override_drive: Option<fn(u8) -> bool>,
+) -> Vec<WorktreeIntent> {
+    let paths: Vec<std::path::PathBuf> = worktrees.iter().map(|wt| wt.path.clone()).collect();
+    let checks = tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| crate::projects::resolve_local_checkout(&p, override_drive).is_ok())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_else(|_| vec![false; worktrees.len()]);
+    let mut allowed = Vec::with_capacity(worktrees.len());
+    for (wt, ok) in worktrees.iter().zip(checks) {
+        if ok {
+            allowed.push(wt.clone());
+        } else {
+            stats.failed = stats.failed.saturating_add(1);
+            if stats.failed == 1 {
+                notes.push(ImportNote::warning(
+                    "A worktree was not attached: The checkout path must stay on a non-removable local drive",
+                ));
+            }
+        }
+    }
+    allowed
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn windows_worktree_attach_preflight_skips_disallowed_gitdir_and_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unc = r"\\192.0.2.1\share\repo\.git";
+
+        let bad_gitdir = tmp.path().join("bad_gitdir_wt");
+        std::fs::create_dir_all(&bad_gitdir).unwrap();
+        std::fs::write(bad_gitdir.join(".git"), format!("gitdir: {unc}\n")).unwrap();
+
+        let bad_common = tmp.path().join("bad_common_wt");
+        let bad_admin = tmp.path().join("bad_admin");
+        std::fs::create_dir_all(&bad_common).unwrap();
+        std::fs::create_dir_all(&bad_admin).unwrap();
+        std::fs::write(bad_common.join(".git"), "gitdir: ../bad_admin\n").unwrap();
+        std::fs::write(bad_admin.join("commondir"), format!("{unc}\n")).unwrap();
+
+        let ok_repo = tmp.path().join("ok_repo");
+        let ok_admin = ok_repo.join(".git").join("worktrees").join("wt1");
+        let ok_wt = tmp.path().join("ok_wt");
+        std::fs::create_dir_all(&ok_admin).unwrap();
+        std::fs::create_dir_all(&ok_wt).unwrap();
+        std::fs::write(
+            ok_wt.join(".git"),
+            "gitdir: ../ok_repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(ok_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            ok_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
+        )
+        .unwrap();
+
+        let input = vec![
+            WorktreeIntent {
+                path: bad_gitdir,
+                label: None,
+            },
+            WorktreeIntent {
+                path: bad_common,
+                label: None,
+            },
+            WorktreeIntent {
+                path: ok_wt.clone(),
+                label: None,
+            },
+        ];
+        let mut stats = ImportWorktrees {
+            found: 3,
+            ..ImportWorktrees::default()
+        };
+        let mut notes = Vec::new();
+        let allowed = filter_windows_worktrees_with(&input, &mut stats, &mut notes, None).await;
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].path, ok_wt);
+        assert_eq!(stats.failed, 2);
+        assert_eq!(notes.len(), 1);
+
+        // Rejecting the drive skips the valid worktree as well.
+        let mut stats2 = ImportWorktrees {
+            found: 1,
+            ..ImportWorktrees::default()
+        };
+        let mut notes2 = Vec::new();
+        let rejected =
+            filter_windows_worktrees_with(&allowed, &mut stats2, &mut notes2, Some(|_| false))
+                .await;
+        assert_eq!(rejected.len(), 0);
+        assert_eq!(stats2.failed, 1);
+        assert_eq!(notes2.len(), 1);
     }
 }

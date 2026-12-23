@@ -116,6 +116,22 @@ pub(super) fn open_dir_no_follow(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
+pub(super) fn warn_refused_dir(what: &str, err: &std::io::Error, notes: &mut Notes) {
+    if err.kind() == std::io::ErrorKind::PermissionDenied
+        && err
+            .get_ref()
+            .is_some_and(|src| src.to_string() == "reparse point")
+    {
+        notes.warn(
+            what,
+            "is a symbolic link, which fleet does not follow; skipped",
+        );
+    } else {
+        notes.warn(what, format!("could not be read ({}); skipped", err.kind()));
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn open_child_dir_no_follow(parent: &File, name: &str) -> std::io::Result<File> {
     let dir = fleet_core::win_fs::open_child_no_follow(
         parent,
@@ -271,20 +287,24 @@ pub(super) fn read_plain<T: DeserializeOwned>(
 }
 
 /// Reads the first `limit` bytes of a text file (front matter), lossily.
-pub(super) fn read_head(path: &Path, limit: u64) -> Option<String> {
+pub(super) fn read_head(path: &Path, limit: u64) -> std::io::Result<String> {
     #[cfg(windows)]
-    let file = open_regular_no_follow(path).ok()?;
+    let file = open_regular_no_follow(path)?;
     #[cfg(not(windows))]
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Whether `path` is an existing directory (symlinks followed).
+#[cfg(not(windows))]
 pub(super) fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }

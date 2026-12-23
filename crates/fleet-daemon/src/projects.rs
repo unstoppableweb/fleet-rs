@@ -81,9 +81,6 @@ const FETCH_CONCURRENCY: usize = 2;
 /// `Preparing{Queued}`. A clone can hold a git slot for minutes, and the
 /// runner's slots are shared with every interactive git call.
 const PREPARE_CONCURRENCY: usize = 3;
-/// Concurrent trash deletions; the reaper is shared with the worktree
-/// service (one per trash directory), so both ask for the same number.
-const REAPER_CONCURRENCY: usize = 2;
 /// Window over which overdue first fetches are spread after a restart.
 const OVERDUE_SPREAD: Duration = Duration::from_secs(60);
 /// Slug retries when a concurrent add took the same one.
@@ -226,7 +223,7 @@ struct Inner {
     /// Numbers [`PrepareRun`]s.
     next_run: AtomicU64,
     /// Repositories being added right now (see [`Inner::claim`]).
-    claims: Mutex<HashSet<String>>,
+    claims: Mutex<HashSet<ClaimKey>>,
     /// Bounds mirror creations running at once.
     prepare_slots: Arc<Semaphore>,
 }
@@ -255,8 +252,7 @@ pub struct ProjectService {
 impl ProjectService {
     /// Creates the service.
     #[must_use]
-    pub(crate) fn new(deps: Deps, worktrees: Arc<WorktreeService>) -> Self {
-        let reaper = Reaper::shared(deps.paths.trash.clone(), REAPER_CONCURRENCY);
+    pub(crate) fn new(deps: Deps, worktrees: Arc<WorktreeService>, reaper: Reaper) -> Self {
         Self {
             inner: Arc::new(Inner {
                 deps,
@@ -481,8 +477,13 @@ impl ProjectService {
     /// consulted here: whether live sessions block a project removal is the
     /// kernel's call (Gate 2a #17 tracks a `live_in_project` check there).
     pub async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
+        self.remove_as(id, &Caller::Internal).await
+    }
+
+    pub(crate) async fn remove_as(&self, id: ProjectId, caller: &Caller) -> ServiceResult<()> {
         let inner = Arc::clone(&self.inner);
-        ledger::detached(async move { inner.remove(id).await }).await
+        let person = matches!(caller, Caller::Person);
+        ledger::detached(async move { inner.remove(id, person).await }).await
     }
 }
 
@@ -548,7 +549,23 @@ impl Inner {
         };
         let mut prepared = prepare(source, self.fleet_dirs()).await?;
         // After the idempotency replay above, which must still answer.
-        let claim = self.claim(&prepared.source)?;
+        #[cfg(windows)]
+        let claim_key = match &prepared.source {
+            ProjectSource::Local { path } => {
+                let owned = path.clone();
+                let key = tokio::task::spawn_blocking(move || checkout_key(&owned))
+                    .await
+                    .unwrap_or_else(|_| checkout_key_spelling(path));
+                ClaimKey::Path(key)
+            }
+            ProjectSource::Remote { url } => ClaimKey::Url(fleet_git::attach::normalize_url(url)),
+        };
+        #[cfg(not(windows))]
+        let claim_key = match &prepared.source {
+            ProjectSource::Local { path } => ClaimKey::Path(checkout_key(path)),
+            ProjectSource::Remote { url } => ClaimKey::Url(fleet_git::attach::normalize_url(url)),
+        };
+        let claim = self.claim(&prepared.source, claim_key)?;
         prepared.seeding = self
             .resolve_seed(&prepared.source, seed_from.as_deref())
             .await?;
@@ -713,13 +730,7 @@ impl Inner {
     /// projects of one repository. The claim ends when the returned guard is
     /// dropped: with the request, or, for a background add, with the task
     /// that makes the mirror.
-    fn claim(self: &Arc<Self>, source: &ProjectSource) -> ServiceResult<Claim> {
-        let key = match source {
-            ProjectSource::Local { path } => format!("path:{}", checkout_key(path).display()),
-            ProjectSource::Remote { url } => {
-                format!("url:{}", fleet_git::attach::normalize_url(url))
-            }
-        };
+    fn claim(self: &Arc<Self>, source: &ProjectSource, key: ClaimKey) -> ServiceResult<Claim> {
         if !self.claims.lock().insert(key.clone()) {
             return Err(ServiceError::conflict(match source {
                 ProjectSource::Local { path } => {
@@ -764,6 +775,39 @@ impl Inner {
         seed_from: Option<&Path>,
         dirs: [&Path; 2],
     ) -> ServiceResult<Seeding> {
+        Self::resolve_seed_checked(source, seed_from, dirs, |p| async move {
+            canonicalize_path(&p).await
+        })
+        .await
+    }
+
+    #[cfg(all(windows, test))]
+    async fn resolve_seed_against_with<Fut>(
+        source: &ProjectSource,
+        seed_from: Option<&Path>,
+        dirs: [&Path; 2],
+        canon_fn: impl FnOnce(PathBuf) -> Fut,
+        is_local_drive: impl Fn(u8) -> bool,
+    ) -> ServiceResult<Seeding>
+    where
+        Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+    {
+        let is_local = &is_local_drive;
+        Self::resolve_seed_checked(source, seed_from, dirs, move |p| async move {
+            canonicalize_path_with(&p, canon_fn, is_local).await
+        })
+        .await
+    }
+
+    async fn resolve_seed_checked<Fut>(
+        source: &ProjectSource,
+        seed_from: Option<&Path>,
+        dirs: [&Path; 2],
+        canon_fn: impl FnOnce(PathBuf) -> Fut,
+    ) -> ServiceResult<Seeding>
+    where
+        Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+    {
         let Some(path) = seed_from else {
             return Ok(Seeding::Off);
         };
@@ -772,12 +816,21 @@ impl Inner {
                 "seed_from only applies to a project from a URL; a local repository is mirrored directly",
             ));
         }
-        require_local_path(path, "seed path")?;
-        let Ok(canon) = canonicalize_path(path).await else {
-            return Ok(Seeding::Missing(format!(
-                "The local clone at {} does not exist; cloning from the network instead.",
-                path.display()
-            )));
+        require_local_path_syntax(path, "seed path")?;
+        let canon = match canon_fn(path.to_path_buf()).await {
+            Ok(canon) => canon,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Seeding::Missing(format!(
+                    "The local clone at {} does not exist; cloning from the network instead.",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(ServiceError::invalid(format!(
+                    "seed path {}: {e}",
+                    path.display()
+                )));
+            }
         };
         Self::refuse_fleet_dirs(&canon, dirs).await?;
         match git_path_for(&canon).await {
@@ -825,8 +878,32 @@ impl Inner {
     /// Builds the mirror from `seed`, or says why not (the caller clones from
     /// the URL).
     async fn try_seed(&self, url: &str, seed: &Path, mirror_path: &Path) -> SeedTry {
-        let res = match git_path_for(seed).await {
-            Ok(s) => fleet_git::seed::seed_mirror(&self.deps.git, url, &s, mirror_path).await,
+        Self::try_seed_with(
+            url,
+            seed,
+            |p| async move { stored_git_path(&p).await },
+            |s| async move {
+                fleet_git::seed::seed_mirror(&self.deps.git, url, &s, mirror_path).await
+            },
+            || remove_dir_blocking(mirror_path),
+        )
+        .await
+    }
+
+    async fn try_seed_with<PFut, SFut, RFut>(
+        url: &str,
+        seed: &Path,
+        resolve_path: impl FnOnce(PathBuf) -> PFut,
+        seed_fn: impl FnOnce(PathBuf) -> SFut,
+        cleanup: impl FnOnce() -> RFut,
+    ) -> SeedTry
+    where
+        PFut: std::future::Future<Output = std::io::Result<PathBuf>>,
+        SFut: std::future::Future<Output = Result<CloneOutcome, SeedError>>,
+        RFut: std::future::Future<Output = ()>,
+    {
+        let res = match resolve_path(seed.to_path_buf()).await {
+            Ok(s) => seed_fn(s).await,
             Err(e) => Err(SeedError::Unusable(e.to_string())),
         };
         let error = match res {
@@ -842,7 +919,7 @@ impl Inner {
             SeedError::Git(other) => other.to_string(),
         };
         // A partly made mirror must not be in the way of the clone.
-        remove_dir_blocking(mirror_path).await;
+        cleanup().await;
         SeedTry::Fallback(format!(
             "The local clone at {} could not be used ({why}); cloning from {} instead.",
             seed.display(),
@@ -1311,19 +1388,20 @@ impl Inner {
             None => None,
         };
         if let Some(url) = source {
-            let url = url.trim().to_owned();
-            validate_source_syntax(&url)?;
-            let next_source = ProjectSource::Remote { url: url.clone() };
+            let (url, same_source) =
+                validate_update_source(&project.source, &url, |u| async move {
+                    Self::validate_source_url(&u, self.fleet_dirs()).await
+                })
+                .await?;
             let reuse_changed = reuse
                 .as_ref()
                 .is_some_and(|requested| project.reuse != *requested);
-            if project.source == next_source {
+            if same_source {
                 if project.local_repo == local_repo && !reuse_changed {
                     return Ok(project);
                 }
                 return self.update_fields(id, local_repo, reuse).await;
             }
-            Self::validate_source_url(&url, self.fleet_dirs()).await?;
             let mirror = self.deps.paths.mirror(id);
             let guard = self.deps.git.lock_repo(&mirror).await;
             let scratch = self
@@ -1540,7 +1618,7 @@ impl Inner {
     /// project's repository: same git common dir as a `Local` source, or an
     /// `origin` matching a `Remote` source's URL.
     async fn validate_local_repo(&self, project: &Project, path: &Path) -> ServiceResult<PathBuf> {
-        require_local_path(path, "local repository path")?;
+        require_local_path_syntax(path, "local repository path")?;
         let canon = canonicalize_path(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
@@ -1556,23 +1634,15 @@ impl Inner {
             .map_err(not_repo)?;
         let same = match &project.source {
             ProjectSource::Local { path: source } => {
-                let common_src = match git_path_for(source).await {
-                    Ok(s) => fleet_git::attach::common_dir(git, &s, Priority::Interactive).await,
-                    Err(e) => Err(fleet_git::GitError::InvalidInput(e.to_string())),
-                };
-                match common_src {
-                    Ok(c) => {
-                        #[cfg(windows)]
-                        {
-                            same_windows_dir(c, common).await
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            c == common
-                        }
-                    }
-                    Err(_) => false,
-                }
+                Self::same_stored_local_source_with(
+                    source,
+                    &common,
+                    |p| async move { stored_git_path(&p).await },
+                    |s| async move {
+                        fleet_git::attach::common_dir(git, &s, Priority::Interactive).await
+                    },
+                )
+                .await
             }
             ProjectSource::Remote { url } => {
                 fleet_git::attach::origin_url(git, &git_path, Priority::Interactive)
@@ -1599,9 +1669,38 @@ impl Inner {
         Ok(canon)
     }
 
+    async fn same_stored_local_source_with<PFut, CFut>(
+        source: &Path,
+        common: &Path,
+        resolve_path: impl FnOnce(PathBuf) -> PFut,
+        common_dir_fn: impl FnOnce(PathBuf) -> CFut,
+    ) -> bool
+    where
+        PFut: std::future::Future<Output = std::io::Result<PathBuf>>,
+        CFut: std::future::Future<Output = Result<PathBuf, GitError>>,
+    {
+        let common_src = match resolve_path(source.to_path_buf()).await {
+            Ok(s) => common_dir_fn(s).await,
+            Err(e) => Err(fleet_git::GitError::InvalidInput(e.to_string())),
+        };
+        match common_src {
+            Ok(c) => {
+                #[cfg(windows)]
+                {
+                    same_windows_dir(c, common.to_path_buf()).await
+                }
+                #[cfg(not(windows))]
+                {
+                    c.as_path() == common
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
     // ---- remove ---------------------------------------------------------
 
-    async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
+    async fn remove(&self, id: ProjectId, person: bool) -> ServiceResult<()> {
         // Its last step takes the same lock as the removal below, so one of
         // them goes first.
         let _serial = self.locks.lock(prepare_lock_key(id)).await;
@@ -1648,7 +1747,11 @@ impl Inner {
                 project.slug
             )));
         }
-        let mut cmds: Vec<WriteCmd> = archived.into_iter().map(WriteCmd::DeleteWorktree).collect();
+        let mut cmds = Vec::new();
+        if !person {
+            cmds.push(WriteCmd::RequireNoProjectApprovals(id));
+        }
+        cmds.extend(archived.into_iter().map(WriteCmd::DeleteWorktree));
         cmds.push(WriteCmd::DeleteProject(id));
         cmds.push(WriteCmd::DeleteKv(fetch_key(id)));
         cmds.push(WriteCmd::DeleteKv(crate::worktrees::status_snapshot_key(
@@ -1656,6 +1759,12 @@ impl Inner {
         )));
         match self.deps.store.write(WriteCmd::Batch(cmds)).await {
             Ok(_) => {}
+            Err(StoreError::GuardRefused) => {
+                return Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    "Only a person can remove a project with extension approvals.",
+                ));
+            }
             // A worktree was created between the check and the delete.
             Err(StoreError::Constraint(_)) => {
                 return Err(ServiceError::conflict(format!(
@@ -1821,7 +1930,24 @@ async fn backfill_local_repo(inner: Arc<Inner>) {
     }
 }
 
-fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
+/// Validates update source syntax and policy before the same-source shortcut.
+async fn validate_update_source<F, Fut>(
+    current: &ProjectSource,
+    raw_url: &str,
+    validate: F,
+) -> ServiceResult<(String, bool)>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ServiceResult<()>>,
+{
+    let url = raw_url.trim().to_owned();
+    validate_source_syntax(&url)?;
+    validate(url.clone()).await?;
+    let same = *current == ProjectSource::Remote { url: url.clone() };
+    Ok((url, same))
+}
+
+fn remote_url_parts_for(url: &str, windows: bool) -> Option<(&str, &str)> {
     let (prefix, rest) = url.split_once(':')?;
     // Git treats a slash before the first colon as a local path. An SCP
     // username is optional: host:repo is just as remote as git@host:repo.
@@ -1832,8 +1958,7 @@ fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    #[cfg(windows)]
-    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+    if windows && prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
         return None;
     }
     Some((prefix, rest))
@@ -1841,6 +1966,10 @@ fn remote_url_parts(url: &str) -> Option<(&str, &str)> {
 
 /// Checks URL shape before a source can reach git or a project event.
 fn validate_source_syntax(url: &str) -> ServiceResult<()> {
+    validate_source_syntax_for(url, cfg!(windows))
+}
+
+fn validate_source_syntax_for(url: &str, windows: bool) -> ServiceResult<()> {
     let invalid = || {
         ServiceError::invalid(
             "source must be a git URL; switching to a local path is not supported",
@@ -1849,13 +1978,16 @@ fn validate_source_syntax(url: &str) -> ServiceResult<()> {
     if url.starts_with('-') || url.chars().any(char::is_control) || Path::new(url).is_absolute() {
         return Err(invalid());
     }
-    let (prefix, rest) = remote_url_parts(url).ok_or_else(invalid)?;
+    let (prefix, rest) = remote_url_parts_for(url, windows).ok_or_else(invalid)?;
     // Git's transport::address form invokes a remote helper, which can
     // interpret the address differently and bypass the URI checks below.
     if rest.starts_with(':') {
         return Err(ServiceError::invalid(
             "remote-helper source syntax is not supported; use a direct git URL",
         ));
+    }
+    if windows && prefix.eq_ignore_ascii_case("file") && !rest.starts_with("//") {
+        return Err(invalid());
     }
     let is_scheme = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
         && prefix
@@ -1929,11 +2061,17 @@ enum Recorded {
     StoreFailed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ClaimKey {
+    Path(CheckoutKey),
+    Url(String),
+}
+
 /// A repository being added, until dropped.
 #[derive(Debug)]
 struct Claim {
     inner: Arc<Inner>,
-    key: String,
+    key: ClaimKey,
 }
 
 impl Drop for Claim {
@@ -2104,25 +2242,39 @@ fn git_source_candidates(path: &Path, plain: bool) -> impl Iterator<Item = PathB
 
 fn check_stored_source(source: &ProjectSource) -> ServiceResult<()> {
     match source {
-        ProjectSource::Local { path } => require_local_path(path, "source path"),
+        ProjectSource::Local { path } => require_local_path_syntax(path, "source path"),
         ProjectSource::Remote { url } => remote_source_path(url.trim()).map(|_| ()),
     }
 }
 
 fn remote_source_path(url: &str) -> ServiceResult<Option<(PathBuf, bool)>> {
+    remote_source_path_for(url, cfg!(windows))
+}
+
+fn remote_source_path_for(url: &str, windows: bool) -> ServiceResult<Option<(PathBuf, bool)>> {
+    if windows {
+        validate_source_syntax_for(url, true)?;
+        if let Some((scheme, _)) = url.split_once("://")
+            && scheme.eq_ignore_ascii_case("file")
+        {
+            return parse_local_file_url_for(url, true).map(|path| Some((path, false)));
+        }
+        return Ok(None);
+    }
     if let Some((scheme, _)) = url.split_once("://")
         && scheme.eq_ignore_ascii_case("file")
     {
-        return parse_local_file_url(url).map(|path| Some((path, false)));
+        return parse_local_file_url_for(url, false).map(|path| Some((path, false)));
     }
     let path = Path::new(url);
-    if !path.is_absolute() && remote_url_parts(url).is_some() {
+    if !path.is_absolute() && remote_url_parts_for(url, false).is_some() {
         return Ok(None);
     }
-    require_local_path(path, "source path")?;
+    require_local_path_syntax(path, "source path")?;
     Ok(Some((path.to_owned(), true)))
 }
 
+#[cfg(all(not(windows), test))]
 fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
     parse_local_file_url_for(url, cfg!(windows))
 }
@@ -2137,7 +2289,7 @@ fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> 
             .then(|| fleet_core::file_uri::parse_unencoded_local_file_url(url))
             .flatten();
         #[cfg(windows)]
-        let path = path.filter(|p| is_local_windows_path(p));
+        let path = path.filter(|p| windows_local_drive_letter(p).is_some());
         path.ok_or_else(|| {
             ServiceError::invalid("use an absolute local file:// URL without percent encoding")
         })
@@ -2153,7 +2305,7 @@ fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> 
 }
 
 #[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum WindowsAuthority {
     Local,
     Unc(String),
@@ -2275,15 +2427,21 @@ fn windows_path_within_dir_with(
     );
     match id_fn(dir) {
         Ok(Some(dir_id)) => {
-            return abs_canon.ancestors().any(|anc| match id_fn(anc) {
-                Ok(Some(id)) => {
-                    unc |= is_unc(&id);
-                    id == dir_id
+            let mut saw_existing = false;
+            for anc in abs_canon.ancestors() {
+                match id_fn(anc) {
+                    Ok(Some(id)) => {
+                        saw_existing = true;
+                        unc |= is_unc(&id);
+                        if id == dir_id {
+                            return true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => return true,
                 }
-                Ok(None) => false,
-                Err(_) => true,
-            }) || unc
-                || is_unc(&dir_id);
+            }
+            return !saw_existing || unc || is_unc(&dir_id);
         }
         Err(_) => return true,
         Ok(None) if unc => return true,
@@ -2314,36 +2472,100 @@ fn windows_path_within_dir(canon: &Path, dir: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
+fn ordinary_git_path_with(
+    canon: &Path,
+    mut is_local_drive: impl FnMut(u8) -> bool,
+    mut id_fn: impl FnMut(&Path) -> std::io::Result<WindowsDirId>,
+) -> std::io::Result<PathBuf> {
+    if !is_local_windows_path_with(canon, &mut is_local_drive) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    }
     let Some(raw) = canon.to_str() else {
-        return Ok(canon.to_path_buf());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not valid UTF-8",
+        ));
     };
     let stripped = fleet_core::win_fs::strip_verbatim(raw);
     if stripped == raw {
         return Ok(canon.to_path_buf());
     }
     let ordinary = PathBuf::from(&stripped);
-    if ordinary.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::Normal(s)
-                if s.to_str().is_some_and(fleet_core::win_fs::is_reserved_device_name)
-        )
-    }) {
+    if !is_local_windows_path_with(&ordinary, &mut is_local_drive)
+        || ordinary.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(s)
+                    if s.to_str().is_some_and(fleet_core::win_fs::is_reserved_device_name)
+            )
+        })
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path segment changes meaning without the verbatim prefix",
         ));
     }
-    let expected_id = path_stable_id(canon)?;
-    let actual_id = path_stable_id(&ordinary)?;
-    if expected_id != actual_id {
+    let expected_id = id_fn(canon)?;
+    let actual_id = id_fn(&ordinary)?;
+    if expected_id != actual_id || !matches!(expected_id.0, WindowsAuthority::Local) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "ordinary path resolves to a different filesystem object",
         ));
     }
     Ok(ordinary)
+}
+
+#[cfg(windows)]
+fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
+    let mut cache = DriveCache::new(is_local_windows_drive);
+    ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)
+}
+
+#[cfg(windows)]
+async fn stored_git_path_with<T, P, C, D, I>(
+    path: &Path,
+    precheck_fn: P,
+    canon_fn: C,
+    is_local_drive: D,
+    id_fn: I,
+) -> std::io::Result<PathBuf>
+where
+    P: FnOnce(&Path, &mut dyn FnMut(u8) -> bool) -> std::io::Result<T> + Send + 'static,
+    C: FnOnce(T) -> std::io::Result<PathBuf> + Send + 'static,
+    D: FnMut(u8) -> bool + Send + 'static,
+    I: FnMut(&Path) -> std::io::Result<WindowsDirId> + Send + 'static,
+{
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut cache = DriveCache::new(is_local_drive);
+        let canon =
+            canonicalize_local_windows_sync(&owned, precheck_fn, canon_fn, |d| cache.check(d))?;
+        ordinary_git_path_with(&canon, |d| cache.check(d), id_fn)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        stored_git_path_with(
+            path,
+            fleet_core::win_fs::resolve_local_reparse_handle_with,
+            |file| fleet_core::win_fs::handle_final_path(&file),
+            is_local_windows_drive,
+            path_stable_id,
+        )
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        git_path_for(path).await
+    }
 }
 
 #[cfg_attr(
@@ -2367,74 +2589,300 @@ async fn git_path_for(canon: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn checkout_key(path: &Path) -> PathBuf {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CheckoutKey(CheckoutKeyInner);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CheckoutKeyInner {
     #[cfg(windows)]
-    if let Some(raw) = path.to_str() {
-        use std::path::{Component, Prefix};
-        let sv = fleet_core::win_fs::strip_verbatim(raw);
-        if sv != raw {
-            let mut comps = path.components();
-            let root_ok = matches!(
-                comps.next(),
-                Some(Component::Prefix(p))
-                    if matches!(p.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
-            );
-            let bad = !root_ok
-                || sv.contains('/')
-                || comps.any(|c| match c {
-                    Component::RootDir => false,
-                    Component::Normal(s) => s
-                        .to_str()
-                        .is_none_or(fleet_core::win_fs::is_reserved_device_name),
-                    _ => true,
-                });
-            if bad {
-                return path.to_path_buf();
+    WindowsId(WindowsDirId),
+    #[cfg(windows)]
+    WindowsSpelling(Vec<u16>),
+    #[cfg(not(windows))]
+    Path(PathBuf),
+}
+
+#[cfg(windows)]
+fn is_safe_verbatim_wide(path: &Path, raw: &[u16]) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::{Component, Prefix};
+    if raw.contains(&u16::from(b'/')) {
+        return false;
+    }
+    let mut comps = path.components();
+    let root_ok = matches!(
+        comps.next(),
+        Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
+    );
+    if !root_ok {
+        return false;
+    }
+    !comps.any(|c| match c {
+        Component::RootDir => false,
+        Component::Normal(s) => {
+            let units: Vec<u16> = s.encode_wide().collect();
+            units
+                .last()
+                .is_some_and(|&u| u == u16::from(b'.') || u == u16::from(b' '))
+                || s.to_str()
+                    .is_some_and(fleet_core::win_fs::is_reserved_device_name)
+        }
+        _ => true,
+    })
+}
+
+#[cfg(windows)]
+fn checkout_key_spelling(path: &Path) -> CheckoutKey {
+    use std::os::windows::ffi::OsStrExt as _;
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let eq_ascii = |slice: &[u16], lit: &[u8]| {
+        slice.len() == lit.len()
+            && slice
+                .iter()
+                .zip(lit)
+                .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+    };
+    let verbatim = raw.len() >= 4 && eq_ascii(&raw[..4], br"\\?\");
+    let mut out = if verbatim {
+        if !is_safe_verbatim_wide(path, &raw) {
+            raw
+        } else if raw.len() >= 8 && eq_ascii(&raw[..8], br"\\?\UNC\") {
+            [&[u16::from(b'\\'), u16::from(b'\\')][..], &raw[8..]].concat()
+        } else {
+            raw[4..].to_vec()
+        }
+    } else {
+        let mut norm = raw;
+        for u in &mut norm {
+            if *u == u16::from(b'/') {
+                *u = u16::from(b'\\');
             }
         }
-        let mut out = sv;
-        if out == raw {
-            out = raw.replace('/', "\\");
-        }
-        out.truncate(out.trim_end_matches('\\').len().max(out.len().min(3)));
-        if matches!(out.as_bytes(), [dr, b':', ..] if dr.is_ascii_alphabetic()) {
-            out[..1].make_ascii_uppercase();
-        } else if let Some(hl) = out.strip_prefix(r"\\").and_then(|rest| rest.find('\\'))
-            && !matches!(&out[2..2 + hl], "" | "." | "?")
-        {
-            out[2..2 + hl].make_ascii_lowercase();
-        }
-        return PathBuf::from(out);
+        norm
+    };
+    let sep = u16::from(b'\\');
+    let mut end = out.len();
+    while end > 0 && out[end - 1] == sep {
+        end -= 1;
     }
-    path.to_path_buf()
+    let drv = end == 2
+        && u8::try_from(out[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && out[1] == u16::from(b':');
+    if end == 0 && out.first() == Some(&sep) {
+        out.truncate(1);
+    } else if drv && out.len() > 2 {
+        out.truncate(3);
+    } else {
+        out.truncate(end);
+    }
+    let folded = fleet_core::win_fs::fold_utf16_ordinal(&out);
+    CheckoutKey(CheckoutKeyInner::WindowsSpelling(folded))
+}
+
+pub(crate) fn checkout_key(path: &Path) -> CheckoutKey {
+    #[cfg(windows)]
+    {
+        let mut cache = DriveCache::new(is_local_windows_drive);
+        if windows_local_drive_letter(path).is_some_and(|d| cache.check(d))
+            && let Ok(file) =
+                fleet_core::win_fs::resolve_local_reparse_handle_with(path, &mut |d| cache.check(d))
+            && let Ok(id) = handle_dir_id(&file)
+            && matches!(id.0, WindowsAuthority::Local)
+        {
+            return CheckoutKey(CheckoutKeyInner::WindowsId(id));
+        }
+        checkout_key_spelling(path)
+    }
+    #[cfg(not(windows))]
+    {
+        CheckoutKey(CheckoutKeyInner::Path(path.to_path_buf()))
+    }
+}
+
+#[cfg(windows)]
+fn resolve_local_entry_with(
+    path: &Path,
+    cache: &mut DriveCache<impl FnMut(u8) -> bool>,
+) -> std::io::Result<(PathBuf, WindowsDirId, bool)> {
+    let mut meta_out = None;
+    let canon = canonicalize_local_windows_sync(
+        path,
+        fleet_core::win_fs::resolve_local_reparse_handle_with,
+        |file| {
+            fleet_core::win_fs::ensure_handle_on_local_disk(&file)?;
+            let id = handle_dir_id(&file)?;
+            if !matches!(id.0, WindowsAuthority::Local) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            let is_file = file.metadata()?.is_file();
+            meta_out = Some((id, is_file));
+            fleet_core::win_fs::handle_final_path(&file)
+        },
+        |d| cache.check(d),
+    )?;
+    let (id, is_file) = meta_out.ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok((canon, id, is_file))
+}
+
+#[cfg(windows)]
+fn read_verified_git_pointer(
+    canon: &Path,
+    expected_id: &WindowsDirId,
+    prefix: &[u8],
+) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Read as _;
+
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
+        canon,
+        fleet_core::win_fs::FILE_GENERIC_READ | fleet_core::win_fs::SYNCHRONIZE,
+        fleet_core::win_fs::SHARE_ALL,
+    )?;
+    if &handle_dir_id(&file)? != expected_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "git pointer changed during check",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(POINTER_LIMIT).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == POINTER_LIMIT {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+    let Some(rest) = line.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let raw = std::str::from_utf8(rest)
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?
+        .trim();
+    if raw.is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(Some(PathBuf::from(raw)))
+}
+
+#[cfg(windows)]
+fn ordinary_base_path(canon: &Path) -> std::io::Result<PathBuf> {
+    let raw = canon.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok(PathBuf::from(fleet_core::win_fs::strip_verbatim(raw)))
+}
+
+#[cfg(windows)]
+fn validate_local_checkout_git_dirs(
+    canon: &Path,
+    cache: &mut DriveCache<impl FnMut(u8) -> bool>,
+) -> std::io::Result<()> {
+    let dot_git = match resolve_local_entry_with(&canon.join(".git"), cache) {
+        Ok(entry) => entry,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let git_dir = if dot_git.2 {
+        let Some(target) = read_verified_git_pointer(&dot_git.0, &dot_git.1, b"gitdir:")? else {
+            return Ok(());
+        };
+        let joined = ordinary_base_path(canon)?.join(target);
+        match resolve_local_entry_with(&joined, cache) {
+            Ok((dir, _, _)) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    } else {
+        dot_git.0
+    };
+    let common_dir = match resolve_local_entry_with(&git_dir.join("commondir"), cache) {
+        Ok((common_file, common_id, true)) => {
+            let Some(rel) = read_verified_git_pointer(&common_file, &common_id, b"")? else {
+                return Ok(());
+            };
+            let joined = ordinary_base_path(&git_dir)?.join(rel);
+            match resolve_local_entry_with(&joined, cache) {
+                Ok((dir, _, _)) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(_) => git_dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
+        Err(e) => return Err(e),
+    };
+    match resolve_local_entry_with(&common_dir.join("config"), cache) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_local_checkout(
+    path: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+) -> std::io::Result<(PathBuf, CheckoutKey)> {
+    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
+    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
+    validate_local_checkout_git_dirs(&canon, &mut cache)?;
+    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id))))
+}
+
+#[cfg(windows)]
+struct DriveCache<F> {
+    check_fn: F,
+    seen: [Option<bool>; 26],
+}
+
+#[cfg(windows)]
+impl<F: FnMut(u8) -> bool> DriveCache<F> {
+    fn new(check_fn: F) -> Self {
+        Self {
+            check_fn,
+            seen: [None; 26],
+        }
+    }
+
+    fn check(&mut self, drive: u8) -> bool {
+        if !drive.is_ascii_alphabetic() {
+            return false;
+        }
+        let idx = usize::from(drive.to_ascii_uppercase() - b'A');
+        if let Some(cached) = self.seen[idx] {
+            return cached;
+        }
+        let ok = (self.check_fn)(drive);
+        self.seen[idx] = Some(ok);
+        ok
+    }
+}
+
+#[cfg(windows)]
+fn windows_local_drive_letter(path: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute() {
+        return None;
+    }
+    match path.components().next()? {
+        Component::Prefix(p) => match p.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
 fn is_local_windows_path_with(path: &Path, is_local_drive: impl FnOnce(u8) -> bool) -> bool {
-    use std::path::{Component, Prefix};
-    if !path.is_absolute() {
-        return false;
-    }
-    match path.components().next() {
-        Some(Component::Prefix(p)) => match p.kind() {
-            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => is_local_drive(drive),
-            _ => false,
-        },
-        _ => false,
-    }
+    windows_local_drive_letter(path).is_some_and(is_local_drive)
 }
 
 #[cfg(windows)]
-fn is_local_windows_path(path: &Path) -> bool {
-    is_local_windows_path_with(path, |drive| {
-        fleet_core::win_fs::ensure_local_drive_letter(drive).is_ok()
-    })
+fn is_local_windows_drive(drive: u8) -> bool {
+    fleet_core::win_fs::ensure_fixed_local_drive_letter(drive).is_ok()
 }
 
-fn require_local_path(path: &Path, what: &str) -> ServiceResult<()> {
+fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
     require_absolute(path, what)?;
     #[cfg(windows)]
-    if !is_local_windows_path(path) {
+    if windows_local_drive_letter(path).is_none() {
         return Err(ServiceError::invalid(format!(
             "{what} must be a local drive path"
         )));
@@ -2442,23 +2890,148 @@ fn require_local_path(path: &Path, what: &str) -> ServiceResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn canonicalize_local_windows_sync<T>(
+    path: &Path,
+    precheck_fn: impl FnOnce(&Path, &mut dyn FnMut(u8) -> bool) -> std::io::Result<T>,
+    canon_fn: impl FnOnce(T) -> std::io::Result<PathBuf>,
+    is_local_drive: impl FnMut(u8) -> bool,
+) -> std::io::Result<PathBuf> {
+    let Some(in_drive) = windows_local_drive_letter(path) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    };
+    let mut cache = DriveCache::new(is_local_drive);
+    if !cache.check(in_drive) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    }
+    let resolved = precheck_fn(path, &mut |d| cache.check(d))?;
+    let canon = canon_fn(resolved)?;
+    let Some(out_drive) = windows_local_drive_letter(&canon) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must resolve to a local drive",
+        ));
+    };
+    if !cache.check(out_drive) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must resolve to a local drive",
+        ));
+    }
+    Ok(canon)
+}
+
+#[cfg(all(windows, test))]
+async fn canonicalize_path_with<Fut>(
+    path: &Path,
+    canon_fn: impl FnOnce(PathBuf) -> Fut,
+    is_local_drive: impl Fn(u8) -> bool,
+) -> std::io::Result<PathBuf>
+where
+    Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+{
+    let Some(in_drive) = windows_local_drive_letter(path) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    };
+    let mut cache = DriveCache::new(is_local_drive);
+    if !cache.check(in_drive) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be on a local drive",
+        ));
+    }
+    let canon = canon_fn(path.to_path_buf()).await?;
+    let Some(out_drive) = windows_local_drive_letter(&canon) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must resolve to a local drive",
+        ));
+    };
+    if !cache.check(out_drive) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must resolve to a local drive",
+        ));
+    }
+    Ok(canon)
+}
+
 async fn canonicalize_candidate(candidate: PathBuf) -> std::io::Result<PathBuf> {
     canonicalize_path(&candidate).await
 }
 
+#[cfg(windows)]
+async fn canonicalize_local_windows_async(
+    path: &Path,
+    is_local_drive: impl FnMut(u8) -> bool + Send + 'static,
+) -> std::io::Result<PathBuf> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        canonicalize_local_windows_sync(
+            &owned,
+            fleet_core::win_fs::resolve_local_reparse_handle_with,
+            |file| fleet_core::win_fs::handle_final_path(&file),
+            is_local_drive,
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
-    if !is_local_windows_path(path) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+    {
+        canonicalize_local_windows_async(path, is_local_windows_drive).await
     }
-    tokio::fs::canonicalize(path).await
+    #[cfg(not(windows))]
+    {
+        tokio::fs::canonicalize(path).await
+    }
 }
 
 async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepared> {
+    prepare_checked(source, dirs, canonicalize_candidate).await
+}
+
+#[cfg(all(windows, test))]
+async fn prepare_with<Fut>(
+    source: ProjectSource,
+    dirs: [&Path; 2],
+    canon_fn: impl Fn(PathBuf) -> Fut,
+    is_local_drive: impl Fn(u8) -> bool,
+) -> ServiceResult<Prepared>
+where
+    Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+{
+    let canon_ref = &canon_fn;
+    let drive_ref = &is_local_drive;
+    prepare_checked(source, dirs, |p| async move {
+        canonicalize_path_with(&p, canon_ref, drive_ref).await
+    })
+    .await
+}
+
+async fn prepare_checked<Fut>(
+    source: ProjectSource,
+    dirs: [&Path; 2],
+    canon_fn: impl Fn(PathBuf) -> Fut,
+) -> ServiceResult<Prepared>
+where
+    Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+{
     match source {
         ProjectSource::Local { path } => {
-            require_local_path(&path, "source path")?;
-            let canon = canonicalize_path(&path).await.map_err(|e| {
+            require_local_path_syntax(&path, "source path")?;
+            let canon = canon_fn(path.clone()).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             Inner::refuse_fleet_dirs(&canon, dirs).await?;
@@ -2469,7 +3042,7 @@ async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepa
                 .to_str()
                 .ok_or_else(|| ServiceError::invalid("source path is not valid UTF-8"))?
                 .to_owned();
-            Inner::validate_source_url(&clone_source, dirs).await?;
+            Inner::check_candidates(&git_path, true, dirs, &canon_fn).await?;
             let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
             if !is_dir || !looks_like_git_repo(&canon).await {
                 return Err(ServiceError::invalid(format!(
@@ -2496,7 +3069,7 @@ async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepa
             if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
                 return Err(ServiceError::invalid("invalid repository URL"));
             }
-            Inner::validate_source_url(&url, dirs).await?;
+            Inner::validate_source_url_against_with(&url, dirs, &canon_fn).await?;
             let default_name = url
                 .trim_end_matches('/')
                 .rsplit(['/', ':'])
@@ -2917,6 +3490,48 @@ mod tests {
         assert!(parse_local_file_url("file://localhost/tmp/repo").is_err());
     }
 
+    #[test]
+    fn unix_file_colon_scp_remote_is_accepted_without_windows_guard() {
+        assert!(validate_source_syntax_for("file:team/repo.git", false).is_ok());
+        assert_eq!(
+            remote_source_path_for("file:team/repo.git", false).unwrap(),
+            None
+        );
+        assert!(validate_source_syntax_for("file:C:/r", true).is_err());
+        assert!(remote_source_path_for("file:C:/r", true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_file_colon_scp_remote_entry_points_accept_alias() {
+        let url = "file:team/repo.git";
+        assert!(validate_source_syntax(url).is_ok());
+        assert_eq!(remote_source_path(url).unwrap(), None);
+        assert!(
+            check_stored_source(&ProjectSource::Remote {
+                url: url.to_owned(),
+            })
+            .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    fn flip_drive_case(path: &Path) -> PathBuf {
+        let mut s = path.to_string_lossy().into_owned();
+        if let Some(first) = s.as_bytes().first().copied()
+            && first.is_ascii_alphabetic()
+            && s.as_bytes().get(1) == Some(&b':')
+        {
+            let flipped = if first.is_ascii_uppercase() {
+                first.to_ascii_lowercase()
+            } else {
+                first.to_ascii_uppercase()
+            };
+            s.replace_range(0..1, &(flipped as char).to_string());
+        }
+        PathBuf::from(s)
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn refuse_fleet_dirs_is_case_insensitive_and_handles_missing_home() {
@@ -2926,22 +3541,22 @@ mod tests {
             .unwrap();
         let (home, run) = (root.join("FleetHome"), root.join(r"FleetHome\RunDir"));
         std::fs::create_dir_all(&home).unwrap();
-        let up = PathBuf::from(home.to_string_lossy().to_ascii_uppercase()).join(r"MIRRORS\repo");
+        let flipped_home = flip_drive_case(&home).join(r"mirrors\repo");
         let miss = root.join("MissingFleetHome");
         let miss_dotdot = home.join(r"..\MissingFleetHome");
-        let lo = PathBuf::from(miss.to_string_lossy().to_ascii_lowercase()).join("sub");
+        let flipped_miss = flip_drive_case(&miss).join("sub");
         assert!(
-            Inner::refuse_fleet_dirs(&up, [home.as_path(), run.as_path()])
+            Inner::refuse_fleet_dirs(&flipped_home, [home.as_path(), run.as_path()])
                 .await
                 .is_err()
         );
         assert!(
-            Inner::refuse_fleet_dirs(&lo, [miss.as_path(), run.as_path()])
+            Inner::refuse_fleet_dirs(&flipped_miss, [miss.as_path(), run.as_path()])
                 .await
                 .is_err()
         );
         assert!(
-            Inner::refuse_fleet_dirs(&lo, [miss_dotdot.as_path(), run.as_path()])
+            Inner::refuse_fleet_dirs(&flipped_miss, [miss_dotdot.as_path(), run.as_path()])
                 .await
                 .is_err()
         );
@@ -2953,6 +3568,27 @@ mod tests {
             .await
             .is_ok()
         );
+        // Host-independent case folding for directory segments via injected identity lookup.
+        let loc = |fid| Some((WindowsAuthority::Local, (1u64, fid)));
+        let ci_lookup = |p: &Path| {
+            let low = p.to_string_lossy().to_ascii_lowercase();
+            match low.as_str() {
+                r"c:\root" => Ok(loc(1)),
+                r"c:\root\fleethome" => Ok(loc(2)),
+                r"c:\root\fleethome\mirrors\repo" => Ok(loc(3)),
+                _ => Ok(None),
+            }
+        };
+        assert!(windows_path_within_dir_with(
+            Path::new(r"C:\ROOT\FLEETHOME\MIRRORS\repo"),
+            Path::new(r"C:\root\FleetHome"),
+            ci_lookup,
+        ));
+        assert!(windows_path_within_dir_with(
+            Path::new(r"c:\root\missingfleethome\sub"),
+            Path::new(r"C:\root\MissingFleetHome"),
+            ci_lookup,
+        ));
     }
 
     #[cfg(windows)]
@@ -2997,9 +3633,8 @@ mod tests {
         let git_inside = git_path_for(&canonicalize_path(&inside).await.unwrap())
             .await
             .unwrap();
-        let inside_slash = git_inside
+        let inside_slash = flip_drive_case(&git_inside)
             .to_string_lossy()
-            .to_ascii_uppercase()
             .replace('\\', "/");
 
         for ok_url in [
@@ -3039,59 +3674,88 @@ mod tests {
             fleet_core::file_uri::parse_unencoded_local_file_url("file://server/share/repo"),
             Some(PathBuf::from(r"\\server\share\repo"))
         );
-        let is_local = |d: u8| {
-            let kind = if d.eq_ignore_ascii_case(&b'Z') {
-                fleet_core::win_fs::DRIVE_REMOTE
-            } else {
-                fleet_core::win_fs::DRIVE_FIXED
-            };
-            fleet_core::win_fs::is_local_drive_type(kind)
-        };
+        let is_local = mock_local_drive;
         assert!(!is_local_windows_path_with(Path::new(r"Z:\repo"), is_local));
         assert!(!is_local_windows_path_with(
             Path::new(r"\\?\Z:\repo"),
             is_local
         ));
         assert!(is_local_windows_path_with(Path::new(r"C:\repo"), is_local));
-        assert!(is_local_windows_path(&git_repo));
-        let called = std::sync::atomic::AtomicBool::new(false);
-        let non_local = (b'D'..=b'Z')
-            .rev()
-            .find(|&d| fleet_core::win_fs::ensure_local_drive_letter(d).is_err())
-            .unwrap() as char;
-        let non_local_url = format!("file:///{non_local}:/repo");
+        assert!(is_local_windows_path_with(
+            &git_repo,
+            is_local_windows_drive
+        ));
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for url in [
             "file://evil.example/share/repo",
             "file://localhost/c$/repo",
-            non_local_url.as_str(),
+            "file:///Z:/repo",
+            "file://localhost/Z:/repo",
         ] {
-            let res = Inner::validate_source_url_against_with(url, dirs, |_| async {
-                called.store(true, std::sync::atomic::Ordering::Release);
-                Err(std::io::Error::other("unexpected"))
-            })
-            .await;
+            let hit = Arc::clone(&called);
+            let res =
+                Inner::validate_source_url_against_with(url, dirs, move |p| {
+                    let h = Arc::clone(&hit);
+                    async move {
+                        canonicalize_path_with(&p, move |_| mark_unexpected(&h), is_local).await
+                    }
+                })
+                .await;
             assert!(res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire));
+            let hit = Arc::clone(&called);
+            let prep = prepare_with(
+                ProjectSource::Remote { url: url.into() },
+                dirs,
+                move |_| mark_unexpected(&hit),
+                is_local,
+            )
+            .await;
             assert!(
-                prepare(ProjectSource::Remote { url: url.into() }, dirs)
-                    .await
-                    .is_err()
+                prep.is_err() && !called.load(std::sync::atomic::Ordering::Acquire),
+                "{url}"
             );
         }
         let remote = ProjectSource::Remote {
             url: "https://example.invalid/r.git".into(),
         };
-        let non_local_path = format!(r"{non_local}:\repo");
         for unc in [
             r"\\evil.example\share\repo",
             r"\\?\UNC\evil.example\share\repo",
             "//evil.example/share/repo",
-            non_local_path.as_str(),
+            r"\\.\pipe\repo",
+            r"Z:\repo",
+            r"\\?\Z:\repo",
         ] {
             let p = PathBuf::from(unc);
-            let prep = prepare(ProjectSource::Local { path: p.clone() }, dirs).await;
-            let sd = Inner::resolve_seed_against(&remote, Some(&p), dirs).await;
-            let cn = canonicalize_path(&p).await.unwrap_err().kind();
-            assert!(prep.is_err() && sd.is_err() && cn == std::io::ErrorKind::InvalidInput);
+            let hit = Arc::clone(&called);
+            let prep = prepare_with(
+                ProjectSource::Local { path: p.clone() },
+                dirs,
+                move |_| mark_unexpected(&hit),
+                is_local,
+            )
+            .await;
+            let hit = Arc::clone(&called);
+            let sd = Inner::resolve_seed_against_with(
+                &remote,
+                Some(&p),
+                dirs,
+                move |_| mark_unexpected(&hit),
+                is_local,
+            )
+            .await;
+            let hit = Arc::clone(&called);
+            let cn = canonicalize_path_with(&p, move |_| mark_unexpected(&hit), is_local)
+                .await
+                .unwrap_err()
+                .kind();
+            assert!(
+                prep.is_err()
+                    && sd.is_err()
+                    && cn == std::io::ErrorKind::InvalidInput
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "{unc}"
+            );
         }
     }
 
@@ -3153,8 +3817,8 @@ mod tests {
         let dir_b = tmp.path().join("RepoB");
         std::fs::create_dir(&dir_a).unwrap();
         std::fs::create_dir(&dir_b).unwrap();
-        let dir_a_upper = PathBuf::from(dir_a.to_string_lossy().to_ascii_uppercase());
-        assert!(same_windows_dir(dir_a.clone(), dir_a_upper).await);
+        let dir_a_flipped = flip_drive_case(&dir_a);
+        assert!(same_windows_dir(dir_a.clone(), dir_a_flipped).await);
         assert!(!same_windows_dir(dir_a, dir_b).await);
 
         let loc = |fid| (WindowsAuthority::Local, (1u64, fid));
@@ -3241,5 +3905,696 @@ mod tests {
         assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         let no = tmp.path().join("no");
         assert!(matches!(lookup_dir_id_with(&no, handle_dir_id), Ok(None)));
+    }
+
+    #[cfg(windows)]
+    fn mock_local_drive(drive: u8) -> bool {
+        let kind = match drive.to_ascii_uppercase() {
+            b'Z' => fleet_core::win_fs::DRIVE_REMOTE,
+            b'E' => fleet_core::win_fs::DRIVE_REMOVABLE,
+            b'Q' => 1,
+            b'R' => fleet_core::win_fs::DRIVE_RAMDISK,
+            _ => fleet_core::win_fs::DRIVE_FIXED,
+        };
+        fleet_core::win_fs::is_fixed_local_drive_type(kind)
+    }
+
+    #[cfg(windows)]
+    fn mark_unexpected(
+        hit: &std::sync::atomic::AtomicBool,
+    ) -> std::future::Ready<std::io::Result<PathBuf>> {
+        hit.store(true, std::sync::atomic::Ordering::Release);
+        std::future::ready(Err(std::io::Error::other("unexpected")))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_remote_prepare_refuses_raw_paths_and_unc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = git_path_for(&canonicalize_path(tmp.path()).await.unwrap())
+            .await
+            .unwrap();
+        let home = root.join("FleetHome");
+        let run = home.join("Run");
+        let repo = root.join("demo.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let dirs = [home.as_path(), run.as_path()];
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for bad in [
+            r"\\evil.example\share\repo",
+            "//evil.example/share/repo",
+            r"\\?\UNC\evil.example\share\repo",
+            r"\\.\pipe\repo",
+            r"\\.\C:\repo",
+            r"\\?\C:\repo",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\repo",
+            "Z:/repo",
+            r"Z:\repo",
+            "Z:repo",
+            "C:/repo",
+            r"file:\\evil.example\share\repo",
+            "file:/Z:/repo",
+            "file:C:/r",
+            r"file::\\evil.example\share\repo",
+            "file:///Z:/repo",
+            "file://localhost/Z:/repo",
+        ] {
+            let hit = Arc::clone(&called);
+            let res = prepare_with(
+                ProjectSource::Remote { url: bad.into() },
+                dirs,
+                move |_| mark_unexpected(&hit),
+                mock_local_drive,
+            )
+            .await;
+            assert!(
+                res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire),
+                "accepted {bad}"
+            );
+            if !bad.starts_with("file:///Z:") && !bad.starts_with("file://localhost/Z:") {
+                assert!(
+                    check_stored_source(&ProjectSource::Remote { url: bad.into() }).is_err(),
+                    "stored accepted {bad}"
+                );
+            }
+        }
+        for ok in [
+            "https://host.example/org/repo.git",
+            "ssh://git@host.example/org/repo.git",
+            "git@host.example:org/repo.git",
+        ] {
+            let hit = Arc::clone(&called);
+            let res = prepare_with(
+                ProjectSource::Remote { url: ok.into() },
+                dirs,
+                move |_| mark_unexpected(&hit),
+                mock_local_drive,
+            )
+            .await;
+            assert!(
+                res.is_ok() && !called.load(std::sync::atomic::Ordering::Acquire),
+                "refused {ok}: {res:?}"
+            );
+        }
+        let repo_slash = repo.to_string_lossy().replace('\\', "/");
+        for ok_file in [
+            format!("file:///{repo_slash}"),
+            format!("file://localhost/{repo_slash}"),
+        ] {
+            let res = prepare(
+                ProjectSource::Remote {
+                    url: ok_file.clone(),
+                },
+                dirs,
+            )
+            .await;
+            assert!(res.is_ok(), "refused {ok_file}: {res:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_post_canonicalize_and_stored_paths_require_local_drives() {
+        fn fail_called<T>(h: &Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<T> {
+            h.store(true, std::sync::atomic::Ordering::Release);
+            Err(std::io::Error::other("unexpected"))
+        }
+        fn first_rejected_drive_with(mut is_local_drive: impl FnMut(u8) -> bool) -> Option<u8> {
+            (b'A'..=b'Z').rev().find(|&d| !is_local_drive(d))
+        }
+        async fn assert_stored_rejected<F, Fut>(
+            seed_path: &Path,
+            source_path: &Path,
+            common: &Path,
+            called: &Arc<std::sync::atomic::AtomicBool>,
+            resolve: F,
+            label: &str,
+        ) where
+            F: FnMut(PathBuf) -> Fut + Clone,
+            Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
+        {
+            let (h1, h2) = (Arc::clone(called), Arc::clone(called));
+            let seed_res = Inner::try_seed_with(
+                "https://example.invalid/r.git",
+                seed_path,
+                resolve.clone(),
+                move |_| async move {
+                    h1.store(true, std::sync::atomic::Ordering::Release);
+                    Err(SeedError::Unusable("unexpected".into()))
+                },
+                || async {},
+            )
+            .await;
+            let same = Inner::same_stored_local_source_with(
+                source_path,
+                common,
+                resolve,
+                move |_| async move {
+                    h2.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(common.to_path_buf())
+                },
+            )
+            .await;
+            assert!(
+                matches!(seed_res, SeedTry::Fallback(_))
+                    && !same
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "{label}"
+            );
+        }
+
+        let dirs = [Path::new(r"C:\FleetHome"), Path::new(r"C:\FleetHome\Run")];
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/r.git".into(),
+        };
+        let link = PathBuf::from(r"C:\links\repo");
+        for target in [
+            r"\\?\UNC\evil.example\share\repo",
+            r"\\evil.example\share\repo",
+            r"\\?\Z:\repo",
+            r"\\.\pipe\repo",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\repo",
+        ] {
+            let dst = PathBuf::from(target);
+            let ret_once = || {
+                let d = dst.clone();
+                move |_| async move { Ok(d) }
+            };
+            let ret_many = || {
+                let d = dst.clone();
+                move |_| {
+                    let out = d.clone();
+                    async move { Ok(out) }
+                }
+            };
+            let cn = canonicalize_path_with(&link, ret_once(), mock_local_drive)
+                .await
+                .unwrap_err()
+                .kind();
+            let prep = prepare_with(
+                ProjectSource::Local { path: link.clone() },
+                dirs,
+                ret_many(),
+                mock_local_drive,
+            )
+            .await;
+            let rem = prepare_with(
+                ProjectSource::Remote {
+                    url: "file:///C:/links/repo".into(),
+                },
+                dirs,
+                ret_many(),
+                mock_local_drive,
+            )
+            .await;
+            let sd = Inner::resolve_seed_against_with(
+                &remote,
+                Some(&link),
+                dirs,
+                ret_once(),
+                mock_local_drive,
+            )
+            .await;
+            let url = Inner::validate_source_url_against_with("file:///C:/links/repo", dirs, {
+                let d = dst.clone();
+                move |p| {
+                    let out = d.clone();
+                    async move {
+                        canonicalize_path_with(
+                            &p,
+                            move |_| async move { Ok(out) },
+                            mock_local_drive,
+                        )
+                        .await
+                    }
+                }
+            })
+            .await;
+            assert!(
+                cn == std::io::ErrorKind::InvalidInput
+                    && prep.is_err()
+                    && rem.is_err()
+                    && sd.is_err()
+                    && url.is_err(),
+                "{target}"
+            );
+        }
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let common = Path::new(r"C:\repos\demo\.git");
+        for stored in [
+            r"\\evil.example\share\repo",
+            r"\\?\UNC\evil.example\share\repo",
+            r"Z:\repo",
+            r"\\?\Z:\repo",
+            r"\\.\pipe\repo",
+        ] {
+            let p = Path::new(stored);
+            let id_err = ordinary_git_path_with(p, mock_local_drive, |_| {
+                called.store(true, std::sync::atomic::Ordering::Release);
+                Ok((WindowsAuthority::Local, (1, 1)))
+            })
+            .unwrap_err()
+            .kind();
+            assert_eq!(id_err, std::io::ErrorKind::InvalidInput, "{stored}");
+
+            let proj = Project {
+                rank: None,
+                id: ProjectId::new(),
+                slug: Slug::parse("demo").unwrap(),
+                name: CompactString::from("demo"),
+                source: remote.clone(),
+                mirror_path: PathBuf::from(r"C:\FleetHome\repos\demo.git"),
+                default_branch: CompactString::from("main"),
+                local_repo: Some(p.to_path_buf()),
+                state: ProjectState::Ready,
+                created_at: Timestamp::now(),
+                reuse: WorktreeReuse::default(),
+            };
+            let hit = Arc::clone(&called);
+            assert_stored_rejected(
+                seed_of(&proj).unwrap(),
+                p,
+                common,
+                &called,
+                move |path| {
+                    let (h1, h2, h3) = (Arc::clone(&hit), Arc::clone(&hit), Arc::clone(&hit));
+                    async move {
+                        stored_git_path_with(
+                            &path,
+                            move |_, _| fail_called::<()>(&h1),
+                            move |()| fail_called(&h2),
+                            mock_local_drive,
+                            move |_| fail_called(&h3),
+                        )
+                        .await
+                    }
+                },
+                stored,
+            )
+            .await;
+        }
+
+        let unc_id =
+            ordinary_git_path_with(Path::new(r"\\?\C:\links\repo"), mock_local_drive, |_| {
+                Ok((WindowsAuthority::Unc("evil.example".into()), (1, 1)))
+            })
+            .unwrap_err()
+            .kind();
+        assert_eq!(unc_id, std::io::ErrorKind::InvalidInput);
+
+        for redirected in [r"\\?\UNC\evil.example\share\repo", r"\\?\Z:\repo"] {
+            let dst = PathBuf::from(redirected);
+            let hit = Arc::clone(&called);
+            assert_stored_rejected(
+                &link,
+                &link,
+                common,
+                &called,
+                move |path| {
+                    let (dst, h) = (dst.clone(), Arc::clone(&hit));
+                    async move {
+                        stored_git_path_with(
+                            &path,
+                            |_, _| Ok(()),
+                            move |()| Ok(dst),
+                            mock_local_drive,
+                            move |_| fail_called(&h),
+                        )
+                        .await
+                    }
+                },
+                redirected,
+            )
+            .await;
+        }
+
+        assert_eq!(first_rejected_drive_with(|d| d == b'Z'), Some(b'Y'));
+        assert_eq!(first_rejected_drive_with(|_| true), None);
+
+        // Production stored_git_path refuses real NTFS UNC and non-local drive junctions before canonicalize.
+        let tmp = tempfile::tempdir().unwrap();
+        let root_canon = canonicalize_path(tmp.path()).await.unwrap();
+        let root = git_path_for(&root_canon).await.unwrap();
+        let stored_unc_junc = root.join("stored_unc_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &stored_unc_junc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let mut stored_juncs = Vec::new();
+        if let Some(drive) = first_rejected_drive_with(is_local_windows_drive) {
+            let letter = char::from(drive);
+            let stored_rem_junc = root.join("stored_rem_junc");
+            crate::win_fs::tests::create_raw_ntfs_junction(
+                &stored_rem_junc,
+                &format!(r"\??\{letter}:\repo"),
+                &format!(r"{letter}:\repo"),
+            )
+            .unwrap();
+            stored_juncs.push(stored_rem_junc);
+        } else {
+            eprintln!("skipping non-local drive junction check: all A-Z drives are local");
+        }
+        stored_juncs.push(stored_unc_junc);
+        for stored_junc in &stored_juncs {
+            assert_eq!(
+                stored_git_path(stored_junc).await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_stored_rejected(
+                stored_junc,
+                stored_junc,
+                common,
+                &called,
+                |p| async move { stored_git_path(&p).await },
+                "production stored_git_path",
+            )
+            .await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_file_url_reparse_precheck_refuses_unc_and_non_fixed_before_canonicalize() {
+        struct RemoveVerbatimDir(PathBuf);
+        impl Drop for RemoveVerbatimDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root_canon = canonicalize_path(tmp.path()).await.unwrap();
+        let root = git_path_for(&root_canon).await.unwrap();
+        let home = root.join("FleetHome");
+        let run = home.join("Run");
+        let dirs = [home.as_path(), run.as_path()];
+
+        let unc_junc = root.join("unc_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &unc_junc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let rem_junc = root.join("rem_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(&rem_junc, r"\??\Z:\repo", r"Z:\repo")
+            .unwrap();
+        std::fs::create_dir_all(root.join("spdir").join("unc_junc")).unwrap();
+        let spdir_space = PathBuf::from(format!(r"{}\spdir ", root_canon.display()));
+        std::fs::create_dir(&spdir_space).unwrap();
+        let _cleanup_spdir_space = RemoveVerbatimDir(spdir_space.clone());
+        let spdir_space_unc = spdir_space.join("unc_junc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &spdir_space_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let _cleanup_spdir_space_unc = RemoveVerbatimDir(spdir_space_unc);
+
+        let resolver = |entered: &Arc<std::sync::atomic::AtomicUsize>,
+                        called: &Arc<std::sync::atomic::AtomicBool>| {
+            let (ent, hit) = (Arc::clone(entered), Arc::clone(called));
+            move |p: PathBuf| {
+                let (e, h) = (Arc::clone(&ent), Arc::clone(&hit));
+                async move {
+                    e.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    tokio::task::spawn_blocking(move || {
+                        canonicalize_local_windows_sync(
+                            &p,
+                            fleet_core::win_fs::resolve_local_reparse_handle_with,
+                            |_| {
+                                h.store(true, std::sync::atomic::Ordering::Release);
+                                Err(std::io::Error::other("unexpected canonicalize"))
+                            },
+                            mock_local_drive,
+                        )
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        };
+
+        let unc_slash = unc_junc.to_string_lossy().replace('\\', "/");
+        let rem_slash = rem_junc.to_string_lossy().replace('\\', "/");
+        for url in [
+            format!("file:///{unc_slash}"),
+            format!("file:///{unc_slash}/sub"),
+            format!("file:///{rem_slash}"),
+            format!("file:///{rem_slash}/sub"),
+        ] {
+            let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let res =
+                Inner::validate_source_url_against_with(&url, dirs, resolver(&entered, &called))
+                    .await;
+            assert!(
+                res.is_err()
+                    && entered.load(std::sync::atomic::Ordering::Acquire) > 0
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "reparse precheck failed for {url}"
+            );
+        }
+
+        // Local-path entry point exercises Win32 interior trailing dot and space normalization.
+        for local_path in [
+            PathBuf::from(format!(r"{}.\sub", unc_junc.display())),
+            PathBuf::from(format!(r"{}\spdir \unc_junc", root.display())),
+        ] {
+            let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let res = prepare_checked(
+                ProjectSource::Local {
+                    path: local_path.clone(),
+                },
+                dirs,
+                resolver(&entered, &called),
+            )
+            .await;
+            assert!(
+                res.is_err()
+                    && entered.load(std::sync::atomic::Ordering::Acquire) > 0
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "local reparse precheck failed for {}",
+                local_path.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_project_path_policy_covers_fixed_drives_update_seed_utf8_and_blocking() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        // Removable drive is refused on input, file:// URL, and post-canonicalization target;
+        // RAM disk is accepted.
+        let dirs = [Path::new(r"C:\FleetHome"), Path::new(r"C:\FleetHome\Run")];
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/r.git".into(),
+        };
+        for removable in [r"E:\repo", r"\\?\E:\repo"] {
+            let p = PathBuf::from(removable);
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hit = Arc::clone(&called);
+            let cn = canonicalize_path_with(&p, move |_| mark_unexpected(&hit), mock_local_drive)
+                .await
+                .unwrap_err()
+                .kind();
+            let hit = Arc::clone(&called);
+            let prep = prepare_with(
+                ProjectSource::Local { path: p.clone() },
+                dirs,
+                move |_| mark_unexpected(&hit),
+                mock_local_drive,
+            )
+            .await;
+            let hit = Arc::clone(&called);
+            let sd = Inner::resolve_seed_against_with(
+                &remote,
+                Some(&p),
+                dirs,
+                move |_| mark_unexpected(&hit),
+                mock_local_drive,
+            )
+            .await;
+            assert!(
+                cn == std::io::ErrorKind::InvalidInput
+                    && prep.is_err()
+                    && sd.is_err()
+                    && !called.load(std::sync::atomic::Ordering::Acquire),
+                "{removable}"
+            );
+        }
+        for rem_url in ["file:///E:/repo", "file://localhost/E:/repo"] {
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hit = Arc::clone(&called);
+            let res = Inner::validate_source_url_against_with(rem_url, dirs, move |p| {
+                let h = Arc::clone(&hit);
+                async move {
+                    canonicalize_path_with(&p, move |_| mark_unexpected(&h), mock_local_drive).await
+                }
+            })
+            .await;
+            assert!(
+                res.is_err() && !called.load(std::sync::atomic::Ordering::Acquire),
+                "{rem_url}"
+            );
+        }
+        assert_eq!(
+            canonicalize_local_windows_sync(
+                Path::new(r"C:\link\repo"),
+                |_, _| Ok(()),
+                |()| Ok(PathBuf::from(r"\\?\E:\repo")),
+                mock_local_drive,
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            canonicalize_local_windows_sync(
+                Path::new(r"R:\ram\repo"),
+                |_, _| Ok(()),
+                |()| Ok(PathBuf::from(r"\\?\R:\ram\repo")),
+                mock_local_drive,
+            )
+            .unwrap(),
+            PathBuf::from(r"\\?\R:\ram\repo")
+        );
+
+        // file: without // is rejected, and update same-source shortcut still runs validation.
+        for bad_file in ["file:C:/r", "file:/C:/r"] {
+            assert!(validate_source_syntax(bad_file).is_err(), "{bad_file}");
+        }
+        let same_url = "file:///C:/FleetHome/repo";
+        let current = ProjectSource::Remote {
+            url: same_url.to_owned(),
+        };
+        let validated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v_hit = Arc::clone(&validated);
+        let err = validate_update_source(&current, same_url, move |_| {
+            v_hit.store(true, std::sync::atomic::Ordering::Release);
+            async { Err(ServiceError::invalid("refused")) }
+        })
+        .await
+        .unwrap_err();
+        assert!(validated.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(err.message, "refused");
+        let (ok_url, is_same) = validate_update_source(&current, same_url, |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(ok_url, same_url);
+        assert!(is_same);
+
+        // All-NotFound ancestors fail closed in windows_path_within_dir_with; non-NotFound
+        // seed canonicalization errors fail closed instead of falling back to Seeding::Missing.
+        let dir_only = |p: &Path| {
+            if p == Path::new(r"C:\FleetHome") {
+                Ok(Some((WindowsAuthority::Local, (1u64, 10))))
+            } else {
+                Ok(None)
+            }
+        };
+        assert!(windows_path_within_dir_with(
+            Path::new(r"C:\ghost\sub\repo"),
+            Path::new(r"C:\FleetHome"),
+            dir_only,
+        ));
+        let seed_path = PathBuf::from(r"C:\seeds\repo");
+        let missing = Inner::resolve_seed_against_with(
+            &remote,
+            Some(&seed_path),
+            dirs,
+            |_| async { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) },
+            mock_local_drive,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(missing, Seeding::Missing(_)));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let err = Inner::resolve_seed_against_with(
+                &remote,
+                Some(&seed_path),
+                dirs,
+                move |_| async move { Err(std::io::Error::from(kind)) },
+                mock_local_drive,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidRequest, "{kind:?}");
+        }
+
+        // Non-UTF-8 verbatim path fails closed in ordinary_git_path_with.
+        let mut wide: Vec<u16> = r"\\?\C:\repos\".encode_utf16().collect();
+        wide.push(0xD800);
+        let non_utf8 = PathBuf::from(OsString::from_wide(&wide));
+        let utf8_err = ordinary_git_path_with(&non_utf8, mock_local_drive, |_| {
+            Ok((WindowsAuthority::Local, (1, 1)))
+        })
+        .unwrap_err();
+        assert_eq!(utf8_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(utf8_err.to_string().contains("UTF-8"));
+
+        // Drive checks deduplicate when canonical drive letter matches input drive letter
+        // and run off the async worker thread.
+        let count = std::cell::Cell::new(0usize);
+        let counting_drive = |d: u8| {
+            count.set(count.get() + 1);
+            mock_local_drive(d)
+        };
+        let _ = canonicalize_local_windows_sync(
+            Path::new(r"c:\link\repo"),
+            |_, _| Ok(()),
+            |()| Ok(PathBuf::from(r"\\?\C:\real\repo")),
+            counting_drive,
+        )
+        .unwrap();
+        assert_eq!(count.get(), 1);
+        count.set(0);
+        let _ = canonicalize_local_windows_sync(
+            Path::new(r"C:\link\repo"),
+            |_, _| Ok(()),
+            |()| Ok(PathBuf::from(r"\\?\R:\real\repo")),
+            counting_drive,
+        )
+        .unwrap();
+        assert_eq!(count.get(), 2);
+
+        // Ordinal UTF-16 spelling keys keep sharp-s distinct from SS and match ASCII/BMP pairs.
+        assert_ne!(
+            checkout_key_spelling(Path::new("C:\\repos\\Stra\u{00DF}e")),
+            checkout_key_spelling(Path::new(r"C:\repos\Strasse"))
+        );
+        assert_eq!(
+            checkout_key_spelling(Path::new(r"C:\repos\Foo")),
+            checkout_key_spelling(Path::new(r"C:\repos\FOO"))
+        );
+        assert_eq!(
+            checkout_key_spelling(Path::new("C:\\repos\\\u{1F80}")),
+            checkout_key_spelling(Path::new("C:\\repos\\\u{1F88}"))
+        );
+
+        let async_tid = std::thread::current().id();
+        let tmp = tempfile::tempdir().unwrap();
+        let probe_path = tmp.path().to_path_buf();
+        let observed = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&observed);
+        let _ = canonicalize_local_windows_async(&probe_path, move |d| {
+            *slot.lock() = Some(std::thread::current().id());
+            is_local_windows_drive(d)
+        })
+        .await
+        .unwrap();
+        let drive_tid = observed.lock().expect("drive check ran");
+        assert_ne!(drive_tid, async_tid);
     }
 }

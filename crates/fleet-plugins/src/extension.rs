@@ -111,10 +111,13 @@ pub(crate) fn strip_reserved_extension_paths(files: &mut FileMap) {
     });
 }
 
-/// Checks the extension in a bounded catalog file map. Returns false if absent.
-pub fn validate_extension(files: &FileMap, plugin_name: &str) -> Result<bool, ExtensionError> {
+/// Returns the validated grants in canonical order, or `None` for no extension.
+pub fn validate_extension(
+    files: &FileMap,
+    plugin_name: &str,
+) -> Result<Option<Vec<String>>, ExtensionError> {
     let Some(manifest) = files.get(MANIFEST) else {
-        return Ok(false);
+        return Ok(None);
     };
     if manifest.len() > MAX_MANIFEST {
         return Err(ExtensionError::ManifestTooLarge);
@@ -138,10 +141,11 @@ pub fn validate_extension(files: &FileMap, plugin_name: &str) -> Result<bool, Ex
     if !manifest_nesting_is_bounded(manifest) {
         return Err(ExtensionError::InvalidManifest);
     }
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         toml::from_str(manifest).map_err(|_| ExtensionError::InvalidManifest)?;
     manifest.validate()?;
-    Ok(true)
+    manifest.grants.sort_unstable();
+    Ok(Some(manifest.grants))
 }
 
 fn manifest_nesting_is_bounded(text: &str) -> bool {
