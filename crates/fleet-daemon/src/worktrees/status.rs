@@ -1589,14 +1589,12 @@ impl Inner {
 
     /// Checks local fallback refs, including an absent base that may have
     /// been recreated, without git or repository-wide work.
-    /// Returns `true` when any probed local ref is currently in
-    /// `LocalRefState::Unknown`.
     /// Remote bases retain the existing metadata-only status path.
-    async fn refresh_scanned_local_base(&self, id: WorktreeId) -> bool {
+    async fn refresh_scanned_local_base(&self, id: WorktreeId) {
         let target = {
             let state = self.state.read();
             let Some(entry) = state.get(id) else {
-                return false;
+                return;
             };
             let local = entry.diff_local_ref.as_ref().map(|reference| {
                 (
@@ -1622,7 +1620,7 @@ impl Inner {
             })
         };
         let Some((project, attached, repository, probes)) = target else {
-            return false;
+            return;
         };
         let cache = Arc::clone(
             self.packed_refs
@@ -1632,11 +1630,10 @@ impl Inner {
         );
         let common = repository.clone();
         let retry_interval = self.deps.watch_source.base_poll_interval();
+        let now = tokio::time::Instant::now();
         let current = tokio::task::spawn_blocking(move || {
-            let now = std::time::Instant::now();
             let mut cache = cache.lock();
             let mut should_refresh = false;
-            let mut any_unknown = false;
             for (reference, recorded) in probes.iter().flatten() {
                 let outcome = local_ref_probe_changed(
                     &common,
@@ -1647,19 +1644,17 @@ impl Inner {
                     retry_interval,
                 );
                 should_refresh |= outcome.should_refresh;
-                any_unknown |= outcome.unknown;
             }
-            (should_refresh, any_unknown)
+            should_refresh
         })
         .await;
-        if matches!(current, Ok((true, _))) {
+        if matches!(current, Ok(true)) {
             if attached {
                 self.refresh_user_tracking(&repository, true).await;
             } else {
                 self.refresh_tracking(project, &repository, true).await;
             }
         }
-        matches!(current, Ok((_, true)))
         // Default-only local refs keep the existing stat-based scan check;
         // explicit local choices additionally receive targeted watcher refreshes.
     }
@@ -1684,7 +1679,7 @@ impl Inner {
             self.handle_stale_link(id, stale_path, why).await;
             return;
         }
-        let local_ref_unknown = self.refresh_scanned_local_base(id).await;
+        self.refresh_scanned_local_base(id).await;
 
         // Fingerprint first (blocking stats, off the workers): it must be read
         // after the scan and judged against the scan's start time.
@@ -1723,7 +1718,7 @@ impl Inner {
                         .is_some_and(|committed| committed.base == entry.diff_base)
             });
             let committed_current = cache.is_some();
-            let diff_current = diff_is_current(diff_failed, committed_current, local_ref_unknown);
+            let diff_current = diff_is_current(diff_failed, committed_current);
             let resolve = !entry.diff_base_ready;
             let rerun = !committed_current
                 && (committed_collected || !diff_failed)
@@ -2186,7 +2181,10 @@ pub(super) async fn status_consumer(
 #[derive(Debug, Default)]
 pub(super) struct LocalRefCache {
     packed: attach::PackedRefsCache,
-    unknown_refreshed_at: HashMap<CompactString, std::time::Instant>,
+    unknown_refreshed_at: Option<tokio::time::Instant>,
+    unknown_refs: HashSet<CompactString>,
+    #[cfg(test)]
+    warnings: usize,
 }
 
 /// Outcome of probing one local branch ref against its recorded oid.
@@ -2197,37 +2195,49 @@ struct LocalRefProbeOutcome {
 }
 
 impl LocalRefCache {
+    fn settle_known(&mut self, reference: &str, changed: bool, now: tokio::time::Instant) -> bool {
+        let should_refresh = self.unknown_refs.remove(reference) || changed;
+        if self.unknown_refs.is_empty() {
+            self.unknown_refreshed_at = None;
+        } else if should_refresh {
+            self.unknown_refreshed_at = Some(now);
+        }
+        should_refresh
+    }
+
     fn evaluate_probe(
         &mut self,
         reference: &str,
         state: &attach::LocalRefState,
         recorded: Option<&CompactString>,
-        now: std::time::Instant,
+        now: tokio::time::Instant,
         retry_interval: Duration,
     ) -> LocalRefProbeOutcome {
         match state {
-            attach::LocalRefState::Present(oid) => {
-                let was_unknown = self.unknown_refreshed_at.remove(reference).is_some();
-                LocalRefProbeOutcome {
-                    should_refresh: was_unknown || recorded != Some(oid),
-                    unknown: false,
-                }
-            }
-            attach::LocalRefState::Absent => {
-                let was_unknown = self.unknown_refreshed_at.remove(reference).is_some();
-                LocalRefProbeOutcome {
-                    should_refresh: was_unknown || recorded.is_some(),
-                    unknown: false,
-                }
-            }
+            attach::LocalRefState::Present(oid) => LocalRefProbeOutcome {
+                should_refresh: self.settle_known(reference, recorded != Some(oid), now),
+                unknown: false,
+            },
+            attach::LocalRefState::Absent => LocalRefProbeOutcome {
+                should_refresh: self.settle_known(reference, recorded.is_some(), now),
+                unknown: false,
+            },
             attach::LocalRefState::Unknown => {
+                if self.unknown_refs.insert(CompactString::from(reference)) {
+                    tracing::warn!(
+                        branch = reference,
+                        "local branch ref could not be verified; keeping cached diffs"
+                    );
+                    #[cfg(test)]
+                    {
+                        self.warnings += 1;
+                    }
+                }
                 let due = self
                     .unknown_refreshed_at
-                    .get(reference)
-                    .is_none_or(|&last| now.saturating_duration_since(last) >= retry_interval);
+                    .is_none_or(|last| now.saturating_duration_since(last) >= retry_interval);
                 if due {
-                    self.unknown_refreshed_at
-                        .insert(CompactString::from(reference), now);
+                    self.unknown_refreshed_at = Some(now);
                 }
                 LocalRefProbeOutcome {
                     should_refresh: due,
@@ -2238,12 +2248,8 @@ impl LocalRefCache {
     }
 }
 
-const fn diff_is_current(
-    diff_failed: bool,
-    committed_current: bool,
-    local_ref_unknown: bool,
-) -> bool {
-    !diff_failed && committed_current && !local_ref_unknown
+const fn diff_is_current(diff_failed: bool, committed_current: bool) -> bool {
+    !diff_failed && committed_current
 }
 
 fn local_ref_probe_changed(
@@ -2251,7 +2257,7 @@ fn local_ref_probe_changed(
     reference: &str,
     recorded: Option<&CompactString>,
     cache: &mut LocalRefCache,
-    now: std::time::Instant,
+    now: tokio::time::Instant,
     retry_interval: Duration,
 ) -> LocalRefProbeOutcome {
     let state = attach::read_local_ref_state(common, reference, &mut cache.packed);
@@ -2441,25 +2447,25 @@ mod tracking_tests {
     fn unknown_local_ref_throttles_refreshes_until_interval_or_state_change() {
         let mut cache = LocalRefCache::default();
         let retry = Duration::from_secs(60);
-        let t0 = std::time::Instant::now();
+        let t0 = tokio::time::Instant::now();
         let oid = CompactString::from("f".repeat(40));
         let mut refreshes = 0usize;
         let mut step = |state: &attach::LocalRefState,
                         recorded: Option<&CompactString>,
-                        at: std::time::Instant| {
+                        at: tokio::time::Instant| {
             let outcome = cache.evaluate_probe("refs/heads/main", state, recorded, at, retry);
             refreshes += usize::from(outcome.should_refresh);
             (outcome, refreshes)
         };
 
-        // First Unknown triggers one refresh and never marks diff current.
+        // First Unknown triggers one refresh and keeps cached diffs current.
         let (first, count) = step(&attach::LocalRefState::Unknown, None, t0);
         assert_eq!(count, 1);
         assert!(first.unknown);
-        assert!(!diff_is_current(false, true, first.unknown));
+        assert!(diff_is_current(false, true));
 
         // Second Unknown inside retry interval does not trigger another refresh,
-        // while still refusing to treat the diff result as current/unchanged.
+        // while keeping cached diffs current.
         let (second, count) = step(
             &attach::LocalRefState::Unknown,
             None,
@@ -2467,13 +2473,13 @@ mod tracking_tests {
         );
         assert_eq!(count, 1);
         assert!(second.unknown);
-        assert!(!diff_is_current(false, true, second.unknown));
+        assert!(diff_is_current(false, true));
 
         // Advancing past the retry interval triggers the next bounded refresh.
         let (after_retry, count) = step(&attach::LocalRefState::Unknown, None, t0 + retry);
         assert_eq!(count, 2);
         assert!(after_retry.unknown);
-        assert!(!diff_is_current(false, true, after_retry.unknown));
+        assert!(diff_is_current(false, true));
 
         // Another Unknown inside the new window stays throttled.
         let (inside_next, count) = step(
@@ -2493,7 +2499,7 @@ mod tracking_tests {
         );
         assert_eq!(count, 3);
         assert!(!recovered_absent.unknown);
-        assert!(diff_is_current(false, true, recovered_absent.unknown));
+        assert!(diff_is_current(false, true));
 
         let (steady_absent, count) = step(
             &attach::LocalRefState::Absent,
@@ -2520,7 +2526,7 @@ mod tracking_tests {
         );
         assert_eq!(count, 5);
         assert!(!recovered_present.unknown);
-        assert!(diff_is_current(false, true, recovered_present.unknown));
+        assert!(diff_is_current(false, true));
 
         let (steady_present, count) = step(
             &attach::LocalRefState::Present(oid.clone()),
@@ -2529,6 +2535,60 @@ mod tracking_tests {
         );
         assert_eq!(count, 5);
         assert!(!steady_present.unknown);
+        assert!(cache.unknown_refreshed_at.is_none() && cache.warnings == 2);
+
+        // Two distinct unknown refs share one per-repo throttle and warn once per transition.
+        let (unk, abs, t1) = (
+            &attach::LocalRefState::Unknown,
+            &attach::LocalRefState::Absent,
+            t0 + retry + Duration::from_secs(7),
+        );
+        let ev =
+            |c: &mut LocalRefCache, r, s| c.evaluate_probe(r, s, None, t1, retry).should_refresh;
+        assert!(ev(&mut cache, "refs/heads/main", unk) && !ev(&mut cache, "refs/heads/other", unk));
+        assert!(!ev(&mut cache, "refs/heads/other", unk) && cache.warnings == 4);
+        assert!(ev(&mut cache, "refs/heads/other", abs) && cache.unknown_refreshed_at == Some(t1));
+        assert!(!cache.unknown_refs.is_empty() && ev(&mut cache, "refs/heads/main", abs));
+        assert!(cache.unknown_refreshed_at.is_none() && cache.unknown_refs.is_empty());
+
+        // 1,000 cached Entry rows stay current under Unknown (0 rescans) and
+        // invalidate when recovery moves diff_base to a new oid.
+        let base = Some(DiffBase {
+            reference: "main".into(),
+            oid,
+        });
+        let tpl: fleet_core::model::Worktree = serde_json::from_value(serde_json::json!({
+            "id": WorktreeId::new(), "project_id": ProjectId::new(), "slug": "wt",
+            "branch": "topic", "base_ref": "refs/heads/main", "path": "wt",
+            "state": WorktreeState::Ready, "created_at": 1
+        }))
+        .unwrap();
+        let st = Some(WorktreeStatus {
+            head: Some(TOPIC.into()),
+            diff: Some(fleet_core::model::DiffStats::default()),
+            ..WorktreeStatus::default()
+        });
+        let cc = Some(fleet_git::CommittedCache {
+            reusable: true,
+            head: TOPIC.into(),
+            base: base.clone(),
+            delta: fleet_core::model::LineDelta::default(),
+        });
+        let (mut idx, mut ids) = (crate::worktrees::Index::default(), Vec::with_capacity(1000));
+        for _ in 0..1000 {
+            let id = WorktreeId::new();
+            idx.insert(fleet_core::model::Worktree { id, ..tpl.clone() }, None);
+            let e = idx.get_mut(id).unwrap();
+            e.status = st.clone();
+            e.diff_base = base.clone();
+            e.diff_base_ready = true;
+            e.diff_stale = !diff_is_current(false, true);
+            e.diff_cache.committed = cc.clone();
+            ids.push(id);
+        }
+        assert!(ids.iter().all(|&id| has_current_diff(idx.get(id).unwrap())));
+        idx.get_mut(ids[0]).unwrap().diff_base.as_mut().unwrap().oid = REMOTE.into();
+        assert!(!has_current_diff(idx.get(ids[0]).unwrap()));
     }
 
     #[cfg(windows)]
@@ -2542,7 +2602,7 @@ mod tracking_tests {
         let packed = common.join("packed-refs");
         let mut cache = LocalRefCache::default();
         let retry = Duration::from_secs(60);
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now();
         let oid = CompactString::from("e".repeat(40));
 
         // Absent packed-refs does not trigger refresh when recorded oid is None.
@@ -2609,6 +2669,11 @@ mod tracking_tests {
             }
         );
         std::fs::remove_dir(&packed)?;
+        let t2 = now + Duration::from_secs(2);
+        assert!(
+            local_ref_probe_changed(&common, "refs/heads/main", None, &mut cache, t2, retry)
+                .should_refresh
+        );
 
         // Ordinary directory at a former loose ref (`refs/heads/release` with
         // `release/v2`) resolves as Absent and does not trigger a refresh when
