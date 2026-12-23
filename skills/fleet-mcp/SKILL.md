@@ -999,6 +999,7 @@ before using a new key. Changing the input conflicts while the key is
 bound. A provider start refusal frees the key immediately. Otherwise,
 if Fleet proves nothing was submitted, the key is reusable once
 the live receipt expires or the daemon restarts.
+The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:

@@ -10855,6 +10855,7 @@ async fn person_send_replays_after_a_missing_reply() {
 #[tokio::test]
 async fn person_send_expires_seven_days_after_end() {
     use crate::scheduled::Clock;
+    use fleet_protocol::response::TurnReplay;
 
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
@@ -10869,6 +10870,11 @@ async fn person_send_expires_seven_days_after_end() {
             panic!("expected a turn");
         };
         rig.finish_start_batch(receiver, turn).await;
+        let check = async |state| {
+            let reply = person_send_input(&rig, receiver, "!wait", true).await.unwrap().unwrap();
+            assert_eq!(reply, ResponseBody::TurnReplayed { turn, state });
+        };
+        check(TurnReplay::Running).await;
         let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
         let ended = || {
             db.query_row(
@@ -10910,9 +10916,12 @@ async fn person_send_expires_seven_days_after_end() {
         for _ in 0..2 {
             let reply = retry_person_send(&rig, session).await.unwrap().unwrap();
             assert!(matches!(reply, ResponseBody::TurnStarted { turn: id } if id == turn));
+            check(TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed }).await;
             assert_eq!(snapshot(), before);
             rig.inner().state.lock().person_receipts.clear();
         }
+        db.execute("UPDATE turns SET native_end = '\"Local\"' WHERE turn_id = ?1", [turn.as_uuid()]).unwrap();
+        check(TurnReplay::EndUnknown).await;
         let clock = ManualClock::new(Timestamp(0));
         for advance in [167, 1] {
             clock.advance(Duration::from_hours(advance));
@@ -19210,6 +19219,15 @@ fn retry_person_send_input(
     child: SessionId,
     text: &str,
 ) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
+    person_send_input(rig, child, text, false)
+}
+
+fn person_send_input(
+    rig: &Rig,
+    child: SessionId,
+    text: &str,
+    replayed_turn_replies: bool,
+) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
     use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
 
     let kernel = Arc::clone(&rig.kernel);
@@ -19218,6 +19236,7 @@ fn retry_person_send_input(
         kernel
             .handle(
                 &RequestCtx {
+                    replayed_turn_replies,
                     caller: crate::ctx::Caller::Person,
                     meta: RequestMeta::idempotent("stopped-send"),
                     ..RequestCtx::internal()

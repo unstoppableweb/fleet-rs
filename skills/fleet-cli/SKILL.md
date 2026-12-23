@@ -1212,7 +1212,9 @@ attachments or local file references. Linux attachments must be on a supported d
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
-Unless the send returns a queue receipt, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
+On a repeated key, `--wait` follows a running turn or returns its stored
+outcome and exit code. If the end is unknown it exits 1 without waiting.
+Otherwise, except for a queue receipt, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```

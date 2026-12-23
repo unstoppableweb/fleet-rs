@@ -3873,6 +3873,8 @@ that harness is gone or at its usage limit and costs no model call.
   the key can be reused. Without an end it does not expire. Removing the
   receiver clears it. Ordinary originals and uncharged queue entries do
   not create a binding.
+  Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
+  the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.

@@ -328,6 +328,7 @@ pub mod feature {
     /// `TurnStarted` when a person's send needs a delegate slot.
     /// A daemon advertising this feature also honours `send_turn.if_busy`.
     pub const QUEUED_TURN_REPLIES: &str = "send_turn.queued_reply";
+    pub const REPLAYED_TURN_REPLIES: &str = "send_turn.replayed_reply";
 
     /// The peer supports held replies to `send_turn`.
     pub const HELD_TURN_REPLIES: &str = "send_turn.held_reply";
@@ -564,6 +565,7 @@ pub mod feature {
         TURN_ATTACHMENTS,
         SEND_TURN_OPTIONS,
         QUEUED_TURN_REPLIES,
+        REPLAYED_TURN_REPLIES,
         HELD_TURN_REPLIES,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,

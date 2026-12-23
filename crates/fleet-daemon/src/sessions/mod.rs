@@ -1029,6 +1029,33 @@ impl SessionManager {
         self.env.tab_closed(id, false)
     }
 
+    pub(crate) async fn turn_replay(
+        &self,
+        id: SessionId,
+        turn: TurnId,
+    ) -> ServiceResult<fleet_protocol::response::TurnReplay> {
+        use fleet_protocol::response::TurnReplay;
+        if let Some(live) = self.env.index.live(id)
+            && live.with_shown_row(|row| matches!(row.state,
+                SessionState::Running { turn: active } | SessionState::AwaitingApproval { turn: active } if active == turn))
+        {
+            return Ok(TurnReplay::Running);
+        }
+        let store = self.env.store();
+        let record = store
+            .read(move |db| fleet_store::turns::get(db, id, turn))
+            .await?;
+        Ok(match record {
+            Some(fleet_store::TurnRecord {
+                native_end: Some(fleet_store::NativeTurnEnd::Native { .. }),
+                ended_at: Some(_),
+                outcome: Some(outcome),
+                ..
+            }) => TurnReplay::Ended { outcome },
+            _ => TurnReplay::EndUnknown,
+        })
+    }
+
     pub(crate) async fn slack_status(
         &self,
         row: &Session,

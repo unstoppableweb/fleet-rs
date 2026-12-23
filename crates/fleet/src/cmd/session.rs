@@ -380,7 +380,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 .await
                 .context("send turn")?;
             let turn = match submission {
-                TurnSubmission::Started(turn) => turn,
+                TurnSubmission::Started(turn) | TurnSubmission::Replayed(turn, _) => turn,
                 TurnSubmission::Held(turn) => {
                     let message = fleet_protocol::response::HELD_TURN_MESSAGE;
                     if ctx.json {

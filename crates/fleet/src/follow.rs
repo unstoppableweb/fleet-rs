@@ -15,6 +15,7 @@ use fleet_core::event::{
 };
 use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId, TurnId};
+use fleet_protocol::response::TurnReplay;
 use fleet_protocol::{DeltaBatch, EventBody, RequestMeta, SubscriptionFilter, Topics};
 use serde::Serialize;
 
@@ -150,7 +151,15 @@ async fn follow_submission(
         tokio::select! {
             sent = &mut send, if turn.is_none() => {
                 let accepted = match sent? {
-                    TurnSubmission::Started(turn) => turn,
+                    TurnSubmission::Started(turn) | TurnSubmission::Replayed(turn, TurnReplay::Running) => turn,
+                    TurnSubmission::Replayed(id, TurnReplay::Ended { outcome }) => {
+                        if !as_json && matches!(outcome, TurnOutcome::Completed) {
+                            note(&format!("turn {id} completed"));
+                        }
+                        turn = Some(id);
+                        break outcome;
+                    }
+                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown) => bail!("sent before; the end is not known"),
                     TurnSubmission::Held(_) => unreachable!(),
                     TurnSubmission::Queued { turn, queue_position } => {
                         queued(session, turn, queue_position, as_json)?;

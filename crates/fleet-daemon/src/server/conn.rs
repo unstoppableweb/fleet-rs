@@ -332,6 +332,7 @@ async fn serve_inner(
     let understands = Understands {
         shapes: accepted.hello.approval_shapes(),
         queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
+        replayed_turn_replies: accepted.hello.understands(feature::REPLAYED_TURN_REPLIES),
         held_turn_replies: accepted.hello.understands(feature::HELD_TURN_REPLIES),
         compact_thread_reply: accepted.hello.understands(feature::SESSION_COMPACT_THREAD),
         turn_outcomes: accepted.hello.understands(feature::TURN_OUTCOMES),
@@ -683,6 +684,7 @@ impl Conn {
             conn: self.id,
             client: self.client.clone(),
             queued_turn_replies: self.understands.queued_turn_replies,
+            replayed_turn_replies: self.understands.replayed_turn_replies,
             held_turn_replies: self.understands.held_turn_replies,
             compact_thread_reply: self.understands.compact_thread_reply,
             meta,
@@ -1268,6 +1270,7 @@ async fn queued_reply(
     let understands = Understands {
         shapes: ApprovalShapes::default(),
         queued_turn_replies: false,
+        replayed_turn_replies: false,
         held_turn_replies: false,
         compact_thread_reply: false,
         turn_outcomes: false,

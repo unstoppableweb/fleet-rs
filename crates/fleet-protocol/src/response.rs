@@ -799,6 +799,16 @@ pub struct AcpFencePage {
     pub next: Option<OperationId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnReplay {
+    Running,
+    Ended {
+        outcome: fleet_core::event::TurnOutcome,
+    },
+    EndUnknown,
+}
+
 /// Successful result of a request. Wire shape:
 /// `{"type": "sessions", "data": {..}}`; payload-less variants omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -867,6 +877,10 @@ pub enum ResponseBody {
         /// The new turn.
         turn: TurnId,
     },
+    TurnReplayed {
+        turn: TurnId,
+        state: TurnReplay,
+    },
     /// Answer to `send_turn` when it is queued for a delegation slot. Only
     /// sent to a client that lists `send_turn.queued_reply` in its hello.
     TurnQueued {
@@ -927,7 +941,10 @@ pub enum ResponseBody {
     /// Durable session totals and a bounded page of turn usage.
     SessionUsage(SessionUsage),
     /// The broker's JSON result, including any tool error.
-    ToolResult { text: String, is_error: bool },
+    ToolResult {
+        text: String,
+        is_error: bool,
+    },
     /// Answer to `list_session_mcp_servers`.
     SessionMcpServers(SessionMcpServers),
     SessionMcpToolResult(

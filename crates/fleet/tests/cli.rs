@@ -3379,6 +3379,63 @@ async fn session_send_held_json_and_wait() {
     }
 }
 
+#[tokio::test]
+async fn session_send_replayed_turn() {
+    use fleet_protocol::{ClientMessage, Manifest, RequestBody, encode_message_into};
+    use futures::{SinkExt as _, StreamExt as _};
+    use serde_json::json;
+
+    let session = fleet_core::SessionId::new().to_string();
+    let turn = fleet_core::TurnId::new();
+    for (status, wait, code) in [
+        ("legacy", false, 0),
+        ("end_unknown", false, 0),
+        ("end_unknown", true, 1),
+        ("completed", true, 0),
+        ("interrupted", true, 1),
+    ] {
+        let mut args = vec!["--json", "session", "send", &session, "hi"];
+        args.extend(["--idempotency-key", "retry"]);
+        if wait {
+            args.push("--wait");
+        }
+        let mut manifest = Manifest::current();
+        let feature = "send_turn.replayed_reply";
+        if status == "legacy" {
+            manifest.features.retain(|name| name != feature);
+        }
+        let output = run_with_scripted_daemon(&args, manifest, async |mut command| command.output().await.unwrap(), async move |mut peer, codec| {
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                let body = match request.body {
+                    RequestBody::Subscribe { .. } => json!({"type":"subscribed","data":{"sub":1,"cursor":{"epoch":1,"seq":0}}}),
+                    RequestBody::SendTurn { .. } if status == "legacy" => json!({"type":"turn_started","data":{"turn":turn}}),
+                    RequestBody::SendTurn { .. } => {
+                        let state = if status == "end_unknown" { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status}}) };
+                        json!({"type":"turn_replayed","data":{"turn":turn,"state":state}})
+                    }
+                    RequestBody::GetSessionDetail { .. } => json!({"type":"ok"}),
+                    RequestBody::Unsubscribe { .. } => break,
+                    _ => panic!("unexpected request"),
+                };
+                let reply = json!({"type":"response","data":{"id":request.id,"result":{"ok":body}}});
+                encode_message_into(peer.write_buffer_mut(), codec, &reply, fleet_protocol::MAX_FRAME_LEN).unwrap();
+                peer.flush().await.unwrap();
+            }
+        }).await;
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        if wait && status == "end_unknown" {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("sent before; the end is not known"));
+        } else {
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["turn"], turn.to_string());
+            if wait {
+                assert_eq!(result["outcome"]["outcome"], status);
+            }
+        }
+    }
+}
+
 #[test]
 fn session_send_help_explains_holding() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
@@ -3742,6 +3799,9 @@ async fn run_with_scripted_daemon<T>(
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
             panic!("expected hello");
         };
+        if args.contains(&"--idempotency-key") {
+            assert!(hello.understands("send_turn.replayed_reply"));
+        }
         peer.codec_mut().set_codec(hello.codec);
         let nonce = Nonce::random();
         peer.send(ServerMessage::Challenge(Challenge {
