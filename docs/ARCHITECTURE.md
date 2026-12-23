@@ -77,6 +77,12 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   and the marker PID until ready (including on Windows during a pipe rotation
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
+- **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
+  uses the existing connection attempt and skips launch admission. A missing
+  daemon returns exit `3` with `daemon_not_running` on stderr in JSON mode.
+  A held instance lock without a serving socket is a connection failure.
+  A CLI MCP server applies the same policy on tool calls and reconnects.
+  Pass the flag for fail-closed behavior with older clients, which ignore the variable.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)
@@ -94,6 +100,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-harness-acp` | lib | ACP v1 client on the official `agent-client-protocol` crate; one active session per adapter process. |
 | `fleet-mcp` | lib | MCP servers (rmcp): fleet tool surface for external clients (stdio + streamable HTTP) and per-session injected tools. |
 | `fleet-plugins` | lib | Plugin projection (Claude layout ↔ Codex layout), content-addressed immutable plugin roots, per-harness injection plans. |
+| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. No product starts or packages it. |
 | `fleet-import` | lib | Readers for other tools' data (Canopy first): a tool's data roots, read into source-neutral import items with an intent each (register this repository, ingest this plugin, wrap these skills). Synchronous, read-only, runs no git, never depends on the daemon; credential values are discarded inside the reader; managed MCP imports carry unfilled slots. |
 | `fleet-gateway` | lib | Loopback HTTP broker for endpoint routing (base-URL swap, secret injection, attribution headers). |
 | `fleet-oauth` | lib | Headless OAuth building blocks shared with Canopy-cloud: PKCE, one-shot loopback callbacks, protected-resource and authorization-server discovery, registration, code exchange, refresh and revocation. No dependency on `fleet-daemon`. |
@@ -479,7 +486,8 @@ daemon restart without a persisted counter or deleted-child records.
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
-    does not count), still stops the process at once: then all
+    does not count), stops the process. For missing proof alone, shared sessions
+    outside shutdown wait up to 30 s from close (one cutoff per tree). Then all
     threads on it await the same process-stop barrier before publishing their
     exit, confirmed termination permits
     parking and resume, and unconfirmed termination keeps the failed-close
@@ -505,7 +513,7 @@ daemon restart without a persisted counter or deleted-child records.
     resume such as an ACP agent without `loadSession`) is `Stopped`, with a
     `stopped_at_shutdown` notice saying why. All sessions close in parallel
     (256 at a time, sessions with a turn running first) under one 20 s
-    budget; Codex's exit grace is 16 s (up to 6 s of teardown RPCs plus the
+    budget; Codex's normal 40 s exit grace is clipped here (no extra wait before the
     9 s process-stop ladder), other harnesses' is 10 s. The daemon logs the count,
     the parked/stopped/failed totals and the elapsed time. A close that finds
     its actor already gone counts as `ended_before_close`, not as a failure. Whatever is still open
@@ -1244,8 +1252,11 @@ daemon restart without a persisted counter or deleted-child records.
     refusal of that turn keeps `due`, and the next qualifying turn carries
     the context again; otherwise `due` (and a return's earlier entry) goes. A
     target that does not open refuses the turn, not sent, keeps the old
-    harness parked, drops the pending record (and a failed return's earlier
+    harness parked, drops the pending record (and a failed resume's earlier
     entry) and writes a failed transition with a fixed `HandoffFailure` code.
+    Codex history loading precedes resume: a load refusal keeps the earlier
+    entry. After fixing the history, request the switch again before sending.
+    The caller gets Fleet's history instructions, not a provider diagnostic.
     Background work refuses the request without `force`, and a turn that
     meets work started later is refused the same way; with `force` the work
     is listed in the transition and the context. Edits wait while a session
@@ -2933,10 +2944,13 @@ pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness, and only a failed open of the earlier
 conversation itself (`driver.open`, marked `ServiceError::harness_open`)
-drops that conversation; a sign-in, endpoint or admission error keeps it.
+drops that conversation. Sign-in, endpoint, admission and Codex history
+loading errors keep it. A history refusal clears the switch, so the send
+returns a non-transient conflict with the cause and instructions to request
+the switch again. Direct resume still reports unavailable history.
 A kept endpoint is used only when it suits the target; one that suits but
 whose credential fails refuses the handoff (no other profile gets the
-history). A failed open answers with the fixed code's words; the harness's
+history). Other failed opens answer with the fixed code's words; the harness's
 own text goes to the log only. Every change of the pending record bumps
 `Handoff.rev`, so a client keeps the newest record and drops a row that
 arrives late. The refusal, the park's notice, every list of stopped work and
@@ -4465,6 +4479,21 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   **Deliberate same-UID tampering inside the private namespace is outside the
   contract.** Mode 0700 cannot exclude that actor, and checking a leaf followed
   by unlink is not an atomic inode-conditional deletion.
+  On Windows, the backup namespace verifies owner-only DACLs (`TokenUser`,
+  default `TokenOwner`, or `BUILTIN\Administrators`; a process running as
+  `SYSTEM` intentionally accepts its own files), uses handle-bound NTFS ADS
+  generation tokens (`.generation` fallback only when directory streams are
+  unsupported), and holds exclusive `namespace.lock`. Separately, store open
+  verifies ownership of `fleet.db`, `-wal`, and `-shm` and returns recovery
+  guidance on mismatch. Incomplete `.generation` recovery opens with
+  `SHARE_NO_DELETE`, checks the inspected file identity, unlinks the verified
+  handle, and publishes with `replace = false`; `registry.json` keeps atomic
+  NTFS `FileRenameInformationEx` (`replace = true`) under `namespace.lock`
+  because that API has no target-handle parameter. Sharing conflicts
+  (`32`/`33`) retry within a `250 ms` per-step wait budget and a `2 s` total
+  wait-between-tries cap for the migration start, excluding disk flushes.
+  Non-empty migrations refuse ReFS before recovery or creating
+  `<db>.fleet-backup-state/`; empty first starts succeed with one ReFS warning.
   SQLite opens the controlled stage with NOFOLLOW; identity checks before and
   after opening precede destination pragmas/copy, with further validation after
   copying. No custom SQLite VFS or unsafe registration is required by this trust
@@ -5115,13 +5144,17 @@ updates instead:
   registration, rollback checks for a deliberate lock. Cancellation before
   git starts keeps any older protected registration intact.
   Failed/timed-out/cancelled checkouts remove their
-  partial directory with `remove_dir_all_repairing` (on every platform), remove
-  that registration's initialization lock, prune with `--expire=now`, and
+  partial directory with `remove_dir_all_repairing` (on every platform),
+  clear only its verified registration (including an initialization lock), and
   compare-delete only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
-  survive failed reattachment; rollback failures are reported explicitly.
+  survive failed reattachment. If rollback cannot verify or clear the
+  registration, it logs a warning and preserves the original add error.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
+  Interrupted create cleanup and missing checkout recovery clear only a
+  uniquely matched registration. They recheck its identity, backlink, lock
+  and checkout absence under the mirror lock before deleting it.
   Recovery is triggered by a git collision, so fresh adds do not scan all
   worktrees. Existing directories and deliberately locked missing worktrees
   are refused with an explanation. Retrying with an existing branch requires
@@ -5154,8 +5187,8 @@ updates instead:
   fresh attribution.
 - **Worktree remove** (fast, resumable): journal `Removing{op}` → kill
   processes in sessions bound to it → atomic rename into
-  `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
-  mirror; `create` flushes a pending prune only when it reuses a chosen slug or
+  `$FLEET_HOME/trash/` → move only its verified, unlocked registration
+  (mirror-wide pruning could discard an offline checkout's index, even on another
   branch) → one shared background reaper per trash directory deletes with
   bounded concurrency (the same cleanup logic applies to failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
@@ -5204,13 +5237,18 @@ updates instead:
   atomically with checking the lease count. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
+  Non-forced removal checks the registration's `locked` file again immediately
+  before moving the checkout. A lock or an unreadable result stops the move.
+  Removal checks even ignored submodule changes and requires force for local submodule data.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
-  row leaves the path alone, whatever appears there later. Files written
+  row leaves the path and registration alone. Files written
   between the status check and the move go to the trash with the checkout.
-  Recovery decides again before finishing a removal. A
-  forced removal (kernel) drains first, then stops the sessions — cancelling
+  On macOS and Linux a short interval remains between the last directory identity check and the move.
+  If deleting the row fails, the same daemon retries only the row cleanup.
+  Only a restart calls for a fresh decision on an interrupted removal.
+  A forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
   the draining mark is cleared. `RemoveProject` is refused while sessions are
@@ -6487,7 +6525,7 @@ home reported by the running Codex connection at `initialize`, not the pool's
 selection profile. If the server reports no home or an empty home, carryover
 fails without starting a replacement thread.
 
-When a session closes, fleet caps `thread/archive` at 2 s.
+When a session closes, fleet caps the initial `thread/archive` wait at 2 s.
 This cap applies to park, stop, and daemon shutdown, independently of the normal
 RPC timeout. An archive error or timeout on an open connection quarantines
 the thread: the process drains and takes no new placements, its
@@ -10961,6 +10999,40 @@ harness projections. A valid member appears as `inventory.extension` with its ID
 and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
+**Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
+It does not start with Fleet. It accepts synthetic input only in this phase.
+No daemon, CLI, build script or installer depends on it. The worker has no
+WASI linker, guest logging or ambient file, network or process functions.
+The sole host function, `invalidate()`, sets a bit in the calling store.
+M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
+
+Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
+the tag, not the four-byte length. Both directions enforce it. A bad frame
+ends the stream. Each request has one reply in order. The worker takes no
+paths, precompiled code or plugin consent decisions. Its inputs are:
+
+1. `begin` with `size` (1 byte through 16 MiB) and lowercase hex `sha256`,
+   then one or more `chunk` frames with base64 `data`, then `compile`.
+   The worker checks the exact byte count and component digest before its
+   single compile attempt. This digest is not the plugin root used for consent.
+2. `open`, `invoke` and `close` with a `scope` of two unsigned 64-bit numbers,
+   `session` and `activation`. The process fixes the component identity.
+   An `invoke` carries an `operation` with an `op` of `call-tool`, `render`
+   or `on-event` and the WIT arguments (use `arguments_json` for the JSON string).
+3. The worker returns `ok: true`, an `output` with `invalidated`, or a fixed
+   `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
+   or the string `event`. A trap removes only the affected store. A closed
+   scope loses its state. End of input releases all stores and compiled code.
+
+One process has at most four stores. Each has one linear memory of at most
+64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
+The 256 MiB total bounds linear memory, not process RSS. Instantiation and
+each invocation get 10 million fuel units and a two-second epoch deadline.
+Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
+compilation. Production use needs independent process supervision, compile
+limits, admission checks and panel validation. To reproduce the components,
+run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
 that pass the copy projection, including a sole case-variant `SKILL.md`, but do not offer
@@ -11062,8 +11134,9 @@ and `disable` operations. Enable and mode changes require the exact reviewed
 values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 `panel_only` requires `ui.session_panel`. Disable needs only the ID. A mixed
 patch changes all choices together or none. Empty lists have no wire cost.
-Clients ignore new fields and treat unknown modes as inactive. Requests
-reject unknown modes and restrictions. A new restriction on an approval must
+Selection reads preserve unfamiliar approval fields and mode names. Such
+approvals stay inactive. Replacement helpers send only ordinary choices.
+Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
 treating the approval as its wider mode. Only a person can remove a project
@@ -13001,10 +13074,15 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
-In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
-explicitly before the last deadline or stop check, and no later
-`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
-again.
+In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
+normalization attempt and each path open checks the deadline and stop flag
+before running, path opens pass validated verbatim (`\\?\`) paths, and
+canonicalization opens first request zero desired access and retry with
+`SYNCHRONIZE` when access is denied. Each probe lane caps
+concurrency at eight workers and prunes expired queued jobs; a synchronous
+Win32 call already in flight holds its worker, handles, and lane slot until
+Windows returns (if all eight slots stay occupied until the caller's deadline,
+the lane returns `TimedOut`).
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns

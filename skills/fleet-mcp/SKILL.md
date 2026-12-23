@@ -160,6 +160,8 @@ claude mcp add fleet -- fleet serve mcp           # Claude Code
 
 A non-default data root: `fleet --home DIR serve mcp` in the args, or `FLEET_HOME` in the
 server environment. `fleetd` is found next to `fleet`, on `PATH`, or at `$FLEETD_BIN`.
+Start the CLI server with `--no-start` or `FLEET_NO_START=1` to require an
+existing daemon on tool calls and reconnects.
 In stdio mode stdout carries only the protocol; diagnostics go to stderr.
 Tools that bind an account, change credentials or traffic routing, load code into the
 person's sessions (`fleet_import_apply`, dry runs included), or stop the daemon are the
@@ -572,6 +574,8 @@ Destructive (confirm with the user first):
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+  A Git worktree lock stops ordinary removal. Check the reason before retrying.
+  Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
@@ -802,6 +806,9 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
+If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
+Do not repeat the send, even with the same key: it can reach the current harness.
+Fix the cause and request the switch again with `fleet_session_set` before sending.
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
@@ -1116,6 +1123,8 @@ Mutating tools accept `idempotency_key` (a short unique string, 1 to 128 bytes).
 same key to retry after a timeout or lost connection: the daemon replays the first outcome
 instead of repeating the action (`fleet_project_add` twice with one key returns the same
 project). A different key means a new action, so do not generate fresh keys on retries.
+Ordinary `fleet_session_send` calls do not replay refusals by key. Check the
+current harness and pending switch before sending again.
 
 ## Patterns to avoid
 

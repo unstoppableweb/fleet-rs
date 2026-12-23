@@ -1,9 +1,9 @@
 //! Handle-based Windows filesystem identity, no-reparse traversal, atomic handle
 //! rename/delete, path utilities, and process/pipe helpers.
 //!
-//! In bounded Windows probe lanes, every Windows path is normalized explicitly
-//! before the last deadline or stop check, and no later `OpenOptions::open`,
-//! `std::path::absolute`, or `canonicalize` call normalizes again.
+//! In bounded Windows probe lanes, each native `GetFullPathNameW` normalization
+//! attempt and each path open checks the deadline or stop callback before
+//! running, and path opens pass validated verbatim (`\\?\`) paths.
 #![expect(
     unsafe_code,
     reason = "isolated Win32/NT FFI for handle-relative opens, 128-bit file IDs, and handle rename/delete"
@@ -647,6 +647,8 @@ const NOOP: Step<'static> = &|| Ok(());
 #[cfg(test)]
 thread_local! {
     static NATIVE_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_PATH_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_ROOT_OPEN_PATH: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
     static ON_FOLLOW_PATH_NORM: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -657,6 +659,14 @@ pub(crate) fn reset_native_open_count() {
 #[cfg(test)]
 pub(crate) fn native_open_count() -> usize {
     NATIVE_OPEN_COUNT.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+pub(crate) fn reset_full_path_call_count() {
+    FULL_PATH_CALL_COUNT.with(|c| c.set(0));
+}
+#[cfg(test)]
+pub(crate) fn full_path_call_count() -> usize {
+    FULL_PATH_CALL_COUNT.with(std::cell::Cell::get)
 }
 #[cfg(test)]
 pub(crate) struct FollowNormHookGuard;
@@ -746,6 +756,32 @@ pub fn volume_supports_named_streams(handle: &File) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok((flags & 0x0004_0000) != 0) // FILE_NAMED_STREAMS
+}
+
+/// Reports whether the volume backing `handle` uses `ReFS`.
+pub fn volume_is_refs(handle: &File) -> io::Result<bool> {
+    let (mut fs_name, n16, n32) = ([0u16; 64], null_mut(), null_mut());
+    // SAFETY: `handle` owns a valid file/dir handle and `fs_name` is writable for `fs_name.len()`.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw_handle(),
+            n16,
+            0,
+            n32,
+            n32,
+            n32,
+            fs_name.as_mut_ptr(),
+            u32::try_from(fs_name.len()).unwrap_or(0),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    Ok(String::from_utf16_lossy(&fs_name[..len]).eq_ignore_ascii_case("ReFS"))
 }
 
 /// Opens or creates NTFS alternate data stream `:{stream}:$DATA` bound directly to `handle`.
@@ -1029,13 +1065,44 @@ fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
     Ok((r, tail))
 }
 
-fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
-    let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-    chk()?;
+fn prepare_verbatim_root(root_w: &[u16]) -> io::Result<Vec<u16>> {
+    let bad = || err_k(ErrorKind::InvalidInput, "invalid walk root");
+    let body = root_w.strip_suffix(&[0]).ok_or_else(bad)?;
+    if body.contains(&0) {
+        return Err(bad());
+    }
+    if body.len() >= 4 && eq_ascii_w(&body[..4], br"\\?\") {
+        return Ok(root_w.to_vec());
+    }
+    if is_local_drive_root(root_w) {
+        let mut out: Vec<u16> = br"\\?\".iter().map(|&b| u16::from(b)).collect();
+        out.extend_from_slice(root_w);
+        return Ok(out);
+    }
+    let sep = u16::from(b'\\');
+    if body.len() >= 5 && body[0] == sep && body[1] == sep && body.last() == Some(&sep) {
+        let mut out: Vec<u16> = br"\\?\UNC\".iter().map(|&b| u16::from(b)).collect();
+        out.extend_from_slice(&root_w[2..]);
+        return Ok(out);
+    }
+    Err(bad())
+}
+
+fn open_root_create_file_w(open_w: &[u16], acc: u32, share: u32, fl: u32) -> H {
     #[cfg(test)]
-    NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
-    // SAFETY: `root_w` is NUL-terminated UTF-16.
-    let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
+    {
+        NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+        LAST_ROOT_OPEN_PATH.with(|s| *s.borrow_mut() = open_w.to_vec());
+    }
+    // SAFETY: `open_w` is NUL-terminated UTF-16.
+    unsafe { CreateFileW(open_w.as_ptr(), acc, share, ptr::null(), 3, fl, null_mut()) }
+}
+
+fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
+    let verbatim = prepare_verbatim_root(root_w)?;
+    chk()?;
+    // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    let raw = open_root_create_file_w(&verbatim, acc, share, 0x0220_0000);
     if raw == INVALID_H {
         return Err(io::Error::last_os_error());
     }
@@ -1056,6 +1123,12 @@ impl PinnedParent {
     #[must_use]
     pub fn dir(&self) -> &File {
         &self.ancestors[self.ancestors.len() - 1]
+    }
+
+    /// Returns all pinned ancestor directory handles from root to leaf.
+    #[must_use]
+    pub fn ancestors(&self) -> &[File] {
+        &self.ancestors
     }
 }
 
@@ -1716,51 +1789,187 @@ pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
 pub(crate) fn handle_final_path_checked(file: &File, chk: Step<'_>) -> io::Result<PathBuf> {
     handle_final_path_cap(file, 260, chk)
 }
-fn prepare_open_follow_path(path: &Path) -> io::Result<PathBuf> {
+fn full_path_name_checked_wide(
+    path: &Path,
+    chk: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Vec<u16>> {
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let already_verbatim = raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\");
-    if already_verbatim {
-        return Ok(path.to_path_buf());
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(err_k(ErrorKind::InvalidInput, "empty or NUL path"));
     }
-    let abs = std::path::absolute(path)?;
-    let abs_w: Vec<u16> = abs.as_os_str().encode_wide().collect();
-    let out = if abs_w.len() >= 4 && eq_ascii_w(&abs_w[..4], br"\\?\") {
-        abs
+    let mut input = Vec::with_capacity(raw.len() + 1);
+    input.extend_from_slice(&raw);
+    input.push(0);
+    let mut cap = 260usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap];
+        let c = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        chk()?;
+        #[cfg(test)]
+        FULL_PATH_CALL_COUNT.with(|n| n.set(n.get() + 1));
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buf` holds `c` writable `u16` units.
+        let len = unsafe { GetFullPathNameW(input.as_ptr(), c, buf.as_mut_ptr(), null_mut()) };
+        #[cfg(test)]
+        ON_FOLLOW_PATH_NORM.with(|slot| {
+            if let Some(cb) = slot.borrow_mut().as_mut() {
+                cb();
+            }
+        });
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = usize::try_from(len).unwrap_or(usize::MAX);
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        cap = n.saturating_add(1);
+    }
+    Err(io::Error::other("full path grew"))
+}
+
+pub(crate) fn full_path_checked(
+    path: &Path,
+    chk: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let wide = full_path_name_checked_wide(path, chk)?;
+    Ok(PathBuf::from(OsString::from_wide(&wide)))
+}
+
+fn prepare_open_follow_wide_checked(path: &Path, chk: Step<'_>) -> io::Result<Vec<u16>> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(err_k(ErrorKind::InvalidInput, "empty or NUL path"));
+    }
+    if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        out.extend_from_slice(&raw);
+        out.push(0);
+        return Ok(out);
+    }
+    let abs_w = full_path_name_checked_wide(path, &mut || chk())?;
+    let mut out = if abs_w.len() >= 4 && eq_ascii_w(&abs_w[..4], br"\\?\") {
+        abs_w
     } else if abs_w.len() >= 4 && eq_ascii_w(&abs_w[..4], br"\\.\") {
         let mut v: Vec<u16> = br"\\?\".iter().map(|&b| u16::from(b)).collect();
         v.extend_from_slice(&abs_w[4..]);
-        PathBuf::from(OsString::from_wide(&v))
+        v
     } else if abs_w.len() >= 2 && abs_w[0] == u16::from(b'\\') && abs_w[1] == u16::from(b'\\') {
         let mut v: Vec<u16> = br"\\?\UNC\".iter().map(|&b| u16::from(b)).collect();
         v.extend_from_slice(&abs_w[2..]);
-        PathBuf::from(OsString::from_wide(&v))
+        v
     } else if abs_w.len() >= 3 && is_drive_prefix(&abs_w) && abs_w[2] == u16::from(b'\\') {
         let mut v: Vec<u16> = br"\\?\".iter().map(|&b| u16::from(b)).collect();
         v.extend_from_slice(&abs_w);
-        PathBuf::from(OsString::from_wide(&v))
+        v
     } else {
-        abs
+        abs_w
     };
-    #[cfg(test)]
-    ON_FOLLOW_PATH_NORM.with(|slot| {
-        if let Some(cb) = slot.borrow_mut().as_mut() {
-            cb();
-        }
-    });
+    out.push(0);
     Ok(out)
 }
-pub(crate) fn open_existing_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    chk()?;
-    let open_path = prepare_open_follow_path(path)?;
+
+pub(crate) fn prepare_open_follow_path_checked(path: &Path, chk: Step<'_>) -> io::Result<PathBuf> {
+    let mut wide = prepare_open_follow_wide_checked(path, chk)?;
+    wide.pop();
+    Ok(PathBuf::from(OsString::from_wide(&wide)))
+}
+
+fn nt_open_follow_sync_only(open_w: &[u16], chk: Step<'_>) -> io::Result<File> {
+    let body = open_w
+        .strip_suffix(&[0])
+        .ok_or_else(|| err_k(ErrorKind::InvalidInput, "unterminated path"))?;
+    if body.len() < 4 || !eq_ascii_w(&body[..4], br"\\?\") {
+        return Err(err_k(ErrorKind::InvalidInput, "non-verbatim path"));
+    }
+    let mut nt_w = Vec::with_capacity(body.len());
+    nt_w.extend_from_slice(&[
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ]);
+    nt_w.extend_from_slice(&body[4..]);
+    let bytes = u16::try_from(nt_w.len().saturating_mul(2))
+        .map_err(|_| err_k(ErrorKind::InvalidInput, "path too long"))?;
+    let mut us = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: nt_w.as_mut_ptr(),
+    };
+    let mut oa = ObjectAttributes {
+        length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
+        root_directory: null_mut(),
+        object_name: &raw mut us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
+    // FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT (follows reparse points).
+    let opt = 0x4020u32;
     chk()?;
     #[cfg(test)]
     NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(SHARE_ALL)
-        .custom_flags(0x0200_0000);
-    opts.open(&open_path)
+    // SAFETY: `oa` and `us` point to live `nt_w` for the duration of `NtCreateFile`.
+    let st = unsafe {
+        NtCreateFile(
+            &raw mut h,
+            SYNCHRONIZE,
+            &raw mut oa,
+            &raw mut iosb,
+            null_mut(),
+            0,
+            SHARE_ALL,
+            FILE_OPEN,
+            opt,
+            n0,
+            0,
+        )
+    };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if h.is_null() || h == INVALID_H {
+        return Err(io::Error::other("NtCreateFile returned invalid handle"));
+    }
+    // SAFETY: `NtCreateFile` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(h) })
+}
+
+pub(crate) fn open_existing_follow_checked(path: &Path, chk: Step<'_>) -> io::Result<File> {
+    let open_w = prepare_open_follow_wide_checked(path, chk)?;
+    chk()?;
+    #[cfg(test)]
+    NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+    // Zero desired access matches std canonicalize; FILE_FLAG_BACKUP_SEMANTICS opens directories too.
+    // SAFETY: `open_w` is NUL-terminated UTF-16.
+    let raw = unsafe {
+        CreateFileW(
+            open_w.as_ptr(),
+            0,
+            SHARE_ALL,
+            ptr::null(),
+            3,
+            0x0200_0000,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_H {
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::PermissionDenied {
+            match nt_open_follow_sync_only(&open_w, chk) {
+                Ok(file) => return Ok(file),
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+        }
+        return Err(err);
+    }
+    // SAFETY: `CreateFileW` succeeded and returned an owned handle.
+    Ok(unsafe { File::from_raw_handle(raw) })
 }
 pub(crate) fn canonicalize_checked(path: &Path, chk: Step<'_>) -> io::Result<PathBuf> {
     handle_final_path_checked(&open_existing_follow_checked(path, chk)?, chk)
@@ -2259,7 +2468,7 @@ fn eq_wide_ci_with(
     a.len() == b.len() && cmp_wide_ci_with(a, b, max_len, compare).is_eq()
 }
 
-fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+pub(crate) fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
     let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
     eq_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
@@ -4791,6 +5000,7 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = open_dir_walk_no_follow(temp.path()).unwrap();
         assert!(volume_supports_named_streams(&dir).unwrap());
+        assert!(!volume_is_refs(&dir).unwrap());
         for bad in ["", "a:b", r"a\b", "a/b", "bad\0name"] {
             let err = open_handle_ads(&dir, bad, FILE_READ_DATA, SHARE_ALL, false).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -4817,5 +5027,107 @@ pub(crate) mod tests {
             r.read_to_end(&mut buf).unwrap();
             assert_eq!(buf, b"v2-token");
         }
+    }
+
+    #[test]
+    fn canonicalize_checked_succeeds_when_read_attributes_is_denied() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        struct DenyGuard(Vec<PathBuf>);
+        impl Drop for DenyGuard {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::process::Command::new("icacls.exe")
+                        .arg(p)
+                        .args(["/remove:d", "*S-1-1-0"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                }
+            }
+        }
+        let run_icacls = |path: &Path, args: &[&str]| {
+            let status = std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .expect("spawn icacls");
+            assert!(status.success(), "icacls {args:?} failed: {status}");
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let root = parent.join("no-read-attrs");
+        std::fs::create_dir_all(&root).unwrap();
+        let expected = std::fs::canonicalize(&root).unwrap();
+        let _guard = DenyGuard(vec![parent.clone(), root.clone()]);
+        // NTFS grants implicit FILE_READ_ATTRIBUTES when parent allows list (RD);
+        // denying RD on parent plus RA on root enforces FILE_READ_ATTRIBUTES denial.
+        run_icacls(&root, &["/deny", "*S-1-1-0:(RA)"]);
+        run_icacls(&parent, &["/deny", "*S-1-1-0:(RD)"]);
+
+        let got = canonicalize_checked(&root, &|| Ok(())).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn long_path_normalization_stops_before_second_full_path_call_and_prepares_verbatim_root() {
+        let mut long_path = PathBuf::from(r"C:\fleet_long_path_probe");
+        while long_path.as_os_str().encode_wide().count() <= 270 {
+            long_path.push("segment_1234567890_abcdefghij");
+        }
+        reset_full_path_call_count();
+        let _ = canonicalize_checked(&long_path, &|| Ok(()));
+        assert_eq!(full_path_call_count(), 2);
+
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_flag = std::sync::Arc::clone(&cancelled);
+        let _guard = set_follow_path_norm_hook(move || {
+            hook_flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        reset_full_path_call_count();
+        reset_native_open_count();
+        let err = canonicalize_checked(&long_path, &|| {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                Err(io::Error::from(ErrorKind::TimedOut))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(full_path_call_count(), 1);
+        assert_eq!(native_open_count(), 0);
+
+        let to_w = |s: &str| {
+            let mut v: Vec<u16> = OsStr::new(s).encode_wide().collect();
+            v.push(0);
+            v
+        };
+        assert_eq!(
+            prepare_verbatim_root(&to_w(r"C:\")).unwrap(),
+            to_w(r"\\?\C:\")
+        );
+        assert_eq!(
+            prepare_verbatim_root(&to_w(r"\\srv\sh\")).unwrap(),
+            to_w(r"\\?\UNC\srv\sh\")
+        );
+        assert_eq!(
+            prepare_verbatim_root(&to_w(r"\\?\C:\")).unwrap(),
+            to_w(r"\\?\C:\")
+        );
+        assert!(prepare_verbatim_root(&to_w("relative")).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let (drive, _) = parse_local_drive_path(tmp.path()).unwrap();
+        LAST_ROOT_OPEN_PATH.with(|s| s.borrow_mut().clear());
+        assert!(open_dir_walk_no_follow(tmp.path()).is_ok());
+        let opened = LAST_ROOT_OPEN_PATH.with(|s| s.borrow().clone());
+        let expected_root = to_w(&format!(r"\\?\{}:\", char::from(drive)));
+        assert_eq!(opened, expected_root);
     }
 }

@@ -1531,9 +1531,107 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
     eventually("the clean checkout is checked", || async { waits() }).await?;
     svc.set_unresolved_worktrees_root(true);
     drop(order);
-    removal.await??;
-    assert_eq!(code(svc.get(id).await), ErrorCode::NotFound);
+    assert!(removal.await?.is_err());
+    let state = svc.get(id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }));
     assert!(wt.path.join("README").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_respects_a_lock_created_after_proof() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let svc = &env.kernel.worktrees;
+    let (order, waits) = svc.hold_order(project.id).await;
+    let kernel = Arc::clone(&env.kernel);
+    let id = wt.id;
+    let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+    eventually("checkout checked", || async { waits() }).await?;
+    std::fs::write(admin.join("locked"), "portable disk")?;
+    drop(order);
+    let error = removal.await?.expect_err("locked checkout");
+    assert!(error.message.contains("locked"), "{error:?}");
+    assert!(wt.path.join("README").is_file());
+    assert_eq!(
+        std::fs::read_to_string(admin.join("locked"))?,
+        "portable disk"
+    );
+    assert!(matches!(
+        svc.get(id).await?.state,
+        WorktreeState::Failed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_keeps_a_replacement_after_proof() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let other = env.create_wt(project.id).await?.worktree;
+    let svc = &env.kernel.worktrees;
+    let (order, waits) = svc.hold_order(project.id).await;
+    let kernel = Arc::clone(&env.kernel);
+    let id = wt.id;
+    let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+    eventually("checkout checked", || async { waits() }).await?;
+    std::fs::rename(&wt.path, wt.path.with_extension("held"))?;
+    std::fs::rename(other.path, &wt.path)?;
+    let marker = wt.path.join("marker");
+    std::fs::write(&marker, "keep")?;
+    drop(order);
+    assert!(removal.await?.is_err());
+    assert_eq!(std::fs::read_to_string(marker)?, "keep");
+    let state = svc.get(id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_retry_only_deletes_the_row_when_the_checkout_returns() -> TestResult {
+    let env = Env::new().await?;
+    let source = env.source("repo", 2)?;
+    std::fs::write(source.join(".gitignore"), "marker\n")?;
+    git(&source, &["add", ".gitignore"])?;
+    git(&source, &["commit", "-qm", "ignore marker"])?;
+    let project = env.add_project(&source).await?;
+    let svc = &env.kernel.worktrees;
+    let ctx = Env::ctx(Some("retry-row-delete"));
+    let wt = svc
+        .create(&ctx, project.id, None, None, None)
+        .await?
+        .worktree;
+    let held = wt.path.with_extension("held");
+    std::fs::rename(&wt.path, &held)?;
+    let db = rusqlite::Connection::open(&env.paths.db)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+         BEGIN SELECT RAISE(ABORT, 'test refused delete'); END;",
+    )?;
+    let error = svc
+        .remove(wt.id, false)
+        .await
+        .expect_err("DELETE must fail");
+    assert!(error.message.contains("test refused delete"), "{error:?}");
+    assert!(matches!(
+        svc.get(wt.id).await?.state,
+        WorktreeState::Removing { .. }
+    ));
+    db.execute_batch("DROP TRIGGER refuse_delete")?;
+    std::fs::rename(held, &wt.path)?;
+    let marker = wt.path.join("marker");
+    std::fs::write(&marker, "keep")?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
+
+    svc.create(&ctx, project.id, None, None, None).await?;
+    assert_eq!(
+        std::fs::read_to_string(marker).as_deref().ok(),
+        Some("keep")
+    );
+    assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
     Ok(())
 }
 
@@ -1612,6 +1710,94 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
         kernel.worktrees.get(wt.id).await?.state,
         WorktreeState::Archived
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let source = env.source("child", 1)?;
+    let child = wt.path.join("child");
+    let svc = &env.kernel.worktrees;
+    let url = source.to_str().ok_or("source path")?;
+    let allow = "protocol.file.allow=always";
+    git(&wt.path, &["-c", allow, "submodule", "add", url, "child"])?;
+    git(&wt.path, &["commit", "-qm", "add child"])?;
+    git(&wt.path, &["config", "submodule.child.ignore", "all"])?;
+    std::fs::write(child.join("README"), "edit")?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
+    let dirty = svc.remove(wt.id, false).await.expect_err("ignored edit");
+    assert!(dirty.message.contains("uncommitted changes"));
+    assert!(dirty.message.contains("--force"));
+
+    git(&child, &["commit", "-qam", "local"])?;
+    let head = git(&child, &["rev-parse", "HEAD"])?;
+    git(&wt.path, &["submodule", "deinit", "-f", "--", "child"])?;
+    let modules = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "modules"])?);
+    let kept = svc.remove(wt.id, false).await.expect_err("local commit");
+    assert!(kept.message.contains("submodule"));
+    assert!(kept.message.contains("--force"));
+    assert_eq!(git(&modules.join("child"), &["rev-parse", "HEAD"])?, head);
+    std::fs::rename(modules, env.root.join("saved"))?;
+    svc.remove(wt.id, false).await?;
+    assert!(!wt.path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_requires_force_for_an_embedded_gitlink() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    make_source(&wt.path.join("child"), 1)?;
+    git(&wt.path, &["add", "child"])?;
+    git(&wt.path, &["commit", "-qm", "add child"])?;
+    let svc = &env.kernel.worktrees;
+    let err = svc.remove(wt.id, false).await.expect_err("gitlink");
+    assert!(err.message.contains("submodule"));
+    svc.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_preserves_offline_staged_work() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let index = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "index"])?);
+    std::fs::write(wt.path.join("offline.txt"), "staged")?;
+    git(&wt.path, &["add", "offline.txt"])?;
+    std::fs::write(wt.path.join("offline.txt"), "unstaged")?;
+    let (kernel, _, _tmp, log) = restart_logged(env).await?;
+    git_is_quiet(&log, &kernel).await?;
+    std::fs::rename(&wt.path, wt.path.with_extension("offline"))?;
+    let svc = &kernel.worktrees;
+    svc.remove(wt.id, false).await?;
+    let slug = Slug::parse("fresh").expect("slug");
+    let fresh = svc
+        .create(&Env::ctx(None), project.id, Some(slug), None, None)
+        .await?
+        .worktree;
+    git_is_quiet(&log, &kernel).await?;
+    assert_eq!(log.count("worktree prune"), 0);
+    assert!(index.is_file());
+    let admin = git(&fresh.path, &["rev-parse", "--absolute-git-dir"])?;
+    let before = log.entries().len();
+    svc.remove(fresh.id, false).await?;
+    let calls = log.entries().split_off(before);
+    // One status and one index listing, whatever the number of worktrees.
+    let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
+    assert_eq!(local.count(), 2);
+    svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
+        .await?;
+    std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "AM offline.txt");
+    assert_eq!(git(&wt.path, &["show", ":offline.txt"])?, "staged");
+    assert!(!Path::new(&admin).try_exists()?);
+    assert_eq!(log.count("worktree prune"), 0);
     Ok(())
 }
 
@@ -2387,9 +2573,21 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .await?
         .worktree;
     rewind_create(&env.kernel, "ghosty", &wt).await?;
-    // The crash happened before git made anything.
+    let admin = git(&wt.path, &["rev-parse", "--absolute-git-dir"])?;
     std::fs::remove_dir_all(&wt.path)?;
-    git(&project.mirror_path, &["worktree", "prune"])?;
+    let service = &env.kernel.worktrees;
+    let locked = service
+        .create(&Env::ctx(Some("locked")), project.id, None, None, None)
+        .await?
+        .worktree;
+    rewind_create(&env.kernel, "locked", &locked).await?;
+    let kept = PathBuf::from(git(&locked.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::write(kept.join("locked"), "initializing")?;
+    std::fs::remove_dir_all(&locked.path)?;
+    let other = env.create_wt(project.id).await?.worktree.path;
+    std::fs::write(other.join("README"), "staged")?;
+    git(&other, &["add", "README"])?;
+    std::fs::rename(&other, other.with_extension("offline"))?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
     let again = kernel
@@ -2409,6 +2607,15 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .create(&ctx, project.id, None, None, None)
         .await?;
     assert_eq!(third.worktree.id, again.worktree.id);
+    let slug = Slug::parse("flush");
+    kernel
+        .worktrees
+        .create(&Env::ctx(None), project.id, slug, None, None)
+        .await?;
+    assert!(!Path::new(&admin).try_exists()?);
+    assert!(kept.join("index").is_file());
+    std::fs::rename(other.with_extension("offline"), &other)?;
+    assert_eq!(git(&other, &["show", ":README"])?, "staged");
     Ok(())
 }
 

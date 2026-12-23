@@ -295,6 +295,35 @@ pub async fn open(
     .await
 }
 
+pub async fn selection_project(
+    kernel: &crate::Kernel,
+) -> crate::ServiceResult<fleet_core::ProjectId> {
+    use fleet_core::model::{Project, ProjectSource, ProjectState};
+
+    let id = fleet_core::ProjectId::new();
+    let project = Project {
+        id,
+        slug: fleet_core::Slug::generate(),
+        name: id.to_string().into(),
+        source: ProjectSource::Remote {
+            url: format!("https://example.invalid/{id}.git"),
+        },
+        mirror_path: kernel.deps.paths.home.join(format!("{id}.git")),
+        default_branch: "main".into(),
+        local_repo: None,
+        state: ProjectState::Ready,
+        created_at: fleet_core::Timestamp::now(),
+        rank: None,
+        reuse: fleet_core::model::WorktreeReuse::default(),
+    };
+    kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertProject(project))
+        .await?;
+    Ok(id)
+}
+
 /// A clock a test moves by hand, for the scheduled-send timer
 /// (`Kernel::open_with_clock`): nothing scheduled fires until the test moves
 /// it past the due time.

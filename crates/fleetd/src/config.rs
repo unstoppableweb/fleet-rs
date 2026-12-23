@@ -854,6 +854,11 @@ fn build_acp(
     }
     if let Some(binary) = ri.as_ref().filter(|_| !custom_ids.contains("ri")) {
         let mut agent = AcpAgentConfig::ri(binary, home);
+        #[cfg(windows)]
+        {
+            agent.unavailable_reason = Some("ri does not run on Windows yet".into());
+        }
+        #[cfg(not(windows))]
         if agent.unavailable_reason.is_none() && binary.is_absolute() && !is_executable(binary) {
             agent.unavailable_reason = Some("Set [ri].binary to an executable file".into());
         }
@@ -1389,6 +1394,39 @@ for line in sys.stdin:
         let binary = home.path().join("ri");
         let text = format!("[antigravity]\nenabled = false\n[ri]\nbinary = {binary:?}");
         assert!(names(&text).iter().any(|name| name == "acp(ri)"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ri_is_unavailable_on_windows_before_spawn() {
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{HarnessError, SessionSpec, sink::channel};
+
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let expected = "ri does not run on Windows yet";
+        for binary in [
+            std::env::current_exe().unwrap(),
+            home.path().join("missing-ri"),
+        ] {
+            let mut cfg = parse("[antigravity]\nenabled = false").unwrap();
+            cfg.ri.binary = Some(binary);
+            let driver = build_acp(&cfg, home.path(), &supervisor).unwrap().unwrap();
+            assert_eq!(
+                driver.agents()[0].unavailable_reason.as_deref(),
+                Some(expected)
+            );
+            let mut spec = SessionSpec::new(
+                fleet_core::SessionId::new(),
+                HarnessKind::Acp,
+                home.path().into(),
+            );
+            spec.harness.agent = Some("ri".into());
+            let (sink, _stream) = channel(1);
+            let result = driver.open(spec, sink).await;
+            assert!(matches!(result, Err(HarnessError::Unavailable(reason)) if reason == expected));
+            assert_eq!(supervisor.spawned_total(), 0);
+        }
     }
 
     #[test]

@@ -607,14 +607,18 @@ async fn migrate_mcp_atomic(
             }
             _ => continue,
         };
-        writes.push(WriteCmd::PutPluginSelection { scope, record });
+        writes.push(WriteCmd::UpdatePluginSelection {
+            scope,
+            record,
+            required: true,
+        });
     }
     writes.sort_by_key(|write| match write {
-        WriteCmd::PutPluginSelection {
+        WriteCmd::UpdatePluginSelection {
             scope: SelectionScope::Project(project),
             ..
         } => (0_u8, project.to_string()),
-        WriteCmd::PutPluginSelection {
+        WriteCmd::UpdatePluginSelection {
             scope: SelectionScope::Session(session),
             ..
         } => (1_u8, session.to_string()),

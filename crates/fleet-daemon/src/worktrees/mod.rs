@@ -31,9 +31,7 @@
 //!   (refusing new leases) atomically with checking the lease count, so no
 //!   session can slip in between the check and the removal.
 //! * **Removal.** Rename into the trash, hand to the shared
-//!   [`fleet_git::Reaper`], delete the row, and *debounce* `git worktree
-//!   prune` per mirror (it is O(worktrees)); `create` flushes a pending prune
-//!   only when it reuses a user-chosen slug or branch.
+//!   [`fleet_git::Reaper`] with the proven registration, then delete the row.
 //! * **Cancellation.** Mutations run as detached tasks, so a client that
 //!   disconnects mid-request cannot leave a half-applied operation behind.
 
