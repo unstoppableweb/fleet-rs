@@ -16479,9 +16479,19 @@ async fn busy_codex_keeps_the_command_and_accepts_a_late_report_once() {
 }
 
 #[tokio::test]
-async fn busy_codex_wakes_only_for_an_unread_result_without_an_echo() {
+async fn busy_codex_requeues_only_unread_reports_after_completion() {
     busy_codex_command("unread").await;
     busy_codex_command("read").await;
+}
+
+#[tokio::test]
+async fn busy_codex_keeps_an_interrupted_report_fenced() {
+    busy_codex_command("interrupt").await;
+}
+
+#[tokio::test]
+async fn busy_codex_accepts_an_echo_immediately_before_completion() {
+    busy_codex_command("race").await;
 }
 
 async fn busy_codex_command(case: &str) {
@@ -16550,14 +16560,16 @@ async fn busy_codex_command(case: &str) {
             assert_eq!(first.turn, turn);
             first.reply.send(Ok(())).unwrap();
             rig.finish_start_batch(parent, turn).await;
-            let later = if case == "echo" {
-                Some(finish_child().await)
-            } else {
+            if matches!(case, "read" | "unread") {
                 let reader = if case == "read" { parent } else { root };
                 let output = rig
                     .tool(reader, "fleet_delegate_output", json!({"delegate": child}))
                     .await;
                 assert_eq!(output["result_generation"], 1);
+            }
+            let later = if matches!(case, "echo" | "unread") {
+                Some(finish_child().await)
+            } else {
                 None
             };
             advance_retry_time(Duration::from_secs(46)).await;
@@ -16588,7 +16600,7 @@ async fn busy_codex_command(case: &str) {
             sink.emit(EventKind::ItemUpserted { item: command })
                 .await
                 .unwrap();
-            if let Some(second) = later {
+            if let Some(second) = later.filter(|_| case == "echo") {
                 for _ in 0..2 {
                     sink.send(HarnessEvent::SteerEcho {
                         turn,
@@ -16626,7 +16638,11 @@ async fn busy_codex_command(case: &str) {
             let end = |turn| {
                 sink.emit(EventKind::TurnEnded {
                     turn,
-                    outcome: TurnOutcome::Completed,
+                    outcome: if case == "interrupt" {
+                        TurnOutcome::Interrupted
+                    } else {
+                        TurnOutcome::Completed
+                    },
                     usage: None,
                 })
             };
@@ -16638,21 +16654,35 @@ async fn busy_codex_command(case: &str) {
                     text: "answer".into(),
                 }],
             };
-            let item = answer.id;
-            sink.emit(EventKind::ItemUpserted { item: answer })
+            let mut item = answer.id;
+            sink.emit(EventKind::ItemUpserted {
+                item: answer.clone(),
+            })
+            .await
+            .unwrap();
+            if case == "race" {
+                sink.send(HarnessEvent::SteerEcho {
+                    turn,
+                    steer: first.steer,
+                })
                 .await
                 .unwrap();
+            }
             end(turn).await.unwrap();
             if case == "unread" {
                 let wake = retry_dispatch(&mut sends).await;
                 assert_eq!(wake.session, parent);
                 let [ContentBlock::Text { text }] = wake.input.content.as_slice() else {
-                    panic!("pointer")
+                    panic!("expected the normal report text")
                 };
-                assert!(
-                    text.contains(&child.to_string()) && text.contains("fleet_delegate_output")
+                assert_eq!(
+                    text.lines().next(),
+                    Some("This result may have reached you before. If you have acted on it already, do nothing.")
                 );
-                assert!(!text.contains("finished:"));
+                let second = later.unwrap();
+                for id in [child, second] {
+                    assert_eq!(text.matches(&format!("({id}) finished:")).count(), 1);
+                }
                 wake.reply.send(Ok(())).unwrap();
                 sink.emit(EventKind::TurnStarted {
                     turn: wake.turn,
@@ -16660,6 +16690,53 @@ async fn busy_codex_command(case: &str) {
                 })
                 .await
                 .unwrap();
+                rig.finish_start_batch(parent, wake.turn).await;
+                for id in [child, second] {
+                    let receipt = accepted_test_report(
+                        store,
+                        GenerationId {
+                            child: id,
+                            ..report
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(receipt.target.turn, wake.turn);
+                    assert_eq!(receipt.target.steer, None);
+                }
+                let third = finish_child().await;
+                let mut wait = projected_tool(ToolStatus::Running);
+                wait.turn = Some(wake.turn);
+                if let ItemBody::ToolCall(tool) = &mut wait.body {
+                    tool.name = fleet_core::event::NATIVE_WAIT_TOOL.into();
+                }
+                sink.emit(EventKind::ItemUpserted { item: wait })
+                    .await
+                    .unwrap();
+                let next = steers.recv().await.unwrap();
+                assert_eq!(next.turn, wake.turn);
+                next.reply.send(Ok(())).unwrap();
+                sink.send(HarnessEvent::SteerEcho {
+                    turn: wake.turn,
+                    steer: next.steer,
+                })
+                .await
+                .unwrap();
+                let id = GenerationId {
+                    child: third,
+                    ..report
+                };
+                let receipt = wait_for("native wait acceptance", || {
+                    accepted_test_report(store, id)
+                })
+                .await;
+                assert_eq!(receipt.reports, [id]);
+                answer.id = fleet_core::ItemId::new();
+                item = answer.id;
+                answer.turn = Some(wake.turn);
+                sink.emit(EventKind::ItemUpserted { item: answer })
+                    .await
+                    .unwrap();
                 end(wake.turn).await.unwrap();
             }
             tokio::select! {
@@ -16667,27 +16744,34 @@ async fn busy_codex_command(case: &str) {
                 () = wait_for_retry_settlement(&rig, root, parent) => {}
             }
             let record = retry_generation(&rig, root, parent).await.record;
-            assert_eq!(record.status, DelegationStatus::Completed);
-            if case != "unread" {
+            if case == "interrupt" {
+                assert_eq!(record.status, DelegationStatus::Stopped);
+            } else {
+                assert_eq!(record.status, DelegationStatus::Completed);
                 assert_eq!(record.latest_result().unwrap().item, Some(item));
             }
             assert!(sends.try_recv().is_err() && steers.try_recv().is_err());
-            if case != "echo" {
-                assert!(
-                    record
-                        .reason
-                        .as_deref()
-                        .is_some_and(|note| note.contains(&child.to_string()))
-                );
-                assert!(accepted_test_report(store, report).await.is_none());
+            if case == "race" {
                 assert_eq!(
-                    store
-                        .read(move |conn| steer::unresolved(conn, parent, None, 10))
+                    accepted_test_report(store, report)
                         .await
-                        .unwrap(),
-                    [report]
+                        .unwrap()
+                        .target
+                        .steer,
+                    Some(first.steer.as_uuid())
                 );
             }
+            if matches!(case, "read" | "interrupt") {
+                assert!(accepted_test_report(store, report).await.is_none());
+            }
+            let unresolved = store
+                .read(move |conn| steer::unresolved(conn, parent, None, 10))
+                .await
+                .unwrap();
+            assert_eq!(
+                unresolved,
+                Vec::from_iter((case == "interrupt").then_some(report))
+            );
             rig.kernel.shutdown().await;
         }),
     )
@@ -18235,7 +18319,7 @@ impl Rig {
                 status: fleet_core::model::DelegationStatus::Completed,
                 title: "late".into(),
                 reason: None,
-                pointer: false,
+                retried: false,
                 timing: ReportTiming::Queued(self.inner().deps.clock.now()),
                 busy_steer_at: super::state::NoticeEntry::busy_deadline(
                     at,

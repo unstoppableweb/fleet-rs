@@ -110,12 +110,6 @@ fn restarted(e: &NoticeEntry) -> bool {
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    if e.pointer {
-        return format!(
-            "The result of child {} (run {}) is ready but may not have reached the last turn. Read it with fleet_delegate_output.",
-            e.child, e.generation
-        );
-    }
     let mut s = if restarted(e) {
         format!(
             "delegate {} ({}) was interrupted before it finished: the daemon restarted",
@@ -165,9 +159,7 @@ pub(super) fn notice_text(entries: &[NoticeEntry]) -> String {
         [one] => line(one),
         many => {
             let interrupted = many.iter().filter(|e| restarted(e)).count();
-            let mut s = if many.iter().any(|entry| entry.pointer) {
-                "Delegate updates:".to_owned()
-            } else if interrupted == many.len() {
+            let mut s = if interrupted == many.len() {
                 format!(
                     "The daemon restarted; {} delegates were interrupted before they finished:",
                     many.len()
@@ -783,9 +775,6 @@ impl Inner {
             let Some(batch) = st.notices_in(parent, life) else {
                 return Delivery::Held;
             };
-            if matches!(row.state, SessionState::Running { .. }) && batch.has_pointer() {
-                return Delivery::Later;
-            }
             if fallback_only
                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
                 && now < batch.deadline(limits.notice_quiet, limits.notice_cap)
@@ -876,11 +865,7 @@ impl Inner {
             let entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.has_news() => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet);
-                    let limit = if matches!(steer, Some((_, steer::Method::CodexTransport))) {
-                        MAX_NOTICE_LINES.min(fleet_store::MAX_PAGE_LIMIT as usize)
-                    } else {
-                        fleet_store::MAX_PAGE_LIMIT as usize
-                    };
+                    let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
                         n.redo = true;
@@ -1146,9 +1131,12 @@ impl Inner {
             _ if !started.swap(true, Ordering::AcqRel) => {
                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
             }
-            Err(_) if method == steer::Method::CodexTransport => submission
-                .await
-                .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved)),
+            Err(_) if method == steer::Method::CodexTransport => {
+                tracing::warn!(%parent, %turn, "Codex report steer not confirmed yet");
+                submission
+                    .await
+                    .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
+            }
             _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
         match result {
@@ -1171,30 +1159,14 @@ impl Inner {
                     Delivery::Retry
                 }
             }
-            ReportSteerOutcome::CompletedWithoutEcho => {
+            ReportSteerOutcome::ReleasedWithoutEcho => {
                 let mut st = self.state.lock();
-                if let Some(stamp) = owner
-                    && let Some(run) = st.runs.get_mut(&parent)
-                    && run.rec.generation == stamp.generation
-                    && run.turn_life == stamp.life
-                {
-                    run.unconfirmed_codex
-                        .extend(entries.iter().map(NoticeEntry::key));
-                }
-                let mut entries = entries;
                 if let Some(batch) = st.notices_in(parent, life) {
-                    for entry in &mut entries {
-                        entry.pointer = batch.needs_pointer(entry);
-                        entry.busy_steer_at = None;
-                    }
+                    batch.retry_unconfirmed(entries);
+                } else {
+                    st.drop_reports(parent, entries);
                 }
-                Self::retire_claimed_reports(&mut st, parent, life, &entries);
-                if let Some(batch) = st.notices_in(parent, life) {
-                    entries.retain(|entry| entry.pointer);
-                    batch.restore(entries);
-                    batch.redo = true;
-                }
-                Delivery::Fenced
+                Delivery::Later
             }
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
@@ -1647,6 +1619,9 @@ impl Inner {
 
     fn report_batch(&self, entries: &[NoticeEntry], kids: u32) -> String {
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));
+        if entries.iter().any(|entry| entry.retried) {
+            text.insert_str(0, "This result may have reached you before. If you have acted on it already, do nothing.\n");
+        }
         if self.delivery.get().is_some() {
             text.push('\n');
             text.push_str(REPORT_INSPECTION);
@@ -2327,7 +2302,6 @@ fn report_source(entries: &[NoticeEntry]) -> SentSource {
 fn report_ids(parent: SessionId, entries: &[NoticeEntry]) -> Vec<GenerationId> {
     entries
         .iter()
-        .filter(|entry| !entry.pointer)
         .map(|entry| GenerationId {
             parent,
             child: entry.child,
@@ -2358,7 +2332,7 @@ mod tests {
             status,
             title: title.into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(fleet_core::Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,

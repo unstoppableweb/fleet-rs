@@ -430,7 +430,7 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
-    CompletedWithoutEcho,
+    ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
 
@@ -6237,15 +6237,16 @@ impl Actor {
 
     async fn finish_report_steer(&mut self, completed: bool) {
         if let Some(pending) = self.report_steer.take() {
-            let result = self
-                .resolve_report_steer(pending.identity, steer::Verdict::Unresolved)
-                .await;
+            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
+            let verdict = if retry {
+                steer::Verdict::CodexEndedWithoutEcho
+            } else {
+                steer::Verdict::Unresolved
+            };
+            let result = self.resolve_report_steer(pending.identity, verdict).await;
             self.note_report_steer_result(pending.identity, &pending.acceptance.reports, result);
-            let outcome = if completed
-                && pending.identity.method == steer::Method::CodexTransport
-                && result == steer::Resolution::Unresolved
-            {
-                ReportSteerOutcome::CompletedWithoutEcho
+            let outcome = if retry && result == steer::Resolution::Released {
+                ReportSteerOutcome::ReleasedWithoutEcho
             } else {
                 ReportSteerOutcome::Resolved(result)
             };

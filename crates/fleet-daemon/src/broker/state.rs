@@ -389,7 +389,6 @@ pub(crate) struct Run {
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
-    pub(super) unconfirmed_codex: BTreeSet<(SessionId, u32)>,
     pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
@@ -519,7 +518,6 @@ impl Run {
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
-            unconfirmed_codex: BTreeSet::new(),
             delivery_teardown: None,
             queued_followup: None,
             wake_queued: false,
@@ -779,7 +777,7 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
 /// One finished delegate a parent has not yet been told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
-    pub(super) pointer: bool,
+    pub(super) retried: bool,
     pub(crate) child: SessionId,
     pub(crate) generation: u32,
     pub(crate) status: DelegationStatus,
@@ -943,30 +941,24 @@ impl Notices {
         self.entries.is_empty() && self.steered.is_empty()
     }
 
-    pub(super) fn output_read(&mut self, key: Key) -> bool {
-        if self.keys.contains(&key)
-            && let Some(index) = self
-                .entries
-                .iter()
-                .position(|entry| entry.pointer && entry.key() == key)
-        {
-            self.entries.remove(index);
-            self.keys.remove(&key);
-            self.reports.remove(&key);
-            return true;
-        }
+    pub(super) fn output_read(&mut self, key: Key) {
         if self.reports.contains_key(&key) {
             self.outputs_read.insert(key);
         }
-        false
     }
 
-    pub(super) fn needs_pointer(&self, entry: &NoticeEntry) -> bool {
-        !self.outputs_read.contains(&entry.key())
-    }
-
-    pub(super) fn has_pointer(&self) -> bool {
-        self.entries.iter().any(|entry| entry.pointer)
+    pub(super) fn retry_unconfirmed(&mut self, mut entries: Vec<NoticeEntry>) {
+        entries.retain_mut(|entry| {
+            if self.outputs_read.remove(&entry.key()) {
+                self.delivered(std::slice::from_ref(entry));
+                return false;
+            }
+            entry.retried = true;
+            entry.busy_steer_at = None;
+            true
+        });
+        self.restore(entries);
+        self.redo = true;
     }
 
     /// Records `entries` as steered into `turn` as `text`: the steer's
@@ -1248,6 +1240,7 @@ impl Notices {
             self.reports.entry(e.key()).or_insert(e.timing);
             if let Some(&i) = queued.get(&e.key()) {
                 let q = &mut self.entries[i];
+                q.retried |= e.retried;
                 if matches!(e.reason, Some((_, true))) {
                     q.reason = e.reason;
                 }
@@ -2912,7 +2905,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "t".into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
@@ -3083,7 +3076,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3113,7 +3106,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3146,7 +3139,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3181,7 +3174,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
@@ -3246,7 +3239,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
-            pointer: false,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::ForPerson,

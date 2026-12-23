@@ -2092,14 +2092,6 @@ impl Inner {
             failed
         } else if outcome.status == DelegationStatus::Completed && !run.failed_reports.is_empty() {
             Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))
-        } else if outcome.status == DelegationStatus::Completed && !run.unconfirmed_codex.is_empty()
-        {
-            Outcome {
-                reason: Some(
-                    steer::unresolved_detail(run.unconfirmed_codex.iter().copied()).into(),
-                ),
-                ..outcome
-            }
         } else {
             outcome
         };
@@ -2215,7 +2207,7 @@ impl Inner {
                     status,
                     title: record.description.clone(),
                     reason: record.reason.clone().map(|reason| (reason, false)),
-                    pointer: false,
+                    retried: false,
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
                     hold,
@@ -2238,7 +2230,6 @@ impl Inner {
                 run.dropped_reports.clear();
                 run.failed_reports.clear();
                 run.unresolved_delivery.clear();
-                run.unconfirmed_codex.clear();
                 run.settling = false;
                 run.settlement_pending = false;
                 run.resume_after_stop = false;
@@ -3010,7 +3001,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         status: result.status,
         title: rec.description.clone(),
         reason: result.reason.clone().map(|reason| (reason, false)),
-        pointer: false,
+        retried: false,
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,
         hold: Hold::ForPerson,
