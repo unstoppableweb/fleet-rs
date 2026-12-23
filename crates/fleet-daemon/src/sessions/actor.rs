@@ -8815,7 +8815,12 @@ impl Actor {
         {
             return false;
         }
-        row.interrupted.take().is_some()
+        let cleared = row.interrupted.take().is_some();
+        drop(row);
+        if cleared && let Some(hooks) = self.env.hooks() {
+            hooks.interruption_cleared(self.id);
+        }
+        cleared
     }
 
     fn row_write(&mut self, snapshot: Session) -> WriteCmd {

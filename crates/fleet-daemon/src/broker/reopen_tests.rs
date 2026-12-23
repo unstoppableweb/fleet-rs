@@ -12952,6 +12952,42 @@ fn restarted_delegate(
 }
 
 #[tokio::test]
+async fn restart_summary_names_every_direct_child_once_and_caps_only_delegates() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root().await;
+    let delegate = rig.root().await;
+    let inner = rig.inner();
+    let mut children = Vec::new();
+    for generation in 1..=33 {
+        children.push(capture_direct_report(&rig, parent).await);
+        commit_test_settlement(inner, restarted_delegate(parent, delegate, generation)).await;
+    }
+    inner.seed_cutover_parent(parent).await.unwrap();
+    rig.person_writes(parent, "read the restart summary").await;
+    rig.actor_idle(parent).await;
+    let unread = inner
+        .deps
+        .store
+        .read(move |conn| fleet_store::broker_delivery::unread_restart_reports(conn, parent))
+        .await
+        .unwrap();
+    assert_eq!(unread.len(), 0);
+    inner.seed_cutover_parent(parent).await.unwrap();
+    rig.person_writes(parent, "read again").await;
+    let texts = rig.user_texts(parent).await;
+    assert_eq!(texts.len(), 2);
+    for child in children {
+        assert_eq!(texts[0].matches(&child.to_string()).count(), 1, "{child}");
+        assert!(!texts[1].contains(&child.to_string()));
+    }
+    assert_eq!(texts[0].matches(&delegate.to_string()).count(), 32);
+    assert!(texts[0].contains("1 more; call fleet_delegates"));
+    assert!(!texts[1].contains("The daemon restarted;"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_wait_steers_completions_without_splitting_restart_reports() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
@@ -12983,14 +13019,17 @@ async fn native_wait_steers_completions_without_splitting_restart_reports() {
     rig.kernel.shutdown().await;
 }
 
-#[tokio::test]
-async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
-    let rig = Rig::new().await;
-    enable_cutover(&rig).await;
-    let parent = rig.root().await;
-    let direct = capture_direct_report(&rig, parent).await;
+async fn resume_with_held_summary(
+    rig: &Rig,
+    parent: SessionId,
+) -> (
+    SessionId,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>>,
+) {
+    let direct = capture_direct_report(rig, parent).await;
     rig.kernel.sessions.stop(parent).await.unwrap();
-    mark_expiry_gate_interruption(&rig, parent).await;
+    mark_expiry_gate_interruption(rig, parent).await;
     rig.kernel.broker.finish_restart(None);
     rig.set_notice_quiet(0).await;
     let inner = rig.inner();
@@ -13011,6 +13050,16 @@ async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
     tokio::time::timeout(WAIT, clearing).await.unwrap().unwrap();
     tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
     assert!(!inner.state.lock().notices[&parent].has_news());
+    (direct, release, resume)
+}
+
+#[tokio::test]
+async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root().await;
+    let (direct, release, resume) = resume_with_held_summary(&rig, parent).await;
+    let inner = rig.inner();
     let (armed, deliver) = inner.gates.timer_claim.arm(parent);
     let (committed, dispatch) = inner.gates.report_acceptance_committed.arm(parent);
     release.send(()).unwrap();
@@ -13030,6 +13079,59 @@ async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
     rig.turn_ended(parent, turn).await;
     let texts = rig.user_texts(parent).await.join("\n");
     assert_eq!(texts.matches(&direct.to_string()).count(), 1, "{texts}");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_turn_during_resume_releases_the_held_summary_at_turn_end() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root_with("fake:chunks=1,steer=1").await;
+    let peer = rig.root().await;
+    let (direct, release, resume) = resume_with_held_summary(&rig, parent).await;
+    let inner = rig.inner();
+    let (armed, deliver) = inner.gates.timer_claim.arm(parent);
+    let reply = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({"to": parent, "message": "!wait"}),
+        )
+        .await;
+    assert_eq!(reply["delivery"], "started_turn", "{reply}");
+    let peer_turn = wait_for("the peer turn", || async {
+        match rig.state(parent).await {
+            SessionState::Running { turn } => Some(turn),
+            _ => None,
+        }
+    })
+    .await;
+    let row = rig.kernel.sessions.get(parent).await.unwrap();
+    assert!(row.interrupted.is_none());
+    assert!(inner.state.lock().notices[&parent].has_news());
+    release.send(()).unwrap();
+    assert!(matches!(
+        resume.await.unwrap().unwrap(),
+        ResponseBody::Resumed(_)
+    ));
+    tokio::time::timeout(WAIT, armed).await.unwrap().unwrap();
+    let (deferred, _signal) = inner.gates.timer_exited.arm(parent);
+    deliver.send(()).unwrap();
+    tokio::time::timeout(WAIT, deferred).await.unwrap().unwrap();
+    let (committed, dispatch) = inner.gates.report_acceptance_committed.arm(parent);
+    rig.end_person_send_turn(parent, peer_turn).await;
+    tokio::time::timeout(WAIT, committed)
+        .await
+        .unwrap()
+        .unwrap();
+    let turn = retry_owner(&rig, parent).await.turn.unwrap().turn;
+    assert_ne!(turn, peer_turn);
+    dispatch.send(()).unwrap();
+    rig.turn_ended(parent, turn).await;
+    let texts = rig.user_texts(parent).await;
+    assert!(texts[0].contains("!wait"));
+    assert!(texts.last().unwrap().contains(&direct.to_string()));
+    assert_eq!(texts.join("\n").matches(&direct.to_string()).count(), 1);
     rig.kernel.shutdown().await;
 }
 

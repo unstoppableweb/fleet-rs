@@ -10068,8 +10068,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     delegation `running`. Recovery reports an interrupted turn as `stopped`
     with reason `daemon_restarted` and `notified: false`. A crash uses the same
     recovery. The broker groups these reports with direct child sessions
-    interrupted mid-turn into one restart summary per immediate parent. A
-    personal turn or restart continuation can take the batch first. When
+    interrupted mid-turn into one restart summary per immediate parent.
+    Each direct child gets one line for its latest interruption, since the
+    child ran again after any earlier interruption. During a native wait, a
+    delegate-only summary with more than 500 reports can arrive in parts.
+    A personal turn or restart continuation can take the batch first. When
     startup recovery finishes, remaining restart reports become news for
     live parents. The broker keeps this startup's session outcomes in memory
     for parents that reopen later. A paged scan keeps restart reports together

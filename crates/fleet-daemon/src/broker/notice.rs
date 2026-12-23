@@ -60,7 +60,7 @@ use crate::sessions::{
 };
 use fleet_protocol::error::ErrorCode;
 
-/// Notices listed individually in one message.
+/// Delegate notices listed individually in one message.
 const MAX_NOTICE_LINES: usize = 32;
 const REPORT_INSPECTION: &str = "Counts cover active delegates only. For other reports, call fleet_delegates with status: delivery.";
 /// First pause before retrying a failed resume of a parked delegate; doubles
@@ -164,7 +164,14 @@ fn restart_summary(entries: &[NoticeEntry], interrupted: usize) -> String {
     let mut text = format!("The daemon restarted; interrupted child sessions: {interrupted}");
     let priority = entries.iter().filter(|entry| entry.restart());
     let ordinary = entries.iter().filter(|entry| !entry.restart());
-    for entry in priority.chain(ordinary).take(MAX_NOTICE_LINES) {
+    let mut delegates = 0;
+    for entry in priority.chain(ordinary) {
+        if entry.generation_key().is_some() {
+            delegates += 1;
+            if delegates > MAX_NOTICE_LINES {
+                continue;
+            }
+        }
         if !entry.restart() || entry.status == DelegationStatus::Failed {
             let _ = write!(text, "\n- {}", line(entry));
         } else if let NoticeRun::Generation(generation) = entry.run {
@@ -183,15 +190,15 @@ fn restart_summary(entries: &[NoticeEntry], interrupted: usize) -> String {
             None => {}
         }
     }
-    if entries.len() > MAX_NOTICE_LINES {
+    if delegates > MAX_NOTICE_LINES {
         let _ = write!(
             text,
-            "\n- ... and {} more",
-            entries.len() - MAX_NOTICE_LINES
+            "\n- ... and {} more; call fleet_delegates for the full list",
+            delegates - MAX_NOTICE_LINES
         );
     }
     text.push_str("\nCheck fleet_sessions for current state.");
-    if entries.iter().any(|entry| entry.generation_key().is_some()) {
+    if delegates > 0 {
         text.push_str(
             " Check fleet_delegates before using fleet_delegate_message to continue a delegate.",
         );

@@ -924,6 +924,7 @@ impl Prepared {
         match command {
             Write::CaptureRestartReports => {
                 require_active(conn)?;
+                // A new interruption supersedes the child's previous unread one.
                 conn.prepare_cached(
                     "INSERT INTO session_restart_reports(parent_id, child_id, interrupted_at)
                      SELECT child.parent_id, child.id, child.interrupted_at
