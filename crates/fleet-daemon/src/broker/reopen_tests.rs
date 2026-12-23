@@ -16684,18 +16684,12 @@ async fn busy_codex_command(case: &str) {
                 store.write(WriteCmd::Batch(Vec::new())).await.unwrap();
                 let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
                 db.execute_batch("BEGIN IMMEDIATE").unwrap();
-                store.try_write_nowait(WriteCmd::Batch(Vec::new())).unwrap();
-                wait_for("blocked writer", || async {
-                    (store.stats().queue_depth == 0).then_some(())
-                })
-                .await;
                 proceed.send(()).unwrap();
-                wait_for("release in writer queue", || async {
-                    (store.stats().queue_depth > 0).then_some(())
-                })
-                .await;
-                advance_retry_time(Duration::from_secs(6)).await;
+                // The release started before this pause; its write cannot
+                // commit while the transaction above is open.
                 past_release.await.unwrap();
+                tokio::task::yield_now().await;
+                advance_retry_time(Duration::from_secs(6)).await;
                 let identity = pending[0].0;
                 let resolution = store
                     .read(move |conn| steer::resolution(conn, identity))
