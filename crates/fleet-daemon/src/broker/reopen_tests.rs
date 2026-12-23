@@ -4967,6 +4967,102 @@ async fn an_agent_message_that_does_not_wake_a_parked_tab_is_held() {
     rig.kernel.shutdown().await;
 }
 
+async fn removal_mail_rig() -> (Rig, SessionId, SessionId) {
+    let mut rig = Rig::new().await;
+    let sender = rig.root().await;
+    let row = rig.kernel.sessions.get(sender).await.unwrap();
+    let project = row.project_id.unwrap();
+    let ctx = RequestCtx::internal();
+    let wt = rig
+        .kernel
+        .worktrees
+        .create(&ctx, project, None, None, None)
+        .await
+        .unwrap();
+    rig.worktree = wt.worktree.id;
+    let recipient = rig.root().await;
+    rig.person_writes(recipient, "first turn").await;
+    rig.kernel.sessions.park(recipient).await.unwrap();
+    assert_eq!(rig.kernel.worktrees.lease_count(rig.worktree), 0);
+    (rig, sender, recipient)
+}
+
+async fn remove_mail_worktree(rig: &Rig, force: bool) -> crate::error::ServiceResult<ResponseBody> {
+    let request = RequestBody::RemoveWorktree {
+        id: rig.worktree,
+        force,
+    };
+    rig.kernel.handle(&RequestCtx::internal(), request).await
+}
+
+async fn send_removal_mail(
+    rig: &Rig,
+    sender: SessionId,
+    recipient: SessionId,
+) -> fleet_harness::ToolOutput {
+    let args = json!({"to": recipient, "message": "held note", "wake": false});
+    let host = rig.kernel.broker.tool_host(sender);
+    host.call(ToolCallCtx::default(), "fleet_send_message", args)
+        .await
+}
+
+#[tokio::test]
+async fn worktree_removal_refuses_held_peer_mail() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    let row = rig.kernel.sessions.get(recipient).await.unwrap();
+    assert!(!send_removal_mail(&rig, sender, recipient).await.is_error);
+    let error = remove_mail_worktree(&rig, false).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+    for text in [
+        recipient.to_string().as_str(),
+        row.title.as_str(),
+        "Open the session",
+        "--force",
+    ] {
+        assert!(error.message.contains(text), "{error}");
+    }
+    rig.person_writes(recipient, "open the session").await;
+    let texts = rig.user_texts(recipient).await;
+    assert!(texts.last().unwrap().contains("held note"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn forced_worktree_removal_releases_peer_mail_capacity() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    assert!(!send_removal_mail(&rig, sender, recipient).await.is_error);
+    assert_eq!(rig.inner().state.lock().queued_bytes, "held note".len());
+    remove_mail_worktree(&rig, true).await.unwrap();
+    assert_eq!(rig.inner().state.lock().queued_bytes, 0);
+    assert!(!rig.inner().state.lock().mail.contains_key(&recipient));
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn draining_worktree_refuses_peer_mail_arriving_during_removal() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    let row = rig.kernel.sessions.get(recipient).await.unwrap();
+    let project = row.project_id.unwrap();
+    let (order, waiting) = rig.kernel.worktrees.hold_order(project).await;
+    let (removed, reply) = tokio::time::timeout(WAIT, async {
+        tokio::join!(remove_mail_worktree(&rig, false), async {
+            while !waiting() {
+                tokio::task::yield_now().await;
+            }
+            let reply = send_removal_mail(&rig, sender, recipient).await;
+            drop(order);
+            reply
+        })
+    })
+    .await
+    .unwrap();
+    removed.unwrap();
+    assert!(reply.is_error, "{}", reply.text);
+    assert_eq!(rig.inner().state.lock().queued_bytes, 0);
+    rig.kernel.shutdown().await;
+}
+
 /// Another agent's message does not wake a parked delegate: it waits for the
 /// delegate's next turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

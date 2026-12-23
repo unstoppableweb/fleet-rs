@@ -801,7 +801,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions or waiting peer messages. With force=true waiting peer messages and uncommitted work are lost. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,

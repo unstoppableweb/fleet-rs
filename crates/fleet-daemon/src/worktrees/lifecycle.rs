@@ -786,6 +786,9 @@ impl Inner {
         // that starts meanwhile is refused instead of landing in a checkout
         // that is about to be trashed.
         let (_busy, _draining, row) = self.claim(id, force)?;
+        if !force && let Some(broker) = self.broker.get().and_then(std::sync::Weak::upgrade) {
+            broker.settle_worktree_mail(id, false).await?;
+        }
         let project = self.project(row.project_id).await?;
         let teardown = if force {
             Teardown::Force

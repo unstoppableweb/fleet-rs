@@ -136,7 +136,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, Weak};
 
 use fleet_core::model::{Delegation, Session};
-use fleet_core::{Capabilities, SessionId, TurnId};
+use fleet_core::{Capabilities, SessionId, TurnId, WorktreeId};
 use fleet_harness::{InjectedTools, ToolHost};
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_store::slot_reservation::ReservationIssuer;
@@ -1004,6 +1004,48 @@ impl std::fmt::Debug for Broker {
 }
 
 impl Broker {
+    /// Checks or discards held mail after the worktree has begun draining.
+    pub(crate) async fn settle_worktree_mail(
+        &self,
+        worktree: WorktreeId,
+        force: bool,
+    ) -> ServiceResult<()> {
+        let ids: Vec<_> = self.inner.state.lock().mail.keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let recipients = self
+            .inner
+            .deps
+            .store
+            .read(move |conn| {
+                let mut recipients = Vec::new();
+                for id in ids {
+                    if let Some(row) = fleet_store::sessions::get(conn, id)?
+                        && row.worktree_id.or(row.checkout) == Some(worktree)
+                    {
+                        recipients.push((id, row.title));
+                    }
+                }
+                Ok(recipients)
+            })
+            .await?;
+        let mut state = self.inner.state.lock();
+        for (id, title) in recipients {
+            if force {
+                for mail in state.take_mail(id) {
+                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
+                }
+                self.inner.interest_changed(&state, id);
+            } else if state.mail.contains_key(&id) {
+                return Err(ServiceError::conflict(format!(
+                    "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or remove the worktree with --force"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Pauses notice loading for the next reopen of a session.
     #[cfg(feature = "test-support")]
     pub fn reopen_load_pause(&self) -> &crate::sessions::TestPause {
