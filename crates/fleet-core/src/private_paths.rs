@@ -86,14 +86,40 @@ pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) ->
     let mut out = text.to_owned();
     for home in homes {
         out = out.replace(home, "$FLEET_HOME");
+        out = replace_encoded(out, home, "$FLEET_HOME", false);
     }
     if let Some(user) = user_home
         .map(|u| u.trim_end_matches('/'))
         .filter(|u| u.starts_with('/') && u.len() > 1)
     {
         out = replace_bounded(&out, user, "~");
+        out = replace_encoded(out, user, "~", true);
     }
     out
+}
+
+#[cfg(not(windows))]
+fn replace_encoded(text: String, home: &str, with: &str, bounded: bool) -> String {
+    if !text.contains('%') {
+        return text;
+    }
+    let Some(uri) = crate::file_uri::path_to_encoded_uri(Path::new(home)) else {
+        return text;
+    };
+    let needle = &uri.as_bytes()["file://".len()..];
+    if needle == home.as_bytes() {
+        return text;
+    }
+    replace_matches(&text, needle.len(), with, bounded, |rest| {
+        rest.match_indices('/').map(|(i, _)| i).find(|&i| {
+            rest.as_bytes().get(i..i + needle.len()).is_some_and(|s| {
+                needle.iter().zip(s).enumerate().all(|(j, (a, b))| {
+                    let escaped = needle[j.saturating_sub(2)..j].contains(&b'%');
+                    a == b || (escaped && a.eq_ignore_ascii_case(b))
+                })
+            })
+        })
+    })
 }
 
 /// [`hide`] with explicit homes.
@@ -259,14 +285,22 @@ fn replace_windows_bounded(text: &str, needle: &str, with: &str, prefilter: bool
 /// whitespace or a quote (`"` `'` `` ` ``) replaced by `with`; `/u/me` in
 /// `/u/meter` or `/u/me+work` stays.
 fn replace_bounded(text: &str, needle: &str, with: &str) -> String {
+    replace_matches(text, needle.len(), with, true, |rest| rest.find(needle))
+}
+
+fn replace_matches<F>(text: &str, len: usize, with: &str, require_boundary: bool, find: F) -> String
+where
+    F: Fn(&str) -> Option<usize>,
+{
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(i) = rest.find(needle) {
-        let after = &rest[i + needle.len()..];
+    while let Some(i) = find(rest) {
+        let (needle, after) = rest[i..].split_at(len);
         let bounded = after
             .chars()
             .next()
             .is_none_or(|c| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`'));
+        let bounded = !require_boundary || bounded;
         out.push_str(&rest[..i]);
         out.push_str(if bounded { with } else { needle });
         rest = after;
@@ -306,6 +340,23 @@ mod tests {
             hide_with("/u/me+work/bin/agy", &[], Some("/u/me")),
             "/u/me+work/bin/agy"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn encoded_homes_are_hidden() {
+        let user = "/Users/Jörg Müller";
+        let space = "/Users/a b";
+        let fleet = [format!("{user}/.fleet"), format!("{space}/.fleet")];
+        let check = |text, home, want| assert_eq!(hide_with(text, &fleet, Some(home)), want);
+        let text = "open /Users/Jörg Müller and file:///Users/J%c3%B6rg%20M%C3%bcller/.fleet/x";
+        check(text, user, "open ~ and file://$FLEET_HOME/x");
+        check("file:///Users/a%20b", space, "file://~");
+        check("/Users/a%20b/.fleet/x", space, "$FLEET_HOME/x");
+        let longer = "file:///Users/a%20bob file:///Users/a%20b%20work file:///users/a%20b";
+        check(longer, space, longer);
+        check("file:///Users/anna/x %20", "/Users/anna", "file://~/x %20");
+        check("file:///Users/a%2Bb/x", "/Users/a+b", "file://~/x");
     }
 
     #[cfg(windows)]
