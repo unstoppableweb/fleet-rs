@@ -2109,9 +2109,9 @@ impl Engine {
                 let subject = ApprovalSubject::Tool {
                     name: format!("mcp__{}", e.server_name).into(),
                     tool_kind: ToolKind::Other,
-                    title: e.message,
-                    input: json!({"server":e.server_name, "tool":tool,
+                    input: json!({"messageFromAgent":e.message,"server":e.server_name, "tool":tool,
                         "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))}),
+                    title: e.message,
                 };
                 self.approval(
                     wire,
@@ -2262,9 +2262,13 @@ impl Engine {
         let request = RequestId::new();
         let item = self.norm.lookup(&codex_item);
         let mut options = kind.options();
-        if let ApprovalSubject::Tool { input, .. } = &mut subject {
+        if let ApprovalSubject::Tool { input, title, .. } = &mut subject {
+            let cut = crate::normalize::fit(input);
+            if cut {
+                *title = crate::normalize::preview(title).into_owned();
+            }
             options.retain_mut(|opt| {
-                opt.id != "allow_session" || session_grant(&kind, input, opt).is_some()
+                opt.id != "allow_session" || !cut && session_grant(&kind, input, opt).is_some()
             });
         }
         if !codex_item.is_empty() {

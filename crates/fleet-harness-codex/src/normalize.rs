@@ -1235,6 +1235,7 @@ pub(crate) fn change_input(path: &str, kind: &Value, diff: &str) -> Value {
     let mut change = json!({"path":path, "kind":kind["type"], "diff":text});
     if !omitted.is_empty() {
         change["linesNotShown"] = json!(omitted.lines().count());
+        change["totalLines"] = json!(diff.lines().count());
     }
     if !kind["move_path"].is_null() {
         change["movePath"] = kind["move_path"].clone();
@@ -1247,7 +1248,72 @@ fn file_change_input(changes: &[FileUpdateChange]) -> Value {
         .iter()
         .map(|change| change_input(&change.path, &change.kind, &change.diff))
         .collect();
-    json!({ "changes": changes })
+    let mut input = json!({ "changes": changes });
+    fit(&mut input);
+    input
+}
+
+pub(crate) fn fit(input: &mut Value) -> bool {
+    let limit = MAX_TEXT_BYTES - 1024;
+    let mut files = input["! Not shown"]["filesNotShown"].as_u64().unwrap_or(0);
+    let (mut lines, mut bytes, mut size) = (0, 0, 1);
+    let command = input["command"].as_str().map(str::len);
+    let Value::Object(fields) = input else {
+        return false;
+    };
+    fields.remove("! Not shown");
+    let (mut parts, mut sizes) = (Vec::new(), Vec::new());
+    for (key, value) in fields.iter_mut() {
+        size += key.len() + 4;
+        if let Some(changes) = value.as_array().filter(|_| key == "changes") {
+            sizes.extend(changes.iter().map(|file| file.to_string().len()));
+            size += 2 + sizes.iter().sum::<usize>() + sizes.len().saturating_sub(1);
+        } else {
+            let text = value.to_string();
+            size += text.len();
+            let last = ["cwd", "messageFromAgent", "command"].contains(&key.as_str());
+            let order = (last, key == "command", usize::MAX - text.len());
+            parts.push((order, value, text));
+        }
+    }
+    parts.sort_by_key(|part| part.0);
+    for ((last, ..), value, encoded) in parts {
+        if size > limit {
+            let text = value.as_str().filter(|_| last).unwrap_or(&encoded);
+            let room = limit.saturating_sub(size - encoded.len() + 2);
+            let end = text.floor_char_boundary(room / if last { 6 } else { 2 });
+            bytes += text.len() - end;
+            *value = json!(&text[..end]);
+            size = size - encoded.len() + value.to_string().len();
+        }
+    }
+    if let Some(Value::Array(changes)) = fields.get_mut("changes") {
+        for (file, cost) in changes.iter_mut().zip(&mut sizes).rev() {
+            if size > limit
+                && let Value::Object(map) = file
+                && let Some(Value::String(text)) = map.remove("diff")
+            {
+                let total = file["totalLines"].as_u64();
+                file["linesNotShown"] = json!(total.unwrap_or_else(|| text.lines().count() as u64));
+                size -= std::mem::replace(cost, file.to_string().len());
+                size += *cost;
+            }
+            lines += file["linesNotShown"].as_u64().unwrap_or(0);
+        }
+        while size > limit && !changes.is_empty() {
+            files += 1;
+            changes.pop();
+            size -= sizes[changes.len()] + usize::from(!changes.is_empty());
+        }
+    }
+    let cut = files + lines > 0 || bytes > 0;
+    if cut {
+        let rest = std::mem::take(fields);
+        fields.insert("! Not shown".into(), json!({"filesNotShown":files, "linesNotShown":lines,
+            "bytesNotShown":bytes, "commandBytes":command, "see":"Check the agent's files or tool call."}));
+        fields.extend(rest);
+    }
+    cut
 }
 
 fn file_change_summary(changes: &[FileUpdateChange]) -> String {

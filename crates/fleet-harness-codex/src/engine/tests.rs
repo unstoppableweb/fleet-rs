@@ -1558,8 +1558,10 @@ fn card(method: &str, mut params: Value, item: &Value, label: Option<&str>) -> V
     params["threadId"] = json!("t");
     replay.feed(&json!({"id":1, "method":method, "params":params}));
     let input = requested_subject(&replay).3;
+    assert!(input.to_string().len() <= 256 * 1024);
     let options = replay.shared.take_all_pending().remove(0).1.options;
     assert_eq!(options[0].effect, DecisionEffect::AllowOnce);
+    assert_eq!(options.last().unwrap().effect, DecisionEffect::DenyOnce);
     let found = options.iter().find(|opt| opt.id == "allow_session");
     let want = label.map(|text| (text, DecisionEffect::AllowAlways));
     assert_eq!(found.map(|opt| (opt.label.as_str(), opt.effect)), want);
@@ -1577,14 +1579,15 @@ fn session_choices_name_the_command_network_or_permission_grant() {
     command["additionalPermissions"] = json!({"network":{"enabled":true}});
     let wider = "Allow this command in /work with network access for this session";
     check(command, Some(wider));
-    let mut network = json!({"command":"ls","cwd":"/w","networkApprovalContext":{}});
-    check(network.clone(), None);
-    network["networkApprovalContext"]["host"] = json!("demo.test");
-    let host = "Allow demo.test for any command in this session";
-    check(network, Some(host));
+    let mut net = json!({"command":"ls","cwd":"/w","networkApprovalContext":{}});
+    check(net.clone(), None);
+    net["networkApprovalContext"]["host"] = json!("a.test");
+    check(net, Some("Allow a.test for any command in this session"));
     check(json!({"command":"ls","cwd":"/w","kind":"writeStdin"}), None);
     check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
     check(json!({"command":"ls","cwd":"a\nb"}), None);
+    let cut = check(json!({"command":"\n".repeat(300_000),"cwd":"/work"}), None);
+    assert_eq!(cut["! Not shown"]["commandBytes"], 300_000);
     let params = json!({"cwd":"/work", "permissions":{"network":{"enabled":true}}});
     let label = Some("Allow these permissions for this session");
     let method = "item/permissions/requestApproval";
@@ -1597,18 +1600,23 @@ fn session_choices_name_the_command_network_or_permission_grant() {
 fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     let call = |item, mut meta: Value| {
         meta["codex_approval_kind"] = json!("mcp_tool_call");
-        let params = json!({"serverName":"demo", "_meta":meta});
-        card("mcpServer/elicitation/request", params, item, None)["arguments"].clone()
+        let params = json!({"serverName":"demo", "message":"Read?", "_meta":meta});
+        card("mcpServer/elicitation/request", params, item, None)
     };
     let item = json!({"type":"mcpToolCall", "id":"mc", "server":"demo", "tool":"read",
         "arguments":{"path":"file"}, "status":"inProgress"});
     let meta = json!({"codex_mcp_tool_call_id":"mc", "tool_params":{"path":"other"}});
-    assert_eq!(call(&item, meta.clone())["path"], "file");
-    assert_eq!(call(&Value::Null, meta)["path"], "other");
+    assert_eq!(call(&item, meta.clone())["arguments"]["path"], "file");
+    assert_eq!(call(&Value::Null, meta)["arguments"]["path"], "other");
     let display = json!({"tool_params":null, "tool_params_display":["arg"]});
-    assert_eq!(call(&Value::Null, display), json!(["arg"]));
+    assert_eq!(call(&Value::Null, display)["arguments"], json!(["arg"]));
     let missing = call(&Value::Null, json!({}));
-    assert_eq!(missing, "Codex did not send the arguments");
+    assert_eq!(missing["arguments"], "Codex did not send the arguments");
+    assert_eq!(missing["messageFromAgent"], "Read?");
+    let args = json!({"text":"🦀\"".repeat(50000)});
+    let input = call(&Value::Null, json!({"tool_params":args}));
+    let hidden = args.to_string().len() - input["arguments"].as_str().unwrap().len();
+    assert_eq!(input["! Not shown"]["bytesNotShown"], hidden);
 }
 
 #[test]
@@ -1623,15 +1631,25 @@ fn legacy_approvals_missing_changes_and_shortened_diffs() {
     let method = "item/fileChange/requestApproval";
     let unknown = card(method, json!({}), &Value::Null, None);
     assert_eq!(unknown["changes"], "Codex did not send the changes");
-    let item = json!({"type":"fileChange", "id":"f", "status":"inProgress", "changes":[{
-        "path":"a", "kind":{"type":"add"}, "diff":"X\n".repeat(10000)}]});
+    let mut item = json!({"type":"fileChange", "id":"f", "status":"inProgress", "changes":[{
+        "path":"a", "kind":{"type":"add"}, "diff":"new"}]});
     let label = Some("Allow any later edit of these files for this session");
-    let input = card(method, json!({"itemId":"f"}), &item, label);
-    let root = json!({"itemId":"f", "grantRoot":"/work"});
-    card(method, root, &item, None);
+    card(method, json!({"itemId":"f"}), &item, label);
+    card(method, json!({"itemId":"f","grantRoot":"/w"}), &item, None);
+    item["changes"][0]["diff"] = json!("X\n".repeat(10000));
+    let input = card(method, json!({"itemId":"f"}), &item, None);
     let change = &input["changes"][0];
     let shown = change["diff"].as_str().unwrap().matches('X').count();
     assert_eq!(change["linesNotShown"], 10000 - shown);
+    let file = |path| json!({"path":format!("{path:0128}"), "kind":{}, "diff":"X\n".repeat(1024)});
+    item["changes"] = json!((0..2000).map(file).collect::<Vec<_>>());
+    let input = card(method, json!({"itemId":"f"}), &item, None);
+    let files = input["changes"].as_array().unwrap();
+    assert!(!files.is_empty() && files.len() < 2000);
+    assert_eq!(input["! Not shown"]["filesNotShown"], 2000 - files.len());
+    for (index, file) in files.iter().enumerate() {
+        assert_eq!(file["path"], format!("{index:0128}"));
+    }
 }
 
 #[test]
