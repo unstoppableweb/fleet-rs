@@ -830,24 +830,23 @@ impl Credentials {
         })
     }
 
-    pub(crate) fn with_job_generation<T>(
+    pub(crate) fn with_job_authority<T>(
         &self,
         session: SessionId,
         generation: u64,
+        root: ProcessIdentity,
+        tree_only: bool,
+        epoch: u64,
         action: impl FnOnce() -> T,
     ) -> Option<T> {
-        let inner = self.inner.lock();
-        (inner.issued.get(&session)?.generation == generation).then(action)
-    }
-
-    pub(crate) fn job_credential(
-        &self,
-        session: SessionId,
-        generation: u64,
-    ) -> Option<SessionCredential> {
-        let inner = self.inner.lock();
-        let issued = inner.issued.get(&session)?;
-        (issued.generation == generation).then(|| SessionCredential::new(session, issued.secret))
+        let (inner, status) = self.probed_process(root);
+        let bound = inner.processes.get(&root)?;
+        (inner.issued.get(&session)?.generation == generation
+            && inner.checked_floor(root, status) == Some(PermissionMode::FullAccess)
+            && bound.iter().any(|(id, _)| *id == session)
+            && (!tree_only || bound.iter().all(|(id, _)| *id == session))
+            && self.authority_settled(epoch))
+        .then(action)
     }
 
     /// Sample the process without locks on each attempt. Busy is not a refusal.

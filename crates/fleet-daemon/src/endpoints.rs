@@ -2457,13 +2457,6 @@ impl EndpointService {
             .map_err(|error| ServiceError::invalid(format!("MCP gateway route refused: {error}")))
     }
 
-    pub(crate) fn job_route_token(&self, session: SessionId) -> Option<fleet_oauth::Secret> {
-        let routes = self.table.routes.lock();
-        routes
-            .get(&session)
-            .map(|entry| fleet_oauth::Secret::new(entry.handle.token()))
-    }
-
     /// Only account-proxy transcript reads need the actor's account barrier.
     #[must_use]
     pub(crate) fn has_account_route(&self, session: SessionId) -> bool {

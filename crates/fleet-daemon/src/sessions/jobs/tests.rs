@@ -1,5 +1,5 @@
-use super::agent::ExcludedCredentials;
 use super::*;
+use crate::DaemonConfig;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
@@ -146,27 +146,24 @@ async fn child_gets_only_the_fixed_path() {
 
 #[tokio::test]
 async fn agent_job_uses_caller_context_without_granting_fleet_access() {
-    use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SessionCredential};
-
     let rig = Rig::new();
     let mut jobs = rig.open();
     let cwd = rig.home.path().join("subdir");
     std::fs::create_dir(&cwd).unwrap();
     std::fs::write(cwd.join("input"), b"job-data").unwrap();
-    let credential = SessionCredential::generate(rig.owner.0);
-    let env = vec![
-        ("PATH".into(), "/bin:/usr/bin".into()),
-        ("PROBE".into(), "caller value".into()),
-        (
-            SESSION_CREDENTIAL_ENV.into(),
-            credential.to_env_value().into(),
-        ),
-        ("ALIAS".into(), credential.to_env_value().into()),
-    ];
-    let excluded = ExcludedCredentials::new(&credential, None, std::iter::empty());
-    let launch = Launch::agent(cwd, &env, Duration::from_hours(4), excluded).unwrap();
+    let config = DaemonConfig {
+        agent_env: vec![("PROBE".into(), Some("owner value".into()))],
+        ..DaemonConfig::default()
+    };
+    let launch = Launch::agent(
+        cwd,
+        &config,
+        Some(":rel:/bin::.:/usr/bin:"),
+        Duration::from_hours(4),
+    )
+    .unwrap();
     let script = r#"test "${FLEET_SESSION_CREDENTIAL+x}${ALIAS+x}" = '' &&
-        test "$FLEET_BACKGROUND_JOB" = 1 && test "$PROBE" = 'caller value' &&
+        test "$FLEET_BACKGROUND_JOB" = 1 && test "$PROBE" = 'owner value' &&
         test "$PATH" = '/bin:/usr/bin' && test "$1" = 'literal $PROBE' &&
         ! read -r line && cat input"#;
     let key = jobs
@@ -189,62 +186,72 @@ async fn agent_job_uses_caller_context_without_granting_fleet_access() {
 fn agent_job_rejects_invalid_context() {
     let rig = Rig::new();
     let cwd = rig.home.path().to_owned();
+    let config = DaemonConfig::default();
     for duration in [Duration::ZERO, Duration::from_secs(14_401)] {
-        assert!(Launch::agent(cwd.clone(), &[], duration, ExcludedCredentials::default()).is_err());
+        assert!(Launch::agent(cwd.clone(), &config, None, duration).is_err());
     }
-    for env in [
-        vec![("A=B".into(), "x".into())],
-        vec![("A".into(), "x\0".into())],
-        vec![("A".into(), "x".repeat(256 * 1024).into())],
-        vec![("A".into(), "x".into()), ("A".into(), "y".into())],
+    for path in [
+        "/bin\0",
+        "::.",
+        "relative",
+        "",
+        &format!("/{}", "x".repeat(16_384)),
     ] {
-        assert!(
-            Launch::agent(cwd.clone(), &env, LIFETIME, ExcludedCredentials::default()).is_err()
-        );
+        assert!(Launch::agent(cwd.clone(), &config, Some(path), LIFETIME).is_err());
     }
+    let mut jobs = rig.open();
+    assert!(rig.start(&mut jobs, &["FOO=1", "make", "test"]).is_err());
 }
 
 #[tokio::test]
 async fn agent_job_exports_only_the_permitted_environment() {
-    use fleet_core::session_credential::SessionCredential;
+    use fleet_core::endpoint::EndpointApi;
+    use fleet_gateway::{Gateway, NoCredential, RouteSpec};
+    use fleet_harness::{ToolCallCtx, ToolDef, ToolHost, ToolOutput};
 
+    struct Host;
+    #[async_trait::async_trait]
+    impl ToolHost for Host {
+        fn tools(&self) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        async fn call(&self, _: ToolCallCtx, _: &str, _: serde_json::Value) -> ToolOutput {
+            unreachable!()
+        }
+    }
     let rig = Rig::new();
     let mut jobs = rig.open();
-    let credential = SessionCredential::generate(rig.owner.0);
-    let gateway = crate::server::new_token();
-    let tokens = std::array::from_fn::<_, 3, _>(|_| crate::server::new_token());
-    let excluded = ExcludedCredentials::new(
-        &credential,
-        Some(&gateway),
-        tokens.iter().map(|token| agent::digest(token)),
-    );
-    let mut env = vec![
-        ("PROBE".into(), "kept".into()),
-        ("ALIAS".into(), credential.to_env_value().into()),
-        (
-            "SESSION_PART".into(),
-            data_encoding::HEXLOWER.encode(credential.secret()).into(),
-        ),
-        ("ROUTE".into(), gateway.clone().into()),
-        (
-            "URL".into(),
-            format!("https://example.invalid/{gateway}").into(),
-        ),
-        ("FLEET_SESSION_CREDENTIAL".into(), "unused".into()),
-        ("FLEET_ENDPOINT_API_KEY".into(), "unused".into()),
-        ("FLEET_MCP_0_H0".into(), "unused".into()),
-        ("ANTHROPIC_AUTH_TOKEN".into(), "unused".into()),
-        ("GEMINI_API_KEY".into(), "unused".into()),
-    ];
-    for (index, token) in tokens.iter().enumerate() {
-        env.push((
-            format!("OTHER_{index}").into(),
-            format!("Bearer {token}").into(),
-        ));
-    }
-    let launch = Launch::agent(rig.home.path().to_owned(), &env, LIFETIME, excluded).unwrap();
+    let session = rig.owner.0;
+    let credentials = crate::credentials::Credentials::new();
+    let (credential, _guard) = credentials.issue(session);
+    let routes = crate::broker::ToolRoutes::default();
+    routes.set_endpoint("http://127.0.0.1:1/mcp");
+    let tools = routes.grant(session, Arc::new(Host)).unwrap();
+    let gateway = Gateway::bind_loopback(fleet_gateway::GatewayConfig::default())
+        .await
+        .unwrap();
+    let spec = || {
+        RouteSpec::new(
+            session,
+            EndpointApi::OpenAiResponses,
+            "https://example.invalid",
+            Arc::new(NoCredential),
+        )
+    };
+    let model = gateway.register(spec()).unwrap();
+    let mcp = gateway.register(spec().mcp_profile()).unwrap();
+    let path = "/open/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
+    let config = DaemonConfig {
+        agent_env: vec![
+            ("PATH".into(), Some(path.into())),
+            ("HOME".into(), Some("/owner".into())),
+            ("PROBE".into(), Some("kept".into())),
+        ],
+        ..DaemonConfig::default()
+    };
+    let launch = Launch::agent(rig.home.path().to_owned(), &config, None, LIFETIME).unwrap();
     let key = jobs
-        .start(args(&["/usr/bin/env"]), move |_| Ok(launch))
+        .start(args(&["env", "FOO=1", "/usr/bin/env"]), move |_| Ok(launch))
         .unwrap();
     assert!(matches!(event(&mut jobs).await, Event::Started(_)));
     assert!(matches!(
@@ -253,45 +260,31 @@ async fn agent_job_exports_only_the_permitted_environment() {
     ));
     let result = jobs.agent_snapshot(&key, false).unwrap();
     assert!(!result.stdout_cut && result.stderr.is_empty());
-    let mut lines: Vec<_> = result.stdout.lines().collect();
-    lines.sort_unstable();
-    assert!(matches!(
-        lines.as_slice(),
-        ["FLEET_BACKGROUND_JOB=1", "PROBE=kept"]
-    ));
-    rig.drained();
-}
-
-#[tokio::test]
-async fn replaced_open_refuses_queued_job_actions() {
-    let rig = Rig::new();
-    let mut jobs = rig.open();
-    let credentials = crate::credentials::Credentials::new();
-    let session = rig.owner.0;
-    let (_, original) = credentials.issue(session);
-    let access = JobAccess::Session {
-        credentials: Arc::clone(&credentials),
-        session,
-        generation: original.generation,
-    };
-    let (entered, ready) = oneshot::channel();
-    let (release, gate) = oneshot::channel();
-    let mut launch = Launch::legacy(rig.home.path().to_owned());
-    launch.access = access;
-    jobs.start(args(&["true"]), move |_| {
-        entered.send(()).unwrap();
-        gate.blocking_recv().map_err(|_| stopped())?;
-        Ok(launch)
-    })
-    .unwrap();
-    timeout(Duration::from_secs(5), ready)
-        .await
-        .unwrap()
-        .unwrap();
-    let (_, _next) = credentials.issue(session);
-    release.send(()).unwrap();
-    assert!(matches!(event(&mut jobs).await, Event::Failed(_, error) if error == stopped()));
-    assert_eq!(rig.pool.supervisor.spawned_total(), 0);
+    for value in [
+        credential.to_env_value(),
+        tools.bearer,
+        model.token().to_owned(),
+        mcp.token().to_owned(),
+        crate::server::new_token(),
+        crate::server::new_token(),
+    ] {
+        assert!(!result.stdout.contains(&value));
+    }
+    for expected in [
+        "FOO=1",
+        "FLEET_BACKGROUND_JOB=1",
+        "HOME=/owner",
+        "PROBE=kept",
+        &format!("PATH={path}"),
+    ] {
+        assert!(result.stdout.lines().any(|line| line == expected));
+    }
+    assert!(result.stdout.lines().all(|line| {
+        let name = line.split_once('=').unwrap().0;
+        fleet_proc::SAFE_ENV_ALLOWLIST.contains(&name)
+            || matches!(name, "PROBE" | "FOO" | "FLEET_BACKGROUND_JOB")
+    }));
+    gateway.shutdown().await;
     rig.drained();
 }
 
@@ -302,9 +295,9 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     let other = rig.blocked(&mut jobs).await;
     let launch = Launch::agent(
         rig.home.path().to_owned(),
-        &[],
+        &DaemonConfig::default(),
+        None,
         LIFETIME,
-        ExcludedCredentials::default(),
     )
     .unwrap();
     let script = "printf 'out'; printf 'err' >&2; : > ready; exec /bin/cat gate";
@@ -345,9 +338,9 @@ async fn completed_worker_still_reports_spawn_before_exit() {
     let mut jobs = rig.open();
     let launch = Launch::agent(
         rig.home.path().to_owned(),
-        &[],
+        &DaemonConfig::default(),
+        None,
         LIFETIME,
-        ExcludedCredentials::default(),
     )
     .unwrap();
     let key = jobs
@@ -378,9 +371,9 @@ async fn timeout_reaps_before_releasing_capacity() {
     let key = rig.blocked(&mut jobs).await;
     let launch = Launch::agent(
         rig.home.path().to_owned(),
-        &[],
+        &DaemonConfig::default(),
+        None,
         Duration::from_hours(4),
-        ExcludedCredentials::default(),
     )
     .unwrap();
     let long = jobs

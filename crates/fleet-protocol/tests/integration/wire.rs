@@ -44,6 +44,19 @@ fn json<T: Serialize>(value: &T) -> String {
 
 #[test]
 fn background_job_result_round_trips_privately() {
+    let command = request::BackgroundCommand::Start {
+        argv: vec!["make".into()],
+        cwd: "/work".into(),
+        path: Some("/custom/bin".into()),
+        timeout: None,
+    };
+    round_trip(&command);
+    let mut wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["start"]["path"], "/custom/bin");
+    assert!(wire["start"].get("env").is_none());
+    wire["start"]["env"] = serde_json::json!([["EXTRA", "unexpected"]]);
+    assert!(serde_json::from_value::<request::BackgroundCommand>(wire).is_err());
+    assert!(!format!("{command:?}").contains("custom"));
     assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),

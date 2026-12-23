@@ -377,6 +377,25 @@ pub enum BackgroundAction {
     Get { id: String },
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackgroundCommand {
+    Start {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        path: Option<String>,
+        timeout: Option<std::time::Duration>,
+    },
+    Get(String),
+    Stop(String),
+}
+
+impl std::fmt::Debug for BackgroundCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BackgroundCommand(<redacted>)")
+    }
+}
+
 /// Every method a client can call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]

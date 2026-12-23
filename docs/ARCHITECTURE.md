@@ -6335,11 +6335,19 @@ group cleanup.
 the daemon job pool, checkout hold, supervisor and owner limits. The caller
 cannot select a session. A live full-access tree must identify one session
 or agree with a credential for the current open. A credential alone does not
-authorize a job. The launch uses the caller's absolute working directory and
-exported environment (256 KiB combined) instead of fleetd's environment.
-Fleet excludes its session and gateway credentials, known credential names
-and variables that contain those credentials. It gives the child no Fleet
-process binding. Model calls that need Fleet credentials are unavailable.
+authorize a job. Fleet resolves the working directory once and leases the
+session's own checkout. The child uses that resolved directory. Fleet refuses
+an absent checkout or a directory outside it.
+
+Fleet uses the base environment for session open, before harness settings,
+identity and routes. It keeps HOME, permitted owner variables and build edits.
+The only caller environment field is `path` (PATH, at most 16 KiB). Fleet
+drops empty and relative entries and refuses a supplied list with no absolute
+entry. An absent field keeps the session open PATH. No other values from a
+shell profile, hook or earlier export reach the job, even in the same shell
+call. The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
+`-- FOO=1 make test`. The child has no Fleet process binding or credential.
+Model calls that need Fleet credentials are unavailable.
 Fleet sets
 `FLEET_BACKGROUND_JOB=1` so a nested CLI explains the refusal before connecting.
 The marker is a diagnostic, not an authorization check.
@@ -6347,8 +6355,10 @@ The marker is a diagnostic, not an authorization check.
 Each agent command has a separate stop token and a time limit (default
 30 minutes, maximum four hours). Stop, timeout and owner close use the
 existing supervised shutdown ladder. Only the supervisor checks and signals
-its own unreaped child's group. Both APIs check the calling session's open
-generation again before spawn, read or stop. A local person can still read
+its own unreaped child's group. A session request carries evidence, not a
+permission grant. Both APIs guard the open generation, process ownership
+and full-access floor through the read, stop or each OS start attempt.
+The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
 and system turn. Running jobs return status only. After the job ends, the
 owner can read up to 4 KiB per stream. Treat output as untrusted data.

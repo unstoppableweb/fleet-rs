@@ -75,7 +75,6 @@ async fn start_external(
     let addr = server.local_addr().context("HTTP MCP address")?;
     lock.write_mcp_token(&paths.mcp_token, token.as_bytes())
         .context("write the HTTP MCP token")?;
-    kernel.sessions.exclude_mcp_token(&token);
     Ok((server, format!("http://{addr}/mcp")))
 }
 
