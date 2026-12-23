@@ -1815,9 +1815,10 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     let before = log.entries().len();
     svc.remove(fresh.id, false).await?;
     let calls = log.entries().split_off(before);
-    // One status and one index listing, whatever the number of worktrees.
+    // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
-    assert_eq!(local.count(), 2);
+    let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
+    assert_eq!(commands, ["status", "ls-files", "status"]);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;
