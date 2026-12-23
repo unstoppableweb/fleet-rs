@@ -4189,6 +4189,7 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         serde_json::to_value(&selection).unwrap()["extensions"][0],
         row
     );
+    round_trip(&ResponseBody::ProjectPlugins(selection));
     row["mode"] = json!("declared");
     let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
