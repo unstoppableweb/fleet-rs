@@ -83,7 +83,7 @@ impl StopGate {
     }
 
     async fn wait_started(&self, count: u32) {
-        tokio::time::timeout(Duration::from_secs(10), self.entered.acquire_many(count))
+        tokio::time::timeout(CODEX_EXIT_GRACE, self.entered.acquire_many(count))
             .await
             .expect("process stop did not start")
             .unwrap()
@@ -529,7 +529,7 @@ fn drivers_with(
 
 /// The daemon's exit grace for a closing Codex session
 /// (`sessions/actor.rs`, `CODEX_EXIT_GRACE`).
-const CODEX_EXIT_GRACE: Duration = Duration::from_secs(16);
+const CODEX_EXIT_GRACE: Duration = Duration::from_secs(40);
 
 async fn create(rig: &Rig) -> Session {
     create_in(rig, None).await

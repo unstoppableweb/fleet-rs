@@ -21,7 +21,7 @@
 //! to a caller that has long returned. Session RPCs time out after at most
 //! `SESSION_RPC_CAP`, below the daemon's 30 s call timeout, and each step
 //! of a teardown after `TEARDOWN_STEP`, so a closing session reports
-//! `Exited` only within the shared 16 s Codex grace, including the process stop
+//! `Exited` only within the shared 40 s Codex grace, including the process stop
 //! ladder if the connection closed and delivery of earlier events. An archive
 //! that does not answer in time stops nothing: the thread is quarantined and
 //! the archive finishes in the background (see `teardown`).
@@ -100,9 +100,9 @@ pub(crate) const SESSION_RPC_CAP: Duration = Duration::from_secs(25);
 
 /// Longest each step of a teardown waits for the server (learn the turn id,
 /// interrupt, archive): at most 6 s, plus the process stop ladder's 9 s,
-/// below the daemon's 16 s Codex grace to report `Exited`.
+/// with extra time for shared sessions within the 40 s Codex grace.
 pub(crate) const TEARDOWN_STEP: Duration = Duration::from_secs(2);
-const EXIT_GRACE: Duration = Duration::from_secs(16);
+const EXIT_GRACE: Duration = Duration::from_secs(40);
 const TEARDOWN_PROOFS: usize = PROMPT_OWNER_LIMIT + 1;
 const COMPACTION_TAIL_BYTES: usize = 1024 * 1024;
 
@@ -1013,6 +1013,10 @@ impl HarnessSession for CodexSession {
             None => {}
         }
         Ok(())
+    }
+
+    fn begin_tree_stop(&self, started: Instant) {
+        self.shared.lock().tree_stop = Some(started);
     }
 
     async fn close(&self, _mode: CloseMode) -> Result<NativeRef, HarnessError> {
@@ -2214,7 +2218,7 @@ impl Actor {
                     Some(frame) => self.teardown_frame(frame),
                     None => inbox_open = false,
                 },
-                delivered = deliver_next(&self.sink, &self.shared, &mut self.delivery), if events_open && !self.delivery.is_empty() => {
+                delivered = deliver_next(&self.sink, &self.shared, &mut self.delivery), if events_open && !matches!(self.delivery.front(), None | Some(HarnessEvent::LocalTurnEnd { .. })) => {
                     events_open = delivered.is_ok();
                 }
             }
@@ -2310,10 +2314,13 @@ impl Actor {
     async fn finish(mut self, exit: Exit) {
         let mut exited_error: Option<String> = None;
         let mut lost = None;
-        let deadline = match exit {
+        let mut deadline = match exit {
             Exit::Closed { deadline } => deadline,
             _ => Instant::now() + EXIT_GRACE,
         };
+        if matches!(&self.lease, Some(lease) if lease.siblings() == 0) {
+            deadline -= EXIT_GRACE - Duration::from_secs(16);
+        }
         match exit {
             Exit::Closed { .. } => {
                 self.teardown(deadline).await;
@@ -2636,13 +2643,14 @@ impl Actor {
         }
         // The request runs with the full timeout in its own task, so a reply
         // that comes after `TEARDOWN_STEP` still confirms the unload.
+        let started = Instant::now();
         let mut archive = tokio::spawn(archive_thread(
             self.conn.clone(),
             self.thread_id.clone(),
             self.cfg.request_timeout,
         ));
         let archive_deadline = self.teardown_step(deadline);
-        let first = self
+        let mut first = self
             .rpc_draining(
                 tokio::time::timeout_at(archive_deadline, &mut archive),
                 |_| None,
@@ -2666,6 +2674,35 @@ impl Actor {
         // stop, and count it as unconfirmed (the end it would need has not
         // come).
         self.end_adopted_turn();
+        let siblings = self.lease.as_ref().map_or(0, |lease| lease.siblings());
+        if !archive_accepted
+            && siblings > 0
+            && self.core.turn_end_unconfirmed()
+            && !self.close_replies.unconfirmed()
+            && let Some(lease) = self.lease.clone()
+        {
+            let tree = self.shared.lock().tree_stop;
+            let cutoff = tree.map_or(deadline, |start| deadline.min(start + EXIT_GRACE));
+            let wait = async {
+                tokio::select! { biased;
+                    () = async {
+                        if first.is_err() { first = Ok((&mut archive).await); }
+                        if !matches!(first, Ok(Ok(Ok(())))) { std::future::pending::<()>().await; }
+                    } => {},
+                    () = lease.shutdown.cancelled() => {},
+                    () = lease.connection().closed() => {},
+                    () = tokio::time::sleep_until(cutoff - Duration::from_secs(10)) => {},
+                }
+            };
+            let ended = |actor: &Self| (!actor.core.turn_end_unconfirmed()).then_some(());
+            self.rpc_draining(wait, ended).await;
+            self.end_adopted_turn();
+        }
+        let unloaded = matches!(first, Ok(Ok(Ok(()))));
+        let elapsed_ms = started.elapsed().as_millis();
+        let ok = unloaded || !self.core.turn_end_unconfirmed();
+        let proof = if ok { "confirmed" } else { "not confirmed" };
+        tracing::info!(siblings, unloaded, elapsed_ms, "codex unload: {proof}");
         let (err, pending) = match first {
             Ok(Ok(Ok(()))) => return,
             Ok(Ok(Err(err))) => (err, None),
