@@ -287,13 +287,24 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
     let mut gate = options.read(true).write(true).open(path).unwrap();
     let ctx = RequestCtx::internal();
     let sessions = &kernel.sessions;
-    for end in ["sandbox", "stop", "revoke", "finish"] {
-        let mut req = create_req(cwd.path(), None, None);
+    for end in ["sandbox", "missing", "stop", "revoke", "finish"] {
+        let missing = (end == "missing").then(|| TempDir::new().unwrap());
+        let mut req = create_req(missing.as_ref().unwrap_or(&cwd).path(), None, None);
         req.permission_mode = Some(if end == "sandbox" { Ask } else { FullAccess });
         let session = sessions.create(&ctx, req).await.unwrap().id;
         let call = |action| kernel.handle(&ctx, RequestBody::BackgroundJob { session, action });
         let argv = ["head", "-n", "1", "gate"].map(String::from).into();
         let start = BackgroundAction::Start { argv };
+        if let Some(dir) = missing {
+            drop(dir);
+            let (reached, _release) = sessions.close_pauses().job_start.arm(session);
+            tokio::select! {
+                result = call(start) => assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable),
+                _ = reached => panic!("missing directory reached the start guard"),
+            }
+            sessions.stop(session).await.unwrap();
+            continue;
+        }
         if end == "sandbox" {
             assert_eq!(call(start).await.unwrap_err().code, ErrorCode::Unauthorized);
             sessions.stop(session).await.unwrap();

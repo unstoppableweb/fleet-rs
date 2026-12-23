@@ -421,6 +421,10 @@ impl SessionManager {
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
                     *launch
                 } else {
+                    let dir = tokio::fs::metadata(&cwd).await.map_err(|_| failed())?;
+                    if !dir.is_dir() {
+                        return Err(failed());
+                    }
                     Launch::legacy(cwd)
                 };
                 prepared.checkout = agent.then(|| Arc::clone(&hold));

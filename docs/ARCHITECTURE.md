@@ -6351,7 +6351,7 @@ does not prevent this. Lowering a session's permission mode cancels that
 session's jobs and starts supervised shutdown. It does not change the
 rights of a running process in place or cancel another session's jobs.
 
-When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. A start, read or stop that is already in progress can still finish.
+When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. An action that is in progress before the change is confirmed can still finish; after the confirmation nothing runs.
 
 | Event | Running job | Start still waiting for authority |
 | --- | --- | --- |
