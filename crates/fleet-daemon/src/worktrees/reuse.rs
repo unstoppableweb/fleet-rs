@@ -149,7 +149,7 @@ impl Inner {
                 .ok_or_else(|| ServiceError::not_found(id));
         }
         if recyclable && !force {
-            self.refuse_if_dirty(&row, None).await?;
+            self.refuse_if_dirty(&row).await?;
         }
         let _order = self.order_lock(row.project_id).await;
         let mut row = self
@@ -604,6 +604,23 @@ impl Inner {
         }
         drop(order);
         self.reset_reuse(&project, row, &intent, &mut op).await
+    }
+
+    /// Whether the checkout at `row.path` is the one registered for it in the
+    /// project's mirror, and not another repository in its place.
+    pub(super) async fn is_own_checkout(&self, project: &Project, row: &Worktree) -> bool {
+        let path = row.path.clone();
+        let link =
+            tokio::task::spawn_blocking(move || fleet_git::attach::resolve_link(&path)).await;
+        let Ok(fleet_git::attach::CheckoutLink::GitDir(dir)) = link else {
+            return false;
+        };
+        let Some(admin) = dir.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        self.prove_reuse_ownership(project, row, admin)
+            .await
+            .is_ok()
     }
 
     async fn prove_reuse_ownership(

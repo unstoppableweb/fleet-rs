@@ -5202,10 +5202,12 @@ updates instead:
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. Without force it checks fresh
-  Git status regardless of the row's state. If status is unreadable, only
-  a missing checkout or an empty directory can be removed without force,
-  and teardown then leaves alone whatever appears at that path later.
-  Recovery checks again before finishing a removal. A
+  Git status regardless of the row's state, and that the checkout is the one
+  registered in the mirror. If either cannot be checked, only the row of a
+  missing checkout can be removed without force. This decision is made once,
+  before `Removing` is recorded, and only reads; teardown does what was
+  decided and leaves alone whatever appears at the path later. Recovery
+  decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails

@@ -1752,11 +1752,12 @@ impl Inner {
             cmds.push(WriteCmd::RequireNoProjectApprovals(id));
         }
         for (worktree, slug, path) in archived {
-            let blocks = match tokio::fs::metadata(path).await {
-                Ok(meta) => meta.is_dir(),
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            };
-            if blocks {
+            // A link that leads nowhere is something at the path, too.
+            let gone = matches!(
+                tokio::fs::symlink_metadata(path).await,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+            if !gone {
                 return Err(ServiceError::conflict(format!(
                     "archived worktree {slug} exists or cannot be checked; remove it first with fleet wt rm {worktree}"
                 )));
