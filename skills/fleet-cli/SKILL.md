@@ -1175,8 +1175,8 @@ Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
-If Fleet refuses the oldest held message, it refuses all messages held behind it
-and posts one notice for each message. To send a refused message, send it again.
+Empty text cannot be held. If a sender loses permission, Fleet skips only
+that message. A refused start cancels later holds with a notice for each.
 
 The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
 If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.

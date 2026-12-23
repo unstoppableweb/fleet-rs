@@ -5954,7 +5954,16 @@ async fn next_turn_shares_capacity_and_cancels_on_interrupt() {
     }
     let error = rig.kernel.handle(&sender, steer).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
-    let first = hold_turn(&rig, session, TurnInput::text("legacy")).await;
+    let plain = |last: &str| {
+        let blocks = ["", last].map(|text| ContentBlock::Text { text: text.into() });
+        TurnInput::blocks(blocks.into())
+    };
+    let empty = hold_request(session, plain(""));
+    let error = rig.kernel.handle(&sender, empty.clone()).await.unwrap_err();
+    assert!(error.not_sent && error.code == ErrorCode::InvalidRequest);
+    assert!(error.message.contains("nonempty"));
+    assert_hold_preserves_send(&rig, &hold_person(), empty).await;
+    let first = hold_turn(&rig, session, plain(" ")).await;
     for _ in 1..64 {
         assert!(matches!(
             rig.kernel.handle(&sender, send()).await.unwrap(),

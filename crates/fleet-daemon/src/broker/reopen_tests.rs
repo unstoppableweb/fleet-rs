@@ -2261,6 +2261,20 @@ async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
         .await
         .unwrap();
     assert!(held);
+    let mut person = RequestCtx::internal();
+    person.caller = Caller::Person;
+    let (later, held) = sessions
+        .submit_send(
+            &person,
+            root,
+            TurnInput::text("continue"),
+            fleet_protocol::request::SendOptions::default(),
+            None,
+            HoldPolicy::NextTurn,
+        )
+        .await
+        .unwrap();
+    assert!(held);
     allowed.store(false, Ordering::Release);
     sessions
         .steer(root, TurnInput::text("finish"))
@@ -2270,6 +2284,16 @@ async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
         matches!(body, EventBody::Session { event, .. }
             if matches!(&event.kind, EventKind::ItemUpserted { item }
                 if item.turn == Some(turn) && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent")))
+    }).await;
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. } if match &event.kind {
+            EventKind::TurnStarted { turn, .. } => *turn == later,
+            EventKind::ItemUpserted { item } if item.turn == Some(later) => {
+                assert!(!matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent"));
+                false
+            }
+            _ => false,
+        })
     }).await;
     assert!(!rig.user_texts(root).await.concat().contains("must not run"));
     rig.kernel.shutdown().await;
