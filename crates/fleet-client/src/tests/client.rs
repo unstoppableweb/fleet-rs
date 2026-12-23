@@ -1793,6 +1793,51 @@ async fn consent_feature() {
 }
 
 #[tokio::test]
+async fn project_replacements_send_only_ordinary_choices() {
+    use fleet_core::plugins::PluginSelection;
+
+    let (client, mut fake) = pair().await;
+    let project = fleet_core::ProjectId::new();
+    let original: PluginSelection = serde_json::from_value(serde_json::json!({
+        "enabled": ["notes"], "mcp_servers": ["docs"],
+        "extensions": [{"id":"notes", "digest":"1".repeat(64), "grants":[], "mode":"future"}]
+    }))
+    .unwrap();
+    for explicit in [false, true] {
+        let replace = async {
+            if explicit {
+                client
+                    .set_project_plugins_with_mcp(project, original.clone(), None)
+                    .await
+            } else {
+                client.set_project_plugins(project, original.clone()).await
+            }
+        };
+        let respond = async {
+            let request = fake.request().await;
+            let RequestBody::SetProjectPlugins {
+                selection,
+                mcp_servers,
+                ..
+            } = request.body
+            else {
+                panic!("expected a replacement");
+            };
+            assert_eq!(selection.extensions.len(), 0);
+            assert_eq!(selection.enabled, original.enabled);
+            assert_eq!(
+                mcp_servers,
+                (!explicit).then(|| original.mcp_servers.clone())
+            );
+            fake.respond(request.id, ResponseBody::ProjectPlugins(original.clone()))
+                .await;
+        };
+        let (result, ()) = tokio::join!(replace, respond);
+        assert_eq!(result.unwrap(), original);
+    }
+}
+
+#[tokio::test]
 async fn managed_mcp_values_require_selection_feature_before_sending() {
     use fleet_core::plugins::{PluginPatch, PluginSelection};
     let mut script = Script::default();

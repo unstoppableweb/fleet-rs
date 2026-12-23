@@ -933,6 +933,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        extra: serde_json::Map::new(),
     })
 }
 
