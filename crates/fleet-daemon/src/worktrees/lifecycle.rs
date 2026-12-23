@@ -213,23 +213,10 @@ impl Inner {
         {
             op.id = prior.id;
             op.created_at = prior.created_at;
-            if let Some(id) = ledger::recorded_id::<WorktreeId>(&prior, "worktree") {
-                // A crash can leave the recorded row `Creating`; boot
-                // recovery may not have reached it yet. Settle it here so
-                // the retry sees its true outcome instead of creating a
-                // second worktree under the same operation.
-                self.settle_interrupted(id).await;
-                if self.ready_entry(id).is_some() {
-                    if prior.state != OperationState::Succeeded
-                        && let Some(cmd) = op.cmd(OperationState::Succeeded, id)
-                        && let Err(e) = self.deps.store.write(cmd).await
-                    {
-                        tracing::warn!(error = %e, "could not mark recovered create as succeeded");
-                    }
-                    return self
-                        .ready_entry(id)
-                        .ok_or_else(|| ServiceError::not_found(id));
-                }
+            if let Some(id) = ledger::recorded_id::<WorktreeId>(&prior, "worktree")
+                && let Some(entry) = self.replay_create(id, prior.state, &op).await?
+            {
+                return Ok(entry);
             }
         }
 
@@ -291,6 +278,48 @@ impl Inner {
         match added {
             Ok(()) => self.finish_create(&project, &op, row).await,
             Err(e) => Err(self.fail_create(&project, &op, row, e).await),
+        }
+    }
+
+    async fn replay_create(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        state: OperationState,
+        op: &CreateOp<'_>,
+    ) -> ServiceResult<Option<WorktreeEntry>> {
+        self.settle_interrupted(id).await;
+        let Some(row) = self.worktree_row(id).await? else {
+            return Ok(None);
+        };
+        match row.state {
+            WorktreeState::Ready => {
+                if state != OperationState::Succeeded
+                    && let Some(cmd) = op.cmd(OperationState::Succeeded, id)
+                    && let Err(e) = self.deps.store.write(cmd).await
+                {
+                    tracing::warn!(error = %e, "could not mark recovered create as succeeded");
+                }
+                self.ready_entry(id)
+                    .map(Some)
+                    .ok_or_else(|| ServiceError::not_found(id))
+            }
+            WorktreeState::Failed { reason } => {
+                if matches!(state, OperationState::Running | OperationState::Failed)
+                    && tokio::fs::symlink_metadata(&row.path)
+                        .await
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(None);
+                }
+                Err(ServiceError::conflict(reason))
+            }
+            WorktreeState::Archived => Err(ServiceError::conflict("recorded worktree is archived")),
+            WorktreeState::Creating { .. } => {
+                Err(ServiceError::conflict("worktree is still being created"))
+            }
+            WorktreeState::Removing { .. } => Err(ServiceError::conflict(
+                "worktree removal already in progress",
+            )),
         }
     }
 

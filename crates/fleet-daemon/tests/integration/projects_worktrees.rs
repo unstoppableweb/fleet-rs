@@ -2561,16 +2561,20 @@ async fn leases_racing_removals_never_survive_a_successful_removal() -> TestResu
 
 // #4: retried idempotent create after a crash ------------------------------------
 
-/// Rewinds a finished keyed create to its mid-flight state, as a crash
-/// between the two phases would leave it: ledger `Running`, row `Creating`.
-async fn rewind_create(kernel: &Kernel, key: &str, wt: &fleet_core::model::Worktree) -> TestResult {
+async fn create_operation(kernel: &Kernel, key: &str) -> TestResult<fleet_store::Operation> {
     let ledger_key = format!("worktree.create:{key}");
-    let op = kernel
+    kernel
         .deps
         .store
         .read(move |conn| fleet_store::operations::by_idempotency_key(conn, &ledger_key))
         .await?
-        .ok_or("no ledger row")?;
+        .ok_or_else(|| "no ledger row".into())
+}
+
+/// Rewinds a finished keyed create to its mid-flight state, as a crash
+/// between the two phases would leave it: ledger `Running`, row `Creating`.
+async fn rewind_create(kernel: &Kernel, key: &str, wt: &fleet_core::model::Worktree) -> TestResult {
+    let op = create_operation(kernel, key).await?;
     let running = fleet_store::Operation {
         state: fleet_store::OperationState::Running,
         ..op.clone()
@@ -2587,6 +2591,99 @@ async fn rewind_create(kernel: &Kernel, key: &str, wt: &fleet_core::model::Workt
             fleet_store::WriteCmd::UpsertWorktree(creating),
         ]))
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retried_create_after_refused_removal_keeps_the_recorded_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let key = "keep-checkout";
+    let ctx = Env::ctx(Some(key));
+    let svc = &env.kernel.worktrees;
+    let mut wt = svc
+        .create(&ctx, project.id, None, None, None)
+        .await?
+        .worktree;
+    let original = create_operation(&env.kernel, key).await?;
+    let marker = wt.path.join("keep.txt");
+    std::fs::write(&marker, "unfinished")?;
+    assert_eq!(code(svc.remove(wt.id, false).await), ErrorCode::Conflict);
+    let ready = svc.create(&ctx, project.id, None, None, None).await?;
+    assert_eq!(ready.worktree.id, wt.id);
+
+    wt.state = WorktreeState::Removing {
+        op: fleet_core::OperationId::new(),
+    };
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(wt.clone()))
+        .await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let svc = &kernel.worktrees;
+    let replay = svc.create(&ctx, project.id, None, None, None).await;
+    let WorktreeState::Failed { reason } = svc.get(wt.id).await?.state else {
+        panic!("recovery must refuse the dirty checkout");
+    };
+    assert!(reason.contains("has uncommitted changes"), "{reason}");
+    let error = replay.expect_err("the same key must not create a second checkout");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.message, reason);
+    let recorded = create_operation(&kernel, key).await?;
+    assert_eq!(recorded.data, original.data);
+    assert_eq!(svc.count(), 1);
+    let dirs = std::fs::read_dir(wt.path.parent().expect("parent"))?.count();
+    assert_eq!(dirs, 1, "one checkout on disk");
+    assert_eq!(std::fs::read_to_string(marker)?, "unfinished");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retried_create_after_git_failure_keeps_the_failed_row() -> TestResult {
+    let shim = tempfile::tempdir_in("/tmp")?;
+    let git_bin = super::worktree_groups::install_failing_git(&shim.path().canonicalize()?)?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(git_bin),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let key = "retry-failed-add";
+    let ctx = Env::ctx(Some(key));
+    let error = env
+        .kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await
+        .expect_err("git worktree add must fail");
+    assert!(error.message.contains("intentional worktree add failure"));
+    let op = create_operation(&env.kernel, key).await?;
+    assert_eq!(op.state, fleet_store::OperationState::Failed);
+    let id: WorktreeId = serde_json::from_value(op.data["worktree"].clone())?;
+    let failed = env.kernel.worktrees.get(id).await?;
+    assert!(matches!(failed.state, WorktreeState::Failed { .. }));
+    assert!(
+        failed
+            .path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    );
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let svc = &kernel.worktrees;
+    let retry = svc.create(&ctx, project.id, None, None, None).await?;
+    assert_ne!(retry.worktree.id, id);
+    assert_eq!(retry.worktree.state, WorktreeState::Ready);
+    assert!(retry.worktree.path.join("README").is_file());
+    assert_eq!(svc.get(id).await?.state, failed.state);
+    assert_eq!(svc.count(), 2);
+    assert_eq!(
+        create_operation(&kernel, key).await?.data["worktree"],
+        serde_json::json!(retry.worktree.id)
+    );
+    let dirs = std::fs::read_dir(failed.path.parent().expect("parent"))?.count();
+    assert_eq!(dirs, 1, "one checkout on disk");
     Ok(())
 }
 

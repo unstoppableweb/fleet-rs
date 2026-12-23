@@ -5142,6 +5142,11 @@ updates instead:
   provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment. If rollback cannot verify or clear the
   registration, it logs a warning and preserves the original add error.
+  A keyed create retry first settles the recorded worktree. It returns the
+  ready worktree or reports a conflict with the recorded failure or pending
+  operation. It can reserve again after deletion. For a `Failed` row, a new
+  reservation requires both a `Running` or `Failed` create operation and a
+  confirmed missing checkout path.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
   Interrupted create cleanup and missing checkout recovery clear only a
