@@ -5237,6 +5237,11 @@ updates instead:
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
+  Before and after the move, clean status alone cannot protect ignored files.
+  Compare the top-level regular files with the Git index. Skip the `.git`
+  control file and `.DS_Store`. Refuse on an incomplete check or any remaining
+  file, naming up to five. Do not follow links or descend into ignored folders.
+  Reuse the submodule index listing before the move; repeat it once after.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the

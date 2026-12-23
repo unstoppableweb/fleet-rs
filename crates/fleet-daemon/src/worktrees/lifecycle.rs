@@ -904,11 +904,13 @@ impl Inner {
                     Ok((st, _)) => {
                         refuse_dirty(row, &st)?;
                         if let Some(admin) = self.owned_admin(project, row).await {
-                            if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
-                                .await
-                            {
-                                return Err(refuse("it has or may have local submodule data"));
-                            }
+                            fleet_git::status::check_removal_files(
+                                &self.deps.git,
+                                &row.path,
+                                &admin,
+                            )
+                            .await
+                            .map_err(ServiceError::conflict)?;
                             if !fleet_git::reaper::DirectoryPin::open(&row.path)
                                 .await
                                 .is_ok_and(|current| current == pin)

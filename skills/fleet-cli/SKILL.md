@@ -935,7 +935,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   Fleet checks again after moving the checkout to trash. If it cannot return the files,
   it reports their location. A move across disks requires `--force`.
+  Ignored regular files at the top level except `.DS_Store` also stop removal.
+  Fleet names up to five. Leave them for the person to move or delete.
   `--force` can discard uncommitted work. Confirm with the user first.
+  Do not repeat with force without the word of the person. In a batch, report
+  the skipped worktree and continue with the next one.
   A successful removal can include a `warning` in JSON if the Git registration
   may remain. If a new worktree with that path or branch fails, use another name.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change

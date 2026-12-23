@@ -806,7 +806,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused for uncommitted changes, live sessions or ignored top-level regular files except .DS_Store. With force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force. Do not repeat with force without the word of the person. In a batch, continue with the next worktree.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,

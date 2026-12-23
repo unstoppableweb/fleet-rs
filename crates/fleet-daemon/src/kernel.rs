@@ -2142,7 +2142,18 @@ impl Kernel {
                 self.worktrees.hints(project).await.map(S::WorktreeHints)
             }
             R::RemoveWorktree { id, force } => {
-                let warning = self.remove_worktree(id, force).await?;
+                use fleet_protocol::handshake::ClientKind::{Cli, McpHttp, McpStdio};
+                let warning = self.remove_worktree(id, force).await.map_err(|mut error| {
+                    if !force
+                        && error.code == fleet_protocol::ErrorCode::Conflict
+                        && matches!(ctx.client.kind, Cli | McpHttp | McpStdio)
+                    {
+                        error.message.push_str(
+                            "\nDo not repeat with force without the word of the person. In a batch, continue with the next worktree.",
+                        );
+                    }
+                    error
+                })?;
                 // Its sessions' attachments go with it.
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(warning

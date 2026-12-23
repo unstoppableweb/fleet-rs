@@ -1569,26 +1569,106 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 }
 
 #[tokio::test]
-async fn removal_checks_the_moved_checkout() -> TestResult {
+async fn removal_protects_ignored_root_files() -> TestResult {
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let source = env.source("repo", 2)?;
+    std::fs::write(source.join(".gitignore"), "*.md\n.DS_Store\nbuild/\nlink\n")?;
+    git(&source, &["add", ".gitignore"])?;
+    git(&source, &["commit", "-qm", "ignore local files"])?;
+    let project = env.add_project(&source).await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.create_wt(project.id).await?.worktree;
+    for name in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"] {
+        std::fs::write(wt.path.join(name), "keep")?;
+    }
+    for kind in [ClientKind::Cli, ClientKind::McpStdio, ClientKind::McpHttp] {
+        let ctx = client_ctx(kind, "test", "1");
+        let request = RequestBody::RemoveWorktree {
+            id: wt.id,
+            force: false,
+        };
+        let err = env
+            .kernel
+            .handle(&ctx, request)
+            .await
+            .expect_err("ignored files");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains("a.md, b.md, c.md, d.md, e.md"));
+        assert!(!err.message.contains("f.md"));
+        assert!(err.message.contains("Do not repeat with force"));
+    }
+    assert_eq!(svc.get(wt.id).await?.state, wt.state);
+    assert_eq!(std::fs::read(wt.path.join("f.md"))?, b"keep");
+    assert!(!std::fs::read_to_string(&log.log)?.contains(".look-op_"));
+    svc.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+
+    let wt = env.create_wt(project.id).await?.worktree;
+    std::fs::write(wt.path.join(".DS_Store"), "metadata")?;
+    svc.remove(wt.id, false).await?;
+    assert!(!wt.path.exists());
+
+    let wt = env.create_wt(project.id).await?.worktree;
+    std::fs::create_dir(wt.path.join("build"))?;
+    std::fs::write(wt.path.join("build/notes.md"), "nested")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("README", wt.path.join("link"))?;
+    svc.remove(wt.id, false).await?;
+    assert!(!wt.path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_refuses_an_incomplete_file_check() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
-    for broken in [false, true] {
+    let wt = env.create_wt(project.id).await?.worktree;
+    let (kernel, _, _tmp, log) = restart_logged(env).await?;
+    let script = std::fs::read_to_string(&log.wrapper)?;
+    let broken = "case \"$*\" in *'ls-files -s -z'*) printf partial; exit 0;; esac\nexec ";
+    std::fs::write(&log.wrapper, script.replace("exec ", broken))?;
+    let err = kernel.worktrees.remove(wt.id, false).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("could not check ignored files"));
+    assert!(wt.path.join("README").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_checks_the_moved_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let source = env.source("repo", 2)?;
+    std::fs::write(source.join(".gitignore"), "late.md\n")?;
+    git(&source, &["add", ".gitignore"])?;
+    git(&source, &["commit", "-qm", "ignore notes"])?;
+    let project = env.add_project(&source).await?;
+    for (name, expected) in [
+        ("late.txt", "late.txt"),
+        ("late.txt", "status"),
+        ("late.md", "late.md"),
+    ] {
         let wt = env.create_wt(project.id).await?.worktree;
         let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
         let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
         let kernel = Arc::clone(&env.kernel);
         let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
         eventually("checkout checked", || async { waits() }).await?;
-        std::fs::write(wt.path.join("late.txt"), "keep")?;
-        if broken {
+        std::fs::write(wt.path.join(name), "keep")?;
+        if expected == "status" {
             std::fs::write(wt.path.join(index), "bad index")?;
         }
         drop(order);
         let err = removal.await?.expect_err("must restore checkout");
         assert_eq!(err.code, ErrorCode::Conflict);
-        let expected = if broken { "status" } else { "late.txt" };
         assert!(err.message.contains(expected), "{err:?}");
-        assert_eq!(std::fs::read_to_string(wt.path.join("late.txt"))?, "keep");
+        assert_eq!(std::fs::read_to_string(wt.path.join(name))?, "keep");
         assert_eq!(env.kernel.worktrees.get(wt.id).await?.state, wt.state);
     }
     Ok(())

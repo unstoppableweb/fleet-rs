@@ -726,7 +726,11 @@ pub async fn remove_checked(
         let proof = admin.as_ref().ok_or_else(|| kept("registration lost"))?;
         let pin = pin.require_unlocked(&proof.dir);
         let problem = match crate::status::status_for_removal(runner, held).await {
-            Ok((status, _)) if !status.is_dirty() => None,
+            Ok((status, _)) if !status.is_dirty() => {
+                crate::status::check_removal_files(runner, held, &proof.dir)
+                    .await
+                    .err()
+            }
             Ok((_, names)) => Some(format!("uncommitted changes: {names}")),
             Err(_) => Some("could not read git status".into()),
         };

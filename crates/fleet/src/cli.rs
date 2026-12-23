@@ -1590,6 +1590,7 @@ pub(crate) enum WorktreeCommand {
         after: Option<String>,
     },
     /// Remove a worktree.
+    /// Ignored top-level regular files except .DS_Store stop normal removal.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.

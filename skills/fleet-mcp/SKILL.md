@@ -572,6 +572,10 @@ Destructive (confirm with the user first):
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+  Ignored regular files at the top level except `.DS_Store` stop normal removal.
+  Fleet names up to five. Leave them for the person to move or delete.
+  Do not repeat with force without the word of the person. In a batch, report
+  the skipped worktree and continue with the next one.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks again in trash and reports the path if it cannot restore changes.
   Moving across disks requires `force: true`.
