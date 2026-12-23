@@ -1591,6 +1591,51 @@ async fn removal_keeps_a_replacement_after_proof() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_retry_only_deletes_the_row_when_the_checkout_returns() -> TestResult {
+    let env = Env::new().await?;
+    let source = env.source("repo", 2)?;
+    std::fs::write(source.join(".gitignore"), "marker\n")?;
+    git(&source, &["add", ".gitignore"])?;
+    git(&source, &["commit", "-qm", "ignore marker"])?;
+    let project = env.add_project(&source).await?;
+    let svc = &env.kernel.worktrees;
+    let ctx = Env::ctx(Some("retry-row-delete"));
+    let wt = svc
+        .create(&ctx, project.id, None, None, None)
+        .await?
+        .worktree;
+    let held = wt.path.with_extension("held");
+    std::fs::rename(&wt.path, &held)?;
+    let db = rusqlite::Connection::open(&env.paths.db)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+         BEGIN SELECT RAISE(ABORT, 'test refused delete'); END;",
+    )?;
+    let error = svc
+        .remove(wt.id, false)
+        .await
+        .expect_err("DELETE must fail");
+    assert!(error.message.contains("test refused delete"), "{error:?}");
+    assert!(matches!(
+        svc.get(wt.id).await?.state,
+        WorktreeState::Removing { .. }
+    ));
+    db.execute_batch("DROP TRIGGER refuse_delete")?;
+    std::fs::rename(held, &wt.path)?;
+    let marker = wt.path.join("marker");
+    std::fs::write(&marker, "keep")?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
+
+    svc.create(&ctx, project.id, None, None, None).await?;
+    assert_eq!(
+        std::fs::read_to_string(marker).as_deref().ok(),
+        Some("keep")
+    );
+    assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
+    Ok(())
+}
+
+#[tokio::test]
 async fn removal_of_missing_checkout_stays_row_only() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;

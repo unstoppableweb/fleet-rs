@@ -5240,8 +5240,9 @@ updates instead:
   row leaves the path and registration alone. Files written
   between the status check and the move go to the trash with the checkout.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
-  Recovery decides again before finishing a removal. A
-  forced removal (kernel) drains first, then stops the sessions — cancelling
+  If deleting the row fails, the same daemon retries only the row cleanup.
+  Only a restart calls for a fresh decision on an interrupted removal.
+  A forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
   the draining mark is cleared. `RemoveProject` is refused while sessions are

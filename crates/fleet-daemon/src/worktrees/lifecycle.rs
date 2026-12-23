@@ -64,7 +64,7 @@ pub(super) enum Teardown {
 
 /// Outcome of trying to claim a worktree for crash recovery.
 enum Claimed {
-    Yes(Busy, Box<Worktree>),
+    Yes(Busy, Box<Worktree>, bool),
     /// Someone else (boot or a retried create) is settling it right now.
     Busy,
     /// Nothing to settle (gone, or no longer `Creating`/`Removing`).
@@ -969,11 +969,13 @@ impl Inner {
             }
         }
         let order = self.order_lock(row.project_id).await;
-        let current = self
-            .state
-            .read()
-            .get(row.id)
-            .map_or_else(|| row.clone(), |entry| entry.row.clone());
+        let current = self.state.write().get_mut(row.id).map_or_else(
+            || row.clone(),
+            |entry| {
+                entry.removal_path_done = true;
+                entry.row.clone()
+            },
+        );
         let group_change = self.plan_group_leave(&current);
         let mut cmds: Vec<WriteCmd> = group_change
             .as_ref()
@@ -1121,8 +1123,8 @@ impl Inner {
         id: WorktreeId,
         admin: Option<CompactString>,
     ) -> bool {
-        let (_busy, row) = match self.claim_for_recovery(id) {
-            Claimed::Yes(busy, row) => (busy, *row),
+        let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
+            Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
             Claimed::Busy => return false,
             Claimed::Settled => return true,
         };
@@ -1183,8 +1185,12 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { .. } => {
-                // Files may have changed after the removal was recorded.
-                match self.plan_removal(project, &row).await {
+                let plan = if removal_path_done {
+                    Ok(Teardown::RowOnly)
+                } else {
+                    self.plan_removal(project, &row).await
+                };
+                match plan {
                     Err(e) => self.mark_failed(&row, e.message).await,
                     Ok(teardown) => {
                         if let Err(e) = self.finish_removal(project, &row, teardown).await {
@@ -1217,12 +1223,15 @@ impl Inner {
             let Ok(project) = self.project(row.project_id).await else {
                 return;
             };
-            let admin = match worktree::admin_for_path(&project.mirror_path, &row.path).await {
-                Ok(admin) => admin,
-                Err(e) => {
-                    tracing::warn!(worktree = %id, error = %e, "could not look up admin dir");
-                    None
-                }
+            let admin = if matches!(row.state, WorktreeState::Creating { .. }) {
+                worktree::admin_for_path(&project.mirror_path, &row.path)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(worktree = %id, %error, "could not look up admin dir");
+                        None
+                    })
+            } else {
+                None
             };
             if self.recover_row(&project, id, admin).await
                 || tokio::time::Instant::now() >= deadline
@@ -1250,6 +1259,7 @@ impl Inner {
         }
         entry.busy = true;
         let row = entry.row.clone();
+        let removal_path_done = entry.removal_path_done;
         drop(st);
         Claimed::Yes(
             Busy {
@@ -1257,6 +1267,7 @@ impl Inner {
                 id,
             },
             Box::new(row),
+            removal_path_done,
         )
     }
 
