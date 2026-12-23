@@ -1714,7 +1714,7 @@ impl SessionManager {
         decision: Decision,
     ) -> ServiceResult<()> {
         self.env
-            .respond(id, request, decision, false, (true, OpenOrigin::Internal))
+            .respond(id, request, decision, (true, OpenOrigin::Internal))
             .await
     }
 
@@ -1733,7 +1733,7 @@ impl SessionManager {
             OpenOrigin::Agent
         };
         self.env
-            .respond(id, request, decision, false, (by_person, origin))
+            .respond(id, request, decision, (by_person, origin))
             .await
     }
 
@@ -1742,7 +1742,6 @@ impl SessionManager {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        unanswered_only: bool,
         caller: &Caller,
     ) -> ServiceResult<()> {
         self.env
@@ -1750,10 +1749,29 @@ impl SessionManager {
                 id,
                 request,
                 decision,
-                unanswered_only,
                 (caller.is_person(), caller.open_origin()),
             )
             .await
+    }
+
+    pub(crate) async fn dismiss_plan(
+        &self,
+        id: SessionId,
+        request: RequestId,
+    ) -> ServiceResult<()> {
+        let claim = self
+            .env
+            .claim(id)
+            .map_err(|_| ServiceError::conflict("The session is live or changing state."))?;
+        let decision = Decision::Cancelled;
+        if !self
+            .env
+            .settle_kept(id, Some(request), decision, None, claim, Some(false))
+            .await?
+        {
+            return Err(ServiceError::conflict("This plan is no longer pending."));
+        }
+        Ok(())
     }
 
     /// Parks a session (releases its process; resumable). Only an idle,

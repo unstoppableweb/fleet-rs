@@ -715,7 +715,6 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             scope: StopScope::Tree,
         },
         RequestBody::RespondApproval {
-            unanswered_only: false,
             session: session_id(),
             request: request_id(),
             decision: decision(),
@@ -1143,6 +1142,10 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             tool: "search".into(),
             arguments: serde_json::Map::new(),
         }),
+        RequestBody::DismissPlan {
+            session: session_id(),
+            request: request_id(),
+        },
     ]
 }
 

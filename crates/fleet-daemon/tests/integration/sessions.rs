@@ -18664,58 +18664,20 @@ async fn a_parked_plan_is_kept_planning_without_starting_the_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unanswered_only_preserves_a_parked_approval() {
-    let rig = rig(
-        limits(8, 4),
-        FakeConfig {
-            sticky_mode: true,
-            ..FakeConfig::default()
-        },
-    )
-    .await;
-    let (session, request) = planned(&rig).await;
-    let id = session.id;
-    drop(rig.cwd);
-    let sessions = &rig.kernel.sessions;
-    let approve = pick(fleet_core::plan::IMPLEMENT, DecisionEffect::AllowOnce, None);
-    let error = sessions.respond(id, request.id, approve).await.unwrap_err();
-    assert_eq!(error.code, ErrorCode::Timeout);
-    let parked = sessions.get(id).await.unwrap();
-    assert_eq!(parked.state, SessionState::Parked);
-    assert!(parked.pending_plan.unwrap().implementing.is_some());
-    let dismiss = |unanswered_only: bool| {
-        serde_json::from_value::<RequestBody>(serde_json::json!({
-            "method": "respond_approval",
-            "params": {
-                "session": id, "request": request.id,
-                "decision": Decision::Cancelled, "unanswered_only": unanswered_only
-            }
-        }))
-        .unwrap()
-    };
-    let ctx = RequestCtx::internal();
-    let error = rig.kernel.handle(&ctx, dismiss(true)).await.unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(
-        sessions.get(id).await.unwrap().pending_plan,
-        parked.pending_plan
-    );
-    rig.kernel.handle(&ctx, dismiss(false)).await.unwrap();
-    assert_eq!(sessions.get(id).await.unwrap().pending_plan, None);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dismissed_stopped_plan_stays_in_history_after_restart() {
     let mut rig = rig(limits(8, 4), FakeConfig::default()).await;
     let (session, request) = planned(&rig).await;
     let id = session.id;
     rig.kernel.sessions.stop(id).await.unwrap();
     rig.wait_live(0).await;
-    rig.kernel
-        .sessions
-        .respond(id, request.id, Decision::Cancelled)
-        .await
-        .unwrap();
+    let body = RequestBody::DismissPlan {
+        session: id,
+        request: request.id,
+    };
+    let ctx = RequestCtx::internal();
+    rig.kernel.handle(&ctx, body.clone()).await.unwrap();
+    let error = rig.kernel.handle(&ctx, body).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
     rig.kernel.shutdown().await;
     rig.kernel = open_kernel(rig.home.path(), limits(8, 4), fake(FakeConfig::default())).await;
     let detail = rig.kernel.sessions.detail(id).await.unwrap();

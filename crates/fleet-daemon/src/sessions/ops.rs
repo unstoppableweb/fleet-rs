@@ -1836,7 +1836,6 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        unanswered_only: bool,
         answer: (bool, OpenOrigin),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
@@ -1876,7 +1875,7 @@ impl Env {
                 return self.open_to_implement(id, request, attempt, answer.1).await;
             }
             return self
-                .answer_kept_plan(id, request, decision, !unanswered_only, answer)
+                .answer_kept_plan(id, request, decision, true, answer)
                 .await;
         }
         // A proposed plan outlives its session's process: the one a parked or
@@ -2188,7 +2187,7 @@ impl Env {
             Some(request),
             decision,
             None,
-            "answer the plan again",
+            self.claim_cold(id, "answer the plan again").await?,
             Some(saw_record),
         )
         .await
@@ -2289,7 +2288,8 @@ impl Env {
         notice: Option<Notice>,
         retry: &str,
     ) -> ServiceResult<bool> {
-        self.settle_kept(id, request, decision, notice, retry, None)
+        let claim = self.claim_cold(id, retry).await?;
+        self.settle_kept(id, request, decision, notice, claim, None)
             .await
     }
 
@@ -2356,16 +2356,15 @@ impl Env {
         Ok(())
     }
 
-    async fn settle_kept(
+    pub(super) async fn settle_kept(
         self: &Arc<Self>,
         id: SessionId,
         request: Option<RequestId>,
         decision: Decision,
         notice: Option<Notice>,
-        retry: &str,
+        _claim: Claim,
         answer: Option<bool>,
     ) -> ServiceResult<bool> {
-        let _claim = self.claim_cold(id, retry).await?;
         let mut row = self.load(id).await?;
         let Some(pending) = row
             .pending_plan

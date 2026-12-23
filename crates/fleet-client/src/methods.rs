@@ -1721,7 +1721,6 @@ impl Client {
         session: SessionId,
         request: RequestId,
         decision: Decision,
-        unanswered_only: bool,
     ) -> Result<()> {
         if matches!(decision, Decision::Answers { .. }) && !self.can_answer_questions() {
             return Err(ClientError::Unsupported {
@@ -1732,9 +1731,14 @@ impl Client {
             session,
             request,
             decision,
-            unanswered_only,
         })
         .await
+    }
+
+    /// Withdraw an unanswered plan without resuming its session.
+    pub async fn dismiss_plan(&self, session: SessionId, request: RequestId) -> Result<()> {
+        self.acknowledged(RequestBody::DismissPlan { session, request })
+            .await
     }
 
     /// Start a daemon-owned job or read its private result.

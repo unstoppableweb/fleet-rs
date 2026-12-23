@@ -570,7 +570,6 @@ impl Model {
         let listed: Vec<SessionId> = sessions.iter().map(|s| s.id).collect();
         for s in sessions {
             let b = Counts::of_row(&s);
-            m.nav.track_closed_other(&s);
             m.account_parts(s.project, s.worktree, b, true);
             if let Some(interruption) = &s.interrupted {
                 m.interrupted
@@ -1320,7 +1319,6 @@ impl Model {
             self.interrupted.remove(id);
         }
         let new_counts = Counts::of_row(&new);
-        self.nav.track_closed_other(&new);
         let new_place = self.desired_placement(&new);
         let new_away = new
             .parent
@@ -1441,7 +1439,6 @@ impl Model {
         let old_load = Load::shown(row);
         row.state = state;
         let new_counts = Counts::of_row(row);
-        self.nav.track_closed_other(row);
         let new_load = Load::shown(row);
         row.last_active_at = at;
         self.sign_in.observe(row);
@@ -1890,7 +1887,6 @@ impl Model {
             self.interrupted.remove(sid);
             self.forget_queued_under(sid);
             if let Some(row) = self.sessions.remove(&sid) {
-                self.nav.closed_other_attention.remove(&sid);
                 self.account_parts(row.project, row.worktree, Counts::of_row(&row), false);
                 let changed = self
                     .origins
@@ -2264,22 +2260,9 @@ impl Model {
         // "Other Sessions": one row per directory, then its sessions as under
         // a worktree. Closed sessions are not members, so an empty directory
         // (and an empty section) is not listed.
-        let needs = self.nav.filter.includes_needs_you();
-        if !self.dirs.listed().is_empty() || (needs && !self.nav.closed_other_attention.is_empty())
-        {
+        if !self.dirs.listed().is_empty() {
             flat.push(NodeKey::Unassigned, 0);
             if self.is_expanded(NodeKey::Unassigned) {
-                if needs {
-                    for &id in &self.nav.closed_other_attention {
-                        if self
-                            .sessions
-                            .get(&id)
-                            .is_some_and(|row| self.placement(row) == Placement::Unassigned)
-                        {
-                            flat.push(NodeKey::Session(id), 1);
-                        }
-                    }
-                }
                 for &d in self.dirs.listed() {
                     let dkey = NodeKey::Directory(d);
                     flat.push(dkey, 1);
@@ -2464,7 +2447,7 @@ impl Model {
         let Some(row) = self.sessions.get(&sid) else {
             return;
         };
-        if row.hidden && !(row.needs_you() && self.nav.filter.includes_needs_you()) {
+        if row.hidden {
             return;
         }
         let key = NodeKey::Session(sid);
@@ -2476,9 +2459,6 @@ impl Model {
             self.flatten_queued(flat, sid, depth + 1);
             return;
         };
-        if self.nav.filter.includes_needs_you() {
-            self.flatten_sessions(flat, &kids.closed, depth + 1, true);
-        }
         if grouped {
             for (_, kid) in kids.iter() {
                 if !(flat.pinned && self.pinned_session(kid)) {

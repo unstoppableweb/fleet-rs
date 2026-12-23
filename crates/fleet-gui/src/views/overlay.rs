@@ -1296,15 +1296,7 @@ impl ConfirmDismissPlan {
                 && let Some(slot) = state.session.as_mut()
                 && slot.mark_answering(plan.request)
             {
-                state.act(
-                    Action::RespondApproval {
-                        unanswered_only: true,
-                        session: plan.session,
-                        request: plan.request,
-                        decision: fleet_core::event::Decision::Cancelled,
-                    },
-                    cx,
-                );
+                state.act(Action::DismissPlan(plan.session, plan.request), cx);
                 cx.notify();
             }
         });

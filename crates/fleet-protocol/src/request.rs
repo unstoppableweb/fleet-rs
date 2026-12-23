@@ -742,10 +742,13 @@ pub enum RequestBody {
         request: RequestId,
         /// The decision.
         decision: Decision,
-        /// Refuse the answer if the plan was already approved, also when
-        /// this request arrives after the approval.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        unanswered_only: bool,
+    },
+    /// Withdraws an unanswered plan without opening a session. Person only.
+    DismissPlan {
+        /// The session keeping the plan.
+        session: SessionId,
+        /// The exact proposal to withdraw.
+        request: RequestId,
     },
     /// Releases the harness process, keeping the session resumable. `Ok`.
     ParkSession {
@@ -1997,6 +2000,7 @@ impl RequestBody {
         "set_remote_messaging",
         "background_job",
         "call_session_mcp_tool",
+        "dismiss_plan",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2043,6 +2047,7 @@ impl RequestBody {
             Self::Steer { .. } => "steer",
             Self::Interrupt { .. } => "interrupt",
             Self::RespondApproval { .. } => "respond_approval",
+            Self::DismissPlan { .. } => "dismiss_plan",
             Self::ParkSession { .. } => "park_session",
             Self::StopSession { .. } => "stop_session",
             Self::GetTranscript { .. } => "get_transcript",

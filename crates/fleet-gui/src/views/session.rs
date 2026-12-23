@@ -1245,7 +1245,6 @@ impl SessionView {
             if accepted {
                 s.act(
                     Action::RespondApproval {
-                        unanswered_only: false,
                         session,
                         request,
                         decision,
@@ -1286,7 +1285,6 @@ impl SessionView {
             if accepted {
                 s.act(
                     Action::RespondApproval {
-                        unanswered_only: false,
                         session,
                         request,
                         decision,
@@ -1300,18 +1298,6 @@ impl SessionView {
         if sent {
             self.feedback.update(cx, TextInput::clear);
         }
-    }
-
-    fn card_dismissal(
-        &self,
-        session: SessionId,
-        request: RequestId,
-        cx: &gpui::App,
-    ) -> Option<crate::state::PlanDismissal> {
-        self.state
-            .read(cx)
-            .plan_dismissal(session)
-            .filter(|plan| plan.listed && plan.request == request)
     }
 
     /// The plan card: what the agent proposes, as markdown that scrolls in
@@ -1406,7 +1392,12 @@ impl SessionView {
                 }),
             );
         }
-        if let Some(plan) = self.card_dismissal(session, id, cx) {
+        if let Some(plan) = self
+            .state
+            .read(cx)
+            .plan_dismissal(session)
+            .filter(|p| p.listed && p.request == id)
+        {
             card = card.choice(
                 ApprovalChoice {
                     id: "dismiss-plan".into(),

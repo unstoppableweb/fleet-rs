@@ -2134,7 +2134,6 @@ mod request_contracts {
             &rig.kernel,
             &ask_process.ctx(Some(ask_owner.id)),
             RequestBody::RespondApproval {
-                unanswered_only: false,
                 session: other_tree.id,
                 request: other_request.id,
                 decision: keep_plan_decision(),
@@ -2165,7 +2164,6 @@ mod request_contracts {
             &rig.kernel,
             &full_process.ctx(Some(full_owner.id)),
             RequestBody::RespondApproval {
-                unanswered_only: false,
                 session: full_pending.id,
                 request: own_request.id,
                 decision: keep_plan_decision(),
@@ -2178,7 +2176,6 @@ mod request_contracts {
                 &rig.kernel,
                 &full_process.ctx(Some(full_owner.id)),
                 RequestBody::RespondApproval {
-                    unanswered_only: false,
                     session: other_tree.id,
                     request: other_request.id,
                     decision: keep_plan_decision(),
@@ -2222,7 +2219,6 @@ mod request_contracts {
             &rig.kernel,
             &process.ctx(Some(borrowed.id)),
             RequestBody::RespondApproval {
-                unanswered_only: false,
                 session: own.id,
                 request: request.id,
                 decision: keep_plan_decision(),
@@ -2284,7 +2280,6 @@ mod request_contracts {
             &rig.kernel,
             &ctx,
             RequestBody::RespondApproval {
-                unanswered_only: false,
                 session: actual_tree.id,
                 request: approval.id,
                 decision: keep_plan_decision(),

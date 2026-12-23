@@ -180,7 +180,7 @@ const fn verb(action: &Action) -> &'static str {
         Action::RemoveWorktreeGroup { .. } => "ungroup the group",
         Action::MoveWorktreeGroup { .. } => "move the group",
         Action::MoveSession { .. } => "move the session",
-        Action::RespondApproval { .. } => "answer the approval",
+        Action::DismissPlan(..) | Action::RespondApproval { .. } => "answer the approval",
         Action::CreateWorktree { .. } => "create the worktree",
         Action::RemoveWorktree { .. } => "remove the worktree",
         Action::RefreshWorktree(_) => "refresh the worktree status",
@@ -464,16 +464,12 @@ async fn run(
             anchor,
             place,
         } => client.move_worktree_group(group, anchor, place).await?,
+        Action::DismissPlan(id, request) => client.dismiss_plan(id, request).await?,
         Action::RespondApproval {
             session,
             request,
             decision,
-            unanswered_only,
-        } => {
-            client
-                .respond_approval(session, request, decision, unanswered_only)
-                .await?;
-        }
+        } => client.respond_approval(session, request, decision).await?,
         Action::CreateWorktree {
             project,
             branch,

@@ -2141,7 +2141,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 14 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 15 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2169,6 +2169,8 @@ fn golden_json_requests() {
                 acp_binding_id + 9
             } else if matches!(&body, RequestBody::CallSessionMcpTool(_)) {
                 acp_binding_id + 10
+            } else if matches!(&body, RequestBody::DismissPlan { .. }) {
+                acp_binding_id + 11
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -3659,7 +3661,6 @@ fn structured_questions_are_new_shapes_with_a_downgrade_for_older_clients() {
         }),
     };
     let respond = RequestBody::RespondApproval {
-        unanswered_only: false,
         session: session_id(),
         request: request.id,
         decision: answers,
@@ -3765,26 +3766,6 @@ fn structured_questions_are_new_shapes_with_a_downgrade_for_older_clients() {
 }
 
 #[test]
-fn unanswered_only_is_opt_in() {
-    let mut body = serde_json::json!({
-        "method": "respond_approval",
-        "params": {
-            "session": session_id(), "request": request_id(),
-            "decision": fleet_core::event::Decision::Cancelled
-        }
-    });
-    let decode = |value| serde_json::from_value::<RequestBody>(value).unwrap();
-    let old = decode(body.clone());
-    assert_eq!(serde_json::to_value(&old).unwrap(), body);
-    body["params"]["unanswered_only"] = false.into();
-    assert_eq!(decode(body.clone()), old);
-    body["params"]["unanswered_only"] = true.into();
-    let guarded = decode(body.clone());
-    assert_eq!(serde_json::to_value(&guarded).unwrap(), body);
-    round_trip(&guarded);
-}
-
-#[test]
 fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
     use fleet_core::event::{ApprovalRequest, ApprovalShapes, ApprovalSubject, Decision};
     use fleet_core::plan;
@@ -3816,7 +3797,6 @@ fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
         }),
     };
     let feedback = RequestBody::RespondApproval {
-        unanswered_only: false,
         session: session_id(),
         request: request.id,
         decision: Decision::Selected {

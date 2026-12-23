@@ -116,6 +116,7 @@ pub struct DaemonSummary {
     pub reorder: bool,
     /// Whether the daemon serves `fork_session` (`feature::SESSION_FORK`).
     pub fork: bool,
+    pub dismiss_plan: bool,
     /// Whether the daemon keeps pins on sessions and worktrees
     /// (`feature::PINS`). An older one ignores the field and keeps none.
     pub pins: bool,
@@ -758,6 +759,7 @@ pub enum Action {
         /// Where the session lands relative to `anchor`.
         place: Place,
     },
+    DismissPlan(SessionId, RequestId),
     /// Answer an approval with one of its options.
     RespondApproval {
         /// The session that asked.
@@ -766,8 +768,6 @@ pub enum Action {
         request: RequestId,
         /// The decision.
         decision: Decision,
-        /// Do not withdraw an approval made elsewhere.
-        unanswered_only: bool,
     },
     /// Create a worktree of a project.
     CreateWorktree {
@@ -1299,7 +1299,8 @@ impl FailureTarget {
             Action::RemoveProject(project) => Self::ProjectRemoval(*project),
             Action::RespondApproval {
                 session, request, ..
-            } => Self::Approval {
+            }
+            | Action::DismissPlan(session, request) => Self::Approval {
                 session: *session,
                 request: *request,
             },
@@ -1648,7 +1649,6 @@ mod tests {
     fn failed_actions_name_their_target() {
         let (session, request) = (SessionId::new(), RequestId::new());
         let answer = Action::RespondApproval {
-            unanswered_only: false,
             session,
             request,
             decision: Decision::Cancelled,

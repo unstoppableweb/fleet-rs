@@ -1714,7 +1714,8 @@ impl AppState {
         let row = self.model.session(session)?;
         let request = row.unanswered_plan?;
         let slot = self.session.as_ref()?;
-        if row.kind() != crate::model::StateKind::Stopped
+        if !matches!(&self.conn, ConnState::Connected(daemon) if daemon.dismiss_plan)
+            || row.kind() != crate::model::StateKind::Stopped
             || self.session_page() != Some(session)
             || slot.id() != session
             || *slot.phase() != Phase::Ready
