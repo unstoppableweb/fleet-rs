@@ -322,8 +322,8 @@ pub const OPEN_REFRESH_DEBOUNCE: Duration = Duration::from_secs(30);
 pub struct OpenRefresh {
     /// The worktree page showing now.
     page: Option<WorktreeId>,
-    /// The last refresh asked for.
-    last: Option<(WorktreeId, Instant)>,
+    /// Recent refresh requests in time order.
+    recent: Vec<(WorktreeId, Instant)>,
 }
 
 impl OpenRefresh {
@@ -340,8 +340,8 @@ impl OpenRefresh {
         }
         let available = visible && matches!(conn, ConnState::Connected(_));
         let page = worktree
-            .filter(|w| matches!(w.state, WorktreeState::Ready))
-            .map(|w| (w.id, available));
+            .filter(|w| available && matches!(w.state, WorktreeState::Ready))
+            .map(|w| (w.id, true));
         self.on_page(page, now)
     }
 
@@ -363,20 +363,19 @@ impl OpenRefresh {
         if !refreshable {
             return None;
         }
-        let recent = self.last.is_some_and(|(last, at)| {
-            last == id && now.saturating_duration_since(at) < OPEN_REFRESH_DEBOUNCE
-        });
-        if recent {
+        self.recent
+            .retain(|&(_, at)| now.saturating_duration_since(at) < OPEN_REFRESH_DEBOUNCE);
+        if self.recent.iter().any(|&(last, _)| last == id) {
             return None;
         }
-        self.last = Some((id, now));
+        self.recent.push((id, now));
         Some(id)
     }
 
     /// The worktree whose refresh was last asked for.
     #[must_use]
     pub fn last(&self) -> Option<WorktreeId> {
-        self.last.map(|(id, _)| id)
+        self.recent.last().map(|&(id, _)| id)
     }
 }
 
@@ -3086,16 +3085,22 @@ mod tests {
         let mut open = OpenRefresh::default();
         assert_eq!(open.on_page(None, t0), None, "no page, nothing to refresh");
         let conn = ConnState::Connected(crate::bridge::demo_daemon_summary());
+        assert_eq!(open.on_view(page, true, false, &conn, t0), None);
         assert_eq!(open.on_view(page, false, true, &conn, t0), Some(a));
         let early = t0 + Duration::from_secs(29);
         let due = t0 + Duration::from_secs(30);
+        assert_eq!(open.on_view(page, false, false, &conn, early), None);
+        assert_eq!(open.on_view(page, false, true, &conn, early), None);
+        assert_eq!(open.on_page(Some((b, true)), early), Some(b));
+        assert_eq!(open.on_view(page, false, true, &conn, early), None);
+        assert_eq!(open.on_view(page, true, true, &conn, early), None);
         let offline = ConnState::Connecting;
         assert_eq!(open.on_view(page, true, true, &offline, due), None);
-        assert_eq!(open.on_view(page, true, true, &conn, early), None);
-        assert_eq!(open.on_view(page, true, true, &conn, due), Some(a));
+        assert_eq!(open.on_view(page, false, true, &conn, due), Some(a));
         // Staying on the page through later updates does not ask again.
         let later = t0 + OPEN_REFRESH_DEBOUNCE * 3;
         assert_eq!(open.on_page(Some((a, true)), later), None);
+        assert_eq!(open.on_view(page, true, true, &conn, later), Some(a));
         // Another attached worktree is its own opening.
         assert_eq!(open.on_page(Some((b, true)), later), Some(b));
         assert_eq!(open.last(), Some(b));

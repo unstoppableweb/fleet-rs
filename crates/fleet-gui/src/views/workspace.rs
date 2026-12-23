@@ -152,6 +152,10 @@ impl Workspace {
                     .update(cx, |s, cx| s.sync_refresh(window.is_visible(), true, cx));
             }
         });
+        let visibility = cx.observe_window_visibility(window, |this, visible, _, cx| {
+            this.state
+                .update(cx, |s, cx| s.sync_refresh(visible.is_visible(), false, cx));
+        });
 
         // When whatever had the keyboard leaves the tree (an overlay closed,
         // the open session's composer went away with its tab), nothing is
@@ -177,7 +181,7 @@ impl Workspace {
             overlay: None,
             handoff: None,
             refocus: None,
-            _subscriptions: vec![appearance, overlays, focus_lost, activation],
+            _subscriptions: vec![appearance, overlays, focus_lost, activation, visibility],
         }
     }
 
