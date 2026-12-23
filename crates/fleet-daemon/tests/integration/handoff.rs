@@ -2841,8 +2841,21 @@ async fn history_limit_keeps_the_return_thread() {
         rig.opens_of(HarnessKind::Fake).last().unwrap().resume,
         Some(saved)
     );
-    assert!(error.not_sent && error.code.is_transient());
-    assert_eq!(error.message, "History search limit reached");
+    let reply = fleet_mcp::FleetMcp::test_error_reply(error.clone().into());
+    assert_eq!(reply.is_error, Some(true));
+    let content = serde_json::to_value(reply.content).unwrap();
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(!text.to_lowercase().contains("retry"), "{text}");
+    assert!(text.contains("History search limit reached"), "{text}");
+    assert!(text.contains("stays with Claude"), "{text}");
+    assert!(text.contains("kept the Codex conversation"), "{text}");
+    assert!(text.contains("same key"), "{text}");
+    assert!(text.contains("ask for the switch again"), "{text}");
+    assert!(error.not_sent && !error.code.is_transient());
+    assert!(error.retry_after_ms.is_none() && error.holder.is_none());
+    let direct = ServiceError::from(HarnessError::HistoryUnavailable("limit".into()));
+    assert!(direct.code.is_transient());
+    assert_eq!(direct.message, "limit");
 }
 
 /// D4, D10: a cancel (or picking the current harness) drops the record, and a
