@@ -134,12 +134,7 @@ fn ignored_files(root: &Path, index: &[u8]) -> Option<String> {
     }
     let names: Vec<_> = names
         .iter()
-        .map(|name| {
-            name.to_str().map_or_else(
-                || format!("{name:?}"),
-                |text| text.escape_debug().to_string(),
-            )
-        })
+        .map(|name| name.to_string_lossy().escape_debug().to_string())
         .collect();
     Some(names.join(", "))
 }
