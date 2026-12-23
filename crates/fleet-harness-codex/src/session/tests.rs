@@ -5422,6 +5422,19 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
         let outcome = turn_end_of(&mut peer.events, turn).await;
         assert_eq!(outcome, TurnOutcome::Completed);
     }
+    let mut rig = rig(test_config());
+    let (mut resumed, server, _) = open_resumed(&mut rig, Value::Null, None).await;
+    let mut server = Some(server);
+    let _peer = rig.open(&mut server, spec(), "th-2").await;
+    let server = server.as_mut().unwrap();
+    let handle = super::test_registry::handle_of(&resumed.session);
+    resumed.session.close(CloseMode::Stop).await.unwrap();
+    server.expect("thread/archive").await;
+    let followup = turn_notice("turn/started", "th-old", "inProgress");
+    server.send(followup).await;
+    let exit = HarnessEvent::Exited { error: None };
+    while resumed.events.recv().await.unwrap() != exit {}
+    assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
 }
 
 #[tokio::test]

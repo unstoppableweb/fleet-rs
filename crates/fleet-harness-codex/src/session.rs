@@ -401,6 +401,8 @@ impl CodexSession {
             out: Vec::with_capacity(8),
             delivery: VecDeque::new(),
             close_replies: CloseReplies::default(),
+            closing_turns: std::collections::HashSet::new(),
+            saw_end: false,
             teardown_overflow: false,
             gap_notice_sent: false,
             gap_notice_pending: false,
@@ -1240,6 +1242,8 @@ struct Actor {
     gap_notice_sent: bool,
     gap_notice_pending: bool,
     close_replies: CloseReplies,
+    closing_turns: std::collections::HashSet<String>,
+    saw_end: bool,
     compact_process_stop: Option<ProcessStop>,
     host: Option<Arc<dyn ToolHost>>,
     cfg: SessionConfig,
@@ -2244,6 +2248,10 @@ impl Actor {
         }
     }
 
+    fn turn_end_unconfirmed(&self) -> bool {
+        !self.closing_turns.is_empty() || self.core.turn_end_unconfirmed()
+    }
+
     /// One inbox frame during a teardown RPC (see `rpc_draining`).
     fn teardown_frame(&mut self, frame: Inbound) {
         self.core.recheck_retained_start(|native| {
@@ -2258,6 +2266,19 @@ impl Actor {
                 self.reply_on_close(&id, result);
             }
             Inbound::Notification { method, params } => {
+                use crate::protocol::{Notification, decode_notification};
+                if method == notification::TURN_STARTED || method == notification::TURN_COMPLETED {
+                    match decode_notification(&method, params.as_deref()) {
+                        Ok(Notification::TurnStarted(turn)) => {
+                            self.closing_turns.insert(turn.id);
+                        }
+                        Ok(Notification::TurnCompleted(turn)) => {
+                            self.closing_turns.remove(&turn.id);
+                            self.saw_end = true;
+                        }
+                        _ => {}
+                    }
+                }
                 self.handle_notification(&method, params.as_deref(), true);
             }
         }
@@ -2508,7 +2529,7 @@ impl Actor {
                 unload
                     .quarantine
                     .retire("The connection closed during thread close");
-            } else if self.core.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
+            } else if self.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
                 unload
                     .quarantine
                     .retire("A turn started during thread close and its end was not confirmed");
@@ -2609,7 +2630,6 @@ impl Actor {
     async fn teardown(&mut self, deadline: Instant) {
         let close = *self.close_rx.borrow();
         let started = close.map_or_else(Instant::now, |end| end - EXIT_GRACE);
-        let had_turn = self.core.turn().is_some() || self.core.turn_end_unconfirmed();
         {
             self.shared.lock().closed = true;
         }
@@ -2682,7 +2702,7 @@ impl Actor {
         let siblings = self.lease.as_ref().map_or(0, |lease| lease.siblings());
         if !archive_accepted
             && siblings > 0
-            && self.core.turn_end_unconfirmed()
+            && self.turn_end_unconfirmed()
             && !self.close_replies.unconfirmed()
             && let Some(lease) = self.lease.clone()
         {
@@ -2699,13 +2719,13 @@ impl Actor {
                     () = tokio::time::sleep_until(cutoff - Duration::from_secs(10)) => {},
                 }
             };
-            let ended = |actor: &Self| (!actor.core.turn_end_unconfirmed()).then_some(());
+            let ended = |actor: &Self| (!actor.turn_end_unconfirmed()).then_some(());
             self.rpc_draining(wait, ended).await;
             self.end_adopted_turn();
         }
         let unloaded = matches!(first, Ok(Ok(Ok(()))));
         let elapsed_ms = started.elapsed().as_millis();
-        let proof = match (unloaded, had_turn && !self.core.turn_end_unconfirmed()) {
+        let proof = match (unloaded, self.saw_end && !self.turn_end_unconfirmed()) {
             (true, _) => "unload",
             (_, true) => "turn_end",
             _ => "none",
@@ -2740,7 +2760,7 @@ impl Actor {
         // `turn/interrupt` only accepts the request). A turn fleet ended
         // itself (above, the interrupt watchdog, or a `turn/start` Codex may
         // have taken) is not proof either.
-        if self.core.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
+        if self.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
             if let Some(pending) = pending {
                 pending.abort();
             }
