@@ -2518,7 +2518,20 @@ async fn fork_uses_the_native_override_after_a_round_trip_handoff() {
     let source = sessions.create(&ctx, request).await.unwrap().id;
     rig.turn(source, "before handoff").await.unwrap();
     let before = rig.get(source).await;
-    let first = sessions.fork(&ctx, source).await.unwrap();
+    // The daemon settles the history just after the turn and refuses a fork until then.
+    let fork_settled = || {
+        Box::pin(crate::wait::wait_for(
+            "fork of a settled history",
+            || async {
+                match sessions.fork(&ctx, source).await {
+                    Ok(fork) => Some(fork),
+                    Err(error) if error.message.contains("unsettled history") => None,
+                    Err(error) => panic!("fork refused: {error}"),
+                }
+            },
+        ))
+    };
+    let first = fork_settled().await;
     assert_eq!(
         first.select.as_deref(),
         Some(&DisableNativeSubagents(false))
@@ -2539,6 +2552,7 @@ async fn fork_uses_the_native_override_after_a_round_trip_handoff() {
     assert_eq!(after.harness, CODEX);
     assert_eq!(after.native.id, before.native.id);
     assert!(after.select.is_none());
+    fork_settled().await;
     release.send(()).unwrap();
     let child = fork.await.unwrap();
     assert_eq!(child.select, after.select);
