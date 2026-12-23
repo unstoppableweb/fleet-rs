@@ -117,7 +117,7 @@ async fn run_gh_pr_view_output() {
     for (reply, code) in [
         (read(json!({"kind":"view","fields":object})), 0),
         (
-            read(json!({"kind":"quota","retry_at":1700000000000_i64})),
+            read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
             75,
         ),
         (read(json!({"kind":"head_changed"})), 76),
@@ -135,7 +135,7 @@ async fn run_gh_pr_view_output() {
             );
         } else {
             assert_eq!(output.stdout, b"");
-            assert!(!output.stderr.is_empty());
+            assert_ne!(output.stderr, b"");
             if code == 75 {
                 assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
             }
