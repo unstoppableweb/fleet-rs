@@ -421,9 +421,7 @@ pub fn verify_windows_git_entry_with(
     let dot_git = match resolve_windows_entry_with(&canon.join(".git"), is_local_drive) {
         Ok(entry) => entry,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_dot_git => {
-            let cfg = check_owned_git_config(&canon.join("config"))?;
-            let _ = check_owned_git_config(&canon.join("config.worktree"))?;
-            return Ok(cfg);
+            (canon.to_path_buf(), (0, 0), false, true)
         }
         Err(e) => return Err(e),
     };
@@ -966,5 +964,17 @@ mod tests {
         }
         fs::create_dir_all(tp.join("dc/.git/config")).unwrap();
         assert!(is_dat(&tp.join("dc")));
+        let adm = tp.join("a");
+        fs::create_dir_all(&adm).unwrap();
+        fs::write(&pc, "[include]\npath = x\n").unwrap();
+        let ac = resolve_windows_dir_with(&adm, &mut is_local_windows_drive).unwrap();
+        for (p, k) in [
+            ("../p/.git\n", ErrorKind::InvalidData),
+            ("\\\\s\\s\\c\n", ErrorKind::InvalidInput),
+        ] {
+            fs::write(adm.join("commondir"), p).unwrap();
+            let r = verify_windows_git_entry_with(&ac, false, &mut is_local_windows_drive);
+            assert_eq!(r.unwrap_err().kind(), k);
+        }
     }
 }
