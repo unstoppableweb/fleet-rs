@@ -498,7 +498,7 @@ impl Registry {
                 Some(()) = futures::future::OptionFuture::from(removal), if !self.closed() => self.cancel(),
                 event = self.next() => match event {
                     Event::Closed => break,
-                    Event::Expired => (),
+                    Event::Expired | Event::Finished(_, _, true) => (),
                     Event::Started(key) => {
                         if let Some(reply) = replies.remove(&key.id) {
                             let _ = reply.send(Ok(snapshot(key.id, Lookup::Running)));
@@ -509,7 +509,6 @@ impl Registry {
                             let _ = reply.send(Err(error));
                         }
                     }
-                    Event::Finished(_, _, true) => (),
                     Event::Finished(key, status, false) => {
                         let sessions = Arc::clone(&sessions);
                         tokio::spawn(async move { sessions.job_finished(key, status.into()).await });

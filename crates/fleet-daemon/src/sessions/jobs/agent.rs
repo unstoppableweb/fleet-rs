@@ -75,7 +75,7 @@ impl Kernel {
                 let route = self.deps.endpoints.job_route_token(session);
                 let excluded = ExcludedCredentials::new(
                     &credential,
-                    route.as_ref().map(|token| token.expose()),
+                    route.as_ref().map(fleet_oauth::Secret::expose),
                     [
                         pool.socket_token.get().copied(),
                         pool.mcp_token.get().copied(),
