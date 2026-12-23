@@ -24,8 +24,8 @@ compiles the `live` and `perf` test targets and runs doctests:
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --exclude fleet-gui --all-targets -- -D warnings
-cargo test --workspace --exclude fleet-gui --lib --bins --tests
+cargo clippy --workspace --exclude fleet-gui --exclude fleet-ext-host --all-targets -- -D warnings
+cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --lib --bins --tests
 ```
 
 On macOS, when you change `fleet-gui` or macOS-only code, also run the macOS

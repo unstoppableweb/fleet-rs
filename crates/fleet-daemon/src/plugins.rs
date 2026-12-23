@@ -716,7 +716,11 @@ impl PluginService {
                 }
                 _ => continue,
             };
-            writes.push(WriteCmd::UpdatePluginSelection { scope, record });
+            writes.push(WriteCmd::UpdatePluginSelection {
+                scope,
+                record,
+                required: false,
+            });
         }
         self.db.write(WriteCmd::Batch(writes)).await?;
         for project in projects {
@@ -1313,14 +1317,12 @@ impl PluginService {
         mut record: SelectionRecord,
     ) -> ServiceResult<()> {
         let _guard = self.selection_lock.lock().await;
-        record.selection.extensions = self
-            .session_selection(session)
-            .await?
-            .unwrap_or_default()
-            .selection
-            .extensions;
+        let current = self.session_selection(session).await?;
+        let exists = current.is_some();
+        record.selection.extensions = current.unwrap_or_default().selection.extensions;
         self.validate(&record.selection).await?;
-        self.put_session_selection_locked(session, record).await
+        self.save_selection(SelectionScope::Session(session), record, exists)
+            .await
     }
 
     /// Snapshot the current project approvals after admission, in the same critical
@@ -1356,14 +1358,6 @@ impl PluginService {
             return Ok(());
         }
         self.validate_for_target(&record.selection, target).await?;
-        self.put_session_selection_locked(session, record).await
-    }
-
-    async fn put_session_selection_locked(
-        &self,
-        session: SessionId,
-        record: SelectionRecord,
-    ) -> ServiceResult<()> {
         self.invalidate_mcp_list(session);
         self.db
             .write(WriteCmd::PutPluginSelection {
@@ -1374,15 +1368,40 @@ impl PluginService {
         Ok(())
     }
 
-    /// A project's default selection (empty when none was set).
-    pub async fn project_selection(&self, project: ProjectId) -> ServiceResult<SelectionRecord> {
+    async fn save_selection(
+        &self,
+        scope: SelectionScope,
+        record: SelectionRecord,
+        exists: bool,
+    ) -> ServiceResult<()> {
+        if let SelectionScope::Session(session) = scope {
+            self.invalidate_mcp_list(session);
+        }
+        let write = if exists {
+            WriteCmd::UpdatePluginSelection {
+                scope,
+                record,
+                required: true,
+            }
+        } else {
+            WriteCmd::InsertPluginSelection { scope, record }
+        };
+        self.db.write(write).await?;
+        Ok(())
+    }
+
+    async fn project_record(&self, project: ProjectId) -> ServiceResult<Option<SelectionRecord>> {
         Ok(self
             .db
             .read(move |conn| {
                 fleet_store::plugins::selection(conn, SelectionScope::Project(project))
             })
-            .await?
-            .unwrap_or_default())
+            .await?)
+    }
+
+    /// A project's default selection (empty when none was set).
+    pub async fn project_selection(&self, project: ProjectId) -> ServiceResult<SelectionRecord> {
+        Ok(self.project_record(project).await?.unwrap_or_default())
     }
 
     async fn checked_change(
@@ -1449,7 +1468,10 @@ impl PluginService {
             review.grants.sort_unstable();
             if mode_only
                 && !current.consent(&review.id).is_some_and(|saved| {
-                    !saved.stale && saved.digest == review.digest && saved.grants == review.grants
+                    saved.is_supported()
+                        && !saved.stale
+                        && saved.digest == review.digest
+                        && saved.grants == review.grants
                 })
             {
                 return Err(ServiceError::invalid(
@@ -1488,22 +1510,30 @@ impl PluginService {
         change: SelectionChange,
     ) -> ServiceResult<SelectionRecord> {
         let _guard = self.selection_lock.lock().await;
-        let current = self.project_selection(project).await?;
+        let current = self.project_record(project).await?;
+        let exists = current.is_some();
+        let current = current.unwrap_or_default();
         let next = self
             .checked_change(&current.selection, change, None)
             .await?;
         if next == current.selection {
+            if self
+                .db
+                .read(move |conn| fleet_store::projects::get(conn, project))
+                .await?
+                .is_none()
+            {
+                return Err(ServiceError::conflict(
+                    "plugin selection owner no longer exists",
+                ));
+            }
             return Ok(current);
         }
         let record = SelectionRecord {
             selection: next,
             generation: current.generation + 1,
         };
-        self.db
-            .write(WriteCmd::PutPluginSelection {
-                scope: SelectionScope::Project(project),
-                record: record.clone(),
-            })
+        self.save_selection(SelectionScope::Project(project), record.clone(), exists)
             .await?;
         self.catalogs.announce(Catalog::ProjectPlugins { project });
         Ok(record)
@@ -1518,7 +1548,9 @@ impl PluginService {
         change: SelectionChange,
     ) -> ServiceResult<(SelectionRecord, bool)> {
         let _guard = self.selection_lock.lock().await;
-        let current = self.session_selection(session).await?.unwrap_or_default();
+        let current = self.session_selection(session).await?;
+        let exists = current.is_some();
+        let current = current.unwrap_or_default();
         let next = self
             .checked_change(&current.selection, change, Some(target))
             .await?;
@@ -1529,7 +1561,7 @@ impl PluginService {
             selection: next,
             generation: current.generation + 1,
         };
-        self.put_session_selection_locked(session, record.clone())
+        self.save_selection(SelectionScope::Session(session), record.clone(), exists)
             .await?;
         Ok((record, true))
     }
@@ -2807,6 +2839,7 @@ mod tests {
             grants: vec![],
             mode: ExtensionMode::Declared,
             stale: false,
+            extra: serde_json::Map::new(),
         });
         service
             .db
@@ -2915,7 +2948,9 @@ mod tests {
             manifest(&dir, "api='0.1'\ngrants=['tools']");
             std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
             let root = service.add(source(&dir)).await.unwrap().0.root;
-            let project = ProjectId::new();
+            let project = crate::test_support::selection_project(&kernel)
+                .await
+                .unwrap();
             let change = |op: &str, digest: &str, grants: &[&str], mode: &str| {
                 let patch = serde_json::from_value(json!({"extensions":[{
                     "op":op,"id":"checklist","mode":mode,"digest":digest,"grants":grants
@@ -2949,6 +2984,22 @@ mod tests {
                 to_value(stale.selection).unwrap()["extensions"][0]["stale"],
                 true
             );
+            assert!(
+                change("set_mode", &root, tools, "tools_only")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(valid().await.unwrap().selection, approved.selection);
+            let mut extended = to_value(&approved).unwrap();
+            extended["selection"]["extensions"][0]["restriction"] = json!(true);
+            service
+                .db
+                .write(WriteCmd::PutPluginSelection {
+                    scope: SelectionScope::Project(project),
+                    record: serde_json::from_value(extended).unwrap(),
+                })
+                .await
+                .unwrap();
             assert!(
                 change("set_mode", &root, tools, "tools_only")
                     .await
@@ -3796,7 +3847,9 @@ mod tests {
             Some(codex_sel.clone())
         );
 
-        let pid = ProjectId::new();
+        let pid = crate::test_support::selection_project(&kernel)
+            .await
+            .unwrap();
         let proj = service
             .change_project_selection(pid, SelectionChange::Replace(codex_sel.clone()))
             .await

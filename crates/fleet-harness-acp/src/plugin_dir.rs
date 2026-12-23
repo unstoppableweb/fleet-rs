@@ -937,6 +937,7 @@ fn check_candidate(base: &CheckedBase, dir: &Path, files: &FileMap) -> Result<Ca
             identity_from_handle(&h, dir).map(Candidate::Reuse)
         }
         Ok(_) => Ok(Candidate::Skip),
+        Err(e) if e.raw_os_error() == Some(32) => Ok(Candidate::Skip),
         Err(e) => match e.kind() {
             K::NotFound => Ok(Candidate::Missing),
             K::NotADirectory | K::InvalidInput | K::PermissionDenied => Ok(Candidate::Skip),
@@ -3709,5 +3710,30 @@ mod tests {
         let (c_dir, _) = r1.unwrap();
         unseal(&c_dir);
         discard(&c_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_skips_candidate_held_open_past_sharing_retry() {
+        let (tmp, hash) = (tempfile::tempdir().unwrap(), "fedcba9876543210");
+        let base_path = tmp.path().join("base");
+        make_home(&base_path);
+        let base = checked_base_for(&base_path);
+        let mut files = FileMap::new();
+        fleet_plugins::FileMapExt::insert_text(&mut files, ".agents/skills/a/SKILL.md", "hi")
+            .unwrap();
+        let busy = base.join(hash);
+        let stage = create_staging_dir(&base).unwrap();
+        write_and_seal_stage(&stage, &files).unwrap();
+        assert!(publish_rename_stage(&stage, &base, &busy).unwrap());
+        let (next_dir, next_id) = publish(&base, hash, &files).unwrap();
+        drop(stage);
+        let expected = base.join(format!("{hash}-1"));
+        assert_eq!(next_dir, expected);
+        assert!(is_same_folder(&next_dir, next_id));
+        for dir in [&busy, &next_dir] {
+            unseal(dir);
+            discard(dir).unwrap();
+        }
     }
 }

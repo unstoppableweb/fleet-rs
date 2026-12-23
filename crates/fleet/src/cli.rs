@@ -31,6 +31,14 @@ pub(crate) struct Cli {
     /// Machine-readable output: JSON (JSON lines for streams).
     #[arg(long, global = true)]
     pub(crate) json: bool,
+    /// Never start fleetd. If no daemon is running, exit 3 (env: FLEET_NO_START=1).
+    #[arg(
+        long,
+        global = true,
+        env = "FLEET_NO_START",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub(crate) no_start: bool,
     /// The fleetd binary to start when no daemon runs (default: $FLEETD_BIN,
     /// next to this executable, then PATH).
     #[arg(
@@ -933,6 +941,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        extra: serde_json::Map::new(),
     })
 }
 

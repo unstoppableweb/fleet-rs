@@ -3157,7 +3157,12 @@ async fn usage_counts_the_projects_and_sessions_that_enable_each_plugin() {
     // Only a switched-off skill of a plugin that is not enabled: no usage.
     rig.create(Some(vec![]), &["fleet-codeword:codeword-beta"])
         .await;
-    let (p1, p2) = (ProjectId::new(), ProjectId::new());
+    let p1 = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
+    let p2 = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     for (project, enabled) in [(p1, vec![CODEWORD]), (p2, vec![CODEWORD, "ud-perf"])] {
         plugins
             .change_project_selection(
@@ -3206,14 +3211,16 @@ async fn usage_counts_the_projects_and_sessions_that_enable_each_plugin() {
     let mut all = sessions.clone();
     for _ in 0..(MAX_USAGE_SESSIONS + 6) {
         let id = SessionId::new();
-        plugins
-            .put_session_selection(
-                id,
-                SelectionRecord {
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutPluginSelection {
+                scope: fleet_store::SelectionScope::Session(id),
+                record: SelectionRecord {
                     selection: sel(&[CODEWORD], &[]),
                     generation: 0,
                 },
-            )
+            })
             .await
             .unwrap();
         all.push(id);
