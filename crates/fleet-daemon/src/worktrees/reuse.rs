@@ -551,6 +551,23 @@ impl Inner {
         self.reset_reuse(&project, row, &intent, &mut op).await
     }
 
+    /// Whether the checkout at `row.path` is the one registered for it in the
+    /// project's mirror, and not another repository in its place.
+    pub(super) async fn is_own_checkout(&self, project: &Project, row: &Worktree) -> bool {
+        let path = row.path.clone();
+        let link =
+            tokio::task::spawn_blocking(move || fleet_git::attach::resolve_link(&path)).await;
+        let Ok(fleet_git::attach::CheckoutLink::GitDir(dir)) = link else {
+            return false;
+        };
+        let Some(admin) = dir.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        self.prove_reuse_ownership(project, row, admin)
+            .await
+            .is_ok()
+    }
+
     async fn prove_reuse_ownership(
         &self,
         project: &Project,

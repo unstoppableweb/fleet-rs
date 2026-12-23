@@ -5201,7 +5201,15 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count, then does the dirty check. A
+  atomically with checking the lease count. Without force it checks fresh
+  Git status regardless of the row's state and verifies a clean checkout's
+  registration in the mirror. A failed registration check requires force.
+  If Fleet cannot resolve the worktrees directory or read Git status, only
+  the row of a missing checkout can be removed without force. The decision
+  only reads and precedes the `Removing` record. An order to remove only the
+  row leaves the path alone, whatever appears there later. Files written
+  between the status check and the move go to the trash with the checkout.
+  Recovery decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
