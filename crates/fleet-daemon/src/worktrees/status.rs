@@ -1630,26 +1630,21 @@ impl Inner {
             spawn_unknown_ref_retry(cache, self.deps.shutdown.clone(), wake, move || {
                 let (i, r, tc) = (Arc::clone(&inner), repository.clone(), Arc::clone(&tc));
                 async move {
-                    let live = i
-                        .packed_refs
-                        .lock()
-                        .get(&r)
-                        .is_some_and(|c| Arc::ptr_eq(c, &tc));
-                    if !live {
+                    let ok = matches!(i.packed_refs.lock().get(&r), Some(c) if Arc::ptr_eq(c, &tc));
+                    if !ok {
                         tc.lock().prune_unknown(&HashSet::new());
                         return None;
                     }
-                    let probes: Vec<_> = {
+                    let epoch = tc.lock().unknown_epoch;
+                    let set = {
                         let (st, mut set) = (i.state.read(), HashSet::new());
                         let mut add = |e: &super::index::Entry| {
                             if e.row.state != WorktreeState::Ready {
                                 return;
                             }
                             if let Some(k) = &e.diff_local_ref {
-                                set.insert((
-                                    k.clone(),
-                                    e.diff_base.as_ref().map(|b| b.oid.clone()),
-                                ));
+                                let oid = e.diff_base.as_ref().map(|b| b.oid.clone());
+                                set.insert((k.clone(), oid));
                             }
                             if let Some(t) = &e.diff_tracked_local_ref
                                 && Some(&t.0) != e.diff_local_ref.as_ref()
@@ -1664,12 +1659,18 @@ impl Inner {
                         } else {
                             st.project_entries(project).for_each(&mut add);
                         }
-                        if !tc.lock().prune_unknown(&set) {
+                        set
+                    };
+                    {
+                        let mut g = tc.lock();
+                        if g.unknown_epoch != epoch {
+                            return g.unknown_wake(true);
+                        }
+                        if !g.prune_unknown(&set) {
                             return None;
                         }
-                        set.into_iter().collect()
-                    };
-                    i.probe_local_refs(project, attached, r, probes)
+                    }
+                    i.probe_local_refs(project, attached, r, set.into_iter().collect())
                         .await
                         .map(|x| x.1)
                 }
@@ -2257,6 +2258,7 @@ pub(super) struct LocalRefCache {
     packed: attach::PackedRefsCache,
     unknown_refreshed_at: Option<tokio::time::Instant>,
     unknown_refs: HashSet<CompactString>,
+    unknown_epoch: u64,
     retry_armed: bool,
     #[cfg(test)]
     warnings: usize,
@@ -2314,6 +2316,7 @@ impl LocalRefCache {
             },
             attach::LocalRefState::Unknown => {
                 if self.unknown_refs.insert(CompactString::from(reference)) {
+                    self.unknown_epoch = self.unknown_epoch.wrapping_add(1);
                     tracing::warn!(
                         branch = reference,
                         "local branch ref could not be verified; keeping cached diffs"
