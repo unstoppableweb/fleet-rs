@@ -710,6 +710,10 @@ pub async fn remove_checked(
     let mut deleted = false;
     let trashed = if let Some((pin, held, _)) = check {
         let kept = |why: &str| GitError::InvalidInput(format!("{why}; kept at {}", held.display()));
+        let current = DirectoryPin::open(held).await;
+        if !current.is_ok_and(|now| now.handle == pin.handle) {
+            return Err(kept("checkout changed"));
+        }
         let proof = admin.as_ref().ok_or_else(|| kept("registration lost"))?;
         let pin = pin.require_unlocked(&proof.dir);
         let problem = match crate::status::status_for_removal(runner, held).await {
