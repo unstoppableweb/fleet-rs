@@ -1831,11 +1831,12 @@ daemon restart without a persisted counter or deleted-child records.
   folder before the store lookup and keeps that reservation through cleanup.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
-  On Windows, callers drop bound file handles before rollback; a rollback conflict
-  or interrupted claim leaves `.claim-*` entries in `.operations/`. While the
-  startup sweep tries to keep a nonempty `.operations` claim directory, it may
-  move that directory during cleanup, and automatic move recovery is not
-  performed.
+  On Windows, attachment moves write private `.fleet-op-*.json` intent records in
+  `.operations/` before renaming. At startup under `InstanceLock`, the sweep
+  reconciles recorded disposals and sole-copy move recoveries (moving private
+  entries back to their recorded home and unlocking empty DACLs in place), while
+  keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
+  leftovers untouched on disk with path-free counts and logs.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -12981,12 +12982,18 @@ Windows plugin-directory projection (sealed owner-only directory and file DACLs,
 handle-relative no-reparse checks, and home path masking), Windows `ri`
 executable identity (local `.exe` path validation, handle-relative no-reparse
 local-disk open, and 128-bit `StableFileId` verification between registration
-and launch) and workspace containment checks, owner-only catalog scratch homes
-(setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+and launch) and workspace containment checks, handle-pinned owner-only catalog
+scratch homes (verifying the Fleet home without mutating its DACL, pinning the
+scratch directory chain across probe launch and handle-relative cleanup, and
+setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
 per-segment relative path validation for registry binary commands and package
-binary paths, minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+binary paths (rejecting Windows reserved device names and trailing dots or
+spaces when building Windows host paths), minimal inheritance of essential
+Windows variables (`SYSTEMROOT`,
 `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
-`TEMP`, `TMP`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`TEMP`, `TMP`, `SYSTEMDRIVE`, `HOMEDRIVE`, `HOMEPATH`, `PROGRAMFILES`,
+`PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `NUMBER_OF_PROCESSORS`,
+`PROCESSOR_ARCHITECTURE`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
 `CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
 launch policies. Windows executable identity verification applies to `ri`;
 generic ACP commands and remaining Claude/Codex harness adapter porting, daemon

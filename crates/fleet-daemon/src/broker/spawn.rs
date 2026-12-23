@@ -1694,7 +1694,7 @@ impl Inner {
             });
             let source = retry.as_ref().map(super::state::Continuation::Retry);
             let continuation = match self.claim_continuation(attempt, source).await {
-                Ok(claim) => claim.map(|(wake, ..)| wake),
+                Ok(claim) => claim,
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
@@ -1709,6 +1709,10 @@ impl Inner {
                     return;
                 }
             };
+            #[cfg(test)]
+            if continuation.is_some() {
+                self.gates.followup_wake_claimed.pause(child).await;
+            }
             let sent = if let Some(restart) = &restart {
                 self.sessions
                     .continue_interrupted_from(
