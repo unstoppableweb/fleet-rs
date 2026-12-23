@@ -28,10 +28,9 @@ use crate::{ServiceError, ServiceResult};
 
 mod agent;
 pub use agent::BackgroundCommand;
-use agent::{Launch, Mask};
+use agent::Launch;
 
 const TAIL: usize = 4096;
-const CAPTURE: usize = TAIL + 128;
 const LIFETIME: Duration = Duration::from_mins(30);
 const RETENTION: Duration = Duration::from_mins(15);
 pub(super) const OPEN_LIMIT: usize = 4;
@@ -78,7 +77,7 @@ pub(super) enum Lookup<'a> {
 
 pub(super) enum Event {
     Started(Key),
-    Finished(Key, Status),
+    Finished(Key, Status, bool),
     Failed(Key, ServiceError),
     Expired,
     Closed,
@@ -142,12 +141,42 @@ enum Action {
     Stop(String),
 }
 
+enum JobAccess {
+    Local,
+    Session {
+        credentials: Arc<crate::credentials::Credentials>,
+        session: SessionId,
+        generation: u64,
+    },
+}
+
+impl JobAccess {
+    fn checked<T>(&self, action: impl FnOnce() -> ServiceResult<T>) -> ServiceResult<T> {
+        match self {
+            Self::Local => action(),
+            Self::Session {
+                credentials,
+                session,
+                generation,
+            } => credentials
+                .with_job_generation(*session, *generation, action)
+                .ok_or_else(stopped)?,
+        }
+    }
+}
+
+enum Inspection {
+    Legacy,
+    Get,
+    Stop,
+}
+
 enum Command {
     Start(Vec<String>, Authorize, super::env::Hold, Reply),
-    Get(String, Reply),
     Inspect {
         id: String,
-        stop: bool,
+        kind: Inspection,
+        access: JobAccess,
         reply: Reply,
     },
 }
@@ -243,7 +272,7 @@ impl SessionManager {
     pub(crate) async fn background_job(
         self: &Arc<Self>,
         reach: &Arc<Reach>,
-        caller: &Caller,
+        ctx: &RequestCtx,
         session: SessionId,
         action: BackgroundAction,
     ) -> ServiceResult<BackgroundJob> {
@@ -251,13 +280,13 @@ impl SessionManager {
             BackgroundAction::Get { id } => Action::Get(id),
             BackgroundAction::Start { argv } => Action::Start(argv, None),
         };
-        self.request_job(reach, caller, session, None, action).await
+        self.request_job(reach, ctx, session, None, action).await
     }
 
     async fn request_job(
         self: &Arc<Self>,
         reach: &Arc<Reach>,
-        caller: &Caller,
+        ctx: &RequestCtx,
         session: SessionId,
         generation: Option<u64>,
         action: Action,
@@ -267,26 +296,52 @@ impl SessionManager {
                 "background jobs require Linux or macOS",
             ));
         }
+        let caller = &ctx.caller;
         let live = self.env.index.live(session);
         let agent = generation.is_some();
-        if agent && live.as_ref().and_then(|seat| seat.credential_generation) != generation {
-            return Err(stopped());
-        }
+        let access = if caller.is_person() && !agent {
+            JobAccess::Local
+        } else {
+            let current = live
+                .as_ref()
+                .and_then(|seat| seat.credential_generation)
+                .ok_or_else(stopped)?;
+            if generation.is_some_and(|expected| expected != current)
+                || !matches!(caller, Caller::Session(owner) if owner.session == Some(session)
+                    && matches!((owner.evidence, ctx.tool_credential_generation),
+                        (Evidence::Tree, None) | (Evidence::Both, Some(_))))
+                || ctx
+                    .tool_credential_generation
+                    .is_some_and(|expected| expected != current)
+            {
+                return Err(stopped());
+            }
+            JobAccess::Session {
+                credentials: Arc::clone(&self.env.deps.credentials),
+                session,
+                generation: current,
+            }
+        };
         let seen = reach
             .settled_check(|| authorize(reach, caller, session, agent))
             .await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let command = match action {
-            Action::Get(id) if !agent => Command::Get(id, reply),
             Action::Get(id) => Command::Inspect {
                 id,
-                stop: false,
+                kind: if agent {
+                    Inspection::Get
+                } else {
+                    Inspection::Legacy
+                },
+                access,
                 reply,
             },
             Action::Stop(id) => Command::Inspect {
                 id,
-                stop: true,
+                kind: Inspection::Stop,
+                access,
                 reply,
             },
             Action::Start(argv, launch) => {
@@ -309,10 +364,11 @@ impl SessionManager {
                 let reach = Arc::clone(reach);
                 let caller = caller.clone();
                 let check = move |token: CancellationToken| {
-                    let prepared = match launch {
+                    let mut prepared = match launch {
                         Some(prepare) => prepare()?,
                         None => Launch::legacy(cwd),
                     };
+                    prepared.access = access;
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
                             () = token.cancelled() => Err(stopped()),
@@ -373,8 +429,8 @@ impl Reservation {
 struct Slot {
     key: Key,
     stop: CancellationToken,
-    running: Arc<OnceLock<Running>>,
-    started: Option<oneshot::Receiver<()>>,
+    agent: bool,
+    started: Option<oneshot::Receiver<bool>>,
     worker: JoinHandle<ServiceResult<Output>>,
 }
 
@@ -439,7 +495,8 @@ impl Registry {
                             let _ = reply.send(Err(error));
                         }
                     }
-                    Event::Finished(key, status) => {
+                    Event::Finished(_, _, true) => (),
+                    Event::Finished(key, status, false) => {
                         let sessions = Arc::clone(&sessions);
                         tokio::spawn(async move { sessions.job_finished(key, status.into()).await });
                     }
@@ -452,13 +509,16 @@ impl Registry {
                             Err(error) => { let _ = reply.send(Err(error)); }
                         }
                     }
-                    Command::Get(id, reply) => {
+                    Command::Inspect { id, kind, access, reply } => {
+                        #[cfg(feature = "test-support")]
+                        sessions.env.close_pauses.job_inspection.pause(session).await;
                         let key = Key { owner: self.owner, id };
-                        let _ = reply.send(self.legacy_snapshot(&key));
-                    }
-                    Command::Inspect { id, stop, reply } => {
-                        let key = Key { owner: self.owner, id };
-                        let _ = reply.send(self.agent_snapshot(&key, stop));
+                        let result = access.checked(|| match kind {
+                            Inspection::Legacy => self.legacy_snapshot(&key),
+                            Inspection::Get => self.agent_snapshot(&key, false),
+                            Inspection::Stop => self.agent_snapshot(&key, true),
+                        });
+                        let _ = reply.send(result);
                     }
                 }
             }
@@ -513,8 +573,6 @@ impl Registry {
         };
         let stop = self.stop.child_token();
         let cancel_job = stop.clone();
-        let running = Arc::new(OnceLock::new());
-        let progress = Arc::clone(&running);
         let (notify, started) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let token = stop.child_token();
@@ -547,11 +605,12 @@ impl Registry {
                 cwd,
                 env,
                 limit,
-                mask,
+                excluded,
+                access,
                 agent,
             } = launch;
-            let (mut child, permit, mask) = tokio::task::spawn_blocking(move || {
-                if agent && argv.iter().any(|arg| mask.contains(arg.as_bytes())) {
+            let (child, permit) = tokio::task::spawn_blocking(move || {
+                if agent && argv.iter().any(|arg| excluded.contains(arg.as_bytes())) {
                     return Err(ServiceError::invalid(
                         "background command contains a Fleet credential",
                     ));
@@ -560,31 +619,25 @@ impl Registry {
                     .label("background job")
                     .stdin(StdioMode::Null)
                     .env(env)
-                    .stderr_tail_bytes(if agent { CAPTURE } else { TAIL })
+                    .stderr_tail_bytes(TAIL)
                     .private_stderr()
                     .args(argv);
                 if cancel.is_cancelled() || closing.is_cancelled() {
                     return Err(stopped());
                 }
+                access.checked(|| Ok(()))?;
                 let child = supervisor.spawn(spec.cwd(cwd)).map_err(|_| failed())?;
-                Ok((child, permit, mask))
+                Ok((child, permit))
             })
             .await
             .map_err(|_| failed())??;
-            let pipe = child.take_stdout().ok_or_else(failed)?;
             let deadline = Instant::now() + limit;
-            let running = progress.get_or_init(|| Running {
-                child: Arc::new(child),
-                stdout: Mutex::default(),
-                mask,
-                agent,
-            });
-            let _ = notify.send(());
-            collect(running, pipe, deadline, stop, pool, permit).await
+            let _ = notify.send(agent);
+            collect(child, deadline, stop, pool, permit, agent).await
         });
         self.active.push(Slot {
             key: key.clone(),
-            running,
+            agent: false,
             stop: cancel_job,
             started: Some(started),
             worker,
@@ -604,7 +657,7 @@ impl Registry {
         if self
             .active
             .iter()
-            .any(|slot| slot.key == *key && slot.running.get().is_some_and(|run| run.agent))
+            .any(|slot| slot.key == *key && (slot.agent || slot.started.is_some()))
         {
             return Err(missing());
         }
@@ -620,15 +673,13 @@ impl Registry {
             return Err(missing());
         }
         if let Some(slot) = self.active.iter().find(|slot| slot.key == *key) {
-            let running = slot
-                .running
-                .get()
-                .filter(|running| running.agent)
-                .ok_or_else(missing)?;
+            if !slot.agent {
+                return Err(missing());
+            }
             if stop {
                 slot.stop.cancel();
             }
-            return Ok(running.snapshot(key.id.clone()));
+            return Ok(snapshot(key.id.clone(), Lookup::Running));
         }
         match self.lookup(key) {
             Some(Lookup::Complete(output)) if output.agent => {
@@ -660,7 +711,8 @@ impl Registry {
                         continue;
                     };
                     slot.started = None;
-                    if result.is_ok() {
+                    if let Ok(agent) = result {
+                        slot.agent = agent;
                         return Poll::Ready((slot.key.clone(), None));
                     }
                 }
@@ -705,6 +757,7 @@ impl Registry {
                 Some(Err(error)) => Event::Failed(key, error),
                 Some(Ok(output)) => {
                     let status = output.status;
+                    let agent = output.agent;
                     let index = self
                         .results
                         .partition_point(|row| row.1.expires <= output.expires);
@@ -713,7 +766,7 @@ impl Registry {
                         self.results.pop_front();
                     }
                     self.expire();
-                    Event::Finished(key, status)
+                    Event::Finished(key, status, agent)
                 }
             };
         }
@@ -726,53 +779,18 @@ impl Registry {
     }
 }
 
-#[derive(Default)]
-struct Tail {
-    bytes: Vec<u8>,
-    cut: bool,
-}
-
-struct Running {
-    child: Arc<Child>,
-    stdout: Mutex<Tail>,
-    mask: Mask,
-    agent: bool,
-}
-
-impl Running {
-    fn snapshot(&self, id: String) -> BackgroundJob {
-        let (bytes, cut) = {
-            let tail = self.stdout.lock();
-            (tail.bytes.clone(), tail.cut)
-        };
-        let mut stdout = self
-            .mask
-            .apply(String::from_utf8_lossy(&bytes).into_owned());
-        let mut stderr = self.mask.apply(self.child.stderr_tail());
-        BackgroundJob {
-            id,
-            status: JobStatus::Running,
-            stdout_cut: clip(&mut stdout) || cut,
-            stderr_cut: clip(&mut stderr) || self.child.stderr_truncated(),
-            stdout,
-            stderr,
-        }
-    }
-}
-
-async fn drain(mut pipe: impl AsyncRead + Unpin, running: &Running) -> bool {
-    let capacity = if running.agent { CAPTURE } else { TAIL };
+async fn drain(mut pipe: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> bool {
+    let mut cut = false;
     let mut chunk = [0; TAIL];
     loop {
         match pipe.read(&mut chunk).await {
-            Ok(0) => return false,
+            Ok(0) => return cut,
             Err(_) => return true,
             Ok(count) => {
-                let mut tail = running.stdout.lock();
-                let excess = (tail.bytes.len() + count).saturating_sub(capacity);
-                tail.cut |= excess > 0;
-                tail.bytes.drain(..excess);
-                tail.bytes.extend_from_slice(&chunk[..count]);
+                let excess = (bytes.len() + count).saturating_sub(TAIL);
+                cut |= excess > 0;
+                bytes.drain(..excess);
+                bytes.extend_from_slice(&chunk[..count]);
             }
         }
     }
@@ -785,14 +803,14 @@ fn clip(text: &mut String) -> bool {
 }
 
 async fn collect(
-    running: &Running,
-    pipe: impl AsyncRead + Unpin,
+    mut child: Child,
     deadline: Instant,
     stop: CancellationToken,
     pool: Pool,
     permit: Reservation,
+    agent: bool,
 ) -> ServiceResult<Output> {
-    let child = &running.child;
+    let pipe = child.take_stdout().ok_or_else(failed)?;
     let wait = async {
         let expired = tokio::select! {
             biased;
@@ -819,14 +837,15 @@ async fn collect(
         }
         if expired {
             Ok(Status::TimedOut)
-        } else if running.agent {
+        } else if agent {
             Ok(Status::Stopped)
         } else {
             Err(stopped())
         }
     };
+    let mut bytes = Vec::with_capacity(TAIL);
     let (status, stdout_cut) = {
-        let read = drain(pipe, running);
+        let read = drain(pipe, &mut bytes);
         tokio::pin!(wait, read);
         tokio::select! {
             status = &mut wait => {
@@ -836,10 +855,11 @@ async fn collect(
             cut = &mut read => (wait.await?, cut),
         }
     };
-    let result = running.snapshot(String::new());
+    let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
+    let mut stderr = child.stderr_tail();
+    let stderr_cut = child.stderr_truncated();
     if status == Status::ReapUnconfirmed {
         tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
-        let child = Arc::clone(child);
         tokio::spawn(async move {
             if child.wait().await.is_err() {
                 tracing::warn!("background job reap failed; forfeiting both capacity slots");
@@ -849,12 +869,12 @@ async fn collect(
     }
     Ok(Output {
         expires: Instant::now() + RETENTION,
-        agent: running.agent,
+        agent,
         status,
-        stdout_cut: result.stdout_cut || stdout_cut,
-        stderr_cut: result.stderr_cut || status == Status::ReapUnconfirmed,
-        stdout: result.stdout,
-        stderr: result.stderr,
+        stdout_cut: clip(&mut stdout) || stdout_cut,
+        stderr_cut: clip(&mut stderr) || stderr_cut || status == Status::ReapUnconfirmed,
+        stdout,
+        stderr,
     })
 }
 

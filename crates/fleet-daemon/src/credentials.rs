@@ -830,6 +830,16 @@ impl Credentials {
         })
     }
 
+    pub(crate) fn with_job_generation<T>(
+        &self,
+        session: SessionId,
+        generation: u64,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inner = self.inner.lock();
+        (inner.issued.get(&session)?.generation == generation).then(action)
+    }
+
     pub(crate) fn job_credential(
         &self,
         session: SessionId,

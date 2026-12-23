@@ -377,6 +377,7 @@ pub struct TestPause<T = ()>(Mutex<HashMap<SessionId, TestPauseArmed<T>>>);
 pub struct ClosePauses {
     pub observed: TestPause,
     pub retrying: TestPause,
+    pub job_inspection: TestPause,
 }
 
 #[cfg(feature = "test-support")]

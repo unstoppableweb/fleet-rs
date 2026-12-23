@@ -312,7 +312,46 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
             panic!()
         };
         assert_eq!(job.status, JobStatus::Running);
-        assert_eq!(sessions.run_idle_park().await, 1);
+        if end == "finish" {
+            use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let _binding = kernel
+                .deps
+                .credentials
+                .bind_process(pid, start_time, session, FullAccess);
+            let mut agent = RequestCtx::internal();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(session),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let (queued, release) = sessions.close_pauses().job_inspection.arm(session);
+            let read = kernel.handle(
+                &agent,
+                RequestBody::BackgroundJob {
+                    session,
+                    action: BackgroundAction::Get { id: job.id.clone() },
+                },
+            );
+            let park = async {
+                queued.await.unwrap();
+                assert_eq!(sessions.run_idle_park().await, 1);
+                release.send(()).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(read, park) })
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+            assert!(
+                call(BackgroundAction::Get { id: job.id.clone() })
+                    .await
+                    .is_ok()
+            );
+        } else {
+            assert_eq!(sessions.run_idle_park().await, 1);
+        }
         let state = sessions.get(session).await.unwrap().state;
         assert_eq!(state, SessionState::Parked);
         assert_eq!(supervisor.live_count(), 1);
@@ -449,6 +488,19 @@ async fn background_command_requires_an_unambiguous_live_full_access_owner() {
             .status,
         JobStatus::Running
     );
+    let (queued, release) = kernel.sessions.close_pauses().job_inspection.arm(owner);
+    let stop = kernel.run_background_command(&agent, BackgroundCommand::Stop(job.id.clone()));
+    let replace = async {
+        queued.await.unwrap();
+        let (_, next) = credentials.issue(owner);
+        release.send(()).unwrap();
+        next
+    };
+    let (result, _next) = tokio::time::timeout(WAIT, async { tokio::join!(stop, replace) })
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(supervisor.live_count(), 1);
     drop(binding);
     let _other = credentials.bind_process(pid, start_time, other, PermissionMode::FullAccess);
     assert!(kernel.run_background_command(&agent, get()).await.is_err());

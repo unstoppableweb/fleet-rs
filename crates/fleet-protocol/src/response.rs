@@ -43,7 +43,7 @@ pub enum JobStatus {
     ReapUnconfirmed,
 }
 
-/// Owner-only result. Legacy jobs return empty tails until completion.
+/// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
     pub id: String,
