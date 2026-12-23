@@ -5541,6 +5541,23 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   (github.com only); a `Local` project's checkout `remote.origin.url`, read
   with one `git config` per project and re-read on `ProjectUpserted`.
   Anything else is not tracked.
+- **Live reads**: `fleet run gh pr view` requires a running daemon. The
+  `github_pr_view` method accepts a repository, a positive number and a fixed
+  field list. It does not accept a query, endpoint or GitHub credential.
+  The local person or a live local session with matching credential and
+  dedicated process evidence and effective full access may read any tracked
+  repository. Remote, internal and uncertain callers cannot use the method.
+  The poller indexes Ready projects by repository. The daemon checks the
+  current project source before the request and before delivery. It checks
+  session authority, repository membership and broker credential generation
+  again at the first socket write.
+  The shared broker uses its background lane to respect the quota reserve
+  and return a retry time instead of waiting through a rate stop. Each
+  GraphQL page checks the canonical repository, PR number and head OID.
+  Only `statusCheckRollup` needs commit and context data. Its last commit
+  must match the head on every page. A partial response, more than 10,000
+  checks, an oversized response or a timeout fails the read. No live read
+  uses the projection as a fallback or publishes a result to the event bus.
 - **Tracking**: a Ready worktree on a branch of a GitHub project is a
   `BranchKey{repo, branch}` (detached HEADs are not), fed from the worktree
   index once at start and then from bus events in O(1) each:

@@ -698,7 +698,7 @@ impl Conn {
             Arc::clone(&self.shared.kernel),
             self.shared
                 .kernel
-                .mcp_list_guard(&ctx, &body, &self.shared.stop),
+                .local_read_guard(&ctx, &body, &self.shared.stop),
             ctx,
             self.lifecycle_caller.clone(),
             id,
@@ -1048,7 +1048,7 @@ impl CreateSubscription {
 )]
 async fn run_request(
     kernel: Arc<Kernel>,
-    mut list: Option<crate::kernel::McpListGuard>,
+    mut list: Option<crate::kernel::LocalReadGuard>,
     ctx: RequestCtx,
     lifecycle_caller: crate::ctx::Caller,
     id: u64,
@@ -1146,6 +1146,7 @@ async fn run_request(
     let message = if matches!(
         &reply.result,
         Ok(ResponseBody::ToolResult { .. }
+            | ResponseBody::GithubRead(_)
             | ResponseBody::SessionMcpServers(_)
             | ResponseBody::SessionMcpToolResult(_))
     ) {
@@ -1321,7 +1322,7 @@ async fn queued_reply(
             WAIT,
             run_request(
                 Arc::clone(&kernel),
-                kernel.mcp_list_guard(&ctx, &body, &kernel.deps.shutdown),
+                kernel.local_read_guard(&ctx, &body, &kernel.deps.shutdown),
                 ctx,
                 caller.clone(),
                 42,
@@ -2158,7 +2159,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             let before = supervisor.live_count();
             let body = call("docs", "search", true);
             let server_stop = CancellationToken::new();
-            let mut guard = kernel.mcp_list_guard(ctx, &body, &server_stop);
+            let mut guard = kernel.local_read_guard(ctx, &body, &server_stop);
             let work = kernel.handle_with_create_id(ctx, body.clone(), None, None, guard.as_mut());
             let trigger = async {
                 while !ready.exists() {
@@ -2373,6 +2374,69 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             assert_eq!(error.message, "managed MCP catalog unavailable");
         }
         drop(db);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_read_caller_and_scope() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+        let read = async |ctx: &RequestCtx| {
+            rig.kernel
+                .handle(
+                    ctx,
+                    RequestBody::GithubPrView {
+                        repo: "acme/untracked".into(),
+                        number: 42,
+                        fields: vec!["title".into()],
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code
+        };
+        let mut ctx = rig.ctx.clone();
+        assert_eq!(read(&ctx).await, ErrorCode::NotFound);
+        ctx.caller = Caller::Person;
+        assert_eq!(read(&ctx).await, ErrorCode::NotFound);
+        for caller in [
+            Caller::Internal,
+            Caller::Remote(RemoteCaller { controller: None }),
+            Caller::Unverified {
+                conflicting_session_evidence: false,
+            },
+            Caller::Unverified {
+                conflicting_session_evidence: true,
+            },
+            Caller::Session(SessionCaller {
+                session: Some(rig.id),
+                harness: Some(rig.root),
+                evidence: Evidence::Tree,
+            }),
+            Caller::Session(SessionCaller {
+                session: Some(rig.id),
+                harness: None,
+                evidence: Evidence::Credential,
+            }),
+        ] {
+            ctx.caller = caller;
+            assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        }
+        ctx = rig.ctx.clone();
+        ctx.tool_credential_generation = None;
+        assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        ctx.tool_credential_generation = rig
+            .ctx
+            .tool_credential_generation
+            .map(|generation| generation + 1);
+        assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        ctx = rig.ctx.clone();
+        ctx.list_peer = None;
+        assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        rig.kernel
+            .deps
+            .credentials
+            .lower_floor(rig.root, PermissionMode::Ask);
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
         rig.kernel.shutdown().await;
     }
 

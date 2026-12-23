@@ -645,7 +645,7 @@ impl Github {
         }
     }
 
-    fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.inner
             .generation
             .load(std::sync::atomic::Ordering::Acquire)

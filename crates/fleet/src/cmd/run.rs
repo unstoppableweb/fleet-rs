@@ -78,6 +78,7 @@ fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
 
 pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     let (name, arguments) = match command {
+        RunCommand::Gh { command } => return Ok(github(ctx, command).await),
         RunCommand::Mcp { server: None, .. } => return list_mcp(ctx).await,
         RunCommand::Mcp {
             server: Some(server),
@@ -120,6 +121,73 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
+    use crate::cli::{GhCommand, GhPrCommand};
+    use fleet_core::pull_request::{PR_VIEW_FIELDS, github_repo_parts};
+    use fleet_protocol::response::GithubRead;
+
+    let GhCommand::Pr {
+        command: GhPrCommand::View { number, repo, json },
+    } = command;
+    if github_repo_parts(&repo).is_none() {
+        out::note("Specify a repository as OWNER/REPO.");
+        return ExitCode::from(2);
+    }
+    let mut fields = Vec::new();
+    for name in json.split(',').map(str::trim) {
+        if !PR_VIEW_FIELDS.contains(&name) {
+            out::note(&format!(
+                "Unknown field. Available fields: {}",
+                PR_VIEW_FIELDS.join(", ")
+            ));
+            return ExitCode::from(2);
+        }
+        if !fields.iter().any(|field| field == name) {
+            fields.push(name.to_owned());
+        }
+    }
+    let request = async {
+        let client = ctx.running_client().await.ok()??;
+        client
+            .request(RequestBody::GithubPrView {
+                repo,
+                number,
+                fields,
+            })
+            .await
+            .ok()
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(65), request).await;
+    let Ok(Some(ResponseBody::GithubRead(read))) = result else {
+        out::note(
+            "Cannot read the pull request. Check the running daemon, local access, tracked repository and GitHub connection.",
+        );
+        return ExitCode::from(70);
+    };
+    match read {
+        GithubRead::View { fields } => {
+            if fields
+                .get("headRefOid")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                || out::json(&fields).is_err()
+            {
+                out::note("Cannot return the pull request data.");
+                return ExitCode::from(70);
+            }
+            ExitCode::SUCCESS
+        }
+        GithubRead::Quota { retry_at } => {
+            out::note(&format!("GitHub quota stop. Retry at {}.", retry_at.utc()));
+            ExitCode::from(75)
+        }
+        GithubRead::HeadChanged => {
+            out::note("The pull request head changed or the checks refer to a different head.");
+            ExitCode::from(76)
+        }
+    }
 }
 
 async fn call_mcp(

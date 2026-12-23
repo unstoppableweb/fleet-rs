@@ -257,6 +257,29 @@ project   a repository fleet knows (it keeps its own bare mirror)
   If the agent lists one mode, an explicit request for a different mode
   returns `InvalidRequest` without launching the agent.
 
+## Read a live GitHub pull request
+
+Use `fleet run gh pr view <number> -R OWNER/REPO --json <fields>` with a running daemon.
+For example, `fleet run gh pr view 42 --repo acme/widgets --json state,mergeCommit,statusCheckRollup`.
+Only a local person or a verified local session with full access can read a repository that Fleet tracks on github.com.
+The session needs a matching credential and process tree. The repository need not belong to the session's project.
+The daemon uses its GitHub account and shared quota. Do not supply GitHub credentials.
+
+Give one comma-separated list: `number`, `state`, `isDraft`, `headRefOid`, `baseRefName`, `mergeable`,
+`mergeStateStatus`, `mergeCommit`, `statusCheckRollup`, `url`, `title`.
+The command prints one fresh JSON object. It always includes `headRefOid`.
+This command takes a value after `--json`. It does not support queries or templates.
+Fleet reads all requested check pages or returns an error. It never substitutes the cached worktree status.
+
+Exit codes for `fleet run gh`:
+
+- `0`: success. A failed check in a PR view does not change this code.
+- `1`: reserved for a failed check. PR view never returns this code.
+- `2`: usage error or unknown field. An unknown field prints the allowed names.
+- `70`: access, authority, network or other error, including an unavailable daemon.
+- `75`: quota stop. Wait until the UTC reset or retry time on stderr.
+- `76`: the head changed or a page contains data for different heads. Discard the read and request a new view.
+
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
@@ -335,7 +358,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Every command starts the daemon if it is not running, except
-  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
+  `fleet run gh`, `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
   `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
@@ -469,7 +492,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   starts, or restarts, the daemon of any root in that chain. If it is down,
   commands fail with "the person must start fleet", and `fleet daemon start
   --foreground` and `fleet daemon restart` refuse before stopping anything.
-  Ask the person; do not start it yourself. Neither `fleet run tool` nor `fleet run mcp` starts a daemon,
+  Ask the person to start it. No `fleet run` command starts a daemon,
   even in another root. Other commands keep their usual startup behavior in
   another root (`FLEET_HOME=$(mktemp -d)` for experiments). That daemon
   stays in your session: it takes you for its person and its agents for
@@ -525,14 +548,14 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
-  `fleet run tool` and `fleet run mcp` select one root in this order: `--home`, `$FLEET_HOME`,
+  All `fleet run` commands select one root in this order: `--home`, `$FLEET_HOME`,
   the first nonempty path in `$FLEET_SESSION_HOME`, then `~/.fleet`.
   The marker `?` means the session path list is unavailable.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
-- Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
+- Exit codes except for `fleet run gh`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer

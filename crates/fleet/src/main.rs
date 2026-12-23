@@ -105,7 +105,7 @@ async fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return parse_failed(&error),
     };
-    let as_json = cli.json;
+    let as_json = cli.json.is_some();
     let extended_delivery = match &cli.command {
         cli::Command::Session {
             command: cli::SessionCommand::Steer { .. },

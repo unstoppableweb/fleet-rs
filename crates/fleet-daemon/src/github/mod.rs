@@ -2,7 +2,7 @@
 //!
 //! The driver owns the planner and the indexes it needs to react to project,
 //! worktree, and status events. Listings only take an O(1) lookup in the
-//! shared pull-request projection; no request path talks to GitHub.
+//! shared pull-request projection. Explicit live reads share the driver's broker.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::bus::{Delivery, EventBus, Subscription};
+use crate::error::{ServiceError, ServiceResult};
 use crate::worktrees::WorktreeService;
 
 const COMMAND_CAPACITY: usize = 64;
@@ -52,6 +53,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct Projection {
+    repositories: HashMap<RepoId, HashSet<ProjectId>>,
     pull_requests: HashMap<WorktreeId, Box<PullRequest>>,
     status: GithubStatus,
 }
@@ -80,6 +82,7 @@ impl Service {
                 bus,
                 shutdown,
                 projection: RwLock::new(Projection {
+                    repositories: HashMap::new(),
                     pull_requests: HashMap::new(),
                     status: GithubStatus {
                         auth: GithubAuth::NoToken,
@@ -118,6 +121,32 @@ impl Service {
         self.inner.projection.read().status.clone()
     }
 
+    fn track_repo(&self, id: ProjectId, old: Option<RepoId>, new: Option<&RepoId>) {
+        let mut projection = self.inner.projection.write();
+        let repositories = &mut projection.repositories;
+        if let Some(old) = old
+            && let Some(ids) = repositories.get_mut(&old)
+        {
+            ids.remove(&id);
+            if ids.is_empty() {
+                repositories.remove(&old);
+            }
+        }
+        if let Some(repo) = new {
+            repositories.entry(repo.clone()).or_default().insert(id);
+        }
+    }
+
+    async fn resolve_repo(&self, project: &Project) -> Option<RepoId> {
+        if !project.is_ready() {
+            return None;
+        }
+        match &project.source {
+            ProjectSource::Remote { url } => parse_github_remote(url),
+            ProjectSource::Local { path } => resolve_local_repo(&self.inner.git, path).await,
+        }
+    }
+
     /// Requests an interactive refresh without waiting for GitHub. A full or
     /// stopped driver drops this hint; normal polling still refreshes state.
     pub fn refresh(&self, ids: &[WorktreeId]) {
@@ -125,6 +154,109 @@ impl Service {
             .inner
             .commands_tx
             .try_send(Command::Refresh { ids: ids.to_vec() });
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReadScope {
+    service: Service,
+    repo: RepoId,
+    project: Option<ProjectId>,
+    generation: Option<u64>,
+}
+
+impl ReadScope {
+    pub(crate) fn new(service: Service, repo: &str) -> ServiceResult<Self> {
+        let (owner, name) = fleet_core::pull_request::github_repo_parts(repo)
+            .ok_or_else(|| ServiceError::invalid("expected OWNER/REPO"))?;
+        Ok(Self {
+            service,
+            repo: RepoId::new(owner, name),
+            project: None,
+            generation: None,
+        })
+    }
+
+    pub(crate) async fn bind(&mut self) -> ServiceResult<()> {
+        let candidates = self
+            .service
+            .inner
+            .projection
+            .read()
+            .repositories
+            .get(&self.repo)
+            .cloned()
+            .unwrap_or_default();
+        for id in candidates {
+            if self.tracked(id).await? {
+                self.project = Some(id);
+                return Ok(());
+            }
+        }
+        Err(ServiceError::not_found("tracked GitHub repository"))
+    }
+
+    async fn tracked(&self, id: ProjectId) -> ServiceResult<bool> {
+        let project = self
+            .service
+            .inner
+            .store
+            .read(move |conn| projects::get(conn, id))
+            .await
+            .map_err(|_| ServiceError::unavailable("cannot read GitHub project"))?;
+        let Some(project) = project else {
+            return Ok(false);
+        };
+        Ok(self.service.resolve_repo(&project).await.as_ref() == Some(&self.repo))
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        let inner = &self.service.inner;
+        self.generation
+            .is_none_or(|generation| generation == inner.github.generation())
+            && self.project.is_none_or(|id| {
+                inner
+                    .projection
+                    .read()
+                    .repositories
+                    .get(&self.repo)
+                    .is_some_and(|ids| ids.contains(&id))
+            })
+    }
+
+    pub(crate) async fn recheck(&self) -> ServiceResult<()> {
+        if self.generation.is_some()
+            && let Some(id) = self.project
+            && !self.tracked(id).await?
+        {
+            return Err(ServiceError::not_found("tracked GitHub repository"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn view(
+        &mut self,
+        number: i32,
+        fields: &[String],
+    ) -> ServiceResult<fleet_protocol::response::GithubRead> {
+        use fleet_protocol::response::GithubRead;
+        if self.project.is_none() || !self.current() {
+            return Err(ServiceError::not_found("tracked GitHub repository"));
+        }
+        let broker = &self.service.inner.github;
+        let response = broker.pr_view(&self.repo, number, fields).await;
+        self.generation = Some(broker.generation());
+        match response {
+            Ok((generation, fields)) => {
+                self.generation = Some(generation);
+                Ok(GithubRead::View { fields })
+            }
+            Err(GithubError::RateLimited { retry_at, .. }) => Ok(GithubRead::Quota { retry_at }),
+            Err(GithubError::HeadChanged) => Ok(GithubRead::HeadChanged),
+            Err(_) => Err(ServiceError::unavailable(
+                "cannot read the GitHub pull request",
+            )),
+        }
     }
 }
 
@@ -660,11 +792,12 @@ impl Driver {
     }
 
     async fn upsert_project(&mut self, project: Project) {
-        let repo = self.resolve_repo(&project).await;
+        let repo = self.service.resolve_repo(&project).await;
         let id = project.id;
-        let changed = self.projects.get(&id) != Some(&repo);
-        self.projects.insert(id, repo);
-        if changed {
+        let previous = self.projects.insert(id, repo.clone());
+        if previous.as_ref() != Some(&repo) {
+            self.service
+                .track_repo(id, previous.flatten(), repo.as_ref());
             let ids: Vec<WorktreeId> = self
                 .project_worktrees
                 .get(&id)
@@ -680,20 +813,9 @@ impl Driver {
         self.refresh_projection_status();
     }
 
-    async fn resolve_repo(&self, project: &Project) -> Option<RepoId> {
-        if !project.is_ready() {
-            return None;
-        }
-        match &project.source {
-            ProjectSource::Remote { url } => parse_github_remote(url),
-            ProjectSource::Local { path } => {
-                resolve_local_repo(&self.service.inner.git, path).await
-            }
-        }
-    }
-
     fn remove_project(&mut self, id: ProjectId) {
-        self.projects.remove(&id);
+        self.service
+            .track_repo(id, self.projects.remove(&id).flatten(), None);
         let worktrees: Vec<WorktreeId> = self
             .project_worktrees
             .get(&id)

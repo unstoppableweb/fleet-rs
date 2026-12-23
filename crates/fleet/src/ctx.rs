@@ -48,7 +48,7 @@ impl Ctx {
         .and_then(|homes| homes.into_iter().next());
         Self {
             paths: Paths::resolve(home.or(session_home.as_deref())),
-            json: cli.json,
+            json: cli.json.is_some(),
             spawn: SpawnOptions {
                 fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
                 ..SpawnOptions::default()

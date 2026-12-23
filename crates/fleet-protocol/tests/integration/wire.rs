@@ -2169,6 +2169,8 @@ fn golden_json_requests() {
                 acp_binding_id + 9
             } else if matches!(&body, RequestBody::CallSessionMcpTool(_)) {
                 acp_binding_id + 10
+            } else if matches!(&body, RequestBody::GithubPrView { .. }) {
+                acp_binding_id + 11
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {

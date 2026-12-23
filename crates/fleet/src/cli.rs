@@ -29,8 +29,8 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "DIR", env = "FLEET_HOME")]
     pub(crate) home: Option<PathBuf>,
     /// Machine-readable output: JSON (JSON lines for streams).
-    #[arg(long, global = true)]
-    pub(crate) json: bool,
+    #[arg(long, global = true, num_args = 0, default_missing_value = "true")]
+    pub(crate) json: Option<String>,
     /// The fleetd binary to start when no daemon runs (default: $FLEETD_BIN,
     /// next to this executable, then PATH).
     #[arg(
@@ -84,7 +84,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Run a Fleet operation from a live local session.
+    /// Run a local Fleet operation through a running daemon.
     Run {
         #[command(subcommand)]
         command: RunCommand,
@@ -986,6 +986,11 @@ pub(crate) struct PluginToggles {
 
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
+    /// Read live GitHub data through Fleet's broker.
+    Gh {
+        #[command(subcommand)]
+        command: GhCommand,
+    },
     #[command(
         about = "List permitted managed stdio servers for this Claude session or call a permitted tool. Returns JSON."
     )]
@@ -1009,10 +1014,36 @@ pub(crate) enum RunCommand {
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
         })
     }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GhCommand {
+    /// Read a pull request.
+    Pr {
+        #[command(subcommand)]
+        command: GhPrCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GhPrCommand {
+    /// Read a tracked pull request. Always includes headRefOid.
+    #[command(
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+    )]
+    View {
+        #[arg(value_parser = clap::value_parser!(i32).range(1..))]
+        number: i32,
+        #[arg(short = 'R', long, value_name = "OWNER/REPO")]
+        repo: String,
+        #[arg(long, value_name = "FIELDS", help = format!("Comma-separated fields: {}", fleet_core::pull_request::PR_VIEW_FIELDS.join(", ")))]
+        json: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

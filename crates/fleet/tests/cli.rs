@@ -55,7 +55,7 @@ fn run_gh_pr_view_usage_and_offline() {
     let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
     let offline = invoke(&["--json", "title"]);
     assert_eq!(offline.status.code(), Some(70));
-    assert!(offline.stdout.is_empty());
+    assert_eq!(offline.stdout, b"");
     assert!(fleet.daemon_pid().is_none());
     let unknown = invoke(&["--json", "title,body"]);
     assert_eq!(unknown.status.code(), Some(2));
@@ -89,6 +89,58 @@ fn run_mcp_compat() {
     let output = fleet.output_with_stdin(&["run", "mcp", "docs", "get", "-"], &input);
     assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the limit"));
     assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_gh_pr_view_output() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody};
+    use serde_json::json;
+
+    let args = [
+        "run",
+        "gh",
+        "pr",
+        "view",
+        "42",
+        "--json",
+        "title,mergeCommit",
+        "-R",
+        "acme/widgets",
+    ];
+    let request = RequestBody::GithubPrView {
+        repo: "acme/widgets".into(),
+        number: 42,
+        fields: vec!["title".into(), "mergeCommit".into()],
+    };
+    let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
+    let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
+    for (reply, code) in [
+        (read(json!({"kind":"view","fields":object})), 0),
+        (
+            read(json!({"kind":"quota","retry_at":1700000000000_i64})),
+            75,
+        ),
+        (read(json!({"kind":"head_changed"})), 76),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            70,
+        ),
+    ] {
+        let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
+        assert_eq!(output.status.code(), Some(code));
+        if code == 0 {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                object
+            );
+        } else {
+            assert_eq!(output.stdout, b"");
+            assert!(!output.stderr.is_empty());
+            if code == 75 {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            }
+        }
+    }
 }
 
 #[tokio::test]
