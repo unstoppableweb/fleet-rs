@@ -162,7 +162,7 @@ impl FakeWatchSource {
         .await;
     }
 
-    async fn emit(&self, dir: &Path, event: WatchEvent) {
+    pub async fn emit(&self, dir: &Path, event: WatchEvent) {
         let key = key(dir);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let sender = loop {

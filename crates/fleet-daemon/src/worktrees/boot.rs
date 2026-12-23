@@ -8,7 +8,7 @@ use compact_str::CompactString;
 use fleet_core::group::WorktreeGroup;
 use fleet_core::model::{Project, Worktree, WorktreeOrigin, WorktreeState};
 use fleet_core::{ProjectId, Timestamp, WorktreeGroupId, WorktreeId};
-use fleet_git::{Priority, attach, worktree};
+use fleet_git::{attach, worktree};
 use fleet_store::worktrees::GitAttachment;
 use fleet_store::{MAX_PAGE_LIMIT, Page, WriteCmd, kv, projects, worktrees};
 use futures::StreamExt as _;
@@ -424,9 +424,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .map(|e| (e.row.id, e.row.path.clone()))
         .collect();
     let count = targets.len();
-    for (id, path) in targets {
-        inner.scheduler.mark_dirty(id, path, Priority::Background);
-    }
+    inner.mark_group("boot", 0, targets);
     tracing::info!(
         worktrees = inner.state.read().len(),
         restored_from_snapshot = restored.len(),

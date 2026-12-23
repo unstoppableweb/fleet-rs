@@ -178,6 +178,51 @@ async fn queued_duplicates_collapse_and_latest_path_wins() -> Result<()> {
 }
 
 #[tokio::test]
+async fn sweep_yields_to_live_late_and_promoted_keys() -> Result<()> {
+    let rig = Rig::with_script(|_, _| "printf '# branch.head main\\0'".into())?;
+    let (results, mut updates) = mpsc::channel(1);
+    let gate = results.clone().reserve_owned().await?;
+    let (started, mut starts) = mpsc::channel(16);
+    let sched = StatusScheduler::<u32>::with_diff_inputs(
+        rig.runner.clone(),
+        5,
+        results,
+        std::sync::Arc::new(move |key| {
+            started.try_send(*key).unwrap();
+            None
+        }),
+    );
+    let path = rig.dir("checkout")?;
+    for key in 1..=12 {
+        sched.mark_sweep(key, path.clone());
+    }
+    sched.mark_dirty(0, path.clone(), Priority::Background);
+    sched.mark_sweep(0, path.clone());
+    for expected in [0, 1, 2] {
+        let next = tokio::time::timeout(SIGNAL_WAIT, starts.recv()).await?;
+        assert_eq!(next, Some(expected));
+    }
+    for (key, priority) in [(13, Priority::Background), (12, Priority::Visible)] {
+        sched.mark_dirty(key, path.clone(), priority);
+        let next = tokio::time::timeout(SIGNAL_WAIT, starts.recv()).await?;
+        assert_eq!(next, Some(key));
+    }
+    sched.mark_sweep(1, path.clone());
+    sched.mark_dirty(1, path, Priority::Background);
+    drop(gate);
+    let mut keys: Vec<_> = collect(&mut updates, 15)
+        .await
+        .into_iter()
+        .map(|update| update.key)
+        .collect();
+    tokio::time::timeout(SIGNAL_WAIT, sched.wait_idle()).await?;
+    keys.sort_unstable();
+    assert_eq!(keys, [0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert!(updates.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn priority_order_and_upgrade() -> Result<()> {
     let rig = Rig::new("0.2")?;
     let (sched, mut rx) = scheduler(&rig, 1);

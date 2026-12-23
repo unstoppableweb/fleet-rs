@@ -2001,6 +2001,53 @@ async fn attached_main_commit_refreshes_the_local_fallback_base() -> TestResult 
 }
 
 #[tokio::test]
+async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResult {
+    let env = Env::new().await?;
+    let source = env.source_path("overflow");
+    init_source(&source)?;
+    let project = env.add_project(&source).await?;
+    let mut ids = Vec::new();
+    for branch in ["one", "two", "live", "three", "four"] {
+        let id = env.create_branch(project.id, branch).await?;
+        wait_status(&env.kernel, id).await?;
+        ids.push(id);
+    }
+    let service = &env.kernel.worktrees;
+    let live = ids[2];
+    let lease = service.lease(live)?;
+    tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
+    let before = env.log.dirs_of("status");
+    let log = env.root.join("waves");
+    let _trace = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log)?))
+            .finish(),
+    );
+    let mut sub = env.subscribe()?;
+    std::fs::write(service.get(live).await?.path.join("root.txt"), "new")?;
+    env.watch
+        .emit(&project.mirror_path, fleet_git::WatchEvent::Overflow)
+        .await;
+    wait_status_event(&mut sub, live, "leased checkout").await?;
+    tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
+    let after = env.log.dirs_of("status");
+    assert_eq!(before.len(), ids.len());
+    for (path, count) in before {
+        assert_eq!(after[&path], count + 1);
+    }
+    let waves = std::fs::read_to_string(log)?;
+    assert!(
+        waves.contains("cause=\"overflow\" background=1 sweep=4"),
+        "{waves}"
+    );
+    assert!(waves.contains("sweep_runs=4"), "{waves}");
+    drop(lease);
+    env.kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn status_events_include_changed_diff_and_unchanged_rescans_are_silent() -> TestResult {
     let env = Env::new().await?;
     let source = env.source_path("events");

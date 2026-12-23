@@ -5471,7 +5471,10 @@ updates instead:
   merge base moves only if the base newly contains some of HEAD's commits), one
   whose count changed, or that has no provenance yet (it committed since the
   last pass, or is new), rescans alone; a non-fast-forward move, a replaced
-  base or older git re-marks the repository's worktrees at Background priority.
+  base or older git re-marks the repository's worktrees. For tracking, overflow
+  and the initial boot batch, leased rows keep Background priority. Other rows
+  use the lowest status queue. At most two sweep scans run at once so a batch
+  cannot fill a large Git budget. A normal mark promotes a queued sweep key.
   The resolved base is kept per repository, so a worktree created into a
   repository that already has one copies it with no ref walk (only the first
   worktree of a repository pays a tracking pass), and creates do that work
