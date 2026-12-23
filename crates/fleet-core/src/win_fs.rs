@@ -5123,11 +5123,17 @@ pub(crate) mod tests {
         );
         assert!(prepare_verbatim_root(&to_w("relative")).is_err());
         let tmp = tempfile::tempdir().unwrap();
-        let (drive, _) = parse_local_drive_path(tmp.path()).unwrap();
+        let prefix = match tmp.path().components().next() {
+            Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().into_owned(),
+            other => panic!("unexpected root {other:?}"),
+        };
         LAST_ROOT_OPEN_PATH.with(|s| s.borrow_mut().clear());
         assert!(open_dir_walk_no_follow(tmp.path()).is_ok());
         let opened = LAST_ROOT_OPEN_PATH.with(|s| s.borrow().clone());
-        let expected_root = to_w(&format!(r"\\?\{}:\", char::from(drive)));
+        let expected_root = to_w(&format!(
+            r"\\?\{}\",
+            prefix.strip_prefix(r"\\?\").unwrap_or(&prefix)
+        ));
         assert_eq!(opened, expected_root);
     }
 }

@@ -1681,8 +1681,8 @@ mod tests {
     fn an_inherited_credential_is_the_person_only_for_another_home() {
         let nonce = Nonce::random();
         let inherited = SessionCredential::generate(SessionId::new());
-        let mine = Path::new("/fleet/test/home").to_path_buf();
-        let other = Path::new("/fleet/test/other-home").to_path_buf();
+        let mine = std::path::absolute(Path::new("/fleet/test/home")).unwrap();
+        let other = std::path::absolute(Path::new("/fleet/test/other-home")).unwrap();
         let check = |registry: &Credentials| registry.check(&proof(&inherited, &nonce), &nonce);
         // A test daemon an agent started for another root: its creator is its
         // person, and its own agents learn the whole chain above them.
