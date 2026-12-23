@@ -54,26 +54,36 @@ pub async fn status(
 pub async fn status_for_removal(
     git: &GitRunner,
     path: &Path,
-) -> Result<(WorktreeStatus, String), GitError> {
+) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
     let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
     if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
         return Err(GitError::InvalidInput("incomplete git status".into()));
     }
-    let mut paths = crate::parse::status_paths(&raw)?.paths;
+    let mut paths = status_paths(&raw)?.paths;
     paths.truncate(5);
-    Ok((status, format!("{paths:?}")))
+    Ok((status, paths))
 }
 
-/// After clean status, regular files outside the index are ignored by Git.
-/// Reuse the submodule check's index listing rather than walking ignored trees.
+pub fn dirty_reason(paths: Vec<PathBuf>) -> String {
+    let names = file_names(paths);
+    format!("it has uncommitted changes: {names}. Use --force to remove it anyway")
+}
+
+fn file_names(paths: impl IntoIterator<Item = PathBuf>) -> String {
+    paths
+        .into_iter()
+        .map(|path| path.to_string_lossy().escape_debug().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub async fn check_removal_files(
     runner: &GitRunner,
     worktree: &Path,
     admin: &Path,
 ) -> Result<(), String> {
-    const UNCHECKED: &str = "Not removed. Fleet could not check ignored files.";
-    const MODULES: &str =
-        "Not removed. The checkout may have local submodule data. Use --force to remove it anyway.";
+    const MODULES: &str = "it may have local submodule data. Use --force to remove it anyway";
+    const UNKNOWN: &str = "Fleet could not check ignored files. Use --force to remove it anyway";
     let present = |path| async move {
         !tokio::fs::symlink_metadata(path)
             .await
@@ -84,7 +94,7 @@ pub async fn check_removal_files(
     }
     let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
     // If index output exceeds the limit, refuse removal rather than use partial results.
-    let out = runner.run(call).await.map_err(|_| UNCHECKED)?;
+    let out = runner.run(call).await.map_err(|_| UNKNOWN)?;
     for link in crate::reuse::gitlinks(&out.stdout) {
         let child = worktree.join(crate::parse::path_from_bytes(link));
         if present(child.join(".git")).await {
@@ -96,13 +106,13 @@ pub async fn check_removal_files(
         .await
         .ok()
         .flatten()
-        .ok_or(UNCHECKED)?;
+        .ok_or(UNKNOWN)?;
     if names.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "Not removed. Git ignores these files, and they would be deleted: {names}. \
-         Move them away or delete them, then remove the worktree again."
+        "Git ignores these files, and they would be deleted: {names}. \
+        Move them away or delete them, then remove the worktree again."
     ))
 }
 
@@ -126,17 +136,13 @@ fn ignored_files(root: &Path, index: &[u8]) -> Option<String> {
             && !tracked.contains(name.as_encoded_bytes())
             && entry.file_type().ok()?.is_file()
         {
-            names.insert(name);
+            names.insert(PathBuf::from(name));
             if names.len() > 5 {
                 names.pop_last();
             }
         }
     }
-    let names: Vec<_> = names
-        .iter()
-        .map(|name| name.to_string_lossy().escape_debug().to_string())
-        .collect();
-    Some(names.join(", "))
+    Some(file_names(names))
 }
 
 /// Computes status and line statistics, reusing committed and uncommitted

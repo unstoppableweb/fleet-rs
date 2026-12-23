@@ -933,13 +933,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
 - Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
   are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
-  Fleet checks again beside the original path. If it cannot restore the checkout,
-  inspect files and staged changes at the reported path before unlocking it.
-  Ignored regular files at the top level except `.DS_Store` also stop removal.
-  Fleet names up to five. Leave them for the person to move or delete.
+  Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
+  Ignored top-level regular files except `.DS_Store` also stop removal. Leave
+  them for the person to move or delete. In a batch, skip to the next worktree.
+  Do not repeat with force without the word of the person.
   `--force` can discard uncommitted work. Confirm with the user first.
-  Do not repeat with force without the word of the person. In a batch, report
-  the skipped worktree and continue with the next one.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;

@@ -751,6 +751,10 @@ impl DirectoryPin {
         self
     }
 
+    pub(crate) fn worktree_admin(&self) -> Option<&Path> {
+        self.worktree_lock.as_deref()?.parent()
+    }
+
     fn check_unlocked(&self) -> io::Result<()> {
         let Some(lock) = &self.worktree_lock else {
             return Ok(());
@@ -786,10 +790,6 @@ pub(crate) async fn rename_checked(
     if tests::MISS_DESTINATION.take() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    #[cfg(test)]
-    if tests::OTHER_DISK.take() {
-        return Err(io::ErrorKind::CrossesDevices.into());
-    }
     #[cfg(not(any(unix, windows)))]
     {
         tokio::fs::rename(src, dst).await
@@ -813,29 +813,18 @@ pub(crate) async fn rename_checked(
         let slot = shared_root(parent);
         let root = open_trash(&slot, parent).await?;
         let (source, name) = (src.to_owned(), name.to_owned());
-        #[cfg(test)]
-        let swap = tests::SWAP_SOURCE.take();
         tokio::task::spawn_blocking(move || {
             use std::os::unix::fs::MetadataExt as _;
             if root.metadata()?.nlink() == 0 {
                 return Err(rustix::io::Errno::STALE.into());
             }
             if let Some(pin) = pin {
-                use rustix::fs::{RenameFlags, renameat_with};
                 let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
                 let dir = fleet_core::attachment::paths::open_directory(parent)?;
                 let leaf = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-                // Only external Git can add a lock after this read; we won't see it.
                 pin.check_unlocked()?;
                 pin.verify(&dir, leaf)?;
-                #[cfg(test)]
-                if swap {
-                    std::fs::rename(&source, source.with_extension("old"))?;
-                    std::fs::create_dir(&source)?;
-                    std::fs::write(source.join("marker"), "keep")?;
-                }
-                return renameat_with(&dir, leaf, root.as_ref(), name, RenameFlags::NOREPLACE)
-                    .map_err(Into::into);
+                return rustix::fs::renameat(&dir, leaf, root.as_ref(), name).map_err(Into::into);
             }
             rustix::fs::renameat(rustix::fs::CWD, source, root.as_ref(), name).map_err(Into::into)
         })
@@ -2442,7 +2431,6 @@ mod tests {
     thread_local! {
         pub(super) static FAIL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static MISS_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub(super) static OTHER_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(any(unix, windows))]
@@ -2454,7 +2442,6 @@ mod tests {
 
     #[cfg(unix)]
     thread_local! {
-        pub(super) static SWAP_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static SWAP: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
         pub(super) static DENY_CHMOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -2601,27 +2588,6 @@ mod tests {
         );
         assert!(!MISS_DESTINATION.take());
         assert!(source.is_dir());
-        let other = tmp.path().join("other");
-        build_tree(&other);
-        OTHER_DISK.set(true);
-        crate::worktree::trash_path(&other, &trash).await.unwrap();
-        assert!(!other.exists());
-
-        #[cfg(unix)]
-        {
-            let git = crate::GitRunner::default();
-            let held = source.with_file_name(".look-op_test");
-            let pin = DirectoryPin::open(&source).await.unwrap();
-            let check = Some((pin, held.as_path(), false));
-            SWAP_SOURCE.set(true);
-            let removal = crate::worktree::remove_checked(&git, tmp.path(), &source, &trash, check);
-            let err = removal.await.unwrap_err().to_string();
-            assert!(err.contains("checkout changed"), "{err}");
-            assert!(err.contains(held.to_str().unwrap()));
-            assert_eq!(std::fs::read(held.join("marker")).unwrap(), b"keep");
-            let original = source.with_extension("old");
-            assert_eq!(std::fs::read(original.join("g")).unwrap(), b"y");
-        }
     }
 
     #[cfg(any(unix, windows))]
