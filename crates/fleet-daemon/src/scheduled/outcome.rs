@@ -50,6 +50,7 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
                 UnsentCause::AntigravityLaunchDisabled
                 | UnsentCause::StartupEffortRefused
                 | UnsentCause::WaitExpiryCheck
+                | UnsentCause::HeldSenderRefused
                 | UnsentCause::WakeOpenRefused
                 | UnsentCause::OpeningInProgress,
             ) => DeliveryOutcome::Rejected,

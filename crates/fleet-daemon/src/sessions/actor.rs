@@ -4607,6 +4607,9 @@ impl Actor {
                         self.end_refused_input(turn, refused).await;
                         return Ok(());
                     }
+                    if self.held_start.is_some() {
+                        return Err(refused.unsent(UnsentCause::HeldSenderRefused).into());
+                    }
                     return Err(CallError::Rejected(refused).into());
                 }
                 // By block index, highest first so the others stay put.
@@ -9987,6 +9990,18 @@ impl Actor {
         }
     }
 
+    async fn settle_held_start(&mut self, turn: TurnId) {
+        if self.live.handle.start_was_refused(turn) {
+            self.finish_held_input(false, Some(turn)).await;
+        } else if self.live.row.lock().harness.kind == HarnessKind::Codex
+            && !self.live.handle.history_turn_started(turn)
+        {
+            self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                .await;
+            self.finish_held_input(false, None).await;
+        }
+    }
+
     async fn on_turn_ended(
         &mut self,
         turn: TurnId,
@@ -10097,10 +10112,8 @@ impl Actor {
         };
         let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
         let known = matches!(&self.turn, Some(t) if t.id == turn) || pending;
-        let refused_start =
-            source == TurnEndSource::Provider && self.live.handle.start_was_refused(turn);
         let native_end = source == TurnEndSource::Provider
-            && !refused_start
+            && !self.live.handle.start_was_refused(turn)
             && (history_proven || self.live.handle.history_turn_closed(turn));
         if !known && (self.history_checkpoint == Some(turn) || self.owned_history.contains(&turn)) {
             if self.history_checkpoint == Some(turn) && native_end && !self.is_busy() {
@@ -10377,16 +10390,7 @@ impl Actor {
         };
         if known && !compacting {
             if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
-                if refused_start {
-                    Box::pin(self.finish_held_input(false, Some(turn))).await;
-                } else if source == TurnEndSource::AdapterLocal
-                    && matches!(outcome, TurnOutcome::Failed { .. })
-                    && !self.live.handle.history_turn_started(turn)
-                    && self.live.row.lock().harness.kind == HarnessKind::Codex
-                {
-                    self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
-                        .await;
-                }
+                Box::pin(self.settle_held_start(turn)).await;
             }
             self.note_held_input_end(
                 turn,
@@ -11597,6 +11601,9 @@ impl Actor {
         }
         let requested = self.closing.as_ref().map(|c| c.mode);
         self.merge_native(self.live.handle.native_ref());
+        if let Some((turn, true)) = self.accepted_start.take() {
+            Box::pin(self.settle_held_start(turn)).await;
+        }
         // Whatever the harness said last must reach the store before the
         // session leaves the live set.
         self.flush_items().await;

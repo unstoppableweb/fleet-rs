@@ -1664,7 +1664,7 @@ daemon restart without a persisted counter or deleted-child records.
     This is explicit (`fleet session send --next-turn`, `fleet_session_send`
     with `next_turn: true`), including for agents. Clients require the
     daemon's `send_turn.next_turn` feature and negotiated `send_turn.held_reply`;
-    they never silently downgrade. Only plain text qualifies, without a
+    they never silently downgrade. Only nonempty plain text qualifies, without a
     primary idempotency key, deadline, attachments or steering. A state
     predicate must allow `idle` to hold and is checked again at delivery.
     `if_busy` still controls only delegate slot admission on this path.
@@ -1717,7 +1717,9 @@ daemon restart without a persisted counter or deleted-child records.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
-    If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
+    A sender guard refusal skips only that message. An attempted start that is
+    refused or unconfirmed cancels the tail. Without proof of a Codex start
+    or an explicit refusal, Fleet posts `delivery_unknown` even on closure.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn

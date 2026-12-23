@@ -38,6 +38,8 @@ const APPROVAL_TURN: &str = "approval turn";
 const STUBBORN_TURN: &str = "stubborn turn";
 /// A turn whose `turn/start` is never answered, so it never gets an id.
 const SILENT_START: &str = "silent start";
+const CLOSED_START: &str = "close before reply";
+const WATCHDOG: &str = "interrupt before reply";
 /// A turn that ends `SLOW_ARCHIVE` after its interrupt: later than the
 /// teardown's interrupt step, during its archive wait.
 const LATE_END_TURN: &str = "late end turn";
@@ -313,7 +315,13 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
                     .filter_map(|v| v["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if text == SILENT_START {
+                if text == CLOSED_START {
+                    let closed = json!({"method": "thread/closed", "params": {"threadId": id}});
+                    later_tx.send(closed).unwrap();
+                    start_pending.notify_one();
+                    continue;
+                }
+                if text == SILENT_START || text == WATCHDOG {
                     start_pending.notify_one();
                     continue;
                 }
@@ -584,6 +592,8 @@ async fn held_codex_start_reports_refusal_and_timeout() {
     for (text, expected, advance) in [
         (REFUSED_START, "held_turn_not_sent", Duration::from_secs(1)),
         (SILENT_START, "delivery_unknown", Duration::from_secs(6)),
+        (CLOSED_START, "delivery_unknown", Duration::ZERO),
+        (WATCHDOG, "delivery_unknown", Duration::from_secs(1)),
     ] {
         tokio::time::timeout(WAIT, check_held_start(text, expected, advance))
             .await
@@ -628,14 +638,19 @@ async fn check_held_start(text: &str, expected: &str, advance: Duration) {
         };
         turn
     };
+    let short = hold("short turn").await;
     let head = hold(text).await;
     let tail = hold("must not start").await;
     factory.turn_gate.add_permits(1);
     factory.start_pending.notified().await;
+    if text == WATCHDOG {
+        rig.kernel.sessions.interrupt(session).await.unwrap();
+    }
     tokio::time::pause();
     tokio::time::advance(advance).await;
     tokio::time::resume();
     let mut verdicts = Vec::new();
+    let mut ended = false;
     loop {
         let Delivery::Event(entry) = events.next().await.unwrap() else {
             continue;
@@ -644,6 +659,14 @@ async fn check_held_start(text: &str, expected: &str, advance: Duration) {
             continue;
         };
         assert!(!matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == tail));
+        if let EventKind::TurnEnded { turn, outcome, .. } = &event.kind {
+            if *turn == short {
+                assert_eq!(*outcome, TurnOutcome::Completed);
+            } else if *turn == head {
+                assert_eq!(*outcome == TurnOutcome::Interrupted, text == WATCHDOG);
+                ended = true;
+            }
+        }
         if let EventKind::ItemUpserted { item } = &event.kind
             && let ItemBody::Notice(notice) = &item.body
             && matches!(
@@ -652,11 +675,12 @@ async fn check_held_start(text: &str, expected: &str, advance: Duration) {
             )
         {
             verdicts.push((item.turn, notice.code.to_string()));
-            if item.turn == Some(tail) {
-                break;
-            }
+        }
+        if ended && verdicts.iter().any(|(turn, _)| *turn == Some(tail)) {
+            break;
         }
     }
+    verdicts.sort_by_key(|(turn, _)| *turn != Some(head));
     assert_eq!(
         verdicts,
         [

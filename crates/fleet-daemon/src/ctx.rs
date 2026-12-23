@@ -101,20 +101,24 @@ impl RequestCtx {
         if_busy: fleet_protocol::request::SendTurnIfBusy,
     ) -> crate::error::ServiceResult<HoldPolicy> {
         use crate::error::ServiceError;
+        use fleet_core::event::ContentBlock;
         use fleet_protocol::SessionStateKind::{Idle, Parked};
 
         let eligible = self.allows_hold()
             && self.meta.deadline_ms.is_none()
             && input.attachments.is_empty()
-            && !input.content.is_empty()
             && input
                 .content
                 .iter()
-                .all(|block| matches!(block, fleet_core::event::ContentBlock::Text { .. }));
+                .any(|block| matches!(block, ContentBlock::Text { text } if !text.is_empty()))
+            && input
+                .content
+                .iter()
+                .all(|block| matches!(block, ContentBlock::Text { .. }));
         if self.meta.next_turn {
             if !eligible || options.steer {
                 return Err(ServiceError::invalid(
-                    "next_turn requires held replies and plain text without steer, a key or a deadline",
+                    "next_turn requires held replies and nonempty plain text without steer, a key or a deadline",
                 )
                 .not_sent());
             }

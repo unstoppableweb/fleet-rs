@@ -983,13 +983,14 @@ Every result is bounded; nothing is unbounded text.
 ## Conditional sends
 
 `fleet_session_send {session, text, next_turn: true}` starts normally if idle.
-On a busy top-level Claude, Codex or ACP session it holds plain text for a
+On a busy top-level Claude, Codex or ACP session it holds nonempty plain text for a
 new turn, without steering. A held send returns `status: "held"` and its
 reserved `turn` immediately, even with `wait: true`. Do not resend. This is
 not a delegate slot (`if_busy`), and does not change the sender's authority.
 Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
 `idle` to hold and is checked at delivery. Holds run in order after normal
-completion. An interrupt, failure, stop or shutdown cancels them; check the
+completion. Fleet skips a sender who loses permission and tries the next hold.
+An interrupt, failed start or turn, stop or shutdown cancels later holds; check the
 transcript for `held_turn_not_sent` or `delivery_unknown`. The shared limit
 is 64 messages and 1 MiB of encoded input. Within that total, non-person
 callers together may hold 32 messages and 512 KiB. For peer mail, use

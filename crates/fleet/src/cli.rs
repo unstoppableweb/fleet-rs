@@ -2194,9 +2194,8 @@ pub(crate) enum SessionCommand {
     /// prompt unless you use --steer, --next-turn or the send qualifies for holding.
     /// Without --wait, Fleet can hold a person's plain-text send to a busy
     /// top-level Antigravity session.
-    /// If Fleet refuses the oldest held message, it refuses all messages held
-    /// behind it and posts one notice for each message. To send a refused
-    /// message, send it again.
+    /// Fleet skips a held message if its sender loses permission. A refused
+    /// or unconfirmed start cancels later holds with a notice for each.
     Send {
         /// Session id.
         session: String,
@@ -2216,7 +2215,7 @@ pub(crate) enum SessionCommand {
         /// Steer if active, else start. A full steer queue may return held.
         #[arg(long)]
         steer: bool,
-        /// Start now if idle; on a busy top-level session hold plain text for
+        /// Start now if idle; on a busy top-level session hold nonempty text for
         /// the next turn instead of steering. A held receipt returns even with --wait.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,

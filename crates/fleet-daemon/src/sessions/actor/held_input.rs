@@ -8,7 +8,7 @@ use fleet_core::{ItemId, TurnId};
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
-use super::{Actor, TurnAdditions};
+use super::{Actor, CallError, TurnAdditions, UnsentCause};
 use crate::ctx::{HoldPolicy, OpenOrigin};
 use crate::reach::SendGuard;
 use crate::sessions::settings::Applied;
@@ -206,7 +206,16 @@ impl Actor {
             )
             .await;
         if self.held_start.take().is_some() {
-            self.finish_held_input(false, Some(turn)).await;
+            if let Err(CallError::Rejected(error)) = result
+                && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
+            {
+                self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
+                    .await;
+                self.flush_items().await;
+                self.note_held_input_end(turn, true);
+            } else {
+                self.finish_held_input(false, Some(turn)).await;
+            }
         } else if result.is_ok() || self.accepted_start == Some((turn, true)) {
             self.env.supersede_usage_resume(self.id, usage).await;
         } else {
