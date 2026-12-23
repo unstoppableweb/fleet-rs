@@ -262,17 +262,20 @@ pub(crate) fn clean_blocks(blocks: &[ContentBlock]) -> Cow<'_, [ContentBlock]> {
     result
 }
 
-fn input(value: &mut serde_json::Value) {
+/// Whether an object was hidden as a whole, because of the name of a field.
+fn input(value: &mut serde_json::Value) -> bool {
     use serde_json::Value;
     match value {
         Value::String(text) => redact(text),
-        Value::Array(list) => list.iter_mut().for_each(input),
+        Value::Array(list) => return list.iter_mut().fold(false, |hid, v| input(v) || hid),
         Value::Object(map) if map.keys().any(|key| secrets(key, || {}).next().is_some()) => {
             *value = Value::String("[redacted]".into());
+            return true;
         }
-        Value::Object(map) => map.values_mut().for_each(input),
+        Value::Object(map) => return map.values_mut().fold(false, |hid, v| input(v) || hid),
         _ => {}
     }
+    false
 }
 
 pub fn notice(notice: &mut Notice) {
@@ -363,7 +366,9 @@ pub fn displayable_approval(request: &mut ApprovalRequest) -> bool {
         } => {
             redact(name);
             redact(title);
-            input(args);
+            if input(args) {
+                return false;
+            }
         }
         ApprovalSubject::Plan { plan } => redact(plan),
         ApprovalSubject::Question { prompt } => redact(prompt),
@@ -531,6 +536,33 @@ pub(crate) mod tests {
             display_text(&format!("λ{value}{value}0 {id}")),
             format!("λ{id}.[redacted]{id}.[redacted]0 {id}")
         );
+    }
+
+    #[test]
+    fn an_approval_with_a_hidden_field_is_not_displayable() {
+        let value = SessionCredential::new(SessionId::new(), SECRET).to_env_value();
+        for (args, shown) in [
+            (serde_json::json!({"cmd": value, "n": [1]}), true),
+            (
+                serde_json::json!({"cmd": "ls", "n": [{value: 1}, 2]}),
+                false,
+            ),
+        ] {
+            let subject = ApprovalSubject::Tool {
+                name: "tool".into(),
+                tool_kind: crate::event::ToolKind::Other,
+                title: String::new(),
+                input: args,
+            };
+            let mut request = ApprovalRequest {
+                id: crate::RequestId::new(),
+                turn: crate::TurnId::new(),
+                item: None,
+                subject,
+                options: Vec::new(),
+            };
+            assert_eq!(displayable_approval(&mut request), shown);
+        }
     }
 
     #[test]
