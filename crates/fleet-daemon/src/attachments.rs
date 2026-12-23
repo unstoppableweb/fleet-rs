@@ -20,7 +20,7 @@
 //! as long as the session's transcript can show them; the folder goes when
 //! the session or its worktree is gone ([`Attachments::sweep`], after a
 //! worktree or project removal and at start). Uploads that were never sent
-//! go when the session stops and after a day.
+//! are removed after a day.
 //!
 //! Every filesystem step runs on tokio's blocking pool.
 
@@ -110,6 +110,7 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    pub(crate) sweep_requested: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
     #[cfg(test)]
@@ -284,6 +285,7 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            sweep_requested: Arc::default(),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
             #[cfg(test)]
@@ -983,19 +985,6 @@ impl Attachments {
         .map_err(|e| ServiceError::internal(format!("attachment task: {e}")))?
     }
 
-    /// Removes `session`'s uploads that were never sent (it stopped).
-    pub async fn discard_staged(&self, session: SessionId) {
-        let store = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_ok(
-                store
-                    .cleanup_root()
-                    .and_then(|root| root.folder(session)?.stop()),
-            )
-        })
-        .await;
-    }
-
     pub(crate) async fn staged_uploads(
         &self,
         session: SessionId,
@@ -1468,11 +1457,12 @@ fn internal(what: &str, e: &io::Error) -> ServiceError {
 fn cleanup_ok(result: io::Result<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        #[cfg(windows)]
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && e.get_ref().is_none() => false,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock && e.get_ref().is_none() => false,
         Err(e) => {
-            tracing::warn!(kind = ?e.kind(), "could not remove attachments");
+            let kind = e.kind();
+            let skipped = e.downcast::<cleanup::Skipped>().ok().map(|count| count.0);
+            tracing::warn!(?kind, skipped, "could not remove attachments");
             false
         }
     }
@@ -1673,25 +1663,18 @@ mod tests {
             .stage_local(session, "note".into(), vec![1])
             .await
             .unwrap();
-        #[cfg(windows)]
-        let mut folder = store
+        let folder = store
             .cleanup_root()
             .unwrap()
             .folder_for_discard(session)
             .unwrap();
-        #[cfg(not(windows))]
-        let mut folder = store.cleanup_root().unwrap().folder(session).unwrap();
-        #[cfg(not(windows))]
-        let lock = folder.dir.try_lock_staged_exclusive().unwrap();
-        folder.stop().unwrap();
+        folder.empty_staged().unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store
             .staged_uploads_local(session, files())
             .await
             .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
-        #[cfg(not(windows))]
-        drop(lock);
         drop(folder);
         let missing = store
             .staged_uploads_local(session, files())
@@ -2047,7 +2030,7 @@ mod tests {
             .await
             .unwrap();
         let pinned = store.cleanup_root().unwrap().folder(session).unwrap();
-        store.discard_staged(session).await;
+        fs::rename(pinned.dir.path.join(STAGED), base.path().join("old")).unwrap();
         let fresh = store
             .stage_local(session, "new.txt".into(), b"new".to_vec())
             .await

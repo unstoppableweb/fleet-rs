@@ -558,9 +558,6 @@ pub struct ScheduledSendService {
     /// The caller authority checks (session-credentials phase 04): who may
     /// schedule for, change and cancel a send, and the re-check at delivery.
     reach: Arc<crate::reach::Reach>,
-    /// fleet's attachment folders (`$FLEET_HOME/attachments`): what a send
-    /// attaches from there (a staged upload) is swept after a day or when its
-    /// session stops, so it cannot wait for a due time.
     attachments: PathBuf,
     started: AtomicBool,
     shutdown: CancellationToken,
@@ -3448,7 +3445,7 @@ impl ScheduledSendService {
     }
 
     /// Every attached file exists, and none is one of fleet's own uploads:
-    /// those are swept after a day or when their session stops, so they
+    /// those are swept after a day, so they
     /// cannot wait for a due time. Paths are compared resolved (`..`,
     /// symlinks), not as written.
     async fn check_attachments(&self, input: &TurnInput) -> ServiceResult<()> {

@@ -1391,8 +1391,7 @@ daemon restart without a persisted counter or deleted-child records.
     content block is refused,
     a path is at most 4 KiB, every attached file must exist, and one under
     `$FLEET_HOME/attachments` (a staged upload), compared after resolving
-    `..` and symlinks, is refused because uploads are swept after a day or
-    when the session stops), its `SendOptions` (`if_state`,
+    `..` and symlinks, is refused: uploads expire after a day), its `SendOptions` (`if_state`,
     `steer`, checked when it fires), who created it (`ScheduledBy::Client {
     client }`, the handshake's client name, at most 64 bytes, or
     `ScheduledBy::UsageLimit { attempt, resets_at, limit_kind, stop_at }` for
@@ -1866,8 +1865,8 @@ daemon restart without a persisted counter or deleted-child records.
   folder; sending one moves it beside the others. A turn the session then
   refuses (busy, hidden, cannot resume) undoes its copies and puts uploads
   back. **Lifetime:** as long as the transcript can show them, per session
-  where Canopy keeps them per worktree. Unsent uploads go when the session is
-  stopped and after a day. The person can remove the unsent uploads of one
+  where Canopy keeps them per worktree. Hourly sweeps remove unsent uploads
+  after a day, not at stop. The person can remove the unsent uploads of one
   session with `discard_staged_uploads`. A session's folder goes when the
   session row or its worktree is gone (a sweep after `remove_worktree`,
   `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
