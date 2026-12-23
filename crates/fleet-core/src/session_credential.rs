@@ -8,6 +8,9 @@ use rand::RngExt as _;
 
 use crate::SessionId;
 
+/// Marks a daemon command that has no authority to invoke the Fleet CLI.
+pub const BACKGROUND_JOB_ENV: &str = "FLEET_BACKGROUND_JOB";
+
 /// Environment variable fleetd sets on agent processes.
 pub const SESSION_CREDENTIAL_ENV: &str = "FLEET_SESSION_CREDENTIAL";
 

@@ -28,6 +28,7 @@ pub fn set_fleet_home(home: &Path) {
     let abs = std::path::absolute(home).ok();
     forms.extend(abs.as_deref().map(|p| p.to_string_lossy().into_owned()));
     let probe = abs.as_deref().unwrap_or(home);
+    forms.extend(local_short_path(probe));
     if let Some(drive) = windows_local_drive_letter(probe)
         && let Some(final_path) = w::ensure_local_drive_letter(drive)
             .ok()
@@ -37,7 +38,9 @@ pub fn set_fleet_home(home: &Path) {
         && windows_local_drive_letter(&final_path).is_some()
     {
         let raw = final_path.to_string_lossy().into_owned();
-        forms.extend([w::strip_verbatim(&raw), raw]);
+        let plain = w::strip_verbatim(&raw);
+        forms.extend(local_short_path(Path::new(&plain)));
+        forms.extend([plain, raw]);
     }
     if let Ok(mut homes) = FLEET_HOME.write() {
         *homes = forms;
@@ -66,7 +69,13 @@ pub fn hide(text: &str) -> String {
             && !val.is_empty()
             && !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&val))
         {
+            let short = cached_short_user_home(&val);
             users.push(val);
+            if let Some(s) = short
+                && !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&s))
+            {
+                users.push(s);
+            }
         }
     }
     hide_with_users(text, &homes, &users)
@@ -105,26 +114,86 @@ pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) ->
 }
 
 #[cfg(windows)]
+fn local_short_path(path: &Path) -> Option<String> {
+    use crate::win_fs as w;
+    w::ensure_local_drive_letter(windows_local_drive_letter(path)?).ok()?;
+    let h = w::open_dir_walk_no_follow(path).ok()?;
+    w::ensure_handle_on_local_disk(&h).ok()?;
+    let s = w::short_path_name(path)?;
+    windows_local_drive_letter(&s).and_then(|_| s.to_str().map(str::to_owned))
+}
+
+#[cfg(windows)]
+fn cached_short_user_home(raw: &str) -> Option<String> {
+    static CACHE: std::sync::Mutex<Vec<(String, Option<String>)>> =
+        std::sync::Mutex::new(Vec::new());
+    if let Ok(g) = CACHE.lock()
+        && let Some((_, hit)) = g.iter().find(|(k, _)| k == raw)
+    {
+        return hit.clone();
+    }
+    let out = local_short_path(Path::new(raw));
+    if let Ok(mut g) = CACHE.lock()
+        && !g.iter().any(|(k, _)| k == raw)
+    {
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.push((raw.to_owned(), out.clone()));
+    }
+    out
+}
+
+#[cfg(windows)]
 fn hide_with_users(text: &str, fleet_homes: &[String], user_homes: &[String]) -> String {
-    let mut out = text.to_owned();
-    for (src, rep, bounded) in [(fleet_homes, "$FLEET_HOME", false), (user_homes, "~", true)] {
-        let mut posix: Vec<&str> = src
+    let sep = |c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`');
+    let mut spans = Vec::new();
+    for (src, rep, is_fleet) in [(fleet_homes, "$FLEET_HOME", true), (user_homes, "~", false)] {
+        for p in src
             .iter()
             .map(|s| s.trim_end_matches('/'))
             .filter(|s| s.starts_with('/') && s.len() > 1)
-            .collect();
-        posix.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for p in posix {
-            out = if bounded {
-                replace_bounded(&out, p, rep)
-            } else {
-                out.replace(p, rep)
-            };
+        {
+            let mut off = 0;
+            while let Some(rel) = text[off..].find(p) {
+                let st = off + rel;
+                let en = st + p.len();
+                if is_fleet || text[en..].chars().next().is_none_or(sep) {
+                    spans.push((st, en, rep, is_fleet));
+                }
+                off = st + text[st..].chars().next().map_or(1, char::len_utf8);
+            }
         }
         for v in collect_windows_variants(src) {
-            out = replace_windows_bounded(&out, &v, rep, true);
+            scan_windows_spans(text, &v, rep, is_fleet, true, &mut spans);
         }
     }
+    apply_spans(text, spans)
+}
+
+#[cfg(windows)]
+fn apply_spans(text: &str, mut spans: Vec<(usize, usize, &'static str, bool)>) -> String {
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_by_key(|&(s, e, _, fl)| (s, std::cmp::Reverse(e - s), !fl));
+    spans.dedup_by(|next, cur| {
+        if next.0 < cur.1 {
+            cur.1 = cur.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+    let (mut out, mut cursor) = (String::with_capacity(text.len()), 0);
+    for (start, end, rep, _) in spans {
+        if start >= cursor {
+            out.push_str(&text[cursor..start]);
+            out.push_str(rep);
+            cursor = end;
+        }
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -171,6 +240,8 @@ fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
                 continue;
             }
             let norm = rest.replace('/', "\\");
+            let drive = norm.as_bytes()[0].to_ascii_lowercase() as char;
+            variants.push(format!("/{drive}{}", norm[2..].replace('\\', "/")));
             [format!(r"\\?\{norm}"), norm]
         };
         for form in base_forms {
@@ -201,22 +272,46 @@ fn ascii_prefix_matches(text: &[u8], needle: &[u8]) -> bool {
     })
 }
 
+#[cfg(all(windows, test))]
+fn replace_windows_bounded(
+    text: &str,
+    needle: &str,
+    with: &'static str,
+    prefilter: bool,
+) -> String {
+    let mut spans = Vec::new();
+    scan_windows_spans(text, needle, with, true, prefilter, &mut spans);
+    apply_spans(text, spans)
+}
+
 #[cfg(windows)]
-fn replace_windows_bounded(text: &str, needle: &str, with: &str, prefilter: bool) -> String {
+fn scan_windows_spans(
+    text: &str,
+    needle: &str,
+    rep: &'static str,
+    is_fleet: bool,
+    prefilter: bool,
+    spans: &mut Vec<(usize, usize, &'static str, bool)>,
+) {
     let (mut needle_w, mut enc) = (Vec::with_capacity(needle.len()), [0u16; 2]);
     for ch in needle.chars() {
         needle_w.extend_from_slice((if ch == '/' { '\\' } else { ch }).encode_utf16(&mut enc));
     }
     let n = needle_w.len();
     if n == 0 || text.is_empty() {
-        return text.to_owned();
+        return;
     }
     let mut scratch = Vec::with_capacity(n);
-    let (mut out, mut last_byte, mut pos, mut prev) =
-        (String::with_capacity(text.len()), 0, 0, None::<char>);
+    let (mut pos, mut prev) = (0, None::<char>);
     while let Some(ch) = text[pos..].chars().next() {
-        if prev
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\' && c != '/')
+        let left_ok = match prev {
+            None => true,
+            Some('/') => {
+                pos >= 8 && text.as_bytes()[pos - 8..pos].eq_ignore_ascii_case(b"file:///")
+            }
+            Some(c) => !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\',
+        };
+        if left_ok
             && (!prefilter || ascii_prefix_matches(&text.as_bytes()[pos..], needle.as_bytes()))
         {
             #[cfg(test)]
@@ -236,28 +331,26 @@ fn replace_windows_bounded(text: &str, needle: &str, with: &str, prefilter: bool
             }
             #[cfg(test)]
             MAX_WINDOWS_SCAN_SCRATCH.with(|m| m.set(m.get().max(scratch.capacity())));
-            let trail_ok = probe
-                .next()
-                .is_none_or(|(_, c)| c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c));
+            let trail_ok = match probe.next() {
+                None => true,
+                Some((_, '.')) => probe
+                    .next()
+                    .is_none_or(|(_, c)| c.is_whitespace() || r#""'`)]}>,;"#.contains(c)),
+                Some((_, c)) => c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c),
+            };
             if scratch.len() == n && trail_ok && crate::win_fs::eq_wide_ci(&scratch, &needle_w) {
-                out.push_str(&text[last_byte..pos]);
-                out.push_str(with);
-                last_byte = end;
-                prev = text[pos..end].chars().next_back();
-                pos = end;
-                continue;
+                spans.push((pos, end, rep, is_fleet));
             }
         }
         prev = Some(ch);
         pos += ch.len_utf8();
     }
-    out.push_str(&text[last_byte..]);
-    out
 }
 
 /// `text` with every `needle` followed by the end of the text, `/`,
 /// whitespace or a quote (`"` `'` `` ` ``) replaced by `with`; `/u/me` in
 /// `/u/meter` or `/u/me+work` stays.
+#[cfg(not(windows))]
 fn replace_bounded(text: &str, needle: &str, with: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -342,8 +435,29 @@ mod tests {
     }
 
     #[cfg(windows)]
+    struct FleetHomeGuard(std::sync::MutexGuard<'static, ()>, Vec<String>);
+    #[cfg(windows)]
+    impl Drop for FleetHomeGuard {
+        fn drop(&mut self) {
+            let _ = &self.0;
+            let _ = FLEET_HOME
+                .write()
+                .map(|mut h| *h = std::mem::take(&mut self.1));
+        }
+    }
+    #[cfg(windows)]
+    fn lock_fleet_home() -> FleetHomeGuard {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        FleetHomeGuard(g, FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_relative_fleet_home_and_ordinal_case_are_hidden() {
+        let _fh = lock_fleet_home();
         let rel = Path::new("fleet-home-rel-check");
         let abs = std::path::absolute(rel).expect("absolute relative home");
         let prev = FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default();
@@ -408,5 +522,69 @@ mod tests {
                 assert_eq!(scan(s, n, "$H", true), scan(s, n, "$H", false));
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_single_pass_forms_short_names_and_corpus_parity() {
+        let (f0, u0, hw) = (r"C:\Users\alice\.fleet", r"C:\Users\alice", hide_with);
+        let (fa, ua, uc) = ([f0.to_owned()], Some(u0), [r"\\srv\u".to_owned()]);
+        let same = [u0.to_owned()];
+        assert_eq!(hw("//srv/u/alice/x", &uc, Some("//srv/u/alice")), "~/x");
+        assert_eq!(hw(r"C:\Users\alice\x", &same, ua), r"$FLEET_HOME\x");
+        let keep_a = "/foo/C:/Users/alice file://localhost/C:/Users/alice /foo/c/Users/alice";
+        let keep_b = r"C:\Users\alice.exe C:\Users\alice./foo C:\Users\alice.\bar C:\Users\alice..";
+        for (inp, exp) in [
+            (r"C:\Users\alice\.fleet\x", r"$FLEET_HOME\x"),
+            ("file:///C:/Users/alice/a.js", "file:///~/a.js"),
+            (r"FILE:///C:\Users\alice\b", r"FILE:///~\b"),
+            ("in /c/Users/alice/repo", "in ~/repo"),
+            (r"in C:\Users\alice. Next C:\Users\alice.", "in ~. Next ~."),
+            (keep_a, keep_a),
+            (keep_b, keep_b),
+        ] {
+            assert_eq!(hw(inp, &fa, ua), exp, "{inp}");
+        }
+        let s83 = Some(r"C:\Users\ALICE~1");
+        assert_eq!(hw(r"in C:\Users\ALICE~1\x", &[], s83), r"in ~\x");
+        let dir = std::env::temp_dir().join(format!("Fleet Long Home Dir {}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dl = dir.to_string_lossy();
+        if let Some(sh) = crate::win_fs::short_path_name(&dir)
+            && !sh.to_string_lossy().eq_ignore_ascii_case(&dl)
+        {
+            let _fh = lock_fleet_home();
+            set_fleet_home(&dir);
+            let m = hide(&format!("in {}\\x", sh.display()));
+            assert_eq!(m, r"in $FLEET_HOME\x");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let fh = [f0, "//srv/team/.fleet", "/u/me/.fleet"].map(String::from);
+        let uh = [u0, "//srv/u/alice", "/u/me"].map(String::from);
+        for (inp, exp) in [
+            (
+                r"a C:\Users\alice\.fleet\k b C:\Users\alice\r c /u/me/.fleet/d -I/u/me/inc",
+                r"a $FLEET_HOME\k b ~\r c $FLEET_HOME/d -I~/inc",
+            ),
+            (
+                r"\\srv\team\.fleet\z \\?\C:\Users\alice\w c:/users/alice/.fleet/q /u/me",
+                r"$FLEET_HOME\z ~\w $FLEET_HOME/q ~",
+            ),
+            (
+                "-I//srv/u/alice/inc file://srv/u/alice/y //srv/team/.fleet?x //srv/u/alice",
+                "-I~/inc file:~/y $FLEET_HOME?x ~",
+            ),
+        ] {
+            assert_eq!(hide_with_users(inp, &fh, &uh), exp, "{inp}");
+        }
+        let (o1, o2) = (r"in C:/Users/alice/work/f", "in /a/b/c/f");
+        assert_eq!(hw(o1, &same, Some("/Users/alice/work")), "in $FLEET_HOME/f");
+        assert_eq!(hw(o2, &["/b/c".to_owned()], Some("/a/b")), "in ~/f");
+        let ov = hw(
+            "/users/alex/alex/alex/log",
+            &["/users/alex".into()],
+            Some("/alex/alex"),
+        );
+        assert!(!ov.contains("alex") && ov == "$FLEET_HOME/log", "{ov}");
     }
 }

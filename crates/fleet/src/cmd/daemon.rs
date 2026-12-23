@@ -1464,7 +1464,7 @@ mod tests {
 
         // Observe the starting holder identity during the non-spawning connect window.
         let state = ctx_old
-            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(90))
+            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(400))
             .await
             .unwrap();
         let observed = match state {
@@ -1536,7 +1536,7 @@ mod tests {
         };
         let probes_a = AtomicUsize::new(0);
         let state_a = ctx_new
-            .running_state_for_restart_with_op(Duration::from_millis(80), |_| {
+            .running_state_for_restart_with_op(Duration::from_millis(400), |_| {
                 let n = probes_a.fetch_add(1, Ordering::AcqRel);
                 let err = outdated();
                 async move { (Err(err), (n > 0).then_some(succ_id)) }

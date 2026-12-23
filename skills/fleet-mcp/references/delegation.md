@@ -294,7 +294,11 @@ queued delegate (waiting for a slot or a live session) is cancelled. Its result 
 stays readable.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
-`true`). For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
+`true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
+and queue behind a busy recipient on any harness (`delivery: "queued"`).
+This uses the same bounded peer mail and sender checks, not a delegate slot
+or a dedicated turn. Idle recipients start immediately; `wake` still governs
+parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
 or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message

@@ -44,6 +44,23 @@ fn json<T: Serialize>(value: &T) -> String {
 
 #[test]
 fn background_job_result_round_trips_privately() {
+    let command = request::BackgroundCommand::Start {
+        argv: vec!["make".into()],
+        cwd: "/work".into(),
+        path: Some("/custom/bin".into()),
+        timeout: None,
+    };
+    round_trip(&command);
+    let mut wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["start"]["path"], "/custom/bin");
+    assert!(wire["start"].get("env").is_none());
+    wire["start"]["env"] = serde_json::json!([["EXTRA", "unexpected"]]);
+    assert!(serde_json::from_value::<request::BackgroundCommand>(wire).is_err());
+    assert!(!format!("{command:?}").contains("custom"));
+    assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
+    let unconfirmed = response::JobStatus::ReapUnconfirmed;
+    assert_eq!(json(&unconfirmed), r#""reap_unconfirmed""#);
+    assert_eq!(unconfirmed.to_string(), "end not known");
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),
         action: request::BackgroundAction::Get { id: "job".into() },
@@ -3070,6 +3087,30 @@ fn empty_meta_is_omitted_and_old_requests_still_parse() {
 
 #[test]
 fn meta_round_trips_and_validates() {
+    let next_turn = RequestMeta {
+        next_turn: true,
+        ..RequestMeta::default()
+    };
+    assert!(!next_turn.is_empty());
+    assert_eq!(json(&next_turn), r#"{"next_turn":true}"#);
+    round_trip(&next_turn);
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            ..RequestMeta::idempotent("key")
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            deadline_ms: Some(1000),
+            ..RequestMeta::default()
+        }
+        .validate()
+        .is_err()
+    );
     let mut req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
     round_trip(&req);
     assert_eq!(json(&req.meta), r#"{"idempotency_key":"abc"}"#);
@@ -3080,6 +3121,12 @@ fn meta_round_trips_and_validates() {
     );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
+    req.meta = RequestMeta {
+        include_removal_warning: true,
+        ..RequestMeta::default()
+    };
+    round_trip(&req);
+    round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [
         RequestMeta::idempotent(""),
@@ -4191,6 +4238,7 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         serde_json::to_value(&selection).unwrap()["extensions"][0],
         row
     );
+    round_trip(&ResponseBody::ProjectPlugins(selection));
     row["mode"] = json!("declared");
     let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();

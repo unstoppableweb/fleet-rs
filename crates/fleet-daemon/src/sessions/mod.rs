@@ -78,6 +78,7 @@ mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod jobs;
+pub use jobs::BackgroundCommand;
 mod lifecycle;
 mod open;
 mod ops;
@@ -118,7 +119,7 @@ use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
 use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
-use crate::ctx::{Caller, OpenOrigin, RequestCtx};
+use crate::ctx::{Caller, HoldPolicy, OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
@@ -1093,7 +1094,7 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.submit_send(ctx, id, input, options, guard, false)
+        self.submit_send(ctx, id, input, options, guard, HoldPolicy::Never)
             .await
             .map(|(turn, _)| turn)
     }
@@ -1105,7 +1106,7 @@ impl SessionManager {
         input: TurnInput,
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        hold_if_busy: bool,
+        hold_policy: HoldPolicy,
     ) -> ServiceResult<(TurnId, bool)> {
         options
             .validate()
@@ -1122,7 +1123,7 @@ impl SessionManager {
                 Some(&options),
                 ops::TurnPlan {
                     guard,
-                    hold_if_busy,
+                    hold_policy,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1239,7 +1240,7 @@ impl SessionManager {
                     interactive_person: false,
                     hand_off: false,
                     handoff_deferred: false,
-                    hold_if_busy: false,
+                    hold_policy: HoldPolicy::Never,
                 },
             )
             .await

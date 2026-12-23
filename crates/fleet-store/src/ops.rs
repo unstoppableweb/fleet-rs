@@ -716,6 +716,7 @@ pub enum WriteCmd {
     },
     /// Several commands applied atomically: all or none, with one ack.
     Batch(Vec<WriteCmd>),
+    BatchOneRowEach(Vec<WriteCmd>),
 }
 
 /// Result of a successfully applied command.
@@ -1088,6 +1089,7 @@ pub(crate) enum Op {
     },
     Watch(crate::watches::WatchOp),
     Batch(Vec<Op>),
+    BatchOneRowEach(Vec<Op>),
 }
 
 /// Names `turn` by `item` as its user message, unless it already has one
@@ -1158,6 +1160,7 @@ impl WriteCmd {
 
     /// Encodes the command for the writer. Nested batches are flattened.
     pub(crate) fn prepare(self, now: Timestamp) -> Result<Op> {
+        let check_each = matches!(self, Self::BatchOneRowEach(_));
         Ok(match self {
             Self::UpsertProject(p) => Op::UpsertProject {
                 id: *p.id.as_bytes(),
@@ -1870,7 +1873,7 @@ impl WriteCmd {
                 Op::Watch(crate::watches::prepare_fail_sending(at))
             }
             Self::PruneWatches { now } => Op::Watch(crate::watches::prepare_prune(now)),
-            Self::Batch(cmds) => {
+            Self::Batch(cmds) | Self::BatchOneRowEach(cmds) => {
                 let mut ops = Vec::with_capacity(cmds.len());
                 for cmd in cmds {
                     match cmd.prepare(now)? {
@@ -1878,7 +1881,11 @@ impl WriteCmd {
                         op => ops.push(op),
                     }
                 }
-                Op::Batch(ops)
+                if check_each {
+                    Op::BatchOneRowEach(ops)
+                } else {
+                    Op::Batch(ops)
+                }
             }
         })
     }
@@ -3108,8 +3115,13 @@ impl Op {
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
                      WHERE scope = ?1 AND scope_id = ?2",
                 )?.execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?;
-                if rows == 0 && (*required || crate::plugins::selection(conn, *scope)?.is_some()) {
-                    return Err(StoreError::Constraint("plugin selection update failed".into()));
+                if rows == 0 {
+                    if crate::plugins::selection(conn, *scope)?.is_some() {
+                        return Err(StoreError::Constraint("plugin selection update failed".into()));
+                    }
+                    if *required {
+                        return Err(StoreError::SelectionMissing);
+                    }
                 }
                 rows
             }
@@ -3195,10 +3207,15 @@ impl Op {
                 }
                 return guarded.op.apply(conn, seqs, close_deadline, delivery);
             }
-            Self::Batch(ops) => {
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                let require_one = matches!(self, Self::BatchOneRowEach(_));
                 let mut total = 0;
                 for op in ops {
-                    total += op.apply(conn, seqs, close_deadline, delivery)?;
+                    let count = op.apply(conn, seqs, close_deadline, delivery)?;
+                    if require_one && count != 1 {
+                        return Err(StoreError::Constraint("expected one row per batch command".into()));
+                    }
+                    total += count;
                 }
                 return Ok(total);
             }
@@ -3213,7 +3230,9 @@ impl Op {
             Self::BrokerDelivery(command) => command.needs_own_transaction(),
             Self::Guarded(guarded) => guarded.op.needs_commit_check(),
             Self::GuardHistory(_, op) => op.needs_commit_check(),
-            Self::Batch(ops) => ops.iter().any(Self::needs_commit_check),
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                ops.iter().any(Self::needs_commit_check)
+            }
             _ => self.may_publish_close_success(),
         }
     }
@@ -3227,7 +3246,9 @@ impl Op {
             } => outcome.is_ok(),
             Self::AcpCloseCommitBefore { .. } => true,
             Self::Guarded(guarded) => guarded.op.may_publish_close_success(),
-            Self::Batch(ops) => ops.iter().any(Self::may_publish_close_success),
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                ops.iter().any(Self::may_publish_close_success)
+            }
             _ => false,
         }
     }
@@ -3274,6 +3295,7 @@ impl Op {
                 | Self::Watch(_)
                 | Self::BrokerDelivery(_)
                 | Self::Batch(_)
+                | Self::BatchOneRowEach(_)
         )
     }
 }

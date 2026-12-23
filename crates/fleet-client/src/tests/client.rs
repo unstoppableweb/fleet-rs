@@ -3418,3 +3418,34 @@ fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel
     assert!(out.is_none() && ids.load(Ordering::Acquire) == 1);
     assert!(!step2_called.load(Ordering::Acquire));
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shutdown_and_wait_rejects_generic_stream_without_sending_shutdown() {
+    for pid in [u32::MAX - 3, std::process::id()] {
+        let script = Script {
+            daemon_pid: Some(pid),
+            ..Script::default()
+        };
+        let opts = ConnectOptions {
+            session_credential: None,
+            ..ConnectOptions::default()
+        };
+        let (client, mut fake) = pair_with(script, opts).await;
+        let srv = tokio::spawn(async move {
+            let req = fake.request().await;
+            assert_eq!(req.body, RequestBody::Ping, "unexpected request for {pid}");
+            fake.respond(req.id, ResponseBody::Pong).await;
+        });
+        let err = client.shutdown_and_wait(Duration::from_millis(50)).await;
+        assert!(matches!(
+            &err,
+            Err(ClientError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::Unsupported
+                    && source.to_string().contains("use shutdown()")
+        ));
+        assert!(client.is_connected());
+        client.ping().await.unwrap();
+        srv.await.unwrap();
+    }
+}

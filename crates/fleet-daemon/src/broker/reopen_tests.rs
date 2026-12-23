@@ -2208,6 +2208,208 @@ async fn mail_timer_rig() -> (
     (rig, root, attempts)
 }
 
+#[tokio::test]
+async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
+    for writer in [false, true] {
+        Box::pin(recheck_held_sender(writer)).await;
+    }
+}
+
+async fn recheck_held_sender(writer: bool) {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    use std::sync::atomic::AtomicBool;
+
+    let rig = Box::pin(Rig::new()).await;
+    if writer {
+        enable_cutover(&rig).await;
+    }
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1").await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(rig.root().await),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check = Arc::clone(&allowed);
+    let sessions = &rig.kernel.sessions;
+    let (active, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        let start = retry_dispatch(&mut attempts).await;
+        start.reply.send(Ok(())).unwrap();
+    });
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
+    })
+    .await;
+    let (turn, held) = sessions
+        .submit_send(
+            &sender,
+            root,
+            TurnInput::text("must not run"),
+            fleet_protocol::request::SendOptions::default(),
+            Some(Arc::new(move || {
+                let allowed = check.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(crate::ServiceError::new(
+                            fleet_protocol::ErrorCode::Unauthorized,
+                            "sender narrowed",
+                        ))
+                    }
+                })
+            })),
+            HoldPolicy::NextTurn,
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    let mut person = RequestCtx::internal();
+    person.caller = Caller::Person;
+    let (later, held) = sessions
+        .submit_send(
+            &person,
+            root,
+            TurnInput::text("continue"),
+            fleet_protocol::request::SendOptions::default(),
+            None,
+            HoldPolicy::NextTurn,
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    sessions
+        .steer(root, TurnInput::text("finish"))
+        .await
+        .unwrap();
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_eq!(attempt.turn, turn);
+    allowed.store(false, Ordering::Release);
+    let refused = Err(HarnessError::AuthorityChanged);
+    attempt.reply.send(refused).unwrap();
+    let next = retry_dispatch(&mut attempts).await;
+    assert_eq!(next.turn, later);
+    next.reply.send(Ok(())).unwrap();
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(&event.kind, EventKind::ItemUpserted { item }
+                if item.turn == Some(turn) && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent")))
+    }).await;
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. } if match &event.kind {
+            EventKind::TurnStarted { turn, .. } => *turn == later,
+            EventKind::ItemUpserted { item } if item.turn == Some(later) => {
+                assert!(!matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent"));
+                false
+            }
+            _ => false,
+        })
+    }).await;
+    assert!(!rig.user_texts(root).await.concat().contains("must not run"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn next_turn_peer_mail_skips_steering_and_dispatches_after_completion() {
+    for with_carrier in [false, true] {
+        Box::pin(check_next_turn_mail(with_carrier)).await;
+    }
+}
+
+async fn check_next_turn_mail(with_carrier: bool) {
+    use crate::ctx::{Caller, HoldPolicy};
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let peer = rig.root().await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let (active, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        retry_dispatch(&mut attempts)
+            .await
+            .reply
+            .send(Ok(()))
+            .unwrap();
+    });
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
+    })
+    .await;
+    let receipt = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({
+                "to": root, "message": "later", "next_turn": true
+            }),
+        )
+        .await;
+    assert_eq!(receipt["delivery"], "queued");
+    assert_eq!(mail_queue(&rig, root), ["later"]);
+    assert!(attempts.try_recv().is_err());
+    let carrier = if with_carrier {
+        rig.inner().gates.skip_mail_turn_end.arm(root);
+        let mut person = RequestCtx::internal();
+        person.caller = Caller::Person;
+        let (turn, held) = rig
+            .kernel
+            .sessions
+            .submit_send(
+                &person,
+                root,
+                TurnInput::text("carrier"),
+                fleet_protocol::request::SendOptions::default(),
+                None,
+                HoldPolicy::NextTurn,
+            )
+            .await
+            .unwrap();
+        assert!(held);
+        Some(turn)
+    } else {
+        None
+    };
+    let finish = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({
+                "to": root, "message": "finish"
+            }),
+        )
+        .await;
+    assert_eq!(finish["delivery"], "steered");
+    let next = retry_dispatch(&mut attempts).await;
+    assert_ne!(next.turn, active);
+    let message = format!("[message from agent session {peer}]\nlater");
+    if let Some(turn) = carrier {
+        assert_eq!(next.turn, turn);
+        assert!(matches!(next.input.content.as_slice(),
+            [ContentBlock::Text { text }, ContentBlock::Text { text: own }]
+                if text.trim_end() == message && own == "carrier"));
+    } else {
+        assert_eq!(next.input, TurnInput::text(message));
+    }
+    next.reply.send(Ok(())).unwrap();
+    rig.kernel.shutdown().await;
+}
+
 async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let sessions = &rig.kernel.sessions;
@@ -16474,6 +16676,345 @@ async fn busy_codex_notice_while_fleet_tool_call_is_in_flight() {
 }
 
 #[tokio::test]
+async fn busy_codex_keeps_the_command_and_accepts_a_late_report_once() {
+    busy_codex_command("echo").await;
+}
+
+#[tokio::test]
+async fn busy_codex_requeues_only_unread_reports_after_completion() {
+    busy_codex_command("unread").await;
+    busy_codex_command("read").await;
+}
+
+#[tokio::test]
+async fn busy_codex_delivers_once_after_a_slow_release_commit() {
+    busy_codex_command("slow").await;
+}
+
+#[tokio::test]
+async fn busy_codex_keeps_an_interrupted_report_fenced() {
+    busy_codex_command("interrupt").await;
+}
+
+#[tokio::test]
+async fn busy_codex_accepts_an_echo_immediately_before_completion() {
+    busy_codex_command("race").await;
+}
+
+async fn busy_codex_command(case: &str) {
+    use fleet_core::event::{EventKind, Provenance, ToolStatus, TurnOutcome};
+    use fleet_store::broker_delivery::{GenerationId, steer};
+
+    tokio::time::timeout(
+        WAIT + Duration::from_mins(6),
+        Box::pin(async {
+            let rig = Rig::new().await;
+            let root = rig
+                .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+                .await;
+            enable_cutover(&rig).await;
+            rig.set_notice_quiet(0).await;
+            let inner = rig.inner();
+            let store = &inner.deps.store;
+            let mut steers = rig.probe.gate_report_steers();
+            let (transport, mut sends) = tokio::sync::mpsc::unbounded_channel();
+            *rig.probe.dispatch.lock() = Some(transport);
+            let agent = "fake:steer=1,dispatch_gate=1,local_ack=1,report_steer_gate=1";
+            let (parent, turn) = tokio::join!(rig.delegate(root, agent, "run a command"), async {
+                let start = retry_dispatch(&mut sends).await;
+                start.reply.send(Ok(())).unwrap();
+                rig.probe
+                    .sink(start.session)
+                    .emit(EventKind::TurnStarted {
+                        turn: start.turn,
+                        provenance: Provenance::Human,
+                    })
+                    .await
+                    .unwrap();
+                start.turn
+            });
+            let sink = rig.probe.sink(parent);
+            let mut command = projected_tool(ToolStatus::Running);
+            command.turn = Some(turn);
+            if let ItemBody::ToolCall(tool) = &mut command.body {
+                tool.kind = fleet_core::event::ToolKind::Execute;
+            }
+            sink.emit(EventKind::ItemUpserted {
+                item: command.clone(),
+            })
+            .await
+            .unwrap();
+            let finish_child = async || {
+                let child = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
+                let SessionState::Running { turn: active } = rig.state(child).await else {
+                    panic!("child must have a running turn")
+                };
+                rig.end_person_send_turn(child, active).await;
+                wait_for("child report queued", || async {
+                    rig.queued(parent).contains(&child).then_some(())
+                })
+                .await;
+                child
+            };
+            let child = finish_child().await;
+            let report = GenerationId {
+                parent,
+                child,
+                generation: 1,
+            };
+            advance_retry_time(Duration::from_secs(31)).await;
+            let first = steers.recv().await.unwrap();
+            assert_eq!(first.turn, turn);
+            first.reply.send(Ok(())).unwrap();
+            rig.finish_start_batch(parent, turn).await;
+            if matches!(case, "read" | "unread") {
+                let reader = if case == "read" { parent } else { root };
+                let output = rig
+                    .tool(reader, "fleet_delegate_output", json!({"delegate": child}))
+                    .await;
+                assert_eq!(output["result_generation"], 1);
+            }
+            let later = if matches!(case, "echo" | "unread") {
+                Some(finish_child().await)
+            } else {
+                None
+            };
+            advance_retry_time(Duration::from_secs(46)).await;
+            rig.finish_start_batch(parent, turn).await;
+            advance_retry_time(Duration::from_secs(254)).await;
+            if inner
+                .state
+                .lock()
+                .runs
+                .get(&parent)
+                .is_some_and(|run| run.delivery_teardown.is_some())
+            {
+                rig.wait_state(parent, &SessionState::Parked).await;
+            }
+            assert_eq!(rig.state(parent).await, SessionState::Running { turn });
+            assert!(steers.try_recv().is_err());
+            assert!(accepted_test_report(store, report).await.is_none());
+            let pending = store
+                .read(|conn| steer::pending(conn, None, 10))
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0.steer, first.steer.as_uuid());
+            assert_eq!(pending[0].1, steer::Pending::Submitted);
+            if let ItemBody::ToolCall(tool) = &mut command.body {
+                tool.status = ToolStatus::Completed;
+            }
+            sink.emit(EventKind::ItemUpserted { item: command })
+                .await
+                .unwrap();
+            if let Some(second) = later.filter(|_| case == "echo") {
+                for _ in 0..2 {
+                    sink.send(HarnessEvent::SteerEcho {
+                        turn,
+                        steer: first.steer,
+                    })
+                    .await
+                    .unwrap();
+                }
+                let next = steers.recv().await.unwrap();
+                assert_eq!(next.turn, turn);
+                assert_ne!(next.steer, first.steer);
+                next.reply.send(Ok(())).unwrap();
+                sink.send(HarnessEvent::SteerEcho {
+                    turn,
+                    steer: next.steer,
+                })
+                .await
+                .unwrap();
+                for (id, steer) in [
+                    (report, first.steer),
+                    (
+                        GenerationId {
+                            child: second,
+                            ..report
+                        },
+                        next.steer,
+                    ),
+                ] {
+                    let receipt =
+                        wait_for("one exact acceptance", || accepted_test_report(store, id)).await;
+                    assert_eq!(receipt.reports, [id]);
+                    assert_eq!(receipt.target.steer, Some(steer.as_uuid()));
+                }
+            }
+            let end = |turn| {
+                sink.emit(EventKind::TurnEnded {
+                    turn,
+                    outcome: if case == "interrupt" {
+                        TurnOutcome::Interrupted
+                    } else {
+                        TurnOutcome::Completed
+                    },
+                    usage: None,
+                })
+            };
+            let mut answer = projected_tool(ToolStatus::Completed);
+            answer.turn = Some(turn);
+            answer.body = ItemBody::Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "answer".into(),
+                }],
+            };
+            let mut item = answer.id;
+            sink.emit(EventKind::ItemUpserted {
+                item: answer.clone(),
+            })
+            .await
+            .unwrap();
+            if case == "race" {
+                sink.send(HarnessEvent::SteerEcho {
+                    turn,
+                    steer: first.steer,
+                })
+                .await
+                .unwrap();
+            }
+            if case == "slow" {
+                use fleet_store::WriteCmd;
+
+                let sessions = &rig.kernel.sessions;
+                let (ending, proceed) = sessions.turn_settlement_gate().arm(parent);
+                let (past_release, finish) = sessions.turn_end_pause().arm(parent);
+                end(turn).await.unwrap();
+                ending.await.unwrap();
+                store.write(WriteCmd::Batch(Vec::new())).await.unwrap();
+                let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                proceed.send(()).unwrap();
+                // The release started before this pause; its write cannot
+                // commit while the transaction above is open.
+                past_release.await.unwrap();
+                tokio::task::yield_now().await;
+                advance_retry_time(Duration::from_secs(6)).await;
+                let identity = pending[0].0;
+                let resolution = store
+                    .read(move |conn| steer::resolution(conn, identity))
+                    .await
+                    .unwrap();
+                assert_eq!(resolution, None);
+                assert!(inner.state.lock().notices[&parent].delivering);
+                assert!(sends.try_recv().is_err());
+                db.execute_batch("COMMIT").unwrap();
+                finish.send(()).unwrap();
+            } else {
+                end(turn).await.unwrap();
+            }
+            if matches!(case, "unread" | "slow") {
+                let wake = retry_dispatch(&mut sends).await;
+                assert_eq!(wake.session, parent);
+                let [ContentBlock::Text { text }] = wake.input.content.as_slice() else {
+                    panic!("expected the normal report text")
+                };
+                assert_eq!(
+                    text.lines().next(),
+                    Some("This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.")
+                );
+                for id in [Some(child), later].into_iter().flatten() {
+                    assert_eq!(text.matches(&format!("({id}) finished:")).count(), 1);
+                }
+                wake.reply.send(Ok(())).unwrap();
+                sink.emit(EventKind::TurnStarted {
+                    turn: wake.turn,
+                    provenance: Provenance::DelegateNotice { child },
+                })
+                .await
+                .unwrap();
+                rig.finish_start_batch(parent, wake.turn).await;
+                for id in [Some(child), later].into_iter().flatten() {
+                    let receipt = accepted_test_report(
+                        store,
+                        GenerationId {
+                            child: id,
+                            ..report
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(receipt.target.turn, wake.turn);
+                    assert_eq!(receipt.target.steer, None);
+                }
+                let third = finish_child().await;
+                let mut wait = projected_tool(ToolStatus::Running);
+                wait.turn = Some(wake.turn);
+                if let ItemBody::ToolCall(tool) = &mut wait.body {
+                    tool.name = fleet_core::event::NATIVE_WAIT_TOOL.into();
+                }
+                sink.emit(EventKind::ItemUpserted { item: wait })
+                    .await
+                    .unwrap();
+                let next = steers.recv().await.unwrap();
+                assert_eq!(next.turn, wake.turn);
+                next.reply.send(Ok(())).unwrap();
+                sink.send(HarnessEvent::SteerEcho {
+                    turn: wake.turn,
+                    steer: next.steer,
+                })
+                .await
+                .unwrap();
+                let id = GenerationId {
+                    child: third,
+                    ..report
+                };
+                let receipt = wait_for("native wait acceptance", || {
+                    accepted_test_report(store, id)
+                })
+                .await;
+                assert_eq!(receipt.reports, [id]);
+                answer.id = fleet_core::ItemId::new();
+                item = answer.id;
+                answer.turn = Some(wake.turn);
+                sink.emit(EventKind::ItemUpserted { item: answer })
+                    .await
+                    .unwrap();
+                end(wake.turn).await.unwrap();
+            }
+            tokio::select! {
+                Some(_) = sends.recv() => panic!("unexpected second input"),
+                () = wait_for_retry_settlement(&rig, root, parent) => {}
+            }
+            let record = retry_generation(&rig, root, parent).await.record;
+            if case == "interrupt" {
+                assert_eq!(record.status, DelegationStatus::Stopped);
+            } else {
+                assert_eq!(record.status, DelegationStatus::Completed);
+                assert_eq!(record.latest_result().unwrap().item, Some(item));
+            }
+            assert!(sends.try_recv().is_err() && steers.try_recv().is_err());
+            if case == "race" {
+                assert_eq!(
+                    accepted_test_report(store, report)
+                        .await
+                        .unwrap()
+                        .target
+                        .steer,
+                    Some(first.steer.as_uuid())
+                );
+            }
+            if matches!(case, "read" | "interrupt") {
+                assert!(accepted_test_report(store, report).await.is_none());
+            }
+            let unresolved = store
+                .read(move |conn| steer::unresolved(conn, parent, None, 10))
+                .await
+                .unwrap();
+            assert_eq!(
+                unresolved,
+                Vec::from_iter((case == "interrupt").then_some(report))
+            );
+            rig.kernel.shutdown().await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_busy_codex_fences_exact_reports_before_transport() {
     use fleet_store::broker_delivery::steer;
 
@@ -18013,6 +18554,7 @@ impl Rig {
                 status: fleet_core::model::DelegationStatus::Completed,
                 title: "late".into(),
                 reason: None,
+                retried: false,
                 timing: ReportTiming::Queued(self.inner().deps.clock.now()),
                 busy_steer_at: super::state::NoticeEntry::busy_deadline(
                     at,

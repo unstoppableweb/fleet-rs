@@ -474,13 +474,8 @@ impl WorktreeService {
 
     /// Fetches one worktree row.
     pub async fn get(&self, id: WorktreeId) -> ServiceResult<Worktree> {
-        if let Some(entry) = self.inner.state.read().get(id) {
-            return Ok(entry.row.clone());
-        }
         self.inner
-            .deps
-            .store
-            .read(move |conn| fleet_store::worktrees::get(conn, id))
+            .worktree_row(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(id))
     }
@@ -968,7 +963,7 @@ impl WorktreeService {
     /// refusal or failure unless the caller had set it with
     /// [`WorktreeService::set_draining`]. With `force`, held leases do not
     /// block: the caller is expected to have drained and stopped the sessions.
-    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
         let inner = Arc::clone(&self.inner);
         ledger::detached(async move { inner.remove(id, force).await }).await
     }
@@ -1221,6 +1216,17 @@ impl Inner {
                 Err(ServiceError::unavailable("daemon is shutting down"))
             }
         }
+    }
+
+    async fn worktree_row(&self, id: WorktreeId) -> ServiceResult<Option<Worktree>> {
+        if let Some(entry) = self.state.read().get(id) {
+            return Ok(Some(entry.row.clone()));
+        }
+        Ok(self
+            .deps
+            .store
+            .read(move |conn| fleet_store::worktrees::get(conn, id))
+            .await?)
     }
 
     async fn project(&self, id: ProjectId) -> ServiceResult<Project> {

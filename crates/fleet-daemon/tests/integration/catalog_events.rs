@@ -343,6 +343,44 @@ async fn delete_project_before_write<T>(rig: &Rig, write: impl Future<Output = T
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unchanged_project_selection_requires_a_current_owner() {
+    use fleet_core::plugins::{ExtensionChange, SelectionRecord};
+    use fleet_daemon::plugins::SelectionChange;
+    use fleet_store::WriteCmd;
+
+    let rig = rig().await;
+    let project = rig.project;
+    let plugins = &rig.kernel.deps.plugins;
+    let changes = [
+        SelectionChange::Replace(PluginSelection::default()),
+        SelectionChange::Patch(PluginPatch {
+            extensions: vec![ExtensionChange::Disable { id: "notes".into() }],
+            ..Default::default()
+        }),
+    ];
+    for change in changes.clone() {
+        let saved = plugins
+            .change_project_selection(project, change)
+            .await
+            .unwrap();
+        assert_eq!(saved, SelectionRecord::default());
+    }
+    rig.kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteProject(project))
+        .await
+        .unwrap();
+    for change in changes {
+        let result = plugins.change_project_selection(project, change).await;
+        assert_eq!(
+            result.unwrap_err().code,
+            fleet_protocol::ErrorCode::Conflict
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn project_selection_requires_a_current_owner() {
     use crate::plugins::{install_notes, notes_patch};
     use fleet_daemon::plugins::SelectionChange;
