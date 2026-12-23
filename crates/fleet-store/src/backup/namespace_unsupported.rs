@@ -42,11 +42,17 @@ pub(super) fn live_generation(_: &Path) -> std::io::Result<Option<uuid::Uuid>> {
         "Unix generation ownership required",
     ))
 }
-pub(super) fn path_identity(_: &Path) -> std::io::Result<Option<Identity>> {
+pub(super) type LiveId = Identity;
+
+pub(super) fn path_live_id(_: &Path) -> std::io::Result<Option<LiveId>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Unix generation ownership required",
     ))
+}
+
+pub(super) fn live_id_matches(live: LiveId, identity: Identity) -> bool {
+    live.device == identity.device && live.inode == identity.inode
 }
 #[derive(Debug)]
 pub(super) struct Namespace {

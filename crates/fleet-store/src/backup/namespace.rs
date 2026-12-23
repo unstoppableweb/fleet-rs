@@ -96,12 +96,22 @@ pub(super) fn live_generation(path: &Path) -> io::Result<Option<Uuid>> {
     decode_generation(result, &bytes)
 }
 
+pub(super) type LiveId = Identity;
+
 pub(super) fn path_identity(path: &Path) -> io::Result<Option<Identity>> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(Some(Identity::of(&metadata)?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn path_live_id(path: &Path) -> io::Result<Option<LiveId>> {
+    path_identity(path)
+}
+
+pub(super) fn live_id_matches(live: LiveId, identity: Identity) -> bool {
+    live.device == identity.device && live.inode == identity.inode
 }
 
 pub(super) fn encode_generation(token: Uuid) -> [u8; 17] {
