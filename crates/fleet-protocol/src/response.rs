@@ -114,6 +114,25 @@ impl std::fmt::Debug for SessionMcpToolResult {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GithubRead {
+    View {
+        login: String,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Quota {
+        retry_at: fleet_core::Timestamp,
+    },
+    HeadChanged,
+}
+
+impl std::fmt::Debug for GithubRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GithubRead(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -960,6 +979,7 @@ pub enum ResponseBody {
     SessionMcpToolResult(
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
+    GithubRead(GithubRead),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.

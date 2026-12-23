@@ -113,6 +113,25 @@ pub enum StartupEffortCheck {
     FirstPrompt(TurnId),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSubagents {
+    #[default]
+    Disabled,
+    HarnessDefault,
+    Unrestricted,
+}
+
+impl NativeSubagents {
+    #[must_use]
+    pub fn disabled(self, harness_default: bool) -> bool {
+        match self {
+            Self::Disabled => true,
+            Self::HarnessDefault => harness_default,
+            Self::Unrestricted => false,
+        }
+    }
+}
+
 /// Everything a driver needs to open (or resume) a session.
 ///
 /// `Debug` redacts environment values (they may carry credentials).
@@ -191,6 +210,7 @@ pub struct SessionSpec {
     /// `None` = the driver's configured default. Read only by the Claude
     /// driver: Codex and ACP agents have no such choice.
     pub setting_sources: Option<SettingSources>,
+    pub native_subagents: NativeSubagents,
     /// The session's model fault, from its row: a harness that confirms the
     /// model and effort before every prompt keeps refusing prompts. If
     /// `chosen` is set, this open owns one confirmation attempt for the
@@ -257,6 +277,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("mcp_servers", &self.mcp_servers)
             .field("setting_sources", &self.setting_sources)
+            .field("native_subagents", &self.native_subagents)
             .finish_non_exhaustive()
     }
 }
@@ -313,6 +334,7 @@ impl SessionSpec {
             managed_mcp: None,
             managed_mcp_env_names: Some(Vec::new()),
             setting_sources: None,
+            native_subagents: NativeSubagents::Disabled,
             model_hold: None,
             acp_journal: None,
         }

@@ -51,6 +51,38 @@ use fleet::{Fleet, bench, fleetd_bin, metric};
 use steer_agent::install_steering_fixture;
 
 #[test]
+fn run_gh_pr_view_usage_and_offline() {
+    let fleet = Fleet::new();
+    let args = ["run", "gh", "pr", "view", "42", "-R", "acme/widgets"];
+    let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
+    let help = invoke(&["--help"]);
+    let help = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains(
+        "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
+    ));
+    assert!(help.contains("Windows sessions are refused"));
+    assert!(help.contains("any repository the daemon GitHub account can read"));
+    for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
+        let offline = invoke(extra);
+        assert_eq!(offline.status.code(), Some(70));
+        assert_eq!(offline.stdout, b"");
+    }
+    assert!(fleet.daemon_pid().is_none());
+    let unknown = invoke(&["--json", "title,body"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&unknown.stderr);
+    for field in "number,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,mergeCommit,statusCheckRollup,url,title".split(',') {
+        assert!(error.contains(field), "missing {field}: {error}");
+    }
+    for extra in [&[][..], &["title"], &["--json", "title", "-q", ".title"]] {
+        assert_eq!(invoke(extra).status.code(), Some(2));
+    }
+}
+
+#[test]
 fn run_mcp_compat() {
     let fleet = Fleet::new();
     let offline = fleet.output(&["run", "mcp", "--json"]);
@@ -71,6 +103,66 @@ fn run_mcp_compat() {
     let output = fleet.output_with_stdin(&["run", "mcp", "docs", "get", "-"], &input);
     assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the limit"));
     assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_gh_pr_view_output() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody};
+    use serde_json::json;
+
+    let args = [
+        "run",
+        "gh",
+        "pr",
+        "view",
+        "42",
+        "--json",
+        "title,mergeCommit",
+        "-R",
+        "acme/widgets",
+    ];
+    let request = RequestBody::GithubPrView {
+        repo: "acme/widgets".into(),
+        number: 42,
+        fields: vec!["title".into(), "mergeCommit".into()],
+    };
+    let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
+    let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
+    for (reply, code) in [
+        (
+            read(json!({"kind":"view","login":"fixture-reader","fields":object})),
+            0,
+        ),
+        (
+            read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
+            75,
+        ),
+        (read(json!({"kind":"head_changed"})), 76),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            70,
+        ),
+    ] {
+        let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
+        assert_eq!(output.status.code(), Some(code));
+        if code == 0 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                object
+            );
+        } else {
+            assert_eq!(output.stdout, b"");
+            assert_ne!(output.stderr, b"");
+            if code == 70 {
+                assert!(String::from_utf8_lossy(&output.stderr).contains(
+                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
+                ));
+            } else if code == 75 {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            }
+        }
+    }
 }
 
 #[tokio::test]

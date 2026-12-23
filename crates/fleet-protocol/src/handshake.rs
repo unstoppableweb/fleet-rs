@@ -344,6 +344,7 @@ pub mod feature {
 
     /// Session rows, creation and settings honour inference speed.
     pub const SESSION_SPEED: &str = "session.speed";
+    pub const SESSION_NATIVE_SUBAGENTS: &str = "session.disable_native_subagents";
     pub const SESSION_SELECT: &str = "session.select";
     pub const SESSION_ROUTED_SELECT: &str = "session.routed_select";
 
@@ -573,6 +574,7 @@ pub mod feature {
         NEXT_TURN,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
+        SESSION_NATIVE_SUBAGENTS,
         SESSION_SELECT,
         SESSION_ROUTED_SELECT,
         CLAUDE_SETTING_SOURCES,

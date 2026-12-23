@@ -60,7 +60,7 @@ impl Ctx {
         };
         Self {
             paths: Paths::resolve(home.or(session_home.as_deref())),
-            json: cli.json,
+            json: cli.json.is_some(),
             spawn,
         }
     }

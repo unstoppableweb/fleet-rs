@@ -143,6 +143,7 @@ pub struct CodexConfig {
     /// (each enabled server would otherwise start per thread; at hundreds of
     /// threads that is hundreds of extra processes).
     pub disable_ambient_mcp: bool,
+    pub disable_native_subagents: bool,
     /// Extra thread-scoped config for every thread (dotted key → JSON value).
     pub extra_thread_config: Vec<(String, Value)>,
     /// How long to wait for `turn/completed` after `turn/interrupt` before
@@ -177,6 +178,7 @@ impl Default for CodexConfig {
             endpoint_scope: EndpointScope::default(),
             tool_injection: ToolInjection::default(),
             disable_ambient_mcp: true,
+            disable_native_subagents: true,
             extra_thread_config: Vec::new(),
             interrupt_grace: Duration::from_secs(15),
             tool_call_timeout: Duration::from_secs(600),
@@ -486,6 +488,14 @@ impl HarnessDriver for CodexDriver {
         conn.on_account_updated(Arc::new(move || catalog.invalidate()));
 
         let mut config = plan.config.clone();
+        let version = conn.server_info().and_then(|info| {
+            let mut parts = info.user_agent.split_once('/')?.1.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            Some((major, parts.next()?.parse::<u32>().ok()?))
+        });
+        if version.is_none_or(|version| version < (0, 145)) {
+            config.0.remove("agents.enabled");
+        }
         // Codex persists the provider separately from thread config. Omitting
         // it on a native resume can restore a previous Fleet proxy provider.
         let native_provider = spec.endpoint.is_none()
@@ -1111,6 +1121,11 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     }
     for (key, value) in &cfg.extra_thread_config {
         config.set(key.clone(), value.clone());
+    }
+    if spec.native_subagents.disabled(cfg.disable_native_subagents) {
+        config.set("features.multi_agent", false);
+        config.set("features.multi_agent_v2", false);
+        config.set("agents.enabled", false);
     }
 
     let mut model = spec.model.as_ref().map(ToString::to_string);
