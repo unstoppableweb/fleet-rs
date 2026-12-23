@@ -106,6 +106,11 @@ pub(crate) fn retire(home: &Path, name: &str, entry: &PluginEntry) -> io::Result
     else {
         return Ok(None);
     };
+    read_ledger_from_open_wrapper(Some(&wrapper), "canopy").map_err(|error| {
+        let path = format!("imports/canopy/{name}/{LEDGER}");
+        let reason = format_io_error(&error);
+        io::Error::other(format!("Fix or move aside `{path}` and retry: {reason}"))
+    })?;
     wrapper.walk(false, 0)?;
     let sibling = format!("{RETIRED}{}", uuid::Uuid::now_v7());
     let held = wrapper.relocate(&sibling)?;
@@ -1077,14 +1082,37 @@ fn stage_skills_with_limits(
         let scratch = scratch_name();
         let batch = wrapper.directory(&scratch, true)?;
         let staged = (|| {
+            let start = results.len();
+            results.resize(skills.len(), Ok(()));
+            let mut names = HashMap::new();
+            for (index, skill) in skills.iter().enumerate() {
+                let name = &skill.skill;
+                let dir = match batch.directory(name, true) {
+                    Ok(dir) => dir,
+                    Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+                    Err(_) => batch.directory(name, false)?,
+                };
+                #[cfg(unix)]
+                let id = rustix::fs::fstat(&dir.file)?.st_ino;
+                #[cfg(windows)]
+                let id = fleet_core::win_fs::file_identity(&dir.file)?.stable_id()?;
+                if let Some(previous) = names.insert(id, index) {
+                    let other = &skills[previous].skill;
+                    let clash = format!("`{other}` and `{name}` have the same name on this disk");
+                    results[index] = Err(clash.clone());
+                    results[previous] = Err(clash);
+                }
+            }
             let mut ready = Vec::new();
-            for skill in &skills[results.len()..] {
-                let files = first
-                    .take()
-                    .map_or_else(|| read_skill(skill, &budget.options()), Ok);
-                let outcome = match files {
+            for (skill, result) in skills.iter().zip(&mut results).skip(start) {
+                let initial = first.take();
+                if result.is_err() {
+                    continue;
+                }
+                let files = initial.map_or_else(|| read_skill(skill, &budget.options()), Ok);
+                *result = match files {
                     Ok(files) => {
-                        let written = copy_tree(&batch, &skill.skill, &files)?;
+                        let written = copy_tree(&batch.directory(&skill.skill, false)?, &files)?;
                         if written.is_ok() {
                             budget.consume(&files);
                             ledger.items.insert(skill.item.clone());
@@ -1094,7 +1122,6 @@ fn stage_skills_with_limits(
                     }
                     Err(message) => Err(message),
                 };
-                results.push(outcome);
             }
             if ready.is_empty() {
                 return Ok(());
@@ -1104,7 +1131,7 @@ fn stage_skills_with_limits(
                 && missing(wrapper.child(TREE, false))?.is_none()
             {
                 let seed_name = scratch_name();
-                copy_tree(&batch, &seed_name, &seed)??;
+                copy_tree(&batch.directory(&seed_name, true)?, &seed)??;
                 batch.publish(&seed_name, &wrapper, TREE, true)?;
             }
             let root = wrapper.child(TREE, true)?;
@@ -1199,8 +1226,7 @@ fn scratch_name() -> String {
     format!("{SCRATCH}{}", uuid::Uuid::now_v7())
 }
 
-fn copy_tree(parent: &Arc<Dir>, name: &str, files: &FileMap) -> io::Result<io::Result<()>> {
-    let fresh = parent.directory(name, true)?;
+fn copy_tree(fresh: &Arc<Dir>, files: &FileMap) -> io::Result<io::Result<()>> {
     let copied = files.iter().try_for_each(|(rel, bytes)| {
         let mut dir = fresh.clone();
         for part in rel.parent_str().split_terminator('/') {
@@ -2199,6 +2225,26 @@ pub(super) mod tests {
             "{err}"
         );
         assert_eq!(snapshot_tree(&near_wrapper), before);
+
+        let src = tmp.path().join("src");
+        if !src.join("FIRST").is_dir() {
+            eprintln!("skipping skill name collision on a case-sensitive disk");
+            return;
+        }
+        skill_dir(tmp.path(), "full", &[("SKILL.md", &"x".repeat(1024))]);
+        let skills = [("demo", "first"), ("Demo", "third"), ("later", "full")]
+            .map(|(name, dir)| input(src.join(dir), name));
+        let staged = stage_canopy_limited(tmp.path(), "case", &skills, byte_limits).unwrap();
+        for result in &staged.results[..2] {
+            let message = result.as_ref().unwrap_err();
+            assert!(message.contains("same name on this disk"));
+            assert!(message.contains("`demo`") && message.contains("`Demo`"));
+        }
+        assert!(staged.results[2].is_ok());
+        assert!(!staged.tree.join("skills/demo").exists());
+        assert!(staged.tree.join("skills/later/SKILL.md").is_file());
+        let ledger = read_ledger(&sources.join("case")).unwrap();
+        assert_eq!(ledger.items, BTreeSet::from([skills[2].item.clone()]));
     }
 
     #[test]

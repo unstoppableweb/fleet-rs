@@ -1203,6 +1203,16 @@ mod tests {
         );
         env.assert_conflict(&both, &["import.json", "1 MiB"], &[])
             .await;
+        let plugins = &env.kernel.deps.plugins;
+        let catalog = plugins.list().await.unwrap();
+        let snapshot = || wrapper::tests::snapshot_tree(&env.home.join("imports/canopy"));
+        let before = snapshot();
+        for name in [skill_plugin.as_str(), "canopy-mcp-search"] {
+            let error = plugins.remove(name).await.unwrap_err().message;
+            assert!(error.contains("import.json") && error.contains("move aside"));
+            assert_eq!(plugins.list().await.unwrap(), catalog);
+            assert_eq!(snapshot(), before);
+        }
 
         // 4. RefusedLink.
         let outside_a = env.base.path().join("outside-mcp-wrap");
