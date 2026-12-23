@@ -1322,7 +1322,11 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         for (name, value) in &spec.env {
             if matches!(
                 name.as_str(),
-                "PATH" | "FERRIC_HOME" | "CARGO_BUILD_JOBS" | "CARGO_INCREMENTAL"
+                "PATH"
+                    | "FERRIC_HOME"
+                    | "FERRIC_PRUNE_SWEEP"
+                    | "CARGO_BUILD_JOBS"
+                    | "CARGO_INCREMENTAL"
             ) && let Some(value) = value
             {
                 config.set(
