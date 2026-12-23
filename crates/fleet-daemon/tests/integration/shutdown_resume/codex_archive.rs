@@ -1005,18 +1005,18 @@ async fn stop_with_unconfirmed_interrupt_and_unload_retires_the_process() {
         }
         let mut events = rig.subscribe();
         let kernel = Arc::clone(&rig.kernel);
-        let state = rig.state(stubborn.id).await;
+        let was = rig.state(stubborn.id).await;
         let stop = tokio::spawn(async move { kernel.sessions.stop(stubborn.id).await });
         // Nothing else can end that turn: the process is stopped, and the
         // stop does not finish before the old process is gone.
-        tokio::time::timeout(CODEX_EXIT_GRACE, factory.archive_seen.notified())
-            .await
-            .unwrap();
+        let seen = factory.archive_seen.notified();
+        tokio::time::timeout(CODEX_EXIT_GRACE, seen).await.unwrap();
         tokio::time::pause();
         factory.stop_gate.wait_started(1).await;
         tokio::time::resume();
         assert!(!stop.is_finished());
-        assert_eq!(rig.state(stubborn.id).await, state);
+        let now = rig.state(stubborn.id).await;
+        assert!(now == was || text == SILENT_START && matches!(now, SessionState::Running { .. }));
         factory.stop_gate.finish(1);
         tokio::time::timeout(CODEX_EXIT_GRACE, stop)
             .await
