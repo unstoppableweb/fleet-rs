@@ -5,6 +5,7 @@ members = ["crates/*", "tests/support"]
 # must build headless. Plain `cargo build`/`cargo test` at the root skip it.
 default-members = [
     "crates/fleet-core",
+    "crates/fleet-ext-host",
     "crates/fleet-protocol",
     "crates/fleet-store",
     "crates/fleet-proc",
@@ -65,6 +66,8 @@ tokio-util = { version = "0.7.20", features = ["codec", "compat", "rt"] }
 futures = "0.3.34"
 async-trait = "0.1"
 bytes = "1.12"
+wasmtime = { version = "=52.0.1", default-features = false, features = ["component-model", "cranelift", "runtime"] }
+wat = "=1.264.0"
 
 # Serialization.
 semver = "1"

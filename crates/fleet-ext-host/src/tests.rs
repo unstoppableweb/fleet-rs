@@ -1,0 +1,191 @@
+use bytes::BytesMut;
+use data_encoding::{BASE64, HEXLOWER};
+use fleet_protocol::{Codec, Frame, FrameCodec};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::codec::{Decoder, Encoder};
+
+use super::serve;
+
+const GUEST: &[u8] = include_bytes!("../fixtures/guest.wasm");
+const SOURCE: &str = include_str!("../fixtures/guest.wat");
+const REFUSED: &[u8] = include_bytes!("../fixtures/refused.wasm");
+
+fn exchange(requests: &[Value]) -> Vec<Value> {
+    let mut codec = FrameCodec::with_max_frame_len(1024 * 1024);
+    let mut input = BytesMut::new();
+    for request in requests {
+        let frame = Frame::new(Codec::Json, serde_json::to_vec(request).unwrap().into());
+        codec.encode(frame, &mut input).unwrap();
+    }
+    let mut output = Vec::new();
+    serve(&input[..], &mut output).unwrap();
+    let mut bytes = BytesMut::from(&output[..]);
+    let mut replies = Vec::new();
+    while let Some(frame) = codec.decode_eof(&mut bytes).unwrap() {
+        assert_eq!(frame.codec, Codec::Json);
+        replies.push(serde_json::from_slice(&frame.payload).unwrap());
+    }
+    assert_eq!(replies.len(), requests.len());
+    replies
+}
+
+fn upload(component: &[u8]) -> Vec<Value> {
+    vec![
+        json!({"op":"begin", "size":component.len(), "sha256":HEXLOWER.encode(&Sha256::digest(component))}),
+        json!({"op":"chunk", "data":BASE64.encode(component)}),
+        json!({"op":"compile"}),
+    ]
+}
+
+#[test]
+fn refuses_a_non_world_import() {
+    assert_eq!(exchange(&upload(REFUSED))[2], json!({"error":"import"}));
+}
+
+#[test]
+fn fixtures_match_their_sources_and_digests() {
+    assert_eq!(wat::parse_str(SOURCE).unwrap(), GUEST);
+    assert_eq!(
+        wat::parse_str(include_str!("../fixtures/refused.wat")).unwrap(),
+        REFUSED
+    );
+    let digest = |bytes: &[u8]| HEXLOWER.encode(&Sha256::digest(bytes));
+    assert_eq!(
+        include_str!("../fixtures/SHA256SUMS"),
+        format!(
+            "{}  guest.wasm\n{}  refused.wasm\n",
+            digest(GUEST),
+            digest(REFUSED)
+        )
+    );
+}
+
+fn open(session: u64, activation: u64) -> Value {
+    json!({"op":"open", "scope":{"session":session, "activation":activation}})
+}
+
+fn call(session: u64, activation: u64) -> Value {
+    json!({"op":"invoke", "scope":{"session":session, "activation":activation},
+        "operation":{"op":"call-tool", "name":"read", "arguments_json":"{}"}})
+}
+
+fn event(handle: u32) -> Value {
+    json!({"op":"invoke", "scope":{"session":1, "activation":1},
+        "operation":{"op":"on-event", "tab":"main", "handle":handle}})
+}
+
+#[test]
+fn scopes_state_and_invalidation_to_session_and_activation() {
+    let mut requests = upload(GUEST);
+    requests.extend([
+        open(1, 1),
+        open(2, 1),
+        open(1, 2),
+        event(7),
+        call(1, 1),
+        call(2, 1),
+        call(1, 2),
+        json!({"op":"invoke", "scope":{"session":1, "activation":1},
+            "operation":{"op":"render", "tab":"main"}}),
+        open(1, 1),
+        open(3, 1),
+        open(4, 1),
+        json!({"op":"close", "scope":{"session":1, "activation":1}}),
+        call(1, 1),
+        open(1, 1),
+        call(1, 1),
+    ]);
+    let replies = exchange(&requests);
+    assert!(
+        replies[..6]
+            .iter()
+            .all(|reply| *reply == json!({"ok":true}))
+    );
+    assert_eq!(replies[6], json!({"output":"event", "invalidated":true}));
+    let read = |value: &str| json!({"output":{"tool":{"Ok": value}}, "invalidated":false});
+    assert_eq!(replies[7..10], [read("7"), read("0"), read("0")]);
+    assert_eq!(replies[10]["output"]["panel"][0]["element"]["Text"], "7");
+    assert_eq!(replies[11], json!({"error":"scope"}));
+    assert_eq!(replies[13], json!({"error":"capacity"}));
+    assert_eq!(replies[15], json!({"error":"scope"}));
+    assert_eq!(replies[17], read("0"));
+}
+
+#[test]
+fn traps_loops_and_memory_growth_discard_only_the_failed_store() {
+    let mut requests = upload(GUEST);
+    requests.push(open(2, 1));
+    for handle in [10, 11, 12] {
+        requests.extend([open(1, 1), event(handle), call(1, 1), call(2, 1)]);
+    }
+    for replies in exchange(&requests)[4..].chunks_exact(4) {
+        assert_eq!(replies[0], json!({"ok":true}));
+        assert_eq!(replies[1], json!({"error":"trap"}));
+        assert_eq!(replies[2], json!({"error":"scope"}));
+        assert_eq!(replies[3]["output"]["tool"]["Ok"], "0");
+    }
+}
+
+#[test]
+fn limits_apply_before_guest_start() {
+    for replacement in [
+        "(memory (export \"memory\") 1025)",
+        "(memory (export \"memory\") 1) (func $start (loop $spin br $spin)) (start $start)",
+    ] {
+        let guest =
+            wat::parse_str(SOURCE.replace("(memory (export \"memory\") 1)", replacement)).unwrap();
+        let mut requests = upload(&guest);
+        requests.push(open(1, 1));
+        assert_eq!(exchange(&requests)[3], json!({"error":"instantiate"}));
+    }
+}
+
+#[test]
+fn upload_is_ordered_bounded_and_single_use() {
+    let mut requests = upload(GUEST);
+    let (first, second) = GUEST.split_at(20);
+    requests[1]["data"] = json!(BASE64.encode(second));
+    requests.insert(1, json!({"op":"chunk", "data":BASE64.encode(first)}));
+    requests.push(requests[0].clone());
+    let replies = exchange(&requests);
+    assert_eq!(replies[3], json!({"ok":true}));
+    assert_eq!(replies[4], json!({"error":"protocol"}));
+    for size in [0, 16 * 1024 * 1024 + 1] {
+        requests[0]["size"] = json!(size);
+        assert_eq!(exchange(&requests[..1])[0], json!({"error":"size"}));
+    }
+    requests[0]["size"] = json!(21);
+    let replies = exchange(&requests);
+    assert_eq!(replies[2], json!({"error":"size"}));
+    assert_eq!(replies[3], json!({"error":"size"}));
+}
+
+#[test]
+fn checks_digest_before_compilation() {
+    let mut requests = upload(b"not a component");
+    requests[0]["sha256"] = json!("00".repeat(32));
+    assert_eq!(exchange(&requests)[2], json!({"error":"digest"}));
+}
+
+#[test]
+fn rejects_a_large_prefix_without_a_body() {
+    let mut output = Vec::new();
+    assert!(serve(&u32::MAX.to_be_bytes()[..], &mut output).is_err());
+    assert!(output.is_empty());
+}
+
+#[test]
+fn rejects_truncated_or_non_json_frames_and_caps_output() {
+    for bytes in [&[0, 0, 0, 2, 1][..], &[0, 0, 0, 1, 2], &[0, 0, 0, 0]] {
+        let mut output = Vec::new();
+        assert!(serve(bytes, &mut output).is_err());
+        assert!(output.is_empty());
+    }
+    let reply = super::Reply::Ack { ok: true };
+    assert_eq!(
+        super::encode(&reply, &mut [0; 10]),
+        br#"{"error":"output"}"#[..]
+    );
+    assert_eq!(super::encode(&reply, &mut [0; 11]), br#"{"ok":true}"#[..]);
+}
