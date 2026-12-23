@@ -1620,7 +1620,7 @@ impl Inner {
     fn report_batch(&self, entries: &[NoticeEntry], kids: u32) -> String {
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));
         if entries.iter().any(|entry| entry.retried) {
-            text.insert_str(0, "This result may have reached you before. If you have acted on it already, do nothing.\n");
+            text.insert_str(0, "This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.\n");
         }
         if self.delivery.get().is_some() {
             text.push('\n');

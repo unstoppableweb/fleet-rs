@@ -16677,7 +16677,7 @@ async fn busy_codex_command(case: &str) {
                 };
                 assert_eq!(
                     text.lines().next(),
-                    Some("This result may have reached you before. If you have acted on it already, do nothing.")
+                    Some("This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.")
                 );
                 let second = later.unwrap();
                 for id in [child, second] {
