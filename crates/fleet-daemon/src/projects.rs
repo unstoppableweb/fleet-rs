@@ -1625,7 +1625,7 @@ impl Inner {
         Self::refuse_fleet_dirs(&canon, self.fleet_dirs()).await?;
         let git_path = git_path_for(&canon)
             .await
-            .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+            .map_err(|e| checkout_io_error(path, &e))?;
         let git = &self.deps.git;
         let not_repo =
             |_| ServiceError::invalid(format!("{} is not a git repository", git_path.display()));
@@ -1642,7 +1642,7 @@ impl Inner {
                         fleet_git::attach::common_dir(git, &s, Priority::Interactive).await
                     },
                 )
-                .await
+                .await?
             }
             ProjectSource::Remote { url } => {
                 fleet_git::attach::origin_url(git, &git_path, Priority::Interactive)
@@ -1674,27 +1674,28 @@ impl Inner {
         common: &Path,
         resolve_path: impl FnOnce(PathBuf) -> PFut,
         common_dir_fn: impl FnOnce(PathBuf) -> CFut,
-    ) -> bool
+    ) -> ServiceResult<bool>
     where
         PFut: std::future::Future<Output = std::io::Result<PathBuf>>,
         CFut: std::future::Future<Output = Result<PathBuf, GitError>>,
     {
-        let common_src = match resolve_path(source.to_path_buf()).await {
-            Ok(s) => common_dir_fn(s).await,
-            Err(e) => Err(fleet_git::GitError::InvalidInput(e.to_string())),
+        let resolved = match resolve_path(source.to_path_buf()).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(checkout_io_error(source, &e)),
         };
-        match common_src {
+        match common_dir_fn(resolved).await {
             Ok(c) => {
                 #[cfg(windows)]
                 {
-                    same_windows_dir(c, common.to_path_buf()).await
+                    Ok(same_windows_dir(c, common.to_path_buf()).await)
                 }
                 #[cfg(not(windows))]
                 {
-                    c.as_path() == common
+                    Ok(c.as_path() == common)
                 }
             }
-            Err(_) => false,
+            Err(_) => Ok(false),
         }
     }
 
@@ -2519,10 +2520,20 @@ fn ordinary_git_path_with(
     Ok(ordinary)
 }
 
+pub(crate) fn checkout_io_error(path: &Path, e: &std::io::Error) -> ServiceError {
+    #[cfg(windows)]
+    if let Some(msg) = fleet_import::windows_checkout_refusal(e) {
+        return ServiceError::invalid(msg);
+    }
+    ServiceError::invalid(format!("{}: {e}", path.display()))
+}
+
 #[cfg(windows)]
 fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
     let mut cache = DriveCache::new(is_local_windows_drive);
-    ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)
+    let ordinary = ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)?;
+    fleet_import::verify_windows_git_entry_with(canon, false, &mut |d| cache.check(d))?;
+    Ok(ordinary)
 }
 
 #[cfg(windows)]
@@ -2556,7 +2567,15 @@ async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
         stored_git_path_with(
             path,
             fleet_core::win_fs::resolve_local_reparse_handle_with,
-            |file| fleet_core::win_fs::handle_final_path(&file),
+            |file| {
+                let c = fleet_core::win_fs::handle_final_path(&file)?;
+                fleet_import::verify_windows_git_entry_with(
+                    &c,
+                    false,
+                    &mut is_local_windows_drive,
+                )?;
+                Ok(c)
+            },
             is_local_windows_drive,
             path_stable_id,
         )
@@ -2743,61 +2762,6 @@ pub(crate) fn resolve_local_checkout(
 ) -> std::io::Result<(PathBuf, CheckoutKey)> {
     let (canon, key, _) = resolve_local_checkout_with_config(path, override_drive)?;
     Ok((canon, key))
-}
-
-#[cfg(all(test, windows))]
-pub(crate) async fn open_test_kernel(
-    base: &Path,
-    stored_repo: Option<PathBuf>,
-) -> Result<
-    (
-        std::sync::Arc<crate::kernel::Kernel>,
-        crate::server::InstanceLock,
-        fleet_core::model::Project,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    use fleet_core::model::{Project, ProjectSource, ProjectState, WorktreeReuse};
-    let paths = crate::config::Paths::new(base);
-    let mirror = paths.repos.join("demo.git");
-    std::fs::create_dir_all(&paths.home)?;
-    std::fs::create_dir_all(&mirror)?;
-    let p = Project {
-        id: fleet_core::ProjectId::new(),
-        slug: fleet_core::Slug::parse("demo").ok_or("slug")?,
-        name: compact_str::CompactString::from("demo"),
-        source: ProjectSource::Local {
-            path: stored_repo.clone().unwrap_or_else(|| base.to_path_buf()),
-        },
-        local_repo: stored_repo.clone(),
-        mirror_path: mirror,
-        default_branch: compact_str::CompactString::from("main"),
-        state: ProjectState::Ready,
-        created_at: fleet_core::Timestamp::now(),
-        rank: None,
-        reuse: WorktreeReuse::default(),
-    };
-    if stored_repo.is_some() {
-        fleet_store::Store::open(&paths.db, fleet_store::StoreConfig::default())?
-            .write(fleet_store::WriteCmd::UpsertProject(p.clone()))
-            .await?;
-    }
-    let lock = crate::server::InstanceLock::acquire(&paths).await?;
-    let cfg = crate::config::DaemonConfig {
-        vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
-        ..crate::config::DaemonConfig::default()
-    };
-    let k = crate::kernel::Kernel::open_after_sweep(
-        paths,
-        cfg,
-        crate::DriverRegistry::new(),
-        fleet_proc::Supervisor::new(),
-        crate::endpoints::RoutingConfig::default(),
-        &fleet_proc::SweepReport::default(),
-        &lock,
-    )
-    .await?;
-    Ok((k, lock, p))
 }
 
 #[cfg(windows)]
@@ -3011,6 +2975,10 @@ where
             })?;
             Inner::refuse_fleet_dirs(&canon, dirs).await?;
             let git_path = git_path_for(&canon).await.map_err(|e| {
+                #[cfg(windows)]
+                if let Some(msg) = fleet_import::windows_checkout_refusal(&e) {
+                    return ServiceError::invalid(msg);
+                }
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             let clone_source = git_path
@@ -4033,7 +4001,7 @@ mod tests {
             .await;
             assert!(
                 matches!(seed_res, SeedTry::Fallback(_))
-                    && !same
+                    && same.is_err()
                     && !called.load(std::sync::atomic::Ordering::Acquire),
                 "{label}"
             );

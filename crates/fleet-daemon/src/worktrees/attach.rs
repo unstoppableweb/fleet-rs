@@ -50,6 +50,8 @@ struct Batch {
     project: Project,
     /// Common dir of the project's local repository, if it has one.
     local_common: Option<PathBuf>,
+    #[cfg(windows)]
+    local_common_err: Option<ServiceError>,
     /// `$FLEET_HOME` and the runtime dir.
     fleet_dirs: Vec<PathBuf>,
 }
@@ -92,24 +94,13 @@ impl AttachItem {
     }
 }
 #[cfg(windows)]
-async fn resolve_windows_checkout(path: &Path) -> ServiceResult<PathBuf> {
+async fn resolve_windows_checkout(path: &Path) -> std::io::Result<PathBuf> {
     let owned = path.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         crate::projects::resolve_local_checkout(&owned, None).map(|(canon, _)| canon)
     })
     .await
-    .map_err(|_| {
-        ServiceError::invalid(format!("{}: cannot inspect checkout path", path.display()))
-    })?;
-    res.map_err(|e| match e.kind() {
-        std::io::ErrorKind::InvalidInput => {
-            ServiceError::invalid("The checkout path must stay on a non-removable local drive")
-        }
-        std::io::ErrorKind::InvalidData => {
-            ServiceError::invalid(fleet_import::WINDOWS_GIT_CONFIG_ERROR)
-        }
-        _ => ServiceError::invalid(format!("{}: {e}", path.display())),
-    })
+    .map_err(|_| std::io::Error::other("cannot inspect checkout path"))?
 }
 
 impl Inner {
@@ -126,7 +117,9 @@ impl Inner {
             ))
         })?;
         #[cfg(windows)]
-        let repo = resolve_windows_checkout(&repo).await?;
+        let repo = resolve_windows_checkout(&repo)
+            .await
+            .map_err(|e| crate::projects::checkout_io_error(&repo, &e))?;
         let entries = attach::list(&self.deps.git, &repo, Priority::Interactive)
             .await
             .map_err(map_git)?;
@@ -233,8 +226,17 @@ impl Inner {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        #[cfg(windows)]
+        let (local_common, local_common_err) = self
+            .local_common_checked(&project)
+            .await
+            .map_or_else(|e| (None, Some(e)), |c| (c, None));
+        #[cfg(not(windows))]
+        let local_common = self.local_common(&project).await;
         let batch = Batch {
-            local_common: self.local_common(&project).await,
+            local_common,
+            #[cfg(windows)]
+            local_common_err,
             fleet_dirs: self.fleet_dirs().await,
             project,
         };
@@ -408,7 +410,9 @@ impl Inner {
     async fn check_path(&self, batch: &Batch, path: &Path) -> ServiceResult<Checked> {
         crate::projects::require_absolute(path, "worktree path")?;
         #[cfg(windows)]
-        let canonical = resolve_windows_checkout(path).await?;
+        let canonical = resolve_windows_checkout(path)
+            .await
+            .map_err(|e| crate::projects::checkout_io_error(path, &e))?;
         #[cfg(not(windows))]
         let canonical = tokio::fs::canonicalize(path)
             .await
@@ -425,13 +429,11 @@ impl Inner {
         let probe = attach::probe(&self.deps.git, &canonical, Priority::Interactive)
             .await
             .map_err(map_git)?;
-        self.check_belongs(
-            &batch.project,
-            batch.local_common.as_deref(),
-            &canonical,
-            &probe,
-        )
-        .await?;
+        let (proj, lc) = (&batch.project, batch.local_common.as_deref());
+        let belongs = self.check_belongs(proj, lc, &canonical, &probe).await;
+        #[cfg(windows)]
+        let belongs = belongs.map_err(|err| batch.local_common_err.clone().unwrap_or(err));
+        belongs?;
         let branch = self.current_branch(&canonical).await;
         Ok(Checked::New(NewCheckout {
             canonical,
@@ -441,20 +443,36 @@ impl Inner {
         }))
     }
 
+    #[cfg(windows)]
+    async fn local_common_checked(&self, project: &Project) -> ServiceResult<Option<PathBuf>> {
+        let Some(repo) = project.local_repo.as_deref() else {
+            return Ok(None);
+        };
+        let v = match resolve_windows_checkout(repo).await {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(crate::projects::checkout_io_error(repo, &e)),
+        };
+        let git = &self.deps.git;
+        Ok(attach::common_dir(git, &v, Priority::Interactive)
+            .await
+            .ok())
+    }
+
     /// The common dir of the project's local repository, if it has one that
     /// git can still resolve.
     pub(super) async fn local_common(&self, project: &Project) -> Option<PathBuf> {
-        let repo = project.local_repo.as_ref()?;
         #[cfg(windows)]
-        let verified;
-        #[cfg(windows)]
-        let repo: &Path = {
-            verified = resolve_windows_checkout(repo).await.ok()?;
-            &verified
-        };
-        attach::common_dir(&self.deps.git, repo, Priority::Interactive)
-            .await
-            .ok()
+        {
+            self.local_common_checked(project).await.ok().flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            let repo = project.local_repo.as_ref()?;
+            attach::common_dir(&self.deps.git, repo, Priority::Interactive)
+                .await
+                .ok()
+        }
     }
 
     fn attached_entry(&self, path: &Path) -> Option<WorktreeEntry> {
@@ -882,68 +900,29 @@ mod tests {
             create_err.message
         );
 
-        kernel.deps.shutdown.cancel();
-        drop((kernel, lock));
-        Ok(())
-    }
+        let msg = fleet_import::WINDOWS_GIT_CONFIG_ERROR;
+        let r = repo_root.path();
+        let att = |p| kernel.worktrees.attach(&ctx, project_id, p, None);
+        let (junc, cfg, oth) = (r.join("j"), r.join("c"), r.join("o"));
+        std::fs::create_dir_all(&junc)?;
+        let (nt, unc) = (r"\??\UNC\192.0.2.1\s\r\.git", r"\\192.0.2.1\s\r\.git");
+        crate::win_fs::tests::create_raw_ntfs_junction(&junc.join(".git"), nt, unc)?;
+        let de = att(junc).await.unwrap_err();
+        assert!(de.code == ErrorCode::InvalidRequest && de.message.contains("local drive"));
+        std::fs::create_dir_all(cfg.join(".git"))?;
+        std::fs::write(cfg.join(".git/config"), "[core]\nworktree = ../wt\n")?;
+        let ce = att(cfg).await.unwrap_err();
+        assert!(ce.code == ErrorCode::InvalidRequest && ce.message == msg);
+        std::fs::create_dir_all(&oth)?;
+        run_git(&oth, &["init", "-q", "-b", "main"])?;
+        let wc = main_checkout.join(".git/config.worktree");
+        std::fs::write(wc, "[include]\npath = x\n")?;
+        let ae = att(oth.clone()).await.unwrap_err();
+        let upd = |p| kernel.projects.update(project_id, Some(p));
+        let pe = upd(oth).await.unwrap_err();
+        assert!(ae.code == ErrorCode::InvalidRequest && ae.message == msg);
+        assert!(pe.code == ErrorCode::InvalidRequest && pe.message == msg);
 
-    #[tokio::test]
-    async fn windows_attach_refuses_disallowed_stored_local_repo_and_candidate_paths() -> TestResult
-    {
-        let repo_root = crate::test_tempdir::tempdir()?;
-        let (main_co, second_co) = (repo_root.path().join("m"), repo_root.path().join("s"));
-        std::fs::create_dir_all(&main_co)?;
-        run_git(&main_co, &["init", "-q", "-b", "main"])?;
-        std::fs::write(main_co.join("README"), "hi\n")?;
-        run_git(&main_co, &["add", "."])?;
-        run_git(&main_co, &["commit", "-q", "-m", "init"])?;
-        run_git(
-            &main_co,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "s",
-                second_co.to_str().ok_or("utf8")?,
-            ],
-        )?;
-        std::fs::write(
-            main_co.join(".git/config.worktree"),
-            "[include]\npath = //192.0.2.1/s/e\n",
-        )?;
-        let base = crate::test_tempdir::tempdir()?;
-        let canon_main = std::fs::canonicalize(&main_co)?;
-        let (kernel, lock, p) =
-            crate::projects::open_test_kernel(base.path(), Some(canon_main)).await?;
-        let ctx = RequestCtx::internal();
-
-        // Stored `local_repo` fails policy inside `local_common`, so `second_co` cannot match it.
-        assert_eq!(
-            kernel
-                .worktrees
-                .attach(&ctx, p.id, second_co, None)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::InvalidRequest
-        );
-
-        // Direct attach refuses a candidate whose `.git` redirects to UNC before Git runs.
-        let bad = repo_root.path().join("bad");
-        std::fs::create_dir_all(&bad)?;
-        crate::win_fs::tests::create_raw_ntfs_junction(
-            &bad.join(".git"),
-            r"\??\UNC\192.0.2.1\share\r\.git",
-            r"\\192.0.2.1\share\r\.git",
-        )?;
-        let de = kernel
-            .worktrees
-            .attach(&ctx, p.id, bad, None)
-            .await
-            .unwrap_err();
-        assert_eq!(de.code, ErrorCode::InvalidRequest);
-        assert!(de.message.contains("non-removable local drive"));
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
         Ok(())

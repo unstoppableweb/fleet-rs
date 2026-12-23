@@ -30,7 +30,9 @@ use self::model::{McpIndex, WorkspaceIndex, WorkspaceKind};
 use crate::source::{DetectEnv, ImportSource, ScanError, SourceItem, SourceScan, WorktreeLabels};
 
 #[cfg(windows)]
-pub use self::projects::{WINDOWS_GIT_CONFIG_ERROR, verify_windows_git_entry_with};
+pub use self::projects::{
+    WINDOWS_GIT_CONFIG_ERROR, verify_windows_git_entry_with, windows_checkout_refusal,
+};
 pub use mcp::MAX_WRAPPER_LEDGER_BYTES;
 
 /// Reads importer-owned `canopy-mcp-*` wrappers from fleet's staging area and
