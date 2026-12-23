@@ -1543,6 +1543,98 @@ fn turn_started_frame() -> Value {
 }
 
 #[test]
+fn recheck_session_grants_on_codex_upgrade() {
+    let pin: Value = serde_json::from_str(crate::protocol::methods::PINNED_METHODS_JSON).unwrap();
+    assert_eq!(pin["codex_cli_version"], "0.164.0");
+}
+
+fn card(method: &str, mut params: Value, item: &Value, label: Option<&str>) -> Value {
+    let mut replay = Replay::new(true, &[]);
+    replay.feed_recorded(&turn_started_frame());
+    if !item.is_null() {
+        replay.feed(&json!({"method":"item/started", "params":{
+            "threadId":"t", "turnId":"u", "item":item, "startedAtMs":1}}));
+    }
+    params["threadId"] = json!("t");
+    replay.feed(&json!({"id":1, "method":method, "params":params}));
+    let input = requested_subject(&replay).3;
+    let options = replay.shared.take_all_pending().remove(0).1.options;
+    assert_eq!(options[0].effect, DecisionEffect::AllowOnce);
+    let found = options.iter().find(|opt| opt.id == "allow_session");
+    let want = label.map(|text| (text, DecisionEffect::AllowAlways));
+    assert_eq!(found.map(|opt| (opt.label.as_str(), opt.effect)), want);
+    assert_eq!(input["forThisSession"].is_string(), label.is_some());
+    input
+}
+
+#[test]
+fn session_choices_name_the_command_network_or_permission_grant() {
+    let method = "item/commandExecution/requestApproval";
+    let check = |params, label| card(method, params, &Value::Null, label);
+    let mut command = json!({"command":"ls", "cwd":"/work", "environmentId":"remote"});
+    let label = Some("Allow this command in /work for this session");
+    assert_eq!(check(command.clone(), label)["environmentId"], "remote");
+    command["additionalPermissions"] = json!({"network":{"enabled":true}});
+    let wider = "Allow this command in /work with network access for this session";
+    check(command, Some(wider));
+    let mut network = json!({"command":"ls","cwd":"/w","networkApprovalContext":{}});
+    check(network.clone(), None);
+    network["networkApprovalContext"]["host"] = json!("demo.test");
+    let host = "Allow demo.test for any command in this session";
+    check(network, Some(host));
+    check(json!({"command":"ls","cwd":"/w","kind":"writeStdin"}), None);
+    check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
+    check(json!({"command":"ls","cwd":"a\nb"}), None);
+    let params = json!({"cwd":"/work", "permissions":{"network":{"enabled":true}}});
+    let label = Some("Allow these permissions for this session");
+    let method = "item/permissions/requestApproval";
+    let input = card(method, params, &Value::Null, label);
+    assert_eq!(input["permissions"]["network"]["enabled"], true);
+    assert_eq!(input["cwd"], "/work");
+}
+
+#[test]
+fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
+    let call = |item, mut meta: Value| {
+        meta["codex_approval_kind"] = json!("mcp_tool_call");
+        let params = json!({"serverName":"demo", "_meta":meta});
+        card("mcpServer/elicitation/request", params, item, None)["arguments"].clone()
+    };
+    let item = json!({"type":"mcpToolCall", "id":"mc", "server":"demo", "tool":"read",
+        "arguments":{"path":"file"}, "status":"inProgress"});
+    let meta = json!({"codex_mcp_tool_call_id":"mc", "tool_params":{"path":"other"}});
+    assert_eq!(call(&item, meta.clone())["path"], "file");
+    assert_eq!(call(&Value::Null, meta)["path"], "other");
+    let display = json!({"tool_params":null, "tool_params_display":["arg"]});
+    assert_eq!(call(&Value::Null, display), json!(["arg"]));
+    let missing = call(&Value::Null, json!({}));
+    assert_eq!(missing, "Codex did not send the arguments");
+}
+
+#[test]
+fn legacy_approvals_missing_changes_and_shortened_diffs() {
+    let params = json!({"conversationId":"t", "command":["ls"], "fileChanges":{
+        "a":{"type":"add", "content":"new"}, "b":{"type":"update", "unified_diff":"+b"}}});
+    card("execCommandApproval", params.clone(), &Value::Null, None);
+    let input = card("applyPatchApproval", params, &Value::Null, None);
+    let expected = json!([{"path":"a","kind":"add","diff":"new"},
+        {"path":"b","kind":"update","diff":"+b"}]);
+    assert_eq!(input["changes"], expected);
+    let method = "item/fileChange/requestApproval";
+    let unknown = card(method, json!({}), &Value::Null, None);
+    assert_eq!(unknown["changes"], "Codex did not send the changes");
+    let item = json!({"type":"fileChange", "id":"f", "status":"inProgress", "changes":[{
+        "path":"a", "kind":{"type":"add"}, "diff":"X\n".repeat(10000)}]});
+    let label = Some("Allow any later edit of these files for this session");
+    let input = card(method, json!({"itemId":"f"}), &item, label);
+    let root = json!({"itemId":"f", "grantRoot":"/work"});
+    card(method, root, &item, None);
+    let change = &input["changes"][0];
+    let shown = change["diff"].as_str().unwrap().matches('X').count();
+    assert_eq!(change["linesNotShown"], 10000 - shown);
+}
+
+#[test]
 fn network_approval_shows_the_destination_host_and_protocol() {
     // Regression (Gate 2b #11): the prompt for a managed-network approval
     // showed only the command, hiding what was actually being granted.

@@ -1195,8 +1195,12 @@ fn first_line(s: &str, max: usize) -> String {
 /// (the end of command output is usually the interesting part) and marking
 /// the cut. Always splits on char boundaries.
 pub(crate) fn preview(s: &str) -> Cow<'_, str> {
+    preview_and_omitted(s).0
+}
+
+fn preview_and_omitted(s: &str) -> (Cow<'_, str>, &str) {
     if s.len() <= OUTPUT_PREVIEW_BYTES {
-        return Cow::Borrowed(s);
+        return (Cow::Borrowed(s), "");
     }
     let omitted_estimate = s.len() - OUTPUT_PREVIEW_BYTES;
     let marker = format!("\n… [{omitted_estimate} bytes truncated] …\n");
@@ -1215,7 +1219,7 @@ pub(crate) fn preview(s: &str) -> Cow<'_, str> {
     out.push_str(&s[..head_end]);
     out.push_str(&marker);
     out.push_str(&s[tail_start..]);
-    Cow::Owned(out)
+    (Cow::Owned(out), &s[head_end..tail_start])
 }
 
 fn file_change_title(changes: &[FileUpdateChange]) -> String {
@@ -1226,10 +1230,22 @@ fn file_change_title(changes: &[FileUpdateChange]) -> String {
     }
 }
 
+pub(crate) fn change_input(path: &str, kind: &Value, diff: &str) -> Value {
+    let (text, omitted) = preview_and_omitted(diff);
+    let mut change = json!({"path":path, "kind":kind["type"], "diff":text});
+    if !omitted.is_empty() {
+        change["linesNotShown"] = json!(omitted.lines().count());
+    }
+    if !kind["move_path"].is_null() {
+        change["movePath"] = kind["move_path"].clone();
+    }
+    change
+}
+
 fn file_change_input(changes: &[FileUpdateChange]) -> Value {
     let changes: Vec<Value> = changes
         .iter()
-        .map(|c| json!({ "path": c.path, "kind": c.kind_name(), "diff": preview(&c.diff) }))
+        .map(|change| change_input(&change.path, &change.kind, &change.diff))
         .collect();
     json!({ "changes": changes })
 }

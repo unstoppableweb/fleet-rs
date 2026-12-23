@@ -1987,6 +1987,8 @@ impl Engine {
                     title,
                     input: json!({
                         "command": c.command,
+                        "environmentId": c.environment_id.filter(|id| id != "local"),
+                        "additionalPermissions": c.additional_permissions,
                         "cwd": c.cwd,
                         "reason": c.reason,
                         "kind": c.kind.as_deref().unwrap_or("command"),
@@ -2012,7 +2014,7 @@ impl Engine {
                         f.reason
                             .clone()
                             .unwrap_or_else(|| "apply file changes".to_owned()),
-                        json!({}),
+                        json!({"changes": "Codex did not send the changes"}),
                     ),
                 };
                 // The approval may cover more than the one patch (`grantRoot`
@@ -2051,7 +2053,7 @@ impl Engine {
                         .reason
                         .clone()
                         .unwrap_or_else(|| "additional permissions".to_owned()),
-                    input: p.permissions.clone(),
+                    input: json!({"permissions":p.permissions, "cwd":p.cwd, "environmentId":p.environment_id}),
                 };
                 let kind = ApprovalKind::Permissions {
                     requested: p.permissions,
@@ -2095,11 +2097,21 @@ impl Engine {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let meta = e.meta.unwrap_or_default();
+                let prefix = format!("mcp__{}__", e.server_name);
+                let call = self.norm.tool_call(&item);
+                let (tool, args) = match call.filter(|call| call.name.starts_with(&prefix)) {
+                    Some(call) => (Some(&call.name[prefix.len()..]), &call.input),
+                    None => (meta["tool_name"].as_str(), &Value::Null),
+                };
+                let sources = [args, &meta["tool_params"], &meta["tool_params_display"]];
+                let arguments = sources.into_iter().find(|arg| !arg.is_null());
                 let subject = ApprovalSubject::Tool {
                     name: format!("mcp__{}", e.server_name).into(),
                     tool_kind: ToolKind::Other,
                     title: e.message,
-                    input: Value::Null,
+                    input: json!({"server":e.server_name, "tool":tool,
+                        "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))}),
                 };
                 self.approval(
                     wire,
@@ -2142,11 +2154,17 @@ impl Engine {
                 );
             }
             ServerRequest::LegacyPatchApproval(a) => {
+                let mut changes = Vec::new();
+                for (path, kind) in &a.file_changes {
+                    let diff = kind.get("unified_diff").unwrap_or(&kind["content"]);
+                    let diff = diff.as_str().unwrap_or_default();
+                    changes.push(crate::normalize::change_input(path, kind, diff));
+                }
                 let subject = ApprovalSubject::Tool {
                     name: "apply_patch".into(),
                     tool_kind: ToolKind::Edit,
                     title: a.reason.clone().unwrap_or_else(|| "apply patch".to_owned()),
-                    input: json!({ "reason": a.reason }),
+                    input: json!({"reason": a.reason, "grantRoot": a.grant_root, "changes":changes}),
                 };
                 self.approval(
                     wire,
@@ -2224,7 +2242,7 @@ impl Engine {
         wire: WireId,
         method: &str,
         kind: ApprovalKind,
-        subject: ApprovalSubject,
+        mut subject: ApprovalSubject,
         codex_item: String,
         out: &mut Vec<EventKind>,
         actions: &mut Vec<Action>,
@@ -2243,7 +2261,12 @@ impl Engine {
         };
         let request = RequestId::new();
         let item = self.norm.lookup(&codex_item);
-        let options = kind.options();
+        let mut options = kind.options();
+        if let ApprovalSubject::Tool { input, .. } = &mut subject {
+            options.retain_mut(|opt| {
+                opt.id != "allow_session" || session_grant(&kind, input, opt).is_some()
+            });
+        }
         if !codex_item.is_empty() {
             self.norm.awaiting_approval(Some(turn), &codex_item, out);
         }
@@ -2271,6 +2294,50 @@ impl Engine {
             },
         });
     }
+}
+
+// Codex 0.164.0 and 0.177.1: session keys differ by action.
+fn session_grant(kind: &ApprovalKind, input: &mut Value, opt: &mut ApprovalOption) -> Option<()> {
+    let network = &input["networkApprovalContext"];
+    let present = |text: &&str| !text.trim().is_empty();
+    let scope = match kind {
+        ApprovalKind::Command if !network.is_null() => {
+            let host = network["host"].as_str().filter(present)?;
+            opt.label = format!("Allow {host} for any command in this session").into();
+            "Codex does not ask again for this host, for any command."
+        }
+        ApprovalKind::Command if input["kind"] == "command" => {
+            let cwd = input["cwd"].as_str().filter(present)?;
+            let rights = &input["additionalPermissions"];
+            let net = rights["network"]["enabled"] == true;
+            let extra = match (net, !rights["fileSystem"].is_null()) {
+                (true, true) => " with network and file access",
+                (true, false) => " with network access",
+                (false, true) => " with extra file access",
+                _ => "",
+            };
+            opt.label = format!("Allow this command in {cwd}{extra} for this session").into();
+            "Codex does not ask again for this command in this folder with the same rights. Codex decides what counts as the same command."
+        }
+        ApprovalKind::FileChange if input["grantRoot"].is_null() => {
+            let files = input["changes"].as_array()?;
+            files.first()?;
+            for file in files {
+                file["path"].as_str().filter(present)?;
+            }
+            opt.label = "Allow any later edit of these files for this session".into();
+            "Codex does not ask again for any later edit of these files."
+        }
+        ApprovalKind::Permissions { .. } => {
+            opt.label = "Allow these permissions for this session".into();
+            "Keep these permissions until the session ends"
+        }
+        _ => return None,
+    };
+    let breaks = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+    (opt.label.chars().count() <= 120 && !opt.label.contains(breaks)).then_some(())?;
+    input["forThisSession"] = json!(scope);
+    Some(())
 }
 
 /// Flips `started` and returns what to announce, if not yet announced.
