@@ -777,10 +777,15 @@ impl WorktreeService {
     }
 
     /// Holds the project's order lock: a removal stops between its check and
-    /// its teardown.
+    /// its record. Also returns whether one waits there.
     #[cfg(feature = "test-support")]
-    pub async fn hold_order(&self, project: ProjectId) -> impl Send + use<> {
-        self.inner.order_lock(project).await
+    pub async fn hold_order(
+        &self,
+        project: ProjectId,
+    ) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
+        let guard = self.inner.order_lock(project).await;
+        let waits = guard.contended();
+        (guard, waits)
     }
 
     #[cfg(feature = "test-support")]
