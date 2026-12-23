@@ -80,7 +80,7 @@ async fn a_slow_fetch_does_not_block_worktree_add_or_prune() -> Result<()> {
     // because the fetch is only released after both operations complete.
     let operations = tokio::time::timeout(TEST_WAIT, async {
         let wt = add_wt(&fx, "during-fetch").await?;
-        worktree::prune(&fx.runner, &fx.mirror, P).await?;
+        fx.prune().await?;
         anyhow::Ok(wt)
     })
     .await;

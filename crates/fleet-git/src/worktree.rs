@@ -22,14 +22,9 @@ use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 ///
 /// Refuses an existing `path`. If git's exit is unconfirmed after 500 ms,
 /// rollback stops before it can race a live checkout. Otherwise, on failure
-/// the partial checkout is removed and, if git may have registered it, the
-/// stale admin entry (including its initialization lock) and owned branch
-/// are removed. Cancellation runs the same rollback asynchronously under the
+/// rollback removes the partial checkout, its verified registration and
+/// the unused branch it created. Cancellation runs asynchronously under the
 /// repository lock. Missing initialization debris is recovered on retry.
-/// Request errors that git rejects before it
-/// creates anything (existing branch, branch in use, bad ref, existing path)
-/// skip both: `git worktree prune` is O(worktrees in the mirror) (about 9 s at
-/// 1,000) and must not be paid for a typo.
 pub async fn add(
     runner: &GitRunner,
     mirror: &Path,
@@ -203,13 +198,23 @@ async fn checkout(
             let may_remove_path = may_leave_checkout(&error);
             #[cfg(windows)]
             let may_remove_path = may_remove_path && run_cleanup.may_have_started;
-            if may_remove_path && !has_deliberate_lock(mirror, path).await? {
+            let remove_partial = may_remove_path
+                && match has_deliberate_lock(mirror, path).await {
+                    Ok(locked) => !locked,
+                    Err(err) => {
+                        tracing::warn!(path = %path.display(), %err, "could not verify worktree lock");
+                        return Ok(());
+                    }
+                };
+            if remove_partial {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
                     .await
                     .map_err(|e| GitError::io("remove partial checkout task", io::Error::other(e)))?
                     .map_err(|e| GitError::io("remove partial checkout", e))?;
-                clear_registration(guard, mirror, path, priority).await?;
+                if !clear_registration(guard, mirror, path).await {
+                    tracing::warn!(path = %path.display(), "could not verify or clear registration");
+                }
             }
             if base.is_some() {
                 let mut oid = created;
@@ -332,9 +337,7 @@ async fn recover_missing(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(GitError::io("read worktree lock", e)),
     }
-    if let Some(registration) = Registration::missing(mirror, path).await
-        && registration.clear_missing(guard).await
-    {
+    if clear_registration(guard, mirror, path).await {
         return Ok(true);
     }
     Err(GitError::InvalidInput(format!(
@@ -359,31 +362,11 @@ async fn has_deliberate_lock(mirror: &Path, path: &Path) -> Result<bool, GitErro
     }
 }
 
-async fn clear_registration(
-    guard: &RepoGuard,
-    mirror: &Path,
-    path: &Path,
-    priority: Priority,
-) -> Result<(), GitError> {
-    if let Some(admin) = admin_for_path(mirror, path)
-        .await
-        .map_err(|e| GitError::io("find partial registration", e))?
-    {
-        match tokio::fs::remove_file(admin_dir(mirror, &admin).join("locked")).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(GitError::io("remove initialization lock", e)),
-        }
-        guard
-            .run(
-                GitCall::new(["worktree", "prune", "--expire=now"])
-                    .git_dir(mirror)
-                    .priority(priority)
-                    .timeout(guard.long_timeout()),
-            )
-            .await?;
+async fn clear_registration(guard: &RepoGuard, mirror: &Path, path: &Path) -> bool {
+    match Registration::missing(mirror, path).await {
+        Some(admin) => admin.clear_missing(guard).await,
+        None => false,
     }
-    Ok(())
 }
 
 /// Whether a failed `worktree add` may have left a directory or an admin
@@ -436,7 +419,7 @@ fn check_ref_arg(what: &str, value: &str) -> Result<(), GitError> {
 }
 
 // ---------------------------------------------------------------------------
-// list / prune
+// list
 // ---------------------------------------------------------------------------
 
 /// `git worktree list --porcelain -z` (includes the bare repository entry).
@@ -453,20 +436,6 @@ pub async fn list(
         )
         .await?;
     Ok(parse_worktree_list(&out.stdout)?)
-}
-
-/// `git worktree prune` on the mirror: drops admin entries whose checkout is
-/// gone, including those on temporarily unavailable volumes.
-pub async fn prune(runner: &GitRunner, mirror: &Path, priority: Priority) -> Result<(), GitError> {
-    runner
-        .run_mut(
-            mirror,
-            GitCall::new(["worktree", "prune"])
-                .git_dir(mirror)
-                .priority(priority),
-        )
-        .await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -5136,11 +5136,12 @@ updates instead:
   registration, rollback checks for a deliberate lock. Cancellation before
   git starts keeps any older protected registration intact.
   Failed/timed-out/cancelled checkouts remove their
-  partial directory with `remove_dir_all_repairing` (on every platform), remove
-  that registration's initialization lock, prune with `--expire=now`, and
+  partial directory with `remove_dir_all_repairing` (on every platform),
+  clear only its verified registration (including an initialization lock), and
   compare-delete only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
-  survive failed reattachment; rollback failures are reported explicitly.
+  survive failed reattachment. If rollback cannot verify or clear the
+  registration, it logs a warning and preserves the original add error.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
   Interrupted create cleanup and missing checkout recovery clear only a
