@@ -936,6 +936,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   Fleet checks again after moving the checkout to trash. If it cannot return the files,
   it reports their location. A move across disks requires `--force`.
   `--force` can discard uncommitted work. Confirm with the user first.
+  A successful removal can include a `warning` in JSON if the Git registration
+  may remain. If a new worktree with that path or branch fails, use another name.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;

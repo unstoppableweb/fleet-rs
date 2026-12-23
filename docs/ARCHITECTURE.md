@@ -5247,6 +5247,12 @@ updates instead:
   without overwriting anything, or leave it protected and report the path.
   A write through an open file after this check can still be lost.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
+  Across disks, Fleet deletes a verified registration in place under the same
+  identity check. Only force allows deleting the checkout in place. If
+  registration cleanup is unconfirmed, `remove_worktree` still succeeds.
+  Callers setting `meta.include_removal_warning` receive `RemovalWarning`
+  instead of `Ok` in that case. Startup does not retry registration cleanup
+  for deleted rows.
   If deleting the row fails, the same daemon retries only the row cleanup.
   Only a restart calls for a fresh decision on an interrupted removal.
   A forced removal (kernel) drains first, then stops the sessions — cancelling

@@ -794,7 +794,11 @@ impl Inner {
         ))
     }
 
-    pub(super) async fn remove(self: &Arc<Self>, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub(super) async fn remove(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        force: bool,
+    ) -> ServiceResult<Option<String>> {
         self.ready().await?;
         if let Some(e) = self.state.read().get(id)
             && e.row.origin.is_attached()
@@ -939,7 +943,7 @@ impl Inner {
         project: &Project,
         row: &Worktree,
         teardown: Teardown,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<String>> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
         if row.origin.is_attached() {
@@ -955,6 +959,7 @@ impl Inner {
         let held = self.deps.paths.trash.join(format!(".look-{op}"));
         let prior = held.with_extension("json");
         let force = matches!(teardown, Teardown::Force);
+        let mut registration_cleared = false;
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
             Teardown::Checkout(..) | Teardown::Force => match self.check_dir(project, row).await {
@@ -969,7 +974,10 @@ impl Inner {
                     },
                 )
                 .await
-                .map(|removed| removed.trashed),
+                .map(|removed| {
+                    registration_cleared = removed.registration_cleared;
+                    removed.trashed
+                }),
                 _ if !force => Err(GitError::InvalidInput("checkout directory changed".into())),
                 check => {
                     tracing::warn!(
@@ -1060,7 +1068,12 @@ impl Inner {
             // (a live watcher would recreate its `worktrees/` directory).
             self.drop_watcher(project.id).await;
         }
-        Ok(())
+        Ok((!registration_cleared).then(|| {
+            format!(
+                "Removed worktree {}. Its Git registration may remain. If a new worktree with the same path or branch fails, use another name.",
+                row.slug
+            )
+        }))
     }
 
     /// Whether `row.path` is exactly the directory fleet allocates for this

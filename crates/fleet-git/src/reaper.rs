@@ -781,6 +781,11 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
     rename_checked(src, dst, None).await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OTHER_DISK: PathBuf;
+}
+
 pub(crate) async fn rename_checked(
     src: &Path,
     dst: &Path,
@@ -791,7 +796,7 @@ pub(crate) async fn rename_checked(
         return Err(io::ErrorKind::NotFound.into());
     }
     #[cfg(test)]
-    if tests::OTHER_DISK.take() {
+    if matches!(OTHER_DISK.try_with(|root| src.starts_with(root)), Ok(true)) {
         return Err(io::ErrorKind::CrossesDevices.into());
     }
     #[cfg(not(any(unix, windows)))]
@@ -2437,7 +2442,6 @@ mod tests {
     thread_local! {
         pub(super) static FAIL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static MISS_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub(super) static OTHER_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(any(unix, windows))]
@@ -2596,9 +2600,9 @@ mod tests {
         assert!(!MISS_DESTINATION.take());
         assert!(source.is_dir());
         let pin = DirectoryPin::open(&source).await.unwrap();
-        OTHER_DISK.set(true);
         let held = trash.join(".look-test");
-        let err = crate::worktree::stage(&source, &held, pin).await;
+        let stage = crate::worktree::stage(&source, &held, pin);
+        let err = OTHER_DISK.scope(source.clone(), stage).await;
         assert!(err.unwrap_err().to_string().contains("--force"));
         assert!(source.is_dir());
     }

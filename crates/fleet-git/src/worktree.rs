@@ -556,6 +556,7 @@ pub struct Removal {
     /// Trash entry holding the old checkout, to hand to the
     /// [`Reaper`](crate::reaper::Reaper); `None` if there was nothing to reap.
     pub trashed: Option<PathBuf>,
+    pub registration_cleared: bool,
 }
 
 fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bool> {
@@ -734,23 +735,27 @@ pub async fn remove_checked(
     } else {
         move_checkout(path, trash_dir, &mut deleted, None).await?
     };
+    let mut registration_cleared = false;
     if trashed.is_some() || deleted {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;
             (Registration::read(admin.dir.clone(), false)? == admin).then_some(admin)
         });
         if let Ok(Some(admin)) = verified.await
-            && let dest = trash_dir.join(unique_trash_name(&admin.dir))
-            && rename_for_trash(&admin.dir, &dest, Some(admin.pin))
-                .await
-                .is_ok()
+            && let Ok(entry) = move_path(&admin.dir, trash_dir, &mut false, Some(admin.pin)).await
         {
-            reaper.enqueue(dest).await;
+            registration_cleared = true;
+            if let Some(dest) = entry {
+                reaper.enqueue(dest).await;
+            }
         } else {
             tracing::warn!(path = %path.display(), "left worktree registration in place");
         }
     }
-    Ok(Removal { trashed })
+    Ok(Removal {
+        trashed,
+        registration_cleared,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,6 +1017,37 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn removal_clears_registration_across_devices() -> io::Result<()> {
+        use std::fs;
+
+        let runner = GitRunner::default();
+        for in_place in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path().canonicalize()?;
+            let mirror = root.join("mirror");
+            let admin = admin_dir(&mirror, "wt");
+            let checkout = root.join("wt");
+            let trash = root.join("trash");
+            fs::create_dir_all(&admin)?;
+            fs::create_dir(&checkout)?;
+            let link = checkout.join(".git");
+            fs::write(&link, format!("gitdir: {}", admin.display()))?;
+            fs::write(admin.join("gitdir"), link.to_str().unwrap())?;
+            let disk = if in_place { root } else { mirror.clone() };
+            let removal = remove_checked(&runner, &mirror, &checkout, &trash, None);
+            let removed = crate::reaper::OTHER_DISK
+                .scope(disk, removal)
+                .await
+                .unwrap();
+            assert_eq!(removed.trashed.is_none(), in_place);
+            assert!(!checkout.try_exists()?);
+            assert!(!admin.try_exists()?);
+            assert!(removed.registration_cleared);
+        }
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]

@@ -963,7 +963,7 @@ impl WorktreeService {
     /// refusal or failure unless the caller had set it with
     /// [`WorktreeService::set_draining`]. With `force`, held leases do not
     /// block: the caller is expected to have drained and stopped the sessions.
-    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
         let inner = Arc::clone(&self.inner);
         ledger::detached(async move { inner.remove(id, force).await }).await
     }

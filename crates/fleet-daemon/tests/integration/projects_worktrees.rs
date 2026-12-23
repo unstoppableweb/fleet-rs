@@ -1858,13 +1858,46 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_reports_unverified_registration_on_success() -> TestResult {
+    use fleet_protocol::ResponseBody;
+
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for opt_in in [true, false] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+        std::fs::write(admin.join("gitdir"), "unverified")?;
+        let mut ctx = Env::ctx(None);
+        ctx.meta.include_removal_warning = opt_in;
+        let request = RequestBody::RemoveWorktree {
+            id: wt.id,
+            force: true,
+        };
+        let reply = env.kernel.handle(&ctx, request).await?;
+        assert!(!wt.path.try_exists()?);
+        assert!(admin.join("index").is_file());
+        assert_eq!(
+            code(env.kernel.worktrees.get(wt.id).await),
+            ErrorCode::NotFound
+        );
+        if opt_in {
+            assert!(matches!(reply, ResponseBody::RemovalWarning(text)
+                if text.contains("Git registration")));
+        } else {
+            assert_eq!(reply, ResponseBody::Ok);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let wt = env.create_wt(project.id).await?.worktree;
     let mut sub = env.subscribe()?;
 
-    env.kernel.worktrees.remove(wt.id, false).await?;
+    assert!(env.kernel.worktrees.remove(wt.id, false).await?.is_none());
     let ev = expect(
         &mut sub,
         "Removing",

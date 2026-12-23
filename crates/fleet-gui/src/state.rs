@@ -1420,6 +1420,15 @@ impl AppState {
                     self.fail_on_page(message);
                     true
                 }
+                Update::RemovalWarning(message) => {
+                    let id = self.toasts.push(
+                        crate::model::ToastTone::Attention,
+                        "Worktree removed".into(),
+                        Some(message),
+                    );
+                    toasts::run_toast_clock(id, cx);
+                    true
+                }
                 Update::InterruptedQueued(count) => {
                     self.interrupted_queued = (count > 0).then_some(count);
                     true
