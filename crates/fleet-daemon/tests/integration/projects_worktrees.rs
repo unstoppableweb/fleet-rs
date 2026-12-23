@@ -1802,13 +1802,61 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_reports_unverified_registration_on_success() -> TestResult {
+    use fleet_protocol::ResponseBody;
+
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for (opt_in, missing, force) in [
+        (true, false, true),
+        (false, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+        if missing {
+            std::fs::rename(&wt.path, wt.path.with_extension("saved"))?;
+        } else {
+            std::fs::write(admin.join("locked"), "keep")?;
+        }
+        let mut ctx = Env::ctx(None);
+        ctx.meta.include_removal_warning = opt_in;
+        let request = RequestBody::RemoveWorktree { id: wt.id, force };
+        let reply = env.kernel.handle(&ctx, request).await?;
+        assert!(!wt.path.try_exists()?);
+        assert!(admin.join("index").is_file());
+        assert_eq!(
+            code(env.kernel.worktrees.get(wt.id).await),
+            ErrorCode::NotFound
+        );
+        let expected = if missing {
+            ResponseBody::RemovalWarning(format!(
+                "Fleet no longer tracks this worktree. Its files, if they exist, are still at {}. Get them back before you use the branch {} again.",
+                wt.path.display(),
+                wt.branch
+            ))
+        } else if opt_in {
+            ResponseBody::RemovalWarning(format!(
+                "Removed worktree {}. Its Git registration may remain. If a new worktree with the same path or branch fails, use another name.",
+                wt.slug
+            ))
+        } else {
+            ResponseBody::Ok
+        };
+        assert_eq!(reply, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let wt = env.create_wt(project.id).await?.worktree;
     let mut sub = env.subscribe()?;
 
-    env.kernel.worktrees.remove(wt.id, false).await?;
+    assert!(env.kernel.worktrees.remove(wt.id, false).await?.is_none());
     let ev = expect(
         &mut sub,
         "Removing",
