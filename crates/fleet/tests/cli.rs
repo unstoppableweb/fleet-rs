@@ -151,6 +151,20 @@ async fn run_mcp_call_io() {
 }
 
 #[test]
+fn daemon_job_refuses_nested_fleet_before_connecting() {
+    let fleet = Fleet::new();
+    let output = fleet
+        .cmd(&["--json", "status"])
+        .env("FLEET_BACKGROUND_JOB", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no session credential"));
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[test]
 fn run_tool_does_not_start_daemon() {
     let fleet = Fleet::new();
     let output = fleet.output(&["run", "tool", "fleet_sessions"]);
@@ -3282,6 +3296,7 @@ async fn session_send_during_model_confirmation_exits_without_started_turn_json(
 #[cfg(unix)]
 #[tokio::test]
 async fn session_send_held_json_and_wait() {
+    use fleet_core::event::{EventKind, SessionEvent};
     use fleet_core::{SessionId, TurnId, event::TurnInput};
     use fleet_protocol::SessionStateKind::{Idle, Parked};
     use fleet_protocol::response::HELD_TURN_MESSAGE;
@@ -3289,6 +3304,7 @@ async fn session_send_held_json_and_wait() {
         ClientMessage, Cursor, Epoch, ProtoError, RequestBody, Response, ResponseBody,
         ServerMessage, SubscriptionId,
     };
+    use fleet_protocol::{EventBody, EventEnvelope, SnapshotReason};
     use futures::{SinkExt as _, StreamExt as _};
 
     let session = SessionId::new();
@@ -3296,8 +3312,19 @@ async fn session_send_held_json_and_wait() {
     let turn = TurnId::new();
     let text = "Continue.";
     let busy = "session is busy";
-    for (wait, guarded) in [(false, false), (false, true), (true, false)] {
+    for (wait, guarded, next_turn) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let started = wait && guarded && next_turn;
         let mut args = vec!["--json", "session", "send", &session_arg, text];
+        if next_turn {
+            args.push("--next-turn");
+        }
         if guarded {
             args.extend(["--if-state", "idle,parked"]);
         }
@@ -3339,8 +3366,26 @@ async fn session_send_held_json_and_wait() {
                     if id == session && input == TurnInput::text(text) && !options.steer
                         && if_busy.is_queue() && options.if_state == guarded.then(|| vec![Idle, Parked]))
                 );
-                assert_eq!(send.meta.hold_if_busy, !wait);
-                let reply = if wait {
+                assert_eq!(send.meta.next_turn, next_turn);
+                assert_eq!(send.meta.hold_if_busy, !wait && !next_turn);
+                if wait && next_turn {
+                    let state = fleet_core::model::SessionState::Running { turn };
+                    for seq in 1..=1026 {
+                        let body = if seq == 1026 {
+                            EventBody::SnapshotRequired { reason: SnapshotReason::Lagged }
+                        } else {
+                            let kind = EventKind::State { state: state.clone() };
+                            let event = SessionEvent { session, seq, at: fleet_core::Timestamp(0), kind };
+                            EventBody::Session { project: None, event }
+                        };
+                        let cursor = Cursor { epoch: Epoch(1), seq };
+                        let event = EventEnvelope { sub: SubscriptionId(1), cursor, body };
+                        peer.feed(ServerMessage::Event(event)).await.unwrap();
+                    }
+                }
+                let reply = if started {
+                    Response::ok(send.id, ResponseBody::TurnStarted { turn })
+                } else if wait && !next_turn {
                     Response::err(send.id, ProtoError::conflict(busy))
                 } else {
                     Response::ok(
@@ -3358,14 +3403,19 @@ async fn session_send_held_json_and_wait() {
             },
         )
         .await;
-        if wait {
+        if started {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(error.contains(&format!("events may have been missed for turn {turn}")));
+        } else if wait && !next_turn {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(output.stdout, b"");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(busy), "{stderr}");
         } else {
             assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
-            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let value: Value = serde_json::from_str(stdout.lines().next_back().unwrap()).unwrap();
             assert_eq!(value["status"], "held");
             assert_eq!(value["turn"], turn.to_string());
             let message = value["message"].as_str().unwrap();
@@ -3908,9 +3958,6 @@ async fn session_new_wait_wire(legacy: bool) {
     ];
     let (seen, streamed) = tokio::sync::oneshot::channel();
     let run = async |mut cmd: tokio::process::Command| {
-        if legacy {
-            return cmd.output().await.unwrap();
-        }
         let mut child = cmd.spawn().unwrap();
         let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let mut seen = Some(seen);
@@ -4006,12 +4053,6 @@ async fn session_new_wait_wire(legacy: bool) {
             }}});
             serde_json::from_value(response).unwrap()
         };
-        let receipt = if legacy {
-            peer.feed(ServerMessage::Response(response)).await.unwrap();
-            None
-        } else {
-            Some(response)
-        };
         let item = ItemId::new();
         for text in ["first chunk ", "last chunk"] {
             peer.feed(ServerMessage::Deltas(DeltaBatch {
@@ -4024,10 +4065,8 @@ async fn session_new_wait_wire(legacy: bool) {
                 session, seq: 1, at: Timestamp(0), kind: EventKind::TurnEnded { turn, outcome: TurnOutcome::Completed, usage: None },
             } },
         })).await.unwrap();
-        if let Some(receipt) = receipt {
-            streamed.await.unwrap();
-            peer.send(ServerMessage::Response(receipt)).await.unwrap();
-        }
+        streamed.await.unwrap();
+        peer.send(ServerMessage::Response(response)).await.unwrap();
         while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
             let response = match request.body {
                 RequestBody::GetSessionDetail { id } if id == session => Response::err(request.id, ProtoError::not_found("test session detail")),

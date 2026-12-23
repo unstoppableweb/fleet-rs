@@ -39,10 +39,20 @@ pub enum JobStatus {
     Signaled(i32),
     Unknown,
     TimedOut,
+    Stopped,
     ReapUnconfirmed,
 }
 
-/// Owner-only result. Output tails are empty until completion.
+impl std::fmt::Display for JobStatus {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReapUnconfirmed => fmt.write_str("end not known"),
+            status => std::fmt::Debug::fmt(status, fmt),
+        }
+    }
+}
+
+/// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
     pub id: String,
@@ -1036,6 +1046,7 @@ pub enum ResponseBody {
     McpServers(Vec<McpServerEntry>),
     /// Answer to managed MCP server read and mutation requests.
     McpServer(McpServerEntry),
+    RemovalWarning(String),
 }
 
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";

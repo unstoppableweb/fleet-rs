@@ -17,6 +17,7 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
     /// A reopen found an earlier turn that is not settled.
@@ -187,7 +188,9 @@ impl From<fleet_store::StoreError> for ServiceError {
                 5_000,
             ),
             fleet_store::StoreError::Closed => Self::unavailable(e.to_string()),
-            fleet_store::StoreError::Constraint(_) => Self::conflict(e.to_string()),
+            fleet_store::StoreError::Constraint(_) | fleet_store::StoreError::SelectionMissing => {
+                Self::conflict(e.to_string())
+            }
             other => Self::internal(other.to_string()),
         }
     }

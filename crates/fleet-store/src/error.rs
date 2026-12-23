@@ -11,6 +11,8 @@ pub enum StoreError {
     /// A uniqueness, foreign-key or other integrity constraint was violated.
     #[error("constraint violation: {0}")]
     Constraint(String),
+    #[error("plugin selection no longer exists")]
+    SelectionMissing,
     /// A JSON or `MessagePack` payload could not be encoded or decoded.
     #[error("serialization error: {0}")]
     Serde(String),

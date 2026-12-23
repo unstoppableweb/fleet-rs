@@ -332,15 +332,17 @@ impl Client {
     }
 
     /// Shuts the daemon down and waits (up to `timeout`) for its process to
-    /// exit, so a following start finds the data root free.
+    /// exit, so a following start finds the data root free. On Windows,
+    /// generic-stream connections without a server process handle return
+    /// `ErrorKind::Unsupported` without sending `Shutdown`; call `shutdown()`.
     pub async fn shutdown_and_wait(&self, timeout: Duration) -> Result<()> {
-        let pid = self.daemon().pid;
         #[cfg(windows)]
         {
-            self.shutdown_and_wait_windows(pid, timeout).await
+            self.shutdown_and_wait_windows(timeout).await
         }
         #[cfg(not(windows))]
         {
+            let pid = self.daemon().pid;
             self.shutdown().await?;
             // The daemon says Goodbye once it starts stopping; the process is
             // gone some time after.
@@ -350,24 +352,22 @@ impl Client {
     }
 
     #[cfg(windows)]
-    async fn shutdown_and_wait_windows(&self, pid: u32, timeout: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let fallback_handle = if self.server_process().is_some() {
-            None
-        } else {
-            crate::process::open_exit_handle(pid)
+    async fn shutdown_and_wait_windows(&self, timeout: Duration) -> Result<()> {
+        let Some(handle) = self.server_process() else {
+            return Err(ClientError::io(
+                "wait for daemon exit",
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "use shutdown(), this connection has no process handle",
+                ),
+            ));
         };
-        let handle = self.server_process().or_else(|| {
-            use std::os::windows::io::AsHandle;
-            fallback_handle.as_ref().map(AsHandle::as_handle)
-        });
+        let deadline = tokio::time::Instant::now() + timeout;
         match tokio::time::timeout_at(deadline, self.shutdown()).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
             Err(_) => {
-                if let Some(handle) = handle
-                    && crate::process::is_handle_exited(handle)
-                {
+                if crate::process::is_handle_exited(handle) {
                     return Ok(());
                 }
                 return Err(ClientError::Timeout {
@@ -376,17 +376,13 @@ impl Client {
                 });
             }
         }
-        if let Some(handle) = handle {
-            tokio::select! {
-                res = crate::process::wait_for_exit_handle_until(handle, deadline, timeout) => {
-                    return res;
-                }
-                _ = self.closed() => {}
+        tokio::select! {
+            res = crate::process::wait_for_exit_handle_until(handle, deadline, timeout) => {
+                return res;
             }
-            return crate::process::wait_for_exit_handle_until(handle, deadline, timeout).await;
+            _ = self.closed() => {}
         }
-        let _ = tokio::time::timeout_at(deadline, self.closed()).await;
-        crate::process::wait_for_exit_until(pid, deadline, timeout).await
+        crate::process::wait_for_exit_handle_until(handle, deadline, timeout).await
     }
 
     // -- projects -------------------------------------------------------------
@@ -610,9 +606,17 @@ impl Client {
 
     /// Removes a worktree; `force` also removes one with uncommitted changes
     /// or live sessions.
-    pub async fn remove_worktree(&self, id: WorktreeId, force: bool) -> Result<()> {
-        self.acknowledged(RequestBody::RemoveWorktree { id, force })
-            .await
+    pub async fn remove_worktree(&self, id: WorktreeId, force: bool) -> Result<Option<String>> {
+        let meta = RequestMeta {
+            include_removal_warning: true,
+            ..RequestMeta::default()
+        };
+        let body = RequestBody::RemoveWorktree { id, force };
+        match self.request_with(meta, body).await? {
+            ResponseBody::Ok => Ok(None),
+            ResponseBody::RemovalWarning(text) => Ok(Some(text)),
+            other => Err(ClientError::unexpected("remove_worktree", &other)),
+        }
     }
 
     /// Scans the project's local repository for existing worktrees (the
@@ -1627,7 +1631,7 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        let hold = meta.hold_if_busy && meta.idempotency_key.is_none();
+        let hold = (meta.next_turn || meta.hold_if_busy) && meta.idempotency_key.is_none();
         if hold {
             meta.delegate_fallback_key
                 .get_or_insert_with(|| TurnId::new().to_string().into());

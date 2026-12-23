@@ -340,6 +340,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             attach,
             if_state,
             steer,
+            next_turn,
             idempotency_key,
             if_busy,
             wait,
@@ -360,6 +361,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             };
             let mut meta =
                 idempotency_key.map_or_else(RequestMeta::default, RequestMeta::idempotent);
+            meta.next_turn = next_turn;
             let if_busy = if_busy.into();
             if wait {
                 return follow::run_turn(
@@ -374,7 +376,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 )
                 .await;
             }
-            meta.hold_if_busy = meta.idempotency_key.is_none();
+            meta.hold_if_busy = !next_turn && meta.idempotency_key.is_none();
             let submission = client
                 .submit_turn(id, input, options, if_busy, meta, source_label)
                 .await
@@ -398,14 +400,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     return Ok(ExitCode::SUCCESS);
                 }
                 TurnSubmission::Held(turn) => {
-                    let message = fleet_protocol::response::HELD_TURN_MESSAGE;
-                    if ctx.json {
-                        json(
-                            &serde_json::json!({"session": id, "turn": turn, "status": "held", "message": message}),
-                        )?;
-                    } else {
-                        line(message)?;
-                    }
+                    follow::held(id, turn, ctx.json)?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 TurnSubmission::Queued {

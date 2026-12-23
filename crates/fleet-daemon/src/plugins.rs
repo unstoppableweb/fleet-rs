@@ -1310,21 +1310,6 @@ impl PluginService {
         Ok(())
     }
 
-    /// Stores ordinary choices without replacing a person's approvals.
-    pub async fn put_session_selection(
-        &self,
-        session: SessionId,
-        mut record: SelectionRecord,
-    ) -> ServiceResult<()> {
-        let _guard = self.selection_lock.lock().await;
-        let current = self.session_selection(session).await?;
-        let exists = current.is_some();
-        record.selection.extensions = current.unwrap_or_default().selection.extensions;
-        self.validate(&record.selection).await?;
-        self.save_selection(SelectionScope::Session(session), record, exists)
-            .await
-    }
-
     /// Snapshot the current project approvals after admission, in the same critical
     /// section as the first selection write. Empty ordinary choices still inherit.
     pub(crate) async fn put_session_selection_for_target(
