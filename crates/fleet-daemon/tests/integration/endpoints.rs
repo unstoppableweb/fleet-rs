@@ -1944,7 +1944,7 @@ async fn cold_catalog_for_explicit_proxy_without_default() {
 
 #[cfg(unix)]
 async fn check_cold_catalog(default: Option<&str>) {
-    use fleet_core::capabilities::SelectChoice;
+    use fleet_core::capabilities::{HarnessSelection, SelectChoice};
     use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
     use rustix::fs::{Mode, OFlags, open};
 
@@ -2105,10 +2105,10 @@ async fn check_cold_catalog(default: Option<&str>) {
         let mut request = create_req(cwd.path());
         request.harness = proxy_test_agent("custom");
         request.endpoint = explicit;
-        request.select = Some(Box::new(SelectChoice {
+        request.select = Some(Box::new(HarnessSelection::Acp(SelectChoice {
             id: "review".into(),
             value: value.into(),
-        }));
+        })));
         kernel
             .handle(&ctx, RequestBody::CreateSession(request))
             .await

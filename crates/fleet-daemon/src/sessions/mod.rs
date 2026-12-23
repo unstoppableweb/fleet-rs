@@ -508,6 +508,7 @@ impl SessionManager {
     /// no room is made in time. With `ctx.queue` (the broker's delegates) it
     /// waits in the delegates' queue instead, without a deadline.
     pub async fn create(&self, ctx: &RequestCtx, req: CreateSession) -> ServiceResult<Session> {
+        let req = (req, create::ChoiceSource::Requested);
         self.env.create_session(ctx, req).await
     }
 

@@ -2006,6 +2006,13 @@ pub(crate) struct SessionNew {
     /// Codex inference speed (default: normal). Ultrafast requires account support.
     #[arg(long, value_enum)]
     pub(crate) speed: Option<SpeedArg>,
+    #[arg(
+        long,
+        value_name = "true|false",
+        conflicts_with = "select",
+        help = "Override the Codex or Claude native subagent restriction at launch"
+    )]
+    pub(crate) disable_native_subagents: Option<bool>,
     /// Autonomy level.
     #[arg(long, value_enum)]
     pub(crate) mode: Option<ModeArg>,
@@ -2639,6 +2646,23 @@ pub(crate) struct McpArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_new_accepts_explicit_native_subagent_choices() {
+        let args = "fleet session new --harness codex --cwd . --disable-native-subagents"
+            .split_whitespace();
+        for (choice, value) in [(false, "false"), (true, "true")] {
+            let cli = Cli::try_parse_from(args.clone().chain([value])).unwrap();
+            let Command::Session {
+                command: SessionCommand::New(args),
+            } = cli.command
+            else {
+                panic!("expected session new");
+            };
+            assert_eq!(args.disable_native_subagents, Some(choice));
+        }
+        assert!(Cli::try_parse_from(args.chain(["false", "--select", "other=tiny"])).is_err());
+    }
 
     #[test]
     fn acp_select_cli_argument() {

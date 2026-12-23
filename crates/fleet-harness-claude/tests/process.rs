@@ -199,10 +199,13 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
     let (sink, mut stream) = channel(64);
     let session = driver.open(spec, sink).await.unwrap();
 
+    let native = session.native_ref();
+    session.close(CloseMode::Stop).await.unwrap();
+    until(&mut stream, is_exit).await;
     check_append(&fx);
     let args = fx.read("args.txt");
     let args: Vec<&str> = args.lines().collect();
-    let session_id = session.native_ref().id.unwrap();
+    let session_id = native.id.unwrap();
     assert_eq!(
         args,
         [
@@ -217,6 +220,7 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
             "--thinking-display=summarized",
             "--setting-sources=",
             "--strict-mcp-config",
+            "--disallowedTools=Agent,Task,Workflow",
             "--model=haiku",
             "--permission-mode=acceptEdits",
             &format!("--session-id={session_id}"),
@@ -237,8 +241,6 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
     // cwd is the spec's cwd (compare canonical forms: /tmp symlinks).
     let cwd = std::fs::canonicalize(fx.read("cwd.txt").trim()).unwrap();
     assert_eq!(cwd, std::fs::canonicalize(fx.dir.path()).unwrap());
-    session.close(CloseMode::Stop).await.unwrap();
-    until(&mut stream, is_exit).await;
 }
 
 #[tokio::test]
