@@ -18,6 +18,17 @@ pub(crate) enum UnsentCause {
     WaitExpiryCheck,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
+    /// A reopen found an earlier turn that is not settled.
+    EarlierTurn(EarlierTurn),
+}
+
+/// What Fleet does not know about the earlier turn that blocks a reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlierTurn {
+    Delivery,
+    End,
+    NotSubmitted,
+    Settling,
 }
 
 /// An error a service returns to a request.

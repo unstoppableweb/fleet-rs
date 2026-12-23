@@ -49,7 +49,7 @@ use super::tabs::{InterruptionEdit, RowPatch, hidden_conflict};
 use super::tree::TREE_CONCURRENCY;
 use super::{Reopen, ReopenId, SharedHooks};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
-use crate::error::{ServiceError, ServiceResult, UnsentCause};
+use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
 use crate::reach::{CallerAuthority, Reach as CallerReach, SendGuard};
 use crate::scheduled::UsageMark;
 
@@ -58,13 +58,26 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// Attempts before giving up on a session that stays busy (~1 s).
 const MAX_ATTEMPTS: u32 = 50;
 const ACP_REOPEN_GATE: Duration = Duration::from_secs(40);
-/// Limit for reading why a reopen was refused; the refusal itself is ready.
-const BUSY_REASON_LIMIT: Duration = Duration::from_millis(500);
 
-fn receiver_busy(error: &ServiceError) -> bool {
-    error.code == fleet_protocol::ErrorCode::Conflict
-        && error.not_sent
-        && error.message == "receiver_busy"
+/// What to do when an earlier turn of the session is not settled.
+fn earlier_turn_message(turn: EarlierTurn) -> String {
+    const RETRY: &str =
+        "Fleet couldn't finish the previous turn. Try resuming this session again shortly.";
+    let unknown = match turn {
+        EarlierTurn::Delivery => {
+            "Fleet can't tell whether the last message in this session was delivered. \
+             Check the transcript before sending it again."
+        }
+        EarlierTurn::End => {
+            "Fleet can't confirm that the previous turn in this session ended. \
+             Check the transcript first."
+        }
+        EarlierTurn::NotSubmitted => {
+            return format!("{RETRY} If that fails, restart the Fleet daemon and try again.");
+        }
+        EarlierTurn::Settling => return RETRY.into(),
+    };
+    format!("{unknown} To continue, stop this session, then resume it.")
 }
 
 #[cfg(feature = "test-support")]
@@ -537,9 +550,9 @@ impl Env {
                         ))
                         .await;
                         if let Err(error) = &mut result
-                            && receiver_busy(error)
+                            && let Some(UnsentCause::EarlierTurn(turn)) = error.unsent_cause
                         {
-                            error.message = self.busy_resume_message(id).await;
+                            error.message = earlier_turn_message(turn);
                         }
                         return result;
                     }
@@ -574,35 +587,6 @@ impl Env {
             Err(error.acp_admission_deferred())
         } else {
             Err(error)
-        }
-    }
-
-    async fn busy_resume_message(&self, id: SessionId) -> String {
-        use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
-
-        const RETRY: &str =
-            "Fleet couldn't finish the previous turn. Try resuming this session again shortly.";
-        let read = self.store().read(move |conn| owner_snapshot(conn, id));
-        let Ok(Ok(Some(owner))) = tokio::time::timeout(BUSY_REASON_LIMIT, read).await else {
-            return RETRY.into();
-        };
-        let cold = self.index.live(id).is_none();
-        match owner.phase {
-            _ if cold && owner.has_execution_fence() => {
-                let unknown = owner.has_dispatch_fence() && owner.phase != OwnerPhase::Running;
-                let reason = if unknown {
-                    "Fleet can't tell whether the last message in this session was delivered. \
-                     Check the transcript before sending it again."
-                } else {
-                    "Fleet can't confirm that the previous turn in this session ended. \
-                     Check the transcript first."
-                };
-                format!("{reason} To continue, stop this session, then resume it.")
-            }
-            OwnerPhase::InputCommitted if cold => {
-                format!("{RETRY} If that fails, restart the Fleet daemon and try again.")
-            }
-            _ => RETRY.into(),
         }
     }
 
@@ -788,7 +772,8 @@ impl Env {
                     )
                     .await
                     .map_err(|mut e| {
-                        if !applying && !receiver_busy(&e) {
+                        if !applying && !matches!(e.unsent_cause, Some(UnsentCause::EarlierTurn(_)))
+                        {
                             e.message = format!("session {id} could not be started: {}", e.message);
                         }
                         e
