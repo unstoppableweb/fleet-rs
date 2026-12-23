@@ -58,27 +58,345 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: |
-          $ErrorActionPreference = 'Continue'
+          $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $log = Join-Path $env:RUNNER_TEMP 'daemon-tests.log'
-          $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          try {
-            & cargo test --locked -p fleet-daemon --lib --test drills --test memory --no-fail-fast -- --test-threads=2 --color never *> $log
-            $rc = $LASTEXITCODE
-            $sw.Stop()
-            if (Test-Path $log) {
-              Get-Content -LiteralPath $log | ForEach-Object {
-                $clean = [regex]::Replace($_, '\x1b\[[0-9;]*[A-Za-z]', '')
-                if ($clean -match '^test result:|^test .+ \.\.\. FAILED$') {
-                  Write-Output $clean
+
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          public static class WinTrialHelper
+          {
+              private const uint TOKEN_QUERY = 0x0008;
+              private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
+              private const uint TOKEN_USER_CLASS = 1;
+              private const uint TOKEN_OWNER_CLASS = 4;
+              private const uint TOKEN_ELEVATION_CLASS = 20;
+              private const int WIN_BUILTIN_ADMINISTRATORS_SID = 26;
+              private const int SE_FILE_OBJECT = 1;
+              private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr GetCurrentProcess();
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool CloseHandle(IntPtr hObject);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr LocalFree(IntPtr hMem);
+
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool GetTokenInformation(IntPtr TokenHandle, uint TokenInformationClass, IntPtr TokenInformation, uint TokenInformationLength, out uint ReturnLength);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool SetTokenInformation(IntPtr TokenHandle, uint TokenInformationClass, ref IntPtr TokenInformation, uint TokenInformationLength);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool CreateWellKnownSid(int WellKnownSidType, IntPtr DomainSid, IntPtr pSid, ref uint cbSid);
+
+              [DllImport("advapi32.dll")]
+              private static extern bool EqualSid(IntPtr pSid1, IntPtr pSid2);
+
+              [DllImport("advapi32.dll")]
+              private static extern uint GetSecurityInfo(IntPtr handle, int ObjectType, uint SecurityInfo, out IntPtr ppsidOwner, IntPtr pUnused0, IntPtr pUnused1, IntPtr pUnused2, out IntPtr ppSecurityDescriptor);
+
+              private static IntPtr QueryTokenInfo(IntPtr hToken, uint infoClass)
+              {
+                  uint needed = 0;
+                  GetTokenInformation(hToken, infoClass, IntPtr.Zero, 0, out needed);
+                  if (needed == 0)
+                  {
+                      throw new InvalidOperationException("token query size failed");
+                  }
+                  IntPtr buf = Marshal.AllocHGlobal((int)needed);
+                  if (!GetTokenInformation(hToken, infoClass, buf, needed, out needed))
+                  {
+                      Marshal.FreeHGlobal(buf);
+                      throw new InvalidOperationException("token query failed");
+                  }
+                  return buf;
+              }
+
+              private static string ClassifySid(IntPtr hToken, IntPtr targetSid)
+              {
+                  IntPtr userBuf = IntPtr.Zero;
+                  IntPtr adminBuf = IntPtr.Zero;
+                  try
+                  {
+                      userBuf = QueryTokenInfo(hToken, TOKEN_USER_CLASS);
+                      IntPtr userSid = Marshal.ReadIntPtr(userBuf);
+                      if (EqualSid(targetSid, userSid))
+                      {
+                          return "user";
+                      }
+                      uint cbAdmin = 128;
+                      adminBuf = Marshal.AllocHGlobal((int)cbAdmin);
+                      if (CreateWellKnownSid(WIN_BUILTIN_ADMINISTRATORS_SID, IntPtr.Zero, adminBuf, ref cbAdmin)
+                          && EqualSid(targetSid, adminBuf))
+                      {
+                          return "administrators";
+                      }
+                      return "other";
+                  }
+                  finally
+                  {
+                      if (adminBuf != IntPtr.Zero) Marshal.FreeHGlobal(adminBuf);
+                      if (userBuf != IntPtr.Zero) Marshal.FreeHGlobal(userBuf);
+                  }
+              }
+
+              public static string IsElevated()
+              {
+                  IntPtr hToken;
+                  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out hToken))
+                  {
+                      throw new InvalidOperationException("open token failed");
+                  }
+                  IntPtr elevBuf = IntPtr.Zero;
+                  try
+                  {
+                      elevBuf = QueryTokenInfo(hToken, TOKEN_ELEVATION_CLASS);
+                      return Marshal.ReadInt32(elevBuf) != 0 ? "yes" : "no";
+                  }
+                  finally
+                  {
+                      if (elevBuf != IntPtr.Zero) Marshal.FreeHGlobal(elevBuf);
+                      CloseHandle(hToken);
+                  }
+              }
+
+              public static string TokenOwnerKind()
+              {
+                  IntPtr hToken;
+                  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out hToken))
+                  {
+                      throw new InvalidOperationException("open token failed");
+                  }
+                  IntPtr ownerBuf = IntPtr.Zero;
+                  try
+                  {
+                      ownerBuf = QueryTokenInfo(hToken, TOKEN_OWNER_CLASS);
+                      IntPtr ownerSid = Marshal.ReadIntPtr(ownerBuf);
+                      return ClassifySid(hToken, ownerSid);
+                  }
+                  finally
+                  {
+                      if (ownerBuf != IntPtr.Zero) Marshal.FreeHGlobal(ownerBuf);
+                      CloseHandle(hToken);
+                  }
+              }
+
+              public static string TempFileOwnerKind(string tempDir)
+              {
+                  IntPtr hToken;
+                  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out hToken))
+                  {
+                      throw new InvalidOperationException("open token failed");
+                  }
+                  string probePath = Path.Combine(tempDir, "fleet-owner-check-" + Guid.NewGuid().ToString("N") + ".tmp");
+                  IntPtr pSD = IntPtr.Zero;
+                  try
+                  {
+                      using (var fs = new FileStream(probePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                      {
+                          bool addedRef = false;
+                          try
+                          {
+                              fs.SafeFileHandle.DangerousAddRef(ref addedRef);
+                              IntPtr pSidOwner;
+                              uint rc = GetSecurityInfo(
+                                  fs.SafeFileHandle.DangerousGetHandle(),
+                                  SE_FILE_OBJECT,
+                                  OWNER_SECURITY_INFORMATION,
+                                  out pSidOwner,
+                                  IntPtr.Zero,
+                                  IntPtr.Zero,
+                                  IntPtr.Zero,
+                                  out pSD);
+                              if (rc != 0 || pSidOwner == IntPtr.Zero)
+                              {
+                                  throw new InvalidOperationException("file owner query failed");
+                              }
+                              return ClassifySid(hToken, pSidOwner);
+                          }
+                          finally
+                          {
+                              if (addedRef) fs.SafeFileHandle.DangerousRelease();
+                          }
+                      }
+                  }
+                  finally
+                  {
+                      if (pSD != IntPtr.Zero) LocalFree(pSD);
+                      try { if (File.Exists(probePath)) File.Delete(probePath); } catch { }
+                      CloseHandle(hToken);
+                  }
+              }
+
+              public static string GetLongPath(string path)
+              {
+                  if (string.IsNullOrEmpty(path))
+                  {
+                      return null;
+                  }
+                  uint needed = GetLongPathNameW(path, null, 0);
+                  if (needed == 0)
+                  {
+                      return null;
+                  }
+                  var sb = new StringBuilder((int)needed + 1);
+                  uint written = GetLongPathNameW(path, sb, (uint)sb.Capacity);
+                  if (written == 0 || written >= sb.Capacity)
+                  {
+                      return null;
+                  }
+                  return sb.ToString();
+              }
+
+              public static string TempHasShortAlias(string tempDir)
+              {
+                  if (string.IsNullOrEmpty(tempDir))
+                  {
+                      return "no";
+                  }
+                  string longDir = GetLongPath(tempDir);
+                  if (string.IsNullOrEmpty(longDir))
+                  {
+                      throw new InvalidOperationException("long path query failed");
+                  }
+                  char[] trim = new[] { '\\', '/' };
+                  bool differs = !string.Equals(
+                      tempDir.TrimEnd(trim),
+                      longDir.TrimEnd(trim),
+                      StringComparison.OrdinalIgnoreCase);
+                  return differs ? "yes" : "no";
+              }
+
+              public static bool SetTokenOwnerToUser()
+              {
+                  IntPtr hToken;
+                  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, out hToken))
+                  {
+                      return false;
+                  }
+                  IntPtr userBuf = IntPtr.Zero;
+                  try
+                  {
+                      userBuf = QueryTokenInfo(hToken, TOKEN_USER_CLASS);
+                      IntPtr userSid = Marshal.ReadIntPtr(userBuf);
+                      return SetTokenInformation(hToken, TOKEN_OWNER_CLASS, ref userSid, (uint)IntPtr.Size);
+                  }
+                  finally
+                  {
+                      if (userBuf != IntPtr.Zero) Marshal.FreeHGlobal(userBuf);
+                      CloseHandle(hToken);
+                  }
+              }
+          }
+          '@
+
+          function Write-TrialFacts([string]$Header) {
+            $elevated = [WinTrialHelper]::IsElevated()
+            $tokenOwner = [WinTrialHelper]::TokenOwnerKind()
+            $fileOwner = [WinTrialHelper]::TempFileOwnerKind($env:TEMP)
+            $shortAlias = [WinTrialHelper]::TempHasShortAlias($env:TEMP)
+            [Console]::WriteLine("=== $Header ===")
+            [Console]::WriteLine("elevated: $elevated")
+            [Console]::WriteLine("token default owner: $tokenOwner")
+            [Console]::WriteLine("owner of a new file in the temp folder: $fileOwner")
+            [Console]::WriteLine("temp path has 8.3 alias: $shortAlias")
+            return [pscustomobject]@{
+              TokenOwner = $tokenOwner
+              FileOwner  = $fileOwner
+              ShortAlias = $shortAlias
+            }
+          }
+
+          function Invoke-FilteredTests([string]$Label, [string[]]$CargoArgs) {
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $log = Join-Path $env:RUNNER_TEMP ("daemon-tests-$Label.log")
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            [Console]::WriteLine("--- $Label ---")
+            $rc = 1
+            try {
+              & cargo @CargoArgs *> $log
+              $rc = $LASTEXITCODE
+              $sw.Stop()
+              if (Test-Path -LiteralPath $log) {
+                Get-Content -LiteralPath $log | ForEach-Object {
+                  $clean = [regex]::Replace($_, '\x1b\[[0-9;]*[A-Za-z]', '')
+                  if ($clean -match '^test result:|^test .+ \.\.\. FAILED$') {
+                    [Console]::WriteLine($clean)
+                  }
                 }
               }
+              [Console]::WriteLine(("Elapsed: {0:N1}s ({1:N2}m)" -f $sw.Elapsed.TotalSeconds, $sw.Elapsed.TotalMinutes))
+            } finally {
+              Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
             }
-            Write-Output ("Elapsed: {0:N1}s ({1:N2}m)" -f $sw.Elapsed.TotalSeconds, $sw.Elapsed.TotalMinutes)
-          } finally {
-            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            return $rc
           }
-          exit $rc
+
+          $focusedArgs = @(
+            'test', '--locked', '-p', 'fleet-daemon', '--lib', '--no-fail-fast',
+            '--', 'secrets::sealed', 'win_fs::tests', 'sessions::repair',
+            '--test-threads=2', '--color', 'never'
+          )
+
+          $null = Write-TrialFacts 'initial'
+          $null = Invoke-FilteredTests 'pass-a' $focusedArgs
+
+          if (-not [WinTrialHelper]::SetTokenOwnerToUser()) {
+            [Console]::WriteLine('set owner: failed')
+            exit 1
+          }
+
+          $afterOwner = Write-TrialFacts 'after-token-owner'
+          if ($afterOwner.TokenOwner -ne 'user' -or $afterOwner.FileOwner -ne 'user') {
+            [Console]::WriteLine('owner verify: failed')
+            exit 1
+          }
+
+          $null = Invoke-FilteredTests 'pass-a2' $focusedArgs
+
+          if (-not [string]::IsNullOrEmpty($env:TEMP)) {
+            $expandedTemp = [WinTrialHelper]::GetLongPath($env:TEMP)
+            if ([string]::IsNullOrEmpty($expandedTemp)) {
+              [Console]::WriteLine('expand temp: failed')
+              exit 1
+            }
+            $env:TEMP = $expandedTemp
+          }
+          if (-not [string]::IsNullOrEmpty($env:TMP)) {
+            $expandedTmp = [WinTrialHelper]::GetLongPath($env:TMP)
+            if ([string]::IsNullOrEmpty($expandedTmp)) {
+              [Console]::WriteLine('expand temp: failed')
+              exit 1
+            }
+            $env:TMP = $expandedTmp
+          }
+
+          $afterTemp = Write-TrialFacts 'after-long-temp'
+          if ($afterTemp.ShortAlias -ne 'no') {
+            [Console]::WriteLine('temp verify: failed')
+            exit 1
+          }
+
+          $passBArgs = @(
+            'test', '--locked', '-p', 'fleet-daemon', '--lib', '--test', 'drills', '--test', 'memory', '--no-fail-fast',
+            '--', '--test-threads=2', '--color', 'never'
+          )
+          $passBRc = Invoke-FilteredTests 'pass-b' $passBArgs
+          exit $passBRc
       - name: Report final free disk and target size
         if: always()
         shell: pwsh
