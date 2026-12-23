@@ -154,11 +154,14 @@ fn hide_with_users(text: &str, fleet_homes: &[String], user_homes: &[String]) ->
             .map(|s| s.trim_end_matches('/'))
             .filter(|s| s.starts_with('/') && s.len() > 1)
         {
-            for (st, _) in text.match_indices(p) {
+            let mut off = 0;
+            while let Some(rel) = text[off..].find(p) {
+                let st = off + rel;
                 let en = st + p.len();
                 if is_fleet || text[en..].chars().next().is_none_or(sep) {
                     spans.push((st, en, rep, is_fleet));
                 }
+                off = st + text[st..].chars().next().map_or(1, char::len_utf8);
             }
         }
         for v in collect_windows_variants(src) {
@@ -337,9 +340,6 @@ fn scan_windows_spans(
             };
             if scratch.len() == n && trail_ok && crate::win_fs::eq_wide_ci(&scratch, &needle_w) {
                 spans.push((pos, end, rep, is_fleet));
-                prev = text[pos..end].chars().next_back();
-                pos = end;
-                continue;
             }
         }
         prev = Some(ch);
@@ -580,5 +580,11 @@ mod tests {
         let (o1, o2) = (r"in C:/Users/alice/work/f", "in /a/b/c/f");
         assert_eq!(hw(o1, &same, Some("/Users/alice/work")), "in $FLEET_HOME/f");
         assert_eq!(hw(o2, &["/b/c".to_owned()], Some("/a/b")), "in ~/f");
+        let ov = hw(
+            "/users/alex/alex/alex/log",
+            &["/users/alex".into()],
+            Some("/alex/alex"),
+        );
+        assert!(!ov.contains("alex") && ov == "$FLEET_HOME/log", "{ov}");
     }
 }
