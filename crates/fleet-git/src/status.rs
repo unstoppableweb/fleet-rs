@@ -70,6 +70,7 @@ pub async fn has_submodules(runner: &GitRunner, worktree: &Path, admin: &Path) -
         return true;
     }
     let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
+    // If index output exceeds the limit, refuse removal rather than use partial results.
     let Ok(out) = runner.run(call).await else {
         return true;
     };

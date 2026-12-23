@@ -909,7 +909,15 @@ impl Inner {
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
             Teardown::Checkout | Teardown::Force => match self.check_dir(project, row).await {
-                Ok(true) => worktree::trash_checkout(&row.path, &self.deps.paths.trash).await,
+                Ok(true) => worktree::remove(
+                    &self.deps.git,
+                    &project.mirror_path,
+                    &row.path,
+                    &self.deps.paths.trash,
+                    Priority::Interactive,
+                )
+                .await
+                .map(|removed| removed.trashed),
                 check => {
                     tracing::warn!(
                         path = %row.path.display(),
@@ -924,7 +932,6 @@ impl Inner {
         match trashed {
             Ok(Some(entry)) => {
                 self.reaper.enqueue(entry).await;
-                self.pruner.request(project.id, project.mirror_path.clone());
             }
             Ok(None) => {}
             Err(GitError::InvalidInput(_)) if teardown == Teardown::Force => {
@@ -932,10 +939,10 @@ impl Inner {
                 // `check_dir` held above, so the directory is the one fleet
                 // allocated for this row: clear it (otherwise its slug stays
                 // blocked forever).
+                tracing::warn!(worktree = %row.id, "no proven worktree registration");
                 match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
                     Ok(Some(entry)) => {
                         self.reaper.enqueue(entry).await;
-                        self.pruner.request(project.id, project.mirror_path.clone());
                     }
                     Ok(None) => {}
                     Err(e) => {

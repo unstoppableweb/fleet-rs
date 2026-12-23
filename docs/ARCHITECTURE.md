@@ -5175,8 +5175,8 @@ updates instead:
   fresh attribution.
 - **Worktree remove** (fast, resumable): journal `Removing{op}` → kill
   processes in sessions bound to it → atomic rename into
-  `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
-  mirror; `create` flushes a pending prune only when it reuses a chosen slug or
+  `$FLEET_HOME/trash/` → move only its verified, unlocked registration
+  (mirror-wide pruning could discard an offline checkout's index, even on another
   branch) → one shared background reaper per trash directory deletes with
   bounded concurrency (the same cleanup logic applies to failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
@@ -5229,7 +5229,7 @@ updates instead:
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
-  row leaves the path alone; only a move to trash requests a prune. Files written
+  row leaves the path and registration alone. Files written
   between the status check and the move go to the trash with the checkout.
   Recovery decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
