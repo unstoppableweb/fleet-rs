@@ -5943,8 +5943,10 @@ harness mechanism, not whether this launch permits it.
 The session row stores the override, not the resolved default. In requests
 and rows, null or nil means absent for either `select` or
 `disable_native_subagents`. An absent override uses the driver's default on
-each launch. Native forks copy the source's choice after admission; handoff
-to a harness without native subagents clears it.
+each launch. Native forks copy the source's choice after admission. An
+explicit `true` survives every handoff, including through ACP, where it
+sets no ACP option. A handoff to a harness without native subagents clears
+an explicit `false`.
 Fleet applies the policy only when opening a process or thread, never to a
 running session. `false` leaves native configuration alone. `true` removes
 the native delegation path independently of whether Fleet tools are granted.

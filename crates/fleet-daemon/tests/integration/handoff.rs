@@ -88,6 +88,7 @@ type HistoryExitGate = (
 #[derive(Debug, Clone)]
 struct Open {
     kind: HarnessKind,
+    native_subagents: fleet_harness::NativeSubagents,
     resume: Option<NativeRef>,
     model: Option<String>,
     mode: PermissionMode,
@@ -197,7 +198,7 @@ impl HarnessDriver for Probe {
             caps.attachments = false;
         }
         caps.fork |= self.kind == HarnessKind::Claude;
-        caps.native_subagents = self.kind == HarnessKind::Codex;
+        caps.native_subagents = matches!(self.kind, HarnessKind::Codex | HarnessKind::Claude);
         caps
     }
 
@@ -208,6 +209,7 @@ impl HarnessDriver for Probe {
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         self.log.opens.lock().push(Open {
             kind: self.kind,
+            native_subagents: spec.native_subagents,
             resume: spec.resume.clone(),
             model: spec.model.as_ref().map(ToString::to_string),
             mode: spec.permission_mode,
@@ -267,7 +269,7 @@ impl HarnessSession for ProbeSession {
     }
 
     fn history_fork_point(&self, turn: TurnId) -> Option<String> {
-        if self.log.record_routes {
+        if self.kind == HarnessKind::Acp || self.log.record_routes {
             self.inner.history_fork_point(turn)
         } else {
             None
@@ -2290,6 +2292,7 @@ async fn open_kernel(
             &Arc::new(AtomicBool::new(false)),
         ))
         .with(probe(HarnessKind::Claude, claude_resumes, claude_fails))
+        .with(probe(HarnessKind::Acp, true, &Arc::default()))
         // A second target, for a retarget between two forced handoffs.
         .with(probe(
             HarnessKind::Codex,
@@ -2538,8 +2541,35 @@ async fn fork_uses_the_native_override_after_a_round_trip_handoff() {
     assert!(after.select.is_none());
     release.send(()).unwrap();
     let child = fork.await.unwrap();
-    rig.kernel.shutdown().await;
     assert_eq!(child.select, after.select);
+
+    let mut request = create_req(rig.cwd.path());
+    request.harness = CLAUDE;
+    request.select = Some(Box::new(DisableNativeSubagents(true)));
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    rig.turn(id, "start on Claude").await.unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    rig.turn(id, "move to ACP").await.unwrap();
+    sessions.park(id).await.unwrap();
+    let acp = rig.get(id).await;
+    let forked = sessions.fork(&ctx, id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "return to Claude").await.unwrap();
+    let returned = rig.get(id).await;
+    rig.kernel.shutdown().await;
+    assert_eq!(acp.harness, acp_fixture_harness());
+    let opens = rig.log.opens.lock();
+    let launch = opens.last().unwrap();
+    assert_eq!(launch.kind, HarnessKind::Claude);
+    assert_eq!(
+        launch.native_subagents,
+        fleet_harness::NativeSubagents::Disabled
+    );
+    assert_eq!(acp.select.as_deref(), Some(&DisableNativeSubagents(true)));
+    assert_eq!(forked.select, acp.select);
+    assert_eq!(returned.select, acp.select);
 }
 
 /// D1, D19: the next turn parks the old harness, opens the new one fresh with

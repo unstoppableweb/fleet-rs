@@ -1123,6 +1123,7 @@ fleet session new --harness claude --worktree app/fix-x \
   `--disable-native-subagents true|false` overrides that setting for the session.
   `false` leaves the harness's tools alone. The choice applies at launch and
   on reopen, never to a running session. Omit the flag to inherit the setting.
+  `true` survives all handoffs. A harness without native subagents drops `false`.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list

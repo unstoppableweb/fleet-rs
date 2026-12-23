@@ -647,7 +647,7 @@ impl Env {
         let mut target = row.clone();
         target.harness = harness;
         target.select = target.select.filter(|choice| {
-            caps.native_subagents && matches!(**choice, DisableNativeSubagents(_))
+            matches!(**choice, DisableNativeSubagents(disabled) if disabled || caps.native_subagents)
         });
         target.model.clone_from(&pending.model);
         target

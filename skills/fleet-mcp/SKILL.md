@@ -362,6 +362,7 @@ Create and change things:
   `[codex]` defaults to `true`; `[claude]` defaults to `false` for plugins
   that need `Agent`, `Task` or `Workflow`. The override applies at launch and on reopen,
   never to a running session.
+  `true` survives all handoffs. A harness without native subagents drops `false`.
   Use `worktree` for project membership. A session started with `cwd` has no project
   even inside a registered checkout. Its session tool `fleet_sessions` needs
   `scope: "tree"` or `scope: "children"` instead of the default `project`.

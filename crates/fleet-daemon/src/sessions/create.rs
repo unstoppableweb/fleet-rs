@@ -791,7 +791,8 @@ impl Env {
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
-            if matches!(select, Some(HarnessSelection::DisableNativeSubagents(_)))
+            if let Some(HarnessSelection::DisableNativeSubagents(disabled)) = select
+                && (fork.is_none() || !disabled)
                 && !driver
                     .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
                     .native_subagents
