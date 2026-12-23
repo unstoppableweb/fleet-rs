@@ -76,6 +76,8 @@ pub enum GitError {
     /// The target path already exists; fleet never adopts or overwrites it.
     #[error("path already exists: {}", .0.display())]
     PathExists(PathBuf),
+    #[error("{0}")]
+    RemovalRefused(String),
     /// A caller-supplied argument was unusable (relative path, empty name...).
     #[error("invalid argument: {0}")]
     InvalidInput(String),

@@ -820,7 +820,8 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing, teardown).await
+        self.finish_removal(&project, &removing, teardown, Some(row.state))
+            .await
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
@@ -865,7 +866,7 @@ impl Inner {
                     Err(_) => return Err(refuse("could not open its directory")),
                 };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
-                    Ok(st) => {
+                    Ok((st, _)) => {
                         refuse_dirty(row, &st)?;
                         if let Some(admin) = self.owned_admin(project, row).await {
                             if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
@@ -907,6 +908,7 @@ impl Inner {
         project: &Project,
         row: &Worktree,
         teardown: Teardown,
+        previous: Option<WorktreeState>,
     ) -> ServiceResult<Option<String>> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -952,6 +954,15 @@ impl Inner {
             },
         };
         match trashed {
+            Err(GitError::RemovalRefused(reason)) => {
+                let state = previous.unwrap_or_else(|| WorktreeState::Failed {
+                    reason: reason.clone(),
+                });
+                self.settle_row(row, state, false).await;
+                self.scheduler
+                    .mark_dirty(row.id, row.path.clone(), Priority::Visible);
+                return Err(ServiceError::conflict(reason));
+            }
             Ok(Some(entry)) => {
                 self.reaper.enqueue(entry).await;
             }
@@ -1074,13 +1085,18 @@ impl Inner {
         reason: String,
         leave_group: bool,
     ) {
-        let mut failed = Worktree {
-            state: WorktreeState::Failed { reason },
+        self.settle_row(row, WorktreeState::Failed { reason }, leave_group)
+            .await;
+    }
+
+    async fn settle_row(&self, row: &Worktree, state: WorktreeState, leave_group: bool) {
+        let mut next = Worktree {
+            state,
             ..row.clone()
         };
-        let _order = self.order_lock(failed.project_id).await;
-        if let Err(e) = self.preserve_rank(&mut failed).await {
-            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before recording failure");
+        let _order = self.order_lock(next.project_id).await;
+        if let Err(e) = self.preserve_rank(&mut next).await {
+            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before settling the row");
             return;
         }
         let current = self
@@ -1094,10 +1110,10 @@ impl Inner {
         let persisted = if leave_group {
             Worktree {
                 group: None,
-                ..failed.clone()
+                ..next.clone()
             }
         } else {
-            failed.clone()
+            next.clone()
         };
         let command = group_change.as_ref().map_or_else(
             || WriteCmd::UpsertWorktree(persisted.clone()),
@@ -1114,11 +1130,11 @@ impl Inner {
                 // Still settle it in memory: a row left `Creating`/`Removing`
                 // until a restart is worse than one the store has not caught up
                 // with (the next write of the row or recovery persists it).
-                tracing::error!(worktree = %row.id, error = %e, "could not persist failed worktree");
+                tracing::error!(worktree = %row.id, error = %e, "could not persist settled worktree");
                 false
             }
         };
-        let settled = if stored { persisted } else { failed };
+        let settled = if stored { persisted } else { next };
         let published = {
             let mut state = self.state.write();
             state.set_row(settled.clone());
@@ -1223,7 +1239,7 @@ impl Inner {
                 match plan {
                     Err(e) => self.mark_failed(&row, e.message).await,
                     Ok(teardown) => {
-                        if let Err(e) = self.finish_removal(project, &row, teardown).await {
+                        if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
                             tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                         }
                     }

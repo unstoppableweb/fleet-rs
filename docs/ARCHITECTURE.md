@@ -77,6 +77,12 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   and the marker PID until ready (including on Windows during a pipe rotation
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
+- **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
+  uses the existing connection attempt and skips launch admission. A missing
+  daemon returns exit `3` with `daemon_not_running` on stderr in JSON mode.
+  A held instance lock without a serving socket is a connection failure.
+  A CLI MCP server applies the same policy on tool calls and reconnects.
+  Pass the flag for fail-closed behavior with older clients, which ignore the variable.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)
@@ -5237,8 +5243,12 @@ updates instead:
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
-  row leaves the path and registration alone. Files written
-  between the status check and the move go to the trash with the checkout.
+  row leaves the path and registration alone. Without force, Fleet checks Git
+  status again under the repository lock just before moving the checkout.
+  Changes or an unreadable status stop the move and restore the previous row
+  state. Only the running daemon knows that state. A write between the end of
+  the second check and the move, or through an open file after the move, can
+  still be lost.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If registration cleanup is unconfirmed, `remove_worktree` still succeeds.
   Callers setting `meta.include_removal_warning` receive `RemovalWarning`
@@ -11107,6 +11117,7 @@ values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 patch changes all choices together or none. Empty lists have no wire cost.
 Selection reads preserve unfamiliar approval fields and mode names. Such
 approvals stay inactive. Replacement helpers send only ordinary choices.
+An older daemon that writes to the same database can lose an unfamiliar approval.
 Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
