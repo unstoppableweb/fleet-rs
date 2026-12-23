@@ -106,6 +106,7 @@ data-encoding = "2"
 # Storage, git, fs.
 rusqlite = { version = "0.41", features = ["bundled"] }
 notify = "8"
+same-file = "1"
 directories = "6"
 tempfile = "3.27"
 

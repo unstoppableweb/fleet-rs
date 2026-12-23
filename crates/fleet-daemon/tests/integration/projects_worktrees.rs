@@ -1665,11 +1665,14 @@ async fn removal_requires_force_for_an_embedded_gitlink() -> TestResult {
 }
 
 #[tokio::test]
-async fn removal_requests_prune_only_after_a_move() -> TestResult {
+async fn removal_preserves_offline_staged_work() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let wt = env.create_wt(project.id).await?.worktree;
     let index = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "index"])?);
+    std::fs::write(wt.path.join("offline.txt"), "staged")?;
+    git(&wt.path, &["add", "offline.txt"])?;
+    std::fs::write(wt.path.join("offline.txt"), "unstaged")?;
     let (kernel, _, _tmp, log) = restart_logged(env).await?;
     git_is_quiet(&log, &kernel).await?;
     std::fs::rename(&wt.path, wt.path.with_extension("offline"))?;
@@ -1683,13 +1686,20 @@ async fn removal_requests_prune_only_after_a_move() -> TestResult {
     git_is_quiet(&log, &kernel).await?;
     assert_eq!(log.count("worktree prune"), 0);
     assert!(index.is_file());
+    let admin = git(&fresh.path, &["rev-parse", "--absolute-git-dir"])?;
     let before = log.entries().len();
     svc.remove(fresh.id, false).await?;
-    log.settled("worktree prune").await?;
     let calls = log.entries().split_off(before);
     // One status and one index listing, whatever the number of worktrees.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     assert_eq!(local.count(), 2);
+    svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
+        .await?;
+    std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "AM offline.txt");
+    assert_eq!(git(&wt.path, &["show", ":offline.txt"])?, "staged");
+    assert!(!Path::new(&admin).try_exists()?);
+    assert_eq!(log.count("worktree prune"), 0);
     Ok(())
 }
 
