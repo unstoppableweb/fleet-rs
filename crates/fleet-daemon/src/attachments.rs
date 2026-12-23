@@ -26,8 +26,12 @@
 
 mod cleanup;
 mod directory;
+#[cfg(windows)]
+mod ops;
 
 pub(crate) use directory::Directory;
+#[cfg(windows)]
+pub use ops::AttachmentSweepSummary;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
@@ -323,6 +327,28 @@ impl Attachments {
     #[must_use]
     pub fn session_dir(&self, session: SessionId) -> PathBuf {
         self.root.join(session.to_string())
+    }
+
+    /// Reconciles recorded move leftovers under proof that this process holds
+    /// the daemon [`crate::server::InstanceLock`] for the matching data root.
+    ///
+    /// # Errors
+    /// Fails closed when the locked data root does not match or the attachments
+    /// root is non-private or contains a reparse point.
+    #[cfg(windows)]
+    pub fn sweep_startup_leftovers(
+        &self,
+        lock: &crate::server::InstanceLock,
+    ) -> io::Result<AttachmentSweepSummary> {
+        self.sweep_startup_leftovers_with_guard(&lock.vault_sweep_guard())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sweep_startup_leftovers_with_guard(
+        &self,
+        guard: &crate::server::VaultSweepGuard,
+    ) -> io::Result<AttachmentSweepSummary> {
+        ops::sweep_startup_leftovers_with_guard(&self.home, &self.root, guard)
     }
 
     pub(crate) async fn hold_create(&self, session: SessionId) -> KeyGuard {
@@ -778,6 +804,23 @@ impl Attachments {
                 drop(source);
                 #[cfg(not(any(unix, windows)))]
                 let source = Arc::new(source);
+                #[cfg(windows)]
+                let (to, ()) = staged
+                    .with_claim_restore(
+                        was,
+                        &expected,
+                        &dir,
+                        ops::OpDir::Staged,
+                        ops::OpDir::Session,
+                        |entry| {
+                            with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
+                        },
+                    )
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::AlreadyExists => ServiceError::conflict(error.to_string()),
+                        _ => read_failure(error),
+                    })?;
+                #[cfg(not(windows))]
                 let (to, ()) = staged
                     .with_claim(was, &expected, &dir, |entry| {
                         with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
@@ -917,6 +960,10 @@ impl Attachments {
                 let expected =
                     directory::EntryToken::from_file(&file).map_err(|_| rollback_conflict())?;
                 drop(file);
+                #[cfg(windows)]
+                dir.with_claim_dispose(&leaf, &expected, &parent, directory::Claim::discard)
+                    .map_err(|_| rollback_conflict())?;
+                #[cfg(not(windows))]
                 dir.with_claim(&leaf, &expected, &parent, directory::Claim::discard)
                     .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
@@ -1121,7 +1168,14 @@ impl Undo {
         for step in self.0.into_iter().rev() {
             let applied = match step {
                 Step::Remove(dir, name, file, workspace) => {
-                    dir.claim_in(&name, &file, workspace, directory::Claim::discard)
+                    #[cfg(windows)]
+                    {
+                        dir.claim_in_dispose(&name, &file, workspace, directory::Claim::discard)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        dir.claim_in(&name, &file, workspace, directory::Claim::discard)
+                    }
                 }
                 Step::Restore {
                     dir,
@@ -1129,7 +1183,23 @@ impl Undo {
                     staged,
                     was,
                     expected,
-                } => dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was)),
+                } => {
+                    #[cfg(windows)]
+                    {
+                        dir.with_claim_restore(
+                            &now,
+                            &expected,
+                            &dir,
+                            ops::OpDir::Session,
+                            ops::OpDir::Staged,
+                            |entry| entry.move_to(&staged, &was),
+                        )
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was))
+                    }
+                }
             };
             if let Err(error) = applied {
                 tracing::warn!(kind = ?error.kind(), "attachment rollback did not finish");
@@ -1384,6 +1454,10 @@ fn display_name(name: &str) -> ServiceResult<CompactString> {
             "an attachment's name must be 1 to {MAX_NAME_BYTES} bytes without control characters"
         )));
     }
+    #[cfg(windows)]
+    if ops::is_reserved_user_name(OsStr::new(name)) {
+        return Err(ServiceError::invalid("an attachment's name is reserved"));
+    }
     Ok(name.into())
 }
 
@@ -1510,7 +1584,7 @@ fn copy_file_with_reopen(
                             Arc::new(reopened)
                         }
                         Err(err) => {
-                            return match dir.claim_in(
+                            return match dir.claim_in_dispose(
                                 &leaf,
                                 &expected,
                                 workspace,
@@ -1537,6 +1611,10 @@ fn copy_file_with_reopen(
         )),
         Err(e) => e,
     };
+    #[cfg(all(test, windows))]
+    if crate::win_fs::is_simulated_crash(&error) {
+        return Err(error);
+    }
     entry.discard()?;
     Err(error)
 }
