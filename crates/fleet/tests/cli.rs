@@ -49,6 +49,26 @@ use fleet::{Fleet, bench, fleetd_bin, metric};
 use steer_agent::install_steering_fixture;
 
 #[test]
+fn run_gh_pr_view_usage_and_offline() {
+    let fleet = Fleet::new();
+    let args = ["run", "gh", "pr", "view", "42", "-R", "acme/widgets"];
+    let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
+    let offline = invoke(&["--json", "title"]);
+    assert_eq!(offline.status.code(), Some(70));
+    assert!(offline.stdout.is_empty());
+    assert!(fleet.daemon_pid().is_none());
+    let unknown = invoke(&["--json", "title,body"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&unknown.stderr);
+    for field in "number,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,mergeCommit,statusCheckRollup,url,title".split(',') {
+        assert!(error.contains(field), "missing {field}: {error}");
+    }
+    for extra in [&[][..], &["title"], &["--json", "title", "-q", ".title"]] {
+        assert_eq!(invoke(extra).status.code(), Some(2));
+    }
+}
+
+#[test]
 fn run_mcp_compat() {
     let fleet = Fleet::new();
     let offline = fleet.output(&["run", "mcp", "--json"]);
