@@ -640,7 +640,7 @@ impl Registry {
                     .private_stderr()
                     .args(argv);
                 let mut refused = false;
-                let child = supervisor
+                supervisor
                     .spawn_guarded_with_env_removals(&spec.cwd(cwd), removals.as_deref(), |start| {
                         #[cfg(feature = "test-support")]
                         if let Some((session, pause)) = &pause {
@@ -659,8 +659,8 @@ impl Registry {
                                 std::io::ErrorKind::PermissionDenied.into()
                             })
                     })
-                    .map_err(|_| if refused { stopped() } else { failed() })?;
-                Ok((child, permit))
+                    .map(|child| (child, permit))
+                    .map_err(|_| if refused { stopped() } else { failed() })
             })
             .await
             .map_err(|_| failed())??;
