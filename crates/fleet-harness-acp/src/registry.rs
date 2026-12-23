@@ -371,6 +371,10 @@ fn push_posix_rel(base: &Path, rel: &str) -> Option<PathBuf> {
         if !valid_rel_segment(part) {
             return None;
         }
+        #[cfg(windows)]
+        if fleet_core::win_fs::is_reserved_device_name(part) {
+            return None;
+        }
         path.push(part);
     }
     Some(path)
@@ -425,10 +429,9 @@ impl RegistryAgent {
                 })?;
                 let command = valid_binary_cmd(&target.cmd)
                     .then(|| {
-                        push_posix_rel(
-                            &layout.binary_root.join(&self.id).join(&self.version),
-                            &target.cmd,
-                        )
+                        push_posix_rel(&layout.binary_root, &self.id)
+                            .and_then(|dir| push_posix_rel(&dir, &self.version))
+                            .and_then(|dir| push_posix_rel(&dir, &target.cmd))
                     })
                     .flatten()
                     .ok_or_else(|| {
@@ -729,6 +732,108 @@ mod tests {
                     Err(RegistryError::Unresolvable { .. })
                 ),
                 "binary to_config {with_dot:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_reserved_device_names_and_trailing_dots_or_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("root");
+
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "NUL.exe",
+            "COM1",
+            "LPT9.txt",
+            "bin.",
+            "bin ",
+            "bin/NUL.exe",
+            "bin./tool.exe",
+            "bin /tool.exe",
+        ] {
+            let with_dot = format!("./{bad}");
+            assert!(valid_package_bin(bad), "parser bin {bad:?}");
+            assert!(valid_binary_cmd(&with_dot), "parser cmd {with_dot:?}");
+            assert_eq!(push_posix_rel(&base, bad), None, "join {bad:?}");
+            assert_eq!(push_posix_rel(&base, &with_dot), None, "join {with_dot:?}");
+        }
+
+        for ok in ["bin/tool.exe", "dist/index.js", "bin/console.exe"] {
+            assert!(valid_package_bin(ok), "bin {ok:?}");
+            let with_dot = format!("./{ok}");
+            assert!(valid_binary_cmd(&with_dot), "cmd {with_dot:?}");
+            assert!(push_posix_rel(&base, ok).is_some(), "join {ok:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_target_resolves_when_unix_target_uses_windows_only_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = InstallLayout {
+            node: "node.exe".into(),
+            npm_prefix: dir.path().to_owned(),
+            binary_root: dir.path().join("bin"),
+            platform: current_platform_key(),
+        };
+        let doc = serde_json::json!({
+            "version": "1.0.0",
+            "agents": [{
+                "id": "cross-tool",
+                "name": "Cross Tool",
+                "version": "1.0.0",
+                "distribution": {
+                    "binary": {
+                        "linux-x86_64": { "archive": "https://example.invalid/l.tgz", "cmd": "./bin/tool." },
+                        "linux-aarch64": { "archive": "https://example.invalid/la.tgz", "cmd": "./CON" },
+                        "windows-x86_64": { "archive": "https://example.invalid/wx.zip", "cmd": "./bin/tool.exe" },
+                        "windows-aarch64": { "archive": "https://example.invalid/wa.zip", "cmd": "./bin/tool.exe" }
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let reg = parse_registry(&doc).unwrap();
+        assert!(reg.skipped.is_empty(), "skipped: {:?}", reg.skipped);
+        assert_eq!(reg.agents.len(), 1);
+        let cfg = reg.agents[0].to_config(&layout).unwrap();
+        assert_eq!(
+            cfg.command,
+            dir.path().join("bin/cross-tool/1.0.0/bin/tool.exe")
+        );
+
+        for bad_cmd in ["./bin/tool.", "./bin/tool ", "./CON", "./bin/NUL.exe"] {
+            let bad_doc = serde_json::json!({
+                "version": "1.0.0",
+                "agents": [{
+                    "id": "bad-win",
+                    "name": "Bad Win",
+                    "version": "1.0.0",
+                    "distribution": {
+                        "binary": {
+                            layout.platform.clone(): {
+                                "archive": "https://example.invalid/w.zip",
+                                "cmd": bad_cmd
+                            }
+                        }
+                    }
+                }]
+            })
+            .to_string();
+            let bad_reg = parse_registry(&bad_doc).unwrap();
+            assert_eq!(bad_reg.agents.len(), 1, "parse {bad_cmd}");
+            assert!(
+                matches!(
+                    bad_reg.agents[0].to_config(&layout),
+                    Err(RegistryError::Unresolvable { .. })
+                ),
+                "resolve {bad_cmd}"
             );
         }
     }

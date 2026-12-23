@@ -505,7 +505,7 @@ fn sessions_section(counts: &crate::model::Counts) -> FactsSection {
         .fact(count_fact("Total", counts.total))
         .fact(count_fact("Live", counts.live))
         .fact(count_fact("Running", counts.running))
-        .fact(count_fact("Awaiting approval", counts.attention))
+        .fact(count_fact("Needs you", counts.attention))
 }
 
 fn open(

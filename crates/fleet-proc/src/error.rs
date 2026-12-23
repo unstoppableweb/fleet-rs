@@ -3,8 +3,8 @@
 use std::io;
 use std::path::PathBuf;
 
-/// A process holding a checkout directory or executable, or an unverified
-/// process that prevents checkout reuse.
+/// A process whose working directory or executable is inside a checkout, or an
+/// unverified process that prevents checkout reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HolderProcess {
     /// Process identifier.
@@ -97,11 +97,12 @@ pub enum ProcError {
         /// Pids whose cwd or executable remains inside the checkout.
         pids: Vec<u32>,
     },
-    /// Processes hold a checkout and were not terminated.
+    /// Processes with a working directory, executable, or unverified state inside
+    /// a checkout were detected and not terminated.
     #[error("worktree has active process holders: {}", format_holders(holders))]
     HoldersDetected {
         /// Processes whose working directory, executable, or unverified state
-        /// prevents checkout removal.
+        /// prevents checkout reuse.
         holders: Vec<HolderProcess>,
     },
     /// The supervisor is shutting down and refuses new children.

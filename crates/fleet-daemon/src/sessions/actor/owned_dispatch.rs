@@ -257,6 +257,10 @@ impl Actor {
             );
         }
         let session = self.id;
+        #[cfg(test)]
+        if crate::sessions::FAIL_INPUT_OWNER_READ.take(session) {
+            return Err(StoreError::Closed.into());
+        }
         let snapshot = self
             .env
             .store()

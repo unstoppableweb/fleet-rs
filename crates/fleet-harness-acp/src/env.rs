@@ -11,6 +11,7 @@ use std::collections::HashMap;
 #[cfg(windows)]
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 #[cfg(windows)]
 use std::sync::OnceLock;
 
@@ -32,6 +33,14 @@ const WINDOWS_SAFE_ENV_ALLOWLIST: &[&str] = &[
     "LOCALAPPDATA",
     "TEMP",
     "TMP",
+    "SYSTEMDRIVE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
 ];
 
 fn safe_env_allowlist() -> impl Iterator<Item = &'static str> {
@@ -107,10 +116,28 @@ fn hash_env_key(hasher: &mut Sha256, key: &OsStr) {
 /// session edits in order with last-edit-wins semantics under the process
 /// launcher's case-equivalence rule (Windows ordinal case-folding on Windows,
 /// exact on Unix).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct CanonicalEnvEdits {
     slots: Vec<Option<(FoldedKey, String, Option<String>)>>,
     index: HashMap<FoldedKey, usize>,
+}
+
+impl fmt::Debug for CanonicalEnvEdits {
+    /// Shows variable *names* only: values may be secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set: Vec<&str> = self
+            .active_entries()
+            .filter_map(|(_, key, val)| val.is_some().then_some(key.as_str()))
+            .collect();
+        let removed: Vec<&str> = self
+            .active_entries()
+            .filter_map(|(_, key, val)| val.is_none().then_some(key.as_str()))
+            .collect();
+        f.debug_struct("CanonicalEnvEdits")
+            .field("set", &set)
+            .field("removed", &removed)
+            .finish()
+    }
 }
 
 impl PartialEq for CanonicalEnvEdits {
@@ -289,13 +316,32 @@ fn selects(pattern: &str, name: &OsStr) -> bool {
 }
 
 /// The variables a harness process inherits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum InheritedEnv {
     /// Everything (`EnvInherit::All`); `digest` stands for the whole set in
     /// the pool key.
     All { digest: [u8; 32] },
     /// Exactly these variables, sorted by name.
     Vars(Vec<(OsString, OsString)>),
+}
+
+impl fmt::Debug for InheritedEnv {
+    /// Shows variable *names* only: values may be secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All { digest } => f
+                .debug_struct("InheritedEnv::All")
+                .field(
+                    "digest",
+                    &format_args!("{:02x}{:02x}..", digest[0], digest[1]),
+                )
+                .finish_non_exhaustive(),
+            Self::Vars(vars) => {
+                let names: Vec<&OsStr> = vars.iter().map(|(k, _)| k.as_os_str()).collect();
+                f.debug_tuple("InheritedEnv::Vars").field(&names).finish()
+            }
+        }
+    }
 }
 
 impl InheritedEnv {
@@ -853,5 +899,81 @@ mod tests {
                 "STRA\u{00df}E"
             ]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_minimal_inherits_all_baseline_vars_and_excludes_unlisted() {
+        let baseline = [
+            ("SystemRoot", r"C:\Windows"),
+            ("WinDir", r"C:\Windows"),
+            ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+            ("PathExt", ".COM;.EXE"),
+            ("UserProfile", r"C:\Users\u"),
+            ("AppData", r"C:\Users\u\AppData\Roaming"),
+            ("LocalAppData", r"C:\Users\u\AppData\Local"),
+            ("Temp", r"C:\Temp"),
+            ("Tmp", r"C:\Temp"),
+            ("SystemDrive", "C:"),
+            ("HomeDrive", "C:"),
+            ("HomePath", r"\Users\u"),
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            ("CommonProgramFiles", r"C:\Program Files\Common Files"),
+            ("Number_Of_Processors", "8"),
+            ("Processor_Architecture", "ARM64"),
+            ("UNLISTED_SECRET_VAR", "never-inherit"),
+        ];
+        let kept = InheritedEnv::resolve_from(
+            &EnvInherit::Minimal,
+            &[],
+            baseline
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        )
+        .names();
+        for (name, _) in &baseline[..17] {
+            assert!(
+                kept.iter().any(|k| k == name),
+                "missing baseline var {name}: {kept:?}"
+            );
+        }
+        assert_eq!(kept.len(), 17, "{kept:?}");
+        assert!(!kept.iter().any(|k| k == "UNLISTED_SECRET_VAR"));
+    }
+
+    #[test]
+    fn env_types_debug_redacts_values_and_lists_names() {
+        let secret_a = "sk-redacted-canonical-secret";
+        let secret_b = "sk-redacted-inherited-secret";
+        let edits = CanonicalEnvEdits::from_edits(
+            &[("OPENAI_API_KEY".into(), secret_a.into())],
+            &[("DROPPED_TOKEN".into(), None)],
+        );
+        let edits_dbg = format!("{edits:?}");
+        assert!(edits_dbg.contains("OPENAI_API_KEY"), "{edits_dbg}");
+        assert!(edits_dbg.contains("DROPPED_TOKEN"), "{edits_dbg}");
+        assert!(!edits_dbg.contains(secret_a), "{edits_dbg}");
+
+        let inherited_vars = InheritedEnv::Vars(vec![
+            (
+                OsString::from("ANTHROPIC_API_KEY"),
+                OsString::from(secret_b),
+            ),
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+        ]);
+        let vars_dbg = format!("{inherited_vars:?}");
+        assert!(vars_dbg.contains("ANTHROPIC_API_KEY"), "{vars_dbg}");
+        assert!(vars_dbg.contains("PATH"), "{vars_dbg}");
+        assert!(!vars_dbg.contains(secret_b), "{vars_dbg}");
+        assert!(!vars_dbg.contains("/usr/bin"), "{vars_dbg}");
+
+        let inherited_all = InheritedEnv::resolve_from(
+            &EnvInherit::All,
+            &[],
+            std::iter::once((OsString::from("ALL_SECRET_KEY"), OsString::from(secret_b))),
+        );
+        let all_dbg = format!("{inherited_all:?}");
+        assert!(!all_dbg.contains(secret_b), "{all_dbg}");
     }
 }

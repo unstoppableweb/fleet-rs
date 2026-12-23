@@ -351,6 +351,12 @@ pub(crate) struct Tree {
     pub(crate) spawning: HashMap<SessionId, Spawning>,
 }
 
+pub(super) struct WakeUndo {
+    pub(super) notify: tokio::sync::mpsc::Sender<()>,
+    pub(super) reopened: Option<Box<InputOwner>>,
+    pub(super) settlement: Option<Box<super::settle::Outcome>>,
+}
+
 /// An active delegation.
 pub(crate) struct Run {
     /// The authoritative record while the delegation is active.
@@ -359,6 +365,7 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
@@ -447,7 +454,6 @@ pub(crate) struct BackgroundWait {
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
-    pub(super) wake_undo: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -490,6 +496,7 @@ impl Run {
             rec,
             planned_mode: None,
             reservation: None,
+            wake_undo: None,
             report_park_pending: false,
             settling: false,
             settlement_pending: false,
@@ -650,6 +657,12 @@ impl Run {
             && stamp.life == self.turn_life
             && self.observed_turn() == Some(*stamp))
         .then_some((proof, wait.epoch))
+    }
+
+    pub(super) fn notify_wake_undo(&self) {
+        if let Some(undo) = &self.wake_undo {
+            let _ = undo.notify.try_send(());
+        }
     }
 
     pub(super) fn matches_owner(&self, owner: fleet_store::broker_delivery::InputOwner) -> bool {
@@ -1855,6 +1868,7 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.wake_undo = None;
             if run.wait_completion.is_none() || run.retry_wait.is_some() {
                 run.retry_sender = None;
             }
