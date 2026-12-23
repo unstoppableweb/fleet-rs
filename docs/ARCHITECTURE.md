@@ -5143,6 +5143,9 @@ updates instead:
   survive failed reattachment; rollback failures are reported explicitly.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
+  Interrupted create cleanup and missing checkout recovery clear only a
+  uniquely matched registration. They recheck its identity, backlink, lock
+  and checkout absence under the mirror lock before deleting it.
   Recovery is triggered by a git collision, so fresh adds do not scan all
   worktrees. Existing directories and deliberately locked missing worktrees
   are refused with an explanation. Retrying with an existing branch requires

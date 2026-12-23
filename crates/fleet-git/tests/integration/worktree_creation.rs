@@ -179,6 +179,10 @@ async fn failed_reattach_keeps_existing_branch() -> Result<()> {
 #[tokio::test]
 async fn missing_initializing_checkout_is_recovered() -> Result<()> {
     let fx = fixture().await?;
+    let other = add_wt(&fx, "offline").await?;
+    std::fs::write(other.join("README"), "staged")?;
+    git(&other, &["add", "README"])?;
+    std::fs::rename(&other, fx.path("held"))?;
     let path = add_wt(&fx, "debris").await?;
     git(
         &fx.mirror,
@@ -193,7 +197,9 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
     std::fs::remove_dir_all(&path)?;
     worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/debris", P).await?;
     assert!(path.join("README").exists());
-    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 1);
+    std::fs::rename(fx.path("held"), &other)?;
+    assert_eq!(git(&other, &["show", ":README"])?, "staged");
+    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 2);
     Ok(())
 }
 

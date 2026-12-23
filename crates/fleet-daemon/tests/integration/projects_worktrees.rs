@@ -2528,9 +2528,12 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .await?
         .worktree;
     rewind_create(&env.kernel, "ghosty", &wt).await?;
-    // The crash happened before git made anything.
+    let admin = git(&wt.path, &["rev-parse", "--absolute-git-dir"])?;
     std::fs::remove_dir_all(&wt.path)?;
-    git(&project.mirror_path, &["worktree", "prune"])?;
+    let other = env.create_wt(project.id).await?.worktree.path;
+    std::fs::write(other.join("README"), "staged")?;
+    git(&other, &["add", "README"])?;
+    std::fs::rename(&other, other.with_extension("offline"))?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
     let again = kernel
@@ -2550,6 +2553,14 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .create(&ctx, project.id, None, None, None)
         .await?;
     assert_eq!(third.worktree.id, again.worktree.id);
+    let slug = Slug::parse("flush");
+    kernel
+        .worktrees
+        .create(&Env::ctx(None), project.id, slug, None, None)
+        .await?;
+    assert!(!Path::new(&admin).try_exists()?);
+    std::fs::rename(other.with_extension("offline"), &other)?;
+    assert_eq!(git(&other, &["show", ":README"])?, "staged");
     Ok(())
 }
 

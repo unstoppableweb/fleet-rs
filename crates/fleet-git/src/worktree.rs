@@ -308,7 +308,7 @@ async fn recover_missing(
     guard: &RepoGuard,
     mirror: &Path,
     path: &Path,
-    priority: Priority,
+    _priority: Priority,
 ) -> Result<bool, GitError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => return Ok(false),
@@ -332,8 +332,15 @@ async fn recover_missing(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(GitError::io("read worktree lock", e)),
     }
-    clear_registration(guard, mirror, path, priority).await?;
-    Ok(true)
+    if let Some(registration) = Registration::missing(mirror, path).await
+        && registration.clear_missing(guard).await
+    {
+        return Ok(true);
+    }
+    Err(GitError::InvalidInput(format!(
+        "{} has an old Git registration that could not be verified; nothing was changed; use another name or branch",
+        path.display()
+    )))
 }
 
 // A cancelled call may never have acquired a git permit. In that case
@@ -605,25 +612,66 @@ fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bo
     Ok(links == Some(0))
 }
 
-#[derive(PartialEq)]
-struct Registration {
+#[derive(Debug, PartialEq)]
+pub struct Registration {
     dir: PathBuf,
     pin: DirectoryPin,
     backlink: Vec<u8>,
 }
 
 impl Registration {
-    fn read(dir: PathBuf) -> Option<Self> {
+    fn read(dir: PathBuf, initializing: bool) -> Option<Self> {
         let reverse = dir.join("gitdir");
+        let lock = dir.join("locked");
+        let allowed = match lock.symlink_metadata() {
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+            Ok(meta) => {
+                initializing
+                    && meta.is_file()
+                    && crate::attach::read_small_file(&lock)?.trim_ascii() == b"initializing"
+            }
+        };
         if dir.canonicalize().ok()? != dir
             || !reverse.symlink_metadata().ok()?.is_file()
-            || dir.join("locked").symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
+            || !allowed
         {
             return None;
         }
         let pin = DirectoryPin::read(&dir).ok()?;
         let backlink = crate::attach::read_small_file(&reverse)?;
         Some(Self { dir, pin, backlink })
+    }
+
+    pub async fn missing(mirror: &Path, path: &Path) -> Option<Self> {
+        if tokio::fs::symlink_metadata(path).await.err()?.kind() != io::ErrorKind::NotFound {
+            return None;
+        }
+        let target = admin_for_path(mirror, path).await.ok()??;
+        for (name, checkout) in list_admin_dirs(mirror).await.ok()? {
+            if name != target && same_path(&checkout, path).await {
+                return None;
+            }
+        }
+        let dir = admin_dir(&tokio::fs::canonicalize(mirror).await.ok()?, &target);
+        let admin = tokio::task::spawn_blocking(move || Self::read(dir, true))
+            .await
+            .ok()??;
+        let back = path_from_bytes(admin.backlink.trim_ascii_end());
+        same_path(&back, &path.join(".git")).await.then_some(admin)
+    }
+
+    pub async fn clear_missing(self, _guard: &RepoGuard) -> bool {
+        tokio::task::spawn_blocking(move || {
+            let back = path_from_bytes(self.backlink.trim_ascii_end());
+            if Self::read(self.dir.clone(), true)? != self
+                || back.parent()?.symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
+            {
+                return None;
+            }
+            crate::reaper::delete_pinned(&self.dir, &self.pin).ok()
+        })
+        .await
+        .is_ok_and(|result| result.is_some())
     }
 
     fn prove(mirror: &Path, path: &Path) -> Option<Self> {
@@ -637,7 +685,7 @@ impl Registration {
         {
             return None;
         }
-        let admin = Self::read(dir)?;
+        let admin = Self::read(dir, false)?;
         let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
         (admin.dir.join(back).canonicalize().ok()? == dotgit.canonicalize().ok()?).then_some(admin)
     }
@@ -671,7 +719,7 @@ pub async fn remove_checked(
     if trashed.is_some() || deleted {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;
-            (Registration::read(admin.dir.clone())? == admin).then_some(admin)
+            (Registration::read(admin.dir.clone(), false)? == admin).then_some(admin)
         });
         if let Ok(Some(admin)) = verified.await
             && let dest = trash_dir.join(unique_trash_name(&admin.dir))
