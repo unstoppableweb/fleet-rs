@@ -2206,12 +2206,11 @@ pub(crate) enum SessionCommand {
     /// Send a prompt to a session. A parked session is resumed by it, and so
     /// is a stopped one that can resume (it runs the prompt as its turn, with
     /// any delegate reports it missed in front). A busy session refuses the
-    /// prompt unless you use --steer or the send qualifies for holding.
+    /// prompt unless you use --steer, --next-turn or the send qualifies for holding.
     /// Without --wait, Fleet can hold a person's plain-text send to a busy
     /// top-level Antigravity session.
-    /// If Fleet refuses the oldest held message, it refuses all messages held
-    /// behind it and posts one notice for each message. To send a refused
-    /// message, send it again.
+    /// Fleet skips a held message if its sender loses permission. A refused
+    /// or unconfirmed start cancels later holds with a notice for each.
     Send {
         /// Session id.
         session: String,
@@ -2231,6 +2230,10 @@ pub(crate) enum SessionCommand {
         /// Steer an active turn; otherwise start a turn (opt-in).
         #[arg(long)]
         steer: bool,
+        /// Start now if idle; on a busy top-level session hold nonempty text for
+        /// the next turn instead of steering. A held receipt returns even with --wait.
+        #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
+        next_turn: bool,
         /// Reuse this key to retry the same queued send. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
@@ -2238,7 +2241,7 @@ pub(crate) enum SessionCommand {
         /// Queue when a waiting delegate needs a slot, or reject without queueing.
         #[arg(long, value_enum, default_value = "queue")]
         if_busy: SendTurnIfBusyArg,
-        /// Stream the turn until it ends, or return its queue receipt if queued.
+        /// Stream an immediate turn until it ends. For held or queued sends, print the receipt and exit.
         #[arg(long)]
         wait: bool,
         /// A short name for the program that sends this (for example

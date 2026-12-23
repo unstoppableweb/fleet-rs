@@ -104,6 +104,7 @@ use fleet_core::{
     Timestamp, TurnId,
 };
 use fleet_harness::sink::{ApprovalDisplayUpdate, ApprovalItemOrder};
+use fleet_harness::spi::StartVerdict;
 use fleet_harness::{
     AuthorityEpoch, CloseMode, EventStream, HANDLE_CALL_BUDGET, HarnessError, HarnessEvent,
     LaunchCancellation, ModelReportOrigin, TurnModelEvent,
@@ -125,13 +126,15 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
+const DELIVERY_UNKNOWN: &str =
+    "The previous turn's delivery is unknown. It will not be sent again automatically.";
 const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
 use crate::broker::{MailEvidence, MailVerdict};
 use crate::bus::EventBus;
-use crate::ctx::OpenOrigin;
+use crate::ctx::{HoldPolicy, OpenOrigin};
 use crate::endpoints::RouteEvent;
 use crate::endpoints::quota::{QuotaAccount, QuotaNotices};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
@@ -294,7 +297,7 @@ pub(super) enum ClosePolicy {
 pub(super) struct StartTurnCmd {
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
-    pub(super) hold_if_busy: bool,
+    pub(super) hold_policy: HoldPolicy,
     pub(super) provenance: Provenance,
     pub(super) origin: OpenOrigin,
     pub(super) options: Option<fleet_protocol::request::SendOptions>,
@@ -2352,8 +2355,8 @@ impl Actor {
         self.turn.is_some() || self.pending_turn.is_some() || self.state.is_busy()
     }
 
-    fn held_receiver(&self, row: &Session) -> bool {
-        row.parent.is_none()
+    fn implicit_hold_receiver(&self, row: &Session) -> bool {
+        !self.caps.steer_mid_turn
             && crate::endpoints::is_antigravity(&row.harness)
             && self.env.driver_for(row.harness.kind).is_ok_and(|driver| {
                 driver.agents().iter().any(|agent| {
@@ -2369,7 +2372,6 @@ impl Actor {
             || self.closing.is_some()
             || self.compact_hold.is_some()
             || self.queued_compact.is_some()
-            || self.caps.steer_mid_turn
             || self.handoff_run.is_some()
             || self.live.mode_edits_pending()
             || self.live.process_held_below_floor()
@@ -2388,7 +2390,7 @@ impl Actor {
                 checkpoint && self.model_check_pending && hold.reason == MODEL_CHECK_UNRECORDED
             })
             && row.model_choice_attempt().is_none()
-            && self.held_receiver(&row)
+            && row.parent.is_none()
             && row
                 .handoff
                 .as_ref()
@@ -2488,7 +2490,7 @@ impl Actor {
                 let StartTurnCmd {
                     turn,
                     input,
-                    hold_if_busy,
+                    hold_policy,
                     provenance,
                     origin,
                     options,
@@ -2536,7 +2538,7 @@ impl Actor {
                                 dispatch_fence,
                             },
                             cancel,
-                            hold_if_busy,
+                            hold_policy,
                         ),
                     )
                     .await;
@@ -3333,11 +3335,11 @@ impl Actor {
             bool,
             OpenOrigin,
         ),
-        (guard, mut additions, cancel, hold_if_busy): (
+        (guard, mut additions, cancel, hold_policy): (
             Option<crate::reach::SendGuard>,
             TurnAdditions,
             tokio_util::sync::CancellationToken,
-            bool,
+            HoldPolicy,
         ),
     ) -> Result<StartTurnOutcome, CallError> {
         let hands_off = super::handoff::may_hand_off(
@@ -3346,7 +3348,7 @@ impl Actor {
             restart_continuation.is_some() || usage_stop.is_some() || held_first,
             scheduled,
         );
-        let (hidden, top_level, mut actual, hold_if_busy) = {
+        let (hidden, top_level, mut actual, may_hold) = {
             let row = self.live.row.lock();
             if let Some(guard) = usage_stop {
                 guard.check(&row)?;
@@ -3355,7 +3357,12 @@ impl Actor {
                 row.hidden,
                 row.parent.is_none(),
                 fleet_protocol::SessionStateKind::from(&row.state),
-                hold_if_busy && self.is_busy() && self.held_receiver(&row),
+                match hold_policy {
+                    HoldPolicy::Never => false,
+                    _ if !self.is_busy() || row.parent.is_some() => false,
+                    HoldPolicy::ImplicitAntigravity => self.implicit_hold_receiver(&row),
+                    HoldPolicy::NextTurn => true,
+                },
             )
         };
         // Accepted by the harness, but TurnStarted has not arrived yet.
@@ -3368,14 +3375,24 @@ impl Actor {
         if scheduled && self.is_busy() && !options.is_some_and(|o| o.steer) {
             return Err(CallError::Busy(self.busy_send()));
         }
-        if hold_if_busy
+        if may_hold
             && let Some(options) = options
-            && (options.if_state.is_none() || actual == fleet_protocol::SessionStateKind::Running)
+            && options.if_state.as_ref().is_none_or(|states| {
+                states.contains(&fleet_protocol::SessionStateKind::Idle)
+                    && (hold_policy == HoldPolicy::NextTurn
+                        || actual == fleet_protocol::SessionStateKind::Running)
+            })
             && !hidden
             && !self.charged_input_unknown()
             && !cancel.is_cancelled()
         {
-            if self.hold_input(turn, input, options) {
+            let sender = held_input::Sender {
+                provenance,
+                guard,
+                interactive_person,
+                origin,
+            };
+            if self.hold_input(turn, input, options, sender) {
                 return Ok(StartTurnOutcome::Held(turn));
             }
             super::ops::check_state(self.id, actual, Some(options))
@@ -4548,7 +4565,10 @@ impl Actor {
                     }
                     rechecks += 1;
                 };
-                if let Err(refused) = own {
+                if let Err(mut refused) = own {
+                    if self.held_start.is_some() {
+                        refused = refused.unsent(UnsentCause::HeldSenderRefused);
+                    }
                     if committed_input.is_some() {
                         if !reports_committed
                             && owner.is_some_and(|owner| owner.key.reservation.is_none())
@@ -4864,14 +4884,14 @@ impl Actor {
                 claim.set_may_run(true);
             }
             let mut mail_submission = None;
+            let receiver_changed = |actor: &Self| {
+                actor.held_start.as_ref().is_some_and(|(_, applied)| {
+                    !actor.can_receive_held_input(restart.checkpoint)
+                        || *applied != *actor.live.settings.lock()
+                })
+            };
             let result = match dispatch.clone() {
-                _ if self.held_start.as_ref().is_some_and(|(_, applied)| {
-                    !self.can_receive_held_input(restart.checkpoint)
-                        || *applied != *self.live.settings.lock()
-                }) =>
-                {
-                    Err(HarnessError::AuthorityChanged)
-                }
+                _ if receiver_changed(self) => Err(HarnessError::AuthorityChanged),
                 Dispatch::Turn { cancel, .. } => {
                     if let (Some(echo), Some(mail)) = (echo, &mail)
                         && input.meta.origins().contains(&InputOrigin::Mail)
@@ -4960,6 +4980,12 @@ impl Actor {
                         claim.commit();
                     }
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
+                    if (self.finished || !self.has_turn(turn))
+                        && let Some((_, true)) = self.accepted_start.take()
+                    {
+                        Box::pin(self.settle_held_start(turn)).await;
+                        self.flush_items().await;
+                    }
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
                     }
@@ -4996,7 +5022,6 @@ impl Actor {
             };
             let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
             let held = self.held_start.is_some();
-            let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -5006,7 +5031,6 @@ impl Actor {
                 | HarnessError::Unavailable(_)
                 | HarnessError::LaunchCancelled
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
-                _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
             let mail_unknown = if outcome == StartOutcome::Ambiguous {
@@ -5028,7 +5052,7 @@ impl Actor {
             {
                 claim.restore_after_unknown_dispatch();
             }
-            let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
+            let held_unknown = held && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
@@ -5043,18 +5067,19 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                    .await;
                 self.flush_items().await;
                 self.held_start.take();
             }
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown || held_unknown {
-                if !mail_unknown {
+                if !mail_unknown && !held_unknown {
                     self.emitter.emit(EventKind::Notice {
                         notice: Notice {
                             severity: Severity::Warning,
                             code: "delivery_unknown".into(),
-                            message: "The previous turn's delivery is unknown. It will not be sent again automatically.".into(),
+                            message: DELIVERY_UNKNOWN.into(),
                             limit: None,
                             compaction: None,
                         },
@@ -5068,9 +5093,17 @@ impl Actor {
                     outcome,
                 });
             }
+            let recheck = matches!(error, HarnessError::AuthorityChanged)
+                && rechecks < AUTHORITY_RECHECKS
+                && !receiver_changed(self);
             if committed_input.is_some() {
                 if !pending || self.finished {
                     return Ok(());
+                }
+                if held && recheck && !retried_refusal {
+                    retried_refusal = true;
+                    rechecks += 1;
+                    continue;
                 }
                 if outcome == StartOutcome::Ambiguous {
                     if matches!(error, HarnessError::Timeout(_))
@@ -5162,10 +5195,7 @@ impl Actor {
             {
                 claim.set_may_run(false);
             }
-            if !held
-                && matches!(error, HarnessError::AuthorityChanged)
-                && rechecks < AUTHORITY_RECHECKS
-            {
+            if recheck {
                 rechecks += 1;
                 continue;
             }
@@ -9987,6 +10017,18 @@ impl Actor {
         }
     }
 
+    async fn settle_held_start(&mut self, turn: TurnId) {
+        match self.live.handle.start_verdict(turn) {
+            StartVerdict::Taken => {}
+            StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
+            StartVerdict::Unknown => {
+                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                    .await;
+                self.finish_held_input(false, None).await;
+            }
+        }
+    }
+
     async fn on_turn_ended(
         &mut self,
         turn: TurnId,
@@ -10377,11 +10419,8 @@ impl Actor {
             outcome
         };
         if known && !compacting {
-            if self
-                .accepted_start
-                .is_some_and(|(started, _)| started == turn)
-            {
-                self.accepted_start = None;
+            if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
+                Box::pin(self.settle_held_start(turn)).await;
             }
             self.note_held_input_end(
                 turn,
@@ -11592,6 +11631,9 @@ impl Actor {
         }
         let requested = self.closing.as_ref().map(|c| c.mode);
         self.merge_native(self.live.handle.native_ref());
+        if let Some((turn, true)) = self.accepted_start.take() {
+            Box::pin(self.settle_held_start(turn)).await;
+        }
         // Whatever the harness said last must reach the store before the
         // session leaves the live set.
         self.flush_items().await;

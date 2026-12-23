@@ -67,6 +67,9 @@ pub struct RequestMeta {
     /// Accept a held reply for this send.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hold_if_busy: bool,
+    /// Explicitly hold a busy send for the next turn on any harness.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub next_turn: bool,
     /// Use this key only on the delegate send path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_fallback_key: Option<CompactString>,
@@ -85,6 +88,7 @@ impl RequestMeta {
             && self.deadline_ms.is_none()
             && self.trace_id.is_none()
             && !self.hold_if_busy
+            && !self.next_turn
             && self.delegate_fallback_key.is_none()
             && !self.include_initial_turn
             && !self.include_removal_warning
@@ -99,13 +103,18 @@ impl RequestMeta {
         }
     }
 
-    /// Checks the length bounds.
+    /// Checks the length bounds and compatibility of send metadata.
     ///
     /// # Errors
     ///
     /// [`ProtoError`] with [`ErrorCode::InvalidRequest`](crate::ErrorCode::InvalidRequest) when a field is
-    /// empty or longer than its limit.
+    /// empty, longer than its limit, or incompatible with `next_turn`.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.next_turn && (self.idempotency_key.is_some() || self.deadline_ms.is_some()) {
+            return Err(ProtoError::invalid_request(
+                "next_turn cannot be combined with an idempotency key or deadline",
+            ));
+        }
         for (name, value, max) in [
             (
                 "idempotency_key",
@@ -157,6 +166,7 @@ impl Request {
                 deadline_ms: None,
                 trace_id: None,
                 hold_if_busy: false,
+                next_turn: false,
                 delegate_fallback_key: None,
                 include_initial_turn: false,
                 include_removal_warning: false,

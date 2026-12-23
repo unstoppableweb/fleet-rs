@@ -1669,9 +1669,34 @@ daemon restart without a persisted counter or deleted-child records.
     the stored observation per watched root. The limits of D5 and D8 are
     constants there (`WatchRowLimits`, `MAX_*`). Nothing in the daemon uses
     these types yet (phase 01 of the plan).
-  - *Held person sends.* A client that negotiates held replies can request
+  - *Next-turn sends.* `send_turn` with `meta.next_turn: true` starts normally
+    when idle. On a busy top-level Claude, Codex or ACP session, the live
+    actor reserves a turn ID and returns `TurnHeld` instead of steering.
+    This is explicit (`fleet session send --next-turn`, `fleet_session_send`
+    with `next_turn: true`), including for agents. Clients require the
+    daemon's `send_turn.next_turn` feature and negotiated `send_turn.held_reply`;
+    they never silently downgrade. Only nonempty plain text qualifies, without a
+    primary idempotency key, deadline, attachments or steering. A state
+    predicate must allow `idle` to hold and is checked again at delivery.
+    `if_busy` still controls only delegate slot admission on this path.
+    No delegate can acquire a turn outside its broker generation this way.
+
+    The session actor owns one volatile FIFO for both explicit and implicit
+    holds, not a timer or a waiting client. Each entry retains the authenticated
+    source, provenance, open origin, interactive-person status and send guard.
+    Normal dispatch rechecks reach and the authority epoch; an agent cannot
+    answer for the person or take their held reports. The head starts before
+    new mailbox commands (including racing scheduled sends); non-steering
+    schedules retain their own wait/retry policy. Normal broker preparation
+    can prepend unclaimed peer mail with its own guards, never duplicate an
+    in-flight mail claim. No global FIFO spans those owners.
+    A disconnect after acceptance does not cancel. A refused park leaves
+    the queue alone; accepted interruption, closure, shutdown or abnormal
+    predecessor end cancels the chain. No hold is replayed on reopen.
+
+    *Implicit Antigravity hold.* A client that negotiates held replies can request
     a hold for a plain-text send from a person to a busy top-level Antigravity
-    session. MCP sends do not qualify. The send must allow queueing.
+    session. MCP sends do not qualify implicitly. The send must allow queueing.
     A primary key, deadline, attachment, or steer request prevents a hold.
     A pending handoff or settings change also prevents a hold.
     The only eligible state condition is exactly `idle,parked` (either order),
@@ -1682,13 +1707,22 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
-    in a separate pool. After a matching normal turn end, Fleet checks the
+    Both policies share one pool of 1 MiB of encoded input and 64 messages
+    per daemon. Within that total, all callers other than the person together
+    may hold at most 32 messages and 512 KiB. The actor checks both limits
+    before enqueueing. Overflow refuses the send without changing the queue.
+    Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
-    If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
+    A sender guard refusal skips only that message. An attempted start that is
+    refused or unconfirmed cancels the tail. The actor asks the adapter for
+    one verdict per held start: taken, refused or unknown. Claude commits on
+    enqueue, Codex uses native start evidence and ACP uses work on the turn
+    or the first prompt's receipt, not a steer's. An error after work fails
+    the turn but does not undo delivery. Missing proof at end or exit means
+    `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn
@@ -3697,7 +3731,7 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn { session, input, if_state?, steer? }` adds optional fields (absent =
   legacy send). `fleet-client` gates both options in its common request path,
   including raw/idempotent requests, because an older daemon would ignore them.
-  Except for the negotiated `idle,parked` hold above (checked at dispatch),
+  Except for the negotiated holds above (checked at dispatch),
   the live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
@@ -3711,7 +3745,7 @@ that harness is gone or at its usage limit and costs no model call.
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
   Unsupported delivery options/capabilities carry optional `unsupported_feature`
-  (`send_turn.options` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
+  (`send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
   not classify unrelated `Unsupported` errors such as an unresumable session.
   An ACP raw `/compact` preflight refusal has no `unsupported_feature`, so both
   `fleet session send --steer` and `fleet_session_steer` keep CLI exit 1; other
@@ -9842,7 +9876,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `full_access` parent). Fleet checks a new delegate child's sender authority
   at admission and dispatch. For a peer wake or a guarded reopen of an existing
   session, Fleet rechecks sender authority before opening the driver. Fleet also
-  checks sender authority at dispatch on those paths. A peer message wakes an
+  checks sender authority at dispatch on those paths. `fleet_send_message`
+  with `next_turn: true` skips steering a busy recipient (including an idle
+  send that races a turn start). It returns `queued` through the same bounded
+  peer mailbox, retaining sender, process floors and delivery guards. The
+  usual idle wake handles a turn that ended during admission. This is not a
+  reserved turn or a delegate slot. A peer message wakes an
   eligible parked top-level session by default. With `wake: false`, or when the
   recipient is a parked delegate, the tool holds the message for the
   recipient’s next turn. If a wake is in progress and the recipient still

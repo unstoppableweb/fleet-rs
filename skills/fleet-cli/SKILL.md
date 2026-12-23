@@ -73,7 +73,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   To use the current install, run `fleet session park`, then send a message or
   run `fleet session resume`. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
-  Use `fleet session send --wait` to wait for the turn that the send accepts.
+  Use `fleet session send --wait` to follow a turn that starts immediately.
 - **`idle+bg` and `running+bg`** mean Fleet tracks background work.
   `idle+bg` is not finished: the agent is between turns, and Claude Code
   starts a new turn when the background work ends.
@@ -623,6 +623,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Steer a running turn | `fleet session steer <ses> "text"` (`-` reads stdin; `--attach PATH`, `--json`) |
 | Conditional delivery | `fleet session send <ses> - --if-state idle,parked` |
 | Start or steer atomically | `fleet session send <ses> - --steer --if-state idle,parked,running` |
+| Start now or hold behind a busy turn | `fleet session send <ses> - --next-turn` |
 | Follow-up message | `fleet session send <ses> "text" --wait` (`-` reads stdin) |
 | Attach files to it | `fleet session send <ses> "text" --attach shot.png --attach log.txt` |
 | Name the sending program | `fleet session send <ses> - --source "fleet board"` (or `FLEET_SEND_SOURCE`): fleet records the name as the message's source label, and a desktop app that shows sources shows "Sent from fleet board" above it. Display text only, at most 40 characters. Fleet keeps the label only for a person's send: an agent's label is dropped, and its source names the agent's session. |
@@ -749,8 +750,9 @@ on stdout:
 
 - `state_mismatch` (exit 4): `actual_state` is the state the check saw.
 - `unsupported_feature` (exit 5): `details.feature` is `steer_mid_turn` (the harness
-  cannot steer an active turn) or `send_turn.options` (the daemon predates
-  `--if-state`/`--steer`; restart fleetd to upgrade).
+  cannot steer an active turn), `send_turn.options` (the daemon predates
+  `--if-state`/`--steer`) or `send_turn.next_turn` (the daemon predates
+  `--next-turn`; restart fleetd to upgrade).
 
 Without `--json` the same refusal is the usual one-line `fleet: ...` text with the same
 exit code. Branch on `code` and `details.feature`, never on the message text.
@@ -1191,11 +1193,21 @@ delegate reports it missed in front, marked `[delegate update]`; one that cannot
 refused with the reason).
 Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
-Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
+Use `fleet session send <ses> "text" --next-turn` for Claude, Codex or ACP.
+It starts normally when idle. A busy top-level session holds the text for
+its next turn without steering. This works for agent callers too. Do not
+combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
+`--if-state` must allow `idle` to hold and is checked at delivery.
+`--if-busy` still controls delegate slots, not explicit next-turn holds.
+`--wait` streams session events while the send is pending. A held or queued receipt ends the wait with exit 0.
+A held receipt includes the reserved turn ID and, in JSON, `status: "held"`. Do not resend.
+The daemon holds at most 64 messages and 1 MiB of encoded input in total.
+Within that total, non-person callers together may hold 32 messages and 512 KiB.
+An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
-If Fleet refuses the oldest held message, it refuses all messages held behind it
-and posts one notice for each message. To send a refused message, send it again.
+Empty text cannot be held. If a sender loses permission, Fleet skips only
+that message. A refused start cancels later holds with a notice for each.
 
 The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
 If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
@@ -1203,8 +1215,10 @@ A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
 later records that outcome.
 
-A key, `--attach`, `--steer`, `--if-busy reject`, non-text input, a deadline,
-an agent caller, or MCP prevents holding. So does any `--if-state` other than
+Without `--next-turn`, only a person's plain send without `--wait` to a
+top-level Antigravity session can be held. A key, `--attach`, `--steer`,
+`--if-busy reject`, non-text input, a deadline, an agent caller, or MCP
+prevents this implicit hold. So does any `--if-state` other than
 exactly `idle,parked` (either order) on a running session. For example,
 `fleet --json session send <ses> - --if-state idle,parked` can return `held`
 for a board notice. Fleet starts held turns in order after normal completion,
@@ -1236,7 +1250,7 @@ attachments or local file references. Linux attachments must be on a supported d
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
-Unless the send returns a queue receipt, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
+Unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```

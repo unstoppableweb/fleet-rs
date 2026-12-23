@@ -2305,7 +2305,7 @@ impl Kernel {
                 if_busy,
                 source_label,
             } => {
-                let hold_if_busy = ctx.can_hold_input(&input, &options, if_busy);
+                let hold_policy = ctx.hold_policy(&input, &options, if_busy)?;
                 if let Some(source) = ctx.sent_source(source_label.as_deref()) {
                     input.meta.set_source(source);
                 }
@@ -2336,7 +2336,7 @@ impl Kernel {
                             input,
                             options,
                             guard,
-                            hold_if_busy,
+                            hold_policy,
                         ))
                         .await?;
                         if held {

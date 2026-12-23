@@ -992,6 +992,20 @@ Every result is bounded; nothing is unbounded text.
 
 ## Conditional sends
 
+`fleet_session_send {session, text, next_turn: true}` starts normally if idle.
+On a busy top-level Claude, Codex or ACP session it holds nonempty plain text for a
+new turn, without steering. A held send returns `status: "held"` and its
+reserved `turn` immediately, even with `wait: true`. Do not resend. This is
+not a delegate slot (`if_busy`), and does not change the sender's authority.
+Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
+`idle` to hold and is checked at delivery. Holds run in order after normal
+completion. Fleet skips a sender who loses permission and tries the next hold.
+An interrupt, failed start or turn, stop or shutdown cancels later holds; check the
+transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn.
+The shared limit is 64 messages and 1 MiB of encoded input. Within that total, non-person
+callers together may hold 32 messages and 512 KiB. For peer mail, use
+`fleet_send_message` with `next_turn: true` instead (see delegation).
+
 If the person sends to an idle delegate that is waiting and its tree has no
 free slot, `fleet_session_send` returns `status: "queued"`, `turn`, and
 `queue_position` immediately, even with `wait: true`. Do not send the prompt
@@ -1023,7 +1037,7 @@ reserved person can retry without a notice. An agent cannot claim the reservatio
 For one-shot start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
-Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
+Without `steer` or `next_turn`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
 Claude and Codex support steering.
 For Antigravity ACP, a raw `/compact` prompt is refused with
@@ -1116,8 +1130,8 @@ moving on cancels it (`error.code` `superseded`). The owner turns it off with
 
 Messages name the failure class and the next step. Common ones: `NotFound` (list ids with
 `fleet_projects` / `fleet_worktrees` / `fleet_sessions`), `InvalidRequest` (fix arguments),
-`Conflict` (state does not allow it: a running session refuses a message, never queues it, and
-needs `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
+`Conflict` (state does not allow it: a running session refuses a plain send;
+use `next_turn: true`, `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
 `Unavailable` / `ResourceExhausted` (transient: retry shortly), `Timeout` (the operation
 may have been applied: check state first). If the daemon cannot be reached the message
 says to check `fleetd` and `FLEET_HOME`.
