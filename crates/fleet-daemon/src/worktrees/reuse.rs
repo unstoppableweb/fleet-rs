@@ -1268,6 +1268,7 @@ mod tests {
             path: canonical_checkout,
             branch: CompactString::from("new-branch"),
             base_oid: CompactString::from(v2),
+            commits: Vec::new(),
             keep: vec![CompactString::from("target")],
             admin: admin.clone(),
         };
