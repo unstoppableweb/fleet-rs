@@ -15572,6 +15572,20 @@ mod leases {
         canopy_origin: Origin,
         supervisor: Supervisor,
     ) -> WtRig {
+        let config = DaemonConfig {
+            canopy_origin,
+            limits: limits.into(),
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        };
+        Box::pin(wt_rig_configured(config, drivers, supervisor)).await
+    }
+
+    async fn wt_rig_configured(
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+    ) -> WtRig {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("src");
@@ -15581,12 +15595,6 @@ mod leases {
         git(&source, &["add", "."]);
         git(&source, &["commit", "-q", "-m", "initial"]);
 
-        let config = DaemonConfig {
-            canopy_origin,
-            limits: limits.into(),
-            fetch_interval: Duration::from_hours(24),
-            ..DaemonConfig::default()
-        };
         let kernel = fleet_daemon::test_support::open(
             Paths::new(root.join("fleet")),
             config,
@@ -15695,6 +15703,140 @@ mod leases {
         #[tokio::test]
         async fn second_tree_owner_before_read() {
             Box::pin(exercise(Race::ShareTree)).await;
+        }
+
+        #[tokio::test]
+        async fn attached_jobs_apply_gateway_policy_and_stop_on_mode_change() {
+            use fleet_core::Change::Keep;
+            use fleet_core::endpoint::{
+                EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
+            };
+            use std::collections::BTreeMap;
+
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let config = DaemonConfig {
+                agent_env: vec![
+                    ("JOB_SOURCE".into(), Some("synthetic".into())),
+                    ("JOB_OWNER".into(), Some("kept".into())),
+                ],
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            };
+            let drivers = fake(FakeConfig::default());
+            let rig = Box::pin(wt_rig_configured(config, drivers, supervisor.clone())).await;
+            let kernel = &rig.kernel;
+            let person = RequestCtx::internal();
+            let attached = kernel
+                .worktrees
+                .attach(&person, rig.project, rig.tmp.path().join("src"), None)
+                .await
+                .unwrap()
+                .worktree;
+            let mut req = rig.create_in_worktree(None);
+            req.worktree = Some(attached.id);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let owner = kernel.sessions.create(&person, req).await.unwrap().id;
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let _binding = kernel.deps.credentials.bind_process(
+                pid,
+                start_time,
+                owner,
+                PermissionMode::FullAccess,
+            );
+            let mut agent = person.clone();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let run = |command| kernel.run_background_command(&agent, command);
+            let start = |cwd, argv| BackgroundCommand::Start {
+                cwd,
+                argv,
+                path: None,
+                timeout: None,
+            };
+            let probe = || {
+                start(
+                    attached.path.clone(),
+                    vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        r#"test "$JOB_OWNER" = kept && printf '%s' "${JOB_SOURCE+set}""#.into(),
+                    ],
+                )
+            };
+            let read = async |id: String| {
+                loop {
+                    let job = run(BackgroundCommand::Get(id.clone())).await.unwrap();
+                    if job.status != JobStatus::Running {
+                        assert_eq!(job.status, JobStatus::Exited(0));
+                        break job.stdout;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            let before = run(probe()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(WAIT, read(before.id)).await.unwrap(),
+                "set"
+            );
+            kernel
+                .deps
+                .endpoints
+                .put(EndpointProfile {
+                    id: fleet_core::EndpointId::new(),
+                    name: "job-source".into(),
+                    api: EndpointApi::Anthropic,
+                    base_url: "https://example.invalid".into(),
+                    auth: EndpointAuth::Bearer {
+                        secret: SecretRef("env:JOB_SOURCE".into()),
+                    },
+                    headers: BTreeMap::new(),
+                    model_map: BTreeMap::new(),
+                    compat: EndpointCompat::default(),
+                    via: EndpointVia::Gateway,
+                })
+                .await
+                .unwrap();
+            let after = run(probe()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(WAIT, read(after.id)).await.unwrap(),
+                ""
+            );
+            let dir = attached.path.join("nested");
+            std::fs::create_dir(&dir).unwrap();
+            assert!(
+                Command::new("/usr/bin/mkfifo")
+                    .arg(dir.join("gate"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let job = run(start(dir, vec!["/bin/cat".into(), "gate".into()]))
+                .await
+                .unwrap();
+            assert_eq!(job.status, JobStatus::Running);
+            assert_eq!(supervisor.live_count(), 1);
+            kernel
+                .sessions
+                .update_settings(owner, Keep, Keep, Some(PermissionMode::Ask), None)
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                while supervisor.live_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(run(BackgroundCommand::Get(job.id)).await.is_err());
+            kernel.shutdown().await;
         }
 
         async fn exercise(race: Race) {

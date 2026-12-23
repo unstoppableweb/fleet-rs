@@ -230,8 +230,22 @@ async fn agent_job_exports_only_the_permitted_environment() {
     };
     let model = gateway.register(spec()).unwrap();
     let mcp = gateway.register(spec().mcp_profile()).unwrap();
+    let issued = [
+        (
+            fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
+            credential.to_env_value(),
+        ),
+        ("FLEET_TOOL_BEARER", tools.bearer),
+        (
+            fleet_harness::endpoint::CODEX_KEY_ENV,
+            model.token().to_owned(),
+        ),
+        ("FLEET_MCP_BEARER", mcp.token().to_owned()),
+        ("FLEET_SOCKET_TOKEN", crate::server::new_token()),
+        ("FLEET_HTTP_TOKEN", crate::server::new_token()),
+    ];
     let path = "/open/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
-    let config = DaemonConfig {
+    let mut config = DaemonConfig {
         agent_env: vec![
             ("PATH".into(), Some(path.into())),
             ("HOME".into(), Some("/owner".into())),
@@ -239,6 +253,11 @@ async fn agent_job_exports_only_the_permitted_environment() {
         ],
         ..DaemonConfig::default()
     };
+    config.agent_env.extend(
+        issued
+            .iter()
+            .map(|(name, value)| (String::from(*name), Some(value.clone()))),
+    );
     let launch = Launch::agent(rig.home.path().to_owned(), &config, None, LIFETIME).unwrap();
     let key = jobs
         .start(args(&["env", "FOO=1", "/usr/bin/env"]), move |_| Ok(launch))
@@ -250,14 +269,7 @@ async fn agent_job_exports_only_the_permitted_environment() {
     ));
     let result = jobs.agent_snapshot(&key, false).unwrap();
     assert!(!result.stdout_cut && result.stderr.is_empty());
-    for value in [
-        credential.to_env_value(),
-        tools.bearer,
-        model.token().to_owned(),
-        mcp.token().to_owned(),
-        crate::server::new_token(),
-        crate::server::new_token(),
-    ] {
+    for (_, value) in issued {
         assert!(!result.stdout.contains(&value));
     }
     for expected in [
@@ -365,6 +377,34 @@ async fn timeout_reaps_before_releasing_capacity() {
         matches!(event(&mut jobs).await, Event::Finished(id, Status::TimedOut, true) if id == long)
     );
     rig.drained();
+}
+
+#[tokio::test]
+async fn unconfirmed_job_has_no_final_output() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let key = Key {
+        owner: rig.owner,
+        id: "unconfirmed".into(),
+    };
+    jobs.results.push_back((
+        key.clone(),
+        Output {
+            expires: Instant::now() + RETENTION,
+            agent: true,
+            status: Status::ReapUnconfirmed,
+            stdout: "partial".into(),
+            stderr: "partial".into(),
+            stdout_cut: true,
+            stderr_cut: true,
+        },
+    ));
+    for stop in [false, true] {
+        let job = jobs.agent_snapshot(&key, stop).unwrap();
+        assert_eq!(job.status, JobStatus::ReapUnconfirmed);
+        assert!(job.stdout.is_empty() && job.stderr.is_empty());
+        assert!(!job.stdout_cut && !job.stderr_cut);
+    }
 }
 
 #[tokio::test]

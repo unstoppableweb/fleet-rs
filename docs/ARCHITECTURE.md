@@ -6337,7 +6337,19 @@ cannot select a session. A live full-access tree must identify one session
 or agree with a credential for the current open. A credential alone does not
 authorize a job. Fleet resolves the working directory once and leases the
 session's own checkout. The child uses that resolved directory. Fleet refuses
-an absent checkout or a directory outside it.
+an absent checkout or a directory outside it. The checkout can be managed
+by Fleet or explicitly attached to the session.
+
+**Job boundary.** A background job is not a sandbox. It starts with the
+caller's operating system rights at launch. Fleet checks the session and
+checkout to exclude other sessions and ended sessions, and holds a lease
+on the checkout. Fleet resolves and checks the directory before taking the
+authority locks. Only the start of `/usr/bin/env` runs under those locks,
+not the command's execution. A program that can already write in the
+checkout can change what the job finds between the check and start. Fleet
+does not prevent this. Lowering a session's permission mode cancels that
+session's jobs and starts supervised shutdown. It does not change the
+rights of a running process in place or cancel another session's jobs.
 
 Fleet uses the base environment for session open, before harness settings,
 identity and routes. It keeps HOME, permitted owner variables and build edits.
@@ -6360,8 +6372,10 @@ permission grant. Both APIs guard the open generation, process ownership
 and full-access floor through the read, stop or each OS start attempt.
 The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
-and system turn. Running jobs return status only. After the job ends, the
-owner can read up to 4 KiB per stream. Treat output as untrusted data.
+and system turn. Running jobs return status only. If Fleet cannot confirm
+exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
+output. After a confirmed exit, the owner can read up to 4 KiB per stream.
+Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
 command.

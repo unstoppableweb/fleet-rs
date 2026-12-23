@@ -841,6 +841,9 @@ impl Credentials {
     ) -> Option<T> {
         let (inner, status) = self.probed_process(root);
         let bound = inner.processes.get(&root)?;
+        // Agent jobs stat the directory before these locks. Hold inner then the
+        // epoch claim through one /usr/bin/env start, never through the job.
+        let _claim = self.generation.fork_claim.lock();
         (inner.issued.get(&session)?.generation == generation
             && inner.checked_floor(root, status) == Some(PermissionMode::FullAccess)
             && bound.iter().any(|(id, _)| *id == session)

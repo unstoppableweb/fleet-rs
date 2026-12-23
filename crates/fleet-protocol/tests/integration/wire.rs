@@ -58,6 +58,9 @@ fn background_job_result_round_trips_privately() {
     assert!(serde_json::from_value::<request::BackgroundCommand>(wire).is_err());
     assert!(!format!("{command:?}").contains("custom"));
     assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
+    let unconfirmed = response::JobStatus::ReapUnconfirmed;
+    assert_eq!(json(&unconfirmed), r#""reap_unconfirmed""#);
+    assert_eq!(unconfirmed.to_string(), "end not known");
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),
         action: request::BackgroundAction::Get { id: "job".into() },

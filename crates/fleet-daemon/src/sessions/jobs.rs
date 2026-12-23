@@ -361,25 +361,36 @@ impl SessionManager {
                         row.harness.kind,
                     )
                 });
-                let (hold, mut prepared) = if let Some(mut launch) = launch {
+                let hold = self.env.hold(checkout)?;
+                let mut prepared = if let Some(mut launch) = launch {
                     let outside = || {
                         ServiceError::invalid(
                             "The working directory must be inside this session's own checkout.",
                         )
                     };
-                    let (hold, canonical) = self
-                        .env
-                        .hold_for_cwd(&launch.cwd)
+                    let root = hold.leased_path().ok_or_else(outside)?;
+                    let canonical = tokio::fs::canonicalize(&launch.cwd)
                         .await
                         .map_err(|_| outside())?;
-                    if checkout.is_none() || hold.worktree_id() != checkout {
+                    if !canonical.starts_with(root)
+                        || !tokio::fs::metadata(&canonical)
+                            .await
+                            .map_err(|_| outside())?
+                            .is_dir()
+                        || self
+                            .env
+                            .worktrees
+                            .reference_checkout(&canonical, checkout, root)
+                            .map_err(|_| outside())?
+                            .is_none()
+                    {
                         return Err(outside());
                     }
                     launch.cwd = canonical;
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
-                    (hold, *launch)
+                    *launch
                 } else {
-                    (self.env.hold(checkout)?, Launch::legacy(cwd))
+                    Launch::legacy(cwd)
                 };
                 prepared.access = access;
                 #[cfg(feature = "test-support")]
@@ -930,9 +941,11 @@ fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
         Lookup::Complete(output) => Some(output),
         Lookup::Running => None,
     };
+    let status = output.map_or(JobStatus::Running, |out| out.status.into());
+    let output = output.filter(|out| out.status != Status::ReapUnconfirmed);
     BackgroundJob {
         id,
-        status: output.map_or(JobStatus::Running, |out| out.status.into()),
+        status,
         stdout: output.map(|out| out.stdout.clone()).unwrap_or_default(),
         stderr: output.map(|out| out.stderr.clone()).unwrap_or_default(),
         stdout_cut: output.is_some_and(|out| out.stdout_cut),

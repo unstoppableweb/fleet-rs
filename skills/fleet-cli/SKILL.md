@@ -98,7 +98,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. Idle parking does not stop the job. `fleet watch`
   reports completion and Fleet tries to wake the session with a system turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
-  finished job returns output. Exit 0 means the RPC succeeded, not the job.
+  finished job returns output. If Fleet cannot confirm exit, it reports
+  `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
+  the RPC succeeded, not the job.
   Limits: four running per owner, 64 total, 30 minutes; last 16 results for
   15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
   daemon shutdown cancel jobs and discard results.
