@@ -148,6 +148,27 @@ impl TokenSource for MutableToken {
 }
 
 #[tokio::test]
+async fn pr_view_does_not_retry_with_a_replacement_account() {
+    struct Rotate(Mutex<Option<Token>>);
+    #[async_trait::async_trait]
+    impl TokenSource for Rotate {
+        async fn token(&self) -> Result<Option<Token>, fleet_github::AuthError> {
+            Ok(self.0.lock().replace(Token::new("synthetic-next")))
+        }
+    }
+    let server = StubServer::start().await;
+    server.enqueue(Reply::json(StatusCode::UNAUTHORIZED, "{}"));
+    server.enqueue(Reply::json(StatusCode::TOO_MANY_REQUESTS, "{}").header("retry-after", "60"));
+    let github = client_with_source(
+        &server,
+        Arc::new(Rotate(Mutex::new(Some(Token::new(TEST_TOKEN))))),
+    );
+    let result = github.pr_view(&repo(), 42, &["title".into()]).await;
+    assert_eq!(server.requests().len(), 1);
+    assert!(matches!(result, Err(GithubError::NotAuthenticated)));
+}
+
+#[tokio::test]
 async fn token_generation_change_clears_etags_and_scopes_authorization() {
     let server = StubServer::start().await;
     let reset = (Timestamp::now().0.div_euclid(1000) + 90).to_string();

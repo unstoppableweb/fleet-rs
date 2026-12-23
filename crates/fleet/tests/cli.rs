@@ -54,7 +54,9 @@ fn run_gh_pr_view_usage_and_offline() {
     let args = ["run", "gh", "pr", "view", "42", "-R", "acme/widgets"];
     let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
     let help = invoke(&["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Windows sessions are refused"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("Windows sessions are refused"));
+    assert!(help.contains("any repository the daemon GitHub account can read"));
     let offline = invoke(&["--json", "title"]);
     assert_eq!(offline.status.code(), Some(70));
     assert_eq!(offline.stdout, b"");
@@ -116,14 +118,11 @@ async fn run_gh_pr_view_output() {
     };
     let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
     let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
-    let missing = json!({"err":ProtoError::new(ErrorCode::NotFound,"fixture-detail")});
-    let output = run_scripted_cli(&args, [(request.clone(), missing)]).await;
-    assert_eq!(output.status.code(), Some(70));
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert!(message.contains("not found") && message.contains("fleet project add"));
-    assert!(!message.contains("fixture-detail"));
     for (reply, code) in [
-        (read(json!({"kind":"view","fields":object})), 0),
+        (
+            read(json!({"kind":"view","login":"fixture-reader","fields":object})),
+            0,
+        ),
         (
             read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
             75,
@@ -137,6 +136,7 @@ async fn run_gh_pr_view_output() {
         let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
         assert_eq!(output.status.code(), Some(code));
         if code == 0 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 object
