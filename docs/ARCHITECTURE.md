@@ -5590,7 +5590,7 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
 
   1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
   2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
-  3. One read = one token. The token is taken once at the start and used for all pages and retries. If it changes, the read stops (exit 70), and a quota stop counts for the account that made the read.
+  3. One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
   4. Windows sessions are refused. The local person keeps the path of today.
   5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off. Also as a check in code if it costs less than 15 lines: a session that was started by a Slack turn is refused (tell me if main has no way to know that).
 

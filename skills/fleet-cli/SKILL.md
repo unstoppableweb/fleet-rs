@@ -267,8 +267,9 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses sessions mapped to Slack threads and all their delegates. This rule does not cover independent sessions they start.
-Do not supply GitHub credentials. The daemon uses one token for all pages and retries.
-If that token changes, the read stops. A quota stop applies to the account that made the read.
+Do not supply GitHub credentials.
+
+One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
 
 Give one comma-separated list: `number`, `state`, `isDraft`, `headRefOid`, `baseRefName`, `mergeable`,
 `mergeStateStatus`, `mergeCommit`, `statusCheckRollup`, `url`, `title`.
@@ -281,7 +282,7 @@ Exit codes for `fleet run gh`:
 - `0`: success. A failed check in a PR view does not change this code.
 - `1`: reserved for a failed check. PR view never returns this code.
 - `2`: usage error or unknown field. An unknown field prints the allowed names.
-- `70`: access, authority, token change, network or other error, including an unavailable daemon.
+- `70`: access, authority, detected token change, network or other error, including an unavailable daemon.
 - `75`: quota stop. Wait until the UTC reset or retry time on stderr.
 - `76`: the head changed or a page contains data for different heads. Discard the read and request a new view.
 
