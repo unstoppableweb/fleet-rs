@@ -31,6 +31,14 @@ pub(crate) struct Cli {
     /// Machine-readable output: JSON (JSON lines for streams).
     #[arg(long, global = true)]
     pub(crate) json: bool,
+    /// Never start fleetd. If no daemon is running, exit 3 (env: FLEET_NO_START=1).
+    #[arg(
+        long,
+        global = true,
+        env = "FLEET_NO_START",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub(crate) no_start: bool,
     /// The fleetd binary to start when no daemon runs (default: $FLEETD_BIN,
     /// next to this executable, then PATH).
     #[arg(
@@ -50,9 +58,14 @@ pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
+    ///
+    /// Model calls that require Fleet credentials are unavailable in the job.
+    /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
+    /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
+    /// same call does not supply variables to `fleet bg`.
     Bg {
         session: String,
-        /// Read a job's status and output instead of starting a command.
+        /// Read the status and, after the job ends, its output.
         #[arg(long, value_name = "ID", conflicts_with = "argv")]
         get: Option<String>,
         #[arg(last = true, required_unless_present = "get", num_args = 1..)]
@@ -933,6 +946,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        extra: serde_json::Map::new(),
     })
 }
 
@@ -1595,6 +1609,7 @@ pub(crate) enum WorktreeCommand {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
         /// Remove even with uncommitted changes or live sessions.
+        /// Local submodule data requires --force even after git submodule deinit.
         #[arg(long)]
         force: bool,
     },

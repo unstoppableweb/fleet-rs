@@ -13,6 +13,7 @@ pub(crate) enum UnsentCause {
     AntigravityLaunchDisabled,
     WakeOpenRefused,
     OpenFailed,
+    HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
@@ -20,6 +21,17 @@ pub(crate) enum UnsentCause {
     HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
+    /// A reopen found an earlier turn that is not settled.
+    EarlierTurn(EarlierTurn),
+}
+
+/// What Fleet does not know about the earlier turn that blocks a reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlierTurn {
+    Delivery,
+    End,
+    NotSubmitted,
+    Settling,
 }
 
 /// An error a service returns to a request.
@@ -177,7 +189,9 @@ impl From<fleet_store::StoreError> for ServiceError {
                 5_000,
             ),
             fleet_store::StoreError::Closed => Self::unavailable(e.to_string()),
-            fleet_store::StoreError::Constraint(_) => Self::conflict(e.to_string()),
+            fleet_store::StoreError::Constraint(_) | fleet_store::StoreError::SelectionMissing => {
+                Self::conflict(e.to_string())
+            }
             other => Self::internal(other.to_string()),
         }
     }
@@ -199,6 +213,10 @@ impl From<fleet_harness::HarnessError> for ServiceError {
                 Self::from(*error).unsent(UnsentCause::StartupEffortRefused)
             }
             H::RestoreRefused(source) => Self::from(*source).not_sent(),
+            H::HistoryUnavailable(message) => {
+                Self::unavailable(fleet_core::private_paths::hide(&message))
+                    .unsent(UnsentCause::HistoryUnavailable)
+            }
             H::Busy => Self::conflict("session busy"),
             H::SteerFull => Self::conflict(e.to_string()).unsent(UnsentCause::SteerBlocked),
             H::UnknownRequest(id) => Self::not_found(id),

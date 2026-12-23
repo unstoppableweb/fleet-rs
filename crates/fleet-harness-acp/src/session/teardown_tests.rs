@@ -2585,6 +2585,8 @@ async fn fork_records_the_child_before_returning_the_open_reply() {
         });
         let cwd = PathBuf::from("/");
         let slot = Slot::in_memory(Arc::clone(&launch.conn));
+        let end = Instant::now() + STALL * 10;
+        let guard = launch.conn.router.begin_fork(end, None).await.unwrap();
         let opening = fork_session(
             &launch,
             &cwd,
@@ -2594,6 +2596,7 @@ async fn fork_records_the_child_before_returning_the_open_reply() {
             slot,
             ForkDispatch {
                 source: "synthetic-session",
+                guard: &guard,
                 late: None,
                 proof: Arc::default(),
             },
@@ -3074,6 +3077,8 @@ async fn assert_late_fork_reply(matched: bool, supports_close: bool) {
         });
         let cwd = PathBuf::from("/");
         let slot = Slot::in_memory(Arc::clone(&conn));
+        let end = Instant::now() + STALL * 10;
+        let guard = conn.router.begin_fork(end, None).await.unwrap();
         let completed = CancellationToken::new();
         let opening = fork_session(
             &launch,
@@ -3084,6 +3089,7 @@ async fn assert_late_fork_reply(matched: bool, supports_close: bool) {
             slot,
             ForkDispatch {
                 source: &source.native_id,
+                guard: &guard,
                 proof: Arc::default(),
                 late: Some(Arc::new(LateFork {
                     source: BoundJournal {
@@ -4636,4 +4642,53 @@ async fn assert_form_reply_precedes_cancel(close: bool) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
+    use tokio::sync::Notify;
+    let cwd = std::env::temp_dir();
+    for is_fork in [false, true] {
+        let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+        let up = conn.wait_ready().await.unwrap();
+        let (ln, _ev) =
+            launch_in_mode(up.cx.clone(), Arc::clone(&conn), false, PermissionMode::Ask);
+        let end = Instant::now() + STALL;
+        let gd = if is_fork {
+            conn.router.begin_fork(end, None).await.unwrap()
+        } else {
+            conn.router.begin_new(end, None).await.unwrap()
+        };
+        let (hit, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let gate = async {
+            hit.notified().await;
+            tokio::time::advance(STALL).await;
+            go.notify_one();
+        };
+        let call = SENT_DIRS_GATE.scope((Arc::clone(&hit), Arc::clone(&go)), async {
+            if is_fork {
+                let (pr, sl) = (Arc::new(DispatchProof::default()), Slot::in_memory(conn));
+                let dp = ForkDispatch {
+                    source: "s",
+                    guard: &gd,
+                    late: None,
+                    proof: Arc::clone(&pr),
+                };
+                let rs = fork_session(&ln, &cwd, vec![], None, &[], sl, dp).await;
+                assert!(pr.suppress());
+                rs.map(|_| ())
+            } else {
+                new_session(&ln, &cwd, vec![], None, &[], &gd)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        let (res, ()) = tokio::join!(call, gate);
+        assert!(matches!(
+            res.unwrap_err(),
+            HarnessError::Timeout("ACP provisional ingress")
+        ));
+        let ms = Duration::from_millis(50);
+        assert!(tokio::time::timeout(ms, peer.recv()).await.is_err());
+    }
 }

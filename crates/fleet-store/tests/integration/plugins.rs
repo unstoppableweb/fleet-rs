@@ -48,6 +48,22 @@ fn record(enabled: &[&str], generation: u64) -> SelectionRecord {
 }
 
 #[tokio::test]
+async fn checked_batch_counts_nested_writes_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let nested = WriteCmd::Batch(vec![
+        WriteCmd::DeletePlugin("absent".into()),
+        WriteCmd::UpsertPlugin(entry("new")),
+    ]);
+    let result = store.write(WriteCmd::BatchOneRowEach(vec![nested])).await;
+    assert!(matches!(result, Err(StoreError::Constraint(_))));
+    assert_eq!(
+        store.read(|conn| plugins::get(conn, "new")).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn catalog_round_trips_and_is_ordered_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
@@ -83,6 +99,54 @@ async fn catalog_round_trips_and_is_ordered_by_name() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn ordinary_selection_edits_round_trip_newer_rows() {
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let owner = session();
+    let scope = SelectionScope::Session(owner.id);
+    store.write(WriteCmd::UpsertSession(owner)).await.unwrap();
+    store.close().await.unwrap();
+    let approvals = json!([
+        {"id":"a", "mode":"declared", "digest":"ab".repeat(32), "grants":[],
+         "restriction":{"targets":["one"], "other":null}},
+        {"id":"b", "mode":"future", "digest":"cd".repeat(32), "grants":[]}
+    ]);
+    let data = json!({"selection":{"enabled":["a"], "extensions":approvals}});
+    rusqlite::Connection::open(db_path(&dir))
+        .unwrap()
+        .execute(
+            "INSERT INTO plugin_selections(scope, scope_id, data, updated_at) VALUES ('session', ?1, ?2, 0)",
+            rusqlite::params![scope.id_bytes(), data.to_string()],
+        )
+        .unwrap();
+    let store = open(&dir);
+    let mut saved = store
+        .read(move |conn| plugins::selection(conn, scope))
+        .await
+        .unwrap()
+        .unwrap();
+    saved.selection.enabled.push("b".into());
+    saved.generation += 1;
+    store
+        .write(WriteCmd::PutPluginSelection {
+            scope,
+            record: saved,
+        })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let raw: String = rusqlite::Connection::open(db_path(&dir))
+        .unwrap()
+        .query_row("SELECT data FROM plugin_selections", [], |row| row.get(0))
+        .unwrap();
+    let restored: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(restored["selection"]["extensions"], approvals);
+    assert_eq!(restored["selection"]["enabled"], json!(["a", "b"]));
 }
 
 #[tokio::test]
@@ -157,6 +221,14 @@ async fn selections_are_per_scope_and_follow_their_owner() {
 
     // Deleting the session takes its selection with it; the project's stays.
     store.write(WriteCmd::DeleteSession(s.id)).await.unwrap();
+    let insert = WriteCmd::InsertPluginSelection {
+        scope: sess_scope,
+        record: record(&["a"], 4),
+    };
+    assert!(matches!(
+        store.write(insert).await,
+        Err(StoreError::Constraint(_))
+    ));
     assert!(
         store
             .read(move |c| plugins::selection(c, sess_scope))

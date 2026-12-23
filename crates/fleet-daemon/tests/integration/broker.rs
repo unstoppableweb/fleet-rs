@@ -7090,13 +7090,9 @@ async fn a_parent_waiting_for_delegates_is_not_idle_parked_but_can_be_parked_on_
     })
     .await;
     let root = rig.root(FAST).await;
-    let (out, _) = rig
-        .host_call(
-            root.id,
-            "fleet_delegate",
-            json!({"prompt": "slow", "agent": VERY_SLOW}),
-        )
-        .await;
+    // Delegate in a turn: an idle root can park before a call from outside.
+    let args = json!({"prompt": "slow", "agent": "fake:chunks=8,interval_ms=500"});
+    let out = rig.call(root.id, "fleet_delegate", &args).await;
     let child = id_of(&out, "delegate");
     // Idle for much longer than the idle-park timeout, child still running.
     tokio::time::sleep(Duration::from_millis(600)).await;

@@ -410,6 +410,9 @@ pub enum HarnessError {
     /// The harness spoke something we could not understand, or broke protocol.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// History could not be loaded before opening. Only Fleet-authored, public text.
+    #[error("{0}")]
+    HistoryUnavailable(String),
     /// The adapter refused the input before submitting it to the harness.
     #[error(transparent)]
     NotDispatched(Box<Self>),
@@ -1450,6 +1453,8 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     fn ready_for_reuse(&self) -> bool {
         true
     }
+
+    fn begin_tree_stop(&self, _started: tokio::time::Instant) {}
 
     /// Closes the session. `Park` keeps it resumable via the returned ref.
     ///

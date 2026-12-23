@@ -46,9 +46,48 @@ pub async fn status(
     worktree: &Path,
     priority: Priority,
 ) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(runner, worktree, priority)
+    status_snapshot(runner, worktree, priority, false)
         .await
         .map(|(status, _)| status)
+}
+
+pub async fn status_for_removal(
+    git: &GitRunner,
+    path: &Path,
+) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
+    if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
+        return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
+    let mut paths = status_paths(&raw)?.paths;
+    paths.truncate(5);
+    Ok((status, paths))
+}
+
+/// Whether a removal of this checkout would drop local submodule data. Uses
+/// the rule of `git worktree remove`: submodule data in the admin directory,
+/// or a gitlink with its own repository. An unreadable answer counts as yes.
+pub async fn has_submodules(runner: &GitRunner, worktree: &Path, admin: &Path) -> bool {
+    let present = |path| async move {
+        !tokio::fs::symlink_metadata(path)
+            .await
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    };
+    if present(admin.join("modules")).await {
+        return true;
+    }
+    let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
+    // If index output exceeds the limit, refuse removal rather than use partial results.
+    let Ok(out) = runner.run(call).await else {
+        return true;
+    };
+    for link in crate::reuse::gitlinks(&out.stdout) {
+        let child = worktree.join(crate::parse::path_from_bytes(link));
+        if present(child.join(".git")).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Computes status and line statistics, reusing committed and uncommitted
@@ -77,7 +116,7 @@ async fn scan_with_diff(
     priority: Priority,
     inputs: DiffInputs,
 ) -> Result<(WorktreeStatus, DiffCache, DiffScan), GitError> {
-    let (mut status, porcelain) = status_snapshot(runner, worktree, priority).await?;
+    let (mut status, porcelain) = status_snapshot(runner, worktree, priority, false).await?;
     let head = status.head.clone().unwrap_or_default();
     let (committed, committed_cache) = match committed_delta(
         runner,
@@ -263,6 +302,7 @@ async fn status_snapshot(
     runner: &GitRunner,
     worktree: &Path,
     priority: Priority,
+    removal: bool,
 ) -> Result<(WorktreeStatus, Vec<u8>), GitError> {
     let started = Timestamp::now();
     let args = [
@@ -273,7 +313,11 @@ async fn status_snapshot(
         "--untracked-files=normal",
         "--no-renames",
     ];
-    let out = runner.run(worktree_call(worktree, priority, args)).await?;
+    let mut call = worktree_call(worktree, priority, args);
+    if removal {
+        call = call.arg("--ignore-submodules=none");
+    }
+    let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;
     st.observed_at = Some(started);
     if st.branch.is_none() {

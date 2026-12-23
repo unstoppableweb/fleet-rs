@@ -5,7 +5,7 @@ use std::path::Path;
 
 use compact_str::CompactString;
 
-use crate::{GitCall, GitError, GitRunner, Priority};
+use crate::{GitCall, GitError, GitRunner, Priority, RepoGuard};
 
 const QUIT_COMMANDS: &[&[&str]] = &[
     &["rebase", "--quit"],
@@ -136,19 +136,18 @@ pub async fn preflight_keep(
     Ok(())
 }
 
-/// Resets `path` to the existing `branch`, preserving the ignored kept roots.
+/// Resets `path` to the existing `branch` under a held mirror [`RepoGuard`],
+/// keeping the ignored kept roots.
 ///
 /// In-progress Git operations are quit best-effort before switching. The
 /// branch is never created or forced, and the final status check rejects any
 /// remaining change other than ignored entries inside a kept root.
-pub async fn reset(
-    runner: &GitRunner,
-    mirror: &Path,
+pub async fn reset_locked(
+    guard: &RepoGuard,
     path: &Path,
     branch: &str,
     keep: &[CompactString],
 ) -> Result<(), GitError> {
-    let guard = runner.lock_repo(mirror).await;
     for &args in QUIT_COMMANDS {
         let _ = guard
             .run(
@@ -230,6 +229,18 @@ pub async fn reset(
     ensure_reset_status(&status.stdout, keep)
 }
 
+/// Acquires the mirror lock and resets `path` to the existing `branch`.
+pub async fn reset(
+    runner: &GitRunner,
+    mirror: &Path,
+    path: &Path,
+    branch: &str,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
+    let guard = runner.lock_repo(mirror).await;
+    reset_locked(&guard, path, branch, keep).await
+}
+
 /// Creates `branch` at `oid` if it does not already exist.
 ///
 /// This is a separate, non-overwriting `git branch` operation so a collision
@@ -287,10 +298,14 @@ fn first_nul_record(bytes: &[u8]) -> Option<&[u8]> {
 /// The path of the first gitlink (mode `160000`) in `ls-tree -r -z` or
 /// `ls-files -s -z` output: `<mode> <rest>\t<path>` records.
 fn first_gitlink(records: &[u8]) -> Option<&[u8]> {
+    gitlinks(records).next()
+}
+
+pub(crate) fn gitlinks(records: &[u8]) -> impl Iterator<Item = &[u8]> {
     records
         .split(|byte| *byte == 0)
         .filter(|record| record.starts_with(b"160000 "))
-        .find_map(|record| {
+        .filter_map(|record| {
             let tab = record.iter().position(|byte| *byte == b'\t')?;
             Some(&record[tab + 1..])
         })

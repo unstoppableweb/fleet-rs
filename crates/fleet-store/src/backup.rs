@@ -19,6 +19,11 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 
+#[cfg(windows)]
+pub(crate) fn with_migration_wait_budget<T>(f: impl FnOnce() -> T) -> T {
+    namespace::with_migration_wait_budget(f)
+}
+
 #[cfg(unix)]
 mod namespace;
 #[cfg(windows)]
@@ -171,6 +176,8 @@ fn contextual_error(path: &Path, operation: &'static str, error: StoreError) -> 
     match error {
         // Filesystem boundaries already name the actual failing path and remedy.
         StoreError::Backup { .. } => error,
+        #[cfg(windows)]
+        StoreError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Unsupported => error,
         _ => namespace::error(path, operation, error),
     }
 }
@@ -378,7 +385,9 @@ fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
 #[derive(Debug)]
 struct LiveFiles {
     paths: Vec<PathBuf>,
-    pinned: Vec<Identity>,
+    pinned: Vec<namespace::LiveId>,
+    #[cfg(windows)]
+    on_refs: bool,
 }
 
 impl LiveFiles {
@@ -404,9 +413,17 @@ impl LiveFiles {
         let mut live = Self {
             paths,
             pinned: Vec::new(),
+            #[cfg(windows)]
+            on_refs: false,
         };
         for path in &live.paths {
-            if let Some(id) = namespace::path_identity(path)? {
+            #[cfg(windows)]
+            if let Some((id, is_refs)) = namespace::probe_live_path(path)? {
+                live.pinned.push(id);
+                live.on_refs |= is_refs;
+            }
+            #[cfg(not(windows))]
+            if let Some(id) = namespace::path_live_id(path)? {
                 live.pinned.push(id);
             }
         }
@@ -417,15 +434,27 @@ impl LiveFiles {
         if self
             .pinned
             .iter()
-            .any(|id| id.device == identity.device && id.inode == identity.inode)
+            .any(|id| namespace::live_id_matches(*id, identity))
         {
             return Ok(true);
         }
         for path in &self.paths {
-            if let Some(weak) = namespace::path_identity(path)?
-                && weak.device == identity.device
-                && weak.inode == identity.inode
+            if let Some(weak) = namespace::path_live_id(path)?
+                && namespace::live_id_matches(weak, identity)
             {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(windows)]
+    fn protects_stable(&self, target: fleet_core::win_fs::StableFileId) -> io::Result<bool> {
+        if self.pinned.contains(&target) {
+            return Ok(true);
+        }
+        for path in &self.paths {
+            if namespace::path_live_id(path)? == Some(target) {
                 return Ok(true);
             }
         }
@@ -661,6 +690,26 @@ impl Backups {
         self.registry_identity =
             Some(namespace.write_registry(&bytes, self.registry_identity, self.live()?)?);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn require_not_refs(&self) -> Result<()> {
+        if let Some(ns) = &self.namespace {
+            ns.require_not_refs()?;
+        } else if self.live.as_ref().is_some_and(|l| l.on_refs) {
+            return Err(namespace::refs_unsupported_err().into());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn warn_if_refs(&self) {
+        if self.live.as_ref().is_some_and(|live| live.on_refs) {
+            tracing::warn!(
+                database = %self.database.display(),
+                "store folder is on ReFS; move the data folder to NTFS before future migrations"
+            );
+        }
     }
 
     pub(crate) fn recover(&mut self) -> Result<()> {
