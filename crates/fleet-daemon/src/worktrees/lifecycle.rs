@@ -57,7 +57,7 @@ pub(super) enum Teardown {
     /// Drop only the row. Whatever is at the path stays.
     RowOnly,
     /// Trash the checkout, which has no changes.
-    Checkout(fleet_git::reaper::DirectoryPin, bool),
+    Checkout(fleet_git::reaper::DirectoryPin),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
 }
@@ -796,17 +796,10 @@ impl Inner {
             .ok_or_else(|| ServiceError::not_found(id))?
             .row
             .clone();
-        let op = OperationId::new();
-        if matches!(teardown, Teardown::Checkout(..)) && row.state != WorktreeState::Ready {
-            let prior = row.path.with_file_name(format!(".look-{op}.json"));
-            let bytes = serde_json::to_vec(&row.state)
-                .map_err(|e| ServiceError::internal(e.to_string()))?;
-            tokio::fs::write(prior, bytes)
-                .await
-                .map_err(|e| ServiceError::internal(e.to_string()))?;
-        }
         let mut removing = Worktree {
-            state: WorktreeState::Removing { op },
+            state: WorktreeState::Removing {
+                op: OperationId::new(),
+            },
             ..row
         };
         self.preserve_rank(&mut removing).await?;
@@ -823,7 +816,8 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing, teardown).await
+        self.finish_removal(&project, &removing, teardown, Some(row.state))
+            .await
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
@@ -882,7 +876,7 @@ impl Inner {
                             {
                                 return Err(refuse("checkout directory changed"));
                             }
-                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin), false));
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",
@@ -910,6 +904,7 @@ impl Inner {
         project: &Project,
         row: &Worktree,
         teardown: Teardown,
+        previous: Option<WorktreeState>,
     ) -> ServiceResult<()> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -920,23 +915,17 @@ impl Inner {
             )));
         }
         self.scheduler.forget(&row.id);
-        let WorktreeState::Removing { op } = row.state else {
-            unreachable!()
-        };
-        let held = row.path.with_file_name(format!(".look-{op}"));
-        let prior = held.with_extension("json");
-        let checked = matches!(teardown, Teardown::Checkout(..));
         let force = matches!(teardown, Teardown::Force);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
-            Teardown::Checkout(..) | Teardown::Force => match self.check_dir(project, row).await {
+            Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
                 Ok(true) => worktree::remove_checked(
                     &self.deps.git,
                     &project.mirror_path,
                     &row.path,
                     &self.deps.paths.trash,
                     match teardown {
-                        Teardown::Checkout(pin, moved) => Some((pin, held.as_path(), moved)),
+                        Teardown::Checkout(pin) => Some(pin),
                         _ => None,
                     },
                 )
@@ -954,21 +943,12 @@ impl Inner {
                 }
             },
         };
-        if checked && !matches!(trashed, Err(GitError::Restored(_))) {
-            let _ = tokio::fs::remove_file(&prior).await;
-        }
         match trashed {
-            Err(GitError::Restored(reason)) => {
-                let failed = WorktreeState::Failed {
+            Err(GitError::RemovalRefused(reason)) => {
+                let state = previous.unwrap_or_else(|| WorktreeState::Failed {
                     reason: reason.clone(),
-                };
-                let state = match tokio::fs::read(&prior).await {
-                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(failed),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorktreeState::Ready,
-                    Err(_) => failed,
-                };
+                });
                 self.settle_row(row, state, false).await;
-                let _ = tokio::fs::remove_file(prior).await;
                 self.scheduler
                     .mark_dirty(row.id, row.path.clone(), Priority::Visible);
                 return Err(ServiceError::conflict(reason));
@@ -1080,13 +1060,13 @@ impl Inner {
     }
 
     async fn settle_row(&self, row: &Worktree, state: WorktreeState, leave_group: bool) {
-        let mut failed = Worktree {
+        let mut next = Worktree {
             state,
             ..row.clone()
         };
-        let _order = self.order_lock(failed.project_id).await;
-        if let Err(e) = self.preserve_rank(&mut failed).await {
-            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before recording failure");
+        let _order = self.order_lock(next.project_id).await;
+        if let Err(e) = self.preserve_rank(&mut next).await {
+            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before settling the row");
             return;
         }
         let current = self
@@ -1100,10 +1080,10 @@ impl Inner {
         let persisted = if leave_group {
             Worktree {
                 group: None,
-                ..failed.clone()
+                ..next.clone()
             }
         } else {
-            failed.clone()
+            next.clone()
         };
         let command = group_change.as_ref().map_or_else(
             || WriteCmd::UpsertWorktree(persisted.clone()),
@@ -1120,11 +1100,11 @@ impl Inner {
                 // Still settle it in memory: a row left `Creating`/`Removing`
                 // until a restart is worse than one the store has not caught up
                 // with (the next write of the row or recovery persists it).
-                tracing::error!(worktree = %row.id, error = %e, "could not persist failed worktree");
+                tracing::error!(worktree = %row.id, error = %e, "could not persist settled worktree");
                 false
             }
         };
-        let settled = if stored { persisted } else { failed };
+        let settled = if stored { persisted } else { next };
         let published = {
             let mut state = self.state.write();
             state.set_row(settled.clone());
@@ -1220,23 +1200,16 @@ impl Inner {
                     tracing::warn!(worktree = %row.id, "recovered interrupted create: marked failed");
                 }
             }
-            WorktreeState::Removing { op } => {
-                let held = row.path.with_file_name(format!(".look-{op}"));
+            WorktreeState::Removing { .. } => {
                 let plan = if removal_path_done {
                     Ok(Teardown::RowOnly)
                 } else {
-                    match fleet_git::reaper::DirectoryPin::open(&held).await {
-                        Ok(pin) => Ok(Teardown::Checkout(pin, true)),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            self.plan_removal(project, &row).await
-                        }
-                        Err(_) => Err(ServiceError::conflict(format!("Check {}", held.display()))),
-                    }
+                    self.plan_removal(project, &row).await
                 };
                 match plan {
                     Err(e) => self.mark_failed(&row, e.message).await,
                     Ok(teardown) => {
-                        if let Err(e) = self.finish_removal(project, &row, teardown).await {
+                        if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
                             tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                         }
                     }

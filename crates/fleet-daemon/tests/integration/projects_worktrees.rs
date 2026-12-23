@@ -1418,15 +1418,8 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
         (removing(), DIRTY),
         (removing(), UNREADABLE),
         (removing(), REPLACED),
-        (removing(), "moved"),
-        (removing(), "not vacant"),
-        (removing(), ".look-op_"),
     ] {
-        let key = (problem == ".look-op_").then_some("held");
-        let svc = &env.kernel.worktrees;
-        let ctx = Env::ctx(key);
-        let created = svc.create(&ctx, project.id, None, None, key.map(Into::into));
-        let mut wt = created.await?.worktree;
+        let mut wt = env.create_wt(project.id).await?.worktree;
         let keep = wt.path.join("keep.txt");
         match problem {
             DIRTY => std::fs::write(keep, "work in progress")?,
@@ -1445,19 +1438,6 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
             }
             _ => {}
         }
-        if let WorktreeState::Removing { op } = state
-            && matches!(problem, "moved" | ".look-op_" | "not vacant")
-        {
-            if problem != "not vacant" {
-                std::fs::write(wt.path.join("keep.txt"), "late")?;
-                git(&wt.path, &["add", "keep.txt"])?;
-                std::fs::write(wt.path.join("keep.txt"), "newer")?;
-            }
-            std::fs::rename(&wt.path, wt.path.with_file_name(format!(".look-{op}")))?;
-            if problem != "moved" {
-                std::fs::create_dir(&wt.path)?;
-            }
-        }
         wt.state = state;
         let row = fleet_store::WriteCmd::UpsertWorktree(wt.clone());
         env.kernel.deps.store.write(row).await?;
@@ -1465,17 +1445,6 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
     }
     let (kernel, _paths, _tmp) = restart(env).await?;
     for (wt, problem) in rows {
-        if problem == "moved" {
-            eventually("checkout restored", || async {
-                let state = kernel.worktrees.get(wt.id).await.map(|row| row.state);
-                !matches!(state, Ok(WorktreeState::Removing { .. }))
-            })
-            .await?;
-            let restored = kernel.worktrees.get(wt.id).await?;
-            assert_eq!(restored.state, WorktreeState::Ready);
-            assert_eq!(std::fs::read_to_string(wt.path.join("keep.txt"))?, "newer");
-            continue;
-        }
         if matches!(wt.state, WorktreeState::Removing { .. }) {
             eventually("removal recovery settled", || async {
                 matches!(
@@ -1484,27 +1453,6 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
                 )
             })
             .await?;
-            if matches!(problem, ".look-op_" | "not vacant")
-                && let WorktreeState::Removing { op } = wt.state
-            {
-                let held = wt.path.with_file_name(format!(".look-{op}"));
-                assert_eq!(wt.path.read_dir()?.count(), 0);
-                if problem == "not vacant" {
-                    assert!(held.join("README").is_file());
-                    continue;
-                }
-                assert_eq!(std::fs::read_to_string(held.join("keep.txt"))?, "newer");
-                std::fs::remove_dir(&wt.path)?;
-                kernel.worktrees.remove(wt.id, false).await?;
-                let ctx = Env::ctx(Some("held"));
-                let branch = Some(wt.branch);
-                let svc = &kernel.worktrees;
-                let retry = svc.create(&ctx, project.id, None, None, branch);
-                let error = retry.await.expect_err("held branch");
-                assert!(error.message.contains(held.to_str().unwrap()), "{error:?}");
-                assert_eq!(git(&held, &["show", ":keep.txt"])?, "late");
-                continue;
-            }
         } else if !problem.is_empty() {
             let refused = kernel.worktrees.remove(wt.id, false).await;
             let err = refused.expect_err("the checkout must survive");
@@ -1591,23 +1539,7 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 }
 
 #[tokio::test]
-async fn removal_with_relative_git_links() -> TestResult {
-    let env = Env::new().await?;
-    let project = env.add_project(&env.source("repo", 2)?).await?;
-    let wt = env.create_wt(project.id).await?.worktree;
-    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
-    let forward = admin.strip_prefix(&env.paths.home)?.display();
-    let back = wt.path.strip_prefix(&env.paths.home)?.display();
-    let link = wt.path.join(".git");
-    std::fs::write(link, format!("gitdir: ../../../{forward}\n"))?;
-    std::fs::write(admin.join("gitdir"), format!("../../../../{back}/.git\n"))?;
-    env.kernel.worktrees.remove(wt.id, false).await?;
-    assert!(!admin.try_exists()?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn removal_checks_the_moved_checkout() -> TestResult {
+async fn removal_rechecks_status_before_moving_the_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     for broken in [false, true] {
@@ -1617,16 +1549,17 @@ async fn removal_checks_the_moved_checkout() -> TestResult {
         let kernel = Arc::clone(&env.kernel);
         let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
         eventually("checkout checked", || async { waits() }).await?;
-        std::fs::write(wt.path.join("late.txt"), "keep")?;
+        let saved = wt.path.join("late.txt");
+        std::fs::write(&saved, "keep")?;
         if broken {
             std::fs::write(wt.path.join(index), "bad index")?;
         }
         drop(order);
-        let err = removal.await?.expect_err("must restore checkout");
+        let err = removal.await?.expect_err("checkout must stay in place");
         assert_eq!(err.code, ErrorCode::Conflict);
         let expected = if broken { "status" } else { "late.txt" };
         assert!(err.message.contains(expected), "{err:?}");
-        assert_eq!(std::fs::read_to_string(wt.path.join("late.txt"))?, "keep");
+        assert_eq!(std::fs::read_to_string(saved)?, "keep");
         assert_eq!(env.kernel.worktrees.get(wt.id).await?.state, wt.state);
     }
     Ok(())
@@ -3289,9 +3222,6 @@ async fn removing_a_failed_worktree_never_deletes_directories_it_does_not_own() 
 #[tokio::test]
 async fn an_existing_branch_without_a_checkout_is_reattached() -> TestResult {
     let env = Env::new().await?;
-    let target = env.root.join("target");
-    std::fs::rename(&env.paths.trash, &target)?;
-    std::os::unix::fs::symlink(&target, &env.paths.trash)?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let wt = env
         .kernel

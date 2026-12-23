@@ -77,7 +77,7 @@ pub enum GitError {
     #[error("path already exists: {}", .0.display())]
     PathExists(PathBuf),
     #[error("{0}")]
-    Restored(String),
+    RemovalRefused(String),
     /// A caller-supplied argument was unusable (relative path, empty name...).
     #[error("invalid argument: {0}")]
     InvalidInput(String),
