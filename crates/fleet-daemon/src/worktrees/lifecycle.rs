@@ -765,7 +765,11 @@ impl Inner {
         ))
     }
 
-    pub(super) async fn remove(self: &Arc<Self>, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub(super) async fn remove(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        force: bool,
+    ) -> ServiceResult<Option<String>> {
         self.ready().await?;
         if let Some(e) = self.state.read().get(id)
             && e.row.origin.is_attached()
@@ -905,7 +909,7 @@ impl Inner {
         row: &Worktree,
         teardown: Teardown,
         previous: Option<WorktreeState>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<String>> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
         if row.origin.is_attached() {
@@ -916,6 +920,8 @@ impl Inner {
         }
         self.scheduler.forget(&row.id);
         let force = matches!(teardown, Teardown::Force);
+        let mut checkout_removed = false;
+        let mut registration_cleared = false;
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
             Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
@@ -930,7 +936,11 @@ impl Inner {
                     },
                 )
                 .await
-                .map(|removed| removed.trashed),
+                .map(|removed| {
+                    checkout_removed = removed.checkout_removed;
+                    registration_cleared = removed.registration_cleared;
+                    removed.trashed
+                }),
                 _ if !force => Err(GitError::InvalidInput("checkout directory changed".into())),
                 check => {
                     tracing::warn!(
@@ -963,8 +973,15 @@ impl Inner {
                 // allocated for this row: clear it (otherwise its slug stays
                 // blocked forever).
                 tracing::warn!(worktree = %row.id, "no proven worktree registration");
-                match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
+                match worktree::trash_path_with_deletion(
+                    &row.path,
+                    &self.deps.paths.trash,
+                    &mut checkout_removed,
+                )
+                .await
+                {
                     Ok(Some(entry)) => {
+                        checkout_removed = true;
                         self.reaper.enqueue(entry).await;
                     }
                     Ok(None) => {}
@@ -1012,7 +1029,20 @@ impl Inner {
             // (a live watcher would recreate its `worktrees/` directory).
             self.drop_watcher(project.id).await;
         }
-        Ok(())
+        Ok(if registration_cleared {
+            None
+        } else if checkout_removed {
+            Some(format!(
+                "Branch {} may still be in use by Git. Use another name if a new worktree fails. Removed: {}",
+                row.branch, row.slug
+            ))
+        } else {
+            Some(format!(
+                "Get your files back before you use branch {} again. Fleet no longer tracks this worktree. Its files, if they exist: {}",
+                row.branch,
+                row.path.display()
+            ))
+        })
     }
 
     /// Whether `row.path` is exactly the directory fleet allocates for this

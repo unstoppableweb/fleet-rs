@@ -73,6 +73,8 @@ pub struct RequestMeta {
     /// Return a `SessionCreated` receipt from `create_session`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_initial_turn: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_removal_warning: bool,
 }
 
 impl RequestMeta {
@@ -85,6 +87,7 @@ impl RequestMeta {
             && !self.hold_if_busy
             && self.delegate_fallback_key.is_none()
             && !self.include_initial_turn
+            && !self.include_removal_warning
     }
 
     /// Metadata carrying only an idempotency key.
@@ -156,6 +159,7 @@ impl Request {
                 hold_if_busy: false,
                 delegate_fallback_key: None,
                 include_initial_turn: false,
+                include_removal_warning: false,
             },
         }
     }
@@ -592,7 +596,7 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
     },
-    /// Answered with `Ok` once removal is journaled.
+    /// Returns `Ok` or, with `meta.include_removal_warning`, `RemovalWarning` on incomplete cleanup.
     RemoveWorktree {
         /// Worktree to remove.
         id: WorktreeId,

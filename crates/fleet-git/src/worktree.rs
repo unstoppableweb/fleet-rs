@@ -519,7 +519,16 @@ async fn move_checkout(
 /// directory fleet allocated for it). Same return contract as
 /// [`trash_checkout`].
 pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, GitError> {
-    move_path(path, trash_dir, &mut false, None).await
+    trash_path_with_deletion(path, trash_dir, &mut false).await
+}
+
+/// Like [`trash_path`], setting `deleted` on confirmed in-place deletion.
+pub async fn trash_path_with_deletion(
+    path: &Path,
+    trash_dir: &Path,
+    deleted: &mut bool,
+) -> TrashResult {
+    move_path(path, trash_dir, deleted, None).await
 }
 
 async fn last_removal_check(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
@@ -586,6 +595,8 @@ pub struct Removal {
     /// Trash entry holding the old checkout, to hand to the
     /// [`Reaper`](crate::reaper::Reaper); `None` if there was nothing to reap.
     pub trashed: Option<PathBuf>,
+    pub checkout_removed: bool,
+    pub registration_cleared: bool,
 }
 
 fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bool> {
@@ -724,7 +735,9 @@ pub async fn remove_checked(
     let mut deleted = false;
     let check = pin.map(|pin| (runner, pin));
     let trashed = move_checkout(path, trash_dir, &mut deleted, check).await?;
-    if trashed.is_some() || deleted {
+    let checkout_removed = trashed.is_some() || deleted;
+    let mut registration_cleared = false;
+    if checkout_removed {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;
             (Registration::read(admin.dir.clone(), false)? == admin).then_some(admin)
@@ -735,12 +748,17 @@ pub async fn remove_checked(
                 .await
                 .is_ok()
         {
+            registration_cleared = true;
             reaper.enqueue(dest).await;
         } else {
             tracing::warn!(path = %path.display(), "left worktree registration in place");
         }
     }
-    Ok(Removal { trashed })
+    Ok(Removal {
+        trashed,
+        checkout_removed,
+        registration_cleared,
+    })
 }
 
 // ---------------------------------------------------------------------------

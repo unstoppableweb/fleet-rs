@@ -1420,6 +1420,15 @@ impl AppState {
                     self.fail_on_page(message);
                     true
                 }
+                Update::RemovalWarning(message) => {
+                    // No clock: it stays until the person closes it.
+                    self.toasts.push(
+                        crate::model::ToastTone::Attention,
+                        "Worktree removal".into(),
+                        Some(message),
+                    );
+                    true
+                }
                 Update::InterruptedQueued(count) => {
                     self.interrupted_queued = (count > 0).then_some(count);
                     true

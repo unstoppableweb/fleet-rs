@@ -5250,6 +5250,10 @@ updates instead:
   the second check and the move, or through an open file after the move, can
   still be lost.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
+  If registration cleanup is unconfirmed, `remove_worktree` still succeeds.
+  Callers setting `meta.include_removal_warning` receive `RemovalWarning`
+  instead of `Ok`, distinguishing a removed checkout from a row removed alone.
+  Startup does not retry registration cleanup for deleted rows.
   If deleting the row fails, the same daemon retries only the row cleanup.
   Only a restart calls for a fresh decision on an interrupted removal.
   A forced removal (kernel) drains first, then stops the sessions — cancelling
