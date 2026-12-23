@@ -12,7 +12,7 @@ use fleet_protocol::response::BackgroundJob;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use super::{Action, LIFETIME, SessionManager};
+use super::{Action, JobAccess, LIFETIME, SessionManager};
 use crate::ctx::{Caller, Evidence, RequestCtx};
 use crate::{Kernel, ServiceError, ServiceResult};
 
@@ -71,23 +71,23 @@ impl Kernel {
                     .credentials
                     .job_credential(session, generation)
                     .ok_or_else(denied)?;
-                let mut mask = Mask::default();
-                mask.session(&credential);
                 let pool = &self.sessions.env.jobs;
-                mask.digests.extend(pool.socket_token.get().copied());
-                mask.digests.extend(pool.mcp_token.get().copied());
-                mask.digests
-                    .extend(self.broker.routes().job_route_digest(session));
                 let route = self.deps.endpoints.job_route_token(session);
+                let excluded = ExcludedCredentials::new(
+                    &credential,
+                    route.as_ref().map(|token| token.expose()),
+                    [
+                        pool.socket_token.get().copied(),
+                        pool.mcp_token.get().copied(),
+                        self.broker.routes().job_route_digest(session),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
                 Action::Start(
                     argv,
                     Some(Box::new(move || {
-                        let mut launch =
-                            Launch::agent(cwd, &env, timeout.unwrap_or(LIFETIME), mask)?;
-                        if let Some(token) = route {
-                            launch.mask.add(token.expose());
-                        }
-                        Ok(launch)
+                        Launch::agent(cwd, &env, timeout.unwrap_or(LIFETIME), excluded)
                     })),
                 )
             }
@@ -95,27 +95,19 @@ impl Kernel {
             BackgroundCommand::Stop(id) => Action::Stop(id),
         };
         self.sessions
-            .request_job(&self.reach, &ctx.caller, session, Some(generation), action)
+            .request_job(&self.reach, ctx, session, Some(generation), action)
             .await
     }
 }
 
 impl SessionManager {
-    pub(crate) fn mask_socket_token(&self, token: &str) {
-        let _ = self
-            .env
-            .jobs
-            .socket_token
-            .set(Sha256::digest(token.as_bytes()).into());
+    pub(crate) fn exclude_socket_token(&self, token: &str) {
+        let _ = self.env.jobs.socket_token.set(digest(token));
     }
 
     /// Record the external HTTP MCP bearer digest before accepting commands.
-    pub fn mask_mcp_token(&self, token: &str) {
-        let _ = self
-            .env
-            .jobs
-            .mcp_token
-            .set(Sha256::digest(token.as_bytes()).into());
+    pub fn exclude_mcp_token(&self, token: &str) {
+        let _ = self.env.jobs.mcp_token.set(digest(token));
     }
 }
 
@@ -123,7 +115,8 @@ pub(super) struct Launch {
     pub(super) cwd: PathBuf,
     pub(super) env: EnvPolicy,
     pub(super) limit: Duration,
-    pub(super) mask: Mask,
+    pub(super) excluded: ExcludedCredentials,
+    pub(super) access: JobAccess,
     pub(super) agent: bool,
 }
 
@@ -133,7 +126,8 @@ impl Launch {
             cwd,
             env: EnvPolicy::clean().set("PATH", "/usr/bin:/bin"),
             limit: LIFETIME,
-            mask: Mask::default(),
+            excluded: ExcludedCredentials::default(),
+            access: JobAccess::Local,
             agent: false,
         }
     }
@@ -142,7 +136,7 @@ impl Launch {
         cwd: PathBuf,
         env: &[(OsString, OsString)],
         limit: Duration,
-        mask: Mask,
+        excluded: ExcludedCredentials,
     ) -> ServiceResult<Self> {
         let invalid =
             || ServiceError::invalid("invalid background command environment or working directory");
@@ -175,11 +169,7 @@ impl Launch {
             {
                 return Err(invalid());
             }
-            if name != SESSION_CREDENTIAL_ENV
-                && name != BACKGROUND_JOB_ENV
-                && !mask.contains(key)
-                && !mask.contains(bytes)
-            {
+            if !credential_name(key) && !excluded.contains(key) && !excluded.contains(bytes) {
                 policy = policy.set(name, value);
             }
         }
@@ -187,28 +177,60 @@ impl Launch {
             cwd,
             env: policy.set(BACKGROUND_JOB_ENV, "1"),
             limit,
-            mask,
+            excluded,
+            access: JobAccess::Local,
             agent: true,
         })
     }
 }
 
+fn credential_name(name: &[u8]) -> bool {
+    name.starts_with(b"FLEET_MCP_")
+        || [
+            SESSION_CREDENTIAL_ENV,
+            BACKGROUND_JOB_ENV,
+            fleet_harness::endpoint::CODEX_KEY_ENV,
+            "FLEET_SOCKET_TOKEN",
+            "FLEET_GATEWAY_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+        ]
+        .iter()
+        .any(|key| name == key.as_bytes())
+}
+
+pub(super) fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
 #[derive(Default)]
-pub(super) struct Mask {
+pub(super) struct ExcludedCredentials {
     values: Vec<Zeroizing<String>>,
     digests: Vec<[u8; 32]>,
 }
 
-impl Mask {
-    pub(super) fn session(&mut self, credential: &SessionCredential) {
-        self.values.push(Zeroizing::new(credential.to_env_value()));
-        self.values.push(Zeroizing::new(
-            data_encoding::HEXLOWER.encode(credential.secret()),
-        ));
-    }
-
-    pub(super) fn add(&mut self, value: &str) {
-        self.values.push(Zeroizing::new(value.to_owned()));
+impl ExcludedCredentials {
+    pub(super) fn new(
+        credential: &SessionCredential,
+        gateway: Option<&str>,
+        digests: impl Iterator<Item = [u8; 32]>,
+    ) -> Self {
+        let mut values = vec![
+            Zeroizing::new(credential.to_env_value()),
+            Zeroizing::new(data_encoding::HEXLOWER.encode(credential.secret())),
+        ];
+        if let Some(token) = gateway.filter(|token| !token.is_empty()) {
+            values.push(Zeroizing::new(token.to_owned()));
+        }
+        Self {
+            values,
+            digests: digests.collect(),
+        }
     }
 
     fn token(&self, bytes: &[u8]) -> bool {
@@ -223,41 +245,5 @@ impl Mask {
                 .windows(value.len())
                 .any(|part| part == value.as_bytes())
         }) || bytes.windows(64).any(|part| self.token(part))
-    }
-
-    pub(super) fn apply(&self, mut text: String) -> String {
-        for value in &self.values {
-            text = text.replace(value.as_str(), "[redacted]");
-        }
-        if !self.digests.is_empty() {
-            let mut offset = 0;
-            while let Some(index) = text.as_bytes()[offset..]
-                .windows(64)
-                .position(|part| self.token(part))
-            {
-                let start = offset + index;
-                text.replace_range(start..start + 64, "[redacted]");
-                offset = start + "[redacted]".len();
-            }
-        }
-        text
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bearer_matching_uses_exact_digests_across_text_boundaries() {
-        let token = crate::server::new_token();
-        let mut mask = Mask::default();
-        mask.digests.push(Sha256::digest(token.as_bytes()).into());
-        let other = "c".repeat(64);
-        let text = format!("🔒{token}{token}a{other}");
-        assert!(mask.contains(text.as_bytes()));
-        assert!(!mask.contains(other.as_bytes()));
-        let masked = mask.apply(text) == format!("🔒[redacted][redacted]a{other}");
-        assert!(masked);
     }
 }

@@ -6337,19 +6337,24 @@ cannot select a session. A live full-access tree must identify one session
 or agree with a credential for the current open. A credential alone does not
 authorize a job. The launch uses the caller's absolute working directory and
 exported environment (256 KiB combined) instead of fleetd's environment.
-The child receives no session credential or process binding. Fleet sets
+Fleet excludes its session and gateway credentials, known credential names
+and variables that contain those credentials. It gives the child no Fleet
+process binding. Model calls that need Fleet credentials are unavailable.
+Fleet sets
 `FLEET_BACKGROUND_JOB=1` so a nested CLI explains the refusal before connecting.
 The marker is a diagnostic, not an authorization check.
 
 Each agent command has a separate stop token and a time limit (default
 30 minutes, maximum four hours). Stop, timeout and owner close use the
 existing supervised shutdown ladder. Only the supervisor checks and signals
-its own unreaped child's group. The agent API exposes up to 4 KiB per stream
-during execution and at completion. Treat the tails as untrusted data. Fleet
-masks exact matches for the owner's Fleet session credential and secret,
-gateway route token, Fleet tool bearer, socket token and external MCP bearer
-known at launch. Other output can contain secrets. The daemon writes no job
-output file. This launch API does not add a socket method or a CLI command.
+its own unreaped child's group. Both APIs check the calling session's open
+generation again before spawn, read or stop. A local person can still read
+legacy jobs after park. Only legacy jobs use the existing completion event
+and system turn. Running jobs return status only. After the job ends, the
+owner can read up to 4 KiB per stream. Treat output as untrusted data.
+The runner does not clean output or write a log file. The agent-facing CLI
+requires shared output cleaning. This change adds no socket method or CLI
+command.
 
 **Agent job retention.** Before spawn, the live session actor reserves a
 park hold. The idle scan and the actor both check it. A harness task update

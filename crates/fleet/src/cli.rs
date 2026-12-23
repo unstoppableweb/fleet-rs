@@ -50,9 +50,11 @@ pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
+    ///
+    /// Model calls that require Fleet credentials are unavailable in the job.
     Bg {
         session: String,
-        /// Read a job's status and output instead of starting a command.
+        /// Read the status and, after the job ends, its output.
         #[arg(long, value_name = "ID", conflicts_with = "argv")]
         get: Option<String>,
         #[arg(last = true, required_unless_present = "get", num_args = 1..)]
