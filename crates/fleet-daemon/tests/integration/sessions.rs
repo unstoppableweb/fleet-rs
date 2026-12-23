@@ -15674,27 +15674,27 @@ mod leases {
 
         #[tokio::test]
         async fn close_before_read() {
-            exercise(Race::CloseRead).await;
+            Box::pin(exercise(Race::CloseRead)).await;
         }
 
         #[tokio::test]
         async fn replace_before_read() {
-            exercise(Race::ReplaceRead).await;
+            Box::pin(exercise(Race::ReplaceRead)).await;
         }
 
         #[tokio::test]
         async fn lower_before_stop() {
-            exercise(Race::LowerStop).await;
+            Box::pin(exercise(Race::LowerStop)).await;
         }
 
         #[tokio::test]
         async fn close_before_spawn() {
-            exercise(Race::CloseStart).await;
+            Box::pin(exercise(Race::CloseStart)).await;
         }
 
         #[tokio::test]
         async fn second_tree_owner_before_read() {
-            exercise(Race::ShareTree).await;
+            Box::pin(exercise(Race::ShareTree)).await;
         }
 
         async fn exercise(race: Race) {
@@ -15796,9 +15796,8 @@ mod leases {
                 release.send(()).unwrap();
                 (extra, replacement)
             };
-            let (result, _extra) = tokio::time::timeout(WAIT, async { tokio::join!(act, change) })
-                .await
-                .unwrap();
+            let joined = async { tokio::join!(act, change) };
+            let (result, _extra) = Box::pin(tokio::time::timeout(WAIT, joined)).await.unwrap();
             assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
             assert_eq!(supervisor.spawned_total(), before);
             assert_eq!(
