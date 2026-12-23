@@ -169,9 +169,9 @@ const _: () = assert!(
 );
 /// How long after `close` returned the adapter may take to report `Exited`.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
-/// Codex can spend 6 s on teardown RPCs, then 9 s stopping a retired
+/// Codex can spend 30 s awaiting shared teardown, then 9 s stopping a retired
 /// app-server. Its sessions must not fail while awaiting that stop barrier.
-const CODEX_EXIT_GRACE: Duration = Duration::from_secs(16);
+const CODEX_EXIT_GRACE: Duration = Duration::from_secs(40);
 /// How long a session whose turn is running gets, at daemon shutdown, to end
 /// that turn cleanly after the interrupt (both the call and the wait for the
 /// harness to report the end), before the process is closed regardless.
@@ -7532,6 +7532,7 @@ impl Actor {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(&self.env);
+            self.live.handle.begin_tree_stop(stopping.started);
         }
         let usage = if mode == CloseMode::Stop
             && matches!(policy, ClosePolicy::Stop | ClosePolicy::Force)

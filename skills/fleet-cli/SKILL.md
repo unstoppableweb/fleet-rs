@@ -269,6 +269,7 @@ Fleet refuses all other tools. It does not start the daemon or fall back to MCP.
 A successful result is printed to stdout as JSON.
 A tool error without `--json` is printed to stderr as the error message, with exit `1`. With `--json`, the tool error result is printed to stdout as JSON, with exit `1`.
 Invalid CLI syntax returns exit `2`. A failure before the call (for example the daemon is not running, or the input is larger than the limit) prints a message to stderr and returns exit `1`.
+With `--no-start` or `FLEET_NO_START=1`, a missing daemon is exit `3` with `daemon_not_running` on stderr in JSON mode.
 
 ## List permitted managed MCP servers
 
@@ -284,6 +285,7 @@ Success returns exit `0` and JSON on stdout, with or without `--json`:
 Fleet starts no server and calls no tool. Native MCP delivery stays the same.
 `refused` means the caller lacks permission. `unavailable` includes an absent or older daemon, a busy caller check and a timeout.
 Both errors use stderr and exit `1`.
+With `--no-start` or `FLEET_NO_START=1`, a missing daemon is exit `3` with `daemon_not_running` on stderr in JSON mode.
 
 ## Call a permitted managed MCP tool
 
@@ -299,6 +301,7 @@ The CLI prints JSON on stdout, with or without `--json`: `content`, optional `st
 Treat the result as sensitive. Do not copy it to logs or public messages.
 Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
 Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+With `--no-start` or `FLEET_NO_START=1`, a missing daemon is exit `3` with `daemon_not_running` on stderr in JSON mode.
 For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool` for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
 The CLI reports `refused: this session cannot call this managed MCP tool` for both.
 If the complete call exceeds 1 MiB, the daemon returns `InvalidRequest` with `invalid managed MCP payload`. The CLI prints the same message.
@@ -334,9 +337,18 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 ## Ground rules
 
-- Every command starts the daemon if it is not running, except
+- Commands that need the daemon normally start it on demand, except
   `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
-  `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
+- Use the global `--no-start` or `FLEET_NO_START=1` to forbid daemon startup.
+  For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
+  With `--json`, stderr carries one object with `code: "daemon_not_running"` and
+  `message`. Connection failures while fleetd is starting, shutting down, or
+  unresponsive keep the ordinary failure exit code 1.
+  Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
+  `fleet serve mcp` applies the option on tool calls and reconnects.
+  The option refuses foreground startup, restart, and benchmarks that require a private daemon.
+  `fleet daemon status` and `fleet daemon stop` keep their usual output and exit codes with this option.
+- `fleet daemon start` starts it explicitly (`--foreground` keeps it in your
   terminal; on Windows,
   `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
   exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
@@ -392,7 +404,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   both retry outdated discovery (`run/daemon.json` pointing to an earlier pipe
   or PID while a new holder is starting or rotating) through the full connect
   budget and, if the daemon is still initializing at the deadline, report
-  `"fleetd is still starting..."` with a verified PID when bound. When
+  `"fleetd is still starting..."` with a verified PID when bound. With
+  `--no-start`, each command has one 3-second connect budget; while a daemon
+  holds the lock it reports that fleetd is not accepting connections (exit `1`). When
   `run/daemon.json` is missing (including during a cold start before discovery
   is written), neither retries missing discovery: `fleet daemon stop` reports
   not running (`running: false` with `--json`) and `fleet run tool` reports
@@ -533,7 +547,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
 - Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
-  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`);
+  complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
+  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`
+  (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
   an active turn (`details.feature` says which; see "Conditional sends and steering").
@@ -545,6 +561,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   and stdout stays empty. Other failures keep their usual text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
+  With `--no-start` and no fleetd, `fleet run tool` and `fleet run mcp` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
   Request errors, including `Unauthorized`, use stderr even with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
@@ -910,7 +927,7 @@ and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
 preserved and explained. If a `Failed` worktree still reserves the slug, retry
 with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
-to remove the failed worktree before reusing its slug. No manual edits under
+to remove the failed worktree, with `--force` if files are left at the path. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
 
 To use checkouts you already have:
@@ -927,10 +944,14 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   never watches your repository.
 - `--all` includes the main checkout itself, not only linked worktrees. Name paths
   explicitly when you want fewer.
+- A Git worktree lock stops an ordinary `wt rm`. Check why it is locked before retrying.
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.
-- `fleet wt rm <wt>` refuses while sessions are live or changes are uncommitted; `--force`
-  overrides and uncommitted work is lost. Confirm with the user first.
+- Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
+  are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
+  refuses if something is there and Fleet cannot verify the folder or read Git status.
+  Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
+  `--force` can discard uncommitted work. Confirm with the user first.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;
@@ -1700,6 +1721,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   transcript shows one line per handoff. An unresolved source checkpoint can
   postpone the handoff. A send then uses the current harness and the session
   posts a notice, whether or not it had to reopen. The handoff stays pending.
+  If Fleet cannot load Codex history during a switch, it keeps the conversation
+  but clears the switch. Another send can reach the current harness even with
+  the same key. Fix the cause and request the switch again before sending.
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
   Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
@@ -2388,7 +2412,9 @@ Always stop the daemon you started.
 - Builds: ferric is off by default. With `[agents.build] enabled = true`, the
   ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
-  `[agents.build] incremental = true`. A compiling command can print a wait
+  `[agents.build] incremental = true`. Set `prune_sweep` there to override
+  `FERRIC_PRUNE_SWEEP` (false: `0`, true: `1`; omit to inherit). Restart
+  fleetd after edits. A compiling command can print a wait
   line while all machine-wide slots are in use. Use `ferric slots` to see who
   holds the slots. Do not bypass the shim with another cargo or a `PATH` edit.
   Ferric exit codes include `70` (admission or internal error), `86` (shim loop

@@ -126,13 +126,45 @@ fn token_user_sid_checked(proc_h: Raw, step: Step<'_>) -> io::Result<(Box<[usize
     ok.then_some((buf, sid))
         .ok_or_else(|| io::Error::other("bad TOKEN_USER"))
 }
+#[cfg(test)]
+thread_local! {
+    static TEST_USER_SID_OVERRIDE: std::cell::Cell<Raw> =
+        const { std::cell::Cell::new(ptr::null_mut()) };
+}
 fn current_user_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
+    #[cfg(test)]
+    {
+        let ov = TEST_USER_SID_OVERRIDE.with(std::cell::Cell::get);
+        if !ov.is_null() {
+            return Ok((Box::new([0usize; 32]), ov));
+        }
+    }
     current_user_sid_checked(&|| Ok(()))
 }
 fn current_user_sid_checked(step: Step<'_>) -> io::Result<(Box<[usize; 32]>, Raw)> {
     step()?;
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
     token_user_sid_checked(unsafe { GetCurrentProcess() }, step)
+}
+fn current_owner_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
+    let (mut raw, mut buf, mut got) = (ptr::null_mut(), Box::new([0usize; 32]), 0u32);
+    // SAFETY: `GetCurrentProcess` returns the pseudo-handle (`TOKEN_QUERY` = 0x0008).
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &raw mut raw) };
+    nz(opened != 0 && !raw.is_null())?;
+    // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
+    let tok = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let cap = u32::try_from(size_of::<[usize; 32]>()).unwrap_or(0);
+    let (th, bp) = (tok.as_raw_handle(), buf.as_mut_ptr().cast());
+    // SAFETY: `buf` is heap-allocated and word-aligned for `TOKEN_OWNER` (class 4).
+    nz(unsafe { GetTokenInformation(th, 4, bp, cap, &raw mut got) } != 0)?;
+    // SAFETY: `buf` holds `TOKEN_OWNER` whose first word is `Owner` (`PSID`).
+    let sid = unsafe { *buf.as_ptr().cast::<Raw>() };
+    // SAFETY: `IsValidSid` validates the pointer before it is compared.
+    let ok = usize::try_from(got).unwrap_or(0) >= size_of::<Raw>()
+        && !sid.is_null()
+        && unsafe { IsValidSid(sid) } != 0;
+    ok.then_some((buf, sid))
+        .ok_or_else(|| io::Error::other("bad TOKEN_OWNER"))
 }
 /// Formats the current process's `TokenUser` SID as an SDDL string.
 pub fn current_user_sid_string() -> io::Result<String> {
@@ -631,6 +663,49 @@ fn verify_strict_owner(owner: Raw, usid: Raw) -> io::Result<()> {
     Ok(())
 }
 
+fn verify_user_or_default_owner(owner: Raw, user_sid: Raw, token_owner_sid: Raw) -> io::Result<()> {
+    // SAFETY: `owner`, `user_sid`, and `token_owner_sid` are valid SID pointers when non-null.
+    let ok = !owner.is_null()
+        && unsafe {
+            IsValidSid(owner) != 0
+                && (EqualSid(owner, user_sid) != 0
+                    || EqualSid(owner, token_owner_sid) != 0
+                    || IsWellKnownSid(owner, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
+        };
+    ok.then_some(())
+        .ok_or_else(|| denied("owned by another principal"))
+}
+
+fn verify_handle_owner_against(file: &File, user_sid: Raw, token_owner_sid: Raw) -> io::Result<()> {
+    let (z, mp): (Raw, M) = (ptr::null_mut(), ptr::null_mut());
+    let (mut ow, mut sd) = (z, z);
+    // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER_SECURITY_INFORMATION` = 1; `sd` is freed by `LocalMem`.
+    let st = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            1,
+            1,
+            &raw mut ow,
+            mp,
+            mp,
+            mp,
+            &raw mut sd,
+        )
+    };
+    if st != 0 || sd.is_null() {
+        return Err(os_err(st));
+    }
+    let _guard = LocalMem(sd);
+    verify_user_or_default_owner(ow, user_sid, token_owner_sid)
+}
+
+/// Verifies `file` is owned by `TokenUser`, default `TokenOwner`, or `BUILTIN\Administrators`.
+pub fn verify_handle_owner_current_user(file: &File) -> io::Result<()> {
+    let (_ub, usid) = current_user_sid()?;
+    let (_ob, osid) = current_owner_sid()?;
+    verify_handle_owner_against(file, usid, osid)
+}
+
 fn is_system_or_admin_sid(sid: Raw) -> bool {
     // SAFETY: `sid` was validated by `IsValidSid` inside `read_allowed_ace`.
     unsafe {
@@ -1002,13 +1077,13 @@ pub fn unseal_private_file_handle(file: &File) -> io::Result<()> {
 /// exists.
 pub fn create_private_child_dir_new(parent: &File, name: &OsStr) -> io::Result<File> {
     let sd = OwnerOnlySd::for_user_ace("A;OICI;FA")?;
-    let acc = win_fs::DIR_READ_ACCESS;
+    let acc = win_fs::DIR_READ_ACCESS | win_fs::DELETE | FILE_WRITE_ATTRIBUTES | WRITE_DAC;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
     let dir = unsafe {
         win_fs::open_child_no_follow_sd(
             parent,
             name,
-            acc | win_fs::DELETE,
+            acc,
             0,
             win_fs::ChildDisposition::CreateNew,
             win_fs::ChildKind::Directory,
@@ -1715,7 +1790,7 @@ pub fn create_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<Fil
         win_fs::open_child_no_follow_sd(
             parent,
             leaf,
-            PRIVATE_CREATE_ACCESS | win_fs::DELETE,
+            PRIVATE_CREATE_ACCESS | win_fs::DELETE | WRITE_DAC,
             0,
             win_fs::ChildDisposition::CreateNew,
             win_fs::ChildKind::File,
@@ -3169,5 +3244,114 @@ mod tests {
             );
         }
         ensure_local_existing_dir(base).unwrap();
+    }
+
+    #[test]
+    fn create_or_verify_private_child_dir_opens_and_releases_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent_path = tmp.path().join("parent");
+        ensure_private_dir(&parent_path).unwrap();
+        let parent = win_fs::open_dir_walk_no_follow(&parent_path).unwrap();
+
+        let created = create_or_verify_private_child_dir(&parent, OsStr::new("child")).unwrap();
+        verify_private_handle(&created, true).unwrap();
+        // While held exclusively by create_private_child_dir_new, delete is denied.
+        let child_path = parent_path.join("child");
+        assert!(std::fs::remove_dir(&child_path).is_err());
+        drop(created);
+
+        // Existing private directory verifies cleanly and releases on drop.
+        let verified = create_or_verify_private_child_dir(&parent, OsStr::new("child")).unwrap();
+        verify_private_handle(&verified, true).unwrap();
+        drop(verified);
+        drop(parent);
+
+        let moved = parent_path.join("child-moved");
+        std::fs::rename(&child_path, &moved).expect("child handle must release on drop");
+        std::fs::remove_dir(&moved).expect("moved child must remove cleanly");
+    }
+
+    #[test]
+    fn verify_handle_owner_current_user_accepts_own_and_rejects_system_file() {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSidToSidW(string_sid: P16, sid: M) -> i32;
+        }
+        let sid_from_str = |s: &str| -> (LocalMem, Raw) {
+            let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
+            let mut raw: Raw = ptr::null_mut();
+            // SAFETY: `wide` is NUL-terminated; Windows allocates `raw` via `LocalAlloc`.
+            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &raw mut raw) };
+            nz(ok != 0 && !raw.is_null()).unwrap();
+            (LocalMem(raw), raw)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::READ_CONTROL | win_fs::SYNCHRONIZE;
+        for name in ["own.db", "own.db-wal"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"db").unwrap();
+            let h = win_fs::open_file_walk_no_follow(&path, acc, win_fs::SHARE_ALL).unwrap();
+            verify_handle_owner_current_user(&h).unwrap();
+        }
+
+        // Owner check ignores inherited or explicit deny ACEs on user-owned files.
+        let sid = current_user_sid_string().unwrap();
+        let deny_p = dir.path().join("deny-ace.db");
+        create_file_with_sddl(&deny_p, &format!("O:{sid}D:(D;;FW;;;BG)(A;;FA;;;{sid})"));
+        let deny_h = win_fs::open_file_walk_no_follow(&deny_p, acc, win_fs::SHARE_ALL).unwrap();
+        verify_handle_owner_current_user(&deny_h).unwrap();
+
+        // A system-owned binary is rejected with PermissionDenied.
+        let sys_p = win_fs::system_executable("kernel32.dll").unwrap();
+        let sys_h = win_fs::open_file_walk_no_follow(&sys_p, acc, win_fs::SHARE_ALL).unwrap();
+        assert_eq!(
+            verify_handle_owner_current_user(&sys_h).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Accept TokenUser, TokenOwner, or BUILTIN\Administrators (elevated-to-normal open);
+        // reject SYSTEM, TrustedInstaller, and unrelated user SIDs.
+        let (_ub, usid) = current_user_sid().unwrap();
+        let (_ob, osid) = current_owner_sid().unwrap();
+        let (_, sys_ow, _, _g) = query_owner_and_dacl(&sys_h).unwrap();
+        let (_ab, admin_sid) = sid_from_str("S-1-5-32-544");
+        let (_sb, system_sid) = sid_from_str("S-1-5-18");
+        let (_ob2, other_user_sid) = sid_from_str("S-1-5-21-1-2-3-1001");
+
+        // Verify public verify_handle_owner_current_user accepts real TokenOwner when TokenUser
+        // differs (override TokenUser only; TokenOwner remains real).
+        {
+            struct UserSidGuard;
+            impl Drop for UserSidGuard {
+                fn drop(&mut self) {
+                    TEST_USER_SID_OVERRIDE.with(|c| c.set(ptr::null_mut()));
+                }
+            }
+            let _ug = UserSidGuard;
+            TEST_USER_SID_OVERRIDE.with(|c| c.set(other_user_sid));
+            verify_handle_owner_current_user(&deny_h).unwrap();
+            assert_eq!(
+                verify_handle_owner_current_user(&sys_h).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // Verify real GetSecurityInfo handle owner queries when TokenOwner differs from TokenUser
+        // and is not BUILTIN\Administrators (using real kernel32.dll and user-owned handles).
+        verify_handle_owner_against(&sys_h, usid, sys_ow).unwrap();
+        verify_handle_owner_against(&deny_h, other_user_sid, usid).unwrap();
+        let e = verify_handle_owner_against(&sys_h, usid, osid).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        verify_user_or_default_owner(admin_sid, usid, usid).unwrap();
+        verify_user_or_default_owner(usid, usid, sys_ow).unwrap();
+        for rejected in [system_sid, other_user_sid, sys_ow] {
+            assert_eq!(
+                verify_user_or_default_owner(rejected, usid, osid)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }

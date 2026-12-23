@@ -1,0 +1,178 @@
+mod engine;
+
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+use bytes::{Bytes, BytesMut};
+use data_encoding::{BASE64, HEXLOWER};
+use engine::{Operation, Response, Runtime, Scope};
+use fleet_protocol::{Codec, Frame, FrameCodec};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio_util::codec::{Decoder, Encoder};
+
+const MAX_FRAME: usize = 1024 * 1024;
+const MAX_COMPONENT: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Begin { size: usize, sha256: String },
+    Chunk { data: String },
+    Compile {},
+    Open { scope: Scope },
+    Invoke { scope: Scope, operation: Operation },
+    Close { scope: Scope },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Failure {
+    Protocol,
+    Size,
+    Digest,
+    Engine,
+    Compile,
+    Import,
+    Contract,
+    Instantiate,
+    Capacity,
+    Scope,
+    Trap,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Ack { ok: bool },
+    Result(Response),
+    Error { error: Failure },
+}
+
+enum Worker {
+    Empty,
+    Receiving {
+        size: usize,
+        digest: [u8; 32],
+        bytes: Vec<u8>,
+    },
+    Ready(Runtime),
+    Failed,
+}
+
+impl Worker {
+    fn handle(&mut self, request: Request) -> Result<Reply, Failure> {
+        match (&mut *self, request) {
+            (Self::Empty, Request::Begin { size, sha256 }) => {
+                if !(1..=MAX_COMPONENT).contains(&size) {
+                    return Err(Failure::Size);
+                }
+                let mut digest = [0; 32];
+                if sha256.len() != 64 {
+                    return Err(Failure::Digest);
+                }
+                HEXLOWER
+                    .decode_mut(sha256.as_bytes(), &mut digest)
+                    .map_err(|_| Failure::Digest)?;
+                *self = Self::Receiving {
+                    size,
+                    digest,
+                    bytes: Vec::with_capacity(size),
+                };
+            }
+            (Self::Receiving { bytes, size, .. }, Request::Chunk { data }) => {
+                let chunk = BASE64
+                    .decode(data.as_bytes())
+                    .map_err(|_| Failure::Protocol)?;
+                if chunk.is_empty() || chunk.len() > *size - bytes.len() {
+                    return Err(Failure::Size);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            (Self::Receiving { .. }, Request::Compile {}) => {
+                let Self::Receiving {
+                    size,
+                    digest,
+                    bytes,
+                } = std::mem::replace(self, Self::Failed)
+                else {
+                    return Err(Failure::Protocol);
+                };
+                if size != bytes.len() {
+                    return Err(Failure::Size);
+                }
+                if Sha256::digest(&bytes)[..] != digest {
+                    return Err(Failure::Digest);
+                }
+                *self = Self::Ready(Runtime::compile(&bytes)?);
+            }
+            (Self::Ready(runtime), Request::Open { scope }) => runtime.open(scope)?,
+            (Self::Ready(runtime), Request::Invoke { scope, operation }) => {
+                return runtime.invoke(scope, operation).map(Reply::Result);
+            }
+            (Self::Ready(runtime), Request::Close { scope }) => runtime.close(scope)?,
+            _ => return Err(Failure::Protocol),
+        }
+        Ok(Reply::Ack { ok: true })
+    }
+}
+
+fn encode(reply: &Reply, buffer: &mut [u8]) -> Bytes {
+    let mut target = &mut *buffer;
+    if serde_json::to_writer(&mut target, reply).is_err() {
+        return Bytes::from_static(br#"{"error":"output"}"#);
+    }
+    let remaining = target.len();
+    let len = buffer.len() - remaining;
+    Bytes::copy_from_slice(&buffer[..len])
+}
+
+fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut worker = Worker::Empty;
+    let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
+    let mut pending = BytesMut::new();
+    let mut outgoing = BytesMut::new();
+    let mut scratch = vec![0; MAX_FRAME - 1];
+    let mut block = [0; 8192];
+    loop {
+        let Some(frame) = codec
+            .decode(&mut pending)
+            .map_err(|_| io::ErrorKind::InvalidData)?
+        else {
+            let count = input.read(&mut block)?;
+            if count == 0 {
+                return if pending.is_empty() {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            pending.extend_from_slice(&block[..count]);
+            continue;
+        };
+        if frame.codec != Codec::Json {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let result = serde_json::from_slice(&frame.payload)
+            .map_err(|_| Failure::Protocol)
+            .and_then(|request| worker.handle(request));
+        let reply = result.unwrap_or_else(|error| Reply::Error { error });
+        let payload = encode(&reply, &mut scratch);
+        outgoing.clear();
+        codec
+            .encode(Frame::new(Codec::Json, payload), &mut outgoing)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        output.write_all(&outgoing)?;
+        output.flush()?;
+    }
+}
+
+fn main() -> ExitCode {
+    match serve(io::stdin().lock(), io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests;

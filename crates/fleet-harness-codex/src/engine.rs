@@ -148,6 +148,7 @@ pub(crate) struct ClaimedAnswer {
 
 #[derive(Debug)]
 pub(crate) struct SharedState {
+    pub tree_stop: Option<tokio::time::Instant>,
     pub mode: PermissionMode,
     /// Whether the session was created in full access (the only way to be in
     /// it later).
@@ -256,6 +257,7 @@ impl Shared {
     pub(crate) fn new(mode: PermissionMode, plan_unknown: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SharedState {
+                tree_stop: None,
                 mode,
                 created_full_access: mode == PermissionMode::FullAccess,
                 model_override: None,

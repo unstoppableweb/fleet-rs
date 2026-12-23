@@ -363,7 +363,9 @@ async fn migration_rewrites_project_and_two_session_selections_and_settles_live_
     let logs = super::logs();
     let rig = Rig::new().await;
     rig.stage(PLUGIN, SEARCH_ITEM, valid_stdio_wrapper()).await;
-    let project = ProjectId::new();
+    let project = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     rig.select_project(project, PLUGIN).await;
     let before_project = rig
         .kernel
@@ -541,7 +543,9 @@ async fn migration_rewrites_project_and_two_session_selections_and_settles_live_
 async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() {
     let rig = Rig::new().await;
     rig.stage(PLUGIN, SEARCH_ITEM, valid_stdio_wrapper()).await;
-    let project = ProjectId::new();
+    let project = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     rig.select_project(project, PLUGIN).await;
     let session = rig.create_session(PLUGIN).await;
     let project_before = rig
@@ -602,6 +606,42 @@ async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() 
         &rig.kernel.deps.paths.db,
         "DROP TRIGGER fail_mcp_migration;",
     );
+    for step in [
+        "INSERT ON mcp_servers",
+        "UPDATE ON plugin_selections WHEN OLD.scope = 'session'",
+        "DELETE ON plugins",
+    ] {
+        sqlite(
+            &rig.kernel.deps.paths.db,
+            &format!("CREATE TRIGGER omit_step BEFORE {step} BEGIN SELECT RAISE(IGNORE); END;"),
+        );
+        let incomplete = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
+        assert_eq!(
+            incomplete.results[0].outcome,
+            ImportOutcome::Failed,
+            "{step}"
+        );
+        assert_eq!(
+            rig.kernel.deps.mcp_servers.list().await.unwrap(),
+            [] as [McpServerEntry; 0],
+            "{step}"
+        );
+        let plugins = &rig.kernel.deps.plugins;
+        assert!(plugins.get(PLUGIN).await.is_ok(), "{step}");
+        assert_eq!(
+            plugins.project_selection(project).await.unwrap(),
+            project_before
+        );
+        assert_eq!(
+            plugins
+                .session_selection(session.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            session_before
+        );
+        sqlite(&rig.kernel.deps.paths.db, "DROP TRIGGER omit_step;");
+    }
     let retried = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
     assert_eq!(retried.results[0].outcome, ImportOutcome::Imported);
     assert_eq!(rig.kernel.deps.mcp_servers.list().await.unwrap().len(), 1);
@@ -628,7 +668,9 @@ async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() 
 async fn migration_dry_run_leaves_catalog_selections_and_canopy_fixture_unchanged() {
     let rig = Rig::new().await;
     rig.stage(PLUGIN, SEARCH_ITEM, valid_stdio_wrapper()).await;
-    let project = ProjectId::new();
+    let project = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     rig.select_project(project, PLUGIN).await;
     let before = rig
         .kernel
@@ -740,7 +782,9 @@ async fn missing_oauth_source_is_unavailable_and_leaves_plugin_selections_unchan
         }}}),
     )
     .await;
-    let project = ProjectId::new();
+    let project = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     rig.select_project(project, plugin).await;
     let session = rig.create_session(plugin).await;
     let project_before = rig
@@ -826,7 +870,9 @@ async fn malformed_wrapper_placeholders_leave_plugin_selections_intact() {
         }}}),
     )
     .await;
-    let project = ProjectId::new();
+    let project = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     let mut selected = PluginSelection {
         enabled: vec![search_plugin.into(), oauth_plugin.into()],
         ..PluginSelection::default()

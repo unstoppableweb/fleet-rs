@@ -4590,8 +4590,12 @@ async fn gemini_delegates_keep_native_opt_out_across_generations_and_restart() {
                 }))
             },
         );
-        Kernel::open_with(
-            Paths::new(home),
+        let paths = Paths::new(home);
+        let instance = fleet_daemon::server::InstanceLock::acquire(&paths)
+            .await
+            .unwrap();
+        Kernel::open_after_sweep(
+            paths,
             DaemonConfig::default(),
             drivers,
             Supervisor::new(),
@@ -4601,6 +4605,8 @@ async fn gemini_delegates_keep_native_opt_out_across_generations_and_restart() {
                 claude_account_proxy: Some("cpa".into()),
                 ..RoutingConfig::default()
             },
+            &fleet_proc::SweepReport::default(),
+            &instance,
         )
         .await
         .unwrap()
@@ -4674,6 +4680,7 @@ async fn gemini_delegates_keep_native_opt_out_across_generations_and_restart() {
         })
         .await;
     };
+    let notices = rig.kernel.broker.pause_notice_claim_for_test().await;
     let child = spawn(
         &rig.kernel,
         parent.id,
@@ -4681,6 +4688,7 @@ async fn gemini_delegates_keep_native_opt_out_across_generations_and_restart() {
     )
     .await;
     assert_native(&rig, child, false).await;
+    wait_settled(&rig.kernel, child, 1).await;
     let grandchild = spawn(
         &rig.kernel,
         child,
@@ -4722,10 +4730,37 @@ async fn gemini_delegates_keep_native_opt_out_across_generations_and_restart() {
     );
     wait_settled(&rig.kernel, intermediate, 1).await;
     wait_settled(&rig.kernel, grandchild, 1).await;
-    wait_settled(&rig.kernel, child, 1).await;
+    let (accepted, dispatch) = rig.kernel.sessions.dispatch_pause().arm(parent.id);
+    let (_, child_dispatch) = rig.kernel.sessions.dispatch_pause().arm(child);
+    drop(notices);
+    tokio::time::timeout(Duration::from_secs(15), accepted)
+        .await
+        .expect("the parent must accept a completion report")
+        .unwrap();
+    let image = TempDir::new().unwrap();
+    let source = Paths::new(rig.home.path()).db;
+    let target = Paths::new(image.path()).db;
+    tokio::task::spawn_blocking(move || {
+        use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+        let conn = rusqlite::Connection::open_with_flags(
+            source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let owner = owner_snapshot(&conn, parent.id).unwrap().unwrap();
+        assert_eq!(owner.phase, OwnerPhase::InputCommitted);
+        assert!(owner.turn.is_some() && owner.dispatch_attempt.is_none() && !owner.slot_held);
+        conn.execute("VACUUM INTO ?1", [target.to_str().unwrap()])
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    dispatch.send(()).unwrap();
+    child_dispatch.send(()).unwrap();
     rig.kernel.shutdown().await;
     rig.opened.lock().clear();
-    rig.kernel = open(rig.home.path(), &rig.opened).await;
+    rig.kernel = open(image.path(), &rig.opened).await;
 
     for id in [parent.id, child, intermediate] {
         rig.call(RequestBody::ResumeSession {
