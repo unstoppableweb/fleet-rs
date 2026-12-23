@@ -1531,9 +1531,34 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
     eventually("the clean checkout is checked", || async { waits() }).await?;
     svc.set_unresolved_worktrees_root(true);
     drop(order);
-    removal.await??;
-    assert_eq!(code(svc.get(id).await), ErrorCode::NotFound);
+    assert!(removal.await?.is_err());
+    let state = svc.get(id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }));
     assert!(wt.path.join("README").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_keeps_a_replacement_after_proof() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let other = env.create_wt(project.id).await?.worktree;
+    let svc = &env.kernel.worktrees;
+    let (order, waits) = svc.hold_order(project.id).await;
+    let kernel = Arc::clone(&env.kernel);
+    let id = wt.id;
+    let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+    eventually("checkout checked", || async { waits() }).await?;
+    std::fs::rename(&wt.path, wt.path.with_extension("held"))?;
+    std::fs::rename(other.path, &wt.path)?;
+    let marker = wt.path.join("marker");
+    std::fs::write(&marker, "keep")?;
+    drop(order);
+    assert!(removal.await?.is_err());
+    assert_eq!(std::fs::read_to_string(marker)?, "keep");
+    let state = svc.get(id).await?.state;
+    assert!(matches!(state, WorktreeState::Failed { .. }));
     Ok(())
 }
 

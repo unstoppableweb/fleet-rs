@@ -5231,6 +5231,7 @@ updates instead:
   only reads and precedes the `Removing` record. An order to remove only the
   row leaves the path and registration alone. Files written
   between the status check and the move go to the trash with the checkout.
+  On macOS and Linux a short interval remains between the last directory identity check and the move.
   Recovery decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open

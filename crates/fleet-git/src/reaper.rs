@@ -582,14 +582,14 @@ async fn worker(inner: Arc<Inner>) {
 fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
     let name = entry.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let root = inner.root.get().ok_or(io::ErrorKind::InvalidInput)?;
-    remove_at(root, name)
+    remove_at(root, name, None)
 }
 
 #[cfg(windows)]
 fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
     let name = entry.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let trash = inner.root.get().ok_or(io::ErrorKind::InvalidInput)?;
-    win_reaper::remove_at(trash.dir.as_ref(), name, trash.case_sensitive)
+    win_reaper::remove_at(trash.dir.as_ref(), name, trash.case_sensitive, None)
 }
 
 #[cfg(unix)]
@@ -718,7 +718,51 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<PinnedTrash> {
         .cloned()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryPin {
+    pub(crate) handle: Arc<same_file::Handle>,
+    #[cfg(windows)]
+    id: fleet_core::win_fs::StableFileId,
+}
+
+impl DirectoryPin {
+    pub async fn open(path: &Path) -> io::Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::read(&path)).await?
+    }
+
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let file = fleet_core::attachment::paths::open_directory(path)?;
+        #[cfg(windows)]
+        let file = fleet_core::win_fs::open_dir_walk_no_follow(path)?;
+        Ok(Self {
+            #[cfg(windows)]
+            id: fleet_core::win_fs::file_identity(&file)?.stable_id()?,
+            handle: Arc::new(same_file::Handle::from_file(file)?),
+        })
+    }
+
+    #[cfg(unix)]
+    fn verify(&self, parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
+        let held = rustix::fs::fstat(self.handle.as_file())?;
+        let now = rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if (held.st_dev, held.st_ino) != (now.st_dev, now.st_ino) {
+            return Err(io::Error::other("directory identity changed"));
+        }
+        Ok(())
+    }
+}
+
 pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_checked(src, dst, None).await
+}
+
+pub(crate) async fn rename_checked(
+    src: &Path,
+    dst: &Path,
+    pin: Option<DirectoryPin>,
+) -> io::Result<()> {
     #[cfg(test)]
     if tests::MISS_DESTINATION.take() {
         return Err(io::ErrorKind::NotFound.into());
@@ -735,7 +779,7 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
         let trash = open_trash(&slot, parent).await?;
         let source = src.to_owned();
         tokio::task::spawn_blocking(move || {
-            win_reaper::rename_into_pinned(&source, trash.dir.as_ref(), &name)
+            win_reaper::rename_into_pinned(&source, trash.dir.as_ref(), &name, pin.as_ref())
         })
         .await?
     }
@@ -751,9 +795,33 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
             if root.metadata()?.nlink() == 0 {
                 return Err(rustix::io::Errno::STALE.into());
             }
+            if let Some(pin) = pin {
+                let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                let dir = fleet_core::attachment::paths::open_directory(parent)?;
+                let leaf = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                pin.verify(&dir, leaf)?;
+                return rustix::fs::renameat(&dir, leaf, root.as_ref(), name).map_err(Into::into);
+            }
             rustix::fs::renameat(rustix::fs::CWD, source, root.as_ref(), name).map_err(Into::into)
         })
         .await?
+    }
+}
+
+pub(crate) fn delete_pinned(path: &Path, pin: &DirectoryPin) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = DirectoryPin::read(parent)?;
+    let dir = parent.handle.as_file();
+    #[cfg(unix)]
+    {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        remove_at(dir, name, Some(pin))
+    }
+    #[cfg(windows)]
+    {
+        let name = win_reaper::direct_child_name(path).ok_or(io::ErrorKind::InvalidInput)?;
+        let sensitive = crate::win_path::dir_is_case_sensitive(dir)?;
+        win_reaper::remove_at(dir, &name, sensitive, Some(pin.id))
     }
 }
 
@@ -770,7 +838,7 @@ pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
     match pin_root(parent) {
         Ok(dir) => {
             let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
-            win_reaper::remove_at(&dir, &name, case_sensitive)
+            win_reaper::remove_at(&dir, &name, case_sensitive, None)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -856,22 +924,36 @@ pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     match pin_root(parent) {
-        Ok(dir) => remove_at(&dir, name),
+        Ok(dir) => remove_at(&dir, name, None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(unix)]
-fn remove_at(parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
-    let delete = || walk_at(parent, name, false);
+fn remove_at(parent: &std::fs::File, name: &OsStr, pin: Option<&DirectoryPin>) -> io::Result<()> {
+    let walk = |repair| {
+        let Some(pin) = pin else {
+            return walk_at(parent, name, repair);
+        };
+        pin.verify(parent, name)?;
+        let file = pin.handle.as_file();
+        if repair {
+            use rustix::fs::{Mode, fchmod, fstat};
+            let mode = Mode::from_raw_mode(fstat(file)?.st_mode);
+            let _ = fchmod(file, mode | Mode::RWXU);
+        }
+        let root = rustix::fs::Dir::read_from(file)?;
+        walk_open(parent, name, repair, root, Some(pin))
+    };
+    let delete = || walk(false);
     #[cfg(test)]
     let first = tests::first_delete(name).and_then(|()| delete());
     #[cfg(not(test))]
     let first = delete();
     match first {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let _ = walk_at(parent, name, true);
+            let _ = walk(true);
             delete()
         }
         other => other,
@@ -906,6 +988,20 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
         Err(Errno::NOENT) => return Ok(()),
         result => result?,
     };
+    walk_open(parent, name, repair, root, None)
+}
+
+#[cfg(unix)]
+fn walk_open(
+    parent: &std::fs::File,
+    name: &OsStr,
+    repair: bool,
+    root: rustix::fs::Dir,
+    pin: Option<&DirectoryPin>,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd as _;
     let limit = 1024;
     #[cfg(test)]
     let limit = if name == "at-limit" { 1 } else { limit };
@@ -917,6 +1013,9 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
             if let Some((_, child)) = stack.pop()
                 && !repair
             {
+                if let Some(pin) = pin.filter(|_| stack.is_empty()) {
+                    pin.verify(parent, name)?;
+                }
                 let base = match stack.last() {
                     Some((dir, _)) => dir.fd()?,
                     None => parent.as_fd(),
@@ -1481,7 +1580,12 @@ mod win_reaper {
         Ok(info.number_of_links == 0 || info.delete_pending != 0)
     }
 
-    pub(super) fn rename_into_pinned(source: &Path, root: &File, name: &OsStr) -> io::Result<()> {
+    pub(super) fn rename_into_pinned(
+        source: &Path,
+        root: &File,
+        name: &OsStr,
+        pin: Option<&super::DirectoryPin>,
+    ) -> io::Result<()> {
         if is_handle_deleted(root)? {
             return Err(io::Error::other("trash directory was deleted"));
         }
@@ -1490,6 +1594,12 @@ mod win_reaper {
             .share_mode(SHARE_ALL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(source)?;
+        if let Some(pin) = pin {
+            let current = file_identity(&src_file)?;
+            if current.is_reparse_point() || current.stable_id()? != pin.id {
+                return Err(io::Error::other("directory identity changed"));
+            }
+        }
         rename_handle_to(&src_file, root, name, false)
     }
 
@@ -2177,12 +2287,16 @@ mod win_reaper {
         Ok(())
     }
 
-    pub(super) fn remove_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
+    pub(super) fn remove_at(
+        parent: &File,
+        name: &OsStr,
+        case_sensitive: bool,
+        mut root_id: Option<StableFileId>,
+    ) -> io::Result<()> {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_LOCK_VIOLATION: i32 = 33;
         const ERROR_ACCESS_DENIED: i32 = 5;
         let mut repaired = false;
-        let mut root_id = None;
         for attempt in 0..=10 {
             let result = if cfg!(test) && attempt == 0 && name == "force-repair" {
                 Err(io::ErrorKind::PermissionDenied.into())

@@ -10,7 +10,7 @@ use compact_str::CompactString;
 
 use crate::error::GitError;
 use crate::parse::{WorktreeEntry, parse_worktree_list, path_from_bytes};
-use crate::reaper::remove_dir_all_repairing;
+use crate::reaper::{DirectoryPin, remove_dir_all_repairing};
 use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 
 // ---------------------------------------------------------------------------
@@ -494,12 +494,17 @@ async fn is_linked_worktree(path: &Path) -> bool {
 /// was already gone (a resumed removal), or it sat on another filesystem
 /// (`EXDEV`) and was deleted in place instead.
 pub async fn trash_checkout(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, GitError> {
-    move_checkout(path, trash_dir, &mut false).await
+    move_checkout(path, trash_dir, &mut false, None).await
 }
 
 type TrashResult = Result<Option<PathBuf>, GitError>;
 
-async fn move_checkout(path: &Path, trash_dir: &Path, deleted: &mut bool) -> TrashResult {
+async fn move_checkout(
+    path: &Path,
+    trash_dir: &Path,
+    deleted: &mut bool,
+    pin: Option<DirectoryPin>,
+) -> TrashResult {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(GitError::InvalidInput(format!(
             "worktree path must be absolute: {}",
@@ -508,7 +513,7 @@ async fn move_checkout(path: &Path, trash_dir: &Path, deleted: &mut bool) -> Tra
     }
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if pin.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(GitError::io(format!("stat {}", path.display()), e)),
     }
     if !is_linked_worktree(path).await {
@@ -517,7 +522,7 @@ async fn move_checkout(path: &Path, trash_dir: &Path, deleted: &mut bool) -> Tra
             path.display()
         )));
     }
-    move_path(path, trash_dir, deleted).await
+    move_path(path, trash_dir, deleted, pin).await
 }
 
 /// Moves the directory at `path` into `trash_dir` with one atomic `rename`,
@@ -526,10 +531,15 @@ async fn move_checkout(path: &Path, trash_dir: &Path, deleted: &mut bool) -> Tra
 /// directory fleet allocated for it). Same return contract as
 /// [`trash_checkout`].
 pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>, GitError> {
-    move_path(path, trash_dir, &mut false).await
+    move_path(path, trash_dir, &mut false, None).await
 }
 
-async fn move_path(path: &Path, trash_dir: &Path, deleted: &mut bool) -> TrashResult {
+async fn move_path(
+    path: &Path,
+    trash_dir: &Path,
+    deleted: &mut bool,
+    pin: Option<DirectoryPin>,
+) -> TrashResult {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(GitError::InvalidInput(format!(
             "path must be absolute: {}",
@@ -540,9 +550,9 @@ async fn move_path(path: &Path, trash_dir: &Path, deleted: &mut bool) -> TrashRe
         .await
         .map_err(|e| GitError::io(format!("create {}", trash_dir.display()), e))?;
     let dest = trash_dir.join(unique_trash_name(path));
-    match rename_for_trash(path, &dest).await {
+    match rename_for_trash(path, &dest, pin.clone()).await {
         Ok(()) => Ok(Some(dest)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        Err(e) if pin.is_none() && e.kind() == io::ErrorKind::NotFound => {
             match tokio::fs::symlink_metadata(path).await {
                 Err(check) if check.kind() == io::ErrorKind::NotFound => Ok(None),
                 _ => Err(GitError::io("move checkout to trash", e)),
@@ -551,7 +561,7 @@ async fn move_path(path: &Path, trash_dir: &Path, deleted: &mut bool) -> TrashRe
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             tracing::warn!(path = %path.display(), "trash is on another filesystem; deleting in place");
             let target = path.to_owned();
-            *deleted = tokio::task::spawn_blocking(move || delete_checkout(&target))
+            *deleted = tokio::task::spawn_blocking(move || delete_checkout(&target, pin))
                 .await
                 .map_err(|e| GitError::io("delete task", io::Error::other(e)))?
                 .map_err(|e| GitError::io(format!("delete {}", path.display()), e))?;
@@ -572,23 +582,33 @@ pub struct Removal {
     pub trashed: Option<PathBuf>,
 }
 
-fn delete_checkout(path: &Path) -> io::Result<bool> {
+fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bool> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
-    let pin = same_file::Handle::from_path(path).ok();
-    remove_dir_all_repairing(path)?;
+    let checked = expected.is_some();
+    let pin = if let Some(pin) = expected {
+        crate::reaper::delete_pinned(path, &pin)?;
+        Some(pin.handle)
+    } else {
+        let pin = same_file::Handle::from_path(path).ok();
+        remove_dir_all_repairing(path)?;
+        pin.map(std::sync::Arc::new)
+    };
     #[cfg(unix)]
     let links = pin.and_then(|dir| dir.as_file().metadata().ok().map(|meta| meta.nlink()));
     #[cfg(windows)]
     let links =
         pin.and_then(|dir| Some(fleet_core::win_fs::file_identity(dir.as_file()).ok()?.links));
+    if checked && links != Some(0) {
+        return Err(io::Error::other("could not confirm checkout deletion"));
+    }
     Ok(links == Some(0))
 }
 
 #[derive(PartialEq)]
 struct Registration {
     dir: PathBuf,
-    pin: same_file::Handle,
+    pin: DirectoryPin,
     backlink: Vec<u8>,
 }
 
@@ -601,7 +621,7 @@ impl Registration {
         {
             return None;
         }
-        let pin = same_file::Handle::from_path(&dir).ok()?;
+        let pin = DirectoryPin::read(&dir).ok()?;
         let backlink = crate::attach::read_small_file(&reverse)?;
         Some(Self { dir, pin, backlink })
     }
@@ -631,13 +651,23 @@ pub async fn remove(
     trash_dir: &Path,
     _priority: Priority,
 ) -> Result<Removal, GitError> {
+    remove_checked(runner, mirror, path, trash_dir, None).await
+}
+
+pub async fn remove_checked(
+    runner: &GitRunner,
+    mirror: &Path,
+    path: &Path,
+    trash_dir: &Path,
+    pin: Option<DirectoryPin>,
+) -> Result<Removal, GitError> {
     let _guard = runner.lock_repo(mirror).await;
     let (repo, checkout) = (mirror.to_owned(), path.to_owned());
     let proof = tokio::task::spawn_blocking(move || Registration::prove(&repo, &checkout));
     let admin = proof.await.ok().flatten();
     let reaper = crate::Reaper::shared_async(trash_dir, 2).await;
     let mut deleted = false;
-    let trashed = move_checkout(path, trash_dir, &mut deleted).await?;
+    let trashed = move_checkout(path, trash_dir, &mut deleted, pin).await?;
     if trashed.is_some() || deleted {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;
@@ -645,7 +675,9 @@ pub async fn remove(
         });
         if let Ok(Some(admin)) = verified.await
             && let dest = trash_dir.join(unique_trash_name(&admin.dir))
-            && rename_for_trash(&admin.dir, &dest).await.is_ok()
+            && rename_for_trash(&admin.dir, &dest, Some(admin.pin))
+                .await
+                .is_ok()
         {
             reaper.enqueue(dest).await;
         } else {
@@ -710,17 +742,17 @@ fn gitdir_to_checkout(bytes: &[u8]) -> Option<PathBuf> {
     git_file.parent().map(Path::to_owned)
 }
 
-async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
+async fn rename_for_trash(src: &Path, dst: &Path, pin: Option<DirectoryPin>) -> io::Result<()> {
     #[cfg(not(windows))]
     {
-        crate::reaper::rename_into_trash(src, dst).await
+        crate::reaper::rename_checked(src, dst, pin).await
     }
     #[cfg(windows)]
     {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_ACCESS_DENIED: i32 = 5;
         for attempt in 0..10 {
-            match crate::reaper::rename_into_trash(src, dst).await {
+            match crate::reaper::rename_checked(src, dst, pin.clone()).await {
                 Ok(()) => return Ok(()),
                 Err(e)
                     if attempt < 9
