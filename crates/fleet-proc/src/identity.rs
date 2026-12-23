@@ -153,8 +153,10 @@ pub(crate) fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
 ///
 /// Fields are counted from after the last `)`; `rest` begins at field 3
 /// (state), so `pgrp` is index 2.
+/// Linux writes `-1` for a task that is reaped during the read: it has left
+/// its group, so it is a member of none.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_proc_stat_pgrp(stat: &str) -> Option<u32> {
+pub(crate) fn parse_proc_stat_pgrp(stat: &str) -> Option<i64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_ascii_whitespace().nth(2)?.parse().ok()
 }
@@ -204,11 +206,18 @@ pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
     imp::group_members(pgid)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imp::group_members_in;
+
 #[cfg(target_os = "linux")]
 mod imp {
     pub(super) fn group_members(pgid: u32) -> Option<Vec<u32>> {
+        group_members_in(pgid, std::path::Path::new("/proc"))
+    }
+
+    pub(crate) fn group_members_in(pgid: u32, proc_dir: &std::path::Path) -> Option<Vec<u32>> {
         let mut members = Vec::new();
-        for entry in std::fs::read_dir("/proc").ok()? {
+        for entry in std::fs::read_dir(proc_dir).ok()? {
             let entry = entry.ok()?;
             let Some(pid) = entry
                 .file_name()
@@ -229,7 +238,7 @@ mod imp {
                 // Unreadable for another reason: it might be a member.
                 Err(_) => return None,
             };
-            if super::parse_proc_stat_pgrp(&stat)? == pgid {
+            if super::parse_proc_stat_pgrp(&stat)? == i64::from(pgid) {
                 members.push(pid);
             }
         }
@@ -251,7 +260,7 @@ mod imp {
 
     pub(super) fn process_group(pid: u32) -> Option<u32> {
         let stat = read_stat(std::path::Path::new(&format!("/proc/{pid}/stat")))?;
-        super::parse_proc_stat_pgrp(&stat)
+        u32::try_from(super::parse_proc_stat_pgrp(&stat)?).ok()
     }
 
     pub(super) fn zombie(pid: u32) -> Option<bool> {
@@ -1215,6 +1224,11 @@ mod tests {
             "the zombie leads its own group"
         );
         assert_eq!(process_is_zombie(pid), Some(true), "a zombie");
+        #[cfg(target_os = "linux")]
+        assert!(
+            process_start_time(pid).is_some(),
+            "the unreaped child's identity"
+        );
         assert_eq!(
             process_is_zombie(std::process::id()),
             Some(false),

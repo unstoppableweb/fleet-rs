@@ -929,7 +929,7 @@ mod tests {
 
         let report = OrphanRegistry::open(&path).unwrap().sweep();
         assert!(report.survivors.is_empty(), "{report:?}");
-        assert_eq!(report.stale, 1);
+        assert_eq!(report.stale, 1, "{report:?}");
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 0);
         child.wait().unwrap();
     }
@@ -1454,6 +1454,31 @@ mod decision_tests {
         os.exists.insert(500, Some(true));
         os.zombie.insert(500, true);
         assert_eq!(discover(&record(Some(7)), &os), Discovery::Stale);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_read_racing_a_reap_does_not_hide_a_zombie_only_record() {
+        let proc_dir = tempfile::tempdir().unwrap();
+        for pid in [500, 501] {
+            std::fs::create_dir(proc_dir.path().join(pid.to_string())).unwrap();
+        }
+        std::fs::write(proc_dir.path().join("500/stat"), "500 (leader) Z 1 500 1").unwrap();
+
+        let mut os = Fake::default();
+        os.start.insert(500, 7);
+        os.zombie.insert(500, true);
+        let unknown = Discovery::Unknown("its group's members cannot be read");
+        for (pgrp, expected) in [("-1", Discovery::Stale), ("bad", unknown)] {
+            std::fs::write(
+                proc_dir.path().join("501/stat"),
+                format!("501 (other) Z 0 {pgrp} -1"),
+            )
+            .unwrap();
+            let listing = crate::identity::group_members_in(500, proc_dir.path());
+            os.groups.insert(500, listing);
+            assert_eq!(discover(&record(Some(7)), &os), expected);
+        }
     }
 
     #[test]
