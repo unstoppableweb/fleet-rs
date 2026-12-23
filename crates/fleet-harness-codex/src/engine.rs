@@ -2277,7 +2277,7 @@ impl Engine {
                 });
             } else {
                 *name = "approval".into();
-                *title = "Requested rights too large to show".to_owned();
+                "Requested rights too large to show".clone_into(title);
                 options.retain(|opt| opt.id == "deny");
             }
         }
