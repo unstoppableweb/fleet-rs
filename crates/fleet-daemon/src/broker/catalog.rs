@@ -211,7 +211,8 @@ Read the result of one of your delegates: its status and, once a run has finishe
 answer text. Use it after a completion notice, or to check on progress (while the delegate is still \
 working it returns its status plus a short preview of what it has written so far, not a result). \
 `settings_provisional: true` means the session is starting and its model and effort can change. \
-Reading never changes the delegate.
+Reading never changes the delegate. If you read a finished result, Fleet skips the reminder \
+for that result when a busy Codex turn ends without a report echo.
 
 The answer is paged: each call returns at most 64 KiB (`limit` to ask for less); if `truncated` is true \
 call again with `offset` set to `next_offset`. Offsets are byte positions. Each run of a delegate \

@@ -432,7 +432,7 @@ impl Inner {
     // ---- fleet_delegate_output -----------------------------------------------
 
     pub(super) async fn tool_output(
-        &self,
+        self: &std::sync::Arc<Self>,
         caller: SessionId,
         args: OutputArgs,
         admitted: Option<&Session>,
@@ -531,6 +531,17 @@ impl Inner {
             .unwrap_or(MAX_OUTPUT_PAGE)
             .clamp(MIN_OUTPUT_PAGE, MAX_OUTPUT_PAGE);
         fit_answer(&mut out, &text, offset, limit)?;
+        if rec.parent == caller && self.delivery.get().is_some() {
+            let mut state = self.state.lock();
+            if state
+                .notices
+                .get_mut(&caller)
+                .is_some_and(|batch| batch.output_read((child, result.generation)))
+            {
+                self.arm_notice_locked(&mut state, caller);
+                self.reconcile_parent_wait_locked(&mut state, caller);
+            }
+        }
         Ok(out)
     }
 

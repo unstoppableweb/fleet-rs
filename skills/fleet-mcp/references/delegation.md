@@ -164,6 +164,10 @@ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each ge
 its own result. A failed or stopped run includes `reason` and any partial answer.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
+During a Codex command, Fleet waits for the report echo or the end of the turn.
+If the turn completes without an echo, Fleet sends a reminder with the child ID, not the report.
+If you already read that result with `fleet_delegate_output`, Fleet skips the reminder.
+The report stays unresolved. A completed run can include a `reason` with unresolved IDs.
 
 `fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
 `limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,
