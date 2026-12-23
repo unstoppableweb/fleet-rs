@@ -1823,7 +1823,7 @@ async fn project_replacements_send_only_ordinary_choices() {
             else {
                 panic!("expected a replacement");
             };
-            assert!(selection.extensions.is_empty());
+            assert_eq!(selection.extensions.len(), 0);
             assert_eq!(selection.enabled, original.enabled);
             assert_eq!(
                 mcp_servers,

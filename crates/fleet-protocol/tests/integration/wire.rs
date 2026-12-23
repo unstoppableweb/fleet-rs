@@ -4167,9 +4167,11 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
     entry.inventory.extension =
         Some(from_value(json!({"id":entry.name,"executable":true,"grants":grants})).unwrap());
     let mut row = json!({"id":entry.name,"digest":entry.root,"grants":grants,"mode":"future"});
-    let replace = json!({"method":"set_project_plugins","params":{
-        "project":project_id(),"selection":{"extensions":[row]}}});
-    assert!(from_value::<RequestBody>(replace).is_err());
+    let replace = |value: &serde_json::Value| {
+        from_value::<RequestBody>(json!({"method":"set_project_plugins","params":{
+            "project":project_id(),"selection":{"extensions":[value]}}}))
+    };
+    assert!(replace(&row).is_err());
     for op in ["enable", "set_mode"] {
         let mut change = row.clone();
         change["op"] = json!(op);
@@ -4196,7 +4198,7 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(restricted.active_extension(&entry).is_none());
     round_trip(&ResponseBody::ProjectPlugins(restricted));
-    assert!(from_value::<RequestBody>(replace(row)).is_err());
+    assert!(replace(&row).is_err());
     round_trip(&RequestBody::SetProjectPlugins {
         project: project_id(),
         selection,

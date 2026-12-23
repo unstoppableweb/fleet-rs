@@ -613,7 +613,7 @@ async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() 
     );
     let incomplete = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
     assert_eq!(incomplete.results[0].outcome, ImportOutcome::Failed);
-    assert!(rig.kernel.deps.mcp_servers.list().await.unwrap().is_empty());
+    assert_eq!(rig.kernel.deps.mcp_servers.list().await.unwrap().len(), 0);
     assert!(rig.kernel.deps.plugins.get(PLUGIN).await.is_ok());
     assert_eq!(
         rig.kernel
