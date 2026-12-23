@@ -963,6 +963,8 @@ creates the server, rewrites every enabled project/session selection and removes
 the plugin. Live sessions settle at their next turn. Missing source config
 (auth unknown), embedded placeholders such as `Basic ${...}`, and argument
 placeholders are unavailable; existing plugins and selections stay intact.
+If a migration fails with `a project or session changed during the migration; nothing was changed, try again`,
+scan again and retry only that migration.
 Migrations are not pre-selected. Ask the user before importing items they did not pick.
 
 ## Output shapes, limits, paging
