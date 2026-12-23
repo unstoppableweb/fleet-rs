@@ -5,8 +5,10 @@
 //! shared pull-request projection. Explicit live reads share the driver's broker.
 
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
 use std::path::Path;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use fleet_core::model::{Project, ProjectSource, Worktree, WorktreeState, WorktreeStatus};
@@ -27,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bus::{Delivery, EventBus, Subscription};
 use crate::error::{ServiceError, ServiceResult};
+use crate::projects::ProjectService;
 use crate::worktrees::WorktreeService;
 
 const COMMAND_CAPACITY: usize = 64;
@@ -160,17 +163,23 @@ impl Service {
 #[derive(Debug, Clone)]
 pub(crate) struct ReadScope {
     service: Service,
+    projects: Arc<ProjectService>,
     repo: RepoId,
     project: Option<ProjectId>,
     generation: Option<u64>,
 }
 
 impl ReadScope {
-    pub(crate) fn new(service: Service, repo: &str) -> ServiceResult<Self> {
+    pub(crate) fn new(
+        service: Service,
+        projects: Arc<ProjectService>,
+        repo: &str,
+    ) -> ServiceResult<Self> {
         let (owner, name) = fleet_core::pull_request::github_repo_parts(repo)
             .ok_or_else(|| ServiceError::invalid("expected OWNER/REPO"))?;
         Ok(Self {
             service,
+            projects,
             repo: RepoId::new(owner, name),
             project: None,
             generation: None,
@@ -187,9 +196,20 @@ impl ReadScope {
             .get(&self.repo)
             .cloned()
             .unwrap_or_default();
-        for id in candidates {
+        for &id in &candidates {
             if self.tracked(id).await? {
                 self.project = Some(id);
+                return Ok(());
+            }
+        }
+        let projects = load_projects(&self.service.inner.store)
+            .await
+            .map_err(|_| ServiceError::unavailable("cannot read GitHub projects"))?;
+        for project in projects {
+            if !candidates.contains(&project.id)
+                && self.service.resolve_repo(&project).await.as_ref() == Some(&self.repo)
+            {
+                self.project = Some(project.id);
                 return Ok(());
             }
         }
@@ -210,28 +230,34 @@ impl ReadScope {
         Ok(self.service.resolve_repo(&project).await.as_ref() == Some(&self.repo))
     }
 
-    pub(crate) fn current(&self) -> bool {
-        let inner = &self.service.inner;
+    pub(crate) fn credentials_current(&self) -> bool {
         self.generation
-            .is_none_or(|generation| generation == inner.github.generation())
-            && self.project.is_none_or(|id| {
-                inner
-                    .projection
-                    .read()
-                    .repositories
-                    .get(&self.repo)
-                    .is_some_and(|ids| ids.contains(&id))
-            })
+            .is_none_or(|generation| generation == self.service.inner.github.generation())
     }
 
-    pub(crate) async fn recheck(&self) -> ServiceResult<()> {
-        if self.generation.is_some()
-            && let Some(id) = self.project
-            && !self.tracked(id).await?
-        {
-            return Err(ServiceError::not_found("tracked GitHub repository"));
+    pub(crate) async fn while_tracked<T>(
+        &self,
+        mut attempt: impl FnMut(&mut Context<'_>) -> Poll<ServiceResult<T>>,
+    ) -> ServiceResult<T> {
+        let Some(id) = self.project else {
+            return poll_fn(attempt).await;
+        };
+        loop {
+            let mut lock = Some(self.projects.lock_source(id).await);
+            if !self.tracked(id).await? {
+                return Err(ServiceError::not_found("tracked GitHub repository"));
+            }
+            let outcome = poll_fn(|cx| {
+                let Some(_held) = lock.take() else {
+                    return Poll::Ready(None);
+                };
+                attempt(cx).map(Some)
+            })
+            .await;
+            if let Some(result) = outcome {
+                return result;
+            }
         }
-        Ok(())
     }
 
     pub(crate) async fn view(
@@ -240,7 +266,7 @@ impl ReadScope {
         fields: &[String],
     ) -> ServiceResult<fleet_protocol::response::GithubRead> {
         use fleet_protocol::response::GithubRead;
-        if self.project.is_none() || !self.current() {
+        if self.project.is_none() || !self.credentials_current() {
             return Err(ServiceError::not_found("tracked GitHub repository"));
         }
         let broker = &self.service.inner.github;
@@ -1331,13 +1357,14 @@ pub(crate) mod tests {
         })
     }
 
-    async fn driver_fixture_with_config(mut github: fleet_github::Config) -> TestResult<Fixture> {
+    async fn test_kernel(
+        mut github: fleet_github::Config,
+        initial: Option<fleet_github::Token>,
+    ) -> TestResult<(tempfile::TempDir, Arc<crate::Kernel>, Arc<SwitchToken>)> {
         github.token_cache = Duration::ZERO;
         let home = tempfile::tempdir()?;
         let token = Arc::new(SwitchToken(
-            Mutex::new(fleet_github::StaticToken(Some(fleet_github::Token::new(
-                "synthetic-review-token",
-            )))),
+            Mutex::new(fleet_github::StaticToken(initial)),
             std::sync::atomic::AtomicUsize::new(0),
         ));
         let kernel = crate::Kernel::open_with_github(
@@ -1354,6 +1381,15 @@ pub(crate) mod tests {
         .await?;
         // No indexed worktrees exist, so the background driver stays idle.
         kernel.worktrees.github_snapshot().await?;
+        Ok((home, kernel, token))
+    }
+
+    async fn driver_fixture_with_config(github: fleet_github::Config) -> TestResult<Fixture> {
+        let (home, kernel, token) = test_kernel(
+            github,
+            Some(fleet_github::Token::new("synthetic-review-token")),
+        )
+        .await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while kernel.deps.github.status().auth != GithubAuth::Ready {
                 tokio::task::yield_now().await;

@@ -5547,10 +5547,17 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   The local person or a live local session with matching credential and
   dedicated process evidence and effective full access may read any tracked
   repository. Remote, internal and uncertain callers cannot use the method.
-  The poller indexes Ready projects by repository. The daemon checks the
-  current project source before the request and before delivery. It checks
-  session authority, repository membership and broker credential generation
-  again at the first socket write.
+  The caller rule controls access to the daemon's GitHub account. Tracking
+  limits accidental reads, not permissions. Before Fleet runs sessions that
+  must not use this account (hosted, multi-user or Slack turns), give this
+  read a separate permission or disable it.
+  The daemon uses the poller index as a hint. It binds the repository to
+  a Ready project with a matching current source before it calls GitHub.
+  Before each attempt to write the first reply byte, the daemon locks that
+  project against edits and removal and checks its source again, including
+  the local Git origin. It checks the broker credential generation and the
+  caller's effective full access at the write. If the socket is not ready,
+  the daemon releases the lock and repeats these checks when the writer wakes.
   The shared broker uses its background lane to respect the quota reserve
   and return a retry time instead of waiting through a rate stop. Each
   GraphQL page checks the canonical repository, PR number and head OID.

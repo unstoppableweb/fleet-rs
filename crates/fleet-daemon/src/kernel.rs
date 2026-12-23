@@ -689,13 +689,6 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
-        if let Some(scope) = &self.github {
-            tokio::select! {
-                biased;
-                error = self.stopped() => return Err(error),
-                checked = scope.recheck() => checked?,
-            }
-        }
         self.retry_guarded(caller, |guard, cx, retry| {
             ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
         })
@@ -747,7 +740,13 @@ impl LocalReadGuard {
             let result: ServiceResult<T> = tokio::select! {
                 biased;
                 error = self.stopped() => return Err(error),
-                result = poll_fn(|cx| attempt(self, cx, &mut retry)) => result,
+                result = async {
+                    let poll = |cx: &mut Context<'_>| attempt(self, cx, &mut retry);
+                    match &self.github {
+                        Some(scope) => scope.while_tracked(poll).await,
+                        None => poll_fn(poll).await,
+                    }
+                } => result,
             };
             if let Err(error) = &result
                 && error.code == fleet_protocol::ErrorCode::Unauthorized
@@ -772,7 +771,7 @@ impl LocalReadGuard {
     ) -> Poll<ServiceResult<T>> {
         self.check_time()?;
         if let Some(scope) = &self.github {
-            if !scope.current() {
+            if !scope.credentials_current() {
                 return Poll::Ready(Err(Self::github_refused()));
             }
             if matches!(caller, Caller::Person) {
@@ -795,7 +794,11 @@ impl LocalReadGuard {
                 self.github.is_none(),
                 |current, _| {
                     self.check_release(recheck(), selection == current)?;
-                    if self.github.as_ref().is_some_and(|scope| !scope.current()) {
+                    if self
+                        .github
+                        .as_ref()
+                        .is_some_and(|scope| !scope.credentials_current())
+                    {
                         return Err(Self::github_refused());
                     }
                     Ok(write(cx))
@@ -931,6 +934,7 @@ impl Kernel {
         }
         guard.github = Some(crate::github::ReadScope::new(
             self.deps.github.clone(),
+            Arc::clone(&self.projects),
             repo,
         )?);
         if !matches!(ctx.caller, Caller::Person) {

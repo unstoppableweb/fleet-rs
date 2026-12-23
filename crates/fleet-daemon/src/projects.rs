@@ -296,6 +296,10 @@ impl ProjectService {
         Ok(crate::paging::to_wire(paged, |p| p))
     }
 
+    pub(crate) async fn lock_source(&self, id: ProjectId) -> ledger::KeyGuard {
+        self.inner.locks.lock(prepare_lock_key(id)).await
+    }
+
     /// Fetches one project.
     pub async fn get(&self, id: ProjectId) -> ServiceResult<Project> {
         self.inner

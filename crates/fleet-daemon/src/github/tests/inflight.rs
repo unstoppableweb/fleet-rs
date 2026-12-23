@@ -165,17 +165,21 @@ pub(crate) async fn set_origin(
 #[tokio::test]
 async fn github_pr_view_before_project_indexing() -> TestResult {
     let stub = SlowGithub::start().await?;
-    let (_home, kernel, _driver, _row, _token) = driver_fixture_with_config(stub.config()).await?;
-    assert!(
-        kernel
-            .deps
-            .github
-            .inner
-            .projection
-            .read()
-            .repositories
-            .is_empty()
-    );
+    let (home, kernel, token) = test_kernel(stub.config(), None).await?;
+    until(|| token.1.load(std::sync::atomic::Ordering::Relaxed) > 0).await?;
+    let project = test_project(
+        home.path(),
+        ProjectSource::Remote {
+            url: "https://github.com/acme/widgets.git".into(),
+        },
+    )?;
+    kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertProject(project))
+        .await?;
+    assert_eq!(kernel.deps.github.status().auth, GithubAuth::NoToken);
+    *token.0.lock() = fleet_github::StaticToken(Some(fleet_github::Token::new("fixture")));
     stub.release.add_permits(1);
     let mut ctx = crate::ctx::RequestCtx::internal();
     ctx.caller = crate::ctx::Caller::Person;

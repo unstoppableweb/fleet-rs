@@ -2481,7 +2481,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             )
             .await
             .unwrap();
-        assert!(
+        assert_eq!(
             sessions
                 .update_settings(
                     child.id,
@@ -2491,7 +2491,9 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                     None
                 )
                 .await
-                .is_err()
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
         );
         let ctx = RequestCtx {
             caller: Caller::Session(SessionCaller {
