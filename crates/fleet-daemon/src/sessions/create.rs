@@ -9,6 +9,7 @@ use fleet_core::event::{ContentBlock, Provenance, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
+use fleet_core::session_credential::display_text;
 use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
@@ -189,7 +190,7 @@ fn default_title(harness: &HarnessRef, prompt: Option<&TurnInput>) -> CompactStr
             ContentBlock::Text { text } => text.lines().map(str::trim).find(|l| !l.is_empty()),
             _ => None,
         })
-        .map(|line| line.chars().take(TITLE_CHARS).collect::<CompactString>());
+        .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     from_prompt.unwrap_or_else(|| harness_name(harness))
 }
 
@@ -1115,9 +1116,10 @@ impl Env {
                 });
 
             let now = Timestamp::now();
-            let title = title
+            let mut title = title
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
+            fleet_core::session_credential::redact(&mut title);
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
             let session = Session {
                 pinned: false,

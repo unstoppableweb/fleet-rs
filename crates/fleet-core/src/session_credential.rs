@@ -1,5 +1,6 @@
 //! Session-scoped credentials supplied to agent processes.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -7,6 +8,9 @@ use data_encoding::HEXLOWER;
 use rand::RngExt as _;
 
 use crate::SessionId;
+use crate::event::{
+    ApprovalRequest, ApprovalSubject, ContentBlock, Decision, Item, ItemBody, Notice, TurnOutcome,
+};
 
 /// Environment variable fleetd sets on agent processes.
 pub const SESSION_CREDENTIAL_ENV: &str = "FLEET_SESSION_CREDENTIAL";
@@ -187,6 +191,206 @@ pub fn same_dir_checked_with(
 /// Secret length in bytes.
 pub const SESSION_SECRET_LEN: usize = 32;
 
+fn secrets(text: &str, mut visit: impl FnMut()) -> impl Iterator<Item = std::ops::Range<usize>> {
+    text.match_indices("ses_").filter_map(move |(start, _)| {
+        visit();
+        let dot = start + SessionId::PREFIX.len() + 1 + crate::ids::ENCODED_LEN;
+        let range = dot + 1..dot + 1 + SESSION_SECRET_LEN * 2;
+        let bytes = text.as_bytes();
+        (bytes.get(dot) == Some(&b'.')
+            && bytes.get(range.clone())?.iter().all(u8::is_ascii_hexdigit)
+            && text.get(start..dot)?.parse::<SessionId>().is_ok())
+        .then_some(range)
+    })
+}
+
+pub fn display_text(text: &str) -> Cow<'_, str> {
+    let mut clean = String::new();
+    let mut copied = 0;
+    for range in secrets(text, || {}) {
+        clean.push_str(&text[copied..range.start]);
+        clean.push_str("[redacted]");
+        copied = range.end;
+    }
+    if copied == 0 {
+        return text.into();
+    }
+    clean.push_str(&text[copied..]);
+    clean.into()
+}
+
+pub fn redact<T: AsRef<str> + From<String>>(text: &mut T) {
+    if let Cow::Owned(clean) = display_text(text.as_ref()) {
+        *text = clean.into();
+    }
+}
+
+pub(crate) fn clean_blocks(blocks: &[ContentBlock]) -> Cow<'_, [ContentBlock]> {
+    let mut result = Cow::Borrowed(blocks);
+    let mut full = Cow::Borrowed("");
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            full += text.as_str();
+        }
+    }
+    let mut ranges = secrets(&full, || {}).peekable();
+    if ranges.peek().is_none() {
+        return result;
+    }
+    let mut start = 0;
+    for block in result.to_mut() {
+        let ContentBlock::Text { text } = block else {
+            continue;
+        };
+        let end = start + text.len();
+        let mut clean = String::new();
+        while let Some(range) = ranges.peek().filter(|range| range.start < end) {
+            if range.start >= start {
+                clean.push_str(&full[start..range.start]);
+                clean.push_str("[redacted]");
+            }
+            start = end.min(range.end);
+            if range.end > end {
+                break;
+            }
+            ranges.next();
+        }
+        clean.push_str(&full[start..end]);
+        *text = clean;
+        start = end;
+    }
+    result
+}
+
+fn input(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => redact(text),
+        Value::Array(list) => list.iter_mut().for_each(input),
+        Value::Object(map) if map.keys().any(|key| secrets(key, || {}).next().is_some()) => {
+            *value = Value::String("[redacted]".into());
+        }
+        Value::Object(map) => map.values_mut().for_each(input),
+        _ => {}
+    }
+}
+
+pub fn notice(notice: &mut Notice) {
+    redact(&mut notice.message);
+    redact(&mut notice.code);
+    if let Some(limit) = &mut notice.limit {
+        redact(&mut limit.window);
+    }
+}
+
+pub fn outcome(outcome: &mut TurnOutcome) {
+    match outcome {
+        TurnOutcome::Failed { message, .. } => redact(message),
+        TurnOutcome::LimitReached { limit } => redact(limit),
+        _ => {}
+    }
+}
+
+pub fn item(item: &mut Item) {
+    match &mut item.body {
+        ItemBody::Message { content, .. } => {
+            if let Cow::Owned(clean) = clean_blocks(content) {
+                *content = clean;
+            }
+        }
+        ItemBody::Reasoning { text } | ItemBody::FocusedResponse { text } => redact(text),
+        ItemBody::ToolCall(call) => {
+            redact(&mut call.name);
+            redact(&mut call.title);
+            input(&mut call.input);
+            call.output.iter_mut().for_each(redact);
+        }
+        ItemBody::Plan {
+            entries,
+            markdown,
+            explanation,
+        } => {
+            for entry in entries {
+                redact(&mut entry.text);
+            }
+            markdown.iter_mut().chain(explanation).for_each(redact);
+        }
+        ItemBody::Notice(note) => notice(note),
+        ItemBody::TurnEnd(end) => outcome(end),
+        _ => {}
+    }
+}
+
+pub fn decision(decision: &mut Decision) {
+    match decision {
+        Decision::Selected {
+            option, message, ..
+        } => {
+            redact(option);
+            message.iter_mut().for_each(redact);
+        }
+        Decision::Answered { text } => redact(text),
+        Decision::Answers { answers } => {
+            for answer in answers {
+                redact(&mut answer.question);
+                if let crate::question::Reply::Given {
+                    chosen,
+                    text,
+                    notes,
+                } = &mut answer.reply
+                {
+                    chosen.iter_mut().chain(text).chain(notes).for_each(redact);
+                }
+            }
+        }
+        Decision::Cancelled => {}
+    }
+}
+
+pub fn displayable_approval(request: &mut ApprovalRequest) -> bool {
+    for option in &mut request.options {
+        if secrets(&option.id, || {}).next().is_some() {
+            return false;
+        }
+        redact(&mut option.label);
+    }
+    match &mut request.subject {
+        ApprovalSubject::Tool {
+            name,
+            title,
+            input: args,
+            ..
+        } => {
+            redact(name);
+            redact(title);
+            input(args);
+        }
+        ApprovalSubject::Plan { plan } => redact(plan),
+        ApprovalSubject::Question { prompt } => redact(prompt),
+        ApprovalSubject::Questions { questions, .. } => {
+            for question in questions {
+                if secrets(&question.id, || {}).next().is_some() {
+                    return false;
+                }
+                redact(&mut question.header);
+                redact(&mut question.prompt);
+                question.placeholder.iter_mut().for_each(redact);
+                if let crate::question::QuestionInput::Choice { options, .. } = &mut question.input
+                {
+                    for choice in options {
+                        if secrets(&choice.label, || {}).next().is_some() {
+                            return false;
+                        }
+                        choice.description.iter_mut().for_each(redact);
+                        choice.preview.iter_mut().for_each(redact);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// A session identifier and its private, session-scoped secret.
 #[derive(Clone)]
 pub struct SessionCredential {
@@ -312,6 +516,22 @@ pub(crate) mod tests {
     use crate::SessionId;
 
     const SECRET: [u8; SESSION_SECRET_LEN] = [0xab; SESSION_SECRET_LEN];
+
+    #[test]
+    fn credential_text_is_linear_and_preserves_ordinary_ids() {
+        let id = SessionId::new();
+        let ordinary = format!("{id}. ").repeat(32_768);
+        assert_eq!(ordinary.len(), 1 << 20);
+        let mut visits = 0;
+        assert_eq!(secrets(&ordinary, || visits += 1).count(), 0);
+        assert_eq!(visits, 32_768);
+        assert!(matches!(display_text(&ordinary), Cow::Borrowed(_)));
+        let value = format!("{id}.{}", "aB".repeat(32));
+        assert_eq!(
+            display_text(&format!("λ{value}{value}0 {id}")),
+            format!("λ{id}.[redacted]{id}.[redacted]0 {id}")
+        );
+    }
 
     #[test]
     fn credential_env_value_round_trips_and_accepts_uppercase_hex() {

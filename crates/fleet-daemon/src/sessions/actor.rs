@@ -98,6 +98,7 @@ use fleet_core::plan::{self, PendingPlan, PlanAnswer, PlanImplement};
 use super::env::AttemptOutcome;
 use fleet_core::handoff::InputOrigin;
 use fleet_core::question::{self, Question, QuestionDelivery, Unanswered};
+use fleet_core::session_credential as scrub;
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{
     Capabilities, Change, ItemId, OperationId, ProjectId, RequestId, SessionEvent, SessionId,
@@ -744,8 +745,9 @@ impl Emitter {
     pub(super) async fn retain_notice(
         &mut self,
         store: &fleet_store::Store,
-        notice: Notice,
+        mut notice: Notice,
     ) -> ServiceResult<()> {
+        scrub::notice(&mut notice);
         let item = Item {
             id: ItemId::new(),
             turn: None,
@@ -796,7 +798,12 @@ impl Emitter {
         self.emit(kind);
     }
 
-    fn emit_at(&mut self, kind: EventKind, at: Timestamp) {
+    fn emit_at(&mut self, mut kind: EventKind, at: Timestamp) {
+        match &mut kind {
+            EventKind::Notice { notice } => scrub::notice(notice),
+            EventKind::ApprovalResolved { decision, .. } => scrub::decision(decision),
+            _ => {}
+        }
         self.seq += 1;
         self.bus.publish(EventBody::Session {
             project: self.project,
@@ -2664,6 +2671,7 @@ impl Actor {
                     created_at: None,
                     source: None,
                 };
+                scrub::item(&mut item);
                 let id = item.id;
                 // Stored first, after the items before it; only a stored
                 // response is published or answers the turn, so a refused
@@ -3798,6 +3806,7 @@ impl Actor {
     /// (`fleet session compact --wait`, `fleet_session_wait`) is released.
     /// The turn never started, so there is no turn record to close.
     fn skip_compact(&mut self, turn: TurnId, why: &str) {
+        let why = scrub::display_text(why);
         let message = format!("the queued compaction (turn {turn}) did not start: {why}");
         self.emitter.emit(EventKind::Notice {
             notice: Notice {
@@ -5803,6 +5812,7 @@ impl Actor {
                     .focus_originals
                     .restore(late_echo.unwrap_or(id), &mut item);
                 if restored {
+                    scrub::item(&mut item);
                     self.pending.upsert(item.clone(), self.flush_interval);
                     Box::pin(self.flush_items()).await;
                 }
@@ -8720,6 +8730,9 @@ impl Actor {
         if let Some(limit) = &notice.limit {
             self.quota_banners.remove(&limit.window);
         }
+        if notice.severity == Severity::Error {
+            scrub::notice(&mut notice);
+        }
         let kept = (notice.severity == Severity::Error).then(|| KeptError {
             item: ItemId::new(),
             code: notice.code.clone(),
@@ -9817,12 +9830,25 @@ impl Actor {
         .await;
     }
 
-    async fn on_approval_requested(&mut self, request: ApprovalRequest) {
+    async fn on_approval_requested(&mut self, mut request: ApprovalRequest) {
         if self.auto_respond(&request).await {
             return;
         }
         let turn = request.turn;
         let pending = PendingApproval::of(&request);
+        if !scrub::displayable_approval(&mut request) {
+            let id = request.id;
+            let handle = Arc::clone(&self.live.handle);
+            if pending.blocks()
+                && self
+                    .drive_approval(async move { handle.respond(id, Decision::Cancelled).await })
+                    .await
+                    .is_err()
+            {
+                self.fault = Some("could not cancel an approval with a private reply key".into());
+            }
+            return;
+        }
         if pending.plan && self.live.row.lock().parent.is_some() {
             // A delegate: its plan already went to the delegating session as
             // the turn's answer (the plan item is the report), and nobody
@@ -9960,6 +9986,7 @@ impl Actor {
         source: TurnEndSource,
         history_proven: bool,
     ) {
+        scrub::outcome(&mut outcome);
         #[cfg(test)]
         self.env.turn_settlement_gate.pause(self.id).await;
         self.focus_originals.end_turn(turn);
@@ -11484,13 +11511,14 @@ impl Actor {
 
     async fn finish_exit(
         &mut self,
-        error: Option<String>,
+        mut error: Option<String>,
         confirmed: bool,
         teardown_unconfirmed: bool,
     ) {
         if self.finished {
             return;
         }
+        error.iter_mut().for_each(scrub::redact);
         self.finish_acp_mail(true);
         if confirmed && let Some(turn) = self.provider_turn {
             Box::pin(self.write_provider_fence(turn, true)).await;
@@ -11663,6 +11691,7 @@ impl Actor {
         }
         let report_wait = report_wait && (!codex || self.failed.is_none() && error.is_none());
         let park = codex && report_wait && resumable;
+        self.failed.iter_mut().for_each(scrub::redact);
         let terminal = match requested {
             _ if park => SessionState::Parked,
             _ if report_wait => SessionState::Failed {
@@ -12179,6 +12208,7 @@ impl Actor {
             .or_else(|| self.orders.known.get(&item.id).copied())
             .or_else(|| order.as_ref().and_then(ApprovalItemOrder::get));
         if item.order.is_some() {
+            scrub::item(&mut item);
             self.emitter.emit(EventKind::ItemUpserted { item });
         }
     }
@@ -12222,7 +12252,7 @@ impl Actor {
 
     async fn on_item_with_display(
         &mut self,
-        item: Item,
+        mut item: Item,
         display: Option<ToolStatus>,
         approval_order: Option<ApprovalItemOrder>,
     ) {
@@ -12231,9 +12261,6 @@ impl Actor {
             .counters
             .item_upserts
             .fetch_add(1, Ordering::Relaxed);
-        let Some(mut item) = self.offload_large_output(item).await else {
-            return;
-        };
         if let ItemBody::AccountTransition(change) = &mut item.body {
             change.from_label = None;
             change.to_label = None;
@@ -12254,6 +12281,9 @@ impl Actor {
             // never a steer, nor a later item that copies the context's text.
             content.clone_from(original);
         }
+        let Some(mut item) = self.offload_large_output(item).await else {
+            return;
+        };
         if matches!(
             &item.body,
             ItemBody::Message {
@@ -12536,13 +12566,14 @@ impl Actor {
     /// written the item is kept as is (the harness sink already bounds
     /// previews, so this only matters for an adapter that bypasses it).
     /// `None` only if the blocking task panicked with the item inside it.
-    async fn offload_large_output(&self, item: Item) -> Option<Item> {
+    async fn offload_large_output(&self, mut item: Item) -> Option<Item> {
         let large = matches!(
             &item.body,
             ItemBody::ToolCall(call)
                 if call.output.as_ref().is_some_and(|o| o.len() > crate::blobs::OFFLOAD_ABOVE)
         );
         if !large {
+            scrub::item(&mut item);
             return Some(item);
         }
         let dir = self.env.deps.paths.blobs.clone();

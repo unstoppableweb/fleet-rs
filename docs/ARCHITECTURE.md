@@ -4769,6 +4769,11 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
 
 ### Transcripts (modelled on T3 Code and Zed, not Canopy)
 
+For new transcript items, Fleet replaces the secret in a printed Fleet session
+credential with `[redacted]` before storing or publishing the whole item.
+This applies to any session ID. Streaming deltas remain lossy and unchanged.
+A live view can show the value for a moment; stored and remote text is clean.
+
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
 heaps). fleet follows T3 Code's event-sourced upserts and Zed's entry-level UI

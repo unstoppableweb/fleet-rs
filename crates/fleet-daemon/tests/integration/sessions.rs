@@ -850,8 +850,10 @@ async fn focus_mode_hides_its_note_and_the_tool_writes_a_focused_response() {
     };
     assert!(row.focus);
     let mut sub = rig.subscribe();
-    let own = format!("mine {NOTE}");
-    for text in ["hello", own.as_str()] {
+    let foreign = SessionId::new();
+    let input = format!("mine {foreign}.{} {NOTE}", "b".repeat(64));
+    let own = format!("mine {foreign}.[redacted] {NOTE}");
+    for text in ["hello", input.as_str()] {
         let turn = rig.send(s.id, text).await.expect("send");
         wait::turn_ended(&rig.kernel, s.id, turn).await;
     }
@@ -902,7 +904,7 @@ async fn focus_mode_hides_its_note_and_the_tool_writes_a_focused_response() {
             serde_json::from_str::<serde_json::Value>(&out.text).expect("json")
         }
     };
-    let out = call(serde_json::json!({"text": "  The build is green.  "})).await;
+    let out = call(serde_json::json!({"text": format!("  {input}  ")})).await;
     assert_eq!(out["ok"], true, "{out}");
     let id: fleet_core::ItemId = serde_json::from_value(out["item"].clone()).expect("an item id");
     let written = rig
@@ -911,12 +913,7 @@ async fn focus_mode_hides_its_note_and_the_tool_writes_a_focused_response() {
         .into_iter()
         .find(|item| item.id == id)
         .expect("the focused response is stored");
-    assert_eq!(
-        written.body,
-        ItemBody::FocusedResponse {
-            text: "The build is green.".into()
-        }
-    );
+    assert_eq!(written.body, ItemBody::FocusedResponse { text: own });
     let empty = call(serde_json::json!({"text": "   "})).await;
     assert_eq!(empty["error"]["code"], "invalid_request", "{empty}");
 }
@@ -16083,6 +16080,14 @@ async fn blocking_questions_are_checked_answered_and_secrets_never_reach_events(
             .any(|t| t.contains("[answers -> planet: Mercury\ntoken: s3cr3t]")),
         "{replies:?}"
     );
+    let key = format!("{}.{}", SessionId::new(), "d".repeat(64));
+    let ask = ASK.replace('\n', "").replace("planet", &key);
+    rig.send(session.id, &format!("!ask {ask}")).await.unwrap();
+    let events = collect_until(&mut sub, |label| {
+        matches!(label, "approval_requested" | "approval_resolved")
+    })
+    .await;
+    assert_eq!(resolved_decision(&events), Decision::Cancelled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

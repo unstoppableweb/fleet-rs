@@ -17333,7 +17333,21 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         .unwrap();
     let mut item = projected_tool(ToolStatus::AwaitingApproval);
     let mut final_item = projected_tool(ToolStatus::Running);
-    let other = projected_tool(ToolStatus::Denied);
+    let mut other = projected_tool(ToolStatus::Denied);
+    let foreign = SessionId::new();
+    let printed = format!("{foreign}.{}", "a1".repeat(32));
+    let clean = format!("{foreign}.[redacted]");
+    for raw in [&mut item, &mut final_item, &mut other] {
+        let ItemBody::ToolCall(call) = &mut raw.body else {
+            unreachable!()
+        };
+        call.output = Some(printed.clone());
+        call.input = json!({"args": [printed]});
+    }
+    let check = |call: &fleet_core::event::ToolCall| {
+        assert_eq!(call.output.as_deref(), Some(clean.as_str()));
+        assert_eq!(call.input, json!({"args": [clean]}));
+    };
     let [id, final_id, other_id] = [item.id, final_item.id, other.id];
     for raw in [&item, &final_item] {
         sink.emit(EventKind::ItemUpserted { item: raw.clone() })
@@ -17344,7 +17358,7 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         matches!(event,
         EventBody::Session { event, .. } if event.session == session && matches!(&event.kind,
             EventKind::ItemUpserted { item } if item.id == id && matches!(&item.body,
-                ItemBody::ToolCall(call) if call.status == status)))
+                ItemBody::ToolCall(call) if { check(call); call.status == status })))
     };
     restart_event(&mut sub, |event| {
         is_status(event, final_id, ToolStatus::Running)
@@ -17373,6 +17387,15 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         .unwrap()
         .unwrap();
     let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    for tool in [id, final_id, other_id] {
+        let row = fleet_store::items::get(&db, session, tool)
+            .unwrap()
+            .unwrap();
+        let ItemBody::ToolCall(call) = &row.item.body else {
+            panic!("expected tool row")
+        };
+        check(call);
+    }
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     store.try_write_nowait(WriteCmd::Batch(Vec::new())).unwrap();
     wait_for("the writer to take the blocked command", || async {
@@ -17465,6 +17488,7 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         let ItemBody::ToolCall(call) = &row.body else {
             panic!("expected stored tool")
         };
+        check(call);
         call.status
     });
     assert_eq!(
