@@ -573,10 +573,10 @@ pub struct Removal {
 }
 
 fn delete_checkout(path: &Path) -> io::Result<bool> {
-    let pin = same_file::Handle::from_path(path).ok();
-    remove_dir_all_repairing(path)?;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
+    let pin = same_file::Handle::from_path(path).ok();
+    remove_dir_all_repairing(path)?;
     #[cfg(unix)]
     let links = pin.and_then(|dir| dir.as_file().metadata().ok().map(|meta| meta.nlink()));
     #[cfg(windows)]
