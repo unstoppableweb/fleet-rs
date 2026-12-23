@@ -109,12 +109,7 @@ pub async fn preflight_keep(
             "checkout index",
         ));
     }
-    if tokio::fs::symlink_metadata(path.join(".gitmodules"))
-        .await
-        .is_ok()
-    {
-        return Err(submodule_error(".gitmodules", "checkout"));
-    }
+    refuse_gitmodules(tokio::fs::symlink_metadata(path.join(".gitmodules")).await)?;
 
     let pathspecs = literal_pathspecs(keep);
     let mut index_args = vec![
@@ -134,6 +129,15 @@ pub async fn preflight_keep(
         return Err(tracked_keep_error(offending, "checkout index"));
     }
     Ok(())
+}
+
+/// Only a missing `.gitmodules` means that the checkout has none.
+fn refuse_gitmodules<T>(found: std::io::Result<T>) -> Result<(), GitError> {
+    match found {
+        Ok(_) => Err(submodule_error(".gitmodules", "checkout")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(GitError::io("check .gitmodules in the checkout", error)),
+    }
 }
 
 /// Resets `path` to the existing `branch` under a held mirror [`RepoGuard`],
