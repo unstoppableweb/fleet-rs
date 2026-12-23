@@ -2830,6 +2830,7 @@ pub(crate) async fn open(
                             slot,
                             ForkDispatch {
                                 source,
+                                guard: &guard,
                                 late: late_fork.clone(),
                                 proof,
                             },
@@ -2837,7 +2838,7 @@ pub(crate) async fn open(
                         .await
                     }
                     _ => Ok((
-                        new_session(&launch, &cwd, mcp_servers, meta, &dirs).await?,
+                        new_session(&launch, &cwd, mcp_servers, meta, &dirs, &guard).await?,
                         slot,
                     )),
                 }
@@ -3414,6 +3415,7 @@ async fn new_session(
     mcp_servers: Vec<McpServer>,
     meta: Option<acp::Meta>,
     dirs: &[CheckedDir],
+    guard: &NewGuard,
 ) -> Result<Opened, HarnessError> {
     let Launch {
         cx,
@@ -3422,22 +3424,22 @@ async fn new_session(
         tuning,
         ..
     } = launch;
-    // Built (and the plugin folders checked) again for the retry after
-    // authentication.
-    let request = |additional| {
-        NewSessionRequest::new(cwd.to_path_buf())
+    // Check folders, ingress, and admission before each session/new send.
+    let send_new = || async {
+        let additional = sent_dirs_blocking(dirs).await?;
+        guard.confirm_ingress()?;
+        let req = NewSessionRequest::new(cwd.to_path_buf())
             .additional_directories(additional)
             .mcp_servers(mcp_servers.clone())
-            .meta(meta.clone())
+            .meta(meta.clone());
+        rpc_with_variants::<acp::NewSessionResponse>(launch, "session/new", &req, None).await
     };
-    let new = |request| async move {
-        rpc_with_variants::<acp::NewSessionResponse>(launch, "session/new", &request, None).await
-    };
-    let (response, variants) = match new(request(sent_dirs_blocking(dirs).await?)).await {
+    let (response, variants) = match send_new().await {
         Err(HarnessError::Auth(message)) if agent.auth_method.is_some() => {
             // An agent-type method that needs no human (API key in env, ...):
             // authenticate once and retry.
             let method = agent.auth_method.clone().unwrap_or_default();
+            guard.confirm_ingress()?;
             check_admission(launch.open_check.as_ref())?;
             rpc(
                 tuning.new_session_timeout,
@@ -3453,7 +3455,7 @@ async fn new_session(
                 }
                 other => other,
             })?;
-            new(request(sent_dirs_blocking(dirs).await?)).await?
+            send_new().await?
         }
         other => other?,
     };
@@ -3477,11 +3479,15 @@ async fn fork_session(
 ) -> Result<(Opened, Slot), HarnessError> {
     let ForkDispatch {
         source,
+        guard,
         late,
         proof,
     } = dispatch;
+    let additional = sent_dirs_blocking(dirs).await?;
+    guard.confirm_ingress()?;
+    check_admission(launch.open_check.as_ref())?;
     let request = ForkSessionRequest::new(source.to_owned(), cwd.to_path_buf())
-        .additional_directories(sent_dirs_blocking(dirs).await?)
+        .additional_directories(additional)
         .mcp_servers(mcp_servers)
         .meta(meta);
     let request = launch.cx.prepare_request(request);
@@ -3563,6 +3569,7 @@ async fn fork_session(
 
 struct ForkDispatch<'a> {
     source: &'a str,
+    guard: &'a NewGuard,
     late: Option<Arc<LateFork>>,
     proof: Arc<DispatchProof>,
 }
@@ -3885,7 +3892,17 @@ fn sent_dirs(dirs: &[CheckedDir]) -> Result<Vec<PathBuf>, HarnessError> {
         .collect()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static SENT_DIRS_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 async fn sent_dirs_blocking(dirs: &[CheckedDir]) -> Result<Vec<PathBuf>, HarnessError> {
+    #[cfg(test)]
+    if let Ok((hit, go)) = SENT_DIRS_GATE.try_with(Clone::clone) {
+        hit.notify_one();
+        go.notified().await;
+    }
     if dirs.is_empty() {
         return Ok(Vec::new());
     }
