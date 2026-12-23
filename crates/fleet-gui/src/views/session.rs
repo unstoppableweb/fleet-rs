@@ -129,8 +129,12 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
     use serde_json::Value;
     use std::fmt::Write as _;
     const FILE_LIST: usize = 0;
-    let escape = |raw: &str, multiline: bool| {
-        let keep = |ch: char| "\"'\\\u{fe0f}".contains(ch) || multiline && "\n\t".contains(ch);
+    // Characters that stay as they are, by the kind of text.
+    const LINE: &str = "\"'\\";
+    const COMMAND: &str = "\"'\\\n\t";
+    const PROSE: &str = "\"'\\\n\t\u{fe0f}";
+    let escape = |raw: &str, keep: &str| {
+        let keep = |ch: char| keep.contains(ch);
         let mut out = String::with_capacity(raw.len());
         for piece in raw.split_inclusive(keep) {
             let body = piece.strip_suffix(keep).unwrap_or(piece);
@@ -141,7 +145,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
     };
     let (mut omitted, mut warnings, mut files) = (Vec::new(), Vec::new(), Vec::new());
     let mut text = ApprovalText::default();
-    let (name, input, title, prompt) = match &request.subject {
+    let (name, input, title, keep) = match &request.subject {
         ApprovalSubject::Tool {
             name,
             input,
@@ -158,16 +162,16 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                 ToolKind::Other => "use this tool",
             };
             text.detail = format!("wants permission to {verb}");
-            (name.as_str(), input, title.as_str(), false)
+            (name.as_str(), input, title.as_str(), LINE)
         }
-        ApprovalSubject::Question { prompt } => (prompt.as_str(), &Value::Null, "", true),
-        _ => ("", &Value::Null, "", false),
+        ApprovalSubject::Question { prompt } => (prompt.as_str(), &Value::Null, "", PROSE),
+        _ => ("", &Value::Null, "", LINE),
     };
     let plan = proposed_plan(request);
     let heading = plan.and_then(fleet_core::plan::title).unwrap_or("");
     let heading = if heading.len() <= 80 { heading } else { "" };
-    text.name = escape(if plan.is_some() { heading } else { name }, prompt);
-    text.plan = plan.map(|body| escape(body, true));
+    text.name = plan.map_or_else(|| escape(name, keep), |_| escape(heading, PROSE));
+    text.plan = plan.map(|body| escape(body, PROSE));
     text.options.clone_from(&request.options);
     match input {
         Value::Object(map) if !map.is_empty() => {
@@ -187,13 +191,13 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                             (Some(path), None) => format!("{kind} {path}"),
                             _ => file.to_string(),
                         };
-                        files.push(escape(&line, false));
+                        files.push(escape(&line, LINE));
                     }
                 }
                 let other = || raw.is_some_and(|dir| Path::new(dir) != cwd);
                 let warning = match key.as_str() {
                     "file_path" | "path" | "notebook_path" if raw.is_some() => {
-                        let path = escape(raw.unwrap_or_default(), false);
+                        let path = escape(raw.unwrap_or_default(), LINE);
                         let _ = writeln!(text.targets, "{key}: {path}");
                         continue;
                     }
@@ -213,11 +217,11 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                     _ => {
                         let fold = listed && !expanded;
                         let dest = if fold { &mut omitted } else { &mut fields };
-                        dest.push(escape(&format!("{key}: {value}"), false));
+                        dest.push(escape(&format!("{key}: {value}"), LINE));
                         continue;
                     }
                 };
-                let detail = (!value.is_boolean()).then(|| escape(&format!(": {value}"), false));
+                let detail = (!value.is_boolean()).then(|| escape(&format!(": {value}"), LINE));
                 warnings.push((warning, detail.unwrap_or_default()));
             }
             text.fields = fields.join("\n");
@@ -226,7 +230,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         Value::Null | Value::String(_) | Value::Object(_) => text.main.push_str(title),
         other => text.main = other.to_string(),
     }
-    text.main = escape(&text.main, true);
+    text.main = escape(&text.main, COMMAND);
     text.files = u32::try_from(files.len()).unwrap_or(u32::MAX);
     let labels: usize = warnings.iter().map(|(name, _)| name.len() + 1).sum();
     let mut left = 65536usize.saturating_sub(labels);
@@ -249,7 +253,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         limit
     };
     for option in &mut text.options {
-        let mut label = escape(&option.label, false);
+        let mut label = escape(&option.label, LINE);
         if cut(usize::MAX, &mut label) {
             let allow = option.effect.allows();
             (if allow { "Allow" } else { "Deny" }).clone_into(&mut label);
@@ -4069,8 +4073,9 @@ mod tests {
         request.subject = ApprovalSubject::Plan { plan: bad.into() };
         let plan = approval_text(&request, Path::new(""), true).plan.unwrap();
         assert!(text.targets.contains(" -> "));
-        let multi = "é試e\u{301}\u{26a0}\u{fe0f}\n\t\\r\\u{202e}\\u{2028}\\u{2029}\\u{200b}";
-        assert!(text.main == multi && plan == multi);
+        let prose = "é試e\u{301}\u{26a0}\u{fe0f}\n\t\\r\\u{202e}\\u{2028}\\u{2029}\\u{200b}";
+        let multi = prose.replace('\u{fe0f}', r"\u{fe0f}");
+        assert!(text.main == multi && plan == prose);
         let single = multi.replace('\n', r"\n").replace('\t', r"\t");
         for (part, count) in [(text.targets, 4), (text.fields, 5), (text.warnings, 1)] {
             assert_eq!(part.matches(&single).count(), count);
