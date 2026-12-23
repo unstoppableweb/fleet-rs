@@ -309,6 +309,61 @@ async fn project_removal_checks_approvals_at_write_time() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_selection_requires_a_current_owner() {
+    use crate::plugins::{install_notes, notes_patch};
+    use fleet_daemon::plugins::SelectionChange;
+    use fleet_store::forks::{CommitFence, CommitPause, CommitStage};
+    use fleet_store::{SelectionScope, WriteCmd};
+
+    for existing in [false, true] {
+        let rig = rig().await;
+        let project = rig.project;
+        let source = TempDir::new().unwrap();
+        let digest = install_notes(&rig.kernel, &source.path().join("notes")).await;
+        let plugins = &rig.kernel.deps.plugins;
+        let change = |mode| SelectionChange::Patch(notes_patch(&digest, mode));
+        if existing {
+            plugins
+                .change_project_selection(project, change("declared"))
+                .await
+                .unwrap();
+        }
+        let store = &rig.kernel.deps.store;
+        let limit = Duration::from_secs(10);
+        let fence = Arc::new(CommitFence::new(tokio::time::Instant::now() + limit));
+        let (pause, (entered, release)) = CommitPause::new(CommitStage::BeforeClaim);
+        fence.set_pause(pause);
+        let delete = store.write_fork(WriteCmd::DeleteProject(project), fence, None);
+        let update = async {
+            tokio::time::timeout(limit, entered).await.unwrap().unwrap();
+            let queued = async {
+                crate::wait::wait_for_within("project selection", limit, || async {
+                    (store.stats().queue_depth > 0).then_some(())
+                })
+                .await;
+                release.send(()).unwrap();
+            };
+            let write = plugins.change_project_selection(project, change("tools_only"));
+            let (result, ()) = tokio::join!(write, queued);
+            assert_eq!(
+                result.unwrap_err().code,
+                fleet_protocol::ErrorCode::Conflict
+            );
+        };
+        let (deleted, ()) = tokio::join!(delete, update);
+        deleted.unwrap();
+        let scope = SelectionScope::Project(project);
+        assert_eq!(
+            store
+                .read(move |conn| fleet_store::plugins::selection(conn, scope))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_update_keeps_deleted_project_selection_absent() {
     use crate::plugins::{install_notes, notes_patch};
     use fleet_daemon::plugins::SelectionChange;

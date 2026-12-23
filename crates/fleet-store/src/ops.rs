@@ -555,9 +555,14 @@ pub enum WriteCmd {
         /// The selection.
         record: SelectionRecord,
     },
+    InsertPluginSelection {
+        scope: SelectionScope,
+        record: SelectionRecord,
+    },
     UpdatePluginSelection {
         scope: SelectionScope,
         record: SelectionRecord,
+        required: bool,
     },
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
@@ -1044,10 +1049,16 @@ pub(crate) enum Op {
         data: String,
         updated_at: i64,
     },
+    InsertPluginSelection {
+        scope: SelectionScope,
+        data: String,
+        updated_at: i64,
+    },
     UpdatePluginSelection {
         scope: SelectionScope,
         data: String,
         updated_at: i64,
+        required: bool,
     },
     DeletePluginSelection {
         scope: &'static str,
@@ -1762,10 +1773,20 @@ impl WriteCmd {
                 data: serde_json::to_string(&record)?,
                 updated_at: now.as_millis(),
             },
-            Self::UpdatePluginSelection { scope, record } => Op::UpdatePluginSelection {
+            Self::InsertPluginSelection { scope, record } => Op::InsertPluginSelection {
                 scope,
                 data: serde_json::to_string(&record)?,
                 updated_at: now.as_millis(),
+            },
+            Self::UpdatePluginSelection {
+                scope,
+                record,
+                required,
+            } => Op::UpdatePluginSelection {
+                scope,
+                data: serde_json::to_string(&record)?,
+                updated_at: now.as_millis(),
+                required,
             },
             Self::DeletePluginSelection(scope) => Op::DeletePluginSelection {
                 scope: scope.tag(),
@@ -3070,12 +3091,28 @@ impl Op {
                      updated_at = excluded.updated_at",
                 )?
                 .execute(params![scope, id, data, updated_at])?,
-            Self::UpdatePluginSelection { scope, data, updated_at } => conn
-                .prepare_cached(
+            Self::InsertPluginSelection { scope, data, updated_at } => {
+                let rows = conn.prepare_cached(
+                    "INSERT INTO plugin_selections (scope, scope_id, data, updated_at) \
+                     SELECT ?1, ?2, ?3, ?4 WHERE \
+                     (?1 = 'project' AND EXISTS (SELECT 1 FROM projects WHERE id = ?2)) OR \
+                     (?1 = 'session' AND EXISTS (SELECT 1 FROM sessions WHERE id = ?2))",
+                )?.execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?;
+                if rows == 0 {
+                    return Err(StoreError::Constraint("plugin selection owner no longer exists".into()));
+                }
+                rows
+            }
+            Self::UpdatePluginSelection { scope, data, updated_at, required } => {
+                let rows = conn.prepare_cached(
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
                      WHERE scope = ?1 AND scope_id = ?2",
-                )?
-                .execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?,
+                )?.execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?;
+                if *required && rows == 0 {
+                    return Err(StoreError::Constraint("plugin selection no longer exists".into()));
+                }
+                rows
+            }
             Self::DeletePluginSelection { scope, id } => conn
                 .prepare_cached("DELETE FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2")?
                 .execute(params![scope, id])?,
