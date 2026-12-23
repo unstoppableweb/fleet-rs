@@ -219,6 +219,11 @@ async fn sweep_yields_to_live_late_and_promoted_keys() -> Result<()> {
     keys.sort_unstable();
     assert_eq!(keys, [0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     assert!(updates.try_recv().is_err());
+    sched.mark_sweep(14, rig.dir("checkout")?);
+    assert!(sched.stats().sweep_active);
+    sched.mark_dirty(14, rig.dir("checkout")?, Priority::Visible);
+    assert!(!sched.stats().sweep_active);
+    tokio::time::timeout(SIGNAL_WAIT, sched.wait_idle()).await?;
     Ok(())
 }
 

@@ -2025,11 +2025,15 @@ async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResul
             .finish(),
     );
     let mut sub = env.subscribe()?;
+    let mut idle_events = env.subscribe()?;
+    std::fs::write(service.get(ids[0]).await?.path.join("root.txt"), "edit")?;
     std::fs::write(service.get(live).await?.path.join("root.txt"), "new")?;
     env.watch
         .emit(&project.mirror_path, fleet_git::WatchEvent::Overflow)
         .await;
     wait_status_event(&mut sub, live, "leased checkout").await?;
+    let changed = wait_status_event(&mut idle_events, ids[0], "idle checkout").await?;
+    assert_eq!(changed.unstaged, 1);
     tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
     let after = env.log.dirs_of("status");
     assert_eq!(before.len(), ids.len());
