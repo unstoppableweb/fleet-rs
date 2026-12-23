@@ -454,6 +454,11 @@ pub fn codex_command_approval(item: Option<ItemId>) -> ApprovalRequest {
 /// A pending approval to run `command`, with the usual four choices.
 #[must_use]
 pub fn approval_for(command: &str) -> ApprovalRequest {
+    approval_with(serde_json::json!({ "command": command, "description": "Run the build" }))
+}
+
+pub(crate) fn approval_with(input: serde_json::Value) -> ApprovalRequest {
+    let command = input["command"].as_str().unwrap_or("Run the build");
     ApprovalRequest {
         id: RequestId::new(),
         turn: TurnId::new(),
@@ -462,7 +467,7 @@ pub fn approval_for(command: &str) -> ApprovalRequest {
             name: "Bash".into(),
             tool_kind: ToolKind::Execute,
             title: command.into(),
-            input: serde_json::json!({ "command": command, "description": "Run the build" }),
+            input,
         },
         options: vec![
             ApprovalOption {

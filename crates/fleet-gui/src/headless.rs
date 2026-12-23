@@ -714,6 +714,33 @@ pub fn render_session_shots(dir: &Path) -> Result<Vec<PathBuf>> {
             turn: TurnId::new(),
         },
     );
+    app.type_in_composer("");
+    let folder = serde_json::json!({
+        "command": "make build", "cwd": "/work/other", "dangerouslyDisableSandbox": true
+    });
+    let unknown = serde_json::json!({"command": "make build", "target": {"name": "staging"}});
+    let long = serde_json::json!({"command": "echo item ".repeat(1000)});
+    for (case, input) in [
+        ("folder", folder),
+        ("unknown", unknown),
+        ("long", long.clone()),
+        ("open", long),
+    ] {
+        let request = sample::approval_with(input);
+        let request_id = request.id;
+        app.deliver_pending_approvals(id, vec![request]);
+        if case == "open" {
+            let view = app.window.read_with(&app.cx, Workspace::session_view)?;
+            view.update(&mut app.cx, |view, cx| view.show_all(request_id, cx));
+        }
+        for theme in ["light", "dark"] {
+            let path = dir.join(format!("approval-{case}-{theme}.png"));
+            app.screenshot(&path)?;
+            written.push(path);
+            app.toggle_theme();
+        }
+        app.open_transcript(sample::showcase(), Some("older".into()))?;
+    }
     let request = sample::approval_for("cargo build --release && ./scripts/deploy.sh staging");
     app.deliver(
         id,
@@ -723,7 +750,6 @@ pub fn render_session_shots(dir: &Path) -> Result<Vec<PathBuf>> {
             EventKind::ApprovalRequested { request },
         )],
     );
-    app.type_in_composer("");
     for theme in ["light", "dark"] {
         if theme == "dark" {
             app.toggle_theme();
