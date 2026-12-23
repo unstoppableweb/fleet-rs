@@ -2498,6 +2498,9 @@ impl Actor {
             self.end_adopted_turn();
         }
         self.drain_close_replies(deadline).await;
+        if lost.is_none() {
+            self.end_adopted_turn();
+        }
         if let Some(unload) = &self.unload
             && !unload.quarantine.process_stopping()
         {
@@ -2604,6 +2607,9 @@ impl Actor {
     /// else can end that turn, and a stopped session must not keep running
     /// commands in its worktree.
     async fn teardown(&mut self, deadline: Instant) {
+        let close = *self.close_rx.borrow();
+        let started = close.map_or_else(Instant::now, |end| end - EXIT_GRACE);
+        let had_turn = self.core.turn().is_some() || self.core.turn_end_unconfirmed();
         {
             self.shared.lock().closed = true;
         }
@@ -2643,7 +2649,6 @@ impl Actor {
         }
         // The request runs with the full timeout in its own task, so a reply
         // that comes after `TEARDOWN_STEP` still confirms the unload.
-        let started = Instant::now();
         let mut archive = tokio::spawn(archive_thread(
             self.conn.clone(),
             self.thread_id.clone(),
@@ -2700,9 +2705,12 @@ impl Actor {
         }
         let unloaded = matches!(first, Ok(Ok(Ok(()))));
         let elapsed_ms = started.elapsed().as_millis();
-        let ok = unloaded || !self.core.turn_end_unconfirmed();
-        let proof = if ok { "confirmed" } else { "not confirmed" };
-        tracing::info!(siblings, unloaded, elapsed_ms, "codex unload: {proof}");
+        let proof = match (unloaded, had_turn && !self.core.turn_end_unconfirmed()) {
+            (true, _) => "unload",
+            (_, true) => "turn_end",
+            _ => "none",
+        };
+        tracing::info!(siblings, proof, elapsed_ms, "codex unload");
         let (err, pending) = match first {
             Ok(Ok(Ok(()))) => return,
             Ok(Ok(Err(err))) => (err, None),

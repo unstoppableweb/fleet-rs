@@ -77,6 +77,7 @@ thread_local! {
     /// How many times a connection on this thread waited in
     /// [`Connection::reserve`] for room on a full writer queue.
     pub(crate) static WRITER_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LAST_NOWAIT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Tunables of a [`Connection`].
@@ -1068,6 +1069,8 @@ impl Connection {
             method,
             params: Some(params),
         }) {
+            #[cfg(test)]
+            LAST_NOWAIT.set(line.clone());
             self.inner.send_line_nowait(line);
         }
     }
