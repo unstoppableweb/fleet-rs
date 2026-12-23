@@ -55,6 +55,7 @@ const LATE_GOAL: Duration = Duration::from_secs(6);
 struct ServerFactory {
     rollouts: TempDir,
     archive: Archive,
+    archive_seen: Arc<tokio::sync::Notify>,
     stop_error: bool,
     close_connection_on_close: bool,
     stop_gate: Arc<StopGate>,
@@ -132,6 +133,7 @@ impl Connector for ServerFactory {
         let fake = FakeServer {
             home: self.rollouts.path().to_owned(),
             archive: self.archive,
+            archive_seen: Arc::clone(&self.archive_seen),
             turn_gate: Arc::clone(&self.turn_gate),
             process,
         };
@@ -156,6 +158,7 @@ impl Connector for ServerFactory {
 struct FakeServer {
     home: PathBuf,
     archive: Archive,
+    archive_seen: Arc<tokio::sync::Notify>,
     turn_gate: Arc<tokio::sync::Semaphore>,
     process: usize,
 }
@@ -172,6 +175,7 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
     let FakeServer {
         home,
         archive,
+        archive_seen,
         turn_gate,
         process,
     } = fake;
@@ -273,7 +277,10 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
                 continue;
             }
             "thread/archive" => match archive {
-                Archive::Hang => continue,
+                Archive::Hang => {
+                    archive_seen.notify_one();
+                    continue;
+                }
                 Archive::LostReply => {
                     std::fs::write(home.join(format!("{id}.archived")), "").unwrap();
                     continue;
@@ -407,6 +414,7 @@ fn factory(archive: Archive) -> Arc<ServerFactory> {
     Arc::new(ServerFactory {
         rollouts: TempDir::new().unwrap(),
         archive,
+        archive_seen: Arc::default(),
         stop_error: false,
         close_connection_on_close: false,
         stop_gate: Arc::new(StopGate::new()),
@@ -997,11 +1005,18 @@ async fn stop_with_unconfirmed_interrupt_and_unload_retires_the_process() {
         }
         let mut events = rig.subscribe();
         let kernel = Arc::clone(&rig.kernel);
+        let state = rig.state(stubborn.id).await;
         let stop = tokio::spawn(async move { kernel.sessions.stop(stubborn.id).await });
         // Nothing else can end that turn: the process is stopped, and the
         // stop does not finish before the old process is gone.
+        tokio::time::timeout(CODEX_EXIT_GRACE, factory.archive_seen.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
         factory.stop_gate.wait_started(1).await;
+        tokio::time::resume();
         assert!(!stop.is_finished());
+        assert_eq!(rig.state(stubborn.id).await, state);
         factory.stop_gate.finish(1);
         tokio::time::timeout(CODEX_EXIT_GRACE, stop)
             .await

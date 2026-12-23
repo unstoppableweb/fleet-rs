@@ -10106,7 +10106,9 @@ impl Actor {
             && !self.live.handle.start_was_refused(turn)
             && (history_proven || self.live.handle.history_turn_closed(turn));
         if !known && (self.history_checkpoint == Some(turn) || self.owned_history.contains(&turn)) {
-            if self.history_checkpoint == Some(turn) && native_end && !self.is_busy() {
+            let drained = self.turn.is_none() && self.pending_turn.is_none();
+            let tail = history_proven && self.closing.is_some() && drained;
+            if self.history_checkpoint == Some(turn) && native_end && (tail || !self.is_busy()) {
                 self.history_quiet = Some(turn);
                 Box::pin(self.env.note_history_closure(self.id, turn)).await;
                 self.flush_items().await;
@@ -10435,7 +10437,14 @@ impl Actor {
         if self.state == SessionState::Idle {
             self.publish_row().await;
         }
-        self.transition(SessionState::Idle, Some(event), true).await;
+        if self.closing.is_some()
+            && source == TurnEndSource::AdapterLocal
+            && self.live.row.lock().harness.kind == HarnessKind::Codex
+        {
+            self.emitter.emit(event);
+        } else {
+            self.transition(SessionState::Idle, Some(event), true).await;
+        }
         self.settle_history(turn).await;
         if let Some((scheduled, hit)) = retry {
             scheduled.usage_limited(hit);

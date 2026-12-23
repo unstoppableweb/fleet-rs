@@ -442,7 +442,7 @@ daemon restart without a persisted counter or deleted-child records.
     idle session; the row keeps the native id; the next message resumes it.
     Idle-timeout parks increment `idle_parks` per actor before publishing
     `Parked`; the counter does not wait for the rest of the reaper's batch.
-    Codex waits at most 2 s for `thread/archive`. If it fails or times out
+    Codex first waits up to 2 s for `thread/archive`. If an idle thread fails to unload
     while the connection is open, the adapter does not stop the shared
     app-server and does not fail the session (a slow cleanup of
     one idle thread interrupted every running turn on its process). Instead it
