@@ -2272,8 +2272,10 @@ impl Engine {
             }
             let envelope = json!([request, turn, item, name, title, options]);
             if let Some(cut) = crate::normalize::fit(input, envelope.to_string().len()) {
-                options.retain_mut(|opt| {
-                    opt.id != "allow_session" || !cut && session_grant(&kind, input, opt).is_some()
+                options.retain_mut(|opt| match opt.id.as_str() {
+                    "deny" => true,
+                    "allow_session" => !cut && session_grant(&kind, input, opt).is_some(),
+                    _ => input["! Not shown"]["commandBytes"].is_null(),
                 });
             } else {
                 *name = "approval".into();

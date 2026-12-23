@@ -1256,6 +1256,8 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
     let (mut files, mut lines, mut bytes, mut size) = (0, 0, 0, envelope + 1);
     let command = input["command"].as_str().map(str::len);
     let fields = input.as_object_mut()?;
+    let optional = ["environmentId", "additionalPermissions"];
+    fields.retain(|key, value| !value.is_null() || !optional.contains(&key.as_str()));
     let order = [
         "arguments",
         "reason",
@@ -1321,9 +1323,13 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
     }
     let cut = files + lines > 0 || bytes > 0;
     if cut {
+        let mut notice = json!({"filesNotShown":files, "linesNotShown":lines,
+            "bytesNotShown":bytes, "see":"Check the agent's files or tool call."});
         let rest = std::mem::take(fields);
-        fields.insert("! Not shown".into(), json!({"filesNotShown":files, "linesNotShown":lines,
-            "bytesNotShown":bytes, "commandBytes":command, "see":"Check the agent's files or tool call."}));
+        if rest.get("command").and_then(Value::as_str).map(str::len) != command {
+            notice["commandBytes"] = json!(command);
+        }
+        fields.insert("! Not shown".into(), notice);
         fields.extend(rest);
     }
     Some(cut)

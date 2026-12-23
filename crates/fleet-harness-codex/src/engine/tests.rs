@@ -1564,7 +1564,7 @@ fn card(method: &str, mut params: Value, item: &Value, label: Option<&str>) -> V
     assert!(serde_json::to_vec(request).unwrap().len() <= 256 * 1024);
     let options = replay.shared.take_all_pending().remove(0).1.options;
     assert_eq!(options, request.options);
-    if input["! Not shown"].is_string() {
+    if input["! Not shown"].is_string() || input["! Not shown"]["commandBytes"].is_number() {
         assert_eq!(options.len(), 1);
     } else {
         assert_eq!(options[0].effect, DecisionEffect::AllowOnce);
@@ -1592,11 +1592,14 @@ fn session_choices_name_the_command_network_or_permission_grant() {
     net["networkApprovalContext"]["host"] = json!("a.test");
     check(net, Some("Allow a.test for any command in this session"));
     check(json!({"command":"ls","cwd":"/w","kind":"writeStdin"}), None);
-    check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
+    let plain = check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
+    assert!(plain.get("environmentId").is_none() && plain.get("additionalPermissions").is_none());
     check(json!({"command":"ls","cwd":"a\nb"}), None);
     let cut = check(json!({"command":"\n".repeat(300_000),"cwd":"/work"}), None);
     assert_eq!(cut["! Not shown"]["commandBytes"], 300_000);
     assert_eq!(cut["cwd"], "/work");
+    let note = check(json!({"command":"ls","reason":"x".repeat(300_000)}), None);
+    assert!(note["! Not shown"].get("commandBytes").is_none());
     let rights = json!({"fileSystem":{"write":["x".repeat(300_000)]}});
     let params = json!({"command":"ls","cwd":"/work","additionalPermissions":rights});
     let denied = check(params, None);
