@@ -1533,6 +1533,7 @@ impl Drop for Holder {
 
 #[tokio::test]
 async fn reuse_keeps_what_a_stopped_process_saves() -> TestResult {
+    use std::os::unix::process::CommandExt as _;
     for failed in [true, false] {
         let (env, wt) = failed_reuse().await?;
         let wt = if failed {
@@ -1554,6 +1555,8 @@ async fn reuse_keeps_what_a_stopped_process_saves() -> TestResult {
                 ])
                 .arg(&up)
                 .current_dir(&wt.path)
+                // Fleet never stops a process of its own group.
+                .process_group(0)
                 .spawn()?,
         );
         eventually("the holder runs", || async { up.exists() }).await?;
