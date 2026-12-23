@@ -21,6 +21,12 @@
       (if (i32.eq (local.get $handle) (i32.const 11)) (then (loop $spin br $spin)))
       (if (i32.eq (local.get $handle) (i32.const 12))
         (then (drop (memory.grow (i32.const 1024)))))
+      (if (i32.gt_u (local.get $handle) (i32.const 12))
+        (then
+          (drop (memory.grow (i32.const 4)))
+          (i32.store (i32.const 4) (i32.const 4096))
+          (i32.store (i32.const 8) (local.get $handle))
+          return))
       (i32.store8 (i32.const 64) (i32.add (local.get $handle) (i32.const 48)))
       call $invalidate))
   (core instance $run (instantiate $guest

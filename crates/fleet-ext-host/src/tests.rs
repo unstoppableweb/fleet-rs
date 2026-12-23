@@ -119,7 +119,7 @@ fn traps_loops_and_memory_growth_discard_only_the_failed_store() {
     for handle in [10, 11, 12] {
         requests.extend([open(1, 1), event(handle), call(1, 1), call(2, 1)]);
     }
-    for replies in exchange(&requests)[4..].chunks_exact(4) {
+    for replies in exchange(&requests)[4..].as_chunks::<4>().0 {
         assert_eq!(replies[0], json!({"ok":true}));
         assert_eq!(replies[1], json!({"error":"trap"}));
         assert_eq!(replies[2], json!({"error":"scope"}));
@@ -131,6 +131,7 @@ fn traps_loops_and_memory_growth_discard_only_the_failed_store() {
 fn limits_apply_before_guest_start() {
     for replacement in [
         "(memory (export \"memory\") 1025)",
+        "(memory (export \"memory\") 1) (memory 1)",
         "(memory (export \"memory\") 1) (func $start (loop $spin br $spin)) (start $start)",
     ] {
         let guest =
@@ -172,20 +173,23 @@ fn checks_digest_before_compilation() {
 fn rejects_a_large_prefix_without_a_body() {
     let mut output = Vec::new();
     assert!(serve(&u32::MAX.to_be_bytes()[..], &mut output).is_err());
-    assert!(output.is_empty());
+    assert_eq!(output.as_slice(), b"");
 }
 
 #[test]
-fn rejects_truncated_or_non_json_frames_and_caps_output() {
+fn rejects_truncated_or_non_json_frames() {
     for bytes in [&[0, 0, 0, 2, 1][..], &[0, 0, 0, 1, 2], &[0, 0, 0, 0]] {
         let mut output = Vec::new();
         assert!(serve(bytes, &mut output).is_err());
-        assert!(output.is_empty());
+        assert_eq!(output.as_slice(), b"");
     }
-    let reply = super::Reply::Ack { ok: true };
-    assert_eq!(
-        super::encode(&reply, &mut [0; 10]),
-        br#"{"error":"output"}"#[..]
-    );
-    assert_eq!(super::encode(&reply, &mut [0; 11]), br#"{"ok":true}"#[..]);
+}
+
+#[test]
+fn caps_lifted_strings_and_escaped_replies() {
+    for (length, error) in [(200_000_u32, "output"), (300_000, "trap")] {
+        let mut requests = upload(GUEST);
+        requests.extend([open(1, 1), event(length), call(1, 1)]);
+        assert_eq!(exchange(&requests)[5], json!({"error":error}));
+    }
 }
