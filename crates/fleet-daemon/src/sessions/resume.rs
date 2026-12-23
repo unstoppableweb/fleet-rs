@@ -58,6 +58,8 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// Attempts before giving up on a session that stays busy (~1 s).
 const MAX_ATTEMPTS: u32 = 50;
 const ACP_REOPEN_GATE: Duration = Duration::from_secs(40);
+/// Limit for reading why a reopen was refused; the refusal itself is ready.
+const BUSY_REASON_LIMIT: Duration = Duration::from_millis(500);
 
 fn receiver_busy(error: &ServiceError) -> bool {
     error.code == fleet_protocol::ErrorCode::Conflict
@@ -580,17 +582,24 @@ impl Env {
 
         const RETRY: &str =
             "Fleet couldn't finish the previous turn. Try resuming this session again shortly.";
-        let store = self.store();
-        let owner = store.read(move |conn| owner_snapshot(conn, id)).await;
+        let read = self.store().read(move |conn| owner_snapshot(conn, id));
+        let Ok(Ok(Some(owner))) = tokio::time::timeout(BUSY_REASON_LIMIT, read).await else {
+            return RETRY.into();
+        };
         let cold = self.index.live(id).is_none();
-        match owner {
-            Ok(Some(owner)) if cold && owner.has_execution_fence() => {
-                "Fleet can't tell whether the last message in this session was delivered. \
-                 Check the transcript before sending it again. To continue, stop this session, \
-                 then resume it."
-                    .into()
+        match owner.phase {
+            _ if cold && owner.has_execution_fence() => {
+                let unknown = owner.has_dispatch_fence() && owner.phase != OwnerPhase::Running;
+                let reason = if unknown {
+                    "Fleet can't tell whether the last message in this session was delivered. \
+                     Check the transcript before sending it again."
+                } else {
+                    "Fleet can't confirm that the previous turn in this session ended. \
+                     Check the transcript first."
+                };
+                format!("{reason} To continue, stop this session, then resume it.")
             }
-            Ok(Some(owner)) if cold && owner.phase == OwnerPhase::InputCommitted => {
+            OwnerPhase::InputCommitted if cold => {
                 format!("{RETRY} If that fails, restart the Fleet daemon and try again.")
             }
             _ => RETRY.into(),

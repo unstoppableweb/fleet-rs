@@ -2994,6 +2994,16 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         assert!(fenced.message.contains("whether the last message in this session was delivered"));
         assert!(fenced.message.contains("Check the transcript before sending it again"));
         assert!(fenced.message.contains("stop this session, then resume it"));
+        // A delivered turn without a confirmed end says nothing about a second send.
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let phase = "UPDATE broker_delivery_turn_owners SET phase = ?1 WHERE session_id = ?2";
+        assert_eq!(db.execute(phase, rusqlite::params!["running", child.as_uuid()]).unwrap(), 1);
+        let running = resume(child).await.unwrap_err();
+        assert_eq!(running.code, ErrorCode::Conflict);
+        assert!(running.message.contains("can't confirm that the previous turn"));
+        assert!(running.message.contains("stop this session, then resume it"));
+        assert!(!running.message.contains("sending it again"));
+        assert_eq!(db.execute(phase, rusqlite::params!["unresolved", child.as_uuid()]).unwrap(), 1);
         let send = || RequestBody::SendTurn {
             session: child,
             input: TurnInput::text("first input after clearing the stale turn"),
