@@ -1616,6 +1616,84 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
 }
 
 #[tokio::test]
+async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let source = env.source("child", 1)?;
+    let child = wt.path.join("child");
+    let svc = &env.kernel.worktrees;
+    let url = source.to_str().ok_or("source path")?;
+    let allow = "protocol.file.allow=always";
+    git(&wt.path, &["-c", allow, "submodule", "add", url, "child"])?;
+    git(&wt.path, &["commit", "-qm", "add child"])?;
+    git(&wt.path, &["config", "submodule.child.ignore", "all"])?;
+    std::fs::write(child.join("README"), "edit")?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
+    let dirty = svc.remove(wt.id, false).await.expect_err("ignored edit");
+    assert!(dirty.message.contains("uncommitted changes"));
+    assert!(dirty.message.contains("--force"));
+
+    git(&child, &["commit", "-qam", "local"])?;
+    let head = git(&child, &["rev-parse", "HEAD"])?;
+    git(&wt.path, &["submodule", "deinit", "-f", "--", "child"])?;
+    let modules = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "modules"])?);
+    let kept = svc.remove(wt.id, false).await.expect_err("local commit");
+    assert!(kept.message.contains("submodule"));
+    assert!(kept.message.contains("--force"));
+    assert_eq!(git(&modules.join("child"), &["rev-parse", "HEAD"])?, head);
+    std::fs::rename(modules, env.root.join("saved"))?;
+    svc.remove(wt.id, false).await?;
+    assert!(!wt.path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_requires_force_for_an_embedded_gitlink() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    make_source(&wt.path.join("child"), 1)?;
+    git(&wt.path, &["add", "child"])?;
+    git(&wt.path, &["commit", "-qm", "add child"])?;
+    let svc = &env.kernel.worktrees;
+    let err = svc.remove(wt.id, false).await.expect_err("gitlink");
+    assert!(err.message.contains("submodule"));
+    svc.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_requests_prune_only_after_a_move() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let index = PathBuf::from(git(&wt.path, &["rev-parse", "--git-path", "index"])?);
+    let (kernel, _, _tmp, log) = restart_logged(env).await?;
+    git_is_quiet(&log, &kernel).await?;
+    std::fs::rename(&wt.path, wt.path.with_extension("offline"))?;
+    let svc = &kernel.worktrees;
+    svc.remove(wt.id, false).await?;
+    let slug = Slug::parse("fresh").expect("slug");
+    let fresh = svc
+        .create(&Env::ctx(None), project.id, Some(slug), None, None)
+        .await?
+        .worktree;
+    git_is_quiet(&log, &kernel).await?;
+    assert_eq!(log.count("worktree prune"), 0);
+    assert!(index.is_file());
+    let before = log.entries().len();
+    svc.remove(fresh.id, false).await?;
+    log.settled("worktree prune").await?;
+    let calls = log.entries().split_off(before);
+    // One status and one index listing, whatever the number of worktrees.
+    let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
+    assert_eq!(local.count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;

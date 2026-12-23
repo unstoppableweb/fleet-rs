@@ -910,7 +910,7 @@ and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
 preserved and explained. If a `Failed` worktree still reserves the slug, retry
 with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
-to remove the failed worktree before reusing its slug. No manual edits under
+to remove the failed worktree, with `--force` if files are left at the path. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
 
 To use checkouts you already have:
@@ -930,7 +930,7 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.
 - Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
-  are uncommitted, or another repository is in the checkout's place. It also
+  are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   `--force` can discard uncommitted work. Confirm with the user first.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
