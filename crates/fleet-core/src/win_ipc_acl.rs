@@ -319,11 +319,13 @@ impl LockHolder {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&bytes)?;
             file.set_len(len)?;
-            file.flush()
+            file.flush()?;
+            file.sync_data()
         })();
         if res.is_err() {
             let _ = file.set_len(0);
             let _ = file.flush();
+            let _ = file.sync_data();
         }
         res
     }
