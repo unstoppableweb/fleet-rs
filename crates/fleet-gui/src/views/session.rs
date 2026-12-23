@@ -2173,13 +2173,13 @@ impl SessionView {
         let text = approval_text(request, cwd, expanded);
         let warning = cx.global::<Theme>().fg_warning;
         let mut body = div().w_full().flex().flex_col().gap(px(space::ITEM));
-        let field = Field::new(field.clone());
+        let field = div().flex_none().child(Field::new(field.clone()));
         let mut height = (window.viewport_size().height * 0.3).min(px(480.));
         if text.files > 0 {
             height *= 0.5;
             let list = div().id(("files", hash_of(&id))).overflow_y_scroll();
             let label = super::idle_agents::plural(text.files, "file");
-            let files = list.max_h(height).mono().child(text.targets);
+            let files = list.min_h(px(18.)).max_h(height).mono().child(text.targets);
             body = body.child(label).child(files);
         } else if text.main.is_empty() && text.warnings.is_empty() && text.fields.is_empty() {
             return (body.child(field), false);
@@ -2193,11 +2193,12 @@ impl SessionView {
         let input = div()
             .id(("approval-input", hash_of(&id)))
             .overflow_y_scroll()
+            .min_h(px(if text.files > 0 { 18. } else { 36. }))
             .max_h(height)
             .mono()
             .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
             .child(lines);
-        body = body.child(input).child(field);
+        body = body.min_h_0().child(input).child(field);
         if expanded || text.hidden.is_some() {
             let label = text.hidden.map(|note| {
                 let label = div().debug_selector(|| "approval-omission".into());
@@ -2209,7 +2210,7 @@ impl SessionView {
                 .variant(ButtonVariant::Secondary)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
             let line = div().flex().items_center().gap(px(space::INLINE));
-            body = body.child(line.children(label).child(show));
+            body = body.child(line.flex_none().children(label).child(show));
         }
         (body, text.limited)
     }
@@ -2349,7 +2350,10 @@ impl SessionView {
                 cx.listener(move |this, _, _, cx| this.respond(session, id, &option, cx)),
             );
         }
-        Some(Self::column(card))
+        let column = div().min_h_0().flex().flex_col().mx_auto().w_full();
+        let width = px(COLUMN + 2. * space::GROUP);
+        let column = column.max_w(width).px(px(space::GROUP));
+        Some(column.child(card).into_any_element())
     }
 
     fn live_notices(snap: &Snap, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
@@ -3137,12 +3141,16 @@ impl Render for SessionView {
         let subagents = self.subagents(snap.id, cx);
         let background = self.background(snap.id, cx);
         let transcript = self.transcript(&snap.phase, snap.rows, window, cx);
-        let composer = Self::column(
+        let mut composer = Self::column(
             div()
                 .w_full()
                 .pb(px(space::GROUP))
                 .child(self.composer.clone()),
         );
+        if approval.is_some() {
+            let clip = div().overflow_hidden().flex_shrink(3.);
+            composer = clip.child(composer).into_any_element();
+        }
 
         div()
             .size_full()
@@ -3169,7 +3177,8 @@ impl Render for SessionView {
             .child(
                 div()
                     .w_full()
-                    .flex_none()
+                    .flex_shrink(f32::from(approval.is_some()))
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap(px(space::INLINE))
@@ -3993,33 +4002,43 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn approval_shows_the_count_until_show_all(cx: &mut TestAppContext) {
-        let window = message_window(cx, vec![]);
-        cx.simulate_window_resize(window.into(), size(px(1000.), px(500.)));
-        let request = sample::approval_for(&"echo test\n".repeat(1000));
-        let update = crate::transcript::TranscriptUpdate::Approvals(vec![request]);
-        window
-            .update(cx, |view, _, cx| {
-                view.state.update(cx, |state, _| {
-                    state.session.as_mut().unwrap().apply(update);
-                });
-                cx.notify();
-            })
-            .unwrap();
-        draw_messages(window, cx);
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        assert!(visual.debug_bounds("approval-omission").is_some());
-        let show = visual.debug_bounds("approval-show-all").unwrap();
-        visual.simulate_click(show.center(), Modifiers::default());
-        draw_messages(window, cx);
-        assert!(visual.debug_bounds("approval-omission").is_none());
-        assert!(visual.debug_bounds("approval-choice-0").is_some());
-        let less = visual.debug_bounds("approval-show-all").unwrap();
-        for bounds in [less, visual.debug_bounds("approval-choice-2").unwrap()] {
-            assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(500.));
+        let height = px(500. - crate::ui::TAB_BAR_HEIGHT - 28.);
+        let command = sample::approval_for(&"echo test\n".repeat(1000));
+        let files = sample::approval_with(sample::changes(6));
+        for request in [command, files] {
+            let window = message_window(cx, vec![]);
+            cx.simulate_window_resize(window.into(), size(px(1000.), height));
+            let update = crate::transcript::TranscriptUpdate::Approvals(vec![request]);
+            window
+                .update(cx, |view, _, cx| {
+                    view.state.update(cx, |state, _| {
+                        let slot = state.session.as_mut().unwrap();
+                        let mut child = sample::session(SessionId::new());
+                        child.parent = Some(slot.id());
+                        state.model.upsert_session(child.into());
+                        slot.apply(update);
+                    });
+                    cx.notify();
+                })
+                .unwrap();
+            draw_messages(window, cx);
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            for closed in [true, false] {
+                assert_eq!(visual.debug_bounds("approval-omission").is_some(), closed);
+                let mut check = |id| {
+                    let bounds = visual.debug_bounds(id).unwrap();
+                    assert!(bounds.top() >= px(0.) && bounds.bottom() <= height);
+                    bounds.center()
+                };
+                check("approval-choice-0");
+                check("approval-choice-1");
+                check("approval-choice-2");
+                let toggle = check("approval-show-all");
+                visual.simulate_click(toggle, Modifiers::default());
+                draw_messages(window, cx);
+            }
+            assert!(visual.debug_bounds("approval-omission").is_some());
         }
-        visual.simulate_click(less.center(), Modifiers::default());
-        draw_messages(window, cx);
-        assert!(visual.debug_bounds("approval-omission").is_some());
     }
 
     fn question(delivery: QuestionDelivery) -> ApprovalRequest {
