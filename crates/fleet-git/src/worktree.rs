@@ -165,6 +165,11 @@ async fn checkout(
                         .iter()
                         .filter(|e| e.branch_short() == Some(branch))
                     {
+                        if let Some(reason) = &entry.locked
+                            && reason.starts_with("Fleet kept ")
+                        {
+                            return Err(GitError::InvalidInput(reason.clone()));
+                        }
                         if recover_missing(guard, mirror, &entry.path, priority).await? {
                             return Ok(true);
                         }
@@ -328,6 +333,7 @@ async fn recover_missing(
     };
     match tokio::fs::read_to_string(admin_dir(mirror, &admin).join("locked")).await {
         Ok(reason) if reason.trim() == "initializing" => {}
+        Ok(note) if note.starts_with("Fleet kept ") => return Err(GitError::InvalidInput(note)),
         Ok(_) => {
             return Err(GitError::InvalidInput(format!(
                 "{} is missing but deliberately locked; inspect it before using git worktree unlock and prune",
@@ -666,6 +672,9 @@ impl Registration {
         let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
         if path != original {
             let target = admin.dir.join(back);
+            let checkout = target.parent()?;
+            let parent = checkout.parent()?.canonicalize().ok()?;
+            let target = parent.join(checkout.file_name()?).join(target.file_name()?);
             let expected = original.join(".git");
             #[cfg(windows)]
             return same_path_windows(&target, &expected).then_some(admin);
@@ -687,16 +696,6 @@ pub async fn remove(
     remove_checked(runner, mirror, path, trash_dir, None).await
 }
 
-pub(crate) async fn stage(path: &Path, held: &Path, pin: DirectoryPin) -> Result<(), GitError> {
-    rename_for_trash(path, held, Some(pin)).await.map_err(|err| {
-        if err.kind() == io::ErrorKind::CrossesDevices {
-            GitError::Restored("Trash is on another disk. Back up your files before using --force to delete in place.".into())
-        } else {
-            GitError::io("move checkout to trash", err)
-        }
-    })
-}
-
 pub async fn remove_checked(
     runner: &GitRunner,
     mirror: &Path,
@@ -707,7 +706,13 @@ pub async fn remove_checked(
     let _guard = runner.lock_repo(mirror).await;
     let reaper = crate::Reaper::shared_async(trash_dir, 2).await;
     if let Some((pin, held, false)) = &check {
-        stage(path, held, pin.clone()).await?;
+        #[cfg(windows)]
+        if held.to_string_lossy().encode_utf16().count() >= 32_760 {
+            return Err(GitError::Restored("Checkout path too long to move".into()));
+        }
+        rename_for_trash(path, held, Some(pin.clone()))
+            .await
+            .map_err(|err| GitError::io("stage checkout", err))?;
     }
     let source = check.as_ref().map_or(path, |check| check.1);
     let prove = || {
@@ -717,7 +722,11 @@ pub async fn remove_checked(
     let admin = prove().await.ok().flatten();
     let mut deleted = false;
     let trashed = if let Some((pin, held, _)) = check {
-        let kept = |why: &str| GitError::InvalidInput(format!("{why}; kept at {}", held.display()));
+        let (location, original) = (held.display(), path.display());
+        let note = format!(
+            "Fleet kept {location}. Inspect files and staged changes, move back to {original} when free or delete the saved folder, then use git worktree unlock if needed."
+        );
+        let kept = |why: &str| GitError::InvalidInput(format!("{why}; {note}"));
         let current = DirectoryPin::open(held).await;
         if !current.is_ok_and(|now| now.handle == pin.handle) {
             return Err(kept("checkout changed"));
@@ -732,17 +741,30 @@ pub async fn remove_checked(
         if prove().await.ok().flatten() != admin {
             return Err(kept("registration changed"));
         }
-        if let Some(reason) = problem {
-            if rename_for_trash(held, path, Some(pin)).await.is_err() {
-                return Err(kept(&reason));
+        let protect = async |why: &str| {
+            use std::io::Write as _;
+            let note = note.clone();
+            let lock = proof.dir.join("locked");
+            let save = move || std::fs::File::create_new(lock)?.write_all(note.as_bytes());
+            if !matches!(tokio::task::spawn_blocking(save).await, Ok(Ok(()))) {
+                return kept("could not lock registration; do not reuse the branch");
             }
-            return Err(GitError::Restored(reason));
+            kept(why)
+        };
+        let entry = tokio::fs::symlink_metadata(path).await;
+        if !matches!(entry, Err(err) if err.kind() == io::ErrorKind::NotFound) {
+            return Err(protect(problem.as_deref().unwrap_or("original path not vacant")).await);
         }
-        let dest = trash_dir.join(unique_trash_name(path));
-        if rename_for_trash(held, &dest, Some(pin)).await.is_err() {
-            return Err(kept("cannot release checkout"));
+        if let Some(reason) = problem {
+            if rename_for_trash(held, path, Some(pin)).await.is_ok() {
+                return Err(GitError::Restored(reason));
+            }
+            return Err(protect(&reason).await);
         }
-        Some(dest)
+        match move_path(held, trash_dir, &mut deleted, Some(pin)).await {
+            Ok(entry) => entry,
+            Err(_) => return Err(protect("cannot release checkout").await),
+        }
     } else {
         move_checkout(path, trash_dir, &mut deleted, None).await?
     };

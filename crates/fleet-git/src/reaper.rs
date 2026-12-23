@@ -304,10 +304,6 @@ impl Reaper {
     }
 
     fn try_enqueue(&self, entry: PathBuf) -> Result<bool, PathBuf> {
-        let name = entry.file_name().unwrap_or_default().as_encoded_bytes();
-        if name.starts_with(b".look-op_") {
-            return Ok(false);
-        }
         let spawn_worker = {
             let mut st = self.inner.state.lock();
             let key = entry_known_key(&self.inner, &entry);
@@ -2605,17 +2601,16 @@ mod tests {
         );
         assert!(!MISS_DESTINATION.take());
         assert!(source.is_dir());
-        let pin = DirectoryPin::open(&source).await.unwrap();
+        let other = tmp.path().join("other");
+        build_tree(&other);
         OTHER_DISK.set(true);
-        let held = trash.join(".look-test");
-        let err = crate::worktree::stage(&source, &held, pin).await;
-        assert!(err.unwrap_err().to_string().contains("--force"));
-        assert!(source.is_dir());
+        crate::worktree::trash_path(&other, &trash).await.unwrap();
+        assert!(!other.exists());
 
         #[cfg(unix)]
         {
             let git = crate::GitRunner::default();
-            let held = trash.join(".look-op_test");
+            let held = source.with_file_name(".look-op_test");
             let pin = DirectoryPin::open(&source).await.unwrap();
             let check = Some((pin, held.as_path(), false));
             SWAP_SOURCE.set(true);

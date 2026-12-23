@@ -824,7 +824,7 @@ impl Inner {
             .clone();
         let op = OperationId::new();
         if matches!(teardown, Teardown::Checkout(..)) && row.state != WorktreeState::Ready {
-            let prior = self.deps.paths.trash.join(format!(".look-{op}.json"));
+            let prior = row.path.with_file_name(format!(".look-{op}.json"));
             let bytes = serde_json::to_vec(&row.state)
                 .map_err(|e| ServiceError::internal(e.to_string()))?;
             tokio::fs::write(prior, bytes)
@@ -949,8 +949,9 @@ impl Inner {
         let WorktreeState::Removing { op } = row.state else {
             unreachable!()
         };
-        let held = self.deps.paths.trash.join(format!(".look-{op}"));
+        let held = row.path.with_file_name(format!(".look-{op}"));
         let prior = held.with_extension("json");
+        let checked = matches!(teardown, Teardown::Checkout(..));
         let force = matches!(teardown, Teardown::Force);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
@@ -979,7 +980,7 @@ impl Inner {
                 }
             },
         };
-        if !force && !matches!(trashed, Err(GitError::Restored(_))) {
+        if checked && !matches!(trashed, Err(GitError::Restored(_))) {
             let _ = tokio::fs::remove_file(&prior).await;
         }
         match trashed {
@@ -1246,7 +1247,7 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { op } => {
-                let held = self.deps.paths.trash.join(format!(".look-{op}"));
+                let held = row.path.with_file_name(format!(".look-{op}"));
                 let plan = if removal_path_done {
                     Ok(Teardown::RowOnly)
                 } else {
