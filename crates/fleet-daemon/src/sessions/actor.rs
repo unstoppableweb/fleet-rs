@@ -115,6 +115,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 mod held_input;
+pub(super) mod job_hold;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
@@ -493,6 +494,10 @@ pub(super) struct ExpireWait {
 /// pays for a command channel block of `size_of::<Command>() * 32`, so the
 /// enum is kept to a couple of words.
 pub(super) enum Command {
+    HoldJob {
+        id: String,
+        reply: Reply<job_hold::Hold>,
+    },
     #[cfg(test)]
     ReadActiveTurn(oneshot::Sender<Option<TurnId>>),
     StartTurn(Box<StartTurnCmd>),
@@ -1502,6 +1507,7 @@ pub(super) struct Actor {
     handoff_run: Option<Box<HandoffRun>>,
     /// Keep the delegate live across task clear, before its native follow-up starts.
     background_followup: bool,
+    job_holds: job_hold::Holds,
     background_grace: Option<Box<BackgroundGrace>>,
     reclaiming: bool,
     /// Restart timestamp carried by a start that has not announced its turn.
@@ -1789,6 +1795,7 @@ impl Actor {
             buffered_history_checkpoint: false,
             handoff_run: None,
             background_followup: false,
+            job_holds: job_hold::Holds::default(),
             background_grace: None,
             reclaiming: false,
             pending_restart_continuation: None,
@@ -1897,6 +1904,7 @@ impl Actor {
             let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
             tokio::select! {
                 biased;
+                () = self.job_holds.released(), if !self.job_holds.is_empty() => self.refresh_job_pin(),
                 () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
                     self.reclaiming = true;
                     let (reply, _unused) = oneshot::channel();
@@ -2425,6 +2433,9 @@ impl Actor {
                 Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
                 // Nobody reads a link announced while the session is ending.
                 Command::LinkChild { .. } | Command::NoteDelegation { .. } => {}
+                Command::HoldJob { reply, .. } => {
+                    let _ = reply.send(Err(CallError::Gone));
+                }
                 Command::Notice { reply, .. } => {
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(CallError::Gone));
@@ -2631,6 +2642,7 @@ impl Actor {
             Command::Endpoint(c) => self.change_endpoint(c).await,
             Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
             Command::LinkChild { child } => self.emitter.emit(EventKind::ChildLinked { child }),
+            Command::HoldJob { id, reply } => self.hold_job(id, reply),
             Command::NoteDelegation { turn } => {
                 if let Some(active) = self.turn.as_mut() {
                     active.note_delegation(turn);
@@ -2918,7 +2930,7 @@ impl Actor {
             Some(ServiceError::unsupported(
                 "session cannot resume its conversation after changing authentication",
             ))
-        } else if self.live.background.load(Ordering::Relaxed) || !self.live.handle.parkable() {
+        } else if self.live.has_background_work() || !self.live.handle.parkable() {
             Some(ServiceError::conflict(
                 "session has background work or cannot be parked right now",
             ))
@@ -5392,7 +5404,7 @@ impl Actor {
 
     fn can_restart_for_plugins(&self) -> bool {
         self.live.resumable.load(Ordering::Relaxed)
-            && !self.live.background.load(Ordering::Relaxed)
+            && !self.live.has_background_work()
             && self.live.delegates.load(Ordering::Relaxed) == 0
             && self.live.handle.parkable()
     }
@@ -5648,8 +5660,7 @@ impl Actor {
     fn restart_blocker(&self) -> Option<&'static str> {
         if !self.live.resumable.load(Ordering::Relaxed) {
             Some("cannot be resumed once it is stopped")
-        } else if self.live.background.load(Ordering::Relaxed)
-            || self.live.delegates.load(Ordering::Relaxed) > 0
+        } else if self.live.has_background_work() || self.live.delegates.load(Ordering::Relaxed) > 0
         {
             Some("is busy with background work")
         } else if !self.live.handle.parkable() {
@@ -7498,7 +7509,7 @@ impl Actor {
                     "session cannot be resumed after parking; stop it instead",
                 ))
             } else if mode == CloseMode::Park
-                && (self.live.background.load(Ordering::Relaxed) || !self.live.handle.parkable())
+                && (self.live.has_background_work() || !self.live.handle.parkable())
             {
                 Some(ServiceError::conflict(
                     "session has background work and cannot be parked right now",

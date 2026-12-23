@@ -21,7 +21,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::{SessionManager, index::Phase};
+use super::SessionManager;
+use super::actor::job_hold::Hold as JobHold;
+use super::index::{Live, Phase};
 use crate::ctx::{Caller, Evidence, RequestCtx};
 use crate::reach::{Reach, SendGuard};
 use crate::{ServiceError, ServiceResult};
@@ -143,7 +145,13 @@ enum Action {
 }
 
 enum Command {
-    Start(Vec<String>, Authorize, super::env::Hold, Reply),
+    Start(
+        Vec<String>,
+        Authorize,
+        super::env::Hold,
+        Option<Arc<Live>>,
+        Reply,
+    ),
     Get(String, Reply),
     Inspect {
         id: String,
@@ -322,7 +330,13 @@ impl SessionManager {
                         }
                     })
                 };
-                Command::Start(argv, Box::new(check), hold, reply)
+                Command::Start(
+                    argv,
+                    Box::new(check),
+                    hold,
+                    agent.then(|| Arc::clone(live)),
+                    reply,
+                )
             }
         };
         {
@@ -331,7 +345,7 @@ impl SessionManager {
             if !self.env.deps.credentials.authority_settled(seen) {
                 return Err(crate::credentials::authority_unsettled());
             }
-            let seat = if let Command::Start(_, _, lease, _) = &command {
+            let seat = if let Command::Start(_, _, lease, _, _) = &command {
                 let live = live.ok_or_else(stopped)?;
                 if !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
@@ -440,14 +454,16 @@ impl Registry {
                         }
                     }
                     Event::Finished(key, status) => {
-                        let sessions = Arc::clone(&sessions);
-                        tokio::spawn(async move { sessions.job_finished(key, status.into()).await });
+                        if matches!(self.lookup(&key), Some(Lookup::Complete(output)) if !output.agent) {
+                            let sessions = Arc::clone(&sessions);
+                            tokio::spawn(async move { sessions.job_finished(key, status.into()).await });
+                        }
                     }
                 },
                 Some(command) = rx.recv() => match command {
-                    Command::Start(argv, check, lease, reply) => {
+                    Command::Start(argv, check, lease, live, reply) => {
                         hold.get_or_insert(lease);
-                        match self.start(argv, check) {
+                        match self.start_for(argv, check, live) {
                             Ok(key) => { replies.insert(key.id, reply); }
                             Err(error) => { let _ = reply.send(Err(error)); }
                         }
@@ -475,10 +491,11 @@ impl Registry {
         self.results.clear();
     }
 
-    fn start(
+    fn start_for(
         &mut self,
         argv: Vec<String>,
         authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
+        live: Option<Arc<Live>>,
     ) -> ServiceResult<Key> {
         if self.closed() || self.pool.supervisor.orphan_registry().is_none() {
             return Err(stopped());
@@ -516,7 +533,19 @@ impl Registry {
         let running = Arc::new(OnceLock::new());
         let progress = Arc::clone(&running);
         let (notify, started) = oneshot::channel();
+        let job_id = key.id.clone();
+        let revoked = self.stop.clone();
         let worker = tokio::spawn(async move {
+            let hold = if let Some(live) = live {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err(stopped()),
+                    () = pool.shutdown.cancelled() => return Err(stopped()),
+                    result = JobHold::reserve(&live, job_id) => Some(result?),
+                }
+            } else {
+                None
+            };
             let token = stop.child_token();
             let _guard = token.clone().drop_guard();
             let mut check = tokio::task::spawn_blocking(move || authorize(token));
@@ -550,7 +579,10 @@ impl Registry {
                 mask,
                 agent,
             } = launch;
-            let (mut child, permit, mask) = tokio::task::spawn_blocking(move || {
+            if let Some(hold) = &hold {
+                hold.record().await?;
+            }
+            let spawned = tokio::task::spawn_blocking(move || {
                 if agent && argv.iter().any(|arg| mask.contains(arg.as_bytes())) {
                     return Err(ServiceError::invalid(
                         "background command contains a Fleet credential",
@@ -570,7 +602,16 @@ impl Registry {
                 Ok((child, permit, mask))
             })
             .await
-            .map_err(|_| failed())??;
+            .unwrap_or_else(|_| Err(failed()));
+            let (mut child, permit, mask) = match spawned {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    if let Some(hold) = hold {
+                        hold.discard().await;
+                    }
+                    return Err(error);
+                }
+            };
             let pipe = child.take_stdout().ok_or_else(failed)?;
             let deadline = Instant::now() + limit;
             let running = progress.get_or_init(|| Running {
@@ -580,7 +621,19 @@ impl Registry {
                 agent,
             });
             let _ = notify.send(());
-            collect(running, pipe, deadline, stop, pool, permit).await
+            let shutdown = pool.shutdown.clone();
+            let result = collect(running, pipe, deadline, stop, pool, permit).await;
+            if let Some(hold) = hold {
+                if matches!(&result, Ok(output) if output.status == Status::Stopped)
+                    && !revoked.is_cancelled()
+                    && !shutdown.is_cancelled()
+                {
+                    hold.discard().await;
+                } else {
+                    hold.ended();
+                }
+            }
+            result
         });
         self.active.push(Slot {
             key: key.clone(),

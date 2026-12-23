@@ -471,7 +471,179 @@ async fn background_command_requires_an_unambiguous_live_full_access_owner() {
     );
     kernel.sessions.stop(owner).await.unwrap();
     assert_eq!(supervisor.live_count(), 0);
+    let remaining = kernel
+        .deps
+        .store
+        .read(move |conn| {
+            fleet_store::kv::entries_with_prefix(conn, &format!("agent-job:{owner}:"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
     kernel.shutdown().await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn job_holds_survive_harness_replacement_and_expire_without_losing_records() {
+    use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+    use fleet_daemon::sessions::BackgroundCommand;
+    use fleet_proc::{OrphanRegistry, SupervisorConfig};
+    use fleet_protocol::response::JobStatus;
+
+    let home = TempDir::new().unwrap();
+    let supervisor = Supervisor::with_config(SupervisorConfig {
+        orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+        ..SupervisorConfig::default()
+    });
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        fake(FakeConfig::default()),
+        supervisor.clone(),
+    )
+    .await
+    .unwrap();
+    let rig = Rig {
+        kernel,
+        home,
+        cwd: TempDir::new().unwrap(),
+    };
+    let mut request = rig.req(None, None);
+    request.permission_mode = Some(PermissionMode::FullAccess);
+    let sessions = &rig.kernel.sessions;
+    let owner = sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap()
+        .id;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let _binding = rig.kernel.deps.credentials.bind_process(
+        pid,
+        start_time,
+        owner,
+        PermissionMode::FullAccess,
+    );
+    let mut agent = RequestCtx::internal();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(owner),
+        harness: Some(ProcessIdentity { pid, start_time }),
+        evidence: Evidence::Tree,
+    });
+    let call = |command| rig.kernel.run_background_command(&agent, command);
+    let start = |argv, cwd| BackgroundCommand::Start {
+        argv,
+        cwd,
+        env: vec![("PROBE".into(), "private-value".into())],
+        timeout: None,
+    };
+    let records = || {
+        rig.kernel.deps.store.read(move |conn| {
+            fleet_store::kv::entries_with_prefix(conn, &format!("agent-job:{owner}:"))
+        })
+    };
+    let dir = rig.cwd.path();
+    assert!(
+        call(start(vec!["true".into()], dir.join("absent")))
+            .await
+            .is_err()
+    );
+    assert_eq!(records().await.unwrap(), Vec::new());
+    assert!(
+        tokio::process::Command::new("/usr/bin/mkfifo")
+            .arg(dir.join("gate"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let blocked = || start(vec!["/bin/cat".into(), "gate".into()], dir.to_owned());
+    let (observed, release) = sessions.close_pauses().observed.arm(owner);
+    let launch = async {
+        observed.await.unwrap();
+        let job = call(blocked()).await.unwrap();
+        release.send(()).unwrap();
+        job
+    };
+    let (park, first) =
+        tokio::time::timeout(WAIT, async { tokio::join!(sessions.park(owner), launch) })
+            .await
+            .unwrap();
+    assert!(park.is_err());
+    let second = call(blocked()).await.unwrap();
+    assert_eq!(records().await.unwrap().len(), 2);
+    let mut events = rig.subscribe();
+    for text in ["!background shell another", "!background clear"] {
+        rig.send(owner, text).await.unwrap();
+        collect_until(&mut events, |label| label == "turn_ended:completed").await;
+    }
+    wait_background(&rig, owner, 0).await;
+    assert_eq!(sessions.run_idle_park().await, 0);
+    assert!(sessions.park(owner).await.is_err());
+    for (index, job) in [second, first].into_iter().enumerate() {
+        call(BackgroundCommand::Stop(job.id.clone())).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while call(BackgroundCommand::Get(job.id.clone()))
+                .await
+                .unwrap()
+                .status
+                == JobStatus::Running
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(records().await.unwrap().len(), 1 - index);
+        if index == 0 {
+            assert!(sessions.park(owner).await.is_err());
+        }
+    }
+    let quick = call(start(
+        vec!["/bin/echo".into(), "untrusted-output".into()],
+        dir.to_owned(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(quick.status, JobStatus::Running);
+    let result = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = call(BackgroundCommand::Get(quick.id.clone()))
+                .await
+                .unwrap();
+            if result.status != JobStatus::Running {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.status, JobStatus::Exited(0));
+    assert_eq!(
+        call(BackgroundCommand::Stop(quick.id.clone()))
+            .await
+            .unwrap()
+            .status,
+        JobStatus::Exited(0)
+    );
+    let rows = records().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, format!("agent-job:{owner}:{}", quick.id));
+    assert_eq!(rows[0].1.len(), 8);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(14)).await;
+    tokio::time::resume();
+    assert!(sessions.park(owner).await.is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(1)).await;
+    tokio::time::resume();
+    sessions.park(owner).await.unwrap();
+    assert_eq!(records().await.unwrap(), rows);
+    assert!(call(blocked()).await.is_err());
+    assert_eq!(supervisor.live_count(), 0);
+    rig.kernel.shutdown().await;
 }
 
 async fn next_body(sub: &mut Subscription) -> EventBody {

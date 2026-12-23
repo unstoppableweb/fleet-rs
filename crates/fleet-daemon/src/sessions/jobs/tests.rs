@@ -2,6 +2,16 @@ use super::*;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
+impl Registry {
+    fn start(
+        &mut self,
+        argv: Vec<String>,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
+    ) -> ServiceResult<Key> {
+        self.start_for(argv, authorize, None)
+    }
+}
+
 struct Rig {
     home: crate::test_tempdir::TempDir,
     pool: Pool,
@@ -241,6 +251,32 @@ async fn agent_job_exposes_live_tails_and_stops_only_the_selected_job() {
 }
 
 #[tokio::test]
+async fn completed_worker_still_reports_spawn_before_exit() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let launch = Launch::agent(rig.home.path().to_owned(), &[], LIFETIME, Mask::default()).unwrap();
+    let key = jobs
+        .start(args(&["/bin/sh", "-c", "exit 7"]), move |_| Ok(launch))
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !jobs.active[0].worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(id) if id == key));
+    assert!(
+        matches!(event(&mut jobs).await, Event::Finished(id, Status::Exit(ExitKind::Code(7))) if id == key)
+    );
+    assert_eq!(
+        jobs.agent_snapshot(&key, true).unwrap().status,
+        JobStatus::Exited(7)
+    );
+    rig.drained();
+}
+
+#[tokio::test]
 async fn timeout_reaps_before_releasing_capacity() {
     let rig = Rig::new();
     let mut jobs = rig.open();
@@ -280,6 +316,10 @@ async fn timeout_reaps_before_releasing_capacity() {
     tokio::time::advance(Duration::from_hours(3)).await;
     tokio::time::resume();
     assert!(matches!(event(&mut jobs).await, Event::Finished(id, Status::TimedOut) if id == long));
+    assert_eq!(
+        jobs.agent_snapshot(&long, true).unwrap().status,
+        JobStatus::TimedOut
+    );
     rig.drained();
 }
 

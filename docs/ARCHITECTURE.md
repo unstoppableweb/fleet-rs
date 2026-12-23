@@ -6351,6 +6351,19 @@ gateway route token, Fleet tool bearer, socket token and external MCP bearer
 known at launch. Other output can contain secrets. The daemon writes no job
 output file. This launch API does not add a socket method or a CLI command.
 
+**Agent job retention.** Before spawn, the live session actor reserves a
+park hold. The idle scan and the actor both check it. A harness task update
+cannot remove a job hold. Each job releases only its own hold. A close can
+cancel a pending reservation without waiting for the actor to answer it.
+The worker commits a `kv` record before spawn. Its key is
+`agent-job:<session ID>:<job ID>` and its value is the start time in Unix
+milliseconds (signed little-endian 64-bit integer). It contains no command,
+environment or output. A failed spawn or a confirmed stop by the job owner
+removes the record. Other ends leave it for notice delivery. If no notice
+turn starts within 15 minutes of exit, the hold expires but the record stays
+for the next resume. This change does not enable notice delivery, change
+delegate waits or alter the park behavior of legacy `fleet bg` jobs.
+
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
 per-row Stop and an output view.

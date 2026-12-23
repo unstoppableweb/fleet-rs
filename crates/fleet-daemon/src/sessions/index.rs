@@ -278,6 +278,7 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
+    pub(super) job_pin: AtomicBool,
     pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
@@ -530,6 +531,7 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
+            job_pin: AtomicBool::new(false),
             jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
@@ -594,8 +596,12 @@ impl Live {
     /// [`Live::parkable_now`] leaving the broker's pin aside.
     fn parkable_unpinned(&self) -> bool {
         self.resumable.load(Ordering::Relaxed)
-            && !self.background.load(Ordering::Relaxed)
+            && !self.has_background_work()
             && self.handle.parkable()
+    }
+
+    pub(super) fn has_background_work(&self) -> bool {
+        self.background.load(Ordering::Relaxed) || self.job_pin.load(Ordering::Acquire)
     }
 
     /// A person is at this session now (see `opened`).
@@ -1054,7 +1060,7 @@ impl Index {
                 Phase::Idle
                     if l.delegates.load(Ordering::Relaxed) == 0
                         && l.resumable.load(Ordering::Relaxed)
-                        && !l.background.load(Ordering::Relaxed)
+                        && !l.has_background_work()
                         && !l.handle.parkable()
                         && now_ms.saturating_sub(l.last_active.load(Ordering::Relaxed))
                             < settling_ms =>
