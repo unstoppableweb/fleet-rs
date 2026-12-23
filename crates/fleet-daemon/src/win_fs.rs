@@ -1031,7 +1031,7 @@ pub(crate) fn flush_dir_metadata(dir: &File) -> io::Result<DirFlushOutcome> {
 }
 
 /// Requires a confirmed directory metadata flush, returning `Unsupported` when unavailable.
-pub(crate) fn flush_dir_if_supported(dir: &File) -> io::Result<()> {
+pub(crate) fn require_dir_flush(dir: &File) -> io::Result<()> {
     match flush_dir_metadata(dir)? {
         DirFlushOutcome::Flushed => Ok(()),
         DirFlushOutcome::Unsupported => Err(io::Error::new(
@@ -2309,9 +2309,9 @@ fn move_private_child_into_staged_with(
         return Err(restore(dst_name, err));
     }
     if preset_stage.is_some() {
-        flush_dir_if_supported(dst)?;
+        require_dir_flush(dst)?;
         if file_identity(src_parent)?.stable_id()? != file_identity(dst)?.stable_id()? {
-            flush_dir_if_supported(src_parent)?;
+            require_dir_flush(src_parent)?;
         }
     }
     #[cfg(test)]
@@ -6434,11 +6434,11 @@ pub(crate) mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = create_private_dir(&tmp.path().join("fl")).unwrap();
-        flush_dir_if_supported(&dir).unwrap();
+        require_dir_flush(&dir).unwrap();
         for code in [1, 50] {
             arm_flush_dir_failure_with(0, code);
             assert_eq!(
-                flush_dir_if_supported(&dir).unwrap_err().kind(),
+                require_dir_flush(&dir).unwrap_err().kind(),
                 ErrorKind::Unsupported
             );
             clear_flush_dir_failure();
@@ -6448,7 +6448,7 @@ pub(crate) mod tests {
         let ro_wd =
             reopen_dir_handle_no_follow(&ro_dir, wfs::WRITE_DAC | SYNCHRONIZE, SHARE_ALL).unwrap();
         test_apply_sddl(&ro_path, "D:P(A;;FR;;;OW)", true);
-        let ro_err = flush_dir_if_supported(&ro_dir).unwrap_err();
+        let ro_err = require_dir_flush(&ro_dir).unwrap_err();
         assert_eq!(ro_err.kind(), ErrorKind::PermissionDenied);
         let ow_sd = owner_only_sd(true).unwrap();
         apply_protected_dacl(ro_wd.as_handle(), ow_sd.raw_descriptor()).unwrap();
