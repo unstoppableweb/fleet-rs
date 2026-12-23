@@ -2105,6 +2105,7 @@ fn map_rpc_error(
             error.code.into(),
         ));
     }
+    let message = crate::connection::agent_message(&error.message);
     if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
         let methods = if caps.auth_methods.is_empty() {
             "none listed".to_owned()
@@ -2125,14 +2126,14 @@ fn map_rpc_error(
             if caps.routed {
                 crate::connection::routed_rpc_error(method, error.code.into())
             } else {
-                fleet_core::private_paths::hide(&error.message)
+                fleet_core::private_paths::hide(message)
             }
         ));
     }
     // The agent's text reaches session events: no private path.
     HarnessError::Protocol(format!(
         "{method}: {} (code {})",
-        fleet_core::private_paths::hide(&error.message),
+        fleet_core::private_paths::hide(message),
         i32::from(error.code)
     ))
 }
@@ -3498,14 +3499,33 @@ async fn fork_session(
     let open_timeout = launch.tuning.new_session_timeout;
     let close_timeout = launch.tuning.close_timeout;
     let sink = launch.sink.clone();
+    let ingress = guard.ingress_check();
+    let admission = launch.open_check.clone();
+    let dirs = dirs.to_vec();
+    let deadline = guard.deadline();
+    let (refuse, mut refusal) = oneshot::channel();
+    let check: OpenCheck = Arc::new(move || {
+        ingress()?;
+        check_admission(admission.as_ref())
+    });
     let (deliver, received) = oneshot::channel();
     tokio::spawn(async move {
+        let dirs = tokio::time::timeout_at(deadline, sent_dirs_blocking(&dirs))
+            .await
+            .unwrap_or(Err(HarnessError::Timeout("ACP provisional ingress")));
+        if let Err(error) = dirs {
+            let _ = deliver.send(Err(error));
+            return;
+        }
         let _handoff = if let Some(bridge) = &bridge {
-            let Some(ticket) = bridge.track_fork(request.raw_id(), proof) else {
+            let Some(ticket) = bridge.track_fork(request.raw_id(), proof, (check, refuse)) else {
                 let _ = deliver.send(Err(HarnessError::Closed));
                 return;
             };
             Some(ticket)
+        } else if let Err(error) = check() {
+            let _ = deliver.send(Err(error));
+            return;
         } else if proof.start() {
             None
         } else {
@@ -3551,8 +3571,11 @@ async fn fork_session(
             .await;
         }
     });
-    let (response, slot) = tokio::time::timeout(open_timeout, received)
-        .await
+    let result = tokio::time::timeout(open_timeout, received).await;
+    if let Ok(error) = refusal.try_recv() {
+        return Err(error);
+    }
+    let (response, slot) = result
         .map_err(|_| HarnessError::Timeout("session/fork"))?
         .map_err(|_| HarnessError::Closed)??;
     Ok((
@@ -10280,6 +10303,13 @@ mod tests {
     /// absolute path into session events.
     #[test]
     fn agent_errors_hide_private_paths() {
+        for text in ["/mock home/試/private", "mock-credential-試-value"] {
+            let prefix = text.split_once('試').unwrap().0;
+            let message = format!("{}{text}", " ".repeat(4095 - prefix.len()));
+            let error = agent_client_protocol::Error::new(-32000, message);
+            let mapped = map_rpc_error(&error, "session/prompt", &AgentCaps::default()).to_string();
+            assert!(mapped.contains("message too long") && !mapped.contains(prefix));
+        }
         let Some(home) = std::env::var("HOME").ok().filter(|h| h.len() > 1) else {
             return;
         };

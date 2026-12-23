@@ -4645,12 +4645,28 @@ async fn assert_form_reply_precedes_cancel(close: bool) {
 async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
     use tokio::sync::Notify;
     let cwd = std::env::temp_dir();
-    for is_fork in [false, true] {
+    let cases = ["new", "fork", "auth", "deny", "early", "late", "lost"];
+    for case in cases {
+        let sign_in = matches!(case, "auth" | "deny");
+        let is_fork = !sign_in && case != "new";
         let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
         let up = conn.wait_ready().await.unwrap();
-        let (ln, _ev) =
+        let (mut ln, _ev) =
             launch_in_mode(up.cx.clone(), Arc::clone(&conn), false, PermissionMode::Ask);
-        let end = Instant::now() + STALL;
+        Arc::make_mut(&mut ln.agent).auth_method = Some("mock".into());
+        let refuse = Arc::new(AtomicBool::new(false));
+        let denied = Arc::clone(&refuse);
+        ln.open_check = Some(Arc::new(move || {
+            if denied.load(Ordering::Acquire) {
+                return Err(HarnessError::Busy);
+            }
+            Ok(())
+        }));
+        let (entered, mut writer) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let bridge = Arc::clone(conn.publications.as_ref().unwrap());
+        *bridge.control_writer_gate.lock() = Some((entered, blocked));
+        let end = Instant::now() + STALL / 2;
         let gd = if is_fork {
             conn.router.begin_fork(end, None).await.unwrap()
         } else {
@@ -4659,8 +4675,31 @@ async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
         let (hit, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let gate = async {
             hit.notified().await;
-            tokio::time::advance(STALL).await;
+            refuse.store(case == "early", Ordering::Release);
+            if matches!(case, "new" | "fork") {
+                tokio::time::advance(STALL).await;
+            }
             go.notify_one();
+            if sign_in {
+                let request = peer.recv().await;
+                assert_eq!(request["method"], "session/new");
+                refuse.store(true, Ordering::Release);
+                if case == "auth" {
+                    tokio::time::advance(STALL / 2).await;
+                }
+                let code = i32::from(agent_client_protocol::ErrorCode::AUTH_REQUIRED);
+                peer.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":code,"message":"login"}})).await;
+            } else if matches!(case, "late" | "lost") {
+                tokio::time::timeout(STALL, &mut writer)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                refuse.store(true, Ordering::Release);
+                if case == "lost" {
+                    tokio::time::advance(STALL / 2).await;
+                }
+                release.send(()).unwrap();
+            }
         };
         let call = SENT_DIRS_GATE.scope((Arc::clone(&hit), Arc::clone(&go)), async {
             if is_fork {
@@ -4681,10 +4720,17 @@ async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
             }
         });
         let (res, ()) = tokio::join!(call, gate);
-        assert!(matches!(
-            res.unwrap_err(),
-            HarnessError::Timeout("ACP provisional ingress")
-        ));
+        if matches!(case, "early" | "late" | "deny") {
+            assert!(matches!(res, Err(HarnessError::Busy)), "{case}: {res:?}");
+        } else {
+            assert!(
+                matches!(res, Err(HarnessError::Timeout("ACP provisional ingress"))),
+                "{case}: {res:?}"
+            );
+        }
+        if case == "early" {
+            assert!(writer.try_recv().is_err());
+        }
         let ms = Duration::from_millis(50);
         assert!(tokio::time::timeout(ms, peer.recv()).await.is_err());
     }

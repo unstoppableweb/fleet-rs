@@ -125,6 +125,14 @@ const EXIT_DRAIN: Duration = Duration::from_secs(2);
 /// Stderr bytes included in launch/crash messages.
 const STDERR_IN_MESSAGE: usize = 1024;
 
+pub(crate) fn agent_message(text: &str) -> &str {
+    if text.len() > 4096 {
+        "[agent message too long]"
+    } else {
+        text
+    }
+}
+
 /// Callback run once when a connection is dead (the pool drops it).
 pub(crate) type OnDead = Arc<dyn Fn(&PoolKey, u64) + Send + Sync>;
 
@@ -556,11 +564,12 @@ impl Connection {
                 #[cfg(windows)]
                 let (program, message) = {
                     let redact = |text: String| {
+                        let text = agent_message(&text);
                         let masked = if launch.home_forms.is_empty() {
-                            text
+                            text.to_owned()
                         } else {
                             let via_home =
-                                crate::plugin_dir::hide_home_forms(&text, &launch.home_forms);
+                                crate::plugin_dir::hide_home_forms(text, &launch.home_forms);
                             fleet_core::private_paths::hide_with(
                                 &via_home,
                                 &launch.home_forms,
@@ -1224,7 +1233,7 @@ fn crash_message(
         return fleet_core::private_paths::hide(&msg);
     }
     if let Some(error) = error {
-        let _ = write!(msg, "; transport error: {}", error.message);
+        let _ = write!(msg, "; transport error: {}", agent_message(&error.message));
     }
     let mut tail = child.stderr_tail();
     if let Some(publications) = &conn.publications {

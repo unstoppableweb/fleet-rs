@@ -61,7 +61,13 @@ struct ControlLedger {
     opens: HashMap<RawJsonRpcId, OpenDispatch>,
 }
 
+type ForkCheck = (
+    fleet_harness::spi::OpenCheck,
+    tokio::sync::oneshot::Sender<fleet_harness::HarnessError>,
+);
+
 struct OpenDispatch {
+    check: Option<ForkCheck>,
     native: Option<Arc<NativeClaim>>,
     proof: Arc<DispatchProof>,
 }
@@ -534,15 +540,16 @@ impl Publications {
         id: &RawJsonRpcId,
         native: Arc<NativeClaim>,
     ) -> Option<HandoffTicket<'_>> {
-        self.track_open(id, Some(native), Arc::default())
+        self.track_open(id, Some(native), Arc::default(), None)
     }
 
     pub(crate) fn track_fork(
         &self,
         id: &RawJsonRpcId,
         proof: Arc<DispatchProof>,
+        check: ForkCheck,
     ) -> Option<HandoffTicket<'_>> {
-        self.track_open(id, None, proof)
+        self.track_open(id, None, proof, Some(check))
     }
 
     fn track_open(
@@ -550,6 +557,7 @@ impl Publications {
         id: &RawJsonRpcId,
         native: Option<Arc<NativeClaim>>,
         proof: Arc<DispatchProof>,
+        check: Option<ForkCheck>,
     ) -> Option<HandoffTicket<'_>> {
         let mut controls = self.controls.lock();
         if controls.closed {
@@ -559,6 +567,7 @@ impl Publications {
             return None;
         };
         entry.insert(OpenDispatch {
+            check,
             native,
             proof: Arc::clone(&proof),
         });
@@ -576,6 +585,14 @@ impl Publications {
     }
 
     pub(super) fn admit_open<T>(&self, id: &RawJsonRpcId, admit: impl FnOnce() -> T) -> Option<T> {
+        let check = self.controls.lock().opens.get_mut(id)?.check.take();
+        if let Some((check, refuse)) = check
+            && let Err(error) = check()
+        {
+            let _ = refuse.send(error);
+            self.refuse_unwritten_open(id);
+            return None;
+        }
         let (result, open) = {
             let mut controls = self.controls.lock();
             let within_cutoff = controls
