@@ -846,10 +846,14 @@ async fn filter_windows_worktrees_with(
             Err(e) => {
                 stats.failed = stats.failed.saturating_add(1);
                 if stats.failed == 1 {
-                    let reason = if e.kind() == std::io::ErrorKind::InvalidInput {
-                        "The checkout path must stay on a non-removable local drive".to_owned()
-                    } else {
-                        format!("{}: {e}", wt.path.display())
+                    let reason = match e.kind() {
+                        std::io::ErrorKind::InvalidInput => {
+                            "The checkout path must stay on a non-removable local drive".to_owned()
+                        }
+                        std::io::ErrorKind::InvalidData => {
+                            fleet_import::WINDOWS_GIT_CONFIG_ERROR.to_owned()
+                        }
+                        _ => format!("{}: {e}", wt.path.display()),
                     };
                     notes.push(ImportNote::warning(format!(
                         "A worktree was not attached: {reason}"

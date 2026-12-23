@@ -30,7 +30,7 @@ pub mod source;
 
 pub use canopy::CanopySource;
 #[cfg(windows)]
-pub use canopy::verify_windows_git_entry_with;
+pub use canopy::{WINDOWS_GIT_CONFIG_ERROR, verify_windows_git_entry_with};
 pub use source::{
     DetectEnv, GitOrigin, ImportSource, Intent, MarketplaceIntent, McpIntent, McpSpec,
     PluginIntent, ProjectIntent, ScanError, SkillIntent, SourceItem, SourceScan, WorktreeIntent,

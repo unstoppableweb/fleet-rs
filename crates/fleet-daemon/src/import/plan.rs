@@ -251,6 +251,9 @@ async fn probe_windows_start(
     match res {
         Ok(Ok(ok)) => Ok(ok),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Err(Some(fleet_import::WINDOWS_GIT_CONFIG_ERROR.to_owned()))
+        }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Some(
             "The checkout path must stay on a non-removable local drive".to_owned(),
         )),
@@ -1383,7 +1386,13 @@ mod tests {
             })
             .await
             .unwrap_err();
-            assert!(unavailable.is_some() && !hit.load(Ordering::Acquire));
+            let expected = if path.file_name().is_some_and(|n| n == "bad_cfg_dir") {
+                fleet_import::WINDOWS_GIT_CONFIG_ERROR
+            } else {
+                "The checkout path must stay on a non-removable local drive"
+            };
+            assert_eq!(unavailable.as_deref(), Some(expected));
+            assert!(!hit.load(Ordering::Acquire));
             let res = Probe {
                 unavailable,
                 ..Probe::default()

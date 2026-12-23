@@ -105,6 +105,9 @@ async fn resolve_windows_checkout(path: &Path) -> ServiceResult<PathBuf> {
         std::io::ErrorKind::InvalidInput => {
             ServiceError::invalid("The checkout path must stay on a non-removable local drive")
         }
+        std::io::ErrorKind::InvalidData => {
+            ServiceError::invalid(fleet_import::WINDOWS_GIT_CONFIG_ERROR)
+        }
         _ => ServiceError::invalid(format!("{}: {e}", path.display())),
     })
 }
