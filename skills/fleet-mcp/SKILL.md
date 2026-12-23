@@ -160,6 +160,8 @@ claude mcp add fleet -- fleet serve mcp           # Claude Code
 
 A non-default data root: `fleet --home DIR serve mcp` in the args, or `FLEET_HOME` in the
 server environment. `fleetd` is found next to `fleet`, on `PATH`, or at `$FLEETD_BIN`.
+Start the CLI server with `--no-start` or `FLEET_NO_START=1` to require an
+existing daemon on tool calls and reconnects.
 In stdio mode stdout carries only the protocol; diagnostics go to stderr.
 Tools that bind an account, change credentials or traffic routing, load code into the
 person's sessions (`fleet_import_apply`, dry runs included), or stop the daemon are the
@@ -572,6 +574,8 @@ Destructive (confirm with the user first):
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+  A Git worktree lock stops ordinary removal. Check the reason before retrying.
+  Fleet checks Git status again before the move and reports up to five changed paths.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.

@@ -169,9 +169,9 @@ const _: () = assert!(
 );
 /// How long after `close` returned the adapter may take to report `Exited`.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
-/// Codex can spend 6 s on teardown RPCs, then 9 s stopping a retired
+/// Codex can spend 30 s awaiting shared teardown, then 9 s stopping a retired
 /// app-server. Its sessions must not fail while awaiting that stop barrier.
-const CODEX_EXIT_GRACE: Duration = Duration::from_secs(16);
+const CODEX_EXIT_GRACE: Duration = Duration::from_secs(40);
 /// How long a session whose turn is running gets, at daemon shutdown, to end
 /// that turn cleanly after the interrupt (both the call and the wait for the
 /// harness to report the end), before the process is closed regardless.
@@ -430,13 +430,14 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
 
 struct PendingReportSteer {
     identity: steer::Identity,
     acceptance: Acceptance,
-    deadline: Instant,
+    deadline: Option<Instant>,
     reply: Reply<ReportSteerOutcome>,
 }
 
@@ -1907,8 +1908,8 @@ impl Actor {
                         grace.at = Instant::now() + Duration::from_secs(1);
                     }
                 }
-                () = sleep_until_opt(self.report_steer.as_ref().map(|steer| steer.deadline)) => {
-                    Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
+                () = sleep_until_opt(self.report_steer.as_ref().and_then(|steer| steer.deadline)) => {
+                    Box::pin(self.finish_report_steer(false)).await;
                 }
                 () = sleep_until_opt(self.model_report_retry.as_ref().map(|retry| retry.at)) => {
                     if let Some(retry) = self.model_report_retry.take()
@@ -6157,7 +6158,11 @@ impl Actor {
                 )
                 .await;
                 let verdict = match result {
-                    Ok(Ok(())) => {
+                    Ok(Err(_)) => not_submitted,
+                    Err(_) if request.method == steer::Method::NativeWait => {
+                        steer::Verdict::Unresolved
+                    }
+                    _ => {
                         self.report_steer = Some(Box::new(PendingReportSteer {
                             identity,
                             acceptance: Acceptance {
@@ -6169,13 +6174,12 @@ impl Actor {
                                 input: request.input,
                                 reports: request.reports,
                             },
-                            deadline: Instant::now() + STEER_ECHO_BUDGET,
+                            deadline: (request.method == steer::Method::NativeWait)
+                                .then(|| Instant::now() + STEER_ECHO_BUDGET),
                             reply,
                         }));
                         return;
                     }
-                    Ok(Err(_)) => not_submitted,
-                    Err(_) => steer::Verdict::Unresolved,
                 };
                 self.forget_echo(echo);
                 verdict
@@ -6189,7 +6193,7 @@ impl Actor {
             _ => not_submitted,
         };
         let result = self.resolve_report_steer(identity, verdict).await;
-        self.note_report_steer_result(identity.turn(), &request.reports, result);
+        self.note_report_steer_result(identity, &request.reports, result);
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
@@ -6200,7 +6204,7 @@ impl Actor {
         if !self.has_turn(turn)
             || pending.identity.turn() != turn
             || pending.identity.steer != steer.as_uuid()
-            || Instant::now() >= pending.deadline
+            || pending.deadline.is_some_and(|end| Instant::now() >= end)
         {
             return;
         }
@@ -6227,31 +6231,68 @@ impl Actor {
             self.resolve_report_steer(identity, steer::Verdict::Unresolved)
                 .await
         };
-        self.note_report_steer_result(identity.turn(), &reports, result);
+        self.note_report_steer_result(identity, &reports, result);
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
-    async fn finish_report_steer(&mut self, verdict: steer::Verdict) {
+    async fn finish_report_steer(&mut self, completed: bool) {
         if let Some(pending) = self.report_steer.take() {
+            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
+            let verdict = if retry {
+                steer::Verdict::CodexEndedWithoutEcho
+            } else {
+                steer::Verdict::Unresolved
+            };
+            if retry {
+                let store = self.env.deps.store.clone();
+                let shutdown = self.env.deps.shutdown.clone();
+                let identity = pending.identity;
+                tokio::spawn(async move {
+                    let command = steer_write(steer::Write::Resolve { identity, verdict });
+                    let mut write = std::pin::pin!(store.write(command));
+                    let release = async {
+                        let result = tokio::select! {
+                            result = &mut write => result,
+                            () = tokio::time::sleep(STEER_WRITE_BUDGET) => {
+                                tracing::warn!(parent = %identity.parent, "Codex report release still pending");
+                                write.await
+                            }
+                        };
+                        if result.is_err() {
+                            let read = store.read(move |conn| steer::resolution(conn, identity));
+                            let resolution = read.await.ok().flatten();
+                            return resolution.unwrap_or(steer::Resolution::Unresolved);
+                        }
+                        steer::Resolution::Released
+                    };
+                    if let Some(result) = shutdown.run_until_cancelled(release).await {
+                        let outcome = match result {
+                            steer::Resolution::Released => ReportSteerOutcome::ReleasedWithoutEcho,
+                            other => ReportSteerOutcome::Resolved(other),
+                        };
+                        let _ = pending.reply.send(Ok(outcome));
+                    }
+                });
+                return;
+            }
             let result = self.resolve_report_steer(pending.identity, verdict).await;
-            self.note_report_steer_result(
-                pending.identity.turn(),
-                &pending.acceptance.reports,
-                result,
-            );
+            self.note_report_steer_result(pending.identity, &pending.acceptance.reports, result);
             let _ = pending.reply.send(Ok(ReportSteerOutcome::Resolved(result)));
         }
     }
 
     fn note_report_steer_result(
         &mut self,
-        turn: TurnId,
+        identity: steer::Identity,
         reports: &[GenerationId],
         result: steer::Resolution,
     ) {
+        let turn = identity.turn();
         if result == steer::Resolution::Unresolved && self.has_turn(turn) {
             self.unresolved_report_turn = Some(turn);
-            if let Some(hooks) = self.env.hooks() {
+            if identity.method == steer::Method::NativeWait
+                && let Some(hooks) = self.env.hooks()
+            {
                 hooks.report_steer_unresolved(self.id, turn, reports);
             }
         }
@@ -7530,6 +7571,7 @@ impl Actor {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(&self.env);
+            self.live.handle.begin_tree_stop(stopping.started);
         }
         let usage = if mode == CloseMode::Stop
             && matches!(policy, ClosePolicy::Stop | ClosePolicy::Force)
@@ -8193,10 +8235,10 @@ impl Actor {
             } => {
                 if !self.closing_report_wait()
                     && self.unresolved_report_turn != Some(turn)
-                    && self
-                        .report_steer
-                        .as_ref()
-                        .is_none_or(|pending| pending.identity.turn() != turn)
+                    && self.report_steer.as_ref().is_none_or(|pending| {
+                        pending.identity.turn() != turn
+                            || pending.identity.method == steer::Method::CodexTransport
+                    })
                 {
                     Box::pin(self.on_turn_ended(turn, outcome, usage, TurnEndSource::AdapterLocal))
                         .await;
@@ -10018,7 +10060,10 @@ impl Actor {
             .as_ref()
             .is_some_and(|pending| pending.identity.turn() == turn)
         {
-            Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
+            let completed = source == TurnEndSource::Provider
+                && outcome == TurnOutcome::Completed
+                && self.closing.is_none();
+            Box::pin(self.finish_report_steer(completed)).await;
         }
         // The model the stopped turn ran on, before the turn closes (the
         // row's model may have changed since the turn started).
@@ -11496,7 +11541,7 @@ impl Actor {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
         if self.report_steer.is_some() {
-            Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
+            Box::pin(self.finish_report_steer(false)).await;
         }
         let _history = self.env.source_uses.invalidate(self.id).await;
         for item in self.stream.take_tool_approval_displays() {

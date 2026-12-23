@@ -1121,6 +1121,24 @@ pub fn create_or_verify_private_child_dir(parent: &File, name: &OsStr) -> io::Re
     }
 }
 
+/// Creates or verifies a private child directory relative to `parent`,
+/// returning a handle with `DIR_READ_ACCESS` and `SHARE_NO_DELETE`.
+pub fn create_or_verify_private_child_dir_pinned(parent: &File, name: &OsStr) -> io::Result<File> {
+    use win_fs as w;
+    let deadline = Instant::now() + SHARING_RETRY_BUDGET;
+    match create_private_child_dir_new(parent, name) {
+        Ok(dir) => drop(dir),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let (d, k) = (w::ChildDisposition::OpenExisting, w::ChildKind::Directory);
+    let existing = retry_sharing_until(deadline, || {
+        w::open_child_no_follow(parent, name, w::DIR_READ_ACCESS, w::SHARE_NO_DELETE, d, k)
+    })?;
+    verify_private_handle(&existing, true)?;
+    Ok(existing)
+}
+
 fn is_verbatim_or_device(path: &Path) -> bool {
     let mut wide = path.as_os_str().encode_wide();
     let is_sep = |unit: u16| unit == u16::from(b'\\') || unit == u16::from(b'/');

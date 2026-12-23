@@ -21,15 +21,12 @@ use crate::ctx::Ctx;
 use crate::out::{json, line, note};
 
 pub(crate) async fn run(ctx: &Ctx, args: McpArgs) -> Result<ExitCode> {
-    let spawn = SpawnOptions {
-        fleetd_bin: ctx.spawn.fleetd_bin.clone(),
-        ..SpawnOptions::default()
-    };
+    let spawn = ctx.spawn.clone();
     if args.http {
         http(ctx, &args, spawn).await
     } else {
         // stdout is the protocol channel: nothing here may print to it. The
-        // daemon is started on the first tool call, like any other command.
+        // daemon is started on the first tool call when startup is allowed.
         let mut options = McpOptions::stdio(ctx.paths.clone()).spawn(spawn);
         options.connect.build_id = crate::BUILD_ID.into();
         serve_stdio(options)

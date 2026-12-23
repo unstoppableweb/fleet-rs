@@ -2154,10 +2154,12 @@ impl Kernel {
                 self.worktrees.hints(project).await.map(S::WorktreeHints)
             }
             R::RemoveWorktree { id, force } => {
-                self.remove_worktree(id, force).await?;
+                let warning = self.remove_worktree(id, force).await?;
                 // Its sessions' attachments go with it.
                 self.attachments.sweep_requested.notify_one();
-                Ok(S::Ok)
+                Ok(warning
+                    .filter(|_| ctx.meta.include_removal_warning)
+                    .map_or(S::Ok, S::RemovalWarning))
             }
             R::ListWorktreeGroups { project } => self
                 .worktrees
@@ -3262,7 +3264,7 @@ impl Kernel {
     ///   admission or opening — wait until the leases are gone, then remove.
     ///   If anything fails the draining mark is cleared, so the worktree is
     ///   usable again.
-    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
         // Checked before anything is drained or stopped: an attached
         // worktree is the user's, so a forced removal must not even stop its
         // sessions.
@@ -3296,7 +3298,7 @@ impl Kernel {
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }
-        Ok(())
+        result
     }
 
     /// Stops tracking an attached worktree (the checkout is never touched).

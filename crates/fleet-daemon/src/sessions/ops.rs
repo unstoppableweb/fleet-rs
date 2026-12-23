@@ -2536,13 +2536,17 @@ impl Env {
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
-    pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_as_descendant(
+        self: &Arc<Self>,
+        id: SessionId,
+        stopping: Arc<tree::TreeStop>,
+    ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Stop,
             ClosePolicy::Stop,
             true,
-            None,
+            Some(stopping),
             None,
             None,
         )
