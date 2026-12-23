@@ -4,12 +4,103 @@
 //! fleet's own branches (`fleet/<slug>`); upstream branches live under
 //! `refs/remotes/origin/` so a fetch can never clobber local work.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 
 use crate::error::GitError;
+use crate::reaper::Reaper;
 use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
+
+/// On-disk state of a mirror's [`mirror_keep_path`] sidecar.
+#[derive(Debug)]
+pub enum KeepState {
+    Absent,
+    Present,
+    Unreadable(std::io::Error),
+}
+
+fn sidecar_path(mirror: &Path, ext: &str) -> PathBuf {
+    let mut name = mirror.file_name().unwrap_or_default().to_os_string();
+    name.push(ext);
+    mirror.with_file_name(name)
+}
+
+/// Sidecar marker left beside a mirror whose cleanup was aborted.
+#[must_use]
+pub fn mirror_keep_path(mirror: &Path) -> PathBuf {
+    sidecar_path(mirror, ".keep")
+}
+
+/// Pre-created marker renamed to [`mirror_keep_path`] during seed cleanup.
+#[must_use]
+pub fn mirror_guard_path(mirror: &Path) -> PathBuf {
+    sidecar_path(mirror, ".guard")
+}
+
+/// Inspects [`mirror_keep_path`] without following symlinks.
+pub async fn keep_marker_state(mirror: &Path) -> KeepState {
+    match tokio::fs::symlink_metadata(mirror_keep_path(mirror)).await {
+        Ok(_) => KeepState::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => KeepState::Absent,
+        Err(e) => KeepState::Unreadable(e),
+    }
+}
+
+/// Removes or trashes `mirror` unless its keep marker is present or unreadable.
+pub async fn remove_mirror(mirror: &Path, trash: Option<(&Path, &str, &Reaper)>) {
+    match keep_marker_state(mirror).await {
+        KeepState::Absent => {}
+        KeepState::Present => {
+            tracing::warn!(mirror = %mirror.display(), "keep marker present; leaving mirror in place");
+            return;
+        }
+        KeepState::Unreadable(e) => {
+            tracing::warn!(mirror = %mirror.display(), error = %e, "keep marker unreadable; leaving mirror in place");
+            return;
+        }
+    }
+    if let Some((trash_dir, tag, reaper)) = trash {
+        if let Err(e) = tokio::fs::create_dir_all(trash_dir).await {
+            tracing::warn!(error = %e, "could not create trash dir; mirror left in place");
+            return;
+        }
+        let dest = trash_dir.join(tag);
+        match crate::reaper::rename_into_trash(mirror, &dest).await {
+            Ok(()) => {
+                reaper.enqueue(dest).await;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && tokio::fs::symlink_metadata(mirror)
+                        .await
+                        .is_err_and(|c| c.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                let path = mirror.to_owned();
+                tokio::spawn(remove_mirror_direct(path));
+            }
+            Err(e) => {
+                tracing::warn!(mirror = %mirror.display(), error = %e, "could not trash mirror");
+            }
+        }
+        return;
+    }
+    remove_mirror_direct(mirror.to_owned()).await;
+}
+
+async fn remove_mirror_direct(path: PathBuf) {
+    if !matches!(keep_marker_state(&path).await, KeepState::Absent) {
+        return;
+    }
+    let mirror = path.clone();
+    match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path)).await {
+        Ok(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(mirror = %mirror.display(), error = %e, "could not remove mirror");
+        }
+        Err(e) => tracing::warn!(error = %e, "mirror removal task failed"),
+        Ok(_) => {}
+    }
+}
 
 /// `remote.origin.fetch` for a mirror: upstream heads land in
 /// `refs/remotes/origin/*`, never in `refs/heads/*`.
@@ -58,6 +149,16 @@ pub async fn clone_mirror(
         ));
     }
     let guard = runner.lock_repo(mirror).await;
+    match keep_marker_state(mirror).await {
+        KeepState::Absent => {}
+        KeepState::Present => return Err(GitError::PathExists(mirror.to_owned())),
+        KeepState::Unreadable(e) => {
+            return Err(GitError::io(
+                format!("stat {}", mirror_keep_path(mirror).display()),
+                e,
+            ));
+        }
+    }
     if tokio::fs::try_exists(mirror)
         .await
         .map_err(|e| GitError::io(format!("stat {}", mirror.display()), e))?
@@ -70,11 +171,8 @@ pub async fn clone_mirror(
             .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
     }
     let result = clone_steps(runner, &guard, source, mirror).await;
-    if result.is_err()
-        && let Err(e) = tokio::fs::remove_dir_all(mirror).await
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(mirror = %mirror.display(), error = %e, "failed to clean up partial mirror");
+    if result.is_err() {
+        remove_mirror(mirror, None).await;
     }
     result
 }
@@ -361,5 +459,20 @@ mod tests {
         );
         // An empty repository has no branches to move.
         assert_eq!(adoption_transaction(""), None);
+    }
+
+    #[tokio::test]
+    async fn remove_mirror_respects_keep_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("p1.git");
+        let keep = mirror_keep_path(&mirror);
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::fs::write(mirror.join("f"), "x").unwrap();
+        std::fs::write(&keep, "").unwrap();
+        remove_mirror(&mirror, None).await;
+        assert!(mirror.join("f").is_file() && keep.is_file());
+        std::fs::remove_file(&keep).unwrap();
+        remove_mirror(&mirror, None).await;
+        assert!(!mirror.exists());
     }
 }

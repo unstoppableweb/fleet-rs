@@ -917,6 +917,7 @@ impl Inner {
                 .find(|l| !l.trim().is_empty())
                 .map_or_else(|| "git failed".to_owned(), |l| l.trim().to_owned()),
             SeedError::Git(other) => other.to_string(),
+            SeedError::CleanupAborted => error.to_string(),
         };
         // A partly made mirror must not be in the way of the clone.
         cleanup().await;
