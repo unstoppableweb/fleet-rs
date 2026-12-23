@@ -67,7 +67,7 @@ pub(crate) struct PersonSend {
     pub(super) generation: GenerationId,
     pub(super) bytes: usize,
     input: TurnInput,
-    _uploads: Option<fleet_core::file_lock::FileLock<Arc<std::fs::File>>>,
+    _uploads: Option<crate::attachments::StagedLockGuard>,
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,

@@ -13,6 +13,7 @@ struct ForkCleanupDriver {
     unknown: bool,
     unsupported: bool,
     guarded: bool,
+    use_journal: bool,
 }
 
 impl ForkCleanupDriver {
@@ -47,6 +48,10 @@ impl fleet_harness::HarnessDriver for ForkCleanupDriver {
 
     fn capabilities(&self, _agent: Option<&str>) -> fleet_core::Capabilities {
         fleet_core::Capabilities::default()
+    }
+
+    fn uses_acp_journal(&self) -> bool {
+        self.use_journal
     }
 
     async fn open(
@@ -94,10 +99,26 @@ impl fleet_harness::HarnessDriver for ForkCleanupDriver {
     async fn retry_acp_close(
         &self,
         spec: SessionSpec,
-        _key: NativeKey,
-        _previous: OperationId,
+        key: NativeKey,
+        previous: OperationId,
     ) -> Result<(), HarnessError> {
         self.check_launch(&spec.env, &spec.env_inherit, spec.check_open.as_ref())?;
+        if self.use_journal {
+            let journal = spec.acp_journal.as_ref().expect("acp journal");
+            let attempt = OperationId::new();
+            journal
+                .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
+                .await?;
+            journal
+                .finish_retry(
+                    &key,
+                    attempt,
+                    Ok(()),
+                    std::time::Instant::now() + Duration::from_secs(10),
+                )
+                .await?;
+            return Ok(());
+        }
         Err(HarnessError::Unavailable(
             "synthetic init diagnostic: /synthetic/private/adapter".into(),
         ))
@@ -927,5 +948,65 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
         operation.state,
         OperationState::Failed { settled: true, .. }
     ));
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_acp_close_retry_arms_ticket_at_commit_and_keeps_post_stop_upload() {
+    let driver = Arc::new(ForkCleanupDriver {
+        use_journal: true,
+        ..Default::default()
+    });
+    let (_dir, kernel, row, key) = recovery_rig(Arc::clone(&driver)).await;
+    let previous = OperationId::new();
+    let journal = Journal::new(&kernel.sessions.env, None);
+    let work = AcpWork::Close(Timestamp(i64::MAX));
+    journal
+        .begin(&key, row.id, None, previous, work)
+        .await
+        .unwrap();
+    let mut failed = row.clone();
+    let reason = "synthetic close failure".to_string();
+    failed.state = SessionState::Failed {
+        reason: reason.clone(),
+    };
+    let outcome = Err(OperationFailure {
+        reason,
+        settled: true,
+    });
+    let cmd = WriteCmd::FinishAcpClose {
+        key,
+        attempt: previous,
+        row: failed,
+        outcome,
+    };
+    kernel.deps.store.write(cmd).await.unwrap();
+    let pre = kernel
+        .attachments
+        .stage_for_test(row.id, "pre.txt".into(), b"pre".to_vec())
+        .await
+        .unwrap()
+        .path;
+    let (hit_rx, go_tx) = crate::sessions::actor::arm_state_committed_pause_for_test(row.id);
+    let req = fleet_protocol::RequestBody::StopSession {
+        id: row.id,
+        scope: fleet_protocol::request::StopScope::Session,
+    };
+    let k_stop = Arc::clone(&kernel);
+    let stop = tokio::spawn(async move { k_stop.handle(&RequestCtx::internal(), req).await });
+    hit_rx.await.unwrap();
+    assert_eq!(
+        kernel.sessions.get(row.id).await.unwrap().state,
+        SessionState::Stopped
+    );
+    let post = kernel
+        .attachments
+        .stage_for_test(row.id, "post.txt".into(), b"post".to_vec())
+        .await
+        .unwrap()
+        .path;
+    go_tx.send(()).unwrap();
+    stop.await.unwrap().unwrap();
+    assert!(!pre.exists() && std::fs::read(&post).unwrap() == b"post");
     kernel.shutdown().await;
 }

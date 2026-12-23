@@ -1421,16 +1421,22 @@ mod tests {
         assert!(!ex(&sc2, "rb2.txt"));
         for pt in [Cp::M0, Cp::M2, Cp::M3] {
             let env_u = Env::new().await;
-            let (du, su_d, _) = env_u.sess3();
+            let (sid_u, du) = env_u.session();
+            let su_d = du.child(STAGED).unwrap();
+            let _ = du.child(".operations").unwrap();
             let expected = create_file(&du, "sent.txt", b"undo");
             let id_u = id_f(&du, "sent.txt");
+            let (upload_epoch, lease) = env_u.store.staging.begin_restore_lease(sid_u, id_u);
             arm_move_crash(1, pt);
             let step = Step::Restore {
                 dir: du.clone(),
                 now: "sent.txt".into(),
-                staged: su_d.clone(),
                 was: "orig.txt".into(),
                 expected,
+                entry_id: id_u,
+                upload_epoch,
+                lease,
+                store: env_u.store.clone(),
             };
             let _ = Undo(vec![step]).apply();
             clear_move_crash();

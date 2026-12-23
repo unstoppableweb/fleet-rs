@@ -27,6 +27,8 @@ fn has_native_end(record: &TurnRecord) -> bool {
     record.ended_at.is_some() && matches!(record.native_end, Some(NativeTurnEnd::Native { .. }))
 }
 
+pub(super) type WriteHook = Arc<dyn Fn() + Send + Sync>;
+
 pub(super) async fn write_settlement(
     env: &Env,
     id: SessionId,
@@ -34,17 +36,41 @@ pub(super) async fn write_settlement(
     include_turnless: bool,
     command: WriteCmd,
 ) -> fleet_store::Result<fleet_store::WriteOutcome> {
+    write_settlement_with_hook(env, id, turn, include_turnless, command, None).await
+}
+
+pub(super) async fn write_settlement_with_hook(
+    env: &Env,
+    id: SessionId,
+    turn: TurnId,
+    include_turnless: bool,
+    command: WriteCmd,
+    on_write: Option<WriteHook>,
+) -> fleet_store::Result<fleet_store::WriteOutcome> {
     let store = env.store();
     tokio::time::timeout(RECONCILE_LIMIT, async {
         let command = env
             .guard_dispatch_write(id, turn, include_turnless, command)
             .await?;
-        if let Ok(outcome) = store.write(command.clone()).await {
+        let write = |cmd| async {
+            match on_write.clone() {
+                Some(hook) => {
+                    store
+                        .write_if(cmd, move || {
+                            hook();
+                            true
+                        })
+                        .await
+                }
+                None => store.write(cmd).await,
+            }
+        };
+        if let Ok(outcome) = write(command.clone()).await {
             Ok(outcome)
         } else {
             #[cfg(feature = "test-support")]
             env.checkpoint_retry_pause.pause(id).await;
-            store.write(command).await
+            write(command).await
         }
     })
     .await

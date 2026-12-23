@@ -12,9 +12,16 @@ use super::super::actor::{CallError, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
+use crate::attachments::DaemonCleanupTicket;
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::Reach;
+
+#[derive(Debug)]
+pub(in crate::sessions) struct CloseOutcome {
+    pub(in crate::sessions) generation: Option<Generation>,
+    pub(in crate::sessions) stop_ticket: Option<DaemonCleanupTicket>,
+}
 
 impl Env {
     #[expect(clippy::too_many_arguments, reason = "one close path for every caller")]
@@ -27,7 +34,7 @@ impl Env {
         tree_stop: Option<Arc<super::tree::TreeStop>>,
         admission: Option<(&Reach, &Caller)>,
         expected: Option<(&Generation, Option<&ParkGuard>)>,
-    ) -> ServiceResult<Option<Generation>> {
+    ) -> ServiceResult<CloseOutcome> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
         for _ in 0..MAX_ATTEMPTS {
@@ -83,7 +90,13 @@ impl Env {
                             call.await
                         };
                         match closed {
-                            Ok(()) => return Ok(expected.map(|(generation, _)| generation.clone())),
+                            Ok(()) => {
+                                let stop_ticket = live.stop_ticket.lock().take();
+                                return Ok(CloseOutcome {
+                                    generation: expected.map(|(generation, _)| generation.clone()),
+                                    stop_ticket,
+                                });
+                            }
                             Err(CallError::Rejected(e) | CallError::Busy(e)) => return Err(e),
                             Err(CallError::Gone | CallError::Reopen) => wait_close = in_progress(),
                         }
@@ -104,7 +117,13 @@ impl Env {
                                 })?;
                         result?;
                         if mode == closing_mode || mode == CloseMode::Park {
-                            return Ok(None);
+                            let stop_ticket = (mode == CloseMode::Stop)
+                                .then(|| live.stop_ticket.lock().take())
+                                .flatten();
+                            return Ok(CloseOutcome {
+                                generation: None,
+                                stop_ticket,
+                            });
                         }
                     }
                     #[cfg(feature = "test-support")]
@@ -130,10 +149,14 @@ impl Env {
                         } else {
                             None
                         };
-                        self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
+                        let stop_ticket = self
+                            .close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
                             .await?;
                         self.supersede_usage_resume(id, usage).await;
-                        return Ok(None);
+                        return Ok(CloseOutcome {
+                            generation: None,
+                            stop_ticket,
+                        });
                     }
                 }
             }
@@ -155,7 +178,7 @@ impl Env {
         mode: CloseMode,
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<DaemonCleanupTicket>> {
         let mut session = self.load(id).await?;
         self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
@@ -184,7 +207,7 @@ impl Env {
                 let env = Arc::clone(self);
                 return tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close(session, key, record).await
+                    env.retry_cold_acp_close_ticket(session, key, record).await
                 })
                 .await
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
@@ -204,13 +227,27 @@ impl Env {
             // Already terminal: nothing to do. (A `Failed` session keeps its
             // reason; stopping it must not turn it into a plain `Stopped`.)
             (CloseMode::Stop, SessionState::Failed { .. }) => {
+                if !ancestor {
+                    let commit = self.attachments.begin_stop_commit(id);
+                    let hook = commit.capture_hook();
+                    self.store()
+                        .write_if(WriteCmd::SetDispatchFailure(id, None), move || {
+                            hook();
+                            true
+                        })
+                        .await?;
+                    return Ok(Some(commit.into_ticket()));
+                }
                 self.store()
                     .write(WriteCmd::SetDispatchFailure(id, None))
                     .await?;
-                return Ok(());
+                return Ok(None);
             }
-            (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
-                return Ok(());
+            (CloseMode::Park, SessionState::Parked) => {
+                return Ok(None);
+            }
+            (CloseMode::Stop, SessionState::Stopped) => {
+                return Ok((!ancestor).then(|| self.attachments.stop_ticket(id)));
             }
             (CloseMode::Park, state) => {
                 return Err(ServiceError::conflict(format!(
@@ -236,30 +273,47 @@ impl Env {
                 },
             });
         }
-        emitter
-            .state(
-                self.store(),
-                WriteCmd::UpsertSession(session.clone()),
-                Some(previous),
-                &session,
-                None,
-                &self.turn_signal_tap,
-            )
-            .await?;
-        let parent = session.parent;
-        self.bus().publish(EventBody::SessionUpserted(session));
-        if let Some(hooks) = self.hooks() {
-            hooks.session_ended(super::SessionEnd {
-                session: id,
-                parent,
-                state: target,
-                ancestor,
-                turn_cut: false,
-                owned: None,
-                unused: None,
-                writer_life: None,
-            });
-        }
-        Ok(())
+        let env = Arc::clone(self);
+        tokio::spawn(async move {
+            let _claim = claim;
+            let mut commit =
+                (target == SessionState::Stopped).then(|| env.attachments.begin_stop_commit(id));
+            let on_write = commit
+                .as_ref()
+                .map(crate::attachments::StopCommitGuard::capture_hook);
+            let mut stop_ticket = None;
+            emitter
+                .state_committed(
+                    env.store(),
+                    WriteCmd::UpsertSession(session.clone()),
+                    Some(previous),
+                    &session,
+                    None,
+                    &env.turn_signal_tap,
+                    (None, on_write, || {
+                        stop_ticket = commit
+                            .take()
+                            .map(crate::attachments::StopCommitGuard::into_ticket);
+                    }),
+                )
+                .await?;
+            let parent = session.parent;
+            env.bus().publish(EventBody::SessionUpserted(session));
+            if let Some(hooks) = env.hooks() {
+                hooks.session_ended(super::SessionEnd {
+                    session: id,
+                    parent,
+                    state: target,
+                    ancestor,
+                    turn_cut: false,
+                    owned: None,
+                    unused: None,
+                    writer_life: None,
+                });
+            }
+            Ok(stop_ticket)
+        })
+        .await
+        .map_err(|_| ServiceError::internal("session close commit task failed"))?
     }
 }

@@ -1788,7 +1788,7 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id).await,
+            StopScope::Tree => self.env.stop_tree(id).await.map(drop),
         }
     }
 
@@ -1799,7 +1799,7 @@ impl SessionManager {
         scope: StopScope,
         mode: fleet_harness::CloseMode,
         admission: Option<(&Reach, &Caller)>,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Vec<crate::attachments::DaemonCleanupTicket>> {
         let start = tokio::time::Instant::now();
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
@@ -1818,9 +1818,13 @@ impl SessionManager {
                         None,
                     )
                     .await
-                    .map(drop),
+                    .map(|_| Vec::new()),
                 fleet_harness::CloseMode::Stop => match scope {
-                    StopScope::Session => self.env.stop_with_admission(id, admission).await,
+                    StopScope::Session => self
+                        .env
+                        .stop_with_admission(id, admission)
+                        .await
+                        .map(|ticket| ticket.into_iter().collect()),
                     StopScope::Tree => self.env.stop_tree(id).await,
                 },
             }

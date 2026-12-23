@@ -2394,9 +2394,10 @@ impl Kernel {
                 name,
                 data,
             } => {
+                let ticket = self.attachments.admit_upload(session);
                 self.attachable(session).await?;
                 self.attachments
-                    .stage(session, name, data)
+                    .stage_admitted(ticket, name, data)
                     .await
                     .map(S::AttachmentStaged)
             }
@@ -2437,11 +2438,12 @@ impl Kernel {
                     admission,
                 )
                 .await
-                .map(|()| S::Ok),
+                .map(|_| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
-                // Uploads it never sent will not be sent now.
-                self.attachments.discard_staged(id).await;
+                let stopped =
+                    Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
+                // Uploads they never sent will not be sent now.
+                self.attachments.discard_staged_batch(stopped).await;
                 Ok(S::Ok)
             }
             R::ResumeSession { id, scope } => {
@@ -3380,6 +3382,7 @@ impl Kernel {
     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
     /// down, and closes the store.
     pub async fn shutdown(&self) {
+        self.attachments.begin_shutdown();
         self.deps.stop_before_sessions().await;
         self.sessions.shutdown().await;
         self.broker.shutdown().await;

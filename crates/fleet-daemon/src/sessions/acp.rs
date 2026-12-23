@@ -30,6 +30,8 @@ pub(super) static ACP_RETRY_INTENT_COMMITTED: std::sync::LazyLock<super::env::Te
 
 pub(super) struct Journal {
     store: Store,
+    attachments: crate::attachments::Attachments,
+    stop_ticket: Arc<Mutex<Option<crate::attachments::DaemonCleanupTicket>>>,
     unsent: Arc<Mutex<HashMap<NativeKey, OperationId>>>,
     recovery: Arc<RecoveryAttempts>,
     draft: Option<Session>,
@@ -225,6 +227,8 @@ impl Journal {
     pub(super) fn new(env: &Env, draft: Option<Session>) -> Self {
         Self {
             store: env.store().clone(),
+            attachments: env.attachments.clone(),
+            stop_ticket: Arc::new(Mutex::new(None)),
             unsent: Arc::clone(&env.acp_unsent),
             recovery: Arc::clone(&env.acp_attempts),
             draft,
@@ -779,6 +783,11 @@ impl AcpJournal for Journal {
     ) -> Result<(), HarnessError> {
         let outcome = result.map_err(failure);
         let success = outcome.is_ok();
+        let stop_commit = self
+            .draft
+            .as_ref()
+            .filter(|_| success)
+            .map(|row| self.attachments.begin_stop_commit(row.id));
         let command = if let Some(mut row) = self.draft.clone() {
             row.state = match &outcome {
                 Ok(()) => SessionState::Stopped,
@@ -799,10 +808,24 @@ impl AcpJournal for Journal {
                 change: OperationChange::FinishOrphanClose { attempt, outcome },
             }
         };
-        self.store
-            .write(live_close_cutoff(command, success, commit_before))
-            .await
-            .map_err(unavailable)?;
+        let command = live_close_cutoff(command, success, commit_before);
+        if let Some(commit) = stop_commit {
+            let hook = commit.capture_hook();
+            self.store
+                .write_if(command, move || {
+                    hook();
+                    true
+                })
+                .await
+                .map_err(unavailable)?;
+            #[cfg(test)]
+            if let Some(row) = &self.draft {
+                super::actor::pause_state_committed_for_test(row.id).await;
+            }
+            *self.stop_ticket.lock() = Some(commit.into_ticket());
+        } else {
+            self.store.write(command).await.map_err(unavailable)?;
+        }
         Ok(())
     }
 }
@@ -890,10 +913,16 @@ impl Env {
                     "could not verify this ACP fence for retry",
                 )
             })?;
-            self.retry_acp_close(None, key, record).await.map_err(|error| {
-                tracing::warn!(diagnostic = ?error.code, "ACP fence retry setup or close failed");
-                ServiceError::new(error.code, "could not retry the ACP close; check the ACP fence before retrying")
-            })
+            self.retry_acp_close(None, key, record)
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    tracing::warn!(diagnostic = ?error.code, "ACP fence retry setup or close failed");
+                    ServiceError::new(
+                        error.code,
+                        "could not retry the ACP close; check the ACP fence before retrying",
+                    )
+                })
         };
         tokio::time::timeout(Duration::from_secs(40), work)
             .await
@@ -986,12 +1015,24 @@ impl Env {
         .map_err(|_| ServiceError::unavailable("ACP binding repair timed out"))?
     }
 
+    #[cfg(test)]
     pub(super) async fn retry_cold_acp_close(
         &self,
         session: Session,
         key: NativeKey,
         record: OperationRecord,
     ) -> ServiceResult<()> {
+        self.retry_cold_acp_close_ticket(session, key, record)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn retry_cold_acp_close_ticket(
+        &self,
+        session: Session,
+        key: NativeKey,
+        record: OperationRecord,
+    ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
         self.retry_acp_close(Some(session), key, record).await
     }
 
@@ -1000,7 +1041,7 @@ impl Env {
         mut row: Option<Session>,
         key: NativeKey,
         record: OperationRecord,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<crate::attachments::DaemonCleanupTicket>> {
         self.check_open()?;
         let session = record.operation.session;
         let parent = row.as_ref().and_then(|row| row.parent);
@@ -1026,6 +1067,7 @@ impl Env {
             retry_session: Some(session),
             ..journal
         };
+        let stop_ticket = Arc::clone(&journal.stop_ticket);
         spec.acp_journal = Some(Arc::new(journal));
         let route = async {
             let Some(prepared) = super::endpoint::prepare(
@@ -1060,9 +1102,14 @@ impl Env {
         );
         let _registration = processes.admission_guard();
         spec.on_process = Some(Arc::new(move |pid| processes.bind(pid)));
-        driver
+        if let Err(error) = driver
             .retry_acp_close(spec, key, record.operation.attempt)
-            .await?;
+            .await
+        {
+            drop(stop_ticket.lock().take());
+            return Err(error.into());
+        }
+        let ticket = stop_ticket.lock().take();
         if has_row {
             let committed = tokio::time::timeout(Duration::from_secs(5), self.load(session))
                 .await
@@ -1070,7 +1117,7 @@ impl Env {
             self.bus()
                 .publish(fleet_protocol::event::EventBody::SessionUpserted(committed));
         }
-        Ok(())
+        Ok(ticket)
     }
 
     pub(super) fn start_acp_recovery(self: &Arc<Self>) {
@@ -1391,7 +1438,7 @@ impl Env {
             .await?;
         if record.operation.kind == OperationKind::Close {
             if identity == IdentityLookup::Missing {
-                self.retry_acp_close(None, key, record).await?;
+                let _ = self.retry_acp_close(None, key, record).await?;
             }
         } else if identity != IdentityLookup::Ambiguous {
             Journal::new(self, None)

@@ -81,21 +81,27 @@ impl Env {
     }
 
     /// Stops `root` and every descendant (`scope: Tree`).
-    pub(super) async fn stop_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+    ) -> ServiceResult<Vec<crate::attachments::DaemonCleanupTicket>> {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
-        self.close_session(
-            root,
-            CloseMode::Stop,
-            ClosePolicy::Stop,
-            false,
-            Some(stopping),
-            None,
-            None,
-        )
-        .await?;
+        let root_outcome = self
+            .close_session(
+                root,
+                CloseMode::Stop,
+                ClosePolicy::Stop,
+                false,
+                Some(stopping),
+                None,
+                None,
+            )
+            .await?;
+        let mut stopped: Vec<crate::attachments::DaemonCleanupTicket> =
+            root_outcome.stop_ticket.into_iter().collect();
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<ServiceError> = Vec::new();
         for _ in 0..MAX_ROUNDS {
@@ -108,25 +114,41 @@ impl Env {
                 break;
             }
             let env = Arc::clone(self);
-            let results: Vec<ServiceResult<()>> = stream::iter(victims)
-                .map(|id| {
-                    let env = Arc::clone(&env);
-                    async move { env.stop_as_descendant(id).await }
-                })
-                .buffer_unordered(TREE_CONCURRENCY)
-                .collect()
-                .await;
-            failures.extend(results.into_iter().filter_map(Result::err));
+            let results: Vec<ServiceResult<Option<crate::attachments::DaemonCleanupTicket>>> =
+                stream::iter(victims)
+                    .map(|id| {
+                        let env = Arc::clone(&env);
+                        async move { env.stop_as_descendant(id).await }
+                    })
+                    .buffer_unordered(TREE_CONCURRENCY)
+                    .collect()
+                    .await;
+            for result in results {
+                match result {
+                    Ok(Some(ticket)) => stopped.push(ticket),
+                    Ok(None) => {}
+                    Err(error) => failures.push(error),
+                }
+            }
             // Sessions a still-running descendant created meanwhile.
-            nodes = self.subtree(root).await?;
+            nodes = match self.subtree(root).await {
+                Ok(nodes) => nodes,
+                Err(error) => {
+                    self.attachments.discard_staged_batch(stopped).await;
+                    return Err(error);
+                }
+            };
             TreeStop::new(tree, root, &nodes).announce(self);
         }
         match failures.into_iter().next() {
-            None => Ok(()),
-            Some(first) => Err(ServiceError::new(
-                first.code,
-                format!("a descendant could not be stopped: {}", first.message),
-            )),
+            None => Ok(stopped),
+            Some(first) => {
+                self.attachments.discard_staged_batch(stopped).await;
+                Err(ServiceError::new(
+                    first.code,
+                    format!("a descendant could not be stopped: {}", first.message),
+                ))
+            }
         }
     }
 
@@ -187,5 +209,172 @@ impl Env {
             }
             Err(CallError::Rejected(e) | CallError::Busy(e)) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet_core::SessionId;
+    use fleet_core::model::{PermissionMode, SessionState};
+    use fleet_protocol::RequestBody;
+    use fleet_protocol::error::ErrorCode;
+    use fleet_protocol::request::StopScope;
+
+    async fn put_pair(
+        k: &crate::Kernel,
+        r_mode: PermissionMode,
+        c_state: SessionState,
+        c_mode: PermissionMode,
+    ) -> (SessionId, SessionId) {
+        let mut r = super::super::tabs::tests::row();
+        (r.state, r.permission_mode) = (SessionState::Parked, r_mode);
+        let mut c = super::super::tabs::tests::row();
+        (c.state, c.permission_mode, c.parent, c.root, c.project_id) =
+            (c_state, c_mode, Some(r.id), r.id, r.project_id);
+        let ids = (r.id, c.id);
+        for row in [r, c] {
+            k.sessions
+                .env
+                .store()
+                .write(fleet_store::WriteCmd::UpsertSession(row))
+                .await
+                .unwrap();
+        }
+        ids
+    }
+
+    async fn stage(k: &crate::Kernel, id: SessionId, name: &str) -> std::path::PathBuf {
+        k.attachments
+            .stage_for_test(id, name.into(), b"x".to_vec())
+            .await
+            .unwrap()
+            .path
+    }
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) {
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond() {
+            assert!(tokio::time::Instant::now() < dl);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_scope_tree_cuts_off_and_discards_descendant_uploads() {
+        use fleet_core::model::{HarnessKind, HarnessRef};
+        use fleet_harness::CloseMode;
+        use fleet_harness::fake::{FakeConfig, FakeDriver};
+        let dir = tempfile::tempdir().unwrap();
+        let drivers = crate::DriverRegistry::new()
+            .with(std::sync::Arc::new(FakeDriver::new(FakeConfig::default())));
+        let k = crate::Kernel::open(
+            crate::Paths::new(dir.path().join("home")),
+            crate::DaemonConfig::default(),
+            drivers,
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let ctx = crate::ctx::RequestCtx::internal();
+        let stop = |id, scope| k.handle(&ctx, RequestBody::StopSession { id, scope });
+        let plan = PermissionMode::Plan;
+        let (parked, stopped) = (SessionState::Parked, SessionState::Stopped);
+
+        // 1. Tree stop cuts off and discards uploads for root and descendants.
+        let (r0, c0) = put_pair(&k, plan, parked.clone(), plan).await;
+        let (r0_up, c0_up) = (stage(&k, r0, "r.txt").await, stage(&k, c0, "c.txt").await);
+        let pre = k.attachments.admit_upload(c0);
+        stop(r0, StopScope::Tree).await.unwrap();
+        assert!(!r0_up.exists() && !c0_up.exists());
+        let late = k
+            .attachments
+            .stage_with_ticket_for_test(pre, "l.txt".into(), b"x".to_vec());
+        assert_eq!(late.await.unwrap_err().code, ErrorCode::Conflict);
+        assert!(!k.attachments.session_dir(c0).join("staged").exists());
+
+        // 2. Upload staged after cold stop commits Stopped survives stop cleanup.
+        let (r1, _) = put_pair(&k, plan, parked.clone(), plan).await;
+        let r1_pre = stage(&k, r1, "pre.txt").await;
+        let (hit_rx, go_tx) = super::super::actor::arm_state_committed_pause_for_test(r1);
+        let (k1, ctx1) = (std::sync::Arc::clone(&k), ctx.clone());
+        let req = RequestBody::StopSession {
+            id: r1,
+            scope: StopScope::Session,
+        };
+        let stop_r1 = tokio::spawn(async move { k1.handle(&ctx1, req).await });
+        hit_rx.await.unwrap();
+        assert_eq!(k.sessions.get(r1).await.unwrap().state, stopped);
+        let r1_post = stage(&k, r1, "post.txt").await;
+        go_tx.send(()).unwrap();
+        stop_r1.await.unwrap().unwrap();
+        assert!(!r1_pre.exists() && std::fs::read(&r1_post).unwrap() == b"x");
+
+        // 3. Tree stop skips already-Stopped descendant; explicit root stop cleans it.
+        let (r2, c2) = put_pair(&k, plan, stopped.clone(), plan).await;
+        let (r2_up, c2_up) = (stage(&k, r2, "r2.txt").await, stage(&k, c2, "c2.txt").await);
+        stop(r2, StopScope::Tree).await.unwrap();
+        assert!(!r2_up.exists() && c2_up.exists());
+        stop(c2, StopScope::Session).await.unwrap();
+        assert!(!c2_up.exists());
+
+        // 4. Cancelled live and cold stop requesters still run detached attachment cleanup.
+        let req = serde_json::json!({
+            "harness": HarnessRef::new(HarnessKind::Fake), "cwd": dir.path(), "no_endpoint": true
+        });
+        let live_id = k
+            .sessions
+            .create(&ctx, serde_json::from_value(req).unwrap())
+            .await
+            .unwrap()
+            .id;
+        let (cold_id, _) = put_pair(&k, plan, parked, plan).await;
+        k.deps.store.flush().await.unwrap();
+        for (sid, name) in [(live_id, "live.txt"), (cold_id, "cold.txt")] {
+            let up = stage(&k, sid, name).await;
+            let (etx, erx) = tokio::sync::oneshot::channel();
+            let (utx, urx) = std::sync::mpsc::channel();
+            let (etx, urx) = (
+                parking_lot::Mutex::new(Some(etx)),
+                parking_lot::Mutex::new(urx),
+            );
+            let st = k.deps.store.clone();
+            let blocker = tokio::spawn(async move {
+                let empty = fleet_store::WriteCmd::Batch(Vec::new());
+                st.write_if(empty, move || {
+                    etx.lock().take().unwrap().send(()).unwrap();
+                    urx.lock()
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .is_ok()
+                })
+                .await
+            });
+            erx.await.unwrap();
+            let (k_req, ctx_req) = (std::sync::Arc::clone(&k), ctx.clone());
+            let req = tokio::spawn(async move {
+                let _ = k_req
+                    .sessions
+                    .close_from_request(&ctx_req, sid, StopScope::Session, CloseMode::Stop, None)
+                    .await;
+            });
+            wait_for(|| k.deps.store.stats().queue_depth > 0).await;
+            req.abort();
+            let _ = req.await;
+            utx.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            wait_for(|| !up.exists() && k.attachments.active_cleanup_count() == 0).await;
+            assert!(!up.exists());
+        }
+
+        // 5. Kernel::shutdown cancels a sleeping detached cleanup retry immediately.
+        let (r3, _) = put_pair(&k, plan, stopped, plan).await;
+        let _r3_up = stage(&k, r3, "r3.txt").await;
+        let lock = k.attachments.hold_shared_lock_for_test(r3);
+        stop(r3, StopScope::Session).await.unwrap();
+        assert_eq!(k.attachments.active_cleanup_count(), 1);
+        let t0 = std::time::Instant::now();
+        k.shutdown().await;
+        wait_for(|| k.attachments.active_cleanup_count() == 0).await;
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        drop(lock);
     }
 }
