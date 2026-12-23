@@ -139,7 +139,9 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                 {
                     targets.extend(files.iter().map(|file| {
                         let kind = file["kind"].as_str().unwrap_or("File");
-                        match (file["path"].as_str(), file["movePath"].as_str()) {
+                        let path = file["path"].as_str().map(str::escape_debug);
+                        let to = file["movePath"].as_str().map(str::escape_debug);
+                        match (path, to) {
                             (Some(path), Some(to)) => format!("{kind} {path} -> {to}"),
                             (Some(path), None) => format!("{kind} {path}"),
                             _ => file.to_string(),
@@ -188,7 +190,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
     {
         let mut left = 64 * 1024;
         let mut hidden = 0; // Warnings are never folded.
-        let first = [&mut text.targets, &mut text.warnings];
+        let first = [&mut text.warnings, &mut text.targets];
         let rest = [&mut text.main, &mut text.fields];
         for (index, part) in first.into_iter().chain(rest).enumerate() {
             let mut end = part.floor_char_boundary(left);
@@ -1462,6 +1464,8 @@ impl SessionView {
                 div()
                     .id("plan-card-plan")
                     .w_full()
+                    .flex_shrink(3.)
+                    .min_h(px(36.))
                     .max_h(px(PLAN_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .type_s()
@@ -1505,7 +1509,7 @@ impl SessionView {
                 }),
             );
         }
-        Self::column(card)
+        Self::approval_column(card)
     }
 
     /// The list row showing `item`: the list counts the rows on screen, not
@@ -2350,10 +2354,14 @@ impl SessionView {
                 cx.listener(move |this, _, _, cx| this.respond(session, id, &option, cx)),
             );
         }
+        Some(Self::approval_column(card))
+    }
+
+    fn approval_column(card: ApprovalCard) -> AnyElement {
         let column = div().min_h_0().flex().flex_col().mx_auto().w_full();
         let width = px(COLUMN + 2. * space::GROUP);
         let column = column.max_w(width).px(px(space::GROUP));
-        Some(column.child(card).into_any_element())
+        column.child(card).into_any_element()
     }
 
     fn live_notices(snap: &Snap, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
@@ -3968,6 +3976,10 @@ mod tests {
         assert!(!text.warnings.contains("Sandbox off:"));
         let same = approval_text(&request, Path::new("/other"), false);
         assert!(!same.warnings.contains("/other") && same.fields.contains("/other"));
+        let changes = vec![serde_json::json!({"path": "src/main.rs"}); 5000];
+        let input = serde_json::json!({"changes": changes, "grantRoot": "/out"});
+        let text = approval_text(&sample::approval_with(input), Path::new("/work"), false);
+        assert!(text.limited && text.warnings.contains("Write access: \"/out\""));
     }
 
     #[test]
@@ -3981,6 +3993,9 @@ mod tests {
         let text = approval_text(&request, Path::new("/work"), false);
         assert!((0..30).all(|index| text.targets.contains(&format!("src/file{index}.rs"))));
         assert_eq!(text.files, 30);
+        let input = serde_json::json!({"changes": [{"path": "a\nb", "movePath": "c\nd"}]});
+        let text = approval_text(&sample::approval_with(input), Path::new("/work"), false);
+        assert_eq!(text.targets, r"File a\nb -> c\nd");
     }
 
     #[test]
@@ -4005,7 +4020,12 @@ mod tests {
         let height = px(500. - crate::ui::TAB_BAR_HEIGHT - 28.);
         let command = sample::approval_for(&"echo test\n".repeat(1000));
         let files = sample::approval_with(sample::changes(6));
-        for request in [command, files] {
+        let mut plan = command.clone();
+        if let ApprovalSubject::Tool { name, input, .. } = &mut plan.subject {
+            *name = CLAUDE_EXIT_PLAN.into();
+            input["plan"] = "Check the build.\n\n".repeat(100).into();
+        }
+        for request in [command, files, plan] {
             let window = message_window(cx, vec![]);
             cx.simulate_window_resize(window.into(), size(px(1000.), height));
             let update = crate::transcript::TranscriptUpdate::Approvals(vec![request]);
