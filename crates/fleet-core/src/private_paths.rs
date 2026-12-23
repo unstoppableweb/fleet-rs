@@ -25,23 +25,22 @@ pub fn set_fleet_home(home: &Path) {
     use crate::win_fs as w;
 
     let mut forms = vec![home.to_string_lossy().into_owned()];
-    if let Some(drive) = windows_local_drive_letter(home) {
-        if let Ok(abs) = std::path::absolute(home)
-            && windows_local_drive_letter(&abs).is_some()
-        {
-            forms.push(abs.to_string_lossy().into_owned());
-        }
-        if let Some(final_path) = w::ensure_local_drive_letter(drive)
+    let abs = std::path::absolute(home).ok();
+    if let Some(abs_path) = abs.as_deref() {
+        forms.push(abs_path.to_string_lossy().into_owned());
+    }
+    let probe = abs.as_deref().unwrap_or(home);
+    if let Some(drive) = windows_local_drive_letter(probe)
+        && let Some(final_path) = w::ensure_local_drive_letter(drive)
             .ok()
-            .and_then(|()| w::open_dir_walk_no_follow(home).ok())
+            .and_then(|()| w::open_dir_walk_no_follow(probe).ok())
             .filter(|handle| w::ensure_handle_on_local_disk(handle).is_ok())
             .and_then(|handle| w::handle_final_path(&handle).ok())
-            && windows_local_drive_letter(&final_path).is_some()
-        {
-            let raw = final_path.to_string_lossy().into_owned();
-            forms.push(w::strip_verbatim(&raw));
-            forms.push(raw);
-        }
+        && windows_local_drive_letter(&final_path).is_some()
+    {
+        let raw = final_path.to_string_lossy().into_owned();
+        forms.push(w::strip_verbatim(&raw));
+        forms.push(raw);
     }
     if let Ok(mut homes) = FLEET_HOME.write() {
         *homes = forms;
@@ -219,40 +218,53 @@ fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
 
 #[cfg(windows)]
 fn replace_windows_bounded(text: &str, needle: &str, with: &str) -> String {
-    if needle.is_empty() {
+    let encode = |s: &str| {
+        let (mut wide, mut offsets, mut buf) = (
+            Vec::with_capacity(s.len()),
+            Vec::with_capacity(s.len() + 1),
+            [0u16; 2],
+        );
+        for (byte_idx, ch) in s.char_indices() {
+            let units = (if ch == '/' { '\\' } else { ch }).encode_utf16(&mut buf);
+            wide.extend_from_slice(units);
+            offsets.push(Some(byte_idx));
+            if units.len() == 2 {
+                offsets.push(None);
+            }
+        }
+        offsets.push(Some(s.len()));
+        (wide, offsets)
+    };
+    let (needle_w, _) = encode(needle);
+    let (text_w, offsets) = encode(text);
+    let n = needle_w.len();
+    if n == 0 || text_w.len() < n {
         return text.to_owned();
     }
-    let norm = |s: &str| s.to_ascii_lowercase().replace('/', "\\");
-    let (norm_text, norm_needle) = (norm(text), norm(needle));
-    let (mut out, mut start) = (String::with_capacity(text.len()), 0);
-    while let Some(rel) = norm_text[start..].find(&norm_needle) {
-        let idx = start + rel;
-        let end = idx + norm_needle.len();
+    let (mut out, mut last_byte, mut wi) = (String::with_capacity(text.len()), 0, 0);
+    while wi + n <= text_w.len() {
+        let (Some(idx), Some(end)) = (offsets[wi], offsets[wi + n]) else {
+            wi += 1;
+            continue;
+        };
         let lead_ok = text[..idx]
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\' && c != '/');
-        let trail_ok = text[end..].chars().next().is_none_or(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '\\' | '/' | ':' | '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';'
-                )
-        });
-        if lead_ok && trail_ok {
-            out.push_str(&text[start..idx]);
+        let trail_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c));
+        if lead_ok && trail_ok && crate::win_fs::eq_wide_ci(&text_w[wi..wi + n], &needle_w) {
+            out.push_str(&text[last_byte..idx]);
             out.push_str(with);
-            start = end;
+            last_byte = end;
+            wi += n;
         } else {
-            let next = text[idx..]
-                .chars()
-                .next()
-                .map_or(text.len(), |c| idx + c.len_utf8());
-            out.push_str(&text[start..next]);
-            start = next;
+            wi += 1;
         }
     }
-    out.push_str(&text[start..]);
+    out.push_str(&text[last_byte..]);
     out
 }
 
@@ -359,6 +371,43 @@ mod tests {
         assert_eq!(
             hide_with_users(r"a C:\Users\Alice\x b D:\Home\Alice\y", &[], &users),
             r"a ~\x b ~\y"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_relative_fleet_home_and_ordinal_case_are_hidden() {
+        let rel = Path::new("fleet-home-rel-check");
+        let abs = std::path::absolute(rel).expect("absolute relative home");
+        let prev = FLEET_HOME
+            .read()
+            .ok()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        set_fleet_home(rel);
+        let masked = hide(&format!("open {}\\acp\\ri.exe", abs.display()));
+        if let Ok(mut homes) = FLEET_HOME.write() {
+            *homes = prev;
+        }
+        assert_eq!(masked, r"open $FLEET_HOME\acp\ri.exe");
+
+        // Non-ASCII ordinal case match, differing UTF-8 byte lengths, and longer-prefix boundary.
+        let fleet = vec![
+            "C:\\Users\\M\u{00fc}ller\\.fleet".to_owned(),
+            "C:\\Users\\\u{023a}\\.fleet".to_owned(),
+        ];
+        let user = Some("C:\\Users\\M\u{00fc}ller");
+        assert_eq!(
+            hide_with(
+                "a C:\\Users\\M\u{00dc}LLER\\.fleet\\x b c:/users/M\u{00dc}LLER/.fleet/y \
+                 c C:\\Users\\M\u{00fc}ller2\\z d C:\\Users\\M\u{00dc}LLERS\\w \
+                 e \u{1f600} C:\\Users\\\u{2c65}\\.fleet\\k",
+                &fleet,
+                user,
+            ),
+            "a $FLEET_HOME\\x b $FLEET_HOME/y \
+             c C:\\Users\\M\u{00fc}ller2\\z d C:\\Users\\M\u{00dc}LLERS\\w \
+             e \u{1f600} $FLEET_HOME\\k"
         );
     }
 }
