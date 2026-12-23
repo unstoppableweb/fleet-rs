@@ -88,7 +88,7 @@ use fleet_core::{ItemId, OperationId, RequestId, TurnId};
 use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork};
 use fleet_harness::attachments::{self, InlineImage};
 use fleet_harness::sink::{HarnessEvent, ModelChoiceFence, ModelReportOrigin};
-use fleet_harness::spi::{OpenCheck, check_admission};
+use fleet_harness::spi::{OpenCheck, StartVerdict, check_admission};
 
 use crate::lifecycle::{
     BoundJournal, Claim, DispatchProof, ForkClaim, Lifecycle, STORE_TIMEOUT, Settlement,
@@ -852,6 +852,7 @@ enum ModeSettled {
 #[derive(Default)]
 struct TurnState {
     active: Option<ActiveTurn>,
+    start_verdict: Option<(TurnId, StartVerdict)>,
     prompt: Option<(PendingPrompt, PromptReceipt)>,
     last_cancel: Option<CancelTicket>,
     stop_reservation: Option<CloseReservation>,
@@ -992,6 +993,7 @@ impl TurnState {
     }
 
     fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool, overlapping: bool) {
+        self.start_verdict = None;
         self.active = Some(ActiveTurn {
             id,
             overlapping,
@@ -2538,6 +2540,7 @@ impl Launch {
             shared,
             sink: self.sink.clone(),
             norm: Normalizer::default(),
+            noted_prompt_work: false,
             out: Output {
                 raw: Vec::with_capacity(8),
                 ..Output::default()
@@ -6011,6 +6014,13 @@ impl HarnessSession for AcpSession {
         *self.shared.history_started_turn.lock() == Some(turn)
     }
 
+    fn start_verdict(&self, turn: TurnId) -> StartVerdict {
+        match self.shared.turns.lock().start_verdict {
+            Some((id, verdict)) if id == turn => verdict,
+            _ => StartVerdict::Unknown,
+        }
+    }
+
     fn history_fork_point(&self, turn: TurnId) -> Option<String> {
         (*self.shared.history_latest_fork.lock() == Some(turn)).then(|| turn.to_string())
     }
@@ -6175,13 +6185,13 @@ impl HarnessSession for AcpSession {
             .work_until(Instant::now() + ENQUEUE_BUDGET)
             .await?;
         shared.check_open()?;
-        let first_sequence = {
+        let (first_sequence, turn) = {
             let turns = shared.turns.lock();
             let Some(active) = &turns.active else {
                 shared.finish_prompt(turns, None, |_, _| Err(HarnessError::Closed));
                 return Ok(());
             };
-            active.first_sequence
+            (active.first_sequence, active.id)
         };
         let permit = reserve(&self.tx).await?;
         let mut turns = shared.turns.lock();
@@ -6197,6 +6207,9 @@ impl HarnessSession for AcpSession {
                 deadline: Instant::now() + shared.tuning.cancel_grace,
             }));
             shared.send_cancel(&mut turns)?;
+            turns
+                .start_verdict
+                .get_or_insert((turn, StartVerdict::Taken));
         }
         Ok(())
     }
@@ -6588,6 +6601,7 @@ struct Actor {
     shared: Arc<Shared>,
     sink: EventSink,
     norm: Normalizer,
+    noted_prompt_work: bool,
     out: Output,
     /// Prompts sent for inputs the daemon gave an echo id, by sequence,
     /// until the agent's response to each (see `await_response`).
@@ -7212,6 +7226,20 @@ impl Actor {
         }
     }
 
+    fn note_prompt_work(&mut self) {
+        if !self.noted_prompt_work
+            && let Some(turn) = self.norm.turn()
+        {
+            let mut turns = self.shared.turns.lock();
+            if turns.active.as_ref().map(|active| active.id) == Some(turn) {
+                turns
+                    .start_verdict
+                    .get_or_insert((turn, StartVerdict::Taken));
+                self.noted_prompt_work = true;
+            }
+        }
+    }
+
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
         if let Ok(update) = SessionUpdate::deserialize(raw) {
             match &update {
@@ -7219,7 +7247,10 @@ impl Actor {
                 | SessionUpdate::AgentThoughtChunk(_)
                 | SessionUpdate::ToolCall(_)
                 | SessionUpdate::ToolCallUpdate(_)
-                | SessionUpdate::Plan(_) => *progress = true,
+                | SessionUpdate::Plan(_) => {
+                    self.note_prompt_work();
+                    *progress = true;
+                }
                 SessionUpdate::AvailableCommandsUpdate(u) => {
                     self.record_commands(u);
                 }
@@ -7691,6 +7722,7 @@ impl Actor {
         self.norm.flush_text(&mut self.out);
         self.usage_attribution = attribution;
         self.norm.begin_turn(turn, echo);
+        self.noted_prompt_work = false;
         *self.shared.history_started_turn.lock() = Some(turn);
         self.shared.history_latest_fork.lock().take();
         self.out.push(EventKind::TurnStarted {
@@ -7846,6 +7878,7 @@ impl Actor {
             self.account_refusal(refusal);
         }
         if refused.without_details > 0 {
+            self.note_prompt_work();
             self.norm.note_other_output();
             Self::count_permissions(
                 &mut self.shared.turns.lock(),
@@ -7938,6 +7971,7 @@ impl Actor {
         if self.norm.turn().is_none() {
             return false;
         }
+        self.note_prompt_work();
         self.norm.note_other_output();
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
@@ -8446,6 +8480,22 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
+        if sequence == first_sequence {
+            let mut turns = self.shared.turns.lock();
+            if let Some(active) = &turns.active
+                && active.first_sequence == first_sequence
+            {
+                let verdict = if lost {
+                    StartVerdict::Unknown
+                } else if result.is_ok() || active.cancelled {
+                    StartVerdict::Taken
+                } else {
+                    StartVerdict::Refused
+                };
+                let id = active.id;
+                turns.start_verdict.get_or_insert((id, verdict));
+            }
+        }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
             waiting.first_sequence == first_sequence && waiting.sequence == sequence
         }) {

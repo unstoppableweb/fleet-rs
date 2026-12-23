@@ -5786,6 +5786,35 @@ async fn next_turn_preserves_sender_and_fifo_across_harnesses() {
     }
 }
 
+async fn held_verdicts(
+    events: &mut Subscription,
+    through: TurnId,
+) -> Vec<(Option<TurnId>, String)> {
+    let mut verdicts = Vec::new();
+    loop {
+        let EventBody::Session { event, .. } = next_body(events).await else {
+            continue;
+        };
+        let (turn, notice) = match event.kind {
+            EventKind::Notice { notice } => (None, notice),
+            EventKind::ItemUpserted { item } => match item.body {
+                ItemBody::Notice(notice) => (item.turn, notice),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if matches!(
+            notice.code.as_str(),
+            "delivery_unknown" | "held_turn_not_sent"
+        ) {
+            verdicts.push((turn, notice.code.to_string()));
+            if turn == Some(through) {
+                return verdicts;
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn next_turn_timeout_is_unknown_and_drops_the_tail() {
     let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Codex).await;
@@ -5804,8 +5833,13 @@ async fn next_turn_timeout_is_unknown_and_drops_the_tail() {
     }
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, active, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
-    hold_notice(&mut events, held[1]).await;
+    assert_eq!(
+        held_verdicts(&mut events, held[1]).await,
+        [
+            (Some(held[0]), "delivery_unknown".to_owned()),
+            (Some(held[1]), "held_turn_not_sent".to_owned())
+        ]
+    );
     assert_eq!(starts.try_recv().unwrap().0, held[0]);
     assert!(starts.try_recv().is_err());
 }
@@ -6277,19 +6311,10 @@ async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    let not_sent = tokio::time::timeout(WAIT, async {
-        loop {
-            if let EventBody::Session { event, .. } = next_body(&mut events).await {
-                match event.kind {
-                    EventKind::Notice { notice } if notice.code == "delivery_unknown" => break false,
-                    EventKind::ItemUpserted { item } if item.turn == Some(first)
-                        && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent") => break true,
-                    _ => {}
-                }
-            }
-        }
-    }).await.unwrap();
-    assert!(!not_sent);
+    assert_eq!(
+        held_verdicts(&mut events, first).await,
+        [(Some(first), "delivery_unknown".to_owned())]
+    );
     assert_eq!(
         hold_notice(&mut events, second).await.message,
         "The next turn did not start. Fleet did not send the message."
@@ -6311,12 +6336,12 @@ async fn held_acp_unknown_delivery_is_in_the_transcript() {
     let held = hold_turn(&rig, session, TurnInput::text("go")).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+    assert_eq!(held_verdicts(&mut events, held).await.len(), 1);
 
     let page = rig
         .kernel
         .sessions
-        .transcript(session, PageRequest::default())
+        .open_snapshot(session, 50, false)
         .await
         .unwrap();
     let notices: Vec<_> = page
@@ -6347,7 +6372,6 @@ async fn held_acp_timeout_before_staging_allows_a_new_send() {
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
     hold_notice(&mut events, second).await;
     assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
@@ -6496,7 +6520,34 @@ async fn custom_antigravity_agent_cannot_hold_input() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn held_acp_prompt_refusal() {
+    let refusal = HeldModeChange::Prompt("refuse", Some("held_turn_not_sent"));
+    Box::pin(held_mode_edit(refusal)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_acp_error_after_output_is_taken() {
+    Box::pin(held_mode_edit(HeldModeChange::Prompt("worked", None))).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_acp_transport_loss() {
+    let loss = HeldModeChange::Prompt("lose", Some("delivery_unknown"));
+    Box::pin(held_mode_edit(loss)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_acp_cancelled_prompt_is_taken() {
+    Box::pin(held_mode_edit(HeldModeChange::Prompt("cancel", None))).await;
+}
+
+#[cfg(unix)]
 enum HeldModeChange {
+    Prompt(&'static str, Option<&'static str>),
     Queued,
     Applied,
     Provider,
@@ -6558,6 +6609,13 @@ async fn held_mode_edit(change: HeldModeChange) {
                         [ "$tries" -lt 3000 ] || exit 0
                         respond "$id" '{"stopReason":"end_turn"}'
                     ) & ;;
+                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*)
+                    case "$line" in
+                        *'"worked"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}' ;;
+                    esac
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"refused"}}\n' "$id" ;;
+                *'"session/prompt"'*'"lose"'*) exit 1 ;;
+                *'"session/prompt"'*'"cancel"'*) respond "$id" '{"stopReason":"cancelled"}' ;;
                 *'"session/prompt"'*)
                     printf '%s' "$mode" > "$1/second"
                     respond "$id" '{"stopReason":"end_turn"}' ;;
@@ -6664,6 +6722,20 @@ async fn held_mode_edit(change: HeldModeChange) {
         files.path().join("first").exists().then_some(())
     })
     .await;
+    if let HeldModeChange::Prompt(text, expected) = change {
+        let mut events = rig.subscribe();
+        let head = hold_turn(&rig, session, TurnInput::text(text)).await;
+        let tail = hold_turn(&rig, session, TurnInput::text("tail")).await;
+        std::fs::write(files.path().join("finish"), []).unwrap();
+        let mut verdicts = Vec::new();
+        if let Some(code) = expected {
+            verdicts.push((Some(head), code.to_owned()));
+        }
+        verdicts.push((Some(tail), "held_turn_not_sent".to_owned()));
+        assert_eq!(held_verdicts(&mut events, tail).await, verdicts);
+        rig.kernel.shutdown().await;
+        return;
+    }
     if custom_agent {
         let request = hold_request(session, TurnInput::text("second"));
         let busy = hold_send(&rig, hold_person(), request.clone(), false).await;

@@ -1170,6 +1170,8 @@ combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
 `--if-busy` still controls delegate slots, not explicit next-turn holds.
 A held send returns immediately even with `--wait`: an acceptance message,
 or `status: "held"` and the reserved turn ID in JSON. Do not resend.
+While awaiting the receipt, `--wait` keeps the latest 1,024 subscription items.
+It displays them in order only if the turn starts immediately.
 The daemon holds at most 64 messages and 1 MiB of encoded input in total.
 Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
