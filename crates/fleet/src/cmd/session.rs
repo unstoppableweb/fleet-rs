@@ -82,7 +82,8 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             worktree,
             state,
             hidden,
-        } => list(ctx, &client, project, worktree, state, hidden).await?,
+            page,
+        } => list(ctx, &client, project, worktree, state, hidden, page).await?,
         SessionCommand::Interrupted { command } => {
             return super::interrupted::run(ctx, &client, command).await;
         }
@@ -1320,6 +1321,7 @@ async fn list(
     worktree: Option<String>,
     states: Vec<crate::cli::StateArg>,
     hidden: bool,
+    page: crate::cli::SessionPage,
 ) -> Result<()> {
     let filter = SessionFilter {
         project: match project {
@@ -1330,12 +1332,49 @@ async fn list(
             Some(text) => Some(resolve::worktree(client, &text).await?),
             None => None,
         },
-        states: states.into_iter().map(Into::into).collect(),
+        states: states.iter().copied().map(Into::into).collect(),
         include_hidden: hidden,
         ..SessionFilter::default()
     };
     let project_scope = filter.project;
     let worktree_scope = filter.worktree;
+    if let Some(limit) = page.limit {
+        let request = fleet_protocol::PageRequest {
+            limit,
+            after: page.cursor,
+        };
+        let result = client.list_sessions(filter, request).await?;
+        if ctx.json {
+            return Ok(json(&result)?);
+        }
+        if !result.items.is_empty() || result.next.is_none() {
+            print_sessions(&result.items)?;
+        }
+        if let Some(next) = result.next {
+            use std::fmt::Write as _;
+
+            use clap::ValueEnum as _;
+
+            let mut flags = String::new();
+            if let Some(id) = project_scope {
+                write!(flags, " --project {id}")?;
+            }
+            if let Some(id) = worktree_scope {
+                write!(flags, " --worktree {id}")?;
+            }
+            for state in states {
+                let value = state.to_possible_value().context("invalid session state")?;
+                write!(flags, " --state {}", value.get_name())?;
+            }
+            if hidden {
+                flags.push_str(" --hidden");
+            }
+            line(&format!(
+                "More sessions: fleet session list{flags} --limit {limit} --cursor {next}"
+            ))?;
+        }
+        return Ok(());
+    }
     let sessions = client.all_sessions(filter).await?;
     let projects = if project_scope.is_none() && worktree_scope.is_none() {
         client.all_projects().await?
@@ -1351,6 +1390,10 @@ async fn list(
     if ctx.json {
         return Ok(json(&sessions)?);
     }
+    print_sessions(&sessions)
+}
+
+fn print_sessions(sessions: &[Session]) -> Result<()> {
     let mut table = Table::new(&[
         "ID",
         "TITLE",
@@ -1361,7 +1404,7 @@ async fn list(
         "MODEL",
         "ACTIVE",
     ]);
-    for s in &sessions {
+    for s in sessions {
         table.row(vec![
             s.id.to_string(),
             clip(&s.title, 40),
