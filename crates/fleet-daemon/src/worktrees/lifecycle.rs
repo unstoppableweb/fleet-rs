@@ -53,19 +53,18 @@ impl Drop for Draining {
 
 /// What a removal may do at the checkout path. Decided once, before the
 /// removal is recorded; teardown never widens it.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Teardown {
     /// Drop only the row. Whatever is at the path stays.
     RowOnly,
     /// Trash the checkout, which has no changes.
-    Checkout,
+    Checkout(fleet_git::reaper::DirectoryPin),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
 }
 
 /// Outcome of trying to claim a worktree for crash recovery.
 enum Claimed {
-    Yes(Busy, Box<Worktree>),
+    Yes(Busy, Box<Worktree>, bool),
     /// Someone else (boot or a retried create) is settling it right now.
     Busy,
     /// Nothing to settle (gone, or no longer `Creating`/`Removing`).
@@ -262,11 +261,6 @@ impl Inner {
         } else {
             self.resolve_base(&project, base_ref).await?
         };
-        // A pending prune only matters when the new checkout can collide with
-        // a stale registration: a caller-chosen slug (path) or branch.
-        // Generated slugs and `fleet/<slug>` branches are fresh by
-        // construction, so the common create never pays the O(worktrees)
-        // prune.
         let reuses_name = explicit_slug || branch.is_some();
         let row = self
             .reserve(&project, &op, slug, branch, base, base_branch)
@@ -859,6 +853,13 @@ impl Inner {
             }
             Err(e) => format!("could not check its directory: {e}"),
             Ok(true) => {
+                let pin = match fleet_git::reaper::DirectoryPin::open(&row.path).await {
+                    Ok(pin) => pin,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Teardown::RowOnly);
+                    }
+                    Err(_) => return Err(refuse("could not open its directory")),
+                };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
                     Ok(st) => {
                         refuse_dirty(row, &st)?;
@@ -868,7 +869,13 @@ impl Inner {
                             {
                                 return Err(refuse("it has or may have local submodule data"));
                             }
-                            return Ok(Teardown::Checkout);
+                            if !fleet_git::reaper::DirectoryPin::open(&row.path)
+                                .await
+                                .is_ok_and(|current| current == pin)
+                            {
+                                return Err(refuse("checkout directory changed"));
+                            }
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",
@@ -906,10 +913,23 @@ impl Inner {
             )));
         }
         self.scheduler.forget(&row.id);
+        let force = matches!(teardown, Teardown::Force);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
-            Teardown::Checkout | Teardown::Force => match self.check_dir(project, row).await {
-                Ok(true) => worktree::trash_checkout(&row.path, &self.deps.paths.trash).await,
+            Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
+                Ok(true) => worktree::remove_checked(
+                    &self.deps.git,
+                    &project.mirror_path,
+                    &row.path,
+                    &self.deps.paths.trash,
+                    match teardown {
+                        Teardown::Checkout(pin) => Some(pin),
+                        _ => None,
+                    },
+                )
+                .await
+                .map(|removed| removed.trashed),
+                _ if !force => Err(GitError::InvalidInput("checkout directory changed".into())),
                 check => {
                     tracing::warn!(
                         path = %row.path.display(),
@@ -924,18 +944,17 @@ impl Inner {
         match trashed {
             Ok(Some(entry)) => {
                 self.reaper.enqueue(entry).await;
-                self.pruner.request(project.id, project.mirror_path.clone());
             }
             Ok(None) => {}
-            Err(GitError::InvalidInput(_)) if teardown == Teardown::Force => {
+            Err(GitError::InvalidInput(_)) if force => {
                 // Not a linked worktree: the leftovers of a failed create.
                 // `check_dir` held above, so the directory is the one fleet
                 // allocated for this row: clear it (otherwise its slug stays
                 // blocked forever).
+                tracing::warn!(worktree = %row.id, "no proven worktree registration");
                 match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
                     Ok(Some(entry)) => {
                         self.reaper.enqueue(entry).await;
-                        self.pruner.request(project.id, project.mirror_path.clone());
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -950,11 +969,13 @@ impl Inner {
             }
         }
         let order = self.order_lock(row.project_id).await;
-        let current = self
-            .state
-            .read()
-            .get(row.id)
-            .map_or_else(|| row.clone(), |entry| entry.row.clone());
+        let current = self.state.write().get_mut(row.id).map_or_else(
+            || row.clone(),
+            |entry| {
+                entry.removal_path_done = true;
+                entry.row.clone()
+            },
+        );
         let group_change = self.plan_group_leave(&current);
         let mut cmds: Vec<WriteCmd> = group_change
             .as_ref()
@@ -1102,8 +1123,8 @@ impl Inner {
         id: WorktreeId,
         admin: Option<CompactString>,
     ) -> bool {
-        let (_busy, row) = match self.claim_for_recovery(id) {
-            Claimed::Yes(busy, row) => (busy, *row),
+        let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
+            Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
             Claimed::Busy => return false,
             Claimed::Settled => return true,
         };
@@ -1164,8 +1185,12 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { .. } => {
-                // Files may have changed after the removal was recorded.
-                match self.plan_removal(project, &row).await {
+                let plan = if removal_path_done {
+                    Ok(Teardown::RowOnly)
+                } else {
+                    self.plan_removal(project, &row).await
+                };
+                match plan {
                     Err(e) => self.mark_failed(&row, e.message).await,
                     Ok(teardown) => {
                         if let Err(e) = self.finish_removal(project, &row, teardown).await {
@@ -1198,12 +1223,15 @@ impl Inner {
             let Ok(project) = self.project(row.project_id).await else {
                 return;
             };
-            let admin = match worktree::admin_for_path(&project.mirror_path, &row.path).await {
-                Ok(admin) => admin,
-                Err(e) => {
-                    tracing::warn!(worktree = %id, error = %e, "could not look up admin dir");
-                    None
-                }
+            let admin = if matches!(row.state, WorktreeState::Creating { .. }) {
+                worktree::admin_for_path(&project.mirror_path, &row.path)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(worktree = %id, %error, "could not look up admin dir");
+                        None
+                    })
+            } else {
+                None
             };
             if self.recover_row(&project, id, admin).await
                 || tokio::time::Instant::now() >= deadline
@@ -1231,6 +1259,7 @@ impl Inner {
         }
         entry.busy = true;
         let row = entry.row.clone();
+        let removal_path_done = entry.removal_path_done;
         drop(st);
         Claimed::Yes(
             Busy {
@@ -1238,6 +1267,7 @@ impl Inner {
                 id,
             },
             Box::new(row),
+            removal_path_done,
         )
     }
 
@@ -1255,6 +1285,12 @@ impl Inner {
                 Err(e) => tracing::warn!(error = %e, "partial checkout cleanup task failed"),
             }
         }
-        self.pruner.request(project.id, project.mirror_path.clone());
+        if owned {
+            let mirror = &project.mirror_path;
+            let _guard = self.deps.git.lock_repo(mirror).await;
+            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
+                self.pruner.request(project.id, mirror.clone(), admin);
+            }
+        }
     }
 }

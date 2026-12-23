@@ -21,11 +21,16 @@ use crate::cli::DaemonCommand;
 use crate::ctx::Ctx;
 use crate::out::{self, ago, json, line};
 
-/// Exit code of `fleet daemon status` when no daemon runs (as `systemctl
-/// status` does).
-const NOT_RUNNING: u8 = 3;
-
 pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
+    if ctx.spawn.no_start
+        && matches!(
+            command,
+            DaemonCommand::Start { foreground: true } | DaemonCommand::Restart { .. }
+        )
+    {
+        ctx.client().await?;
+        bail!("this command requires starting fleetd, which is disabled");
+    }
     match command {
         DaemonCommand::Start { foreground } => start(ctx, foreground).await,
         DaemonCommand::Stop { timeout } => stop(ctx, Duration::from_secs(timeout)).await,
@@ -122,7 +127,12 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             bail!("--foreground is not implemented on this platform");
         }
     }
-    let (client, already_running) = match Ctx::classify_running(ctx.running_client().await)? {
+    let running = if ctx.spawn.no_start {
+        Ok(Some(ctx.client().await?))
+    } else {
+        ctx.running_client().await
+    };
+    let (client, already_running) = match Ctx::classify_running(running)? {
         crate::ctx::RunningState::Running(client) => (client, true),
         crate::ctx::RunningState::NotRunning => {
             let (client, status) = ctx.client_with_spawn_status().await?;
@@ -319,7 +329,7 @@ async fn finish_status(
         } else {
             line("fleetd is not running")?;
         }
-        return Ok(ExitCode::from(NOT_RUNNING));
+        return Ok(ExitCode::from(crate::DAEMON_NOT_RUNNING));
     };
     warn_if_stale(&client);
     let status = client.daemon_status().await?;
@@ -1033,7 +1043,7 @@ mod tests {
         // 1. Missing discovery with no holder and no marker -> exit 3.
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
 
         // 2. Missing discovery with a Starting holder (4097 only) and no marker -> exit 3.
@@ -1047,7 +1057,7 @@ mod tests {
         assert!(acl::try_lock_range(&start_lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
         drop((start_lock, dir_h));
 

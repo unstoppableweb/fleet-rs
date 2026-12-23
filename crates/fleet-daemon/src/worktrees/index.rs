@@ -68,6 +68,7 @@ pub(super) struct Entry {
     pub(super) fingerprint: Option<Fingerprint>,
     /// A removal (or recovery) currently owns this worktree.
     pub(super) busy: bool,
+    pub(super) removal_path_done: bool,
     /// Outstanding [`super::WorktreeLease`]s (sessions using the checkout).
     pub(super) leases: u32,
     /// Removal has begun: no new leases are granted.
@@ -620,6 +621,7 @@ impl Index {
                 base_ahead: None,
                 fingerprint: None,
                 busy: false,
+                removal_path_done: false,
                 leases: 0,
                 draining: false,
             },

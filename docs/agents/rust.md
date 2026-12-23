@@ -32,12 +32,14 @@ report. There are no bypass actors. If a queued check fails, inspect the
 
 ```bash
 export CARGO_BUILD_JOBS=8
-cargo fmt --all --check
+cargo metadata --no-deps --format-version 1 |
+  jq -r '.packages[] | select(.name != "fleet-ext-host") | "--package=" + .name' |
+  xargs cargo fmt --check
 # Compile opted-in targets without running live/perf tests.
-cargo clippy --workspace --all-targets --features \
+cargo clippy --workspace --exclude fleet-ext-host --all-targets --features \
   fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live \
   -- -D warnings
-cargo test --workspace --lib --bins --tests
+cargo test --workspace --exclude fleet-ext-host --lib --bins --tests
 cargo clippy -p fleet-gui --all-targets -- -D warnings  # macOS only (GPUI)
 cargo deny check                                        # if cargo-deny is installed
 ```
@@ -46,7 +48,7 @@ CI has no macOS job. When a change touches the GUI or the macOS-specific
 crates, run these on macOS and report the results in the PR:
 
 ```bash
-cargo clippy --workspace --all-targets --features \
+cargo clippy --workspace --exclude fleet-ext-host --all-targets --features \
   fleet-gui/headless,fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live \
   -- -D warnings
 cargo test --lib --bins --tests --features fleet-gui/headless \
@@ -56,9 +58,22 @@ cargo test -p fleet-daemon --test integration real_watcher::
 FLEET_HOME="$(mktemp -d /tmp/fl.XXXX)" cargo run -p fleet-gui --features headless --example headless_typeahead
 ```
 
-`cargo test` at the root runs `default-members` (everything except
-`fleet-gui`). `--workspace` includes `fleet-gui` — on Linux CI use
-`--workspace --exclude fleet-gui`.
+Root `cargo test` skips `fleet-gui` and `fleet-ext-host`. Linux CI uses
+`--workspace --exclude fleet-gui --exclude fleet-ext-host` for Clippy and tests.
+The separate `fleet-ext-host` job runs for changes to `crates/fleet-ext-host/`
+(including fixtures), `crates/fleet-protocol/`, `crates/fleet-core/`,
+`wit/fleet-extension.wit`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
+`.cargo/`, `clippy.toml`, `rustfmt.toml` or `.github/workflows/ci.yml`.
+Otherwise the job is skipped. The required `linux (headless crates)` check
+always checks the results of `linux-workspace` and `extension-inputs`. It
+accepts a skipped worker job only when the filter found no input changes.
+For a verification batch that changes any of these inputs, also run:
+
+```bash
+cargo fmt -p fleet-ext-host --check &&
+  cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings &&
+  cargo test --locked -p fleet-ext-host
+```
 
 Agent verification selects `--lib --bins --tests` so rustdoc does not create
 fresh temporary doctest executables on every run. CI keeps its unfiltered
@@ -77,7 +92,7 @@ lint them (not run the tests): `rustup target add x86_64-unknown-linux-gnu`, the
 
 ```bash
 RUSTFLAGS="-D warnings" cargo clippy --target x86_64-unknown-linux-gnu \
-  --workspace --exclude fleet-gui --all-targets --features \
+  --workspace --exclude fleet-gui --exclude fleet-ext-host --all-targets --features \
   fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live
 ```
 

@@ -1355,6 +1355,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn windows_removal_keeps_a_replacement_after_proof() -> TestResult {
+        let mut setup = setup_owned_reuse_checkout().await?;
+        let svc = &setup.kernel.worktrees;
+        setup.row.state = WorktreeState::Ready;
+        svc.inner.state.write().set_row(setup.row.clone());
+        let (order, waits) = svc.hold_order(setup.project.id).await;
+        let kernel = Arc::clone(&setup.kernel);
+        let id = setup.row.id;
+        let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !waits() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let path = &setup.row.path;
+        let held = path.with_extension("held");
+        std::fs::rename(path, &held)?;
+        std::fs::create_dir(path)?;
+        std::fs::copy(held.join(".git"), path.join(".git"))?;
+        std::fs::write(path.join("marker"), "keep")?;
+        drop(order);
+        assert!(removal.await?.is_err());
+        assert_eq!(std::fs::read_to_string(path.join("marker"))?, "keep");
+        let state = svc.get(id).await?.state;
+        assert!(matches!(state, WorktreeState::Failed { .. }));
+        Ok(())
+    }
+
     async fn mirror_lock_held(git: &fleet_git::GitRunner, mirror: &Path, ms: u64) -> bool {
         tokio::time::timeout(std::time::Duration::from_millis(ms), git.lock_repo(mirror))
             .await

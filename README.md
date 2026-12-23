@@ -508,8 +508,8 @@ the exact CI commands, with the `live` and `perf` feature flags):
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --exclude fleet-gui --all-targets -- -D warnings
-cargo test --workspace --exclude fleet-gui
+cargo clippy --workspace --exclude fleet-gui --exclude fleet-ext-host --all-targets -- -D warnings
+cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host
 cargo clippy -p fleet-gui --all-targets -- -D warnings   # macOS
 cargo test -p fleet-gui                                  # macOS
 ```
