@@ -548,19 +548,11 @@ pub(crate) mod tests {
                 false,
             ),
         ] {
-            let subject = ApprovalSubject::Tool {
-                name: "tool".into(),
-                tool_kind: crate::event::ToolKind::Other,
-                title: String::new(),
-                input: args,
-            };
-            let mut request = ApprovalRequest {
-                id: crate::RequestId::new(),
-                turn: crate::TurnId::new(),
-                item: None,
-                subject,
-                options: Vec::new(),
-            };
+            let mut request = serde_json::from_value(serde_json::json!({
+                "id": crate::RequestId::new(), "turn": crate::TurnId::new(), "options": [],
+                "subject": {"kind": "tool", "name": "t", "tool_kind": "other", "title": "", "input": args},
+            }))
+            .unwrap();
             assert_eq!(displayable_approval(&mut request), shown);
         }
     }

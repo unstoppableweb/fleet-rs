@@ -9837,6 +9837,14 @@ impl Actor {
         let turn = request.turn;
         let pending = PendingApproval::of(&request);
         if !scrub::displayable_approval(&mut request) {
+            self.on_notice(Notice {
+                severity: Severity::Warning,
+                code: "approval_not_displayable".into(),
+                message: "Fleet could not show a request in full, so it was cancelled".into(),
+                limit: None,
+                compaction: None,
+            })
+            .await;
             let id = request.id;
             let handle = Arc::clone(&self.live.handle);
             if pending.blocks()
