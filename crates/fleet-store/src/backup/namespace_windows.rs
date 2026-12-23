@@ -3127,6 +3127,7 @@ mod tests {
             let (db, live, _, _) = mk_inc("d4");
             set_del(Some(DOT_GEN), 32, 2);
             assert!(open_ok(&db, &live).directory_identity.generation.is_some());
+            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
             set_del(None, 0, 0);
             // 4. Swapping .generation with another incomplete file before reopen refuses without delete.
             let (db, live, _, gp) = mk_inc("d5");
