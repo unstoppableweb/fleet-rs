@@ -3090,7 +3090,7 @@ mod tests {
         let early = t0 + Duration::from_secs(29);
         let due = t0 + Duration::from_secs(30);
         let offline = ConnState::Connecting;
-        assert_eq!(open.on_view(page, true, true, &offline, early), None);
+        assert_eq!(open.on_view(page, true, true, &offline, due), None);
         assert_eq!(open.on_view(page, true, true, &conn, early), None);
         assert_eq!(open.on_view(page, true, true, &conn, due), Some(a));
         // Staying on the page through later updates does not ask again.
