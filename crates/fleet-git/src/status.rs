@@ -2,7 +2,7 @@
 //! and a single-flight scheduler that drains dirty worktrees through the
 //! [`GitRunner`] with bounded concurrency.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -51,98 +51,79 @@ pub async fn status(
         .map(|(status, _)| status)
 }
 
-pub async fn status_for_removal(
-    git: &GitRunner,
-    path: &Path,
-) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
+pub async fn status_for_removal(git: &GitRunner, path: &Path) -> Result<Option<String>, GitError> {
     let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
     if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
         return Err(GitError::InvalidInput("incomplete git status".into()));
     }
-    let mut paths = status_paths(&raw)?.paths;
-    paths.truncate(5);
-    Ok((status, paths))
+    if status.is_dirty() {
+        let names = file_names(status_paths(&raw)?.paths);
+        return Ok(Some(format!(
+            "it has uncommitted changes: {names}. Use --force to remove it anyway"
+        )));
+    }
+    let mut ignored = Vec::new();
+    for record in raw.split(|byte| *byte == 0) {
+        let Some(name) = record.strip_prefix(b"! ") else {
+            continue;
+        };
+        if name == b".DS_Store" || name.contains(&b'/') {
+            continue;
+        }
+        let file = crate::parse::path_from_bytes(name);
+        let meta = tokio::fs::symlink_metadata(path.join(&file))
+            .await
+            .map_err(|err| GitError::io("check ignored file", err))?;
+        if meta.is_file() {
+            ignored.push(file);
+            if ignored.len() == 5 {
+                break;
+            }
+        }
+    }
+    if ignored.is_empty() {
+        return Ok(None);
+    }
+    let names = file_names(ignored);
+    Ok(Some(format!(
+        "Git ignores these files, and they would be deleted: {names}. \
+         Move them away or delete them, then remove the worktree again."
+    )))
 }
 
-pub fn dirty_reason(paths: Vec<PathBuf>) -> String {
-    let names = file_names(paths);
-    format!("it has uncommitted changes: {names}. Use --force to remove it anyway")
-}
-
-fn file_names(paths: impl IntoIterator<Item = PathBuf>) -> String {
+fn file_names(paths: Vec<PathBuf>) -> String {
     paths
         .into_iter()
+        .take(5)
         .map(|path| path.to_string_lossy().escape_debug().to_string())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-pub async fn check_removal_files(
-    runner: &GitRunner,
-    worktree: &Path,
-    admin: &Path,
-) -> Result<(), String> {
-    const MODULES: &str = "it may have local submodule data. Use --force to remove it anyway";
-    const UNKNOWN: &str = "Fleet could not check ignored files. Use --force to remove it anyway";
+/// Whether a removal of this checkout would drop local submodule data. Uses
+/// the rule of `git worktree remove`: submodule data in the admin directory,
+/// or a gitlink with its own repository. An unreadable answer counts as yes.
+pub async fn has_submodules(runner: &GitRunner, worktree: &Path, admin: &Path) -> bool {
     let present = |path| async move {
         !tokio::fs::symlink_metadata(path)
             .await
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
     };
     if present(admin.join("modules")).await {
-        return Err(MODULES.into());
+        return true;
     }
     let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
     // If index output exceeds the limit, refuse removal rather than use partial results.
-    let out = runner.run(call).await.map_err(|_| UNKNOWN)?;
+    let Ok(out) = runner.run(call).await else {
+        return true;
+    };
     for link in crate::reuse::gitlinks(&out.stdout) {
         let child = worktree.join(crate::parse::path_from_bytes(link));
         if present(child.join(".git")).await {
-            return Err(MODULES.into());
+            return true;
         }
     }
-    let root = worktree.to_owned();
-    let names = tokio::task::spawn_blocking(move || ignored_files(&root, &out.stdout))
-        .await
-        .ok()
-        .flatten()
-        .ok_or(UNKNOWN)?;
-    if names.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "Git ignores these files, and they would be deleted: {names}. \
-        Move them away or delete them, then remove the worktree again."
-    ))
-}
-
-fn ignored_files(root: &Path, index: &[u8]) -> Option<String> {
-    let mut tracked = HashSet::new();
-    if !index.is_empty() {
-        for record in index.strip_suffix(&[0])?.split(|byte| *byte == 0) {
-            let tab = record.iter().position(|byte| *byte == b'\t')?;
-            let name = &record[tab + 1..];
-            if !name.contains(&b'/') {
-                tracked.insert(name);
-            }
-        }
-    }
-    let mut names = BTreeSet::new();
-    for entry in std::fs::read_dir(root).ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        if name != ".git"
-            && name != ".DS_Store"
-            && !tracked.contains(name.as_encoded_bytes())
-            && entry.file_type().ok()?.is_file()
-        {
-            names.insert(PathBuf::from(name));
-            if names.len() > 5 {
-                names.pop_last();
-            }
-        }
-    }
-    Some(file_names(names))
+    false
 }
 
 /// Computes status and line statistics, reusing committed and uncommitted
@@ -370,7 +351,9 @@ async fn status_snapshot(
     ];
     let mut call = worktree_call(worktree, priority, args);
     if removal {
-        call = call.arg("--ignore-submodules=none");
+        call = call
+            .arg("--ignore-submodules=none")
+            .arg("--ignored=matching");
     }
     let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;

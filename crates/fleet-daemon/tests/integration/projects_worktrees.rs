@@ -1542,50 +1542,57 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 async fn removal_protects_ignored_root_files() -> TestResult {
     let env = Env::new().await?;
     let source = env.source("repo", 2)?;
-    std::fs::write(source.join(".gitignore"), "*.md\n.DS_Store\nbuild/\nlink\n")?;
-    git(&source, &["add", ".gitignore"])?;
+    let rules = "*.md\n.DS_Store\nbuild/\nlink\nreadme\n.env\n";
+    std::fs::write(source.join(".gitignore"), rules)?;
+    std::fs::write(source.join("café"), "tracked")?;
+    git(&source, &["add", ".gitignore", "café"])?;
     git(&source, &["commit", "-qm", "ignore local files"])?;
     let project = env.add_project(&source).await?;
-    let clean = env.create_wt(project.id).await?.worktree;
     let wt = env.create_wt(project.id).await?.worktree;
-    let (kernel, _, _tmp, log) = restart_logged(env).await?;
-    let svc = &kernel.worktrees;
-    for name in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"] {
+    let svc = &env.kernel.worktrees;
+    for name in [".env", "b.md", "c.md", "d.md", "e.md", "f.md"] {
         std::fs::write(wt.path.join(name), "keep")?;
     }
-    let checks = || log.raw().matches("ls-files -s -z").count();
     for kind in [ClientKind::Cli, ClientKind::McpStdio, ClientKind::McpHttp] {
         let ctx = client_ctx(kind, "test", "1");
         let request = RequestBody::RemoveWorktree {
             id: wt.id,
             force: false,
         };
-        let before = checks();
-        let err = kernel.handle(&ctx, request).await.unwrap_err();
-        assert_eq!(checks(), before + 1);
+        let err = env.kernel.handle(&ctx, request).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Conflict);
-        assert!(err.message.contains("a.md, b.md, c.md, d.md, e.md"));
+        assert!(err.message.contains(".env, b.md, c.md, d.md, e.md"));
         assert!(!err.message.contains("f.md"));
         assert!(err.message.contains("Do not repeat with force"));
     }
     assert_eq!(svc.get(wt.id).await?.state, wt.state);
-    assert_eq!(std::fs::read(wt.path.join("f.md"))?, b"keep");
+    assert_eq!(std::fs::read(wt.path.join(".env"))?, b"keep");
+    std::fs::write(wt.path.join("README"), "edit")?;
+    let dirty = svc.remove(wt.id, false).await.unwrap_err();
+    assert!(dirty.message.contains("has uncommitted changes: README"));
+    assert!(!dirty.message.contains(".env"));
     svc.remove(wt.id, true).await?;
     assert!(!wt.path.exists());
-    let wt = clean;
+    let wt = env.create_wt(project.id).await?.worktree;
     std::fs::write(wt.path.join(".DS_Store"), "metadata")?;
     std::fs::create_dir(wt.path.join("build"))?;
     std::fs::write(wt.path.join("build/notes.md"), "nested")?;
     #[cfg(unix)]
     std::os::unix::fs::symlink("README", wt.path.join("link"))?;
-    let script = std::fs::read_to_string(&log.wrapper)?;
-    let broken = "case \"$*\" in *'ls-files -s -z'*) printf partial; exit 0;; esac\nexec ";
-    std::fs::write(&log.wrapper, script.replace("exec ", broken))?;
-    let err = svc.remove(wt.id, false).await.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Conflict);
-    assert!(err.message.contains("could not check ignored files"));
-    assert!(wt.path.join("README").is_file());
-    std::fs::write(&log.wrapper, script)?;
+    let accent = wt.path.join("cafe\u{301}");
+    if accent.try_exists()? {
+        std::fs::rename(wt.path.join("café"), accent)?;
+    }
+    let lower = wt.path.join("readme");
+    if lower.try_exists()? {
+        std::fs::rename(wt.path.join("README"), lower)?;
+    } else {
+        std::fs::write(&lower, "keep")?;
+        let err = svc.remove(wt.id, false).await.unwrap_err();
+        assert!(err.message.contains("would be deleted: readme"));
+        std::fs::remove_file(lower)?;
+    }
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
     svc.remove(wt.id, false).await?;
     Ok(())
 }

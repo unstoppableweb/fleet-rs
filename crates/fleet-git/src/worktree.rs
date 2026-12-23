@@ -523,15 +523,20 @@ pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>
 }
 
 async fn last_removal_check(runner: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
-    let files = crate::status::check_removal_files(runner, path, admin).await;
+    let modules = crate::status::has_submodules(runner, path, admin).await;
     let unreadable = "could not read git status. Use --force to remove it anyway";
-    let (status, names) = crate::status::status_for_removal(runner, path)
+    if let Some(reason) = crate::status::status_for_removal(runner, path)
         .await
-        .map_err(|_| GitError::RemovalRefused(unreadable.into()))?;
-    if status.is_dirty() {
-        return Err(GitError::RemovalRefused(crate::status::dirty_reason(names)));
+        .map_err(|_| GitError::RemovalRefused(unreadable.into()))?
+    {
+        return Err(GitError::RemovalRefused(reason));
     }
-    files.map_err(GitError::RemovalRefused)
+    if modules {
+        return Err(GitError::RemovalRefused(
+            "it has or may have local submodule data. Use --force to remove it anyway".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn move_path(

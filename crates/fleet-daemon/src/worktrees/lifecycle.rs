@@ -905,16 +905,14 @@ impl Inner {
                     Err(_) => return Err(refuse("could not open its directory")),
                 };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
-                    Ok((st, names)) if st.is_dirty() => {
-                        let reason = fleet_git::status::dirty_reason(names);
-                        return Err(removal_refused(row, &reason));
-                    }
-                    Ok(_) => {
+                    Ok(Some(reason)) => return Err(removal_refused(row, &reason)),
+                    Ok(None) => {
                         if let Some(admin) = self.owned_admin(project, row).await {
-                            let git = &self.deps.git;
-                            fleet_git::status::check_removal_files(git, &row.path, &admin)
+                            if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
                                 .await
-                                .map_err(|reason| removal_refused(row, &reason))?;
+                            {
+                                return Err(refuse("it has or may have local submodule data"));
+                            }
                             if !fleet_git::reaper::DirectoryPin::open(&row.path)
                                 .await
                                 .is_ok_and(|current| current == pin)
