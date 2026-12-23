@@ -1070,7 +1070,7 @@ impl Attachments {
             let locked = st.lock_shared(&parent, (session, upload_epoch), STAGE_LOCK_BUDGET);
             let Some(shared) = locked.map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
-                    ServiceError::conflict("staged uploads are in use, try again")
+                    ServiceError::conflict("staged uploads are in use")
                 } else {
                     internal("lock the uploads folder", &error)
                 }
