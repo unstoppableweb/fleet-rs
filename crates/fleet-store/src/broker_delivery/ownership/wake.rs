@@ -37,7 +37,9 @@ pub fn person_verdict(
 ) -> Result<Option<PersonVerdict>> {
     Ok(conn
         .prepare_cached(
-            "SELECT person_request IS ?3, person_turn, person_verdict IS 'sent'
+            "SELECT person_request IS ?3, person_turn, person_verdict IS 'sent' OR EXISTS (
+                 SELECT 1 FROM turns WHERE session_id = ?1 AND turn_id = person_turn
+                   AND ended_at IS NOT NULL AND json_type(native_end, '$.Native') = 'object')
              FROM broker_delivery_owner_operations WHERE session_id = ?1 AND person_key = ?2
                AND (person_ended_at IS NULL OR person_ended_at > ?4)",
         )?

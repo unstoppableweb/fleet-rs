@@ -447,6 +447,8 @@ pub enum WriteCmd {
     },
     /// Insert or update a turn.
     UpsertTurn(TurnRecord),
+    ConfirmPersonStart(SessionId, TurnId),
+    RefusePersonStart(SessionId, TurnId),
     /// Insert an accepted turn before its first event. No-op if already recorded.
     RecordAcceptedTurn(SessionId, TurnId),
     /// Insert or update a transcript item; an update keeps the item's `seq`.
@@ -959,6 +961,7 @@ pub(crate) enum Op {
         native_end: Option<String>,
     },
     RecordAcceptedTurn(IdBytes, IdBytes, i64),
+    PersonStart(IdBytes, IdBytes, bool),
     RecordInput {
         session: IdBytes,
         after_seq: i64,
@@ -1637,6 +1640,12 @@ impl WriteCmd {
                     .map(serde_json::to_string)
                     .transpose()?,
             },
+            Self::ConfirmPersonStart(session, turn) => {
+                Op::PersonStart(*session.as_bytes(), *turn.as_bytes(), true)
+            }
+            Self::RefusePersonStart(session, turn) => {
+                Op::PersonStart(*session.as_bytes(), *turn.as_bytes(), false)
+            }
             Self::RecordAcceptedTurn(session, turn) => {
                 Op::RecordAcceptedTurn(*session.as_bytes(), *turn.as_bytes(), now.as_millis())
             }
@@ -2901,6 +2910,14 @@ impl Op {
                 }
                 1
             }
+            Self::PersonStart(session, turn, confirmed) => conn.prepare_cached(if *confirmed {
+                "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
+                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+            } else {
+                "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
+                 person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
+                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+            })?.execute(params![session, turn])?,
             Self::RecordAcceptedTurn(session, turn, accepted_at) => {
                 if crate::dispatch_repair::retired(conn, session, turn)? {
                     return Err(StoreError::GuardRefused);

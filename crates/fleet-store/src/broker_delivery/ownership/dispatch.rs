@@ -230,14 +230,5 @@ pub(in crate::broker_delivery) fn apply(conn: &Connection, change: DispatchOwner
             (operation_id, session_id, session_incarnation, reservation_id, kind, request_fingerprint, outcome)
          VALUES (?1, ?2, ?3, ?4, 'dispatch', ?5, ?6)",
     )?.execute(params![operation, session.as_uuid(), owner.incarnation, reservation, fingerprint.as_slice(), outcome])?;
-    if let Some(grant) = reservation
-        && matches!(update, DispatchUpdate::Resolve(DispatchVerdict::Sent))
-    {
-        conn.prepare_cached(
-            "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
-             WHERE reservation_id = ?1 AND person_turn = ?2 AND session_id = ?3",
-        )?
-        .execute(params![grant, turn.turn.as_uuid(), session.as_uuid()])?;
-    }
     Ok(1)
 }

@@ -3755,6 +3755,7 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    refused_start: std::sync::OnceLock<Arc<Mutex<Option<TurnId>>>>,
     no_native: Mutex<bool>,
     driver: FakeDriver,
     next_pid: Mutex<Option<u32>>,
@@ -3929,6 +3930,7 @@ impl HarnessDriver for ControlledFake {
             .then(|| Arc::clone(&self.fail_peer_steer));
         let handle = self.driver.open(spec, sink).await?;
         if dispatch.is_some()
+            || self.refused_start.get().is_some()
             || report_steer.is_some()
             || retry_failures != 0
             || close_without_exit.is_some()
@@ -3938,6 +3940,7 @@ impl HarnessDriver for ControlledFake {
             || open_model_report.is_some()
         {
             Ok(Arc::new(GatedHarness {
+                refused_start: self.refused_start.get().cloned(),
                 no_native: std::mem::take(&mut *self.no_native.lock()),
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
@@ -3984,6 +3987,7 @@ struct ReportSteerAttempt {
 
 #[derive(Debug)]
 struct GatedHarness {
+    refused_start: Option<Arc<Mutex<Option<TurnId>>>>,
     no_native: bool,
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
@@ -4006,6 +4010,16 @@ struct GatedHarness {
 
 #[async_trait]
 impl HarnessSession for GatedHarness {
+    fn start_was_refused(&self, turn: TurnId) -> bool {
+        self.refused_start
+            .as_ref()
+            .is_some_and(|id| *id.lock() == Some(turn))
+    }
+
+    fn history_turn_started(&self, turn: TurnId) -> bool {
+        !self.start_was_refused(turn)
+    }
+
     fn native_ref(&self) -> fleet_core::model::NativeRef {
         if self.no_native {
             return fleet_core::model::NativeRef::default();
@@ -10768,6 +10782,32 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 }
 
 #[tokio::test]
+async fn person_send_releases_a_refused_start() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let refused = rig.probe.refused_start.get_or_init(Arc::default);
+        let receiver = rig.idle_waiting_delegate(rig.root().await).await;
+        let (accepted, proceed) = rig.kernel.sessions.dispatch_pause().arm(receiver);
+        let send = retry_person_send_input(&rig, receiver, "!fail thread busy");
+        accepted.await.unwrap();
+        let turn = retry_owner(&rig, receiver).await.turn.unwrap().turn;
+        *refused.lock() = Some(turn);
+        proceed.send(()).unwrap();
+        assert!(matches!(send.await.unwrap().unwrap(), ResponseBody::TurnStarted { turn: id } if id == turn));
+        rig.turn_ended(receiver, turn).await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let record = fleet_store::turns::get(&db, receiver, turn).unwrap().unwrap();
+        assert!(matches!(record.outcome, Some(fleet_core::event::TurnOutcome::Failed { message, retryable: false }) if message.contains("thread busy")));
+        assert!(!db.prepare("SELECT 1 FROM broker_delivery_owner_operations WHERE person_turn = ?1").unwrap().exists([turn.as_uuid()]).unwrap());
+        wait_for("refused key released", || async {
+            rig.inner().state.lock().person_receipts.is_empty().then_some(())
+        }).await;
+        rig.kernel.shutdown().await;
+    })).await.unwrap();
+}
+
+#[tokio::test]
 async fn person_send_replays_after_a_missing_reply() {
     Box::pin(tokio::time::timeout(WAIT, async {
         let mut rig = Rig::new().await;
@@ -10841,6 +10881,38 @@ async fn person_send_expires_seven_days_after_end() {
         assert_eq!(ended(), None);
         rig.end_person_send_wait(receiver).await;
         let end = ended().unwrap();
+        let session = receiver;
+        let hit = crate::sessions::UsageLimitHit {
+            session,
+            turn: TurnId::new(),
+            stop_at: Timestamp::now(),
+            resets_at: Some(Timestamp::now().0 / 1000 + 3600),
+            limit_kind: fleet_core::model::UsageLimitKind::Account,
+            endpoint: None,
+            short_retry_after: false,
+        };
+        rig.kernel.scheduled.mark_usage_limit(hit);
+        rig.kernel.scheduled.usage_limited(hit);
+        let snapshot = || {
+            (
+                fleet_store::sessions::get(&db, session).unwrap().unwrap(),
+                fleet_store::scheduled::open(&db).unwrap(),
+                fleet_store::broker_delivery::owner_snapshot(&db, session)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        wait_for("scheduled resume", || async {
+            (!snapshot().1.is_empty()).then_some(())
+        })
+        .await;
+        let before = snapshot();
+        for _ in 0..2 {
+            let reply = retry_person_send(&rig, session).await.unwrap().unwrap();
+            assert!(matches!(reply, ResponseBody::TurnStarted { turn: id } if id == turn));
+            assert_eq!(snapshot(), before);
+            rig.inner().state.lock().person_receipts.clear();
+        }
         let clock = ManualClock::new(Timestamp(0));
         for advance in [167, 1] {
             clock.advance(Duration::from_hours(advance));
@@ -10906,9 +10978,18 @@ async fn person_send_checks_crash_receipts_before_routing() {
         assert!(send.await.unwrap_err().is_cancelled());
         dispatch.send(()).unwrap();
         rig.finish_start_batch(receiver, turn).await;
+        rig.kernel.deps.store.flush().await.unwrap();
         let sent = snapshot();
         rig.end_person_send_wait(receiver).await;
         let ended = snapshot();
+        let missing = snapshot();
+        let local = snapshot();
+        for copy in [&missing, &local] {
+            let db = rusqlite::Connection::open(Paths::new(copy.path()).db).unwrap();
+            assert_eq!(db.execute("UPDATE broker_delivery_owner_operations SET person_verdict = NULL WHERE person_turn = ?1", [turn.as_uuid()]).unwrap(), 1);
+        }
+        rusqlite::Connection::open(Paths::new(local.path()).db).unwrap()
+            .execute("UPDATE turns SET native_end = '\"Local\"' WHERE turn_id = ?1", [turn.as_uuid()]).unwrap();
         rig.kernel.shutdown().await;
 
         let db = Paths::new(unsent.path()).db;
@@ -10930,6 +11011,8 @@ async fn person_send_checks_crash_receipts_before_routing() {
         input.meta.set_source(ctx.sent_source(None).unwrap());
         for (stage, copy) in [
             ("sent", sent),
+            ("missing", missing),
+            ("local", local),
             ("ended", ended),
             ("claimed", reserved),
             ("committed", committed),
@@ -10965,10 +11048,10 @@ async fn person_send_checks_crash_receipts_before_routing() {
                         Err(error) if error.message.starts_with("receiver_busy:")));
                     }
                     "before" | "claimed" | "unsent" => assert!(matches!(result, Ok(None))),
-                    "committed" => assert!(matches!(result,
+                    "committed" | "local" => assert!(matches!(result,
                         Err(error) if !error.not_sent && error.message.contains("not confirmed"))),
                     _ => assert!(
-                        matches!(result, Ok(Some(PersonSendResponse::Started(id))) if id == turn)
+                        matches!(result, Ok(Some(PersonSendResponse::Replayed(id))) if id == turn)
                     ),
                 }
             }

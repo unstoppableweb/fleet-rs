@@ -726,6 +726,16 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn start_refused(&self, turn: TurnId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner
+                .state
+                .lock()
+                .person_receipts
+                .retain(|_, receipt| receipt.wake.turn != turn);
+        }
+    }
+
     fn turn_refused(&self, session: SessionId, turn: TurnId) {
         if let Some(inner) = self.0.upgrade()
             && inner.delivery.get().is_some()

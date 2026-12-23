@@ -2264,6 +2264,15 @@ impl Kernel {
                 )
                 .await?;
                 let response = match continuation {
+                    Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
+                        return Ok(S::TurnStarted { turn });
+                    }
+                    Some(crate::broker::PersonSendResponse::QueueReplay(turn, queue_position)) => {
+                        return Ok(S::TurnQueued {
+                            turn,
+                            queue_position,
+                        });
+                    }
                     Some(crate::broker::PersonSendResponse::Started(turn)) => {
                         S::TurnStarted { turn }
                     }

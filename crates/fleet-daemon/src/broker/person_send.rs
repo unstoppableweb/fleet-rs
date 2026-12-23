@@ -20,11 +20,13 @@ const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
+    Replayed(TurnId),
+    QueueReplay(TurnId, u32),
     Queued { turn: TurnId, queue_position: u32 },
 }
 
 pub(super) struct PersonSendReceipt {
-    wake: PersonWake,
+    pub(super) wake: PersonWake,
     verdict: watch::Sender<Option<(Instant, ServiceResult<TurnId>)>>,
 }
 
@@ -159,7 +161,7 @@ impl Broker {
             if live.is_none() {
                 if let Some(verdict) = stored {
                     return match verdict {
-                        PersonVerdict::Sent(turn) => Ok(Some(PersonSendResponse::Started(turn))),
+                        PersonVerdict::Sent(turn) => Ok(Some(PersonSendResponse::Replayed(turn))),
                         PersonVerdict::Mismatch => Err(mismatch()),
                         PersonVerdict::Unknown => Err(ServiceError::unavailable(
                             "submission of the earlier send is not confirmed",
@@ -171,6 +173,7 @@ impl Broker {
                 }
             }
         }
+        let mut replay = true;
         let (receipt, position) = if let Some(live) = live {
             live
         } else {
@@ -229,6 +232,7 @@ impl Broker {
                         if let Some((wait, _)) = retry {
                             state.remove_retry(root, child, wait);
                         }
+                        replay = false;
                         let receipt = Arc::new(PersonSendReceipt {
                             wake: PersonWake {
                                 turn: TurnId::new(),
@@ -268,15 +272,32 @@ impl Broker {
             return Err(mismatch());
         }
         if let Some(queue_position) = position {
+            if replay {
+                return Ok(Some(PersonSendResponse::QueueReplay(
+                    receipt.wake.turn,
+                    queue_position,
+                )));
+            }
             return Ok(Some(PersonSendResponse::Queued {
                 turn: receipt.wake.turn,
                 queue_position,
             }));
         }
-        receipt
-            .wait(ctx, inner)
-            .await
-            .map(|turn| Some(PersonSendResponse::Started(turn)))
+        let result = receipt.wait(ctx, inner).await;
+        if !replay {
+            return result.map(|turn| Some(PersonSendResponse::Started(turn)));
+        }
+        if result.as_ref().is_err_and(|error| !error.not_sent)
+            && let Some(PersonVerdict::Sent(turn)) = inner
+                .deps
+                .store
+                .read(move |conn| person_verdict(conn, child, digest, fingerprint))
+                .await?
+            && turn == receipt.wake.turn
+        {
+            return Ok(Some(PersonSendResponse::Replayed(turn)));
+        }
+        result.map(|turn| Some(PersonSendResponse::Replayed(turn)))
     }
 
     async fn send_unkeyed_continuation(

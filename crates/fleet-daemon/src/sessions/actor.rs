@@ -8532,6 +8532,12 @@ impl Actor {
             ended_at: None,
             outcome: None,
         });
+        let record =
+            if self.charged_turn() == Some(turn) && self.live.handle.history_turn_started(turn) {
+                WriteCmd::Batch(vec![record, WriteCmd::ConfirmPersonStart(self.id, turn)])
+            } else {
+                record
+            };
         if self.history_checkpoint == Some(turn) && self.live.handle.history_turn_started(turn) {
             let start = WriteCmd::Batch(vec![record, WriteCmd::ConfirmHistoryStart(self.id, turn)]);
             if let Ok(start) =
@@ -10662,7 +10668,20 @@ impl Actor {
             ended_at: Some(ended_at),
             outcome: Some(outcome.clone()),
         };
-        if self.requires_history_checkpoint {
+        if self.live.handle.start_was_refused(turn) {
+            let cmd = WriteCmd::Batch(vec![
+                WriteCmd::UpsertTurn(record),
+                WriteCmd::RefusePersonStart(self.id, turn),
+            ]);
+            match self.env.store().write(cmd).await {
+                Ok(_) => {
+                    if let Some(hooks) = self.env.hooks() {
+                        hooks.start_refused(turn);
+                    }
+                }
+                Err(error) => tracing::warn!(%turn, %error, "could not store start refusal"),
+            }
+        } else if self.requires_history_checkpoint {
             self.history_ends.insert(turn, record);
             let written = self.write_history_end(turn, false).await;
             if let Err(

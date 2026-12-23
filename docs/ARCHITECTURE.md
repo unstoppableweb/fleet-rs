@@ -3863,9 +3863,11 @@ that harness is gone or at its usage limit and costs no model call.
 - When the broker charges a slot for a keyed person send to a waiting
   delegate, the claim also records the receiver, key hash, input and options
   fingerprint, and turn. Both send routes check this receipt after restart.
-  A confirmed submission returns the original turn. An unconfirmed one
+  A native start or exact native end confirms the original turn. Replays
+  leave automatic resumes unchanged. An unconfirmed submission
   does not submit again. An exact undo or a definitive unsent End clears
-  the stored binding. Different input still conflicts while a live receipt
+  the stored binding. A provider start refusal clears both stored and live
+  receipts. Different input still conflicts while a live receipt
   exists; once that receipt is gone, a freed key starts a new send.
   Otherwise the binding lasts until seven days after the turn ends, when
   the key can be reused. Without an end it does not expire. Removing the
