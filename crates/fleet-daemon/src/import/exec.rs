@@ -635,7 +635,15 @@ async fn migrate_mcp_atomic(
 
     // A SQL failure in any later write rolls back the server insert, all
     // selection generations and the plugin deletion as one savepoint.
-    deps.store.write(WriteCmd::BatchOneRowEach(writes)).await?;
+    deps.store
+        .write(WriteCmd::BatchOneRowEach(writes))
+        .await
+        .map_err(|error| match error {
+            fleet_store::StoreError::SelectionMissing => ServiceError::conflict(
+                "a project or session changed during the migration; nothing was changed, try again",
+            ),
+            other => ServiceError::from(other),
+        })?;
 
     affected_sessions.sort_unstable();
     affected_sessions.dedup();
