@@ -611,7 +611,7 @@ async fn job_holds_survive_harness_replacement_and_expire_without_losing_records
                 .is_err()
         );
         assert_eq!(supervisor.spawned_total(), before);
-        assert!(records().await.unwrap().is_empty());
+        assert_eq!(records().await.unwrap(), Vec::new());
         database.execute_batch("DROP TRIGGER reject_job").unwrap();
     }
     assert!(
