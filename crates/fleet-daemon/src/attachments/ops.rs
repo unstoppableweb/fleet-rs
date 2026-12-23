@@ -259,14 +259,18 @@ fn write_json_in_fd<T: Serialize>(ops_fd: &File, rec: &T) -> io::Result<(String,
         let file = create_private_op_record_in(ops_fd, OsStr::new(&name))?;
         (name, file)
     };
-    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-        let _ = w::delete_handle(&file);
-        return Err(err);
+    let res = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| w::file_identity(&file)?.stable_id())
+        .and_then(|id| require_dir_flush(ops_fd).map(|()| id));
+    match res {
+        Ok(id) => Ok((name, id)),
+        Err(err) => {
+            let _ = w::delete_handle(&file);
+            Err(err)
+        }
     }
-    let id = w::file_identity(&file)?.stable_id()?;
-    drop(file);
-    require_dir_flush(ops_fd)?;
-    Ok((name, id))
 }
 pub(super) fn new_stage_name() -> String {
     format!(".fleet-move-{:032x}", rand::random::<u128>())
@@ -871,7 +875,7 @@ impl SweepCtx<'_> {
             let sid = sid_or_nt(self.vol, fd, name, *fid);
             let h = match open_existing(fd, name, RD, w::SHARE_ALL, Ck::File) {
                 Ok(h) => h,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => {
                     self.note_kept(*op_dir, name.to_str(), "dacl_mismatch", &sid);
                     return;
@@ -1064,13 +1068,16 @@ impl AttachmentSweepSummary {
     }
 }
 type SessionMatches = HashMap<u128, Vec<(OpDir, OsString, i64)>>;
-fn scan_session_matches(dirs: SessionDirs<'_>, wanted: &HashSet<u128>) -> SessionMatches {
+fn scan_session_matches(
+    dirs: SessionDirs<'_>,
+    wanted: &HashSet<u128>,
+) -> io::Result<SessionMatches> {
     let mut found = SessionMatches::new();
     for (op_dir, fd_opt) in [(OpDir::Session, Some(dirs.d3)), (OpDir::Staged, dirs.d4)] {
         let Some(fd) = fd_opt else { continue };
         #[cfg(test)]
         SESSION_MATCH_SCAN_COUNT.with(|c| c.set(c.get() + 1));
-        let _ = for_each_dir_child_id(fd, |name, attrs, fid| {
+        for_each_dir_child_id(fd, |name, attrs, fid| {
             let idx = u128::from(fid.cast_unsigned());
             if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) == 0 && wanted.contains(&idx) {
                 found
@@ -1079,9 +1086,9 @@ fn scan_session_matches(dirs: SessionDirs<'_>, wanted: &HashSet<u128>) -> Sessio
                     .push((op_dir, name.to_os_string(), fid));
             }
             Ok(ControlFlow::Continue(()))
-        });
+        })?;
     }
-    found
+    Ok(found)
 }
 fn sweep_root_ops(
     d1_fd: &File,
@@ -1210,7 +1217,7 @@ fn sweep_session_dir(
             }
             if !absent_disposes.is_empty() {
                 let wanted: HashSet<u128> = absent_disposes.iter().map(|(r, _)| r.id.1).collect();
-                let matches = scan_session_matches(dirs, &wanted);
+                let matches = scan_session_matches(dirs, &wanted)?;
                 for (r, rf) in absent_disposes {
                     if let Some(cands) = matches.get(&r.id.1) {
                         ctx.note_locked_session_matches(r.id, dirs, cands);
@@ -1334,11 +1341,11 @@ mod tests {
     use crate::server::InstanceLock;
     use crate::win_fs::{
         MoveCrashPoint as Cp, arm_before_publish_staged, arm_dacl_rollback_failure,
-        arm_dir_enum_failure, arm_flush_dir_failure, arm_flush_dir_failure_with, arm_move_crash,
-        arm_move_rollback_failure, clear_dir_enum_failure, clear_flush_dir_failure,
-        clear_move_crash, clear_move_rollback_failure, create_private_child_dir,
-        create_private_file_new_in, create_test_junction, is_simulated_crash, test_apply_sddl,
-        test_sd_snapshot,
+        arm_dir_enum_failure, arm_dir_enum_failure_after, arm_flush_dir_failure,
+        arm_flush_dir_failure_with, arm_move_crash, arm_move_rollback_failure,
+        clear_dir_enum_failure, clear_flush_dir_failure, clear_move_crash,
+        clear_move_rollback_failure, create_private_child_dir, create_private_file_new_in,
+        create_test_junction, is_simulated_crash, test_apply_sddl, test_sd_snapshot,
     };
     use std::fs;
     const POINTS: [Cp; 5] = [Cp::M0, Cp::M1, Cp::M2, Cp::M3, Cp::M4];
@@ -2175,57 +2182,49 @@ mod tests {
     }
     #[tokio::test]
     async fn unsupported_flush_and_unconfirmed_record_unlink_are_reported() {
-        let fl_sw = |e: &Env, skip| {
-            arm_flush_dir_failure(skip);
+        let fl_sw = |e: &Env, skip, code| {
+            arm_flush_dir_failure_with(skip, code);
             let s = e.sweep();
             clear_flush_dir_failure();
             s
         };
+        let chk_ret = |e: &Env, d: &Directory, skip| {
+            let s = fl_sw(e, skip, 5);
+            assert!(s.disposed == 1 && s.records_cleared == 0 && s.retained_records == 1);
+            assert!(s.kept_leftovers == 0 && ops_count(d) == 1);
+            let s2 = e.sweep();
+            assert!(s2.records_cleared == 1 && s2.retained_records == 0 && ops_count(d) == 0);
+        };
         for code in [1, 50] {
             let env = Env::new().await;
-            let (dir, _, _) = env.sess3();
-            let tok = create_file(&dir, "u.txt", b"keep");
+            let ((d, _, _), u) = (env.sess3(), OsStr::new("u.txt"));
+            let t = create_file(&d, "u.txt", b"keep");
             arm_flush_dir_failure_with(0, code);
-            let err = dir
-                .with_claim_dispose(OsStr::new("u.txt"), &tok, &dir, Claim::discard)
-                .unwrap_err();
+            let e = d.with_claim_dispose(u, &t, &d, Claim::discard).unwrap_err();
             clear_flush_dir_failure();
-            assert!(err.kind() == io::ErrorKind::Unsupported && read_f(&dir, "u.txt") == b"keep");
+            assert!(e.kind() == io::ErrorKind::Unsupported && read_f(&d, "u.txt") == b"keep");
         }
         // Unsupported flush retains the record; post-unlink flush counts unconfirmed_record_unlinks.
-        let env_sw = Env::new().await;
-        let (d_sw, _, d5_sw) = env_sw.sess3();
-        let _r_sw = sess_disp(&d5_sw, (1, 42), OpDir::SessionOps, &new_stage_name());
-        arm_flush_dir_failure_with(0, 1);
-        let s1 = env_sw.sweep();
-        clear_flush_dir_failure();
+        let env = Env::new().await;
+        let (d, _, d5) = env.sess3();
+        let _r = sess_disp(&d5, (1, 42), OpDir::SessionOps, &new_stage_name());
+        let (s1, c1) = (fl_sw(&env, 0, 1), ops_count(&d));
+        let s2 = fl_sw(&env, 1, 5);
+        assert!(s1.records_cleared == 0 && s1.unconfirmed_record_unlinks == 0 && c1 == 1);
         assert!(
-            s1.records_cleared == 0 && s1.unconfirmed_record_unlinks == 0 && ops_count(&d_sw) == 1
-        );
-        let s2 = fl_sw(&env_sw, 1);
-        assert!(
-            s2.records_cleared == 0 && s2.unconfirmed_record_unlinks == 1 && ops_count(&d_sw) == 0
+            s2.records_cleared == 0 && s2.unconfirmed_record_unlinks == 1 && ops_count(&d) == 0
         );
         // Root target unlinked with failed parent flush counts retained_records separately.
-        let env_ret = Env::new().await;
-        let (rt, _) = env_ret.root_ops();
-        let (_, ds) = env_ret.session();
+        let ((rt, _), (_, ds)) = (env.root_ops(), env.session());
         let ts = create_file(&ds, "ret.txt", b"ret");
         run_crash(0, Cp::M2, || {
             ds.claim_in(OsStr::new("ret.txt"), &ts, rt.clone(), |c| c.dispose(&ts))
         });
-        let sr1 = fl_sw(&env_ret, 1);
-        assert!(sr1.disposed == 1 && sr1.records_cleared == 0 && sr1.retained_records == 1);
-        assert!(sr1.kept_leftovers == 0 && ops_count(&rt) == 1);
-        let sr2 = env_ret.sweep();
-        assert!(sr2.records_cleared == 1 && sr2.retained_records == 0 && ops_count(&rt) == 0);
+        chk_ret(&env, &rt, 1);
         // Target dir flush failure after unlink returns explicit outcome and increments retained_records.
-        let env_tf = Env::new().await;
-        let (dtf, _, d5_tf) = env_tf.sess3();
-        let stg_tf = new_stage_name();
+        let ((dtf, _, d5_tf), stg_tf) = (env.sess3(), new_stage_name());
         plant_move(&d5_tf, &stg_tf, b"tf", false);
-        let id_tf = id_f(&d5_tf, &stg_tf);
-        let mut sum_tf = AttachmentSweepSummary::default();
+        let (id_tf, mut sum_tf) = (id_f(&d5_tf, &stg_tf), AttachmentSweepSummary::default());
         let ctx_tf = SweepCtx::new(id_tf.0, &d5_tf.fd, &mut sum_tf);
         arm_flush_dir_failure(0);
         let out_tf = ctx_tf.dispose_target(&d5_tf.fd, OsStr::new(&stg_tf), false, id_tf);
@@ -2235,11 +2234,14 @@ mod tests {
         run_crash(0, Cp::M2, || {
             dtf.with_claim_dispose(OsStr::new("tf2.txt"), &t_tf, &dtf, Claim::discard)
         });
-        let st1 = fl_sw(&env_tf, 0);
-        assert!(st1.disposed == 1 && st1.records_cleared == 0 && st1.retained_records == 1);
-        assert!(st1.kept_leftovers == 0 && ops_count(&dtf) == 1);
-        let st2 = env_tf.sweep();
-        assert!(st2.records_cleared == 1 && st2.retained_records == 0 && ops_count(&dtf) == 0);
+        chk_ret(&env, &dtf, 0);
+        // Dir flush failure on intent record create removes the record and returns the flush error.
+        let ((dwc, _, d5_wc), op) = (env.sess3(), OpDir::SessionOps);
+        let (g, c) = ((op, new_stage_name()), (op, CL.into()));
+        arm_flush_dir_failure(0);
+        let wc = OpRecordFile::write_dispose(&d5_wc, (1, 77), false, None, g, c);
+        clear_flush_dir_failure();
+        assert!(wc.err().unwrap().raw_os_error() == Some(5) && ops_count(&dwc) == 0);
     }
     #[tokio::test]
     async fn bad_session_error_is_isolated_from_healthy_siblings() {
@@ -2259,6 +2261,21 @@ mod tests {
         let k3 = |s: AttachmentSweepSummary| (s.refused_subtrees, s.disposed, s.records_cleared);
         assert_eq!((k3(s1), k3(env.sweep())), ((1, 1, 1), (0, 1, 1)));
         assert!(sessions.iter().all(|d| ops_count(d) == 0));
+        // Mid-scan enumeration error during absent-target session scan refuses session and keeps record.
+        for (i, d) in sessions.iter().enumerate() {
+            let d5 = d.existing(OsStr::new(".operations")).unwrap();
+            let _ = (mk_file(d, "a.txt", b"a"), mk_file(d, "b.txt", b"b"));
+            let n = new_stage_name();
+            let _ = sess_disp(&d5, (1, 50 + i as u128), OpDir::SessionOps, &n);
+        }
+        arm_dir_enum_failure_after(4, 1);
+        let sm1 = env.sweep();
+        clear_dir_enum_failure();
+        let rem = ops_count(&sessions[0]) + ops_count(&sessions[1]);
+        assert_eq!((sm1.refused_subtrees, sm1.records_cleared, rem), (1, 1, 1));
+        let sm2 = env.sweep();
+        assert_eq!((sm2.refused_subtrees, sm2.records_cleared), (0, 1));
+        assert!(sessions.iter().all(|d| ops_count(d) == 0));
     }
     #[tokio::test]
     async fn pending_record_cap_cursor_batches_and_batched_session_scan() {
@@ -2271,28 +2288,28 @@ mod tests {
         }
         let (start, race) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
         let ks = std::thread::scope(|sc| {
-            let hs = [0u128, 1].map(|k| {
-                let (d5c, sb, rb) = (d5.clone(), Arc::clone(&start), Arc::clone(&race));
-                sc.spawn(move || {
-                    OP_RECORD_LIMIT_OVERRIDE.with(|c| c.set(Some(3)));
-                    OP_RECORD_AFTER_COUNT_HOOK.with(|h| {
-                        *h.borrow_mut() = Some(Arc::new(move || {
+            [0u128, 1]
+                .map(|k| {
+                    let (d5c, sb, rb) = (d5.clone(), Arc::clone(&start), Arc::clone(&race));
+                    sc.spawn(move || {
+                        OP_RECORD_LIMIT_OVERRIDE.with(|c| c.set(Some(3)));
+                        let hk = Arc::new(move || {
                             if let Ok(g) = OP_RECORD_CREATE_LOCK.try_lock() {
                                 drop(g);
                                 rb.wait();
                             }
-                        }));
-                    });
-                    sb.wait();
-                    let g = (OpDir::SessionOps, new_stage_name());
-                    let c = (OpDir::SessionOps, CL.into());
-                    let r = OpRecordFile::write_dispose(&d5c, (1, 90 + k), false, None, g, c);
-                    OP_RECORD_AFTER_COUNT_HOOK.with(|h| *h.borrow_mut() = None);
-                    OP_RECORD_LIMIT_OVERRIDE.with(|c| c.set(None));
-                    r.err().map(|e| e.kind())
+                        });
+                        OP_RECORD_AFTER_COUNT_HOOK.with(|h| *h.borrow_mut() = Some(hk));
+                        sb.wait();
+                        let op = OpDir::SessionOps;
+                        let (g, c) = ((op, new_stage_name()), (op, CL.into()));
+                        let r = OpRecordFile::write_dispose(&d5c, (1, 90 + k), false, None, g, c);
+                        OP_RECORD_AFTER_COUNT_HOOK.with(|h| *h.borrow_mut() = None);
+                        OP_RECORD_LIMIT_OVERRIDE.with(|c| c.set(None));
+                        r.err().map(|e| e.kind())
+                    })
                 })
-            });
-            hs.map(|j| j.join().unwrap())
+                .map(|j| j.join().unwrap())
         });
         assert!(ks.contains(&None) && ks.contains(&Some(io::ErrorKind::ResourceBusy)));
         assert_eq!(ops_count(&dir), 3);
@@ -2302,8 +2319,7 @@ mod tests {
         for ch in ['1', '2'] {
             let n = format!(".fleet-op-0000000000000000000000000000000{ch}.json");
             let mut f = create_private_op_record_in(&d5c.fd, OsStr::new(&n)).unwrap();
-            f.write_all(b"{bad").unwrap();
-            f.sync_all().unwrap();
+            f.write_all(b"{bad").and_then(|()| f.sync_all()).unwrap();
         }
         let tail_r = sess_disp(&d5c, (1, 77), OpDir::SessionOps, &new_stage_name());
         let tail_n = ".fleet-op-ffffffffffffffffffffffffffffffff.json";
@@ -2325,6 +2341,13 @@ mod tests {
         let sb = env_b.sweep();
         let scans = SESSION_MATCH_SCAN_COUNT.with(std::cell::Cell::get);
         assert_eq!((scans, tally(sb, &db)), (2, (0, 0, 4, 1, 0)));
+        // Vanished earlier candidate does not skip checking a later matching candidate.
+        let (mut sum_m, d3, d5) = (AttachmentSweepSummary::default(), &db.fd, &d5b.fd);
+        let sdirs = SessionDirs { d3, d4: None, d5 };
+        let cands = ["gone.txt", "ow.txt"].map(|n| (OpDir::Session, OsString::from(n), 0));
+        let mut ctx_m = SweepCtx::new(ow_id.0, d5, &mut sum_m);
+        ctx_m.note_locked_session_matches(ow_id, sdirs, &cands);
+        assert_eq!(sum_m.kept_leftovers, 1);
     }
     #[tokio::test]
     async fn inconclusive_root_probe_keeps_record_and_logs_nonzero_file_index() {
@@ -2340,11 +2363,8 @@ mod tests {
         assert!(text.contains("probe_failed") && text.contains("stable_id="));
         let expected_nt = format!("{:016x}:{:016x}", orig_id.0, orig_id.1);
         assert!(orig_id.1 != 0 && text.contains(&expected_nt));
-        assert!(
-            !text
-                .lines()
-                .any(|l| l.contains("probe_failed") && l.contains(":0000000000000000"))
-        );
+        let bad_z = |l: &str| l.contains("probe_failed") && l.contains(":0000000000000000");
+        assert!(!text.lines().any(bad_z));
         assert_path_free(&text, env.base.path(), &[CL]);
         try_recover_empty_dacl_verified(&root.fd, OsStr::new(CL), false, orig_id).unwrap();
         assert_eq!(read_f(&root, CL), b"inc-body");

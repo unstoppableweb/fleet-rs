@@ -579,7 +579,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static FAIL_FLUSH_DIR: std::cell::Cell<Option<(usize, i32)>> =
         const { std::cell::Cell::new(None) };
-    static FAIL_DIR_ENUM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_DIR_ENUM: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
     static BEFORE_PUBLISH_STAGED: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -621,26 +622,22 @@ fn take_flush_dir_failure() -> Option<i32> {
 
 #[cfg(test)]
 pub(crate) fn arm_dir_enum_failure(skip: usize) {
-    FAIL_DIR_ENUM.with(|c| c.set(Some(skip)));
+    arm_dir_enum_failure_after(skip, 0);
 }
-
+#[cfg(test)]
+pub(crate) fn arm_dir_enum_failure_after(skip: usize, after_entries: usize) {
+    FAIL_DIR_ENUM.with(|c| c.set(Some((skip, after_entries))));
+}
 #[cfg(test)]
 pub(crate) fn clear_dir_enum_failure() {
     FAIL_DIR_ENUM.with(|c| c.set(None));
 }
-
 #[cfg(test)]
-fn take_dir_enum_failure() -> bool {
-    FAIL_DIR_ENUM.with(|c| match c.get() {
-        Some(0) => {
-            c.set(None);
-            true
-        }
-        Some(skip) => {
-            c.set(Some(skip - 1));
-            false
-        }
-        None => false,
+fn take_dir_enum_failure() -> Option<usize> {
+    FAIL_DIR_ENUM.with(|c| {
+        let (skip, after) = c.get()?;
+        c.set(skip.checked_sub(1).map(|s| (s, after)));
+        (skip == 0).then_some(after)
     })
 }
 
@@ -2438,7 +2435,9 @@ pub(crate) fn for_each_dir_child_id(
     mut visit: impl FnMut(&OsStr, u32, i64) -> io::Result<std::ops::ControlFlow<()>>,
 ) -> io::Result<()> {
     #[cfg(test)]
-    if take_dir_enum_failure() {
+    let (fail_after, mut yielded) = (take_dir_enum_failure(), 0usize);
+    #[cfg(test)]
+    if fail_after == Some(0) {
         return Err(io::Error::other("simulated dir enumeration failure"));
     }
     let scan = reopen_dir_handle_no_follow(
@@ -2504,6 +2503,13 @@ pub(crate) fn for_each_dir_child_id(
                 let name = OsString::from_wide(wide);
                 if visit(&name, attrs, fid)?.is_break() {
                     return Ok(());
+                }
+                #[cfg(test)]
+                if fail_after.is_some_and(|n| {
+                    yielded += 1;
+                    yielded >= n
+                }) {
+                    return Err(io::Error::other("simulated mid-dir enumeration failure"));
                 }
             }
             if next == 0 {
