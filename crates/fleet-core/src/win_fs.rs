@@ -1124,6 +1124,12 @@ impl PinnedParent {
     pub fn dir(&self) -> &File {
         &self.ancestors[self.ancestors.len() - 1]
     }
+
+    /// Returns all pinned ancestor directory handles from root to leaf.
+    #[must_use]
+    pub fn ancestors(&self) -> &[File] {
+        &self.ancestors
+    }
 }
 
 impl AsRef<File> for PinnedParent {
@@ -2462,7 +2468,7 @@ fn eq_wide_ci_with(
     a.len() == b.len() && cmp_wide_ci_with(a, b, max_len, compare).is_eq()
 }
 
-fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+pub(crate) fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
     let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
     eq_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }

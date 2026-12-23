@@ -1077,13 +1077,13 @@ pub fn unseal_private_file_handle(file: &File) -> io::Result<()> {
 /// exists.
 pub fn create_private_child_dir_new(parent: &File, name: &OsStr) -> io::Result<File> {
     let sd = OwnerOnlySd::for_user_ace("A;OICI;FA")?;
-    let acc = win_fs::DIR_READ_ACCESS;
+    let acc = win_fs::DIR_READ_ACCESS | win_fs::DELETE | FILE_WRITE_ATTRIBUTES | WRITE_DAC;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
     let dir = unsafe {
         win_fs::open_child_no_follow_sd(
             parent,
             name,
-            acc | win_fs::DELETE,
+            acc,
             0,
             win_fs::ChildDisposition::CreateNew,
             win_fs::ChildKind::Directory,
@@ -1790,7 +1790,7 @@ pub fn create_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<Fil
         win_fs::open_child_no_follow_sd(
             parent,
             leaf,
-            PRIVATE_CREATE_ACCESS | win_fs::DELETE,
+            PRIVATE_CREATE_ACCESS | win_fs::DELETE | WRITE_DAC,
             0,
             win_fs::ChildDisposition::CreateNew,
             win_fs::ChildKind::File,
@@ -3244,6 +3244,31 @@ mod tests {
             );
         }
         ensure_local_existing_dir(base).unwrap();
+    }
+
+    #[test]
+    fn create_or_verify_private_child_dir_opens_and_releases_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent_path = tmp.path().join("parent");
+        ensure_private_dir(&parent_path).unwrap();
+        let parent = win_fs::open_dir_walk_no_follow(&parent_path).unwrap();
+
+        let created = create_or_verify_private_child_dir(&parent, OsStr::new("child")).unwrap();
+        verify_private_handle(&created, true).unwrap();
+        // While held exclusively by create_private_child_dir_new, delete is denied.
+        let child_path = parent_path.join("child");
+        assert!(std::fs::remove_dir(&child_path).is_err());
+        drop(created);
+
+        // Existing private directory verifies cleanly and releases on drop.
+        let verified = create_or_verify_private_child_dir(&parent, OsStr::new("child")).unwrap();
+        verify_private_handle(&verified, true).unwrap();
+        drop(verified);
+        drop(parent);
+
+        let moved = parent_path.join("child-moved");
+        std::fs::rename(&child_path, &moved).expect("child handle must release on drop");
+        std::fs::remove_dir(&moved).expect("moved child must remove cleanly");
     }
 
     #[test]
