@@ -58,10 +58,9 @@ impl EnvPolicy {
     }
 
     pub fn snapshot(vars: &[(OsString, OsString)]) -> Self {
-        let mut policy = Self::clean();
-        for (name, value) in vars {
-            policy = policy.set(name, value);
-        }
+        let mut policy = vars
+            .iter()
+            .fold(Self::clean(), |p, (name, value)| p.set(name, value));
         policy.inherited = vars.len();
         policy
     }
@@ -273,6 +272,7 @@ impl fmt::Debug for EnvPolicy {
             .field("base", &self.base)
             .field("set_keys", &set)
             .field("removed", &removed)
+            .field("inherited", &self.inherited)
             .finish()
     }
 }
