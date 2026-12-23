@@ -267,12 +267,12 @@ fn input(value: &mut serde_json::Value) -> bool {
     use serde_json::Value;
     match value {
         Value::String(text) => redact(text),
-        Value::Array(list) => return list.iter_mut().fold(false, |hid, v| input(v) || hid),
+        Value::Array(list) => return list.iter_mut().fold(false, |hid, v| hid | input(v)),
         Value::Object(map) if map.keys().any(|key| secrets(key, || {}).next().is_some()) => {
             *value = Value::String("[redacted]".into());
             return true;
         }
-        Value::Object(map) => return map.values_mut().fold(false, |hid, v| input(v) || hid),
+        Value::Object(map) => return map.values_mut().fold(false, |hid, v| hid | input(v)),
         _ => {}
     }
     false
