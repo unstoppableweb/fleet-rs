@@ -1244,8 +1244,11 @@ daemon restart without a persisted counter or deleted-child records.
     refusal of that turn keeps `due`, and the next qualifying turn carries
     the context again; otherwise `due` (and a return's earlier entry) goes. A
     target that does not open refuses the turn, not sent, keeps the old
-    harness parked, drops the pending record (and a failed return's earlier
+    harness parked, drops the pending record (and a failed resume's earlier
     entry) and writes a failed transition with a fixed `HandoffFailure` code.
+    Codex history loading precedes resume: a load refusal keeps the earlier
+    entry. After fixing the history, request the switch again before sending.
+    The caller gets Fleet's history instructions, not a provider diagnostic.
     Background work refuses the request without `force`, and a turn that
     meets work started later is refused the same way; with `force` the work
     is listed in the transition and the context. Edits wait while a session
@@ -2933,10 +2936,13 @@ pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness, and only a failed open of the earlier
 conversation itself (`driver.open`, marked `ServiceError::harness_open`)
-drops that conversation; a sign-in, endpoint or admission error keeps it.
+drops that conversation. Sign-in, endpoint, admission and Codex history
+loading errors keep it. A history refusal clears the switch, so the send
+returns a non-transient conflict with the cause and instructions to request
+the switch again. Direct resume still reports unavailable history.
 A kept endpoint is used only when it suits the target; one that suits but
 whose credential fails refuses the handoff (no other profile gets the
-history). A failed open answers with the fixed code's words; the harness's
+history). Other failed opens answer with the fixed code's words; the harness's
 own text goes to the log only. Every change of the pending record bumps
 `Handoff.rev`, so a client keeps the newest record and drops a row that
 arrives late. The refusal, the park's notice, every list of stopped work and

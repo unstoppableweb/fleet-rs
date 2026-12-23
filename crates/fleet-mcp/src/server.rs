@@ -82,6 +82,11 @@ pub struct FleetMcp {
 }
 
 impl FleetMcp {
+    #[cfg(feature = "test-support")]
+    pub fn test_error_reply(error: fleet_protocol::ProtoError) -> CallToolResult {
+        reply(Err(fleet_client::ClientError::Daemon(error).into()))
+    }
+
     /// A server that talks to the daemon described by `options`.
     #[must_use]
     pub fn new(options: McpOptions) -> Self {

@@ -1689,6 +1689,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   transcript shows one line per handoff. An unresolved source checkpoint can
   postpone the handoff. A send then uses the current harness and the session
   posts a notice, whether or not it had to reopen. The handoff stays pending.
+  If Fleet cannot load Codex history during a switch, it keeps the conversation
+  but clears the switch. Another send can reach the current harness even with
+  the same key. Fix the cause and request the switch again before sending.
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
   Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone

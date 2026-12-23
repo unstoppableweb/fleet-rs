@@ -803,6 +803,9 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
+If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
+Do not repeat the send, even with the same key: it can reach the current harness.
+Fix the cause and request the switch again with `fleet_session_set` before sending.
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
@@ -1117,6 +1120,8 @@ Mutating tools accept `idempotency_key` (a short unique string, 1 to 128 bytes).
 same key to retry after a timeout or lost connection: the daemon replays the first outcome
 instead of repeating the action (`fleet_project_add` twice with one key returns the same
 project). A different key means a new action, so do not generate fresh keys on retries.
+Ordinary `fleet_session_send` calls do not replay refusals by key. Check the
+current harness and pending switch before sending again.
 
 ## Patterns to avoid
 
