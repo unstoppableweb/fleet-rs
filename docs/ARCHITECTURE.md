@@ -12046,9 +12046,9 @@ Removal epochs stop an in-flight approval from restoring a removed device.
 Remove ends the device's sessions with `session.ended{revoked}`.
 Disconnect ends one session with `session.ended{disconnected}` and keeps the pin.
 `pair.revoke` removes the controlling root and ends all of its sessions.
-If the hosted controller loses the pairing reply, it must pair again with fresh approval.
+If a hosted controller retries pairing after it loses the reply, the host asks for fresh approval.
 The original pin stays stored until removal or a new approval replaces it.
-If the controller loses the revoke reply, removal can stay pending on the hosted side.
+The host can complete removal even if the controller never receives the revoke reply.
 Neither a timeout nor failed authentication confirms removal.
 
 **Hosted delegation.** A pinned hosted root can read the install ID without a delegation.

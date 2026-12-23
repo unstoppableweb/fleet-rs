@@ -47,6 +47,7 @@ struct Env {
     quiet_end: watch::Sender<Option<LeaseEnd>>,
     // While true, `revoke` removes the pin and then waits before it answers.
     revoke_hold: watch::Sender<bool>,
+    revoke_done: watch::Sender<()>,
     states: Mutex<Vec<RemoteState>>,
     admission_refused: AtomicBool,
     revoke_failed: AtomicBool,
@@ -324,10 +325,15 @@ impl HostEnv for Env {
             Ok(())
         };
         let mut hold = self.revoke_hold.subscribe();
-        async move {
-            let _ = hold.wait_for(|held| !*held).await;
+        let done = self.revoke_done.clone();
+        let removal = tokio::spawn(async move {
+            hold.wait_for(|held| !*held)
+                .await
+                .map_err(|_| RevokeFailed)?;
+            done.send_replace(());
             result
-        }
+        });
+        async move { removal.await.map_err(|_| RevokeFailed)? }
     }
     fn report_state(&self, state: RemoteState) {
         self.states
@@ -355,6 +361,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
         end: watch::channel(None).0,
         quiet_end: watch::channel(None).0,
         revoke_hold: watch::channel(false).0,
+        revoke_done: watch::channel(()).0,
         states: Mutex::default(),
         admission_refused: AtomicBool::new(false),
         revoke_failed: AtomicBool::new(false),
@@ -1059,6 +1066,9 @@ async fn lost_pair_reply_requires_fresh_approval() -> Result<(), Box<dyn std::er
     }
     env.outcome.send_replace(Some(PairingOutcome::Approved));
     wait(|| env.pinned(root.device_id().as_str()).is_some()).await;
+    let original = env
+        .pinned(root.device_id().as_str())
+        .ok_or("missing original pin")?;
     rpc.close(CloseReason::Closed);
 
     env.outcome.send_replace(Some(PairingOutcome::Declined));
@@ -1073,6 +1083,11 @@ async fn lost_pair_reply_requires_fresh_approval() -> Result<(), Box<dyn std::er
     assert!(
         requests == 2 && !retry.approved,
         "the next connection must ask again and honor the refusal"
+    );
+    assert_eq!(
+        env.pinned(root.device_id().as_str()),
+        Some(original),
+        "a declined retry must keep the original pin"
     );
 
     env.outcome.send_replace(Some(PairingOutcome::Approved));
@@ -1612,9 +1627,12 @@ async fn lost_revoke_reply_leaves_no_access() -> Result<(), Box<dyn std::error::
     let child = Controller::new(&env.stub, DeviceKind::Hosted).await?;
     let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
     env.revoke_hold.send_replace(true);
+    let mut done = env.revoke_done.subscribe();
+    let revoke = ask(&rpc, "pair.revoke", serde_json::json!({}).into());
+    tokio::pin!(revoke);
     tokio::select! {
         () = wait(|| env.revoke_hold.receiver_count() != 0) => {}
-        _ = ask(&rpc, "pair.revoke", serde_json::json!({}).into()) => panic!("early revoke reply"),
+        _ = &mut revoke => panic!("early revoke reply"),
     }
     let read = ask(&rpc, "ipc.invoke", channel("remote-control:install-id")).await;
     assert!(
@@ -1622,8 +1640,13 @@ async fn lost_revoke_reply_leaves_no_access() -> Result<(), Box<dyn std::error::
             if error.code.as_deref() == Some(rpc::codes::CONTROLLER_REFUSED)),
         "the old lease must not read the install ID"
     );
+    rpc.close(CloseReason::Closed);
+    assert!(
+        matches!(revoke.await, Err(RpcError::Closed(CloseReason::Closed))),
+        "the controller must close without a revoke reply"
+    );
     env.revoke_hold.send_replace(false);
-    tokio::time::timeout(Duration::from_secs(5), rpc.closed()).await?;
+    tokio::time::timeout(Duration::from_secs(5), done.changed()).await??;
     assert!(
         env.pinned(root.device_id().as_str()).is_none(),
         "a lost reply must not restore the pin"
