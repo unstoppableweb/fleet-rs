@@ -184,6 +184,7 @@ impl Inner {
                 not_sent: false,
                 unsent_cause: None,
                 harness_open: false,
+                resume_reply: None,
                 acp_admission_deferred: false,
                 stale_settings: false,
             }),
