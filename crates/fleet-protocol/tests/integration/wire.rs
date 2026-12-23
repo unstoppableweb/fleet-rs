@@ -44,6 +44,7 @@ fn json<T: Serialize>(value: &T) -> String {
 
 #[test]
 fn background_job_result_round_trips_privately() {
+    assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),
         action: request::BackgroundAction::Get { id: "job".into() },

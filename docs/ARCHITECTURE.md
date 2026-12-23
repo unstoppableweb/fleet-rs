@@ -6331,6 +6331,26 @@ reports survivors but does not stop them. A descendant that leaves
 the group, for example via `setsid` during a double fork, can escape
 group cleanup.
 
+**Agent command launch (internal, Linux and macOS).** The kernel shares
+the daemon job pool, checkout hold, supervisor and owner limits. The caller
+cannot select a session. A live full-access tree must identify one session
+or agree with a credential for the current open. A credential alone does not
+authorize a job. The launch uses the caller's absolute working directory and
+exported environment (256 KiB combined) instead of fleetd's environment.
+The child receives no session credential or process binding. Fleet sets
+`FLEET_BACKGROUND_JOB=1` so a nested CLI explains the refusal before connecting.
+The marker is a diagnostic, not an authorization check.
+
+Each agent command has a separate stop token and a time limit (default
+30 minutes, maximum four hours). Stop, timeout and owner close use the
+existing supervised shutdown ladder. Only the supervisor checks and signals
+its own unreaped child's group. The agent API exposes up to 4 KiB per stream
+during execution and at completion. Treat the tails as untrusted data. Fleet
+masks exact matches for the owner's Fleet session credential and secret,
+gateway route token, Fleet tool bearer, socket token and external MCP bearer
+known at launch. Other output can contain secrets. The daemon writes no job
+output file. This launch API does not add a socket method or a CLI command.
+
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
 per-row Stop and an output view.

@@ -357,6 +357,123 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn background_command_requires_an_unambiguous_live_full_access_owner() {
+    use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+    use fleet_daemon::sessions::BackgroundCommand;
+    use fleet_proc::{OrphanRegistry, SupervisorConfig};
+    use fleet_protocol::response::JobStatus;
+
+    let home = TempDir::new().unwrap();
+    let supervisor = Supervisor::with_config(SupervisorConfig {
+        orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+        ..SupervisorConfig::default()
+    });
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        fake(FakeConfig::default()),
+        supervisor.clone(),
+    )
+    .await
+    .unwrap();
+    let cwd = TempDir::new().unwrap();
+    let person = RequestCtx::internal();
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let credentials = &kernel.deps.credentials;
+    let mut req = create_req(cwd.path(), None, None);
+    req.permission_mode = Some(PermissionMode::FullAccess);
+    let owner = kernel
+        .sessions
+        .create(&person, req.clone())
+        .await
+        .unwrap()
+        .id;
+    let other = kernel.sessions.create(&person, req).await.unwrap().id;
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(owner),
+        harness: Some(ProcessIdentity { pid, start_time }),
+        evidence: Evidence::Tree,
+    });
+    let start = || BackgroundCommand::Start {
+        argv: vec!["/bin/cat".into(), "gate".into()],
+        cwd: home.path().to_owned(),
+        env: vec![("PROBE".into(), "private-value".into())],
+        timeout: None,
+    };
+    assert!(!format!("{:?}", start()).contains("private-value"));
+    assert!(
+        kernel
+            .run_background_command(&person, start())
+            .await
+            .is_err()
+    );
+    assert!(
+        kernel
+            .run_background_command(&agent, start())
+            .await
+            .is_err()
+    );
+    let binding = credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+    let extra = credentials.bind_process(pid, start_time, other, PermissionMode::FullAccess);
+    assert!(
+        kernel
+            .run_background_command(&agent, start())
+            .await
+            .is_err()
+    );
+    assert_eq!(supervisor.spawned_total(), 0);
+    drop(extra);
+    assert!(
+        tokio::process::Command::new("/usr/bin/mkfifo")
+            .arg(home.path().join("gate"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let job = kernel
+        .run_background_command(&agent, start())
+        .await
+        .unwrap();
+    assert_eq!(job.status, JobStatus::Running);
+    let get = || BackgroundCommand::Get(job.id.clone());
+    assert_eq!(
+        kernel
+            .run_background_command(&agent, get())
+            .await
+            .unwrap()
+            .status,
+        JobStatus::Running
+    );
+    drop(binding);
+    let _other = credentials.bind_process(pid, start_time, other, PermissionMode::FullAccess);
+    assert!(kernel.run_background_command(&agent, get()).await.is_err());
+    if let Caller::Session(caller) = &mut agent.caller {
+        caller.session = Some(other);
+    }
+    assert!(
+        kernel
+            .run_background_command(&agent, BackgroundCommand::Stop(job.id))
+            .await
+            .is_err()
+    );
+    assert_eq!(supervisor.live_count(), 1);
+    credentials.lower_floor(ProcessIdentity { pid, start_time }, PermissionMode::Ask);
+    assert!(
+        kernel
+            .run_background_command(&agent, start())
+            .await
+            .is_err()
+    );
+    kernel.sessions.stop(owner).await.unwrap();
+    assert_eq!(supervisor.live_count(), 0);
+    kernel.shutdown().await;
+}
+
 async fn next_body(sub: &mut Subscription) -> EventBody {
     let deadline = Instant::now() + WAIT;
     loop {

@@ -31,7 +31,7 @@ impl Rig {
 
     fn start(&self, jobs: &mut Registry, argv: &[&str]) -> ServiceResult<Key> {
         let cwd = self.home.path().to_owned();
-        jobs.start(args(argv), move |_| Ok(cwd))
+        jobs.start(args(argv), move |_| Ok(Launch::legacy(cwd)))
     }
 
     async fn blocked(&self, jobs: &mut Registry) -> Key {
@@ -133,10 +133,129 @@ async fn child_gets_only_the_fixed_path() {
 }
 
 #[tokio::test]
+async fn agent_job_uses_caller_context_without_granting_fleet_access() {
+    use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SessionCredential};
+
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let cwd = rig.home.path().join("subdir");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("input"), b"job-data").unwrap();
+    let credential = SessionCredential::generate(rig.owner.0);
+    let env = vec![
+        ("PATH".into(), "/bin:/usr/bin".into()),
+        ("PROBE".into(), "caller value".into()),
+        (
+            SESSION_CREDENTIAL_ENV.into(),
+            credential.to_env_value().into(),
+        ),
+        ("ALIAS".into(), credential.to_env_value().into()),
+    ];
+    let mut mask = Mask::default();
+    mask.session(&credential);
+    let launch = Launch::agent(cwd, &env, Duration::from_hours(4), mask).unwrap();
+    let script = r#"test "${FLEET_SESSION_CREDENTIAL+x}${ALIAS+x}" = '' &&
+        test "$FLEET_BACKGROUND_JOB" = 1 && test "$PROBE" = 'caller value' &&
+        test "$PATH" = '/bin:/usr/bin' && test "$1" = 'literal $PROBE' &&
+        ! read -r line && cat input"#;
+    let key = jobs
+        .start(
+            args(&["sh", "-c", script, "probe", "literal $PROBE"]),
+            move |_| Ok(launch),
+        )
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(
+        event(&mut jobs).await,
+        Event::Finished(_, Status::Exit(ExitKind::Success))
+    ));
+    let result = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(result.stdout, "job-data");
+    rig.drained();
+}
+
+#[test]
+fn agent_job_rejects_invalid_context_and_masks_only_known_values() {
+    let rig = Rig::new();
+    let cwd = rig.home.path().to_owned();
+    for duration in [Duration::ZERO, Duration::from_secs(14_401)] {
+        assert!(Launch::agent(cwd.clone(), &[], duration, Mask::default()).is_err());
+    }
+    for env in [
+        vec![("A=B".into(), "x".into())],
+        vec![("A".into(), "x\0".into())],
+        vec![("A".into(), "x".repeat(256 * 1024).into())],
+        vec![("A".into(), "x".into()), ("A".into(), "y".into())],
+    ] {
+        assert!(Launch::agent(cwd.clone(), &env, LIFETIME, Mask::default()).is_err());
+    }
+    let mut mask = Mask::default();
+    let credential = fleet_core::session_credential::SessionCredential::generate(rig.owner.0);
+    mask.session(&credential);
+    let marked = format!("{} token=unrelated", credential.to_env_value());
+    assert_eq!(mask.apply(marked), "[redacted] token=unrelated");
+}
+
+#[tokio::test]
+async fn agent_job_exposes_live_tails_and_stops_only_the_selected_job() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let other = rig.blocked(&mut jobs).await;
+    let mut mask = Mask::default();
+    mask.add("known-canary");
+    let launch = Launch::agent(rig.home.path().to_owned(), &[], LIFETIME, mask).unwrap();
+    let script = "printf 'known-'; printf 'canary out'; printf 'known-%s err' canary >&2; exec /bin/cat gate";
+    let key = jobs
+        .start(args(&["/bin/sh", "-c", script]), move |_| Ok(launch))
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let job = jobs.agent_snapshot(&key, false).unwrap();
+            if job.stdout.ends_with(" out") && job.stderr.ends_with(" err") {
+                assert_eq!(job.stdout, "[redacted] out");
+                assert_eq!(job.stderr, "[redacted] err");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(jobs.agent_snapshot(&other, true).is_err());
+    assert!(jobs.legacy_snapshot(&key).is_err());
+    jobs.agent_snapshot(&key, true).unwrap();
+    jobs.agent_snapshot(&key, true).unwrap();
+    assert!(matches!(
+        event(&mut jobs).await,
+        Event::Finished(_, Status::Stopped)
+    ));
+    assert_eq!(
+        jobs.agent_snapshot(&key, true).unwrap().status,
+        JobStatus::Stopped
+    );
+    assert!(matches!(jobs.lookup(&other), Some(Lookup::Running)));
+    jobs.cancel();
+    assert!(matches!(event(&mut jobs).await, Event::Closed));
+    rig.drained();
+}
+
+#[tokio::test]
 async fn timeout_reaps_before_releasing_capacity() {
     let rig = Rig::new();
     let mut jobs = rig.open();
     let key = rig.blocked(&mut jobs).await;
+    let launch = Launch::agent(
+        rig.home.path().to_owned(),
+        &[],
+        Duration::from_hours(4),
+        Mask::default(),
+    )
+    .unwrap();
+    let long = jobs
+        .start(args(&["/bin/cat", "gate"]), move |_| Ok(launch))
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
     assert!(matches!(jobs.lookup(&key), Some(Lookup::Running)));
     tokio::select! {
         biased;
@@ -150,6 +269,17 @@ async fn timeout_reaps_before_releasing_capacity() {
         panic!("missing timeout")
     };
     assert_eq!(key, done);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_hours(1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        jobs.agent_snapshot(&long, false).unwrap().status,
+        JobStatus::Running
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_hours(3)).await;
+    tokio::time::resume();
+    assert!(matches!(event(&mut jobs).await, Event::Finished(id, Status::TimedOut) if id == long));
     rig.drained();
 }
 
@@ -370,7 +500,7 @@ async fn stalled_authorization_holds_capacity_after_timeout_or_close() {
             jobs.start(args(&["true"]), move |_| {
                 entered.send(()).unwrap();
                 gate.blocking_recv().map_err(|_| stopped())?;
-                Ok(cwd)
+                Ok(Launch::legacy(cwd))
             })
             .unwrap();
             timeout(Duration::from_secs(5), ready)
@@ -424,7 +554,7 @@ async fn revocation_during_preflight_prevents_spawn() {
             wait.await.unwrap();
         });
         finished.send(()).unwrap();
-        Ok(cwd)
+        Ok(Launch::legacy(cwd))
     })
     .unwrap();
     timeout(Duration::from_secs(10), ready)
@@ -466,7 +596,9 @@ async fn launch_refuses_missing_tracking_and_invalid_programs() {
     let mut untracked = pool.open(rig.owner, &rig.revoked);
     assert!(rig.start(&mut untracked, &["true"]).is_err());
     let missing = rig.home.path().join("missing");
-    let key = jobs.start(args(&["true"]), move |_| Ok(missing)).unwrap();
+    let key = jobs
+        .start(args(&["true"]), move |_| Ok(Launch::legacy(missing)))
+        .unwrap();
     let Event::Failed(done, error) = event(&mut jobs).await else {
         panic!("expected spawn failure")
     };

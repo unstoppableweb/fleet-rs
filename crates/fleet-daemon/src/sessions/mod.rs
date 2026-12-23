@@ -78,6 +78,7 @@ mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod jobs;
+pub use jobs::BackgroundCommand;
 mod lifecycle;
 mod open;
 mod ops;

@@ -830,6 +830,16 @@ impl Credentials {
         })
     }
 
+    pub(crate) fn job_credential(
+        &self,
+        session: SessionId,
+        generation: u64,
+    ) -> Option<SessionCredential> {
+        let inner = self.inner.lock();
+        let issued = inner.issued.get(&session)?;
+        (issued.generation == generation).then(|| SessionCredential::new(session, issued.secret))
+    }
+
     /// Sample the process without locks on each attempt. Busy is not a refusal.
     pub(crate) fn with_tool_probe<T>(
         &self,

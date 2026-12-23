@@ -1,16 +1,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
 use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
 use fleet_core::{SessionId, WorktreeId};
-use fleet_proc::{Child, EnvPolicy, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::request::BackgroundAction;
 use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{ErrorCode, EventBody};
@@ -23,11 +22,16 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::{SessionManager, index::Phase};
-use crate::ctx::{Caller, RequestCtx};
+use crate::ctx::{Caller, Evidence, RequestCtx};
 use crate::reach::{Reach, SendGuard};
 use crate::{ServiceError, ServiceResult};
 
+mod agent;
+pub use agent::BackgroundCommand;
+use agent::{Launch, Mask};
+
 const TAIL: usize = 4096;
+const CAPTURE: usize = TAIL + 128;
 const LIFETIME: Duration = Duration::from_mins(30);
 const RETENTION: Duration = Duration::from_mins(15);
 pub(super) const OPEN_LIMIT: usize = 4;
@@ -44,11 +48,13 @@ pub(super) struct Key {
 pub(super) enum Status {
     Exit(ExitKind),
     TimedOut,
+    Stopped,
     ReapUnconfirmed,
 }
 
 pub(super) struct Output {
     expires: Instant,
+    agent: bool,
     pub(super) status: Status,
     pub(super) stdout: String,
     pub(super) stderr: String,
@@ -81,6 +87,8 @@ pub(super) enum Event {
 #[derive(Clone)]
 pub(super) struct Pool {
     owners: Arc<Mutex<HashMap<SessionId, Seat>>>,
+    socket_token: Arc<OnceLock<[u8; 32]>>,
+    mcp_token: Arc<OnceLock<[u8; 32]>>,
     supervisor: Supervisor,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -92,6 +100,8 @@ impl Pool {
     pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
         Self {
             owners: Arc::default(),
+            socket_token: Arc::default(),
+            mcp_token: Arc::default(),
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
             shutdown: shutdown.child_token(),
@@ -123,11 +133,23 @@ struct Reservation {
 }
 
 type Reply = oneshot::Sender<ServiceResult<BackgroundJob>>;
-type Authorize = Box<dyn FnOnce(CancellationToken) -> ServiceResult<PathBuf> + Send>;
+type Authorize = Box<dyn FnOnce(CancellationToken) -> ServiceResult<Launch> + Send>;
+type Prepare = Box<dyn FnOnce() -> ServiceResult<Launch> + Send>;
+
+enum Action {
+    Start(Vec<String>, Option<Prepare>),
+    Get(String),
+    Stop(String),
+}
 
 enum Command {
     Start(Vec<String>, Authorize, super::env::Hold, Reply),
     Get(String, Reply),
+    Inspect {
+        id: String,
+        stop: bool,
+        reply: Reply,
+    },
 }
 
 struct Seat {
@@ -191,9 +213,18 @@ impl Pool {
     }
 }
 
-async fn authorize(reach: &Reach, caller: &Caller, session: SessionId) -> ServiceResult<()> {
+async fn authorize(
+    reach: &Reach,
+    caller: &Caller,
+    session: SessionId,
+    agent: bool,
+) -> ServiceResult<()> {
     let auth = reach.authority(caller).await;
-    if !caller.is_person() && (caller.session() != Some(&session) || !auth.tree.contains(&session))
+    let ambiguous = agent
+        && matches!(caller, Caller::Session(owner) if owner.evidence == Evidence::Tree && auth.tree.len() != 1);
+    if ambiguous
+        || !caller.is_person()
+            && (caller.session() != Some(&session) || !auth.tree.contains(&session))
     {
         return Err(ServiceError::new(
             ErrorCode::Unauthorized,
@@ -216,20 +247,49 @@ impl SessionManager {
         session: SessionId,
         action: BackgroundAction,
     ) -> ServiceResult<BackgroundJob> {
+        let action = match action {
+            BackgroundAction::Get { id } => Action::Get(id),
+            BackgroundAction::Start { argv } => Action::Start(argv, None),
+        };
+        self.request_job(reach, caller, session, None, action).await
+    }
+
+    async fn request_job(
+        self: &Arc<Self>,
+        reach: &Arc<Reach>,
+        caller: &Caller,
+        session: SessionId,
+        generation: Option<u64>,
+        action: Action,
+    ) -> ServiceResult<BackgroundJob> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(ServiceError::unsupported(
                 "background jobs require Linux or macOS",
             ));
         }
         let live = self.env.index.live(session);
+        let agent = generation.is_some();
+        if agent && live.as_ref().and_then(|seat| seat.credential_generation) != generation {
+            return Err(stopped());
+        }
         let seen = reach
-            .settled_check(|| authorize(reach, caller, session))
+            .settled_check(|| authorize(reach, caller, session, agent))
             .await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let command = match action {
-            BackgroundAction::Get { id } => Command::Get(id, reply),
-            BackgroundAction::Start { argv } => {
+            Action::Get(id) if !agent => Command::Get(id, reply),
+            Action::Get(id) => Command::Inspect {
+                id,
+                stop: false,
+                reply,
+            },
+            Action::Stop(id) => Command::Inspect {
+                id,
+                stop: true,
+                reply,
+            },
+            Action::Start(argv, launch) => {
                 let live = live.as_ref().ok_or_else(stopped)?;
                 if live.autonomy().floor != PermissionMode::FullAccess {
                     return Err(ServiceError::new(
@@ -249,10 +309,16 @@ impl SessionManager {
                 let reach = Arc::clone(reach);
                 let caller = caller.clone();
                 let check = move |token: CancellationToken| {
+                    let prepared = match launch {
+                        Some(prepare) => prepare()?,
+                        None => Launch::legacy(cwd),
+                    };
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
                             () = token.cancelled() => Err(stopped()),
-                            verdict = reach.settled_check(|| authorize(&reach, &caller, session)) => verdict.map(|_| cwd),
+                            verdict = reach.settled_check(|| authorize(&reach, &caller, session, agent)) => {
+                                verdict.map(|_| prepared)
+                            },
                         }
                     })
                 };
@@ -306,6 +372,8 @@ impl Reservation {
 
 struct Slot {
     key: Key,
+    stop: CancellationToken,
+    running: Arc<OnceLock<Running>>,
     started: Option<oneshot::Receiver<()>>,
     worker: JoinHandle<ServiceResult<Output>>,
 }
@@ -386,9 +454,11 @@ impl Registry {
                     }
                     Command::Get(id, reply) => {
                         let key = Key { owner: self.owner, id };
-                        let result = self.lookup(&key).map(|found| snapshot(key.id, found))
-                            .ok_or_else(|| ServiceError::not_found("background job"));
-                        let _ = reply.send(result);
+                        let _ = reply.send(self.legacy_snapshot(&key));
+                    }
+                    Command::Inspect { id, stop, reply } => {
+                        let key = Key { owner: self.owner, id };
+                        let _ = reply.send(self.agent_snapshot(&key, stop));
                     }
                 }
             }
@@ -405,10 +475,10 @@ impl Registry {
         self.results.clear();
     }
 
-    pub(super) fn start(
+    fn start(
         &mut self,
         argv: Vec<String>,
-        authorize: impl FnOnce(CancellationToken) -> ServiceResult<PathBuf> + Send + 'static,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
     ) -> ServiceResult<Key> {
         if self.closed() || self.pool.supervisor.orphan_registry().is_none() {
             return Err(stopped());
@@ -441,7 +511,10 @@ impl Registry {
                 .try_acquire_owned()
                 .map_err(|_| full())?,
         };
-        let stop = self.stop.clone();
+        let stop = self.stop.child_token();
+        let cancel_job = stop.clone();
+        let running = Arc::new(OnceLock::new());
+        let progress = Arc::clone(&running);
         let (notify, started) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let token = stop.child_token();
@@ -457,7 +530,7 @@ impl Registry {
                 )),
                 result = &mut check => Ok(result),
             };
-            let cwd = match checked {
+            let launch = match checked {
                 Ok(result) => result.map_err(|_| failed())??,
                 Err(error) => {
                     tokio::spawn(async move {
@@ -470,28 +543,49 @@ impl Registry {
             let cancel = stop.clone();
             let closing = pool.shutdown.clone();
             let supervisor = pool.supervisor.clone();
-            let (child, permit) = tokio::task::spawn_blocking(move || {
+            let Launch {
+                cwd,
+                env,
+                limit,
+                mask,
+                agent,
+            } = launch;
+            let (mut child, permit, mask) = tokio::task::spawn_blocking(move || {
+                if agent && argv.iter().any(|arg| mask.contains(arg.as_bytes())) {
+                    return Err(ServiceError::invalid(
+                        "background command contains a Fleet credential",
+                    ));
+                }
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")
                     .stdin(StdioMode::Null)
-                    .env(EnvPolicy::clean().set("PATH", "/usr/bin:/bin"))
-                    .stderr_tail_bytes(TAIL)
+                    .env(env)
+                    .stderr_tail_bytes(if agent { CAPTURE } else { TAIL })
                     .private_stderr()
                     .args(argv);
                 if cancel.is_cancelled() || closing.is_cancelled() {
                     return Err(stopped());
                 }
                 let child = supervisor.spawn(spec.cwd(cwd)).map_err(|_| failed())?;
-                Ok((child, permit))
+                Ok((child, permit, mask))
             })
             .await
             .map_err(|_| failed())??;
-            let deadline = Instant::now() + LIFETIME;
+            let pipe = child.take_stdout().ok_or_else(failed)?;
+            let deadline = Instant::now() + limit;
+            let running = progress.get_or_init(|| Running {
+                child: Arc::new(child),
+                stdout: Mutex::default(),
+                mask,
+                agent,
+            });
             let _ = notify.send(());
-            collect(child, deadline, stop, pool, permit).await
+            collect(running, pipe, deadline, stop, pool, permit).await
         });
         self.active.push(Slot {
             key: key.clone(),
+            running,
+            stop: cancel_job,
             started: Some(started),
             worker,
         });
@@ -502,6 +596,45 @@ impl Registry {
         let now = Instant::now();
         while self.results.front().is_some_and(|row| row.1.expires <= now) {
             self.results.pop_front();
+        }
+    }
+
+    fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
+        let missing = || ServiceError::not_found("background job");
+        if self
+            .active
+            .iter()
+            .any(|slot| slot.key == *key && slot.running.get().is_some_and(|run| run.agent))
+        {
+            return Err(missing());
+        }
+        self.lookup(key)
+            .filter(|found| !matches!(found, Lookup::Complete(output) if output.agent))
+            .map(|found| snapshot(key.id.clone(), found))
+            .ok_or_else(missing)
+    }
+
+    fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
+        let missing = || ServiceError::not_found("background job");
+        if self.closed() || key.owner != self.owner {
+            return Err(missing());
+        }
+        if let Some(slot) = self.active.iter().find(|slot| slot.key == *key) {
+            let running = slot
+                .running
+                .get()
+                .filter(|running| running.agent)
+                .ok_or_else(missing)?;
+            if stop {
+                slot.stop.cancel();
+            }
+            return Ok(running.snapshot(key.id.clone()));
+        }
+        match self.lookup(key) {
+            Some(Lookup::Complete(output)) if output.agent => {
+                Ok(snapshot(key.id.clone(), Lookup::Complete(output)))
+            }
+            _ => Err(missing()),
         }
     }
 
@@ -593,18 +726,53 @@ impl Registry {
     }
 }
 
-async fn drain(mut pipe: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> bool {
-    let mut cut = false;
+#[derive(Default)]
+struct Tail {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+struct Running {
+    child: Arc<Child>,
+    stdout: Mutex<Tail>,
+    mask: Mask,
+    agent: bool,
+}
+
+impl Running {
+    fn snapshot(&self, id: String) -> BackgroundJob {
+        let (bytes, cut) = {
+            let tail = self.stdout.lock();
+            (tail.bytes.clone(), tail.cut)
+        };
+        let mut stdout = self
+            .mask
+            .apply(String::from_utf8_lossy(&bytes).into_owned());
+        let mut stderr = self.mask.apply(self.child.stderr_tail());
+        BackgroundJob {
+            id,
+            status: JobStatus::Running,
+            stdout_cut: clip(&mut stdout) || cut,
+            stderr_cut: clip(&mut stderr) || self.child.stderr_truncated(),
+            stdout,
+            stderr,
+        }
+    }
+}
+
+async fn drain(mut pipe: impl AsyncRead + Unpin, running: &Running) -> bool {
+    let capacity = if running.agent { CAPTURE } else { TAIL };
     let mut chunk = [0; TAIL];
     loop {
         match pipe.read(&mut chunk).await {
-            Ok(0) => return cut,
+            Ok(0) => return false,
             Err(_) => return true,
             Ok(count) => {
-                let excess = (bytes.len() + count).saturating_sub(TAIL);
-                cut |= excess > 0;
-                bytes.drain(..excess);
-                bytes.extend_from_slice(&chunk[..count]);
+                let mut tail = running.stdout.lock();
+                let excess = (tail.bytes.len() + count).saturating_sub(capacity);
+                tail.cut |= excess > 0;
+                tail.bytes.drain(..excess);
+                tail.bytes.extend_from_slice(&chunk[..count]);
             }
         }
     }
@@ -617,13 +785,14 @@ fn clip(text: &mut String) -> bool {
 }
 
 async fn collect(
-    mut child: Child,
+    running: &Running,
+    pipe: impl AsyncRead + Unpin,
     deadline: Instant,
     stop: CancellationToken,
     pool: Pool,
     permit: Reservation,
 ) -> ServiceResult<Output> {
-    let pipe = child.take_stdout().ok_or_else(failed)?;
+    let child = &running.child;
     let wait = async {
         let expired = tokio::select! {
             biased;
@@ -650,13 +819,14 @@ async fn collect(
         }
         if expired {
             Ok(Status::TimedOut)
+        } else if running.agent {
+            Ok(Status::Stopped)
         } else {
             Err(stopped())
         }
     };
-    let mut bytes = Vec::with_capacity(TAIL);
     let (status, stdout_cut) = {
-        let read = drain(pipe, &mut bytes);
+        let read = drain(pipe, running);
         tokio::pin!(wait, read);
         tokio::select! {
             status = &mut wait => {
@@ -666,11 +836,10 @@ async fn collect(
             cut = &mut read => (wait.await?, cut),
         }
     };
-    let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
-    let mut stderr = child.stderr_tail();
-    let stderr_cut = child.stderr_truncated();
+    let result = running.snapshot(String::new());
     if status == Status::ReapUnconfirmed {
         tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
+        let child = Arc::clone(child);
         tokio::spawn(async move {
             if child.wait().await.is_err() {
                 tracing::warn!("background job reap failed; forfeiting both capacity slots");
@@ -680,11 +849,12 @@ async fn collect(
     }
     Ok(Output {
         expires: Instant::now() + RETENTION,
+        agent: running.agent,
         status,
-        stdout_cut: clip(&mut stdout) || stdout_cut,
-        stderr_cut: clip(&mut stderr) || stderr_cut || status == Status::ReapUnconfirmed,
-        stdout,
-        stderr,
+        stdout_cut: result.stdout_cut || stdout_cut,
+        stderr_cut: result.stderr_cut || status == Status::ReapUnconfirmed,
+        stdout: result.stdout,
+        stderr: result.stderr,
     })
 }
 
@@ -696,6 +866,7 @@ impl From<Status> for JobStatus {
             Status::Exit(ExitKind::Signal(signal)) => Self::Signaled(signal),
             Status::Exit(ExitKind::Unknown) => Self::Unknown,
             Status::TimedOut => Self::TimedOut,
+            Status::Stopped => Self::Stopped,
             Status::ReapUnconfirmed => Self::ReapUnconfirmed,
         }
     }

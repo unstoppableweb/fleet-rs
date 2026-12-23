@@ -149,6 +149,20 @@ async fn run_mcp_call_io() {
 }
 
 #[test]
+fn daemon_job_refuses_nested_fleet_before_connecting() {
+    let fleet = Fleet::new();
+    let output = fleet
+        .cmd(&["--json", "status"])
+        .env("FLEET_BACKGROUND_JOB", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no session credential"));
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[test]
 fn run_tool_does_not_start_daemon() {
     let fleet = Fleet::new();
     let output = fleet.output(&["run", "tool", "fleet_sessions"]);

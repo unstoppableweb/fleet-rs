@@ -39,10 +39,11 @@ pub enum JobStatus {
     Signaled(i32),
     Unknown,
     TimedOut,
+    Stopped,
     ReapUnconfirmed,
 }
 
-/// Owner-only result. Output tails are empty until completion.
+/// Owner-only result. Legacy jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
     pub id: String,
