@@ -248,7 +248,7 @@ impl Inner {
                                 "worktree is still being created".into()
                             }
                             WorktreeState::Archived => "recorded worktree is archived".into(),
-                            _ => "recorded worktree is not ready".into(),
+                            WorktreeState::Ready => "recorded worktree is not ready".into(),
                         };
                         return Err(ServiceError::conflict(reason));
                     }
