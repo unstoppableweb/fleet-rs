@@ -54,6 +54,44 @@ env:
 # `linux (headless crates)` that `needs` the shards.
 
 jobs:
+  extension-inputs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if git diff --quiet --no-renames "$BASE" HEAD -- crates/fleet-ext-host/ \
+            wit/fleet-extension.wit Cargo.toml Cargo.lock .github/workflows/ci.yml; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  fleet-ext-host:
+    needs: extension-inputs
+    if: needs.extension-inputs.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - run: cargo fmt -p fleet-ext-host --check
+      - run: cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings
+      - run: cargo test --locked -p fleet-ext-host
+
   # Format and lint on their own runner so they report in minutes and do not
   # add to the test job's critical path.
   # Budget, measured: ~2 min warm, ~9 min cold. Timeout 20.
@@ -91,11 +129,16 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
-      - run: cargo fmt --all --check
+      - name: Check workspace formatting
+        shell: bash
+        run: |
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name != "fleet-ext-host") | "--package=" + .name' |
+            xargs cargo fmt --check
       # required-features keeps these ignored-only targets out of default test
       # builds. Lint them here so opt-in coverage still compiles on every PR.
       - run: >-
-          cargo clippy --workspace --exclude fleet-gui --all-targets --features
+          cargo clippy --workspace --exclude fleet-gui --exclude fleet-ext-host --all-targets --features
           fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live
 
   # Budget, measured: ~23 min with a warm cache (disk 1, build 7, tests 15) and
@@ -127,9 +170,9 @@ jobs:
           cache-on-failure: true
       # Split so the step durations show where the time goes.
       - name: Build tests
-        run: cargo test --workspace --exclude fleet-gui --no-run
+        run: cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --no-run
       - name: Run tests
-        run: cargo test --workspace --exclude fleet-gui --no-fail-fast
+        run: cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --no-fail-fast
       # The headroom left for the cache save that follows.
       - name: Disk after the build
         if: always()

@@ -5,7 +5,6 @@ members = ["crates/*", "tests/support"]
 # must build headless. Plain `cargo build`/`cargo test` at the root skip it.
 default-members = [
     "crates/fleet-core",
-    "crates/fleet-ext-host",
     "crates/fleet-protocol",
     "crates/fleet-store",
     "crates/fleet-proc",

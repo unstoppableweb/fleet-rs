@@ -10929,6 +10929,7 @@ It does not start with Fleet. It accepts synthetic input only in this phase.
 No daemon, CLI, build script or installer depends on it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
+M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
 
 Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
 the tag, not the four-byte length. Both directions enforce it. A bad frame
