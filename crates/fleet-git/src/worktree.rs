@@ -643,7 +643,7 @@ impl Registration {
         .is_ok_and(|result| result.is_some())
     }
 
-    fn prove(mirror: &Path, path: &Path) -> Option<Self> {
+    fn prove(mirror: &Path, path: &Path, original: &Path) -> Option<Self> {
         let dotgit = path.join(".git");
         let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(path) else {
             return None;
@@ -656,6 +656,14 @@ impl Registration {
         }
         let admin = Self::read(dir, false)?;
         let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
+        if path != original {
+            let target = admin.dir.join(back);
+            let expected = original.join(".git");
+            #[cfg(windows)]
+            return same_path_windows(&target, &expected).then_some(admin);
+            #[cfg(not(windows))]
+            return (target == expected).then_some(admin);
+        }
         (admin.dir.join(back).canonicalize().ok()? == dotgit.canonicalize().ok()?).then_some(admin)
     }
 }
@@ -671,20 +679,61 @@ pub async fn remove(
     remove_checked(runner, mirror, path, trash_dir, None).await
 }
 
+pub(crate) async fn stage(path: &Path, held: &Path, pin: DirectoryPin) -> Result<(), GitError> {
+    rename_for_trash(path, held, Some(pin)).await.map_err(|err| {
+        if err.kind() == io::ErrorKind::CrossesDevices {
+            GitError::Restored("Trash is on another disk. Back up your files before using --force to delete in place.".into())
+        } else {
+            GitError::io("move checkout to trash", err)
+        }
+    })
+}
+
 pub async fn remove_checked(
     runner: &GitRunner,
     mirror: &Path,
     path: &Path,
     trash_dir: &Path,
-    pin: Option<DirectoryPin>,
+    check: Option<(DirectoryPin, &Path, bool)>,
 ) -> Result<Removal, GitError> {
     let _guard = runner.lock_repo(mirror).await;
-    let (repo, checkout) = (mirror.to_owned(), path.to_owned());
-    let proof = tokio::task::spawn_blocking(move || Registration::prove(&repo, &checkout));
-    let admin = proof.await.ok().flatten();
     let reaper = crate::Reaper::shared_async(trash_dir, 2).await;
+    if let Some((pin, held, false)) = &check {
+        stage(path, held, pin.clone()).await?;
+    }
+    let source = check.as_ref().map_or(path, |check| check.1);
+    let prove = || {
+        let (repo, checkout, original) = (mirror.to_owned(), source.to_owned(), path.to_owned());
+        tokio::task::spawn_blocking(move || Registration::prove(&repo, &checkout, &original))
+    };
+    let admin = prove().await.ok().flatten();
     let mut deleted = false;
-    let trashed = move_checkout(path, trash_dir, &mut deleted, pin).await?;
+    let trashed = if let Some((pin, held, _)) = check {
+        let kept = |why: &str| GitError::InvalidInput(format!("{why}; kept at {}", held.display()));
+        let proof = admin.as_ref().ok_or_else(|| kept("registration lost"))?;
+        let pin = pin.require_unlocked(&proof.dir);
+        let problem = match crate::status::status_for_removal(runner, held).await {
+            Ok((status, _)) if !status.is_dirty() => None,
+            Ok((_, names)) => Some(format!("uncommitted changes: {names}")),
+            Err(_) => Some("could not read git status".into()),
+        };
+        if prove().await.ok().flatten() != admin {
+            return Err(kept("registration changed"));
+        }
+        if let Some(reason) = problem {
+            if rename_for_trash(held, path, Some(pin)).await.is_err() {
+                return Err(kept(&reason));
+            }
+            return Err(GitError::Restored(reason));
+        }
+        let dest = trash_dir.join(unique_trash_name(path));
+        if rename_for_trash(held, &dest, Some(pin)).await.is_err() {
+            return Err(kept("cannot release checkout"));
+        }
+        Some(dest)
+    } else {
+        move_checkout(path, trash_dir, &mut deleted, None).await?
+    };
     if trashed.is_some() || deleted {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;

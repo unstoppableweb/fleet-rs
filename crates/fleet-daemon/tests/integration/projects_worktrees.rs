@@ -1418,6 +1418,8 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
         (removing(), DIRTY),
         (removing(), UNREADABLE),
         (removing(), REPLACED),
+        (removing(), "moved"),
+        (removing(), ".look-op_"),
     ] {
         let mut wt = env.create_wt(project.id).await?.worktree;
         let keep = wt.path.join("keep.txt");
@@ -1438,6 +1440,15 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
             }
             _ => {}
         }
+        if let WorktreeState::Removing { op } = state
+            && matches!(problem, "moved" | ".look-op_")
+        {
+            std::fs::write(wt.path.join("keep.txt"), "late")?;
+            std::fs::rename(&wt.path, env.paths.trash.join(format!(".look-{op}")))?;
+            if problem != "moved" {
+                std::fs::create_dir(&wt.path)?;
+            }
+        }
         wt.state = state;
         let row = fleet_store::WriteCmd::UpsertWorktree(wt.clone());
         env.kernel.deps.store.write(row).await?;
@@ -1445,6 +1456,17 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
     }
     let (kernel, _paths, _tmp) = restart(env).await?;
     for (wt, problem) in rows {
+        if problem == "moved" {
+            eventually("checkout restored", || async {
+                let state = kernel.worktrees.get(wt.id).await.map(|row| row.state);
+                !matches!(state, Ok(WorktreeState::Removing { .. }))
+            })
+            .await?;
+            let restored = kernel.worktrees.get(wt.id).await?;
+            assert_eq!(restored.state, WorktreeState::Ready);
+            assert_eq!(std::fs::read_to_string(wt.path.join("keep.txt"))?, "late");
+            continue;
+        }
         if matches!(wt.state, WorktreeState::Removing { .. }) {
             eventually("removal recovery settled", || async {
                 matches!(
@@ -1453,6 +1475,14 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
                 )
             })
             .await?;
+            if problem == ".look-op_"
+                && let WorktreeState::Removing { op } = wt.state
+            {
+                let held = kernel.deps.paths.trash.join(format!(".look-{op}"));
+                assert_eq!(wt.path.read_dir()?.count(), 0);
+                assert_eq!(std::fs::read_to_string(held.join("keep.txt"))?, "late");
+                continue;
+            }
         } else if !problem.is_empty() {
             let refused = kernel.worktrees.remove(wt.id, false).await;
             let err = refused.expect_err("the checkout must survive");
@@ -1535,6 +1565,32 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
     let state = svc.get(id).await?.state;
     assert!(matches!(state, WorktreeState::Failed { .. }));
     assert!(wt.path.join("README").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_checks_the_moved_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for broken in [false, true] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
+        let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
+        let kernel = Arc::clone(&env.kernel);
+        let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
+        eventually("checkout checked", || async { waits() }).await?;
+        std::fs::write(wt.path.join("late.txt"), "keep")?;
+        if broken {
+            std::fs::write(wt.path.join(index), "bad index")?;
+        }
+        drop(order);
+        let err = removal.await?.expect_err("must restore checkout");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        let expected = if broken { "status" } else { "late.txt" };
+        assert!(err.message.contains(expected), "{err:?}");
+        assert_eq!(std::fs::read_to_string(wt.path.join("late.txt"))?, "keep");
+        assert_eq!(env.kernel.worktrees.get(wt.id).await?.state, wt.state);
+    }
     Ok(())
 }
 

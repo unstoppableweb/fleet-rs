@@ -5235,8 +5235,12 @@ updates instead:
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
-  row leaves the path and registration alone. Files written
-  between the status check and the move go to the trash with the checkout.
+  row leaves the path and registration alone. Without force, Fleet refuses a
+  cross-device move and checks Git status again in `.look-<op>` in the trash
+  before releasing the checkout and registration. Sweeps skip these entries;
+  restart resumes the check. Changes or an unclear result restore the checkout
+  without overwriting anything, or leave it protected and report the path.
+  A write through an open file after this check can still be lost.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If deleting the row fails, the same daemon retries only the row cleanup.
   Only a restart calls for a fresh decision on an interrupted removal.

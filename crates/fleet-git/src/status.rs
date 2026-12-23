@@ -51,10 +51,17 @@ pub async fn status(
         .map(|(status, _)| status)
 }
 
-pub async fn status_for_removal(git: &GitRunner, path: &Path) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(git, path, Priority::Interactive, true)
-        .await
-        .map(|(status, _)| status)
+pub async fn status_for_removal(
+    git: &GitRunner,
+    path: &Path,
+) -> Result<(WorktreeStatus, String), GitError> {
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
+    if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
+        return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
+    let mut paths = crate::parse::status_paths(&raw)?.paths;
+    paths.truncate(5);
+    Ok((status, format!("{paths:?}")))
 }
 
 /// Whether a removal of this checkout would drop local submodule data. Uses

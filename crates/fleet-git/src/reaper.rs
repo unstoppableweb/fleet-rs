@@ -304,6 +304,10 @@ impl Reaper {
     }
 
     fn try_enqueue(&self, entry: PathBuf) -> Result<bool, PathBuf> {
+        let name = entry.file_name().unwrap_or_default().as_encoded_bytes();
+        if name.starts_with(b".look-op_") {
+            return Ok(false);
+        }
         let spawn_worker = {
             let mut st = self.inner.state.lock();
             let key = entry_known_key(&self.inner, &entry);
@@ -786,6 +790,10 @@ pub(crate) async fn rename_checked(
     if tests::MISS_DESTINATION.take() {
         return Err(io::ErrorKind::NotFound.into());
     }
+    #[cfg(test)]
+    if tests::OTHER_DISK.take() {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
     #[cfg(not(any(unix, windows)))]
     {
         tokio::fs::rename(src, dst).await
@@ -820,7 +828,9 @@ pub(crate) async fn rename_checked(
                 let leaf = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
                 pin.check_unlocked()?;
                 pin.verify(&dir, leaf)?;
-                return rustix::fs::renameat(&dir, leaf, root.as_ref(), name).map_err(Into::into);
+                use rustix::fs::{RenameFlags, renameat_with};
+                return renameat_with(&dir, leaf, root.as_ref(), name, RenameFlags::NOREPLACE)
+                    .map_err(Into::into);
             }
             rustix::fs::renameat(rustix::fs::CWD, source, root.as_ref(), name).map_err(Into::into)
         })
@@ -2427,6 +2437,7 @@ mod tests {
     thread_local! {
         pub(super) static FAIL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static MISS_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static OTHER_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(any(unix, windows))]
@@ -2583,6 +2594,12 @@ mod tests {
                 .is_err()
         );
         assert!(!MISS_DESTINATION.take());
+        assert!(source.is_dir());
+        let pin = DirectoryPin::open(&source).await.unwrap();
+        OTHER_DISK.set(true);
+        let held = trash.join(".look-test");
+        let err = crate::worktree::stage(&source, &held, pin).await;
+        assert!(err.unwrap_err().to_string().contains("--force"));
         assert!(source.is_dir());
     }
 

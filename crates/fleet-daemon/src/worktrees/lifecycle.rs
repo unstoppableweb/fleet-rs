@@ -57,7 +57,7 @@ pub(super) enum Teardown {
     /// Drop only the row. Whatever is at the path stays.
     RowOnly,
     /// Trash the checkout, which has no changes.
-    Checkout(fleet_git::reaper::DirectoryPin),
+    Checkout(fleet_git::reaper::DirectoryPin, bool),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
 }
@@ -796,10 +796,17 @@ impl Inner {
             .ok_or_else(|| ServiceError::not_found(id))?
             .row
             .clone();
+        let op = OperationId::new();
+        if matches!(teardown, Teardown::Checkout(..)) && row.state != WorktreeState::Ready {
+            let prior = self.deps.paths.trash.join(format!(".look-{op}.json"));
+            let bytes = serde_json::to_vec(&row.state)
+                .map_err(|e| ServiceError::internal(e.to_string()))?;
+            tokio::fs::write(prior, bytes)
+                .await
+                .map_err(|e| ServiceError::internal(e.to_string()))?;
+        }
         let mut removing = Worktree {
-            state: WorktreeState::Removing {
-                op: OperationId::new(),
-            },
+            state: WorktreeState::Removing { op },
             ..row
         };
         self.preserve_rank(&mut removing).await?;
@@ -861,7 +868,7 @@ impl Inner {
                     Err(_) => return Err(refuse("could not open its directory")),
                 };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
-                    Ok(st) => {
+                    Ok((st, _)) => {
                         refuse_dirty(row, &st)?;
                         if let Some(admin) = self.owned_admin(project, row).await {
                             if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
@@ -875,7 +882,7 @@ impl Inner {
                             {
                                 return Err(refuse("checkout directory changed"));
                             }
-                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin), false));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",
@@ -913,17 +920,22 @@ impl Inner {
             )));
         }
         self.scheduler.forget(&row.id);
+        let WorktreeState::Removing { op } = row.state else {
+            unreachable!()
+        };
+        let held = self.deps.paths.trash.join(format!(".look-{op}"));
+        let prior = held.with_extension("json");
         let force = matches!(teardown, Teardown::Force);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
-            Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
+            Teardown::Checkout(..) | Teardown::Force => match self.check_dir(project, row).await {
                 Ok(true) => worktree::remove_checked(
                     &self.deps.git,
                     &project.mirror_path,
                     &row.path,
                     &self.deps.paths.trash,
                     match teardown {
-                        Teardown::Checkout(pin) => Some(pin),
+                        Teardown::Checkout(pin, moved) => Some((pin, held.as_path(), moved)),
                         _ => None,
                     },
                 )
@@ -941,7 +953,25 @@ impl Inner {
                 }
             },
         };
+        if !force && !matches!(trashed, Err(GitError::Restored(_))) {
+            let _ = tokio::fs::remove_file(&prior).await;
+        }
         match trashed {
+            Err(GitError::Restored(reason)) => {
+                let failed = WorktreeState::Failed {
+                    reason: reason.clone(),
+                };
+                let state = match tokio::fs::read(&prior).await {
+                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(failed),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorktreeState::Ready,
+                    Err(_) => failed,
+                };
+                self.settle_row(row, state, false).await;
+                let _ = tokio::fs::remove_file(prior).await;
+                self.scheduler
+                    .mark_dirty(row.id, row.path.clone(), Priority::Visible);
+                return Err(ServiceError::conflict(reason));
+            }
             Ok(Some(entry)) => {
                 self.reaper.enqueue(entry).await;
             }
@@ -1044,8 +1074,13 @@ impl Inner {
         reason: String,
         leave_group: bool,
     ) {
+        self.settle_row(row, WorktreeState::Failed { reason }, leave_group)
+            .await;
+    }
+
+    async fn settle_row(&self, row: &Worktree, state: WorktreeState, leave_group: bool) {
         let mut failed = Worktree {
-            state: WorktreeState::Failed { reason },
+            state,
             ..row.clone()
         };
         let _order = self.order_lock(failed.project_id).await;
@@ -1184,11 +1219,18 @@ impl Inner {
                     tracing::warn!(worktree = %row.id, "recovered interrupted create: marked failed");
                 }
             }
-            WorktreeState::Removing { .. } => {
+            WorktreeState::Removing { op } => {
+                let held = self.deps.paths.trash.join(format!(".look-{op}"));
                 let plan = if removal_path_done {
                     Ok(Teardown::RowOnly)
                 } else {
-                    self.plan_removal(project, &row).await
+                    match fleet_git::reaper::DirectoryPin::open(&held).await {
+                        Ok(pin) => Ok(Teardown::Checkout(pin, true)),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            self.plan_removal(project, &row).await
+                        }
+                        Err(_) => Err(ServiceError::conflict(format!("Check {}", held.display()))),
+                    }
                 };
                 match plan {
                     Err(e) => self.mark_failed(&row, e.message).await,

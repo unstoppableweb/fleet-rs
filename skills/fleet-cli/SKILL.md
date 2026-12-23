@@ -933,6 +933,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
 - Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
   are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
+  Fleet checks again after moving the checkout to trash. If it cannot return the files,
+  it reports their location. A move across disks requires `--force`.
   `--force` can discard uncommitted work. Confirm with the user first.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
