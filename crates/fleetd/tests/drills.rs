@@ -755,7 +755,7 @@ async fn sigkill_mid_turn_then_restart_recovers_everything() {
         async || {
             let transcript = client.all_transcript(root.id).await.ok()?;
             let text = format!("{transcript:?}");
-            text.contains("7 delegates reported (4 interrupted because the daemon restarted)")
+            text.contains("The daemon restarted; interrupted child sessions: 4")
                 .then_some(())
         },
     )
