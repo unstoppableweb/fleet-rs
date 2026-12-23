@@ -48,7 +48,7 @@ use fleet_core::model::{
     PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse, WorktreeState,
 };
 use fleet_core::{Change, OperationId, ProjectId, Slug, Timestamp};
-use fleet_git::mirror::CloneOutcome;
+use fleet_git::mirror::{CloneOutcome, KeepState};
 use fleet_git::seed::SeedError;
 use fleet_git::{GitError, Priority, Reaper, mirror};
 use fleet_protocol::error::ErrorCode;
@@ -532,7 +532,11 @@ impl Inner {
                 }
                 // An earlier attempt died before persisting: reuse its id so
                 // its (unowned) mirror directory can be recognised and reset.
-                id = recorded;
+                match mirror::keep_marker_state(&self.deps.paths.mirror(recorded)).await {
+                    KeepState::Absent => id = recorded,
+                    KeepState::Present => {}
+                    KeepState::Unreadable(e) => return Err(unreadable_keep_error(&e)),
+                }
             }
         }
         let ledger_op = |state, data| {
@@ -572,7 +576,7 @@ impl Inner {
         prepared.adopt_seed = adopt_seed;
         let seed_offered = !matches!(prepared.seeding, Seeding::Off);
         let mirror_path = self.deps.paths.mirror(id);
-        remove_dir_blocking(&mirror_path).await;
+        mirror::remove_mirror(&mirror_path, None).await;
         if background {
             // The request is done once the project is registered; the ledger
             // says so now, and the project's own state carries the rest.
@@ -631,7 +635,7 @@ impl Inner {
                 })
             }
             Err(e) => {
-                remove_dir_blocking(&mirror_path).await;
+                mirror::remove_mirror(&mirror_path, None).await;
                 if let Some(cmd) = ledger_op(
                     OperationState::Failed,
                     serde_json::json!({ "project": id, "error": e.message }),
@@ -674,6 +678,7 @@ impl Inner {
                     tracing::warn!(project = %id, "{note}");
                     (self.clone_from_url(&clone_source, mirror_path).await?, None)
                 }
+                SeedTry::CleanupAborted => return Err(kept_mirror_error(&name, mirror_path)),
             },
             Seeding::Missing(note) => {
                 tracing::warn!(project = %id, "{note}");
@@ -885,7 +890,7 @@ impl Inner {
             |s| async move {
                 fleet_git::seed::seed_mirror(&self.deps.git, url, &s, mirror_path).await
             },
-            || remove_dir_blocking(mirror_path),
+            || mirror::remove_mirror(mirror_path, None),
         )
         .await
     }
@@ -908,6 +913,7 @@ impl Inner {
         };
         let error = match res {
             Ok(cloned) => return SeedTry::Seeded(cloned),
+            Err(SeedError::CleanupAborted) => return SeedTry::CleanupAborted,
             Err(e) => e,
         };
         let why = match &error {
@@ -917,7 +923,7 @@ impl Inner {
                 .find(|l| !l.trim().is_empty())
                 .map_or_else(|| "git failed".to_owned(), |l| l.trim().to_owned()),
             SeedError::Git(other) => other.to_string(),
-            SeedError::CleanupAborted => error.to_string(),
+            SeedError::CleanupAborted => unreachable!(),
         };
         // A partly made mirror must not be in the way of the clone.
         cleanup().await;
@@ -1151,7 +1157,7 @@ impl Inner {
         let Some(outcome) = outcome else {
             // Removed (or the daemon is stopping, in which case the next start
             // prepares it again): the clone was dropped half way.
-            remove_dir_blocking(&mirror_path).await;
+            mirror::remove_mirror(&mirror_path, None).await;
             return;
         };
         let cloned_in = started.elapsed().saturating_sub(queued);
@@ -1161,7 +1167,7 @@ impl Inner {
                     .await;
             }
             Err(e) => {
-                remove_dir_blocking(&mirror_path).await;
+                mirror::remove_mirror(&mirror_path, None).await;
                 tracing::info!(project = %id, error = %e.message, "project mirror failed");
                 self.finish_failed(id, e.message).await;
             }
@@ -1176,11 +1182,12 @@ impl Inner {
             .find(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(id))?;
+        check_keep_marker(project.slug.as_str(), mirror_path).await?;
         // The source is checked again: it may have moved since the row was
         // made (a retry, or a start-up that resumes a clone).
         let Prepared { clone_source, .. } =
             prepare(project.source.clone(), self.fleet_dirs()).await?;
-        remove_dir_blocking(mirror_path).await;
+        mirror::remove_mirror(mirror_path, None).await;
         let seed = self.resolve_seed(&project.source, seed_of(&project)).await;
         let attempt = match seed {
             Ok(Seeding::Off) => None,
@@ -1193,6 +1200,9 @@ impl Inner {
         };
         let (cloned, origin) = match attempt {
             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
+            Some(SeedTry::CleanupAborted) => {
+                return Err(kept_mirror_error(project.slug.as_str(), mirror_path));
+            }
             Some(SeedTry::Fallback(note)) => {
                 tracing::warn!(project = %id, "{note}");
                 self.set_step(id, PrepareStep::Cloning, Change::Set(note))
@@ -1231,7 +1241,7 @@ impl Inner {
             Ok(Some(p)) if matches!(p.state, ProjectState::Preparing { .. }) => p,
             // Removed while the clone was finishing: its directory is ours.
             Ok(_) => {
-                remove_dir_blocking(mirror_path).await;
+                mirror::remove_mirror(mirror_path, None).await;
                 return;
             }
             Err(e) => {
@@ -1323,6 +1333,7 @@ impl Inner {
             .find(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(id))?;
+        check_keep_marker(project.slug.as_str(), &project.mirror_path).await?;
         if !matches!(project.state, ProjectState::Failed { .. }) {
             return Err(ServiceError::conflict(format!(
                 "project {} is not failed; only a failed project can be retried",
@@ -1792,29 +1803,12 @@ impl Inner {
     /// background deletion. The row is already gone, so a failure here only
     /// leaks disk, never state.
     async fn trash_mirror(&self, id: ProjectId, mirror_path: &Path) {
-        let trash = &self.deps.paths.trash;
-        if let Err(e) = tokio::fs::create_dir_all(trash).await {
-            tracing::warn!(error = %e, "could not create trash dir; mirror left in place");
-            return;
-        }
-        let dest = trash.join(format!("{:x}-{id}.git", Timestamp::now().as_millis()));
-        match fleet_git::reaper::rename_into_trash(mirror_path, &dest).await {
-            Ok(()) => {
-                self.reaper.enqueue(dest).await;
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && tokio::fs::symlink_metadata(mirror_path)
-                        .await
-                        .is_err_and(|check| check.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                let path = mirror_path.to_owned();
-                tokio::spawn(async move { remove_dir_blocking(&path).await });
-            }
-            Err(e) => {
-                tracing::warn!(mirror = %mirror_path.display(), error = %e, "could not trash mirror");
-            }
-        }
+        let tag = format!("{:x}-{id}.git", Timestamp::now().as_millis());
+        mirror::remove_mirror(
+            mirror_path,
+            Some((&self.deps.paths.trash, &tag, &self.reaper)),
+        )
+        .await;
     }
 }
 
@@ -1850,7 +1844,7 @@ async fn resume_preparing(inner: Arc<Inner>) {
             .filter(|p| matches!(p.state, ProjectState::Preparing { .. }))
         {
             if let Err(err) = check_stored_source(&project.source) {
-                remove_dir_blocking(&inner.deps.paths.mirror(project.id)).await;
+                mirror::remove_mirror(&inner.deps.paths.mirror(project.id), None).await;
                 inner.finish_failed(project.id, err.message).await;
                 continue;
             }
@@ -2100,6 +2094,31 @@ enum SeedTry {
     Seeded(CloneOutcome),
     /// Not usable; the text tells the user why the URL is cloned instead.
     Fallback(String),
+    CleanupAborted,
+}
+
+fn kept_mirror_error(project: &str, mirror: &Path) -> ServiceError {
+    let keep = mirror::mirror_keep_path(mirror);
+    ServiceError::conflict(format!(
+        "project {project}: mirror {} has keep marker {}; remove the project and add it again",
+        mirror.display(),
+        keep.display(),
+    ))
+}
+
+fn unreadable_keep_error(err: &std::io::Error) -> ServiceError {
+    ServiceError::new(
+        ErrorCode::Internal,
+        format!("cannot read Fleet's data folder: {err}"),
+    )
+}
+
+async fn check_keep_marker(project: &str, mirror: &Path) -> ServiceResult<()> {
+    match mirror::keep_marker_state(mirror).await {
+        KeepState::Absent => Ok(()),
+        KeepState::Present => Err(kept_mirror_error(project, mirror)),
+        KeepState::Unreadable(e) => Err(unreadable_keep_error(&e)),
+    }
 }
 
 /// How a mirror came to be.
@@ -3208,22 +3227,6 @@ pub(crate) fn suffixed(base: &Slug) -> Slug {
     let stem = base.as_str();
     let stem = stem[..stem.len().min(59)].trim_end_matches('-');
     Slug::parse(&format!("{stem}-{suffix}")).unwrap_or(generated)
-}
-
-async fn remove_dir_blocking(path: &Path) {
-    let path: PathBuf = path.to_owned();
-    let result = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err((path, e)),
-        _ => Ok(()),
-    })
-    .await;
-    match result {
-        Ok(Err((path, e))) => {
-            tracing::warn!(path = %path.display(), error = %e, "could not remove directory");
-        }
-        Err(e) => tracing::warn!(error = %e, "directory removal task failed"),
-        Ok(Ok(())) => {}
-    }
 }
 
 // ---- periodic fetch -----------------------------------------------------------
@@ -4597,5 +4600,154 @@ mod tests {
         .unwrap();
         let drive_tid = observed.lock().expect("drive check ran");
         assert_ne!(drive_tid, async_tid);
+    }
+
+    #[test]
+    fn mirror_removal_stays_in_single_entry_point() {
+        let prod = |p: &Path| -> Vec<String> {
+            let txt = std::fs::read_to_string(p).unwrap().replace("\r\n", "\n");
+            let ls: Vec<&str> = txt.lines().collect();
+            let is_t = |w: &[&str]| {
+                w[0].starts_with("#[cfg(")
+                    && w[0].contains("test")
+                    && w[1].contains("mod ")
+                    && w[1].contains('{')
+            };
+            let cut = ls.windows(2).position(is_t).unwrap_or(ls.len());
+            ls[..cut].iter().map(|s| (*s).to_owned()).collect()
+        };
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let src = crates.join("fleet-daemon").join("src");
+        let ok = "import/wrapper.rs plugins.rs worktrees/lifecycle.rs worktrees/status.rs";
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().map(Result::unwrap) {
+                let (f, n) = (e.path(), e.file_name());
+                let n = n.to_string_lossy();
+                if f.is_dir() {
+                    dirs.push(f);
+                } else if n.ends_with(".rs") && !n.ends_with("_tests.rs") && n != "tests.rs" {
+                    let s = f.strip_prefix(&src).unwrap().to_str().unwrap();
+                    let rel = s.replace('\\', "/");
+                    for (i, l) in prod(&f).iter().enumerate() {
+                        let no_rm = !l.contains("remove_dir_all")
+                            || (ok.split(' ').any(|x| x == rel)
+                                && !l.contains("mirror_path")
+                                && !l.contains("paths.mirror("));
+                        let bad =
+                            l.contains("rename_into_trash") || l.contains("remove_dir_blocking");
+                        assert!(!bad && no_rm, "{rel}:{}", i + 1);
+                    }
+                }
+            }
+        }
+        for (rel, want) in [
+            ("fleet-git/src/mirror.rs", [1, 1, 0]),
+            ("fleet-git/src/seed.rs", [1, 0, 0]),
+        ] {
+            let ls = prod(&crates.join(rel));
+            let c = |k: &str| ls.iter().filter(|l| l.contains(k)).count();
+            let got = [
+                c("remove_dir_all"),
+                c("rename_into_trash"),
+                c("remove_dir_blocking"),
+            ];
+            assert_eq!(got, want, "{rel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_marker_blocks_retry_and_restart_until_removed_and_readded() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let (home, up, seed) = (p.join("h"), p.join("u.git"), p.join("s"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+        let git = |d: &Path, a: &str| {
+            let mut c = std::process::Command::new("git");
+            c.envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "")]);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+            let out = c.args(a.split_whitespace()).current_dir(d).output();
+            assert!(out.unwrap().status.success());
+        };
+        let cfg_id = "-c user.name=t -c user.email=t@e -c commit.gpgsign=false";
+        git(&seed, "init -b main");
+        git(&seed, &format!("{cfg_id} commit --allow-empty -m i"));
+        git(p, "clone --bare s u.git");
+        let raw = up.to_string_lossy().replace('\\', "/");
+        let url = format!("file:///{}", raw.trim_start_matches('/'));
+        let src = ProjectSource::Remote { url };
+        let (pid, paths) = (ProjectId::new(), crate::config::Paths::new(&home));
+        let kept = paths.mirror(pid);
+        let keep = mirror::mirror_keep_path(&kept);
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("k"), "k").unwrap();
+        fs::write(&keep, "").unwrap();
+        let prep = ProjectState::Preparing {
+            step: PrepareStep::Queued,
+            note: None,
+        };
+        let (slug, demo, empty) = (
+            Slug::parse("demo").unwrap(),
+            CompactString::new("demo"),
+            CompactString::new(""),
+        );
+        let row = project_row(pid, slug, &demo, &src, &kept, empty, prep);
+        let st = fleet_store::Store::open(&paths.db, fleet_store::StoreConfig::default()).unwrap();
+        st.write(WriteCmd::UpsertProject(row)).await.unwrap();
+        let data = serde_json::json!({ "project": pid, "error": "kept" });
+        let (oid, now, failed) = (OperationId::new(), Timestamp::now(), OperationState::Failed);
+        let op = ledger::operation(oid, KIND_ADD, Some("k1"), failed, data, now);
+        st.write(WriteCmd::UpsertOperation(op)).await.unwrap();
+        st.close().await.unwrap();
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let cfg = crate::DaemonConfig {
+            vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+            canopy_roots: Some(Vec::new()),
+            ..crate::DaemonConfig::default()
+        };
+        let (dr, sup) = (crate::DriverRegistry::new(), fleet_proc::Supervisor::new());
+        let (rt, sw) = (
+            crate::endpoints::RoutingConfig::default(),
+            fleet_proc::SweepReport::default(),
+        );
+        let open = crate::Kernel::open_after_sweep(paths, cfg, dr, sup, rt, &sw, &lock);
+        let k = open.await.unwrap();
+        let chk = |msg: &str| {
+            let (ms, ks) = (kept.display().to_string(), keep.display().to_string());
+            let want = "remove the project and add it again";
+            let ok = msg.contains(&ms) && msg.contains(&ks) && msg.contains(want);
+            assert!(ok && kept.join("k").is_file() && keep.is_file(), "{msg}");
+        };
+        let mut reason = None;
+        for _ in 0..200 {
+            match k.projects.get(pid).await.unwrap().state {
+                ProjectState::Failed { reason: r } => {
+                    reason = Some(r);
+                    break;
+                }
+                ProjectState::Ready | ProjectState::Unknown => panic!("unexpected state"),
+                ProjectState::Preparing { .. } => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        chk(&reason.expect("timed out waiting for Failed"));
+        chk(&k.projects.retry(pid).await.unwrap_err().message);
+        k.projects.remove(pid).await.unwrap();
+        assert!(kept.join("k").is_file() && keep.is_file());
+        let mut ctx = RequestCtx::internal();
+        ctx.meta.idempotency_key = Some("k1".into());
+        let add = k
+            .projects
+            .add_with(&ctx, Some(demo), src, None, false, Some(seed));
+        let ok = add.await.unwrap();
+        let kept_ok = kept.join("k").is_file() && keep.is_file();
+        assert!(ok.id != pid && ok.mirror_path != kept && kept_ok);
+        let m = &ok.mirror_path;
+        assert!(!mirror::mirror_guard_path(m).exists() && !mirror::mirror_keep_path(m).exists());
+        k.shutdown().await;
     }
 }
