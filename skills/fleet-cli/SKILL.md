@@ -404,7 +404,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   both retry outdated discovery (`run/daemon.json` pointing to an earlier pipe
   or PID while a new holder is starting or rotating) through the full connect
   budget and, if the daemon is still initializing at the deadline, report
-  `"fleetd is still starting..."` with a verified PID when bound. When
+  `"fleetd is still starting..."` with a verified PID when bound. With
+  `--no-start`, each command has one 3-second connect budget; while a daemon
+  holds the lock it reports that fleetd is not accepting connections (exit `1`). When
   `run/daemon.json` is missing (including during a cold start before discovery
   is written), neither retries missing discovery: `fleet daemon stop` reports
   not running (`running: false` with `--json`) and `fleet run tool` reports

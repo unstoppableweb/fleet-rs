@@ -127,7 +127,12 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             bail!("--foreground is not implemented on this platform");
         }
     }
-    let (client, already_running) = match Ctx::classify_running(ctx.running_client().await)? {
+    let running = if ctx.spawn.no_start {
+        Ok(Some(ctx.client().await?))
+    } else {
+        ctx.running_client().await
+    };
+    let (client, already_running) = match Ctx::classify_running(running)? {
         crate::ctx::RunningState::Running(client) => (client, true),
         crate::ctx::RunningState::NotRunning => {
             let (client, status) = ctx.client_with_spawn_status().await?;
