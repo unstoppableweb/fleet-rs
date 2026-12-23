@@ -395,6 +395,7 @@ async fn open_acp_lifecycle_kernel(
             fi
             if [ "$effort" = high ] && [ "$scenario" = gone ]; then printf ',"configOptions":[]'; return; fi
             if [ "$scenario" = notified ]; then printf ',"modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"ask","name":"Ask"}]}'; fi
+            if [ "$scenario" = private-mode ]; then printf ',"modes":{"currentModeId":"synthetic-open-marker","availableModes":[{"id":"synthetic-open-marker","name":"Fixture"}]}'; fi
             if [ "$scenario" = dup ] && [ "$effort" = high ]; then extra='{"id":"other","type":"select","name":"Copy","currentValue":"a","options":[{"value":"a","name":"A"}]},'; fi
             printf ',"configOptions":[%s{"id":"model","name":"Model","type":"select","category":"model","currentValue":"%s","options":[{"value":"fast","name":"Fast"}]},{"id":"effort","name":"Effort","type":"select","category":"thought_level","currentValue":"%s","options":[{"value":"high","name":"High"}]},{"id":"other","name":"Other","type":"select","category":"model","currentValue":"%s","options":[{"value":"tiny","name":"Tiny"}]}]' "$extra" "$model" "$effort" "$other"
         }
@@ -402,7 +403,7 @@ async fn open_acp_lifecycle_kernel(
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
             case "$line" in
                 *'"initialize"'*)
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$id" "$1" ;;
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s,"authMethods":[{"id":"fixture-login","name":"Fixture login"}]}}\n' "$id" "$1" ;;
                 *'"session/new"'*)
                     while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"%s}}\n' "$id" "$$" "$(options "$@")" ;;
@@ -425,6 +426,10 @@ async fn open_acp_lifecycle_kernel(
                     : > "$2/resume-was-sent"
                     if [ -f "$2/refuse-restore" ]; then
                         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"synthetic provider detail"}}\n' "$id"
+                    elif [ -f "$2/auth-restore" ]; then
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"synthetic provider detail"}}\n' "$id"
+                    elif [ -f "$2/malformed-open" ]; then
+                        printf '{"jsonrpc":"2.0","id":%s,"result":"synthetic-open-marker"}\n' "$id"
                     else
                         printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")"
                     fi ;;
@@ -472,7 +477,12 @@ async fn open_acp_lifecycle_kernel(
     let supervisor = Supervisor::new();
     let mut known = KnownAgentCaps::default();
     known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
-    let mut agent = AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
+    let command = if cwd.join("missing-program-fixture").is_file() {
+        cwd.join("synthetic-missing-agent")
+    } else {
+        "/bin/sh".into()
+    };
+    let mut agent = AcpAgentConfig::new("lifecycle-fixture", command)
         .permission_modes(vec![PermissionMode::Ask, PermissionMode::Plan])
         .args([
             "-c",
@@ -1867,13 +1877,16 @@ async fn acp_failed_fork_transcript_restore_settles_the_exact_source_intent() {
 #[tokio::test]
 async fn acp_new_mode_refusal_settles_the_published_row() {
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    std::fs::write(rig.cwd.path().join("select"), "private-mode").unwrap();
+    let bus = rig.kernel.bus();
+    let mut events = bus.subscribe(SubscriptionFilter::default(), None).unwrap();
     let mut ctx = RequestCtx::internal();
     ctx.meta = fleet_protocol::request::RequestMeta::idempotent("synthetic-acp-mode-refusal");
     let mut request = create_req(rig.cwd.path());
     request.harness = acp_fixture_harness();
     request.permission_mode = Some(PermissionMode::Plan);
+    request.endpoint = Some(acp_test_endpoint(&rig).await);
     let error = rig.kernel.sessions.create(&ctx, request).await.unwrap_err();
-    assert_eq!(error.code, fleet_protocol::ErrorCode::Unsupported);
     let (saved, binding, intent) = rig
         .kernel
         .deps
@@ -1895,11 +1908,27 @@ async fn acp_new_mode_refusal_settles_the_published_row() {
         })
         .await
         .unwrap();
-    assert!(
-        matches!(saved.state, SessionState::Failed { .. }),
-        "{:?}",
-        saved.state
-    );
+    let SessionState::Failed { reason } = &saved.state else {
+        panic!("expected a stored failed state: {:?}", saved.state);
+    };
+    let event_reason = tokio::time::timeout(WAIT, async {
+        while let Some(delivery) = events.next().await {
+            if let Delivery::Event(envelope) = delivery
+                && let EventBody::SessionUpserted(row) = envelope.body.as_ref()
+                && row.id == saved.id
+                && let SessionState::Failed { reason } = &row.state
+            {
+                return reason.clone();
+            }
+        }
+        panic!("event subscription ended");
+    })
+    .await
+    .unwrap();
+    for shown in [&error.message, reason, &event_reason] {
+        assert!(!shown.contains("synthetic-open-marker"), "{shown}");
+        assert!(shown.contains("-32602"), "{shown}");
+    }
     assert_eq!(
         saved.native.id.as_deref(),
         Some(binding.key.native_id.as_str())
@@ -1908,17 +1937,80 @@ async fn acp_new_mode_refusal_settles_the_published_row() {
     rig.kernel.shutdown().await;
 }
 
+async fn acp_test_endpoint(rig: &Rig) -> fleet_core::EndpointId {
+    let id = fleet_core::EndpointId::new();
+    let profile = serde_json::from_value(serde_json::json!({
+        "id": id, "api": "anthropic", "name": "test",
+        "base_url": "http://127.0.0.1:9", "via": "direct"
+    }))
+    .unwrap();
+    rig.kernel.deps.endpoints.put(profile).await.unwrap();
+    id
+}
+
 #[tokio::test]
-async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
+async fn acp_deferred_plan_uses_fixed_text_for_a_malformed_routed_restore() {
+    use fleet_core::plan::{IMPLEMENT, PendingPlan, PlanImplement};
+
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
     let mut request = create_req(rig.cwd.path());
     request.harness = acp_fixture_harness();
+    request.endpoint = Some(acp_test_endpoint(&rig).await);
+    let sessions = &rig.kernel.sessions;
+    let row = sessions.create(&RequestCtx::internal(), request).await;
+    let id = row.unwrap().id;
+    sessions.park(id).await.unwrap();
+    let mut row = rig.get(id).await;
+    let request = fleet_core::RequestId::new();
+    row.pending_plan = Some(PendingPlan {
+        request,
+        turn: TurnId::new(),
+        item: fleet_core::ItemId::new(),
+        implementing: Some(PlanImplement {
+            target: row.permission_mode,
+            before: None,
+            from_plan: false,
+            attempt: 1,
+        }),
+        claim: None,
+    });
+    let store = &rig.kernel.deps.store;
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    store.write(write).await.unwrap();
+    std::fs::write(rig.cwd.path().join("malformed-open"), []).unwrap();
+    let decision = Decision::Selected {
+        option: IMPLEMENT.into(),
+        effect: fleet_core::event::DecisionEffect::AllowOnce,
+        message: None,
+    };
+    let error = sessions.respond(id, request, decision).await.unwrap_err();
+    assert!(!error.message.contains("synthetic-open-marker"), "{error}");
+    assert!(error.message.contains("-32602"), "{error}");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
     let mut ctx = RequestCtx::internal();
-    let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
-    rig.kernel.sessions.park(id).await.unwrap();
+    let id = parked_acp_fixture(&rig).await;
     std::fs::write(rig.cwd.path().join("refuse-restore"), []).unwrap();
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(trace.reopen().unwrap())
+            .finish(),
+    );
     let scope = fleet_protocol::StopScope::Session;
-    assert!(rig.kernel.sessions.resume(&ctx, id, scope).await.is_err());
+    let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
+    assert_eq!(
+        result.unwrap_err().message,
+        "The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again."
+    );
+    let log = std::fs::read_to_string(trace.path()).unwrap();
+    let refusal = format!("session={id} code=refused");
+    assert!(log.contains(&refusal) && !log.contains("synthetic provider detail"));
     ctx.caller = fleet_daemon::ctx::Caller::Person;
     let reason = "ACP restore did not receive a valid success reply";
     let reply = rig
@@ -1948,6 +2040,46 @@ async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
         .unwrap_err();
     assert!(reopen.message.contains(reason));
     assert!(!reopen.message.contains("synthetic provider detail"));
+    rig.kernel.shutdown().await;
+}
+
+async fn parked_acp_fixture(rig: &Rig) -> SessionId {
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let sessions = &rig.kernel.sessions;
+    let created = sessions.create(&RequestCtx::internal(), request).await;
+    let id = created.unwrap().id;
+    sessions.park(id).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn acp_resume_projects_sign_in_and_preserves_missing_program_guidance() {
+    let mut rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = parked_acp_fixture(&rig).await;
+    std::fs::write(rig.cwd.path().join("auth-restore"), []).unwrap();
+    let ctx = RequestCtx::internal();
+    let scope = fleet_protocol::StopScope::Session;
+    let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
+    rig.kernel.shutdown().await;
+    std::fs::write(rig.cwd.path().join("missing-program-fixture"), []).unwrap();
+    rig.kernel = open_acp_lifecycle_kernel(
+        rig.home.path(),
+        rig.cwd.path(),
+        &rig.log,
+        &rig.claude_fails,
+        AcpFixtureResume::Resume,
+    )
+    .await;
+    let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
+    let message = result.unwrap_err().message;
+    assert!(message.contains("failed to launch") && message.contains("synthetic-missing-agent"));
+    assert_eq!(
+        error.message,
+        "The agent needs you to sign in. Sign in with the agent's own program, then resume again."
+    );
     rig.kernel.shutdown().await;
 }
 

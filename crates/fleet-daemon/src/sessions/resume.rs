@@ -157,7 +157,7 @@ impl Env {
                 Ok((first, model_choice_only))
             }) {
             Ok(first) => first,
-            Err(error) => {
+            Err(mut error) => {
                 if !matches!(
                     error.unsent_cause,
                     Some(UnsentCause::AntigravityLaunchDisabled | UnsentCause::WaitExpiryCheck)
@@ -174,6 +174,22 @@ impl Env {
                         },
                     )
                     .await?;
+                }
+                if let Some(message) = error.resume_reply.take() {
+                    let code = if error.code == fleet_protocol::ErrorCode::Unauthorized {
+                        "sign_in"
+                    } else {
+                        error
+                            .message
+                            .rsplit_once(" (code ")
+                            .and_then(|(_, tail)| tail.strip_suffix(')')?.parse::<i32>().ok())
+                            .map_or("other", |code| match code {
+                                -32700 | -32602 => "unreadable",
+                                _ => "refused",
+                            })
+                    };
+                    tracing::warn!(session = %id, %code, "ACP Resume failed");
+                    error.message = message.into();
                 }
                 return Err(error);
             }

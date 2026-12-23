@@ -45,6 +45,7 @@ pub struct ServiceError {
     /// opposed to the setup before it (sign-in, endpoint, admission): only
     /// then did a resume of an earlier conversation fail. Never on the wire.
     pub harness_open: bool,
+    pub(crate) resume_reply: Option<&'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
 }
@@ -70,6 +71,7 @@ impl ServiceError {
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
+            resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,
         }

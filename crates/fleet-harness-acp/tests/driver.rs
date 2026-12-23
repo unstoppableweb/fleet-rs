@@ -3082,7 +3082,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
     assert!(message.contains("key (API key)"), "{message}");
     driver.shutdown().await;
 
-    for (listed, methods) in [(true, "key (API key)"), (false, "none listed")] {
+    for listed in [true, false] {
         let mut agent = routed_mock("mock").env("MOCK_AUTH_MESSAGE", "auth-marker");
         if listed {
             agent = agent.env("MOCK_AUTH", "1");
@@ -3094,10 +3094,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
         let HarnessError::Auth(message) = error else {
             panic!("expected Auth");
         };
-        assert!(
-            message.contains(&format!("available methods: {methods}")),
-            "missing auth methods"
-        );
+        assert!(!message.contains("available methods"));
         assert!(message.contains("run mock login"));
         assert!(message.contains("session/new") && message.contains("-32000"));
         assert!(!message.contains("auth-marker"));
@@ -3279,6 +3276,8 @@ async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warn
         (notice.code.as_str(), notice.severity),
         ("model_select_failed", Severity::Warning)
     );
+    assert!(notice.message.contains("-32603"));
+    assert!(!notice.message.contains("synthetic-settings-private-marker"));
     let events = run_turn(&session, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     driver.shutdown().await;

@@ -2099,13 +2099,16 @@ fn map_rpc_error(
     {
         return HarnessError::Closed;
     }
-    if caps.routed && error.code != ErrorCode::AUTH_REQUIRED {
-        return HarnessError::Protocol(crate::connection::routed_rpc_error(
-            method,
-            error.code.into(),
-        ));
-    }
-    if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+    let code = error.code.into();
+    if caps.routed {
+        let message = crate::connection::routed_rpc_error(method, code);
+        if error.code == ErrorCode::AUTH_REQUIRED {
+            let hint = caps.login_hint.as_deref().unwrap_or("Sign in again.");
+            HarnessError::Auth(format!("Authentication required; {message}; {hint}"))
+        } else {
+            HarnessError::Protocol(message)
+        }
+    } else if error.code == ErrorCode::AUTH_REQUIRED {
         let methods = if caps.auth_methods.is_empty() {
             "none listed".to_owned()
         } else {
@@ -2120,21 +2123,21 @@ fn map_rpc_error(
             .as_deref()
             .map(|h| format!("; {h}"))
             .unwrap_or_default();
-        return HarnessError::Auth(format!(
+        HarnessError::Auth(format!(
             "the agent requires authentication ({}); available methods: {methods}{hint}",
-            if caps.routed {
-                crate::connection::routed_rpc_error(method, error.code.into())
-            } else {
-                fleet_core::private_paths::hide(&error.message)
-            }
-        ));
+            fleet_core::private_paths::hide(&error.message)
+        ))
+    } else {
+        HarnessError::Protocol(format!(
+            "{method}: {} (code {code})",
+            fleet_core::private_paths::hide(&error.message)
+        ))
     }
-    // The agent's text reaches session events: no private path.
-    HarnessError::Protocol(format!(
-        "{method}: {} (code {})",
-        fleet_core::private_paths::hide(&error.message),
-        i32::from(error.code)
-    ))
+}
+
+fn invalid_routed_reply(method: &str, caps: &AgentCaps) -> HarnessError {
+    let error = agent_client_protocol::Error::invalid_params();
+    map_rpc_error(&error, method, caps)
 }
 
 fn live_close_rpc_failure(dispatched: bool, error: &agent_client_protocol::Error) -> AcpFailure {
@@ -2355,6 +2358,9 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
         })
         .unwrap_or_default();
     let reply = serde_json::from_value(reply).map_err(|error| {
+        if launch.caps.routed {
+            return invalid_routed_reply(method, &launch.caps);
+        }
         let mut message = format!("{method}: {error}");
         if let Some(publications) = &launch.conn.publications {
             publications.redact(&mut message);
@@ -4228,6 +4234,7 @@ fn check_mode_reply(
     options: &[SessionConfigOption],
     config_id: &str,
     target: &str,
+    caps: &AgentCaps,
 ) -> Result<(), HarnessError> {
     let returned = options
         .iter()
@@ -4238,6 +4245,7 @@ fn check_mode_reply(
         });
     match returned {
         Some(value) if value == target => Ok(()),
+        _ if caps.routed => Err(invalid_routed_reply("session/set_config_option", caps)),
         Some(value) => Err(HarnessError::Protocol(format!(
             "the agent reports mode `{value}` after a switch to `{target}`"
         ))),
@@ -4661,7 +4669,7 @@ fn mode_request(
                     sent.block_task(),
                 )
                 .await?;
-                check_mode_reply(&response.config_options, &config_id, &target)
+                check_mode_reply(&response.config_options, &config_id, &target, &caps)
             })
         }
         ModeKind::None => Box::pin(async {
@@ -4677,7 +4685,7 @@ fn model_request(
     shared: &Shared,
     choice: &ModelChoice,
 ) -> BoxFuture<'static, Result<Vec<SessionConfigOption>, HarnessError>> {
-    let caps = shared.caps.clone();
+    let mut caps = shared.caps.clone();
     let timeout = shared.tuning.new_session_timeout;
     let sent = shared.cx.send_request(SetSessionConfigOptionRequest::new(
         shared.acp_id.clone(),
@@ -4688,6 +4696,8 @@ fn model_request(
     // answers (or the process is gone) it could still move the agent, so it
     // keeps the fence for the next request (see `confirm`).
     let bounded = !shared.agent.require_model;
+    // An unguarded setting before readiness reports failures as open warnings.
+    caps.routed |= bounded && !shared.ready.load(Ordering::Acquire);
     let guarded_connection = (!bounded).then(|| Arc::clone(&shared.conn));
     Box::pin(async move {
         let method = "session/set_config_option";
@@ -4961,7 +4971,11 @@ impl AcpSession {
                         shared.turns.lock().withdraw();
                         warn(
                             "permission_mode_unmapped",
-                            format!("no agent mode matches {want:?} (agent offers: {offered})"),
+                            if shared.caps.routed {
+                                invalid_routed_reply("session/set_mode", &shared.caps).to_string()
+                            } else {
+                                format!("no agent mode matches {want:?} (agent offers: {offered})")
+                            },
                         );
                         if let Some(actual) = current.filter(|c| *c != want) {
                             shared.record_mode(actual);
@@ -4970,6 +4984,12 @@ impl AcpSession {
                         Ok(())
                     }
                 }
+                .map_err(|error| match error {
+                    HarnessError::Protocol(_) if shared.caps.routed => {
+                        invalid_routed_reply("session/set_mode", &shared.caps)
+                    }
+                    other => other,
+                })
             }
         }
     }
@@ -4993,6 +5013,7 @@ impl AcpSession {
         let cancel = prepared.cancellation_handle();
         let state = (permit, done, select.clone(), id, target.to_owned());
         let slot = Arc::new(Mutex::new(Some(state)));
+        let mode_caps = shared.caps.clone();
         let complete = move |result: Result<Vec<SessionConfigOption>, HarnessError>| {
             let Some((permit, done, select, id, target)) = slot.lock().take() else {
                 return false;
@@ -5007,7 +5028,7 @@ impl AcpSession {
                 permit.send(Inbound::Cmd(Cmd::SettingApplied(setting)));
             } else {
                 let result = result.and_then(|mut values| {
-                    let checked = check_mode_reply(&values, &id.0, &target);
+                    let checked = check_mode_reply(&values, &id.0, &target, &mode_caps);
                     let offered = isolate(&mut values, &select);
                     permit.send(Inbound::Cmd(Cmd::SelectOffer(offered)));
                     checked.map(|()| values)
@@ -5017,7 +5038,8 @@ impl AcpSession {
             true
         };
         let callback = complete.clone();
-        let caps = shared.caps.clone();
+        let mut caps = shared.caps.clone();
+        caps.routed |= what.is_some();
         let (sent, wait) = oneshot::channel();
         let registered = {
             let _turns = shared.turns.lock();
@@ -5211,11 +5233,16 @@ impl AcpSession {
                             ConfirmationFailure::Rejected
                         },
                         setting: Some(*setting),
-                        reason: format!(
-                            "the agent answered with {} `{}`, not `{requested}`",
-                            setting.noun(),
-                            now.unwrap_or("unknown")
-                        ),
+                        reason: if self.shared.caps.routed {
+                            invalid_routed_reply("session/set_config_option", &self.shared.caps)
+                                .to_string()
+                        } else {
+                            format!(
+                                "the agent answered with {} `{}`, not `{requested}`",
+                                setting.noun(),
+                                now.unwrap_or("unknown")
+                            )
+                        },
                     });
                 }
             }
@@ -8572,13 +8599,13 @@ impl Actor {
             // cancel; that is still an interruption.
             Err(_) if active.cancelled => (TurnOutcome::Interrupted, None),
             Err(error) => {
-                let message = if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+                let message = if self.shared.caps.routed {
+                    map_rpc_error(&error, "session/prompt", &self.shared.caps).to_string()
+                } else if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
                     match &self.shared.caps.login_hint {
                         Some(hint) => format!("the agent requires authentication; {hint}"),
                         None => "the agent requires authentication".to_owned(),
                     }
-                } else if self.shared.conn.key.routed {
-                    "session/prompt failed".to_owned()
                 } else {
                     format!("session/prompt failed: {}", error.message)
                 };
