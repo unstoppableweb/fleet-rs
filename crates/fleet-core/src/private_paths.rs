@@ -216,53 +216,57 @@ fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
     variants
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static MAX_WINDOWS_SCAN_SCRATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(windows)]
 fn replace_windows_bounded(text: &str, needle: &str, with: &str) -> String {
-    let encode = |s: &str| {
-        let (mut wide, mut offsets, mut buf) = (
-            Vec::with_capacity(s.len()),
-            Vec::with_capacity(s.len() + 1),
-            [0u16; 2],
-        );
-        for (byte_idx, ch) in s.char_indices() {
-            let units = (if ch == '/' { '\\' } else { ch }).encode_utf16(&mut buf);
-            wide.extend_from_slice(units);
-            offsets.push(Some(byte_idx));
-            if units.len() == 2 {
-                offsets.push(None);
-            }
-        }
-        offsets.push(Some(s.len()));
-        (wide, offsets)
-    };
-    let (needle_w, _) = encode(needle);
-    let (text_w, offsets) = encode(text);
+    let (mut needle_w, mut enc) = (Vec::with_capacity(needle.len()), [0u16; 2]);
+    for ch in needle.chars() {
+        needle_w.extend_from_slice((if ch == '/' { '\\' } else { ch }).encode_utf16(&mut enc));
+    }
     let n = needle_w.len();
-    if n == 0 || text_w.len() < n {
+    if n == 0 || text.is_empty() {
         return text.to_owned();
     }
-    let (mut out, mut last_byte, mut wi) = (String::with_capacity(text.len()), 0, 0);
-    while wi + n <= text_w.len() {
-        let (Some(idx), Some(end)) = (offsets[wi], offsets[wi + n]) else {
-            wi += 1;
-            continue;
-        };
-        let lead_ok = text[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\' && c != '/');
-        let trail_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c));
-        if lead_ok && trail_ok && crate::win_fs::eq_wide_ci(&text_w[wi..wi + n], &needle_w) {
-            out.push_str(&text[last_byte..idx]);
-            out.push_str(with);
-            last_byte = end;
-            wi += n;
-        } else {
-            wi += 1;
+    let mut scratch = Vec::with_capacity(n);
+    let (mut out, mut last_byte, mut pos, mut prev) =
+        (String::with_capacity(text.len()), 0, 0, None::<char>);
+    while let Some(ch) = text[pos..].chars().next() {
+        if prev
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\' && c != '/')
+        {
+            scratch.clear();
+            let (mut end, mut probe) = (pos, text[pos..].char_indices());
+            for (rel, pc) in &mut probe {
+                let units = (if pc == '/' { '\\' } else { pc }).encode_utf16(&mut enc);
+                if scratch.len() + units.len() > n {
+                    break;
+                }
+                scratch.extend_from_slice(units);
+                end = pos + rel + pc.len_utf8();
+                if scratch.len() == n {
+                    break;
+                }
+            }
+            #[cfg(test)]
+            MAX_WINDOWS_SCAN_SCRATCH.with(|m| m.set(m.get().max(scratch.capacity())));
+            let trail_ok = probe
+                .next()
+                .is_none_or(|(_, c)| c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c));
+            if scratch.len() == n && trail_ok && crate::win_fs::eq_wide_ci(&scratch, &needle_w) {
+                out.push_str(&text[last_byte..pos]);
+                out.push_str(with);
+                last_byte = end;
+                prev = text[pos..end].chars().next_back();
+                pos = end;
+                continue;
+            }
         }
+        prev = Some(ch);
+        pos += ch.len_utf8();
     }
     out.push_str(&text[last_byte..]);
     out
@@ -408,6 +412,19 @@ mod tests {
             "a $FLEET_HOME\\x b $FLEET_HOME/y \
              c C:\\Users\\M\u{00fc}ller2\\z d C:\\Users\\M\u{00dc}LLERS\\w \
              e \u{1f600} $FLEET_HOME\\k"
+        );
+        // Streaming scratch stays bounded by needle UTF-16 length across 2 MiB and at end of text.
+        let needle = r"C:\Users\Alice\.fleet";
+        let big = format!("{}{needle}", "a ".repeat(1024 * 1024));
+        MAX_WINDOWS_SCAN_SCRATCH.with(|m| m.set(0));
+        assert!(replace_windows_bounded(&big, needle, "$FLEET_HOME").ends_with(" $FLEET_HOME"));
+        assert_eq!(
+            MAX_WINDOWS_SCAN_SCRATCH.with(std::cell::Cell::get),
+            needle.encode_utf16().count()
+        );
+        assert_eq!(
+            hide_with(r"at C:\Users\Alice\.fleet", &[needle.to_owned()], None),
+            "at $FLEET_HOME"
         );
     }
 }

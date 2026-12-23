@@ -2713,7 +2713,8 @@ pub(crate) async fn open(
         };
         HarnessError::Protocol(format!("{method}: ACP route closed during restore"))
     };
-    let (meta, dirs) = plugin_injection(&spec, &launch.agent, &launch.caps, &mut events, prepared)?;
+    let (meta, dirs) =
+        plugin_injection(&spec, &launch.agent, &launch.caps, &mut events, prepared).await?;
     let meta = system_prompt_meta(meta, &spec, &launch.caps, &origin, &mut events);
     let (tx, rx) = mpsc::channel::<Inbound>(SESSION_INBOX);
     let required = launch.agent.require_model;
@@ -3423,16 +3424,16 @@ async fn new_session(
     } = launch;
     // Built (and the plugin folders checked) again for the retry after
     // authentication.
-    let request = || -> Result<_, HarnessError> {
-        Ok(NewSessionRequest::new(cwd.to_path_buf())
-            .additional_directories(sent_dirs(dirs)?)
+    let request = |additional| {
+        NewSessionRequest::new(cwd.to_path_buf())
+            .additional_directories(additional)
             .mcp_servers(mcp_servers.clone())
-            .meta(meta.clone()))
+            .meta(meta.clone())
     };
     let new = |request| async move {
         rpc_with_variants::<acp::NewSessionResponse>(launch, "session/new", &request, None).await
     };
-    let (response, variants) = match new(request()?).await {
+    let (response, variants) = match new(request(sent_dirs_blocking(dirs).await?)).await {
         Err(HarnessError::Auth(message)) if agent.auth_method.is_some() => {
             // An agent-type method that needs no human (API key in env, ...):
             // authenticate once and retry.
@@ -3452,7 +3453,7 @@ async fn new_session(
                 }
                 other => other,
             })?;
-            new(request()?).await?
+            new(request(sent_dirs_blocking(dirs).await?)).await?
         }
         other => other?,
     };
@@ -3480,7 +3481,7 @@ async fn fork_session(
         proof,
     } = dispatch;
     let request = ForkSessionRequest::new(source.to_owned(), cwd.to_path_buf())
-        .additional_directories(sent_dirs(dirs)?)
+        .additional_directories(sent_dirs_blocking(dirs).await?)
         .mcp_servers(mcp_servers)
         .meta(meta);
     let request = launch.cx.prepare_request(request);
@@ -3757,7 +3758,7 @@ async fn resume_request(
 ) -> Result<Opened, HarnessError> {
     let (modes, config_options, variants, plan) = if launch.restore_uses_resume() {
         let request = ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
-            .additional_directories(sent_dirs(dirs)?)
+            .additional_directories(sent_dirs_blocking(dirs).await?)
             .mcp_servers(mcp_servers)
             .meta(meta);
         let (r, variants) = rpc_with_variants::<acp::ResumeSessionResponse>(
@@ -3771,7 +3772,7 @@ async fn resume_request(
         (r.modes, r.config_options, variants, plan)
     } else if launch.caps.load_session {
         let request = LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
-            .additional_directories(sent_dirs(dirs)?)
+            .additional_directories(sent_dirs_blocking(dirs).await?)
             .mcp_servers(mcp_servers)
             .meta(meta);
         let (r, variants) = rpc_with_variants::<acp::LoadSessionResponse>(
@@ -3884,6 +3885,16 @@ fn sent_dirs(dirs: &[CheckedDir]) -> Result<Vec<PathBuf>, HarnessError> {
         .collect()
 }
 
+async fn sent_dirs_blocking(dirs: &[CheckedDir]) -> Result<Vec<PathBuf>, HarnessError> {
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owned = dirs.to_vec();
+    tokio::task::spawn_blocking(move || sent_dirs(&owned))
+        .await
+        .map_err(|e| HarnessError::Protocol(format!("plugins_failed: {e}")))?
+}
+
 /// The plugin folder projected for a session before its process is chosen
 /// ([`prepare_plugins`]); `None` when the agent has no `.agents/` injection
 /// or the session has no plugins.
@@ -3936,7 +3947,7 @@ static PROJECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2
 /// Any other agent gets a `plugins_unsupported` warning and the roots are
 /// not used. A live toggle is a new `session/load` or `session/resume`
 /// carrying the new set (the daemon parks and resumes the session).
-fn plugin_injection(
+async fn plugin_injection(
     spec: &SessionSpec,
     agent: &crate::agents::AcpAgentConfig,
     caps: &AgentCaps,
@@ -3994,7 +4005,7 @@ fn plugin_injection(
             }
             match projected.dir {
                 // Checked again right before the path goes to the agent.
-                Some((dir, id)) if crate::plugin_dir::is_same_folder(&dir, id) => {
+                Some((dir, id)) if sent_dirs_blocking(&[(dir.clone(), id)]).await.is_ok() => {
                     Ok((None, vec![(dir, id)]))
                 }
                 Some(_) => refuse("the plugin folder changed after fleet checked it"),
@@ -9974,8 +9985,8 @@ mod tests {
     /// Gate re-check 2 item 5: a late identity failure (or an agent that
     /// takes no additional directories) after the process was chosen for a
     /// folder aborts the open; it never opens without the folder there.
-    #[test]
-    fn a_late_folder_failure_aborts_the_open() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_folder_failure_aborts_the_open() {
         use fleet_core::SessionId;
         use fleet_core::model::HarnessKind;
         let tmp = tempfile::tempdir().unwrap();
@@ -9997,18 +10008,30 @@ mod tests {
             ..AgentCaps::default()
         };
         let mut events = Vec::new();
-        let changed = plugin_injection(&spec, &agent, &with_dirs, &mut events, prepared((0, 0)));
+        let changed =
+            plugin_injection(&spec, &agent, &with_dirs, &mut events, prepared((0, 0))).await;
         assert!(
             matches!(&changed, Err(HarnessError::Protocol(m)) if m.contains("plugins_failed")),
             "{changed:?}"
         );
+        let _ = sent_dirs_blocking(&[(tmp.path().to_path_buf(), (0, 0))]).await;
+        let tids: Vec<_> = crate::plugin_dir::SAME_FOLDER_TIDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == tmp.path())
+            .map(|(_, t)| *t)
+            .collect();
+        assert_eq!(tids.len(), 2, "{tids:?}");
+        assert!(tids.iter().all(|&t| t != std::thread::current().id()));
         let unsupported = plugin_injection(
             &spec,
             &agent,
             &AgentCaps::default(),
             &mut events,
             prepared((0, 0)),
-        );
+        )
+        .await;
         assert!(unsupported.is_err(), "{unsupported:?}");
         // A failed publish keys no folder: the session opens without plugins.
         let failed = plugin_injection(
@@ -10017,7 +10040,8 @@ mod tests {
             &with_dirs,
             &mut events,
             Some(Err("no".to_owned())),
-        );
+        )
+        .await;
         assert!(matches!(failed, Ok((None, ref dirs)) if dirs.is_empty()));
     }
 

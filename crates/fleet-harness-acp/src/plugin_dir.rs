@@ -959,9 +959,17 @@ fn identity(dir: &Path) -> Result<(u64, u64), String> {
     identity_from_handle(&handle, dir)
 }
 
+#[cfg(test)]
+pub(crate) static SAME_FOLDER_TIDS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Whether `dir` is still the folder fleet built or checked (`identity` from
 /// [`Projected::dir`]): called right before the path is given to the agent.
 pub(crate) fn is_same_folder(dir: &Path, id: (u64, u64)) -> bool {
+    #[cfg(test)]
+    if let Ok(mut log) = SAME_FOLDER_TIDS.lock() {
+        log.push((dir.to_path_buf(), std::thread::current().id()));
+    }
     identity(dir).is_ok_and(|now| now == id)
 }
 
