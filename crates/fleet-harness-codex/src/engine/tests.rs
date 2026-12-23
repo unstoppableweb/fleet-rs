@@ -114,6 +114,7 @@ impl Replay {
             });
         }
         let engine = Engine::new(
+            "synthetic-thread",
             Arc::clone(&shared),
             tools.iter().map(|t| CompactString::new(t)),
             !tools.is_empty(),
@@ -329,6 +330,7 @@ fn codex_compaction_unsolicited_start_does_not_bind_a_pending_prompt() {
         replay.digest(),
         [
             "turn_started:human",
+            "notice:Warning:codex_turn_interrupted",
             "turn_ended:interrupted",
             "turn_started:system"
         ]
@@ -1388,10 +1390,18 @@ fn a_usage_limit_failure_names_the_full_window_and_its_reset_after_a_sparse_upda
 fn interrupted_turn_settles_open_items() {
     let mut r = Replay::new(true, &[]);
     r.feed_fixture("interrupted_mid_tool");
+    r.feed_recorded(fixture("interrupted_mid_tool").last().unwrap());
     let cmd = "/bin/zsh -lc \"ls\"";
     let digest = r.digest();
     assert_eq!(digest[0], "turn_started:human");
     assert_eq!(digest.last().unwrap(), "turn_ended:interrupted");
+    assert_eq!(
+        digest
+            .iter()
+            .filter(|entry| *entry == "notice:Warning:codex_turn_interrupted")
+            .count(),
+        1
+    );
     // The partial message and the unfinished command are settled before the end.
     assert!(
         digest.contains(&format!("tool:shell:Execute:Failed:{cmd}")),

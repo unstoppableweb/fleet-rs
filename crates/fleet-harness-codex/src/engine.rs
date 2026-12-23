@@ -180,6 +180,8 @@ pub(crate) struct SharedState {
     /// `clientUserMessageId`, so its echo names the turn.
     start_echoes: VecDeque<(TurnId, ItemId)>,
     pub turn: Option<ActiveTurn>,
+    pub interrupt_requested: bool,
+    pub pending_steers: usize,
     pub compact_enqueued: bool,
     pub history_started_turn: Option<TurnId>,
     pub history_closed_turns: VecDeque<TurnId>,
@@ -273,6 +275,8 @@ impl Shared {
                 settled: Vec::new(),
                 start_echoes: VecDeque::new(),
                 turn: None,
+                interrupt_requested: false,
+                pending_steers: 0,
                 compact_enqueued: false,
                 history_started_turn: None,
                 history_closed_turns: VecDeque::new(),
@@ -416,7 +420,11 @@ fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
                      other httpConnectionFailed responseStreamConnectionFailed responseStreamDisconnected responseTooManyFailedAttempts activeTurnNotSteerable"
         .split_ascii_whitespace();
     let name = code.and_then(|code| names.find(|known| *known == code));
-    let name = name.unwrap_or("unknown");
+    let name = if info.status == TurnStatus::Interrupted && error.is_none() {
+        "none"
+    } else {
+        name.unwrap_or("unknown")
+    };
     let reason = "stream closed before response.completed";
     let stream_closed = error.is_some_and(|err| {
         let message = err.message.as_str();
@@ -442,6 +450,8 @@ fn warn_failed_completion((info, code, status, stream_closed, ..): &TurnCompleti
 }
 
 pub(crate) struct Engine {
+    thread_id: String,
+    last_item: &'static str,
     shared: Arc<Shared>,
     norm: Normalizer,
     ended_system: Option<(TurnId, String)>,
@@ -483,11 +493,14 @@ impl Engine {
     }
 
     pub(crate) fn new(
+        thread_id: &str,
         shared: Arc<Shared>,
         fleet_tools: impl IntoIterator<Item = CompactString>,
         tools_enabled: bool,
     ) -> Self {
         Self {
+            thread_id: thread_id.to_owned(),
+            last_item: "none",
             shared,
             norm: Normalizer::new(fleet_tools),
             ended_system: None,
@@ -792,7 +805,15 @@ impl Engine {
         completed: bool,
         out: &mut Vec<EventKind>,
     ) {
-        let matched = completed && self.codex_turn().as_deref() == Some(&turn_id);
+        let matched = self
+            .shared
+            .lock()
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.codex.as_deref() == Some(&turn_id));
+        if matched {
+            self.last_item = "contextCompaction";
+        }
         let key = (thread_id, turn_id, item_id);
         let previous = self.compaction_items.get(&key).copied();
         if previous.is_none() {
@@ -817,7 +838,7 @@ impl Engine {
         }
         self.compaction_items
             .insert(key, completed || previous == Some(true));
-        if matched && previous != Some(true) {
+        if completed && matched && previous != Some(true) {
             self.norm.item_completed(
                 self.turn(),
                 &ThreadItem::ContextCompaction { id: String::new() },
@@ -864,6 +885,27 @@ impl Engine {
             Notification::ItemStarted(event) | Notification::ItemCompleted(event) => {
                 let steer_echo = self.scoped_steer_echo(&event);
                 let item = event.item;
+                self.last_item = match &item {
+                    ThreadItem::UserMessage { .. } => "userMessage",
+                    ThreadItem::AgentMessage { .. } => "agentMessage",
+                    ThreadItem::Plan { .. } => "plan",
+                    ThreadItem::Reasoning { .. } => "reasoning",
+                    ThreadItem::CommandExecution { .. } => "commandExecution",
+                    ThreadItem::FileChange { .. } => "fileChange",
+                    ThreadItem::McpToolCall { .. } => "mcpToolCall",
+                    ThreadItem::DynamicToolCall { .. } => "dynamicToolCall",
+                    ThreadItem::CollabAgentToolCall { .. } => "collabAgentToolCall",
+                    ThreadItem::SubAgentActivity { .. } => "subAgentActivity",
+                    ThreadItem::WebSearch { .. } => "webSearch",
+                    ThreadItem::ImageView { .. } => "imageView",
+                    ThreadItem::ContextCompaction { .. } => "contextCompaction",
+                    ThreadItem::HookPrompt { .. } => "hookPrompt",
+                    ThreadItem::Sleep { .. } => "sleep",
+                    ThreadItem::EnteredReviewMode { .. } => "enteredReviewMode",
+                    ThreadItem::ExitedReviewMode { .. } => "exitedReviewMode",
+                    ThreadItem::FunctionCallOutput { .. } => "functionCallOutput",
+                    ThreadItem::Other => "other",
+                };
                 let from = out.len();
                 self.sync_attached(&item);
                 if completed {
@@ -1480,7 +1522,7 @@ impl Engine {
             if may_have_started {
                 self.ended_prompts.insert(fleet, None);
             }
-            self.end_active_turn(outcome, !may_have_started, out);
+            self.end_active_turn(outcome, !may_have_started, None, out);
         } else if !may_have_started && self.ended_prompts.get(&fleet).is_some_and(Option::is_none) {
             self.ended_prompts.remove(&fleet);
             self.shared.lock().unresolved_prompt_count = self.ended_prompts.len();
@@ -1659,7 +1701,8 @@ impl Engine {
                 self.remember_provisional_end(fleet, &info.id);
             }
         }
-        self.end_active_turn(outcome, true, out);
+        let interrupted = (info.status == TurnStatus::Interrupted).then_some(completion);
+        self.end_active_turn(outcome, true, interrupted, out);
     }
 
     /// Remembers a proposed plan of the running plan-mode turn, from a
@@ -1709,13 +1752,22 @@ impl Engine {
     /// Ends the active turn (if any): cancels its approvals, settles open
     /// items when it did not complete normally, and emits exactly one
     /// `TurnEnded`.
-    fn end_active_turn(&mut self, outcome: TurnOutcome, confirmed: bool, out: &mut Vec<EventKind>) {
+    fn end_active_turn(
+        &mut self,
+        outcome: TurnOutcome,
+        confirmed: bool,
+        interrupted: Option<&TurnCompletion>,
+        out: &mut Vec<EventKind>,
+    ) {
         self.proposal = Proposal::default();
         let offer = self.offer.take();
         let shared = Arc::clone(&self.shared);
-        let (active, pending, next) = {
+        let (active, pending, next, requested, steering) = {
             let mut st = shared.lock();
             let Some(mut t) = st.turn.take() else { return };
+            let requested =
+                std::mem::take(&mut st.interrupt_requested) || st.closed || st.tree_stop.is_some();
+            let steering = std::mem::take(&mut st.pending_steers) != 0;
             st.unresolved_prompt_count = self.ended_prompts.len();
             if let Some(native) = t.codex.take() {
                 st.complete_turn_history &= !self.ended_native.insert(native);
@@ -1736,9 +1788,26 @@ impl Engine {
             } else {
                 None
             };
-            (t, pending, next)
+            (t, pending, next, requested, steering)
         };
         let turn = active.fleet;
+        let last_item = std::mem::replace(&mut self.last_item, "none");
+        if let Some((info, code, ..)) = interrupted.filter(|_| !requested) {
+            let compacting = self
+                .compaction_items
+                .iter()
+                .any(|((_, native, _), done)| native == &info.id && !*done);
+            tracing::warn!(
+                thread = %self.thread_id, native_turn = %info.id, fleet_turn = %turn,
+                codex_error_info = code, last_item, steering, compacting,
+                "Codex interrupted the turn without a request from Fleet."
+            );
+            out.push(notice(
+                Severity::Warning,
+                "codex_turn_interrupted",
+                "Codex ended the turn without a request from Fleet.".into(),
+            ));
+        }
         self.item_owners.clear();
         for request in pending {
             out.push(EventKind::ApprovalResolved {
@@ -1782,7 +1851,7 @@ impl Engine {
                 self.ended_prompts.insert(fleet, native);
             }
         }
-        self.end_active_turn(TurnOutcome::Interrupted, false, out);
+        self.end_active_turn(TurnOutcome::Interrupted, false, None, out);
     }
 
     /// The connection / thread is gone. `clean` = we shut it down on purpose.
@@ -1802,7 +1871,7 @@ impl Engine {
             }
         };
         self.unassigned.clear();
-        self.end_active_turn(outcome, confirmed, out);
+        self.end_active_turn(outcome, confirmed, None, out);
         self.shared.lock().closed = true;
     }
 

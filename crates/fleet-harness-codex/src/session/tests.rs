@@ -3840,6 +3840,9 @@ async fn interrupt_racing_start_turn_is_remembered_until_the_codex_turn_id_is_kn
         .send(turn_notice("turn/completed", "th-1", "interrupted"))
         .await;
     let events = until_turn_end(&mut o.events).await;
+    assert!(!events.iter().any(|event| matches!(
+        event, EventKind::Notice { notice } if notice.code == "codex_turn_interrupted"
+    )));
     assert!(matches!(
         events.last(),
         Some(EventKind::TurnEnded {
@@ -6869,6 +6872,7 @@ async fn review5_detached_close_ignores_only_unattributed_epoch_loss_after_fence
         let (proof, observed) = tokio::sync::watch::channel(None);
         let mut tail = super::CompactionCloseTail {
             core: super::Engine::new(
+                "synthetic-thread",
                 super::Shared::new(PermissionMode::Ask, false),
                 std::iter::empty(),
                 false,
