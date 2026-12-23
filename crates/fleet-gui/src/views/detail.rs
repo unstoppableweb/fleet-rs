@@ -1102,6 +1102,11 @@ fn worktree_page(
                 }
                 notice
             }
+            crate::model::WorktreeNotice::Failed(reason) if !w.origin.is_attached() => {
+                Notice::new(NoticeIntent::Destructive, "Worktree failed").body(format!(
+                    "{reason}. To remove it, run fleet wt rm {id}, with --force if files are left at the path."
+                ))
+            }
             crate::model::WorktreeNotice::Failed(reason) => {
                 Notice::new(NoticeIntent::Destructive, "Worktree failed").body(reason.to_owned())
             }

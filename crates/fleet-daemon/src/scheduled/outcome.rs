@@ -48,6 +48,7 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
             Some(UnsentCause::AutomaticResumeDisabled) => DeliveryOutcome::AutomaticResumeDisabled,
             Some(
                 UnsentCause::AntigravityLaunchDisabled
+                | UnsentCause::HistoryUnavailable
                 | UnsentCause::StartupEffortRefused
                 | UnsentCause::WaitExpiryCheck
                 | UnsentCause::WakeOpenRefused

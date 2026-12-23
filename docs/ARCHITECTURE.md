@@ -1244,8 +1244,11 @@ daemon restart without a persisted counter or deleted-child records.
     refusal of that turn keeps `due`, and the next qualifying turn carries
     the context again; otherwise `due` (and a return's earlier entry) goes. A
     target that does not open refuses the turn, not sent, keeps the old
-    harness parked, drops the pending record (and a failed return's earlier
+    harness parked, drops the pending record (and a failed resume's earlier
     entry) and writes a failed transition with a fixed `HandoffFailure` code.
+    Codex history loading precedes resume: a load refusal keeps the earlier
+    entry. After fixing the history, request the switch again before sending.
+    The caller gets Fleet's history instructions, not a provider diagnostic.
     Background work refuses the request without `force`, and a turn that
     meets work started later is refused the same way; with `force` the work
     is listed in the transition and the context. Edits wait while a session
@@ -2933,10 +2936,13 @@ pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness, and only a failed open of the earlier
 conversation itself (`driver.open`, marked `ServiceError::harness_open`)
-drops that conversation; a sign-in, endpoint or admission error keeps it.
+drops that conversation. Sign-in, endpoint, admission and Codex history
+loading errors keep it. A history refusal clears the switch, so the send
+returns a non-transient conflict with the cause and instructions to request
+the switch again. Direct resume still reports unavailable history.
 A kept endpoint is used only when it suits the target; one that suits but
 whose credential fails refuses the handoff (no other profile gets the
-history). A failed open answers with the fixed code's words; the harness's
+history). Other failed opens answer with the fixed code's words; the harness's
 own text goes to the log only. Every change of the pending record bumps
 `Handoff.rev`, so a client keeps the newest record and drops a row that
 arrives late. The refusal, the park's notice, every list of stopped work and
@@ -4465,6 +4471,21 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   **Deliberate same-UID tampering inside the private namespace is outside the
   contract.** Mode 0700 cannot exclude that actor, and checking a leaf followed
   by unlink is not an atomic inode-conditional deletion.
+  On Windows, the backup namespace verifies owner-only DACLs (`TokenUser`,
+  default `TokenOwner`, or `BUILTIN\Administrators`; a process running as
+  `SYSTEM` intentionally accepts its own files), uses handle-bound NTFS ADS
+  generation tokens (`.generation` fallback only when directory streams are
+  unsupported), and holds exclusive `namespace.lock`. Separately, store open
+  verifies ownership of `fleet.db`, `-wal`, and `-shm` and returns recovery
+  guidance on mismatch. Incomplete `.generation` recovery opens with
+  `SHARE_NO_DELETE`, checks the inspected file identity, unlinks the verified
+  handle, and publishes with `replace = false`; `registry.json` keeps atomic
+  NTFS `FileRenameInformationEx` (`replace = true`) under `namespace.lock`
+  because that API has no target-handle parameter. Sharing conflicts
+  (`32`/`33`) retry within a `250 ms` per-step wait budget and a `2 s` total
+  wait-between-tries cap for the migration start, excluding disk flushes.
+  Non-empty migrations refuse ReFS before recovery or creating
+  `<db>.fleet-backup-state/`; empty first starts succeed with one ReFS warning.
   SQLite opens the controlled stage with NOFOLLOW; identity checks before and
   after opening precede destination pragmas/copy, with further validation after
   copying. No custom SQLite VFS or unsafe registration is required by this trust
@@ -5154,8 +5175,8 @@ updates instead:
   fresh attribution.
 - **Worktree remove** (fast, resumable): journal `Removing{op}` → kill
   processes in sessions bound to it → atomic rename into
-  `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
-  mirror; `create` flushes a pending prune only when it reuses a chosen slug or
+  `$FLEET_HOME/trash/` → move only its verified, unlocked registration
+  (mirror-wide pruning could discard an offline checkout's index, even on another
   branch) → one shared background reaper per trash directory deletes with
   bounded concurrency (the same cleanup logic applies to failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
@@ -5201,7 +5222,16 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count, then does the dirty check. A
+  atomically with checking the lease count. Without force it checks fresh
+  Git status regardless of the row's state and verifies a clean checkout's
+  registration in the mirror. A failed registration check requires force.
+  Removal checks even ignored submodule changes and requires force for local submodule data.
+  If Fleet cannot resolve the worktrees directory or read Git status, only
+  the row of a missing checkout can be removed without force. The decision
+  only reads and precedes the `Removing` record. An order to remove only the
+  row leaves the path and registration alone. Files written
+  between the status check and the move go to the trash with the checkout.
+  Recovery decides again before finishing a removal. A
   forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
@@ -7040,7 +7070,7 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   environment file setting if it refers to the old shim setup.
   When the build guard is enabled, a gateway credential cannot use a build
   environment variable as its source.
-  It lets harnesses inherit ferric's owner-level switches without changing
+  By default, harnesses inherit ferric's owner-level switches without changing
   their values. The daemon uses the same
   edits for all harness opens, including a resume after a graceful restart.
   Other processes, such as git and managed MCP servers, do not get these edits.
@@ -7081,14 +7111,17 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   `CARGO_INCREMENTAL=0` to reduce build disk use. Set
   `incremental = true` to omit that edit. This release accepts and ignores the
   old `jobs` and `slots` keys and logs a warning for each key it finds.
-- **Cutover.** Set `[agents.build] enabled = true` and start fleetd with
-  `FERRIC_PRUNE_SWEEP=0`. Confirm that `fleet status` shows no startup refusal.
+  With the guard enabled, `prune_sweep = false` sets `FERRIC_PRUNE_SWEEP=0`
+  and `true` sets `1`, so that ferric's own config decides. Both override
+  fleetd's environment. Omit the key to inherit. A change needs a restart.
+- **Cutover.** Set `enabled = true` and `prune_sweep = false` in `[agents.build]`.
+  Restart fleetd. Confirm that `fleet status` shows no startup refusal.
   In a new guarded session, verify `test "$FERRIC_PRUNE_SWEEP" = 0`. Check that
   `[prune] incremental_delete = false` in the active ferric configuration.
   Keep both settings in place for this step.
 - **Rollback.** Stop fleetd and its agents. Restore the matching previous
-  Fleet binaries and daemon configuration. The previous daemon rejects the
-  `ferric_home` key. Restore the previous session environment, including
+  Fleet binaries and daemon configuration. Older daemons reject keys they
+  predate (`prune_sweep`, `ferric_home`). Restore the session environment, including
   `PATH`, before starting fleetd and reopening agents. Check that a new
   session uses the previous build guard.
 
@@ -12963,10 +12996,15 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
-In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
-explicitly before the last deadline or stop check, and no later
-`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
-again.
+In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
+normalization attempt and each path open checks the deadline and stop flag
+before running, path opens pass validated verbatim (`\\?\`) paths, and
+canonicalization opens first request zero desired access and retry with
+`SYNCHRONIZE` when access is denied. Each probe lane caps
+concurrency at eight workers and prunes expired queued jobs; a synchronous
+Win32 call already in flight holds its worker, handles, and lane slot until
+Windows returns (if all eight slots stay occupied until the caller's deadline,
+the lane returns `TimedOut`).
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
