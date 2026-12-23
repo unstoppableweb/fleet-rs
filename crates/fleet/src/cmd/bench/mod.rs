@@ -51,7 +51,7 @@ pub(crate) struct BenchEnv {
 
 pub(crate) async fn run(ctx: &Ctx, args: BenchArgs) -> Result<ExitCode> {
     if ctx.spawn.no_start && !matches!(args.command, BenchCommand::Procs(_)) {
-        return Err(fleet_client::ClientError::StartDisabled.into());
+        return Err(fleet_client::ClientError::StartDisabled(false).into());
     }
     let bx = BenchEnv {
         dir: args.dir.clone(),

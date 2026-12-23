@@ -54,6 +54,21 @@ fn flag_refuses_to_start_daemon() {
 }
 
 #[test]
+fn no_start_keeps_session_home_advice() {
+    let fleet = Fleet::new();
+    let out = fleet
+        .cmd(&["session", "ls", "--no-start", "--json"])
+        .env("FLEET_SESSION_HOME", fleet.home.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["code"], "daemon_not_running");
+    let text = error["message"].as_str().unwrap();
+    assert!(text.contains("the person must start Fleet"), "{text}");
+}
+
+#[test]
 fn env_refuses_to_start_daemon() {
     let fleet = Fleet::new();
     let id = fleet_core::SessionId::new().to_string();

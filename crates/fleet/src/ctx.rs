@@ -145,7 +145,7 @@ impl Ctx {
     /// after the full connect timeout has expired.
     #[cfg(windows)]
     pub(crate) const FALLBACK_CLASSIFY_BUDGET: std::time::Duration =
-        std::time::Duration::from_millis(500);
+        fleet_client::spawn::FALLBACK_CLASSIFY_BUDGET;
 
     /// Returns the bounded diagnostic deadline for classifying the live
     /// Windows daemon lock after a connect loop ends without connecting.

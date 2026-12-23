@@ -269,6 +269,7 @@ Fleet refuses all other tools. It does not start the daemon or fall back to MCP.
 A successful result is printed to stdout as JSON.
 A tool error without `--json` is printed to stderr as the error message, with exit `1`. With `--json`, the tool error result is printed to stdout as JSON, with exit `1`.
 Invalid CLI syntax returns exit `2`. A failure before the call (for example the daemon is not running, or the input is larger than the limit) prints a message to stderr and returns exit `1`.
+With `--no-start` or `FLEET_NO_START=1`, a missing daemon is exit `3` with `daemon_not_running` on stderr in JSON mode.
 
 ## List permitted managed MCP servers
 
@@ -284,6 +285,7 @@ Success returns exit `0` and JSON on stdout, with or without `--json`:
 Fleet starts no server and calls no tool. Native MCP delivery stays the same.
 `refused` means the caller lacks permission. `unavailable` includes an absent or older daemon, a busy caller check and a timeout.
 Both errors use stderr and exit `1`.
+With `--no-start` or `FLEET_NO_START=1`, a missing daemon is exit `3` with `daemon_not_running` on stderr in JSON mode.
 
 ## Call a permitted managed MCP tool
 
@@ -299,6 +301,7 @@ The CLI prints JSON on stdout, with or without `--json`: `content`, optional `st
 Treat the result as sensitive. Do not copy it to logs or public messages.
 Success returns exit `0`. `isError: true` returns exit `1` with the JSON result.
 Daemon and input errors use stderr and exit `1`. Missing the tool after a server name returns exit `2`.
+With `--no-start` or `FLEET_NO_START=1`, a missing daemon is exit `3` with `daemon_not_running` on stderr in JSON mode.
 For `Unauthorized`, the daemon reports `this session cannot call this managed MCP tool` for a caller refusal or `managed MCP tool not permitted` for a grant refusal.
 The CLI reports `refused: this session cannot call this managed MCP tool` for both.
 If the complete call exceeds 1 MiB, the daemon returns `InvalidRequest` with `invalid managed MCP payload`. The CLI prints the same message.

@@ -35,7 +35,7 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<ClientError>())
             {
-                Some(ClientError::StartDisabled) => return Err(error),
+                Some(ClientError::StartDisabled(_)) => return Err(error),
                 Some(ClientError::Daemon(error)) => Some(error),
                 _ => None,
             };

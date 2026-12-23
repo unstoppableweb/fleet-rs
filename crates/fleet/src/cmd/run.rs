@@ -133,7 +133,7 @@ async fn connect_mcp_client(ctx: &Ctx, unavailable: &'static str) -> Result<flee
             Err(error)
                 if !matches!(
                     error.downcast_ref::<fleet_client::ClientError>(),
-                    Some(fleet_client::ClientError::StartDisabled)
+                    Some(fleet_client::ClientError::StartDisabled(_))
                 ) =>
             {
                 Err(anyhow::anyhow!(unavailable))

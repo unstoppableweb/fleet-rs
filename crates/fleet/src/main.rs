@@ -171,7 +171,7 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
-    if let Some(error @ fleet_client::ClientError::StartDisabled) = client_error {
+    if let Some(error @ fleet_client::ClientError::StartDisabled(_)) = client_error {
         let text = if as_json {
             serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})
                 .to_string()
