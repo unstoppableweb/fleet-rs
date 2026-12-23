@@ -30,7 +30,7 @@ use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
+use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life,
@@ -1625,16 +1625,43 @@ impl Inner {
         run.background_wait
             .take_if(|wait| matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
         run.wait_completion = None;
-        let (operation, mut ack, activation_checked) =
-            self.persist.settle_tracked(record.clone(), proof);
-
+        run.settlement_retry = proof
+            .and_then(SettlementProof::waiting)
+            .map(|_| Arc::default());
+        let ticket = self.persist.settle_tracked(record.clone(), proof);
+        let signal = run.settlement_retry.clone();
         let inner = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(inner.run_settlement(record, life, proof, ticket, exhausted, signal));
+    }
+
+    async fn run_settlement(
+        self: Arc<Self>,
+        record: Delegation,
+        life: Uuid,
+        proof: Option<SettlementProof>,
+        mut ticket: SettlementTicket,
+        exhausted: bool,
+        signal: Option<Arc<tokio::sync::Notify>>,
+    ) {
+        let inner = self;
+        let child = record.child;
+        let waiting = proof
+            .and_then(SettlementProof::waiting)
+            .zip(signal.as_ref())
+            .filter(|_| record.reason.as_deref() != Some("background_wait_timeout"));
+        let mut failures = 0_u32;
+        let mut backoff = REPORT_READ_RETRY_MIN;
+        loop {
+            let (operation, mut ack, activation_checked) = ticket;
             let generation = GenerationId::from(&record);
             let same_run = |run: &super::state::Run| {
                 run.settlement_pending
-                    && run.turn_life == life
                     && GenerationId::from(&run.rec) == generation
+                    && match (&signal, &run.settlement_retry) {
+                        (Some(ours), Some(active)) => Arc::ptr_eq(ours, active),
+                        (None, None) => run.turn_life == life,
+                        _ => false,
+                    }
             };
             let ack_result = tokio::time::timeout(SETTLEMENT_ACK_BUDGET, &mut ack).await;
             let mut verdict = if let Ok(Ok(verdict)) = ack_result {
@@ -1659,8 +1686,11 @@ impl Inner {
                     });
                     let mut observed = None;
                     if let Some(mut end) = waiting
-                        && let Ok(Some(owner)) =
-                            store.read(move |db| owner_snapshot(db, child)).await
+                        && let Some(Ok(Some(owner))) = inner
+                            .deps
+                            .shutdown
+                            .run_until_cancelled(store.read(move |db| owner_snapshot(db, child)))
+                            .await
                         && owner.phase == OwnerPhase::WaitExpiring
                         && owner.turn == Some(end.turn)
                         && owner.wait.map(EndEvidence::Waiting) == Some(end.evidence)
@@ -1692,12 +1722,14 @@ impl Inner {
                 {
                     return;
                 }
-                tracing::error!(
-                    ?generation,
-                    ?operation,
-                    ?verdict,
-                    "storage_error: exact settlement unconfirmed; keeping the charge"
-                );
+                if verdict != SettlementCommit::Refused || waiting.is_none() {
+                    tracing::error!(
+                        ?generation,
+                        ?operation,
+                        ?verdict,
+                        "storage_error: exact settlement unconfirmed; keeping the charge"
+                    );
+                }
                 let waiters = inner
                     .state
                     .lock()
@@ -1747,6 +1779,34 @@ impl Inner {
             };
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
+            if verdict == SettlementCommit::Refused
+                && let Some((original, signal)) = waiting
+            {
+                failures = failures.saturating_add(1);
+                if failures.is_power_of_two() {
+                    tracing::warn!(?generation, failures, "retrying refused wait settlement");
+                }
+                let next =
+                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
+                let retry = tokio::select! {
+                    biased;
+                    () = inner.deps.shutdown.cancelled() => None,
+                    retry = next => retry,
+                };
+                if let Some(next) = retry {
+                    ticket = next;
+                    continue;
+                }
+                let mut state = inner.state.lock();
+                if !inner.closing()
+                    && let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
+                {
+                    run.retire_wait_settlement();
+                }
+                #[cfg(test)]
+                inner.gates.settlement_exit.signal(child);
+                return;
+            }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let waiters = std::mem::take(&mut run.settlement_waiters);
@@ -1780,7 +1840,90 @@ impl Inner {
             if exhausted && confirmed {
                 post_exhausted.await;
             }
-        });
+            break;
+        }
+    }
+
+    async fn retry_wait_settlement(
+        self: &Arc<Self>,
+        record: &Delegation,
+        original: OwnedEnd,
+        retry: &tokio::sync::Notify,
+        same_run: impl Fn(&super::state::Run) -> bool,
+        delay: &mut Duration,
+    ) -> Option<SettlementTicket> {
+        use fleet_store::broker_delivery::{WaitingTurn, WakeReservation};
+
+        let child = record.child;
+        let EndEvidence::Waiting(wait) = original.evidence else {
+            return None;
+        };
+        let store = &self.deps.store;
+        while self.state.lock().runs.get(&child).is_some_and(&same_run) {
+            let notified = tokio::select! {
+                biased;
+                () = retry.notified() => true,
+                elapsed = self.retry_report_read(delay) => {
+                    elapsed.then_some(())?;
+                    false
+                }
+            };
+            #[cfg(test)]
+            self.gates
+                .settlement_trigger
+                .pause_with(child, notified)
+                .await;
+            let Ok(snapshot) = store.read(move |db| owner_snapshot(db, child)).await else {
+                continue;
+            };
+            let owner = snapshot?;
+            let claim = {
+                let state = self.state.lock();
+                let run = state.runs.get(&child).filter(|run| same_run(run))?;
+                let mut end = run.owned_wait?;
+                if self.closing()
+                    || end.turn != original.turn
+                    || end.evidence != original.evidence
+                    || end.key.incarnation != original.key.incarnation
+                    || owner.key.incarnation != original.key.incarnation
+                    || owner.key.generation != Some(record.generation)
+                    || owner.key.generation != original.key.generation
+                    || owner.key.parent != Some(record.parent)
+                    || owner.key.parent_incarnation != original.key.parent_incarnation
+                    || owner.turn != Some(original.turn)
+                    || owner.wait != Some(wait)
+                {
+                    return None;
+                }
+                if owner.reopening || owner.provider_fence.is_some() || run.wake_undo.is_some() {
+                    continue;
+                }
+                match owner.phase {
+                    OwnerPhase::Waiting | OwnerPhase::WaitExpiring | OwnerPhase::WaitClosed => {
+                        if owner.key.revision < end.key.revision {
+                            continue;
+                        }
+                        end.key = owner.key;
+                        let proof = Some(SettlementProof::Turn(end));
+                        return Some(self.persist.settle_tracked(record.clone(), proof));
+                    }
+                    OwnerPhase::Reserved if notified || !run.matches_owner(owner.key) => continue,
+                    OwnerPhase::Reserved => WakeReservation {
+                        operation: run.wake_operation?,
+                        receiver: child,
+                        predecessor: end.key,
+                        waiting: WaitingTurn {
+                            stamp: end.turn,
+                            wait,
+                        },
+                        reservation: owner.key.reservation?,
+                    },
+                    _ => return None,
+                }
+            };
+            let _ = self.restore_continuation(&claim, None).await;
+        }
+        None
     }
 
     async fn read_settlement_verdict(
@@ -2231,6 +2374,7 @@ impl Inner {
                 run.unresolved_delivery.clear();
                 run.settling = false;
                 run.settlement_pending = false;
+                run.settlement_retry = None;
                 run.resume_after_stop = false;
                 run.pending_end = None;
                 run.reset_turns(false);

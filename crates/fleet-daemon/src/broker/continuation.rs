@@ -269,14 +269,16 @@ impl Inner {
         source: Option<Continuation<'_>>,
     ) -> ServiceResult<Option<WakeReservation>> {
         let child = attempt.key.child;
+        let operation = Uuid::now_v7();
         let (proof, end) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let run = state
                 .runs
-                .get(&child)
+                .get_mut(&child)
                 .filter(|run| attempt.can_send(run) && run.admits(source))
                 .ok_or_else(stale)?;
             let grant = run.reservation.as_ref().ok_or_else(stale)?;
+            run.wake_operation = Some(operation);
             (grant.proof(), run.owned_wait)
         };
         let Some(end) = end else {
@@ -286,7 +288,7 @@ impl Inner {
             return Err(stale());
         };
         let wake = WakeReservation {
-            operation: Uuid::now_v7(),
+            operation,
             receiver: child,
             predecessor: end.key,
             waiting: WaitingTurn {
@@ -322,7 +324,7 @@ impl Inner {
             let run = state
                 .runs
                 .get_mut(&session)
-                .filter(|run| run.matches_owner(reserved))
+                .filter(|run| run.matches_owner(reserved) && run.wake_undo.is_none())
                 .ok_or_else(stale)?;
             run.wake_undo = Some(WakeUndo {
                 notify,
@@ -446,6 +448,9 @@ impl Inner {
                 .reopened
                 .filter(|key| key.revision > revision)
                 .map_or(restored, |key| *key);
+            if let Some(retry) = &run.settlement_retry {
+                retry.notify_one();
+            }
             if let Some(outcome) = undo.settlement {
                 run.settlement_pending = false;
                 settlement = Some((outcome, *end));
