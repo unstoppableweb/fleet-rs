@@ -1277,7 +1277,7 @@ impl Inner {
         if owned {
             let mirror = &project.mirror_path;
             let _guard = self.deps.git.lock_repo(mirror).await;
-            if let Some(admin) = worktree::Registration::missing(mirror, &row.path).await {
+            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
                 self.pruner.request(project.id, mirror.clone(), admin);
             }
         }
