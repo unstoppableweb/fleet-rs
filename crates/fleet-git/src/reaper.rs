@@ -823,12 +823,12 @@ pub(crate) async fn rename_checked(
                 return Err(rustix::io::Errno::STALE.into());
             }
             if let Some(pin) = pin {
+                use rustix::fs::{RenameFlags, renameat_with};
                 let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
                 let dir = fleet_core::attachment::paths::open_directory(parent)?;
                 let leaf = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
                 pin.check_unlocked()?;
                 pin.verify(&dir, leaf)?;
-                use rustix::fs::{RenameFlags, renameat_with};
                 return renameat_with(&dir, leaf, root.as_ref(), name, RenameFlags::NOREPLACE)
                     .map_err(Into::into);
             }
