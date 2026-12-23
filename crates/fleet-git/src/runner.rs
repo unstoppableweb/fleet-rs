@@ -498,7 +498,7 @@ impl GitRunner {
         permit
     }
 
-    fn command(&self, call: &GitCall, mutating: bool) -> Command {
+    fn command(&self, call: &GitCall, mutating: bool) -> Result<Command, GitError> {
         let cfg = &self.inner.cfg;
         let mut cmd = Command::new(&cfg.git_bin);
         if !cfg.fsmonitor {
@@ -516,10 +516,7 @@ impl GitRunner {
         cmd.arg("-c").arg("core.longpaths=true");
         if let Some(dir) = &call.git_dir {
             let mut arg = OsString::from("--git-dir=");
-            #[cfg(windows)]
-            arg.push(crate::strip_verbatim_path(dir));
-            #[cfg(not(windows))]
-            arg.push(dir);
+            arg.push(crate::git_path_arg(dir)?);
             cmd.arg(arg);
         }
         cmd.args(&call.args);
@@ -568,7 +565,7 @@ impl GitRunner {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
-        cmd
+        Ok(cmd)
     }
 
     fn argv(call: &GitCall) -> String {
@@ -625,13 +622,13 @@ impl GitRunner {
             )
         })?;
         #[cfg(not(windows))]
-        let mut child = self
-            .command(call, mutating)
-            .spawn()
-            .map_err(|source| GitError::Spawn {
-                argv: Self::argv(call),
-                source,
-            })?;
+        let mut child =
+            self.command(call, mutating)?
+                .spawn()
+                .map_err(|source| GitError::Spawn {
+                    argv: Self::argv(call),
+                    source,
+                })?;
         #[cfg(windows)]
         let mut spawned = self
             .spawn_windows_child(
@@ -814,10 +811,11 @@ impl GitRunner {
         let cancellation_error =
             || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
         let mut setup_reap_pending = false;
+        let cmd = self.command(call, mutating)?;
         let setup_state = Arc::new(SetupState::new(slot));
         let mut cancel_guard = SetupCancelGuard::new(Arc::clone(&setup_state));
         let mut spawn_handle = GroupGuard::spawn_and_attach_suspended(
-            self.command(call, mutating),
+            cmd,
             Arc::clone(&setup_state),
             Some(Arc::clone(&self.inner)),
         );

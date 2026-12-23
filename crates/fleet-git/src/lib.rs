@@ -192,6 +192,151 @@ pub(crate) mod win_path {
     pub(crate) fn path_key_exact(path: &Path) -> PathBuf {
         PathBuf::from(OsString::from_wide(&normalize_key_wide(path)))
     }
+
+    fn is_dos_device_name(seg: &[u16]) -> bool {
+        let stem = seg
+            .iter()
+            .position(|&u| u == u16::from(b'.'))
+            .map_or(seg, |dot| &seg[..dot]);
+        let end = stem
+            .iter()
+            .rposition(|&u| u != u16::from(b' '))
+            .map_or(0, |i| i + 1);
+        let stem = &stem[..end];
+        if !(3..=4).contains(&stem.len()) {
+            return false;
+        }
+        let mut a = [0u8; 4];
+        for (dst, &u) in a.iter_mut().zip(stem) {
+            let Ok(b) = u8::try_from(u) else {
+                return false;
+            };
+            *dst = b.to_ascii_uppercase();
+        }
+        matches!(
+            &a[..stem.len()],
+            b"CON"
+                | b"PRN"
+                | b"AUX"
+                | b"NUL"
+                | [b'C', b'O', b'M', b'1'..=b'9']
+                | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+    }
+
+    pub(crate) fn git_path_arg(path: &Path) -> Result<PathBuf, crate::GitError> {
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let err = |why: &str| {
+            Err(crate::GitError::InvalidInput(format!(
+                "{why}: {}",
+                path.display()
+            )))
+        };
+        let (bs, sl, dot, sp, col) = (
+            u16::from(b'\\'),
+            u16::from(b'/'),
+            u16::from(b'.'),
+            u16::from(b' '),
+            u16::from(b':'),
+        );
+        let plain: &[u16] = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
+            return err("Windows network path is unsupported for git");
+        } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+            match &raw[4..] {
+                r if r.len() >= 3 && is_drive_prefix(r) && r[2] == bs && !raw.contains(&sl) => r,
+                _ => return err("Windows verbatim path is unsupported for git"),
+            }
+        } else if raw.len() >= 2 && (raw[0] == bs || raw[0] == sl) && (raw[1] == bs || raw[1] == sl)
+        {
+            return err("Windows network or device path is unsupported for git");
+        } else {
+            &raw
+        };
+
+        let mut first = true;
+        for seg in plain
+            .split(|&u| u == bs || u == sl)
+            .filter(|s| !s.is_empty())
+        {
+            if (std::mem::take(&mut first) && seg.len() == 2 && is_drive_prefix(seg))
+                || seg == [dot]
+                || seg == [dot, dot]
+            {
+                continue;
+            }
+            if seg.contains(&col) {
+                return err("Windows path component contains a colon");
+            }
+            if matches!(seg.last().copied(), Some(u) if u == dot || u == sp) {
+                return err("Windows path component ends with a dot or space");
+            }
+            if is_dos_device_name(seg) {
+                return err("Windows path contains a reserved device name");
+            }
+        }
+        if plain.len() > crate::MAX_WIN_GIT_PATH_UNITS {
+            return err(&format!(
+                "Windows path length {} exceeds the {}-character limit for git",
+                plain.len(),
+                crate::MAX_WIN_GIT_PATH_UNITS
+            ));
+        }
+        Ok(PathBuf::from(OsString::from_wide(plain)))
+    }
+
+    pub(crate) fn git_clone_source_arg(source: &str) -> Result<OsString, crate::GitError> {
+        let is_scp = !source.starts_with(r"\\")
+            && !source.starts_with("//")
+            && source
+                .find(':')
+                .is_some_and(|i| i >= 2 && !source[..i].contains(['\\', '/']));
+        if source.contains("://") || is_scp {
+            return Ok(OsString::from(source));
+        }
+        git_path_arg(Path::new(source)).map(PathBuf::into_os_string)
+    }
+}
+
+/// Maximum plain Windows path length (UTF-16 code units) passed to Git CLI
+/// arguments (`worktree add`, `clone --bare`, and `--git-dir`).
+pub const MAX_WIN_GIT_PATH_UNITS: usize = 200;
+
+/// Validates a path for a Git CLI argument and converts a Windows verbatim
+/// drive path (`\\?\C:\...`) to its plain form (`C:\...`).
+///
+/// # Errors
+///
+/// On Windows, returns [`GitError::InvalidInput`] before Git starts for
+/// `\\?\UNC\...`, network or device prefixes (`\\.\`, `//?/`, `//./`, `\\`,
+/// `//`), non-drive colons, components ending in a dot or space, reserved DOS
+/// device names, or paths exceeding [`MAX_WIN_GIT_PATH_UNITS`].
+pub fn git_path_arg(path: &std::path::Path) -> Result<std::path::PathBuf, GitError> {
+    #[cfg(windows)]
+    {
+        win_path::git_path_arg(path)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_owned())
+    }
+}
+
+/// Validates a `git clone` source argument, leaving remote URLs unchanged and
+/// normalizing local Windows paths via [`git_path_arg`].
+///
+/// # Errors
+///
+/// Returns [`GitError::InvalidInput`] when a local Windows path fails
+/// [`git_path_arg`].
+pub fn git_clone_source_arg(source: &str) -> Result<std::ffi::OsString, GitError> {
+    #[cfg(windows)]
+    {
+        win_path::git_clone_source_arg(source)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(std::ffi::OsString::from(source))
+    }
 }
 
 pub(crate) fn path_key(path: &std::path::Path) -> std::path::PathBuf {
@@ -487,5 +632,183 @@ mod win_path_tests {
                 "{keep}"
             );
         }
+    }
+
+    #[test]
+    fn git_path_arg_strips_drive_verbatim_and_refuses_unsafe_windows_paths() {
+        use crate::{MAX_WIN_GIT_PATH_UNITS, git_clone_source_arg, git_path_arg};
+
+        assert_eq!(
+            git_path_arg(Path::new(r"\\?\C:\work\repo")).unwrap(),
+            PathBuf::from(r"C:\work\repo")
+        );
+        // Exact boundary: 200 UTF-16 code units allowed, 201 refused.
+        let at_limit = format!(r"\\?\C:\{}", "a".repeat(MAX_WIN_GIT_PATH_UNITS - 3));
+        assert_eq!(
+            git_path_arg(Path::new(&at_limit))
+                .unwrap()
+                .to_string_lossy()
+                .len(),
+            MAX_WIN_GIT_PATH_UNITS
+        );
+        let over_limit = format!(r"\\?\C:\{}", "a".repeat(MAX_WIN_GIT_PATH_UNITS - 2));
+        let err = git_path_arg(Path::new(&over_limit))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("200") && err.contains(&over_limit), "{err}");
+
+        for bad in [
+            r"\\?\UNC\server\share\repo",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
+            r"\\?\C:/work/repo",
+            r"\\.\pipe\foo",
+            r"\\.\C:\foo",
+            r"//?/C:/foo",
+            r"//?/UNC/server/share",
+            r"//./pipe/foo",
+            r"\\server\share\repo",
+            r"//server/share/repo",
+            r"\\?\C:\work\trail.",
+            r"\\?\C:\work\trail \child",
+            r"C:\work\CON",
+            r"\\?\C:\work\nul.txt\repo",
+            r"C:\work\com1",
+            r"C:\work\LPT9.tar.gz",
+            r"C:\work\aux .txt",
+            r"C:\work\con:$DATA",
+            r"C:\work\a:b",
+        ] {
+            let e = git_path_arg(Path::new(bad)).unwrap_err().to_string();
+            assert!(e.contains(bad), "missing path in error for {bad}: {e}");
+        }
+        for ok in [
+            r"C:\work\console",
+            r"C:\work\com0",
+            r"C:\work\lpt10",
+            r"C:\work\.\..\ok",
+        ] {
+            assert!(git_path_arg(Path::new(ok)).is_ok(), "{ok}");
+        }
+        // Remote URLs pass through clone source arg untouched; local verbatim paths strip.
+        for remote in [
+            "https://github.com/org/con.git",
+            "ssh://git@github.com/org/con.git",
+            "git@github.com:org/con.git",
+            "file:///C:/work/repo",
+        ] {
+            assert_eq!(git_clone_source_arg(remote).unwrap(), OsStr::new(remote));
+        }
+        assert_eq!(
+            git_clone_source_arg(r"\\?\C:\work\src").unwrap(),
+            OsStr::new(r"C:\work\src")
+        );
+        for bad_src in [
+            r"\\?\UNC\server\share\src",
+            r"\\server\share\src",
+            r"//server/share/src",
+        ] {
+            assert!(git_clone_source_arg(bad_src).is_err(), "{bad_src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn real_windows_git_accepts_verbatim_paths_and_refuses_bad_paths_before_spawn() {
+        use crate::{GitCall, GitError, GitRunner, Priority, RunnerConfig, mirror, seed, worktree};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        assert!(root.to_string_lossy().starts_with(r"\\?\"));
+        let (r, p, main_ref) = (
+            GitRunner::new(RunnerConfig::default()),
+            Priority::Interactive,
+            "refs/remotes/origin/main",
+        );
+
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let src_plain = strip_verbatim_path(&src);
+        std::fs::write(src.join("README.md"), b"hello\n").unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "Test"],
+            &["add", "."],
+            &["commit", "-m", "init"],
+        ] {
+            r.run(GitCall::new(args.iter().copied()).cwd(&src_plain))
+                .await
+                .unwrap();
+        }
+
+        // clone --bare with verbatim source and verbatim mirror succeeds.
+        let (mirror_dir, src_str) = (root.join("mirror.git"), src.to_string_lossy().into_owned());
+        let outcome = mirror::clone_mirror(&r, &src_str, &mirror_dir)
+            .await
+            .unwrap();
+        assert_eq!(outcome.default_branch, "main");
+
+        // --git-dir with verbatim mirror succeeds.
+        let tip = r
+            .run(GitCall::new(["rev-parse", "--verify", main_ref]).git_dir(&mirror_dir))
+            .await
+            .unwrap();
+        assert_ne!(tip.stdout_trimmed(), "");
+
+        // worktree add with verbatim mirror and verbatim checkout path succeeds.
+        let wt_dir = root.join("wt-1");
+        worktree::add(&r, &mirror_dir, &wt_dir, "feat-1", main_ref, p)
+            .await
+            .unwrap();
+        assert!(wt_dir.join(".git").is_file() && wt_dir.join("README.md").is_file());
+
+        // seed_mirror with verbatim seed and verbatim mirror succeeds.
+        let (seeded_mirror, url) = (
+            root.join("seeded.git"),
+            "https://example.invalid/org/repo.git",
+        );
+        for args in [
+            &["remote", "add", "origin", url][..],
+            &["update-ref", main_ref, "HEAD"],
+            &["symbolic-ref", "refs/remotes/origin/HEAD", main_ref],
+        ] {
+            r.run(GitCall::new(args.iter().copied()).cwd(&src_plain))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            seed::seed_mirror(&r, url, &src, &seeded_mirror)
+                .await
+                .unwrap()
+                .default_branch,
+            "main"
+        );
+
+        // Refused paths fail with InvalidInput before spawning any git process.
+        let spawned_before = r.stats().spawned_total;
+        let long_wt = PathBuf::from(format!(
+            r"\\?\C:\{}",
+            "x".repeat(crate::MAX_WIN_GIT_PATH_UNITS)
+        ));
+        for bad in [
+            PathBuf::from(r"\\?\UNC\server\share\wt"),
+            root.join("bad."),
+            root.join("con"),
+            long_wt,
+        ] {
+            assert!(matches!(
+                worktree::add(&r, &mirror_dir, &bad, "never", main_ref, p).await,
+                Err(GitError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                mirror::clone_mirror(&r, &src_str, &bad).await,
+                Err(GitError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                r.run(GitCall::new(["rev-parse", "--git-dir"]).git_dir(&bad))
+                    .await,
+                Err(GitError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(r.stats().spawned_total, spawned_before);
     }
 }

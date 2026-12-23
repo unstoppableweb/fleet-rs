@@ -111,6 +111,7 @@ async fn checkout(
     priority: Priority,
     reply: &mut tokio::sync::oneshot::Sender<Result<(), GitError>>,
 ) -> Result<(), GitError> {
+    let git_path = crate::git_path_arg(path)?;
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => return Err(GitError::PathExists(path.to_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -147,7 +148,7 @@ async fn checkout(
         }
         let call = || {
             GitCall::new(["worktree", "add", "--quiet"])
-                .arg(path)
+                .arg(&git_path)
                 .arg(branch)
                 .git_dir(mirror)
                 .priority(priority)

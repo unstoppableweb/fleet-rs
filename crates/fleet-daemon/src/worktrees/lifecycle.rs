@@ -402,6 +402,11 @@ impl Inner {
         base_branch: Option<CompactString>,
     ) -> ServiceResult<Worktree> {
         let parent = self.deps.paths.worktrees.join(project.slug.as_str());
+        if let Some(s) = &slug {
+            fleet_git::git_path_arg(&parent.join(s.as_str())).map_err(map_git)?;
+        } else {
+            fleet_git::git_path_arg(&parent).map_err(map_git)?;
+        }
         tokio::fs::create_dir_all(&parent)
             .await
             .map_err(|e| ServiceError::internal(format!("create {}: {e}", parent.display())))?;
@@ -413,6 +418,7 @@ impl Inner {
         for _ in 0..MAX_SLUG_ATTEMPTS {
             let slug = slug.clone().unwrap_or_else(Slug::generate);
             let path = parent.join(slug.as_str());
+            fleet_git::git_path_arg(&path).map_err(map_git)?;
             if tokio::fs::symlink_metadata(&path).await.is_ok() {
                 if explicit {
                     let message = format!("path already exists: {}", path.display());
@@ -1156,5 +1162,105 @@ impl Inner {
             }
         }
         self.pruner.request(project.id, project.mirror_path.clone());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_path_tests {
+    use super::*;
+    use fleet_core::{
+        ProjectId,
+        model::{ProjectSource, ProjectState, WorktreeReuse},
+    };
+    use fleet_protocol::error::ErrorCode;
+    use fleet_store::Page;
+
+    #[tokio::test]
+    async fn refused_worktree_path_writes_no_database_row() {
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let mut paths = crate::Paths::new(home.path());
+        paths.worktrees = home
+            .path()
+            .join("w".repeat(55))
+            .join("w".repeat(55))
+            .join("w".repeat(55));
+        let k = crate::Kernel::open(
+            paths,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+
+        let src = home.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("README.md"), b"hi\n").unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "Test"],
+            &["add", "."],
+            &["commit", "-m", "init"],
+        ] {
+            k.deps
+                .git
+                .run(GitCall::new(args.iter().copied()).cwd(&src))
+                .await
+                .unwrap();
+        }
+
+        let pid = ProjectId::new();
+        let mirror_path = k.deps.paths.repos.join(format!("{pid}.git"));
+        mirror::clone_mirror(&k.deps.git, &src.to_string_lossy(), &mirror_path)
+            .await
+            .unwrap();
+        let project = Project {
+            id: pid,
+            slug: Slug::parse("demo").unwrap(),
+            name: "demo".into(),
+            source: ProjectSource::Local { path: src },
+            mirror_path,
+            default_branch: "main".into(),
+            local_repo: None,
+            state: ProjectState::Ready,
+            created_at: Timestamp::now(),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        k.deps
+            .store
+            .write(WriteCmd::UpsertProject(project))
+            .await
+            .unwrap();
+
+        let key = "refused-create-key";
+        let mut ctx = crate::ctx::RequestCtx::internal();
+        ctx.meta.idempotency_key = Some(key.into());
+        let err = k
+            .worktrees
+            .create(&ctx, pid, Some(Slug::parse("wt1").unwrap()), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+        assert!(
+            !k.deps.paths.worktrees.join("demo").exists(),
+            "refused path must not create parent directory"
+        );
+
+        let rows = k
+            .deps
+            .store
+            .read(move |c| fleet_store::worktrees::list_by_project(c, pid, &Page::default(), false))
+            .await
+            .unwrap();
+        assert!(rows.rows.is_empty(), "expected no worktree rows: {rows:?}");
+        let op_key = ledger::ledger_key(KIND_CREATE, &ctx).unwrap();
+        assert!(
+            ledger::lookup(&k.deps.store, &op_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
