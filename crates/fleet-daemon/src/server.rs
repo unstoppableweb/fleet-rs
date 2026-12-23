@@ -1230,11 +1230,17 @@ impl Server {
             None,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
         .await
     }
 
     #[cfg(windows)]
+    #[cfg_attr(
+        test,
+        expect(clippy::too_many_arguments, reason = "Windows test hooks")
+    )]
     async fn publish_ipc_with_hooks(
         paths: &crate::config::Paths,
         info: &fleet_protocol::DaemonInfo,
@@ -1243,6 +1249,7 @@ impl Server {
         mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
         #[cfg(test)] before_rotate_return: Option<Box<dyn FnOnce() + Send>>,
         #[cfg(test)] on_rotate_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
+        #[cfg(test)] on_sessions: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         let token = files::new_token();
         files::write_atomic_in_dir(
@@ -1313,9 +1320,23 @@ impl Server {
                 ));
             }
         };
-        Self::finalize_ipc(paths, &socket_buf, info, mcp_http, lock, listener, token)
+        Self::finalize_ipc(
+            paths,
+            &socket_buf,
+            info,
+            mcp_http,
+            lock,
+            listener,
+            token,
+            #[cfg(test)]
+            on_sessions,
+        )
     }
 
+    #[cfg_attr(
+        all(test, windows),
+        expect(clippy::too_many_arguments, reason = "Windows test hook")
+    )]
     fn finalize_ipc(
         paths: &crate::config::Paths,
         socket: &Path,
@@ -1324,6 +1345,9 @@ impl Server {
         lock: InstanceLock,
         listener: Listener,
         token: String,
+        #[cfg(all(test, windows))] on_sessions: Option<
+            Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+        >,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         // From here on the guard removes the socket if anything below fails.
         #[cfg(windows)]
@@ -1382,6 +1406,14 @@ impl Server {
             pid = info.pid,
             "fleetd listening"
         );
+        #[cfg(all(test, windows))]
+        if let Some(hook) = on_sessions {
+            hook().map_err(|source| ServerError::Io {
+                context: "record the shared terminal session in",
+                path: paths.run_dir.clone(),
+                source,
+            })?;
+        }
         let sessions = peer::sessions_at_start(
             &paths.run_dir,
             #[cfg(windows)]
@@ -2050,6 +2082,7 @@ mod win_tests {
                     release_rx.recv().unwrap();
                 })),
                 Some(dropped_tx),
+                None,
             )
             .await
         });
@@ -2121,6 +2154,7 @@ mod win_tests {
                 release_rx.recv().unwrap();
             })),
             Some(dropped_tx),
+            None,
         ));
 
         let wake = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
@@ -2413,5 +2447,60 @@ mod win_tests {
         let perm_err = pin_run_dir_under(&hh, lf, &rh, &p.run_dir).unwrap_err();
         let pd = ErrorKind::PermissionDenied;
         assert!(matches!(perm_err, ServerError::Io { ref source, .. } if source.kind() == pd));
+    }
+
+    #[tokio::test]
+    async fn sessions_at_start_failure_rolls_back_rotated_startup_and_restarts() {
+        use win_pipe::{BindError, BindStage};
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let (p, mut calls) = (crate::config::Paths::new(d.path()), 0usize);
+        let info = fleet_protocol::DaemonInfo {
+            pid: 1,
+            version: "t".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let (disc, lock) = (
+            p.discovery.clone(),
+            InstanceLock::acquire(&p).await.unwrap(),
+        );
+        let deny = || {
+            BindError(
+                BindStage::AnchorCreate,
+                std::io::Error::from_raw_os_error(5),
+            )
+        };
+        let err = Server::publish_ipc_with_hooks(
+            &p,
+            &info,
+            None,
+            lock,
+            |pipe| {
+                calls += 1;
+                if calls == 1 {
+                    Err(deny())
+                } else {
+                    win_pipe::WinPipeListener::bind(pipe)
+                }
+            },
+            None,
+            None,
+            Some(Box::new(move || {
+                assert!(disc.exists());
+                Err(std::io::Error::other("sessions failure"))
+            })),
+        )
+        .await;
+        assert!(matches!(err, Err(ServerError::Io { .. })) && calls == 2);
+        assert!(
+            !p.discovery.exists()
+                && !p.pipe_name.exists()
+                && !p.run_dir.join("starting.json").exists()
+        );
+        assert_eq!(std::fs::read(p.run_dir.join("fleetd.lock")).unwrap(), b"");
+        let lock2 = InstanceLock::acquire(&p).await.unwrap();
+        let (_l, files, _, _) = Server::publish_ipc(&p, &info, None, lock2).await.unwrap();
+        assert!(p.discovery.exists() && p.pipe_name.exists());
+        drop(files);
     }
 }
