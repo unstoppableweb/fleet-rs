@@ -338,10 +338,8 @@ pub(super) async fn drive(
                     if let agent_client_protocol::RawJsonRpcResponse::Error { error, .. } = response
                         && let Some(publications) = publications
                     {
-                        let bounded = super::agent_message(&error.message);
-                        if bounded.len() != error.message.len() {
-                            error.message = bounded.to_owned();
-                        }
+                        let bounded = super::agent_message(&error.message).to_owned();
+                        error.message = bounded;
                         publications.redact(&mut error.message);
                         if let agent_client_protocol::schema::MaybeUndefined::Value(data) =
                             &mut error.data
