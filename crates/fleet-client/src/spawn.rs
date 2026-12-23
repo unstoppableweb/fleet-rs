@@ -59,6 +59,9 @@ const EXIT_GRACE: Duration = Duration::from_secs(3);
 /// Delay bounds while polling for the socket.
 const POLL_START: Duration = Duration::from_millis(10);
 const POLL_MAX: Duration = Duration::from_millis(100);
+/// Fresh budget for classifying the Windows instance lock after a connect attempt.
+#[cfg(windows)]
+pub const FALLBACK_CLASSIFY_BUDGET: Duration = Duration::from_millis(500);
 /// Bytes of the daemon's stderr quoted in errors.
 const LOG_TAIL: u64 = 2048;
 
@@ -787,10 +790,18 @@ async fn connect_or_spawn_inner(
     };
     #[cfg(windows)]
     let mut retry_delay = POLL_START;
+    // Without a start, outdated discovery needs the final lock check, also when
+    // a later connection attempt uses up the remaining time.
+    #[cfg(windows)]
+    let mut classify = false;
     loop {
         match tokio::time::timeout_at(deadline, connect_before(connector, deadline, &mut budget))
             .await
         {
+            #[cfg(windows)]
+            Err(_) if classify => break,
+            #[cfg(windows)]
+            Ok(Err(ClientError::Timeout { .. })) if classify && Instant::now() >= deadline => break,
             Err(_) => return Err(timeout_error()),
             Ok(Err(ClientError::Timeout { .. })) if Instant::now() >= deadline => {
                 return Err(timeout_error());
@@ -799,7 +810,9 @@ async fn connect_or_spawn_inner(
             Ok(Err(error)) if budget.spent() => return Err(error),
             Ok(Err(error)) if budget.token_rotated && should_retry_connect(&error, &mut budget) => {
             }
-            Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
+            Ok(Err(ClientError::NotRunning(path)))
+                if !spawn.no_start && connector.is_session_home() =>
+            {
                 return Err(ClientError::NotRunningForSessionHome(path));
             }
             Ok(Err(error)) if error.is_not_running() => break,
@@ -812,14 +825,35 @@ async fn connect_or_spawn_inner(
                         ClientError::Io { source, .. } if source.raw_os_error() == Some(32)
                     ) =>
             {
-                if Instant::now() >= deadline {
+                classify |= spawn.no_start && error.is_outdated_discovery();
+                if Instant::now() >= deadline && !classify {
                     return Err(timeout_error());
                 }
                 tokio::time::sleep_until((Instant::now() + retry_delay).min(deadline)).await;
+                if classify && Instant::now() >= deadline {
+                    break;
+                }
                 retry_delay = (retry_delay * 3 / 2).min(POLL_MAX);
             }
             Ok(Err(error)) => return Err(error),
         }
+    }
+
+    if spawn.no_start {
+        // Discovery or the socket can disappear before the instance lock is released.
+        #[cfg(windows)]
+        let locked = {
+            let fresh = Instant::now() + FALLBACK_CLASSIFY_BUDGET;
+            let holder = read_final_handoff_lock_holder_until(paths, fresh, &timeout_error).await?;
+            live_lock_is_held(&holder)?
+        };
+        #[cfg(not(windows))]
+        let locked = paths.daemon_is_locked()?;
+        return Err(if locked {
+            ClientError::NotAcceptingConnections
+        } else {
+            ClientError::StartDisabled(connector.is_session_home())
+        });
     }
 
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
@@ -1965,6 +1999,40 @@ mod tests {
         if !current_process_in_job() {
             run_case("ok", true);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_no_start_classifies_after_outdated_discovery() {
+        use fleet_core::win_ipc_acl as acl;
+        use std::sync::{Arc, atomic::Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        crate::tests::write_private_test_file(
+            &paths.discovery,
+            br#"{"pid":1,"started_at":0,"version":"fake","protocol":{"min":1,"max":1},
+                 "socket":"\\\\.\\pipe\\fleetd-0123456789abcdef"}"#,
+        );
+        let lock = acl::open_private_file(&paths.run_dir.join("fleetd.lock"), true).unwrap();
+        assert!(acl::try_lock_range(&lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
+        let connector = Connector::new(paths, crate::ConnectOptions::default());
+        let mut opts = SpawnOptions::default().timeout(Duration::from_secs(1));
+        opts.no_start = true;
+        let hook = Arc::new(WaitHook::default());
+        hook.pause.store(true, Ordering::Release);
+        let start = Instant::now();
+        let mut result =
+            Box::pin(WAIT_HOOK.scope(hook.clone(), connect_or_spawn_inner(&connector, &opts, 0)));
+        tokio::select! {
+            early = &mut result => panic!("expected final lock probe, got {early:?}"),
+            () = hook.n[2].notified() => {}
+        }
+        assert!(start.elapsed() >= opts.timeout);
+        drop(lock);
+        hook.n[3].notify_one();
+        let error = result.await.unwrap_err().to_string();
+        assert!(error.contains("starting it is disabled"), "{error}");
     }
 
     #[cfg(windows)]

@@ -77,6 +77,12 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   and the marker PID until ready (including on Windows during a pipe rotation
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
+- **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
+  uses the existing connection attempt and skips launch admission. A missing
+  daemon returns exit `3` with `daemon_not_running` on stderr in JSON mode.
+  A held instance lock without a serving socket is a connection failure.
+  A CLI MCP server applies the same policy on tool calls and reconnects.
+  Pass the flag for fail-closed behavior with older clients, which ignore the variable.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)
