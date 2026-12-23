@@ -981,7 +981,11 @@ impl CodexDriver {
                 NotFound => format!(
                     "cannot carry thread `{source}` over to the new plugin selection: its history file was not found under CODEX_HOME"
                 ),
-                LimitReached(root) => format!("The rollout search reached its limit in {root}."),
+                LimitReached(root) => format!(
+                    "Fleet reached its search limit of {budget} entries in the {root} history \
+                     folder before finding this conversation's history. Move old files out of \
+                     that folder, or start a new session."
+                ),
                 Unreadable(root) => format!("Cannot complete the rollout search in {root}."),
                 InvalidId => "Use a canonical lowercase UUID for the thread ID.".to_owned(),
             };
