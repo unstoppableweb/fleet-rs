@@ -407,14 +407,14 @@ async fn remove_atomically_scrubs_session_and_project_selections() {
 
     let conn = rusqlite::Connection::open(rig.dir.path().join("fleet.db")).unwrap();
     conn.execute_batch(
-        "CREATE TRIGGER remove_selection AFTER DELETE ON mcp_servers BEGIN
-         DELETE FROM plugin_selections WHERE scope = 'project'; END;",
+        "CREATE TRIGGER skip_selection BEFORE UPDATE ON plugin_selections
+         WHEN OLD.scope = 'project' BEGIN SELECT RAISE(IGNORE); END;",
     )
     .unwrap();
     let error = rig.service.remove(server_name("demo")).await.unwrap_err();
     assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
     assert_eq!(rig.service.list().await.unwrap().len(), 1);
-    conn.execute_batch("DROP TRIGGER remove_selection").unwrap();
+    conn.execute_batch("DROP TRIGGER skip_selection").unwrap();
     drop(conn);
     rig.service.remove(server_name("demo")).await.unwrap();
 

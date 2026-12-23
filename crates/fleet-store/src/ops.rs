@@ -3108,8 +3108,8 @@ impl Op {
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
                      WHERE scope = ?1 AND scope_id = ?2",
                 )?.execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?;
-                if *required && rows == 0 {
-                    return Err(StoreError::Constraint("plugin selection no longer exists".into()));
+                if rows == 0 && (*required || crate::plugins::selection(conn, *scope)?.is_some()) {
+                    return Err(StoreError::Constraint("plugin selection update failed".into()));
                 }
                 rows
             }
