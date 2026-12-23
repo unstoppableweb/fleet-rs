@@ -5250,11 +5250,18 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged. On Windows, the sweep detects
-     active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target, inspecting each process's live
-     duplicated working-directory handle and 128-bit directory file identity,
-     and walking handle-relative components without following reparse points),
+     stop reuse and leave the old row unchanged. On Windows, the sweep checks
+     executable and live working-directory holders (matching Linux and macOS;
+     processes holding only open file handles or non-cwd directory handles are
+     outside the sweep scope and, when `git` hits a held file during reset,
+     reuse fails closed with the row marked `Failed` and the directory kept).
+     The Windows sweep resolves local disk roots to their validated
+     `HarddiskVolume` target, pins a read-attributes checkout root handle
+     across the scan and re-verifies its 128-bit directory file identity before
+     returning (dropping the handle before `git` runs), inspects each process's
+     live duplicated working-directory handle and 128-bit directory file
+     identity, walks handle-relative components without following reparse
+     points under a single overall sweep deadline and explicit loop bounds,
      reports each PID, executable image name, and static refusal reason for
      unverified processes, and returns conflict without terminating processes.
      Only processes proven to have exited, proven to belong to a different
@@ -5268,9 +5275,10 @@ updates instead:
      empty, drifted, or unverified live working-directory handle, denied
      handle-relative path traversal, or network or directory-mounted volume
      working directory) is classified as `Unknown` and refuses reuse. An
-     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
-     incomplete ancestor walk (for example, a recycled launcher PID) also
-     refuses reuse.
+     empty, truncated, self-missing, duplicate-PID, or unrepresentable-PID
+     snapshot, a sweep timeout or cancellation, a changed checkout root
+     identity, an unconverged rescan, or an incomplete ancestor walk (for
+     example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -5279,7 +5287,11 @@ updates instead:
      rank, a new id, branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
      `WorktreeUpserted(new)`.
-  7. The reset: quit any in-progress operation, disable a sparse checkout and
+  7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
+     run a locked pre-reset holder sweep, run the reset steps under the held
+     lock, and run a locked post-reset holder sweep before dropping the lock
+     and marking the row `Ready`. Quit any in-progress
+     operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch --discard-changes`,
      `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
