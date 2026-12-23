@@ -808,6 +808,7 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
         let Some(path) = seed_from else {
             return Ok(Seeding::Off);
         };
@@ -837,6 +838,9 @@ impl Inner {
             Ok(git_path) => {
                 Self::check_candidates(&git_path, true, dirs, canonicalize_candidate).await?;
                 Ok(Seeding::Use(canon))
+            }
+            Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => {
+                Err(checkout_io_error(path, &e))
             }
             Err(e) => Ok(Seeding::Missing(format!(
                 "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
@@ -3746,10 +3750,32 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(matches!(
-            Inner::resolve_seed_against(&remote, Some(&dot), dirs).await,
-            Ok(Seeding::Missing(note)) if note.contains("cloning from the network instead")
-        ));
+        let (bad, unc) = (root_canon.join("b"), root_canon.join("u"));
+        std::fs::create_dir_all(bad.join(".git")).unwrap();
+        std::fs::write(bad.join(".git/config"), "[core]\nworktree = x\n").unwrap();
+        std::fs::create_dir_all(&unc).unwrap();
+        std::fs::write(unc.join(".git"), "gitdir: \\\\s\\sh\\r\n").unwrap();
+        let r = |p| Inner::resolve_seed_against(&remote, Some(p), dirs);
+        for (s, w) in [
+            (&dot, "local drive"),
+            (&bad, fleet_import::WINDOWS_GIT_CONFIG_ERROR),
+            (&unc, "local drive"),
+        ] {
+            let e = r(s).await.unwrap_err();
+            assert!(e.code == ErrorCode::InvalidRequest && e.message.contains(w));
+        }
+        let no = root_canon.join("n");
+        let (u, m) = (r(&plain).await, r(&no).await);
+        assert!(matches!(u, Ok(Seeding::Use(_))) && matches!(m, Ok(Seeding::Missing(_))));
+        let f = Inner::try_seed_with(
+            "https://e.invalid/r.git",
+            &bad,
+            |d| async move { stored_git_path(&d).await },
+            |_| async { panic!() },
+            || async {},
+        )
+        .await;
+        assert!(matches!(f, SeedTry::Fallback(_)));
     }
 
     #[cfg(windows)]
