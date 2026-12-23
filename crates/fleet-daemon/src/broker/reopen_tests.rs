@@ -17355,7 +17355,7 @@ enum RecoveryProof {
 }
 
 async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<RecoveryProof>) {
-    steer_exit(batches, restart, "legacy").await;
+    Box::pin(steer_exit(batches, restart, "legacy")).await;
 }
 macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) => {
     #[tokio::test] async fn $name() { $(steer_exit($count, None, $cause).await;)+ }
