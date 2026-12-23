@@ -465,7 +465,7 @@ impl ImportService {
                 Ok(out)
             })
             .await?;
-        let plugins = self
+        let plugins: HashMap<_, _> = self
             .deps
             .plugins
             .list()
@@ -486,12 +486,20 @@ impl ImportService {
         let ledger_home = canonical_home.clone();
         let scan = Arc::clone(scan);
         let source = kind.as_str();
-        let (ledger_index, occupied) = tokio::task::spawn_blocking(move || {
-            let index = wrapper::read_ledger_index_in_home(&ledger_home, source);
-            (index, wrapper::occupied(&ledger_home, &scan.items))
-        })
-        .await
-        .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
+        let (ledger_index, conflicts, plugins, configured_staging) =
+            tokio::task::spawn_blocking(move || {
+                let index = wrapper::read_ledger_index_in_home(&ledger_home, source);
+                let staging = index.staging_path.as_deref().unwrap_or(&configured_staging);
+                let conflicts =
+                    wrapper::conflicts(&ledger_home, &scan.items, &index.names, |name| {
+                        plugins.get(name).is_some_and(|entry| {
+                            wrapper::owns(entry, name, staging, &configured_staging)
+                        })
+                    });
+                (index, conflicts, plugins, configured_staging)
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
         let staging = ledger_index
             .staging_path
             .unwrap_or_else(|| wrapper::source_dir(&canonical_home, kind.as_str()));
@@ -517,7 +525,7 @@ impl ImportService {
             staging,
             configured_staging,
             ledgers: ledger_index.items,
-            occupied,
+            conflicts,
             rejected_ledgers: ledger_index.rejected,
             staging_ledger_error: ledger_index.staging_error,
             home: canonical_home,
@@ -764,6 +772,12 @@ mod tests {
             wrapper
         }
 
+        async fn skill_conflict(&self, ids: &[ImportItemId], want: &[&str]) {
+            self.assert_conflict(ids, want, &[]).await;
+            let dry = self.apply(ids, true).await;
+            assert_eq!(dry.results[0].outcome, ImportOutcome::Skipped);
+        }
+
         async fn assert_conflict(&self, ids: &[ImportItemId], want: &[&str], forbid: &[&str]) {
             let plan = self.scan().await;
             let report = self.apply(ids, false).await;
@@ -850,6 +864,52 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_conflict_after_failed_cleanup() {
+        use std::fs;
+
+        let env = CanopyEnv::open(&[], None).await;
+        let ids = [ImportItemId::from("skill:custom:app/demo")];
+        let path = "imports/canopy/canopy-custom-skills";
+        let skill = env.canopy.join("skills/custom%3Aapp/demo");
+        let faults = [skill.join("fail-cleanup"), skill.join("fail-open")];
+        for file in &faults {
+            fs::write(file, "fault").unwrap();
+        }
+        let first = env.apply(&ids, false).await;
+        assert_eq!(first.results[0].outcome, ImportOutcome::Failed);
+        let message = first.results[0].message.as_ref().unwrap();
+        for part in ["copying the skill", "cleaning up the batch", path] {
+            assert!(message.contains(part), "{message}");
+        }
+        for file in faults {
+            fs::remove_file(file).unwrap();
+        }
+        env.skill_conflict(&ids, &[path, "remove", "rescan"]).await;
+        fs::remove_dir_all(env.home.join(path)).unwrap();
+        let retry = env.apply(&ids, false).await;
+        assert_eq!(retry.results[0].outcome, ImportOutcome::Imported);
+    }
+
+    #[tokio::test]
+    async fn wrapper_checks_tree_and_manifest_before_import() {
+        use std::fs;
+
+        let env = CanopyEnv::open(&[], None).await;
+        let ids = [ImportItemId::from("skill:custom:app/demo")];
+        let first = env.apply(&ids, false).await;
+        assert_eq!(first.results[0].outcome, ImportOutcome::Imported);
+        let tree = env.home.join("imports/canopy/canopy-custom-skills/plugin");
+        let manifest = tree.join(".claude-plugin/plugin.json");
+        fs::rename(&manifest, tree.join("saved")).unwrap();
+        fs::create_dir(manifest).unwrap();
+        env.skill_conflict(&ids, &["staging path"]).await;
+        fs::rename(&tree, tree.with_extension("saved")).unwrap();
+        fs::write(tree, "not a directory").unwrap();
+        env.skill_conflict(&ids, &["staging path"]).await;
+    }
+
     #[tokio::test]
     async fn wrapper_lookup_respects_disk_case() {
         use std::fs;
@@ -864,11 +924,7 @@ mod tests {
             return;
         }
         let ids = [ImportItemId::from("skill:custom:app/demo")];
-        env.assert_conflict(&ids, &["rescan"], &[]).await;
-        assert_eq!(
-            env.apply(&ids, true).await.results[0].outcome,
-            ImportOutcome::Skipped
-        );
+        env.skill_conflict(&ids, &["rescan"]).await;
         let saved = staging.join("saved");
         fs::rename(&alias, &saved).unwrap();
         assert_eq!(
@@ -877,6 +933,7 @@ mod tests {
         );
         fs::rename(staging.join(name), staging.join("original")).unwrap();
         fs::rename(saved, &alias).unwrap();
+        env.skill_conflict(&ids, &["name differs"]).await;
         assert!(env.kernel.deps.plugins.remove(name).await.is_err());
         assert!(alias.is_dir());
     }

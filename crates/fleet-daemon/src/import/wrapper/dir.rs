@@ -59,16 +59,38 @@ impl Dir {
             return Err(ErrorKind::InvalidInput.into());
         }
         let file = self.open(name, true, exclusive)?;
-        let child = Arc::new(Self {
+        let child = Self {
             file,
             parent: Some((self.clone(), name.to_owned())),
             #[cfg(unix)]
             home: None,
             #[cfg(windows)]
             _pins: None,
-        });
-        child.verify()?;
-        Ok(child)
+        };
+        if let Err(error) = child.verify() {
+            if exclusive {
+                #[cfg(windows)]
+                return Err(win::delete_handle_on_error(&child.file, error));
+                #[cfg(unix)]
+                if let (Ok(named), Ok(held)) = (
+                    fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW),
+                    fs::fstat(&child.file),
+                ) && named.st_dev == held.st_dev
+                    && named.st_ino == held.st_ino
+                {
+                    let _ = fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR);
+                }
+            }
+            return Err(error);
+        }
+        #[cfg(windows)]
+        if exclusive {
+            return Ok(Arc::new(Self {
+                file: self.repin(name, child.file, true)?,
+                ..child
+            }));
+        }
+        Ok(Arc::new(child))
     }
 
     pub(super) fn verify(&self) -> io::Result<()> {
@@ -92,11 +114,17 @@ impl Dir {
                     return Err(io::Error::other("staging directory changed"));
                 }
             }
+            #[cfg(test)]
+            if name == "fail-verify" {
+                return Err(ErrorKind::InvalidData.into());
+            }
             #[cfg(windows)]
-            crate::win_fs::check_existing_leaf(
-                name.as_ref(),
-                &crate::win_fs::long_leaf_name_from_handle(&self.file)?,
-            )?;
+            if !win::path_eq_ci(
+                Path::new(name),
+                Path::new(&crate::win_fs::long_leaf_name_from_handle(&self.file)?),
+            ) {
+                return Err(io::Error::other("short filename alias"));
+            }
             parent.verify()?;
         }
         Ok(())
@@ -107,6 +135,10 @@ impl Dir {
             return Err(io::Error::other("staged directory too deep"));
         }
         for name in self.names()? {
+            #[cfg(test)]
+            if name == "fail-cleanup" {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             let directory = self.is_dir(&name)?;
             if directory {
                 self.child(&name, false)?.walk(remove, depth + 1)?;
@@ -127,12 +159,12 @@ impl Dir {
             if !cfg!(any(target_os = "macos", target_os = "linux")) {
                 return Err(ErrorKind::Unsupported.into());
             }
-            parent.publish(&name, target, true)?;
+            parent.publish(&name, &parent, target, true)?;
             dir.file
         };
         #[cfg(windows)]
         let file = {
-            let pin = parent.repin(&name, dir.file, win::DELETE)?;
+            let pin = parent.repin(&name, dir.file, false)?;
             win::rename_handle_to(&pin, &parent.file, target.as_ref(), false)?;
             pin
         };
@@ -146,7 +178,7 @@ impl Dir {
         });
         if let Err(error) = held.verify() {
             #[cfg(unix)]
-            parent.publish(target, &name, true)?;
+            parent.publish(target, &parent, &name, true)?;
             #[cfg(windows)]
             win::rename_handle_to(&held.file, &parent.file, name.as_ref(), false)?;
             return Err(error);
@@ -174,32 +206,47 @@ impl Dir {
         let mut file = self.open(&scratch, false, true)?;
         let written = file.write_all(bytes);
         drop(file);
-        let result = written.and_then(|()| self.publish(&scratch, name, false));
+        let result = written.and_then(|()| self.publish(&scratch, self, name, false));
         if result.is_err() {
             self.unlink(&scratch, false)?;
         }
         result
     }
 
-    pub(super) fn publish(&self, scratch: &str, name: &str, directory: bool) -> io::Result<()> {
+    pub(super) fn publish(
+        &self,
+        scratch: &str,
+        dest: &Self,
+        name: &str,
+        directory: bool,
+    ) -> io::Result<()> {
         self.verify()?;
+        dest.verify()?;
         if self.is_dir(scratch)? != directory {
             return Err(io::Error::other("staging entry changed"));
+        }
+        #[cfg(test)]
+        if name == "fail-publish"
+            && let Some((_, from)) = &self.parent
+            && (from == "skills" || from.starts_with(super::SCRATCH))
+        {
+            return Err(ErrorKind::PermissionDenied.into());
         }
         #[cfg(unix)]
         {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if directory {
-                let dir = &self.file;
                 let flags = fs::RenameFlags::NOREPLACE;
-                return Ok(fs::renameat_with(dir, scratch, dir, name, flags)?);
+                return Ok(fs::renameat_with(
+                    &self.file, scratch, &dest.file, name, flags,
+                )?);
             }
-            Ok(fs::renameat(&self.file, scratch, &self.file, name)?)
+            Ok(fs::renameat(&self.file, scratch, &dest.file, name)?)
         }
         #[cfg(windows)]
         win::rename_handle_to(
             &self.movable(scratch, directory)?,
-            &self.file,
+            &dest.file,
             name.as_ref(),
             !directory,
         )
@@ -320,21 +367,36 @@ impl Dir {
         )
     }
 
-    fn repin(&self, name: &str, file: File, extra: u32) -> io::Result<File> {
-        let anchor = win::reopen_dir_handle_no_follow(&file, win::DIR_READ_ACCESS, win::SHARE_ALL)?;
+    fn repin(&self, name: &str, file: File, created: bool) -> io::Result<File> {
+        let reopen = |dir: &File, extra| {
+            win::reopen_dir_handle_no_follow(dir, win::DIR_READ_ACCESS | extra, win::SHARE_ALL)
+        };
+        let anchor = reopen(&file, 0).inspect_err(|_| {
+            if created {
+                let _ = win::delete_handle(&file);
+            }
+        })?;
         drop(file);
-        let pin = win::open_child_no_follow(
+        let extra = if created { 0 } else { win::DELETE };
+        win::open_child_no_follow(
             &self.file,
             name.as_ref(),
             win::DIR_READ_ACCESS | extra,
             win::SHARE_NO_DELETE,
             ChildDisposition::OpenExisting,
             ChildKind::Directory,
-        )?;
-        if win::file_identity(&pin)?.stable_id()? != win::file_identity(&anchor)?.stable_id()? {
-            return Err(io::Error::other("staging directory changed"));
-        }
-        Ok(pin)
+        )
+        .and_then(|pin| {
+            if win::file_identity(&pin)?.stable_id()? != win::file_identity(&anchor)?.stable_id()? {
+                return Err(io::Error::other("staging directory changed"));
+            }
+            Ok(pin)
+        })
+        .inspect_err(|_| {
+            if created && let Ok(held) = reopen(&anchor, win::DELETE) {
+                let _ = win::delete_handle(&held);
+            }
+        })
     }
 
     pub(super) fn open(&self, name: &str, directory: bool, create: bool) -> io::Result<File> {
@@ -354,18 +416,13 @@ impl Dir {
         } else {
             (ChildDisposition::OpenExisting, access)
         };
-        let file = win::open_child_no_follow(
+        win::open_child_no_follow(
             &self.file,
             name.as_ref(),
             access,
             win::SHARE_NO_DELETE,
             disposition,
             kind,
-        )?;
-        if directory && create {
-            self.repin(name, file, 0)
-        } else {
-            Ok(file)
-        }
+        )
     }
 }
