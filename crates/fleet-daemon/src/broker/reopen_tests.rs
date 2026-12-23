@@ -10919,7 +10919,7 @@ async fn person_send_checks_crash_receipts_before_routing() {
                 .await
                 .unwrap();
         store.close().await.unwrap();
-        assert!(errors.is_empty());
+        assert_eq!(errors.len(), 0);
 
         let ctx = RequestCtx {
             caller: crate::ctx::Caller::Person,
@@ -10962,7 +10962,7 @@ async fn person_send_checks_crash_receipts_before_routing() {
                 match stage {
                     "before" | "claimed" | "unsent" if waiting && parked => {
                         assert!(matches!(result,
-                        Err(error) if error.message.starts_with("receiver_busy:")))
+                        Err(error) if error.message.starts_with("receiver_busy:")));
                     }
                     "before" | "claimed" | "unsent" => assert!(matches!(result, Ok(None))),
                     "committed" => assert!(matches!(result,
