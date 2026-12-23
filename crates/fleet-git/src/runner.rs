@@ -504,6 +504,11 @@ impl GitRunner {
         if !cfg.fsmonitor {
             cmd.arg("-c").arg("core.fsmonitor=false");
         }
+        if call.priority == Priority::Background {
+            // Git reads the index with up to 20 threads. A background scan of
+            // many worktrees must leave the processors to the user's work.
+            cmd.arg("-c").arg("core.preloadIndex=false");
+        }
         if cfg.disable_hooks {
             // Git for Windows recognizes lowercase `nul` (uppercase `NUL` fails
             // with EINVAL in config/hook path checks); Unix uses `/dev/null`.
