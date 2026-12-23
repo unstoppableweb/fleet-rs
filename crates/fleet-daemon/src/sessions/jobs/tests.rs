@@ -417,6 +417,132 @@ async fn timeout_reaps_before_releasing_capacity() {
     rig.drained();
 }
 
+async fn recorded_job(
+    rig: &Rig,
+) -> (
+    RunningJob,
+    fleet_store::Store,
+    impl Future<Output = ()> + use<>,
+) {
+    let store = fleet_store::Store::open(
+        rig.home.path().join("jobs.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let (hold, released) = JobHold::for_test(store.clone());
+    hold.record().await.unwrap();
+    let job = RunningJob {
+        revoked: rig.revoked.clone(),
+        owner_stop: CancellationToken::new(),
+        hold: Some(hold),
+        permit: Reservation {
+            open: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            global: rig.pool.slots.clone().try_acquire_owned().unwrap(),
+        },
+    };
+    (job, store, released)
+}
+
+async fn recorded(store: &fleet_store::Store) -> bool {
+    store
+        .read(|conn| fleet_store::kv::has_prefix(conn, "agent-job:"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn completed_child_keeps_its_result_and_record() {
+    let rig = Rig::new();
+    let (job, store, released) = recorded_job(&rig).await;
+    let child = rig
+        .pool
+        .supervisor
+        .spawn(SpawnSpec::new("/bin/sh").args(["-c", "exit 7"]))
+        .unwrap();
+    child.wait().await.unwrap();
+    job.owner_stop.cancel();
+    let result = shutdown_for(&child, Ok(Status::Stopped)).await;
+    assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
+    job.finish(child, &result).await;
+    assert!(recorded(&store).await);
+    assert!(released.now_or_never().is_none());
+    rig.drained();
+}
+
+#[tokio::test]
+async fn first_shutdown_cause_decides_the_record() {
+    for expected in [Ok(Status::Stopped), Err(stopped()), Ok(Status::TimedOut)] {
+        let rig = Rig::new();
+        let (job, store, released) = recorded_job(&rig).await;
+        let gate = rig.home.path().join("gate");
+        make_fifo(&gate).await;
+        let child = rig
+            .pool
+            .supervisor
+            .spawn(SpawnSpec::new("/bin/cat").arg(gate).stdin(StdioMode::Null))
+            .unwrap();
+        let owner_first = expected == Ok(Status::Stopped);
+        if expected.is_err() {
+            rig.revoked.cancel();
+        }
+        job.owner_stop.cancel();
+        let deadline = if expected == Ok(Status::TimedOut) {
+            Instant::now() - Duration::from_secs(1)
+        } else {
+            Instant::now() + LIFETIME
+        };
+        let result = job.wait(&child, &rig.pool, deadline).await;
+        assert!(child.try_status().is_some());
+        rig.revoked.cancel();
+        rig.pool.close();
+        job.finish(child, &result).await;
+        assert_eq!(result, expected);
+        assert_eq!(recorded(&store).await, !owner_first);
+        assert_eq!(released.now_or_never().is_some(), owner_first);
+        rig.drained();
+    }
+}
+
+#[tokio::test]
+async fn pending_reap_defers_notice_grace() {
+    let mut rig = Rig::new();
+    rig.pool.simulate_reap_timeout = true;
+    let (job, store, released) = recorded_job(&rig).await;
+    let gate = rig.home.path().join("gate");
+    make_fifo(&gate).await;
+    let child = rig
+        .pool
+        .supervisor
+        .spawn(SpawnSpec::new("/bin/cat").arg(&gate).stdin(StdioMode::Null))
+        .unwrap();
+    job.owner_stop.cancel();
+    let output = collect(
+        child,
+        Instant::now() + LIFETIME,
+        job,
+        rig.pool.clone(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.status, Status::ReapUnconfirmed);
+    tokio::pin!(released);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(16)).await;
+    assert!(released.as_mut().now_or_never().is_none());
+    tokio::time::resume();
+    tokio::fs::write(gate, []).await.unwrap();
+    let all = rig.pool.slots.acquire_many(64);
+    drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+    rig.drained();
+    assert!(recorded(&store).await);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(14)).await;
+    assert!(released.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_mins(1)).await;
+    timeout(Duration::from_secs(1), released).await.unwrap();
+}
+
 #[tokio::test]
 async fn unconfirmed_reap_outlives_close() {
     for cancel in [false, true] {

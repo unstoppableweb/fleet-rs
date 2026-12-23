@@ -80,6 +80,17 @@ impl Actor {
 }
 
 impl Hold {
+    #[cfg(test)]
+    pub(in crate::sessions) fn for_test(store: Store) -> (Self, impl Future<Output = ()>) {
+        let mut holds = Holds::default();
+        let hold = Self {
+            key: "agent-job:test:job".into(),
+            store,
+            release: holds.insert(),
+        };
+        (hold, async move { holds.released().await })
+    }
+
     pub(in crate::sessions) async fn reserve(live: &Live, id: String) -> ServiceResult<Self> {
         live.call(|reply| Command::HoldJob { id, reply })
             .await

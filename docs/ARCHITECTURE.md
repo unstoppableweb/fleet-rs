@@ -6364,8 +6364,11 @@ The worker commits a `kv` record before spawn. Its key is
 `agent-job:<session ID>:<job ID>` and its value is the start time in Unix
 milliseconds (signed little-endian 64-bit integer). It contains no command,
 environment or output. A failed spawn or a confirmed stop by the job owner
-removes the record. Other ends leave it for notice delivery. If no notice
-turn starts within 15 minutes of exit, the hold expires but the record stays
+removes the record. Other ends leave it for notice delivery. The worker
+uses the supervisor result and the first selected shutdown cause for both
+the record and the hold. The hold stays with the waiter until it observes
+exit or a permanent wait error. If no notice turn starts within 15 minutes
+of that result, the hold expires but the record stays
 for the next resume. This change does not enable notice delivery, change
 delegate waits or alter the park behavior of legacy `fleet bg` jobs.
 

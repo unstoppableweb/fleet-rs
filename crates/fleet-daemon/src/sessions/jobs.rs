@@ -9,7 +9,9 @@ use std::time::Duration;
 use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
 use fleet_core::{SessionId, WorktreeId};
-use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{
+    Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
+};
 use fleet_protocol::request::BackgroundAction;
 use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{ErrorCode, EventBody};
@@ -585,11 +587,11 @@ impl Registry {
                 .try_acquire_owned()
                 .map_err(|_| full())?,
         };
-        let stop = self.stop.child_token();
-        let cancel_job = stop.clone();
+        let stop = self.stop.clone();
+        let cancel_job = CancellationToken::new();
+        let owner_stop = cancel_job.clone();
         let (notify, started) = oneshot::channel();
         let job_id = key.id.clone();
-        let revoked = self.stop.clone();
         let worker = tokio::spawn(async move {
             let hold = if let Some(live) = live {
                 tokio::select! {
@@ -671,19 +673,13 @@ impl Registry {
             };
             let deadline = Instant::now() + limit;
             let _ = notify.send(agent);
-            let shutdown = pool.shutdown.clone();
-            let result = collect(child, deadline, stop, pool, permit, agent).await;
-            if let Some(hold) = hold {
-                if matches!(&result, Ok(output) if output.status == Status::Stopped)
-                    && !revoked.is_cancelled()
-                    && !shutdown.is_cancelled()
-                {
-                    hold.discard().await;
-                } else {
-                    hold.ended();
-                }
-            }
-            result
+            let job = RunningJob {
+                revoked: stop,
+                owner_stop,
+                permit,
+                hold,
+            };
+            collect(child, deadline, job, pool, agent).await
         });
         self.active.push(Slot {
             key: key.clone(),
@@ -852,71 +848,96 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
+struct RunningJob {
+    revoked: CancellationToken,
+    owner_stop: CancellationToken,
+    permit: Reservation,
+    hold: Option<JobHold>,
+}
+
+impl RunningJob {
+    async fn wait(&self, child: &Child, pool: &Pool, deadline: Instant) -> ServiceResult<Status> {
+        let cause = tokio::select! {
+            biased;
+            result = child.wait() => return Ok(match result {
+                Ok(exit) => Status::Exit(exit.into()),
+                Err(_) => Status::ReapUnconfirmed,
+            }),
+            () = self.revoked.cancelled() => Err(stopped()),
+            () = pool.shutdown.cancelled() => Err(stopped()),
+            () = tokio::time::sleep_until(deadline) => Ok(Status::TimedOut),
+            () = self.owner_stop.cancelled() => Ok(Status::Stopped),
+        };
+        #[cfg(test)]
+        if pool.simulate_reap_timeout {
+            return Ok(Status::ReapUnconfirmed);
+        }
+        shutdown_for(child, cause).await
+    }
+
+    async fn finish(self, child: Child, result: &ServiceResult<Status>) {
+        let Self { permit, hold, .. } = self;
+        if matches!(result, Ok(Status::ReapUnconfirmed)) {
+            tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
+            tokio::spawn(async move {
+                if child.wait().await.is_err() {
+                    tracing::warn!("background job reap failed; forfeiting both capacity slots");
+                    permit.forget();
+                }
+                if let Some(hold) = hold {
+                    hold.ended();
+                }
+            });
+        } else if let Some(hold) = hold {
+            if matches!(result, Ok(Status::Stopped)) {
+                hold.discard().await;
+            } else {
+                hold.ended();
+            }
+        }
+    }
+}
+
+async fn shutdown_for(child: &Child, cause: ServiceResult<Status>) -> ServiceResult<Status> {
+    if let Ok(outcome) = child.shutdown(ShutdownLadder::default()).await {
+        if outcome.stage == ShutdownStage::AlreadyExited {
+            return Ok(Status::Exit(outcome.kind()));
+        }
+    } else if !matches!(
+        timeout(Duration::from_millis(250), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        return Ok(Status::ReapUnconfirmed);
+    }
+    cause
+}
+
 async fn collect(
     mut child: Child,
     deadline: Instant,
-    stop: CancellationToken,
+    job: RunningJob,
     pool: Pool,
-    permit: Reservation,
     agent: bool,
 ) -> ServiceResult<Output> {
     let pipe = child.take_stdout().ok_or_else(failed)?;
-    let wait = async {
-        let expired = tokio::select! {
-            biased;
-            () = stop.cancelled() => false,
-            () = pool.shutdown.cancelled() => false,
-            result = timeout_at(deadline, child.wait()) => match result {
-                Ok(Ok(exit)) => return Ok(Status::Exit(exit.into())),
-                Ok(Err(_)) => return Ok(Status::ReapUnconfirmed),
-                Err(_) => true,
-            },
-        };
-        let shutdown = async {
-            #[cfg(test)]
-            if pool.simulate_reap_timeout {
-                return false;
-            }
-            child.shutdown(ShutdownLadder::default()).await.is_ok()
-        };
-        if !shutdown.await {
-            let reap = timeout(Duration::from_millis(250), child.wait()).await;
-            if !matches!(reap, Ok(Ok(_))) {
-                return Ok(Status::ReapUnconfirmed);
-            }
-        }
-        if expired {
-            Ok(Status::TimedOut)
-        } else if agent {
-            Ok(Status::Stopped)
-        } else {
-            Err(stopped())
-        }
-    };
     let mut bytes = Vec::with_capacity(TAIL);
     let (status, stdout_cut) = {
+        let wait = job.wait(&child, &pool, deadline);
         let read = drain(pipe, &mut bytes);
         tokio::pin!(wait, read);
         tokio::select! {
             status = &mut wait => {
                 let cut = timeout(Duration::from_millis(250), read).await.unwrap_or(true);
-                (status?, cut)
+                (status, cut)
             }
-            cut = &mut read => (wait.await?, cut),
+            cut = &mut read => (wait.await, cut),
         }
     };
     let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
     let mut stderr = child.stderr_tail();
     let stderr_cut = child.stderr_truncated();
-    if status == Status::ReapUnconfirmed {
-        tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
-        tokio::spawn(async move {
-            if child.wait().await.is_err() {
-                tracing::warn!("background job reap failed; forfeiting both capacity slots");
-                permit.forget();
-            }
-        });
-    }
+    job.finish(child, &status).await;
+    let status = status?;
     Ok(Output {
         expires: Instant::now() + RETENTION,
         agent,
