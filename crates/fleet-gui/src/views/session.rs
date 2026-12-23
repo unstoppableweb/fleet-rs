@@ -145,7 +145,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                     "sandbox_permissions" if value == "require_escalated" => "Elevated rights",
                     "elevated" if value == true => "Elevated rights",
                     "grantRoot" if raw.is_some() => "Write access",
-                    "fileSystem" if value.is_object() => "Extra file access",
+                    _ if key.ends_with("ermissions") && value.is_object() => "Extra access",
                     _ => {
                         fields.push(format!("{}: {value}", key.escape_debug()));
                         continue;
@@ -3893,7 +3893,7 @@ mod tests {
     fn approval_marks_wider_access_after_the_command() {
         let request = sample::approval_with(serde_json::json!({
             "command": "make", "dangerouslyDisableSandbox": true, "cwd": "/other",
-            "networkApprovalContext": {"host": "build.example"}, "grantRoot": "/out"
+            "networkApprovalContext": {"host": "build.example"}, "permissions": {"a": "/out"}
         }));
         let text = approval_text(&request, Path::new("/work"), false);
         assert_eq!(text.main, "make");
