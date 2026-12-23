@@ -1558,9 +1558,17 @@ fn card(method: &str, mut params: Value, item: &Value, label: Option<&str>) -> V
     params["threadId"] = json!("t");
     replay.feed(&json!({"id":1, "method":method, "params":params}));
     let input = requested_subject(&replay).3;
-    assert!(input.to_string().len() <= 256 * 1024);
+    let Some(EventKind::ApprovalRequested { request }) = replay.events.last() else {
+        panic!("missing approval");
+    };
+    assert!(serde_json::to_vec(request).unwrap().len() <= 256 * 1024);
     let options = replay.shared.take_all_pending().remove(0).1.options;
-    assert_eq!(options[0].effect, DecisionEffect::AllowOnce);
+    assert_eq!(options, request.options);
+    if input["! Not shown"].is_string() {
+        assert_eq!(options.len(), 1);
+    } else {
+        assert_eq!(options[0].effect, DecisionEffect::AllowOnce);
+    }
     assert_eq!(options.last().unwrap().effect, DecisionEffect::DenyOnce);
     let found = options.iter().find(|opt| opt.id == "allow_session");
     let want = label.map(|text| (text, DecisionEffect::AllowAlways));
@@ -1588,6 +1596,11 @@ fn session_choices_name_the_command_network_or_permission_grant() {
     check(json!({"command":"ls","cwd":"a\nb"}), None);
     let cut = check(json!({"command":"\n".repeat(300_000),"cwd":"/work"}), None);
     assert_eq!(cut["! Not shown"]["commandBytes"], 300_000);
+    assert_eq!(cut["cwd"], "/work");
+    let rights = json!({"fileSystem":{"write":["x".repeat(300_000)]}});
+    let params = json!({"command":"ls","cwd":"/work","additionalPermissions":rights});
+    let denied = check(params, None);
+    assert!(denied["! Not shown"].as_str().unwrap().contains("Deny"));
     let params = json!({"cwd":"/work", "permissions":{"network":{"enabled":true}}});
     let label = Some("Allow these permissions for this session");
     let method = "item/permissions/requestApproval";
@@ -1613,6 +1626,10 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     let missing = call(&Value::Null, json!({}));
     assert_eq!(missing["arguments"], "Codex did not send the arguments");
     assert_eq!(missing["messageFromAgent"], "Read?");
+    let message = "m".repeat(150 * 1024);
+    let params = json!({"message":message,"_meta":{"codex_approval_kind":"mcp_tool_call"}});
+    let input = card("mcpServer/elicitation/request", params, &Value::Null, None);
+    assert_eq!(input["messageFromAgent"], message);
     let args = json!({"text":"🦀\"".repeat(50000)});
     let input = call(&Value::Null, json!({"tool_params":args}));
     let hidden = args.to_string().len() - input["arguments"].as_str().unwrap().len();
@@ -1643,7 +1660,11 @@ fn legacy_approvals_missing_changes_and_shortened_diffs() {
     assert_eq!(change["linesNotShown"], 10000 - shown);
     let file = |path| json!({"path":format!("{path:0128}"), "kind":{}, "diff":"X\n".repeat(1024)});
     item["changes"] = json!((0..2000).map(file).collect::<Vec<_>>());
-    let input = card(method, json!({"itemId":"f"}), &item, None);
+    let root = "/root".repeat(10_000);
+    let params = json!({"itemId":"f", "grantRoot":root});
+    let input = card(method, params, &item, None);
+    assert_eq!(input["grantRoot"], root);
+    assert_eq!(input["! Not shown"]["linesNotShown"], 2000 * 1024);
     let files = input["changes"].as_array().unwrap();
     assert!(!files.is_empty() && files.len() < 2000);
     assert_eq!(input["! Not shown"]["filesNotShown"], 2000 - files.len());

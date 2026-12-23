@@ -2111,7 +2111,7 @@ impl Engine {
                     tool_kind: ToolKind::Other,
                     input: json!({"messageFromAgent":e.message,"server":e.server_name, "tool":tool,
                         "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))}),
-                    title: e.message,
+                    title: "MCP tool call".to_owned(),
                 };
                 self.approval(
                     wire,
@@ -2262,14 +2262,24 @@ impl Engine {
         let request = RequestId::new();
         let item = self.norm.lookup(&codex_item);
         let mut options = kind.options();
-        if let ApprovalSubject::Tool { input, title, .. } = &mut subject {
-            let cut = crate::normalize::fit(input);
-            if cut {
-                *title = crate::normalize::preview(title).into_owned();
+        if let ApprovalSubject::Tool {
+            input, title, name, ..
+        } = &mut subject
+        {
+            if title.len() > 1024 {
+                title.truncate(title.floor_char_boundary(1021));
+                title.push('…');
             }
-            options.retain_mut(|opt| {
-                opt.id != "allow_session" || !cut && session_grant(&kind, input, opt).is_some()
-            });
+            let envelope = json!([request, turn, item, name, title, options]);
+            if let Some(cut) = crate::normalize::fit(input, envelope.to_string().len()) {
+                options.retain_mut(|opt| {
+                    opt.id != "allow_session" || !cut && session_grant(&kind, input, opt).is_some()
+                });
+            } else {
+                *name = "approval".into();
+                *title = "Requested rights too large to show".to_owned();
+                options.retain(|opt| opt.id == "deny");
+            }
         }
         if !codex_item.is_empty() {
             self.norm.awaiting_approval(Some(turn), &codex_item, out);

@@ -1248,22 +1248,23 @@ fn file_change_input(changes: &[FileUpdateChange]) -> Value {
         .iter()
         .map(|change| change_input(&change.path, &change.kind, &change.diff))
         .collect();
-    let mut input = json!({ "changes": changes });
-    fit(&mut input);
-    input
+    json!({ "changes": changes })
 }
 
-pub(crate) fn fit(input: &mut Value) -> bool {
+pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
     let limit = MAX_TEXT_BYTES - 1024;
-    let mut files = input["! Not shown"]["filesNotShown"].as_u64().unwrap_or(0);
-    let (mut lines, mut bytes, mut size) = (0, 0, 1);
+    let (mut files, mut lines, mut bytes, mut size) = (0, 0, 0, envelope + 1);
     let command = input["command"].as_str().map(str::len);
-    let Value::Object(fields) = input else {
-        return false;
-    };
-    fields.remove("! Not shown");
-    let (mut parts, mut sizes) = (Vec::new(), Vec::new());
-    for (key, value) in fields.iter_mut() {
+    let fields = input.as_object_mut()?;
+    let order = [
+        "arguments",
+        "reason",
+        "messageFromAgent",
+        "changes",
+        "command",
+    ];
+    let (mut parts, mut sizes) = (HashMap::new(), Vec::new());
+    for (key, value) in fields.iter() {
         size += key.len() + 4;
         if let Some(changes) = value.as_array().filter(|_| key == "changes") {
             sizes.extend(changes.iter().map(|file| file.to_string().len()));
@@ -1271,20 +1272,9 @@ pub(crate) fn fit(input: &mut Value) -> bool {
         } else {
             let text = value.to_string();
             size += text.len();
-            let last = ["cwd", "messageFromAgent", "command"].contains(&key.as_str());
-            let order = (last, key == "command", usize::MAX - text.len());
-            parts.push((order, value, text));
-        }
-    }
-    parts.sort_by_key(|part| part.0);
-    for ((last, ..), value, encoded) in parts {
-        if size > limit {
-            let text = value.as_str().filter(|_| last).unwrap_or(&encoded);
-            let room = limit.saturating_sub(size - encoded.len() + 2);
-            let end = text.floor_char_boundary(room / if last { 6 } else { 2 });
-            bytes += text.len() - end;
-            *value = json!(&text[..end]);
-            size = size - encoded.len() + value.to_string().len();
+            if !value.is_null() && order.contains(&key.as_str()) {
+                parts.insert(key.clone(), text);
+            }
         }
     }
     if let Some(Value::Array(changes)) = fields.get_mut("changes") {
@@ -1300,11 +1290,34 @@ pub(crate) fn fit(input: &mut Value) -> bool {
             }
             lines += file["linesNotShown"].as_u64().unwrap_or(0);
         }
-        while size > limit && !changes.is_empty() {
-            files += 1;
-            changes.pop();
-            size -= sizes[changes.len()] + usize::from(!changes.is_empty());
+    }
+    for key in order {
+        if size <= limit {
+            break;
         }
+        if key == "changes" {
+            if let Some(Value::Array(changes)) = fields.get_mut(key) {
+                while size > limit && !changes.is_empty() {
+                    files += 1;
+                    changes.pop();
+                    size -= sizes[changes.len()] + usize::from(!changes.is_empty());
+                }
+            }
+        } else if let Some(encoded) = parts.get(key) {
+            let value = fields.get_mut(key)?;
+            let raw = value.as_str().filter(|_| key != "arguments");
+            let text = raw.unwrap_or(encoded);
+            let room = limit.saturating_sub(size - encoded.len() + 2);
+            let end = text.floor_char_boundary(room / if raw.is_some() { 6 } else { 2 });
+            bytes += text.len() - end;
+            *value = json!(&text[..end]);
+            size = size - encoded.len() + value.to_string().len();
+        }
+    }
+    if size > limit {
+        let warning = "The requested rights are too large to show. Only Deny is available.";
+        *input = json!({"! Not shown":warning});
+        return None;
     }
     let cut = files + lines > 0 || bytes > 0;
     if cut {
@@ -1313,7 +1326,7 @@ pub(crate) fn fit(input: &mut Value) -> bool {
             "bytesNotShown":bytes, "commandBytes":command, "see":"Check the agent's files or tool call."}));
         fields.extend(rest);
     }
-    cut
+    Some(cut)
 }
 
 fn file_change_summary(changes: &[FileUpdateChange]) -> String {

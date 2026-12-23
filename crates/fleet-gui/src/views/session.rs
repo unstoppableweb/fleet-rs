@@ -167,6 +167,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                     "sandbox_permissions" if value == "require_escalated" => "Elevated rights",
                     "elevated" if value == true => "Elevated rights",
                     "grantRoot" if raw.is_some() => "Write access",
+                    "! Not shown" => "Not shown",
                     _ if key.ends_with("ermissions") && value.is_object() => "Extra access",
                     _ => {
                         fields.push(format!("{}: {value}", key.escape_debug()));
@@ -3975,8 +3976,10 @@ mod tests {
         let same = approval_text(&request, Path::new("/other"), false);
         assert!(!same.warnings.contains("/other") && same.fields.contains("/other"));
         let changes = vec![serde_json::json!({"path": "src/main.rs"}); 5000];
-        let input = serde_json::json!({"changes": changes, "grantRoot": "/out"});
+        let input = serde_json::json!({"! Not shown":{"filesNotShown":123,"linesNotShown":456},
+            "changes": changes, "grantRoot": "/out"});
         let text = approval_text(&sample::approval_with(input), Path::new("/work"), false);
+        assert!(text.warnings.contains("123") && text.warnings.contains("456"));
         assert!(text.limited && text.warnings.contains("Write access: \"/out\""));
     }
 
