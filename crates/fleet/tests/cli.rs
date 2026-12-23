@@ -3280,6 +3280,7 @@ async fn session_send_during_model_confirmation_exits_without_started_turn_json(
 #[cfg(unix)]
 #[tokio::test]
 async fn session_send_held_json_and_wait() {
+    use fleet_core::event::{EventKind, SessionEvent};
     use fleet_core::{SessionId, TurnId, event::TurnInput};
     use fleet_protocol::SessionStateKind::{Idle, Parked};
     use fleet_protocol::response::HELD_TURN_MESSAGE;
@@ -3287,6 +3288,7 @@ async fn session_send_held_json_and_wait() {
         ClientMessage, Cursor, Epoch, ProtoError, RequestBody, Response, ResponseBody,
         ServerMessage, SubscriptionId,
     };
+    use fleet_protocol::{EventBody, EventEnvelope, SnapshotReason};
     use futures::{SinkExt as _, StreamExt as _};
 
     let session = SessionId::new();
@@ -3300,7 +3302,9 @@ async fn session_send_held_json_and_wait() {
         (true, false, false),
         (false, false, true),
         (true, false, true),
+        (true, true, true),
     ] {
+        let started = wait && guarded && next_turn;
         let mut args = vec!["--json", "session", "send", &session_arg, text];
         if next_turn {
             args.push("--next-turn");
@@ -3348,7 +3352,24 @@ async fn session_send_held_json_and_wait() {
                 );
                 assert_eq!(send.meta.next_turn, next_turn);
                 assert_eq!(send.meta.hold_if_busy, !wait && !next_turn);
-                let reply = if wait && !next_turn {
+                if wait && next_turn {
+                    let state = fleet_core::model::SessionState::Running { turn };
+                    for seq in 1..=1026 {
+                        let body = if seq == 1026 {
+                            EventBody::SnapshotRequired { reason: SnapshotReason::Lagged }
+                        } else {
+                            let kind = EventKind::State { state: state.clone() };
+                            let event = SessionEvent { session, seq, at: fleet_core::Timestamp(0), kind };
+                            EventBody::Session { project: None, event }
+                        };
+                        let cursor = Cursor { epoch: Epoch(1), seq };
+                        let event = EventEnvelope { sub: SubscriptionId(1), cursor, body };
+                        peer.feed(ServerMessage::Event(event)).await.unwrap();
+                    }
+                }
+                let reply = if started {
+                    Response::ok(send.id, ResponseBody::TurnStarted { turn })
+                } else if wait && !next_turn {
                     Response::err(send.id, ProtoError::conflict(busy))
                 } else {
                     Response::ok(
@@ -3366,14 +3387,19 @@ async fn session_send_held_json_and_wait() {
             },
         )
         .await;
-        if wait && !next_turn {
+        if started {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(error.contains(&format!("events may have been missed for turn {turn}")));
+        } else if wait && !next_turn {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(output.stdout, b"");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(busy), "{stderr}");
         } else {
             assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
-            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let value: Value = serde_json::from_str(stdout.lines().next_back().unwrap()).unwrap();
             assert_eq!(value["status"], "held");
             assert_eq!(value["turn"], turn.to_string());
             let message = value["message"].as_str().unwrap();
@@ -3384,164 +3410,6 @@ async fn session_send_held_json_and_wait() {
                     && !message.contains("if it is not there")
                     && !message.contains("for the next turn"),
                 "{message}"
-            );
-        }
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn next_turn_wait_only_streams_an_immediate_start() {
-    use fleet_core::event::{Delta, EventKind, SessionEvent, TurnOutcome};
-    use fleet_core::{ItemId, SessionId, Timestamp, TurnId};
-    use fleet_protocol::event::DeltaEntry;
-    use fleet_protocol::response::HELD_TURN_MESSAGE;
-    use fleet_protocol::{
-        ClientMessage, Cursor, DeltaBatch, Epoch, EventBody, EventEnvelope, Manifest, ProtoError,
-        RequestBody, Response, ResponseBody, ServerMessage, SubscriptionId,
-    };
-    use futures::{SinkExt as _, StreamExt as _};
-
-    for (held, as_json) in [(true, true), (true, false), (false, false), (false, true)] {
-        let session = SessionId::new();
-        let id = session.to_string();
-        let turn = TurnId::new();
-        let mut args = vec!["session", "send", &id, "go", "--next-turn", "--wait"];
-        if as_json {
-            args.push("--json");
-        }
-        let output = run_with_scripted_daemon(
-            &args,
-            Manifest::current(),
-            async |mut command| command.output().await.unwrap(),
-            async move |mut peer, _| {
-                let Some(Ok(Ok(ClientMessage::Request(watch)))) = peer.next().await else {
-                    panic!("expected subscribe");
-                };
-                assert!(matches!(watch.body, RequestBody::Subscribe { .. }));
-                let sub = SubscriptionId(1);
-                let cursor = Cursor {
-                    epoch: Epoch(1),
-                    seq: 0,
-                };
-                let delta = ServerMessage::Deltas(DeltaBatch {
-                    sub,
-                    after: cursor,
-                    items: vec![DeltaEntry {
-                        session,
-                        project: None,
-                        item: ItemId::new(),
-                        delta: Delta::Text {
-                            text: "partial line".into(),
-                        },
-                    }],
-                });
-                peer.feed(ServerMessage::Response(Response::ok(
-                    watch.id,
-                    ResponseBody::Subscribed { sub, cursor },
-                )))
-                .await
-                .unwrap();
-                if held {
-                    peer.feed(delta.clone()).await.unwrap();
-                }
-                peer.flush().await.unwrap();
-                let Some(Ok(Ok(ClientMessage::Request(send)))) = peer.next().await else {
-                    panic!("expected send");
-                };
-                assert!(send.meta.next_turn && matches!(send.body, RequestBody::SendTurn { .. }));
-                let receipt = if held {
-                    ResponseBody::TurnHeld {
-                        turn,
-                        message: HELD_TURN_MESSAGE.into(),
-                    }
-                } else {
-                    let end = if as_json { 1026 } else { 1 };
-                    for seq in 1..end {
-                        let state = fleet_core::model::SessionState::Running { turn };
-                        let event = SessionEvent {
-                            session,
-                            seq,
-                            at: Timestamp(0),
-                            kind: EventKind::State { state },
-                        };
-                        peer.send(ServerMessage::Event(EventEnvelope {
-                            sub,
-                            cursor: Cursor { seq, ..cursor },
-                            body: EventBody::Session {
-                                project: None,
-                                event,
-                            },
-                        }))
-                        .await
-                        .unwrap();
-                    }
-                    if !as_json {
-                        peer.feed(delta).await.unwrap();
-                    }
-                    peer.feed(ServerMessage::Event(EventEnvelope {
-                        sub,
-                        cursor: Cursor { seq: end, ..cursor },
-                        body: EventBody::Session {
-                            project: None,
-                            event: SessionEvent {
-                                session,
-                                seq: end,
-                                at: Timestamp(0),
-                                kind: EventKind::TurnEnded {
-                                    turn,
-                                    outcome: TurnOutcome::Completed,
-                                    usage: None,
-                                },
-                            },
-                        },
-                    }))
-                    .await
-                    .unwrap();
-                    ResponseBody::TurnStarted { turn }
-                };
-                peer.send(ServerMessage::Response(Response::ok(send.id, receipt)))
-                    .await
-                    .unwrap();
-                while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
-                    match request.body {
-                        RequestBody::GetSessionDetail { .. } if !held => {
-                            peer.send(ServerMessage::Response(Response::err(
-                                request.id,
-                                ProtoError::not_found("test session detail"),
-                            )))
-                            .await
-                            .unwrap();
-                        }
-                        RequestBody::Unsubscribe { .. } => break,
-                        _ => panic!("unexpected request"),
-                    }
-                }
-            },
-        )
-        .await;
-        assert!(output.status.success(), "{output:?}");
-        if as_json && !held {
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            let mut lines = stdout.lines().rev();
-            let result: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-            assert_eq!(result["type"], "result");
-            assert_eq!(result["turn"], turn.to_string());
-            let last: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-            assert_eq!(last["data"]["cursor"]["seq"], 1026);
-        } else if as_json {
-            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(receipt["status"], "held");
-            assert_eq!(receipt["turn"], turn.to_string());
-        } else {
-            let expected = if held {
-                HELD_TURN_MESSAGE
-            } else {
-                "partial line"
-            };
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap(),
-                format!("{expected}\n")
             );
         }
     }
@@ -3996,9 +3864,6 @@ async fn session_new_wait_wire(legacy: bool) {
     ];
     let (seen, streamed) = tokio::sync::oneshot::channel();
     let run = async |mut cmd: tokio::process::Command| {
-        if legacy {
-            return cmd.output().await.unwrap();
-        }
         let mut child = cmd.spawn().unwrap();
         let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let mut seen = Some(seen);
@@ -4094,12 +3959,6 @@ async fn session_new_wait_wire(legacy: bool) {
             }}});
             serde_json::from_value(response).unwrap()
         };
-        let receipt = if legacy {
-            peer.feed(ServerMessage::Response(response)).await.unwrap();
-            None
-        } else {
-            Some(response)
-        };
         let item = ItemId::new();
         for text in ["first chunk ", "last chunk"] {
             peer.feed(ServerMessage::Deltas(DeltaBatch {
@@ -4112,10 +3971,8 @@ async fn session_new_wait_wire(legacy: bool) {
                 session, seq: 1, at: Timestamp(0), kind: EventKind::TurnEnded { turn, outcome: TurnOutcome::Completed, usage: None },
             } },
         })).await.unwrap();
-        if let Some(receipt) = receipt {
-            streamed.await.unwrap();
-            peer.send(ServerMessage::Response(receipt)).await.unwrap();
-        }
+        streamed.await.unwrap();
+        peer.send(ServerMessage::Response(response)).await.unwrap();
         while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
             let response = match request.body {
                 RequestBody::GetSessionDetail { id } if id == session => Response::err(request.id, ProtoError::not_found("test session detail")),

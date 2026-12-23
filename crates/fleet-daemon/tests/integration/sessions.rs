@@ -6631,12 +6631,15 @@ async fn custom_antigravity_agent_cannot_hold_input() {
 async fn held_acp_prompt_refusal() {
     let refusal = HeldModeChange::Prompt("refuse", Some("held_turn_not_sent"));
     Box::pin(held_mode_edit(refusal)).await;
+    let interrupted = HeldModeChange::Prompt("auth", Some("held_turn_not_sent"));
+    Box::pin(held_mode_edit(interrupted)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn held_acp_error_after_output_is_taken() {
     Box::pin(held_mode_edit(HeldModeChange::Prompt("worked", None))).await;
+    Box::pin(held_mode_edit(HeldModeChange::Prompt("question", None))).await;
 }
 
 #[cfg(unix)]
@@ -6644,6 +6647,8 @@ async fn held_acp_error_after_output_is_taken() {
 async fn held_acp_transport_loss() {
     let loss = HeldModeChange::Prompt("lose", Some("delivery_unknown"));
     Box::pin(held_mode_edit(loss)).await;
+    let interrupted = HeldModeChange::Prompt("abort", Some("delivery_unknown"));
+    Box::pin(held_mode_edit(interrupted)).await;
 }
 
 #[cfg(unix)]
@@ -6716,8 +6721,17 @@ async fn held_mode_edit(change: HeldModeChange) {
                         [ "$tries" -lt 3000 ] || exit 0
                         respond "$id" '{"stopReason":"end_turn"}'
                     ) & ;;
-                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*)
+                *'"session/prompt"'*'"abort"'*) auth= ;;
+                *'"session/prompt"'*'"auth"'*) auth=$id ;;
+                *'"session/cancel"'*)
+                    wait_file "$1/release"
+                    [ -n "$auth" ] || exit 1
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$auth" ;;
+                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*)
                     case "$line" in
+                        *'"question"'*)
+                            printf '%s\n' '{"jsonrpc":"2.0","id":42,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"Question","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}'
+                            wait_file "$1/release" ;;
                         *'"worked"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}' ;;
                     esac
                     printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"refused"}}\n' "$id" ;;
@@ -6757,6 +6771,7 @@ async fn held_mode_edit(change: HeldModeChange) {
         .mode_override(PermissionMode::FullAccess, "full-access")
         .mode_override(PermissionMode::AcceptEdits, "accept-edits")
         .mode_override(PermissionMode::Plan, "plan");
+    config.elicitation_form = true;
     if !custom_agent {
         config.require_model = true;
         config =
@@ -6834,6 +6849,20 @@ async fn held_mode_edit(change: HeldModeChange) {
         let head = hold_turn(&rig, session, TurnInput::text(text)).await;
         let tail = hold_turn(&rig, session, TurnInput::text("tail")).await;
         std::fs::write(files.path().join("finish"), []).unwrap();
+        if text == "question" {
+            collect_until(&mut events, |label| label == "upsert:awaitingapproval").await;
+            std::fs::write(files.path().join("release"), []).unwrap();
+        }
+        if matches!(text, "abort" | "auth") {
+            held_dispatch_event(&mut events, head).await;
+            rig.kernel.sessions.interrupt(session).await.unwrap();
+            hold_notice(&mut events, tail).await;
+            std::fs::write(files.path().join("release"), []).unwrap();
+            let verdict = (Some(head), expected.unwrap().to_owned());
+            assert_eq!(held_verdicts(&mut events, head).await, [verdict]);
+            rig.kernel.shutdown().await;
+            return;
+        }
         let mut verdicts = Vec::new();
         if let Some(code) = expected {
             verdicts.push((Some(head), code.to_owned()));
