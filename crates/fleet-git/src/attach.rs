@@ -71,12 +71,17 @@ pub struct PackedRefsCache {
 
 #[derive(Debug, PartialEq, Eq)]
 struct PackedRefsStamp {
+    #[cfg(not(windows))]
     mtime_ns: u128,
     size: u64,
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
     device: u64,
+    #[cfg(windows)]
+    last_write_time: i64,
+    #[cfg(windows)]
+    change_time: i64,
     #[cfg(windows)]
     volume_serial: u64,
     #[cfg(windows)]
@@ -105,20 +110,200 @@ impl PackedRefsStamp {
 
     #[cfg(windows)]
     fn read_file(file: &std::fs::File) -> Option<Self> {
-        let metadata = file.metadata().ok()?;
+        let basic = crate::win_job::file_basic_info(file).ok()?;
         let id = fleet_core::win_fs::file_identity(file).ok()?;
         let (volume_serial, file_id) = id.stable_id().ok()?;
-        (!id.is_dir() && !id.is_reparse_point()).then_some(Self {
-            mtime_ns: metadata
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_nanos(),
+        let reparse = id.is_reparse_point()
+            || (basic.file_attributes & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        (!id.is_dir() && !reparse).then_some(Self {
             size: id.size,
+            last_write_time: basic.last_write_time,
+            change_time: basic.change_time,
             volume_serial,
             file_id,
         })
+    }
+}
+
+#[cfg(windows)]
+fn open_packed_refs_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// Outcome of resolving a local branch ref without starting git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalRefState {
+    /// Verified local branch ref resolved to a full object id.
+    Present(CompactString),
+    /// No loose ref exists and `packed-refs` is absent or verified without
+    /// this branch.
+    Absent,
+    /// Ref state could not be verified (such as a Windows reparse point,
+    /// directory, or unreadable entry).
+    Unknown,
+}
+
+#[cfg(windows)]
+fn read_windows_packed_ref(
+    packed: &Path,
+    reference: &str,
+    cache: &mut PackedRefsCache,
+) -> LocalRefState {
+    let file = match open_packed_refs_no_follow(packed) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            cache.stamp = None;
+            cache.refs.clear();
+            return LocalRefState::Absent;
+        }
+        Err(_) => {
+            cache.stamp = None;
+            cache.refs.clear();
+            return LocalRefState::Unknown;
+        }
+    };
+    let Some(stamp) = PackedRefsStamp::read_file(&file) else {
+        cache.stamp = None;
+        cache.refs.clear();
+        return LocalRefState::Unknown;
+    };
+    if cache.stamp.as_ref() != Some(&stamp) {
+        #[cfg(test)]
+        {
+            cache.parses += 1;
+        }
+        let Some(refs) = read_packed_local_refs_file(file, &stamp) else {
+            cache.stamp = None;
+            cache.refs.clear();
+            return LocalRefState::Unknown;
+        };
+        cache.refs = refs;
+        cache.stamp = Some(stamp);
+    }
+    cache
+        .refs
+        .get(reference)
+        .cloned()
+        .map_or(LocalRefState::Absent, LocalRefState::Present)
+}
+
+#[cfg(windows)]
+fn read_windows_loose_ref(loose: &Path) -> Option<LocalRefState> {
+    use std::io::Read as _;
+
+    let file = match open_packed_refs_no_follow(loose) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(LocalRefState::Unknown),
+    };
+    let Ok(id) = fleet_core::win_fs::file_identity(&file) else {
+        return Some(LocalRefState::Unknown);
+    };
+    let Ok(basic) = crate::win_job::file_basic_info(&file) else {
+        return Some(LocalRefState::Unknown);
+    };
+    let reparse = id.is_reparse_point()
+        || (basic.file_attributes & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if reparse {
+        return Some(LocalRefState::Unknown);
+    }
+    if id.is_dir() {
+        // An ordinary directory at a former branch name (such as
+        // `refs/heads/release` holding `release/v2`) is not a loose ref; fall
+        // through to `packed-refs` so an absent branch resolves as `Absent`.
+        return None;
+    }
+    if id.size > MAX_GITFILE_BYTES {
+        return Some(LocalRefState::Unknown);
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_GITFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_GITFILE_BYTES)
+    {
+        return Some(LocalRefState::Unknown);
+    }
+    Some(parse_ref_oid(bytes.trim_ascii()).map_or(LocalRefState::Unknown, LocalRefState::Present))
+}
+
+/// Reads a local branch's state without starting git, distinguishing verified
+/// absence from unverifiable Windows ref entries.
+#[must_use]
+pub fn read_local_ref_state(
+    common: &Path,
+    reference: &str,
+    cache: &mut PackedRefsCache,
+) -> LocalRefState {
+    let Some(branch) = reference.strip_prefix("refs/heads/") else {
+        return LocalRefState::Absent;
+    };
+    if branch.is_empty()
+        || !Path::new(reference)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return LocalRefState::Absent;
+    }
+    let loose = common.join(reference);
+    #[cfg(not(windows))]
+    match std::fs::symlink_metadata(&loose) {
+        Ok(_) => {
+            let Some(bytes) = read_small_file(&loose) else {
+                return LocalRefState::Absent;
+            };
+            return parse_ref_oid(bytes.trim_ascii())
+                .map_or(LocalRefState::Absent, LocalRefState::Present);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return LocalRefState::Absent,
+    }
+    #[cfg(windows)]
+    if let Some(state) = read_windows_loose_ref(&loose) {
+        return state;
+    }
+    let packed = common.join("packed-refs");
+    #[cfg(not(windows))]
+    {
+        let metadata = match std::fs::metadata(&packed) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cache.stamp = None;
+                cache.refs.clear();
+                return LocalRefState::Absent;
+            }
+            Err(_) => return LocalRefState::Absent,
+        };
+        let Some(stamp) = PackedRefsStamp::read(&metadata) else {
+            return LocalRefState::Absent;
+        };
+        if cache.stamp.as_ref() != Some(&stamp) {
+            #[cfg(test)]
+            {
+                cache.parses += 1;
+            }
+            let Some(refs) = read_packed_local_refs(&packed, &stamp) else {
+                return LocalRefState::Absent;
+            };
+            cache.refs = refs;
+            cache.stamp = Some(stamp);
+        }
+        cache
+            .refs
+            .get(reference)
+            .cloned()
+            .map_or(LocalRefState::Absent, LocalRefState::Present)
+    }
+    #[cfg(windows)]
+    {
+        read_windows_packed_ref(&packed, reference, cache)
     }
 }
 
@@ -133,66 +318,10 @@ pub fn read_local_ref_oid(
     reference: &str,
     cache: &mut PackedRefsCache,
 ) -> Option<CompactString> {
-    let branch = reference.strip_prefix("refs/heads/")?;
-    if branch.is_empty()
-        || !Path::new(reference)
-            .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
-    {
-        return None;
+    match read_local_ref_state(common, reference, cache) {
+        LocalRefState::Present(oid) => Some(oid),
+        LocalRefState::Absent | LocalRefState::Unknown => None,
     }
-    let loose = common.join(reference);
-    match std::fs::symlink_metadata(&loose) {
-        Ok(_) => return parse_ref_oid(read_small_file(&loose)?.trim_ascii()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    let packed = common.join("packed-refs");
-    #[cfg(not(windows))]
-    {
-        let metadata = match std::fs::metadata(&packed) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cache.stamp = None;
-                cache.refs.clear();
-                return None;
-            }
-            Err(_) => return None,
-        };
-        let stamp = PackedRefsStamp::read(&metadata)?;
-        if cache.stamp.as_ref() != Some(&stamp) {
-            #[cfg(test)]
-            {
-                cache.parses += 1;
-            }
-            let refs = read_packed_local_refs(&packed, &stamp)?;
-            cache.refs = refs;
-            cache.stamp = Some(stamp);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let file = match std::fs::File::open(&packed) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cache.stamp = None;
-                cache.refs.clear();
-                return None;
-            }
-            Err(_) => return None,
-        };
-        let stamp = PackedRefsStamp::read_file(&file)?;
-        if cache.stamp.as_ref() != Some(&stamp) {
-            #[cfg(test)]
-            {
-                cache.parses += 1;
-            }
-            let refs = read_packed_local_refs_file(file, &stamp)?;
-            cache.refs = refs;
-            cache.stamp = Some(stamp);
-        }
-    }
-    cache.refs.get(reference).cloned()
 }
 
 #[cfg(not(windows))]
@@ -990,17 +1119,246 @@ mod tests {
         let repo = fleet_home.join("worktrees").join("internal");
         std::fs::create_dir_all(&repo).unwrap();
         let runner = GitRunner::new(crate::RunnerConfig::default());
-        runner
-            .run(GitCall::new(["init", "-q"]).cwd(&repo))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            runner.run(GitCall::new(["init", "-q"]).cwd(&repo)),
+        )
+        .await
+        .expect("git init timed out")
+        .unwrap();
 
         let protected_root = std::fs::canonicalize(&fleet_home).unwrap();
         assert!(protected_root.to_string_lossy().starts_with(r"\\?\"));
 
-        let probed = probe(&runner, &repo, Priority::Interactive).await.unwrap();
+        let probed = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            probe(&runner, &repo, Priority::Interactive),
+        )
+        .await
+        .expect("probe timed out")
+        .unwrap();
         assert!(probed.common_dir.to_string_lossy().starts_with(r"\\?\"));
         assert!(probed.common_dir.starts_with(&protected_root));
         assert!(fleet_core::win_fs::strip_prefix_ci(&probed.common_dir, &protected_root).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packed_refs_rejects_reparse_point_without_following() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let common = tmp.path().join("common");
+        std::fs::create_dir_all(&common)?;
+        let target = tmp.path().join("external-packed-refs");
+        let oid = "c".repeat(40);
+        std::fs::write(&target, format!("{oid} refs/heads/main\n"))?;
+        let packed = common.join("packed-refs");
+        match std::os::windows::fs::symlink_file(&target, &packed) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                eprintln!("skipping packed-refs symlink check: OS error 1314 (privilege not held)");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+
+        let mut cache = PackedRefsCache::default();
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Unknown
+        );
+        assert_eq!(
+            read_local_ref_oid(&common, "refs/heads/main", &mut cache),
+            None
+        );
+        assert_eq!(cache.parses, 0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packed_refs_classifies_reparse_point_as_unknown_distinct_from_absent() -> std::io::Result<()>
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let tmp = tempfile::tempdir()?;
+        let common = tmp.path().join("common");
+        std::fs::create_dir_all(&common)?;
+        let packed = common.join("packed-refs");
+        let mut cache = PackedRefsCache::default();
+
+        // Missing packed-refs classifies as Absent.
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Absent
+        );
+        assert_eq!(cache.parses, 0);
+
+        // Regular packed-refs classifies as Present and populates the cache.
+        let oid = "d".repeat(40);
+        std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Present(CompactString::from(oid.as_str()))
+        );
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/other", &mut cache),
+            LocalRefState::Absent
+        );
+        assert_eq!(cache.parses, 1);
+
+        // Replace packed-refs with an unprivileged NTFS junction (reparse point).
+        std::fs::remove_file(&packed)?;
+        let target_dir = tmp.path().join("target-dir");
+        std::fs::create_dir_all(&target_dir)?;
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", &packed)
+            .env("FLEET_TEST_TARGET", &target_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        assert!(status.success(), "junction creation failed: {status}");
+
+        // Reparse point must classify as Unknown (never Absent) and clear cache
+        // without parsing.
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Unknown
+        );
+        assert_eq!(
+            read_local_ref_oid(&common, "refs/heads/main", &mut cache),
+            None
+        );
+        assert_eq!(cache.parses, 1);
+        assert!(cache.stamp.is_none());
+        assert!(cache.refs.is_empty());
+
+        // Dangling junction also classifies as Unknown rather than Absent.
+        std::fs::remove_dir(&target_dir)?;
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Unknown
+        );
+        std::fs::remove_dir(&packed)?;
+
+        // A regular directory named packed-refs also classifies as Unknown.
+        std::fs::create_dir(&packed)?;
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Unknown
+        );
+        std::fs::remove_dir(&packed)?;
+
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/main", &mut cache),
+            LocalRefState::Absent
+        );
+
+        // Ordinary nested branch directory (`refs/heads/release` holding
+        // `release/v2`) resolves the deleted exact branch as Absent.
+        let nested_dir = common.join("refs").join("heads").join("release");
+        std::fs::create_dir_all(&nested_dir)?;
+        std::fs::write(nested_dir.join("v2"), format!("{oid}\n"))?;
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/release", &mut cache),
+            LocalRefState::Absent
+        );
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/release/v2", &mut cache),
+            LocalRefState::Present(CompactString::from(oid.as_str()))
+        );
+
+        // A junction at the loose-ref directory path classifies as Unknown.
+        std::fs::remove_dir_all(&nested_dir)?;
+        let loose_target = tmp.path().join("loose-target");
+        std::fs::create_dir_all(&loose_target)?;
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", &nested_dir)
+            .env("FLEET_TEST_TARGET", &loose_target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        assert!(status.success(), "loose junction creation failed: {status}");
+        assert_eq!(
+            read_local_ref_state(&common, "refs/heads/release", &mut cache),
+            LocalRefState::Unknown
+        );
+        std::fs::remove_dir(&nested_dir)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packed_refs_change_time_invalidates_same_file_id_and_mtime() -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir()?;
+        let common = tmp.path();
+        let packed = common.join("packed-refs");
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        std::fs::write(&packed, format!("{first} refs/heads/main\n"))?;
+
+        let orig_file = open_packed_refs_no_follow(&packed)?;
+        let orig_id = fleet_core::win_fs::file_identity(&orig_file)?;
+        let orig_basic = crate::win_job::file_basic_info(&orig_file)?;
+        drop(orig_file);
+
+        let mut cache = PackedRefsCache::default();
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(cache.parses, 1);
+
+        // Overwrite in place with identical byte length, keeping the same FileId
+        // and keeping LastWriteTime equal while advancing ChangeTime.
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&packed)?;
+        writer.write_all(format!("{second} refs/heads/main\n").as_bytes())?;
+        writer.flush()?;
+        let updated_basic = crate::win_job::FileBasicInfo {
+            last_write_time: orig_basic.last_write_time,
+            change_time: orig_basic.change_time.saturating_add(10_000_000),
+            ..orig_basic
+        };
+        crate::win_job::set_file_basic_info(&writer, &updated_basic)?;
+        drop(writer);
+
+        let after_file = open_packed_refs_no_follow(&packed)?;
+        let after_id = fleet_core::win_fs::file_identity(&after_file)?;
+        let after_basic = crate::win_job::file_basic_info(&after_file)?;
+        drop(after_file);
+        assert_eq!(after_id.stable_id()?, orig_id.stable_id()?);
+        assert_eq!(after_id.size, orig_id.size);
+        assert_eq!(after_basic.last_write_time, orig_basic.last_write_time);
+        assert_ne!(after_basic.change_time, orig_basic.change_time);
+
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(cache.parses, 2);
+        Ok(())
     }
 }

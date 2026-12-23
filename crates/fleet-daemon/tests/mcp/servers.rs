@@ -524,6 +524,61 @@ impl Vault for FailingDeletes {
 }
 
 #[tokio::test]
+async fn credential_io_releases_selection_lock_and_restores_on_scan_error() {
+    use fleet_core::plugins::SelectionRecord;
+    use fleet_daemon::secrets::SecretError;
+    use fleet_store::{SelectionScope, WriteCmd};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct Probe {
+        lock: Arc<tokio::sync::Mutex<()>>,
+        writes: AtomicUsize,
+    }
+    impl Vault for Probe {
+        fn get(&self, _: &str) -> Result<Option<Secret>, SecretError> {
+            assert!(self.lock.try_lock().is_ok());
+            Ok(None)
+        }
+        fn put(&self, _: &str, _: &Secret) -> Result<(), SecretError> {
+            assert!(self.lock.try_lock().is_ok());
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            assert!(self.lock.try_lock().is_ok());
+            assert_eq!(self.writes.fetch_add(1, Ordering::Relaxed), 1);
+            Ok(())
+        }
+    }
+
+    let rig = Rig::new();
+    let vault = Arc::new(Probe::default());
+    let service = McpServerService::new_with_selection(
+        rig.db.clone(),
+        vault.clone(),
+        rig.catalogs.clone(),
+        Arc::new(SecretStore::new()),
+        Arc::clone(&vault.lock),
+    );
+    let entry = service.put(config(), None).await.unwrap();
+    let mut record = SelectionRecord {
+        generation: u64::MAX,
+        ..Default::default()
+    };
+    record.selection.mcp_servers.push("demo".into());
+    let scope = SelectionScope::Session(fleet_core::SessionId::new());
+    rig.db
+        .write(WriteCmd::PutPluginSelection { scope, record })
+        .await
+        .unwrap();
+    let set = service.set_secret(name(), header(), Secret::new("fixture"), entry.revision);
+    assert_eq!(set.await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(vault.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(service.list().await.unwrap()[0].revision, entry.revision);
+}
+
+#[tokio::test]
 async fn vault_deletes_run_after_the_row_commits() {
     let rig = Rig::new();
     let service = McpServerService::new(

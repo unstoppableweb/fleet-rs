@@ -19,6 +19,9 @@ use fleet_relay::Identity;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+pub type SlackAccess = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type SlackReply = (fleet_relay::codec::Value, SlackAccess);
+
 /// A relay token minted for one connection attempt. The token is zeroized on
 /// drop and never logged.
 pub struct MintedToken {
@@ -66,6 +69,16 @@ pub trait Lease: Send + Sync + 'static {
 
 /// The daemon's remote-control state, as the host sees it.
 pub trait HostEnv: Send + Sync + 'static {
+    fn read_slack(
+        &self,
+        _owner: &str,
+        _chat: &str,
+        _message: &str,
+        _open: impl Fn() -> bool + Send + Sync,
+    ) -> impl Future<Output = Result<SlackReply, &'static str>> + Send {
+        std::future::ready(Err("This computer isn't listening for Slack mentions yet."))
+    }
+
     fn deliver_slack(
         &self,
         _owner: &str,

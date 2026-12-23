@@ -337,6 +337,8 @@ pub struct CreateSession {
     /// selection (its enabled plugins *and* its disabled skills); `Some`
     /// replaces the default plugin list (`Some(vec![])` = none) and the
     /// project's disabled-skill choices with `disabled_skills` alone.
+    /// This list does not grant or remove extension consent. The daemon copies
+    /// current project approvals at admission. An unselected plugin stays inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<Vec<CompactString>>,
     /// Skills (`plugin:skill`) to switch off on top of the plugin list, for
@@ -1098,6 +1100,7 @@ pub enum RequestBody {
     /// Replaces a session's selection. Applied at the next turn boundary: a
     /// running turn is never touched. Answered with `SessionPlugins`;
     /// changes are announced by `session_plugins` events.
+    /// Replacement always preserves extension approvals, including stale ones.
     SetSessionPlugins {
         /// Absent preserves stored managed server choices; present replaces them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1113,6 +1116,7 @@ pub enum RequestBody {
     /// Changes a session's selection incrementally (the convenience toggles:
     /// enable/disable a plugin, enable/disable one skill). Same semantics as
     /// `set_session_plugins`; answered with `SessionPlugins`.
+    /// A nonempty `patch.extensions` requires the person and `extensions.consent`.
     UpdateSessionPlugins {
         /// The session.
         session: SessionId,
@@ -1127,6 +1131,7 @@ pub enum RequestBody {
     },
     /// Replaces a project's default selection. Existing sessions are not
     /// touched. Answered with `ProjectPlugins`.
+    /// The daemon ignores `selection.extensions` and preserves stored approvals.
     SetProjectPlugins {
         /// Absent preserves stored managed server choices; present replaces them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1134,10 +1139,12 @@ pub enum RequestBody {
         /// The project.
         project: ProjectId,
         /// The new default.
+        #[serde(deserialize_with = "PluginSelection::deserialize_request")]
         selection: PluginSelection,
     },
     /// Changes a project's default selection incrementally. Answered with
     /// `ProjectPlugins`.
+    /// Use `patch.extensions` with `extensions.consent` to change future approvals.
     UpdateProjectPlugins {
         /// The project.
         project: ProjectId,

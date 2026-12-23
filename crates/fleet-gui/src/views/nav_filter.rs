@@ -364,8 +364,16 @@ impl NavFilterMenu {
         rows.into_iter()
             .enumerate()
             .map(|(i, (label, leading, n, checked))| {
+                let hint = if section == Section::Status
+                    && o.states[i].0 == crate::model::StateKind::AwaitingApproval
+                    && o.other_attention > 0
+                {
+                    format!("{n} + {} other", o.other_attention)
+                } else {
+                    n.to_string()
+                };
                 let mut item = MenuItem::new(("nav-filter-value", i), label)
-                    .hint(n.to_string())
+                    .hint(hint)
                     .selected(checked)
                     .highlighted(self.value == Some(i))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -387,7 +395,7 @@ const fn state_label(kind: crate::model::StateKind) -> &'static str {
         StateKind::Starting | StateKind::Running => "Running",
         StateKind::Idle => "Idle",
         StateKind::Parked => "Parked",
-        StateKind::AwaitingApproval => "Awaiting approval",
+        StateKind::AwaitingApproval => "Needs you",
         StateKind::Failed => "Failed",
         StateKind::Stopped => "Stopped",
     }

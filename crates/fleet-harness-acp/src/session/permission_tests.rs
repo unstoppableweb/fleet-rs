@@ -51,7 +51,26 @@ fn trace_display(event: &HarnessEvent) -> Option<ToolStatus> {
 
 const WAIT: Duration = Duration::from_secs(1);
 const TOOL: &str = "synthetic-tool";
+#[cfg(not(windows))]
 const PATH: &str = "/work/request.txt";
+#[cfg(windows)]
+const PATH: &str = "C:/wk/request.txt";
+#[cfg(not(windows))]
+const ANNOUNCEMENT_PATH: &str = "/work/announcement.txt";
+#[cfg(windows)]
+const ANNOUNCEMENT_PATH: &str = "C:/work/announcement.txt";
+#[cfg(not(windows))]
+const FROM_PATH: &str = "/work/from.txt";
+#[cfg(windows)]
+const FROM_PATH: &str = "C:/work/from.txt";
+#[cfg(not(windows))]
+const TO_PATH: &str = "/work/to.txt";
+#[cfg(windows)]
+const TO_PATH: &str = "C:/work/to.txt";
+#[cfg(not(windows))]
+const PARENT_TRAVERSAL_PATH: &str = "/work/folder/../request.txt";
+#[cfg(windows)]
+const PARENT_TRAVERSAL_PATH: &str = "C:/work/folder/../request.txt";
 
 struct Peer {
     session: Arc<AcpSession>,
@@ -287,7 +306,7 @@ impl Peer {
             json!({"jsonrpc":"2.0", "method":"session/update", "params":{
                 "sessionId":"synthetic-session", "update":{"sessionUpdate":"tool_call",
                     "toolCallId":tool, "name":name, "kind":"edit", "title":"Edit file",
-                    "status":"pending", "locations":[{"path":"/work/announcement.txt"}]}
+                    "status":"pending", "locations":[{"path":ANNOUNCEMENT_PATH}]}
             }}),
         );
         while !matches!(
@@ -2097,7 +2116,7 @@ async fn manually_approved_unannounced_agy_shell_times_out() {
 #[tokio::test(start_paused = true)]
 async fn regression_manual_move_keeps_announced_input_when_omitted() {
     run_in_mode(PermissionMode::Ask, async |peer| {
-        let input = json!({"source":"/work/from.txt", "destination":"/work/to.txt"});
+        let input = json!({"source":FROM_PATH, "destination":TO_PATH});
         peer.send(
             json!({"jsonrpc":"2.0", "method":"session/update", "params":{
                 "sessionId":"synthetic-session", "update":{"sessionUpdate":"tool_call",
@@ -2110,7 +2129,7 @@ async fn regression_manual_move_keeps_announced_input_when_omitted() {
             1,
             TOOL,
             json!({"kind":"move", "locations":[
-                {"path":"/work/from.txt"}, {"path":"/work/to.txt"}
+                {"path":FROM_PATH}, {"path":TO_PATH}
             ]}),
             false,
         );
@@ -2166,10 +2185,7 @@ async fn regression_automatic_approval_requires_absolute_targets() {
                 3,
                 json!({"content":[{"type":"diff","path":"request.txt","newText":"example"}]}),
             ),
-            (
-                4,
-                json!({"locations":[{"path":"/work/folder/../request.txt"}]}),
-            ),
+            (4, json!({"locations":[{"path":PARENT_TRAVERSAL_PATH}]})),
         ] {
             let tool = format!("tool-{id}");
             peer.announce(&tool, "write_file").await;

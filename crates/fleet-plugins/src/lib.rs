@@ -105,7 +105,10 @@ pub use effective::{
 };
 pub use error::{FileMapError, PathError, PlanError, PluginError, ProjectionError, StoreError};
 pub use extension::{ExtensionError, strip_extension_files, validate_extension};
-pub use filemap::{FileMap, FileMapExt, FileMapLimits, ReadDirOptions, read_catalog_dir, read_dir};
+pub use filemap::{
+    FileMap, FileMapExt, FileMapLimits, MAX_WALK_DEPTH, MAX_WALK_ENTRIES, ReadDirOptions,
+    read_catalog_dir, read_dir,
+};
 pub use frontmatter::{Frontmatter, parse as parse_frontmatter, split as split_frontmatter};
 pub use inject::{AcpFlavor, CapabilityRoot, CodexPathStyle, Harness, InjectionPlan};
 pub use layout::{Layout, LayoutSet, detect_layouts};

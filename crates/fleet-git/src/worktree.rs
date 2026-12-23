@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use crate::error::GitError;
 use crate::parse::{WorktreeEntry, parse_worktree_list, path_from_bytes};
 use crate::reaper::remove_dir_all_repairing;
-use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
+use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 
 // ---------------------------------------------------------------------------
 // add
@@ -129,7 +129,7 @@ async fn checkout(
             .map_err(|e| classify_add_error(e, branch, path))?;
     }
     let mut created = None;
-    let mut reap_pending = false;
+    let mut run_cleanup = RunCleanup::default();
     let result = async {
         if base.is_some() {
             // Fetch can advance the base without this lock, but never
@@ -154,7 +154,7 @@ async fn checkout(
                 .timeout(guard.long_timeout())
         };
         let mut result = guard
-            .run_until(call(), reply.closed(), &mut reap_pending)
+            .run_until(call(), reply.closed(), &mut run_cleanup)
             .await
             .map_err(|e| classify_add_error(e, branch, path));
         // Look for stale metadata only after a collision: a fresh checkout
@@ -181,7 +181,7 @@ async fn checkout(
             match retry {
                 Ok(true) => {
                     result = guard
-                        .run_until(call(), reply.closed(), &mut reap_pending)
+                        .run_until(call(), reply.closed(), &mut run_cleanup)
                         .await
                         .map_err(|e| classify_add_error(e, branch, path));
                 }
@@ -194,13 +194,16 @@ async fn checkout(
     .await;
     if let Err(error) = result {
         let cleanup = async {
-            if reap_pending {
+            if run_cleanup.reap_pending {
                 return Err(GitError::io(
                     "cannot confirm git exit",
                     io::ErrorKind::WouldBlock.into(),
                 ));
             }
-            if may_leave_checkout(&error) && !has_deliberate_lock(mirror, path).await? {
+            let may_remove_path = may_leave_checkout(&error);
+            #[cfg(windows)]
+            let may_remove_path = may_remove_path && run_cleanup.may_have_started;
+            if may_remove_path && !has_deliberate_lock(mirror, path).await? {
                 let target = path.to_owned();
                 tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
                     .await
@@ -591,7 +594,21 @@ pub fn admin_dir(mirror: &Path, name: &str) -> PathBuf {
 }
 
 fn valid_admin_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+    #[cfg(windows)]
+    {
+        if fleet_core::file_uri::is_invalid_windows_component(name) {
+            return false;
+        }
+        let mut comps = Path::new(name).components();
+        matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+    }
 }
 
 /// Reads `<mirror>/worktrees/<name>/gitdir` and returns the checkout path
@@ -631,7 +648,7 @@ async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_ACCESS_DENIED: i32 = 5;
         for attempt in 0..10 {
-            match tokio::fs::rename(src, dst).await {
+            match crate::reaper::rename_into_trash(src, dst).await {
                 Ok(()) => return Ok(()),
                 Err(e)
                     if attempt < 9
@@ -649,24 +666,118 @@ async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-async fn same_path(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    if fleet_core::win_fs::path_eq_ci(a, b) {
-        return true;
+#[cfg(windows)]
+fn open_windows_entry(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(fleet_core::win_fs::FILE_READ_ATTRIBUTES)
+        .share_mode(fleet_core::win_fs::SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn same_windows_open_entries(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| {
+        open_windows_entry(p)
+            .and_then(|f| fleet_core::win_fs::file_identity(&f))
+            .and_then(|info| info.stable_id())
+    };
+    match (id(a), id(b)) {
+        (Ok(id_a), Ok(id_b)) => id_a == id_b,
+        _ => match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        },
     }
-    #[cfg(not(windows))]
+}
+
+#[cfg(windows)]
+fn split_existing_ancestor(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = cur.parent()?;
+        if !parent.as_os_str().is_empty() && std::fs::metadata(parent).is_ok() {
+            tail.reverse();
+            return Some((parent.to_path_buf(), tail));
+        }
+        cur = parent;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn same_missing_windows_path(a: &Path, b: &Path) -> bool {
+    let (Some((anc_a, tail_a)), Some((anc_b, tail_b))) =
+        (split_existing_ancestor(a), split_existing_ancestor(b))
+    else {
+        return matches!(
+            (std::path::absolute(a), std::path::absolute(b)),
+            (Ok(aa), Ok(ab)) if fleet_core::win_fs::path_eq_ci(&aa, &ab)
+        );
+    };
+    if tail_a.len() != tail_b.len() || !same_windows_open_entries(&anc_a, &anc_b) {
+        return false;
+    }
+    let case_sensitive = open_windows_entry(&anc_a)
+        .and_then(|f| crate::win_path::dir_is_case_sensitive(&f))
+        .unwrap_or(false);
+    if case_sensitive {
+        tail_a == tail_b
+    } else {
+        tail_a.iter().zip(&tail_b).all(|(x, y)| {
+            crate::win_path::fold_ordinal_wide(x) == crate::win_path::fold_ordinal_wide(y)
+        })
+    }
+}
+
+#[cfg(windows)]
+fn same_path_windows(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (
-        tokio::fs::canonicalize(a).await,
-        tokio::fs::canonicalize(b).await,
-    ) {
-        #[cfg(windows)]
-        (Ok(a), Ok(b)) => fleet_core::win_fs::path_eq_ci(&a, &b),
-        #[cfg(not(windows))]
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(_), Ok(_)) => same_windows_open_entries(a, b),
+        (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => false,
+        (Err(ea), Err(eb))
+            if ea.kind() == io::ErrorKind::NotFound && eb.kind() == io::ErrorKind::NotFound =>
+        {
+            same_missing_windows_path(a, b)
+        }
+        _ => match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        },
+    }
+}
+
+async fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if a == b {
+            return true;
+        }
+        let (a, b) = (a.to_owned(), b.to_owned());
+        tokio::task::spawn_blocking(move || same_path_windows(&a, &b))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        if a == b {
+            return true;
+        }
+        match (
+            tokio::fs::canonicalize(a).await,
+            tokio::fs::canonicalize(b).await,
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -690,11 +801,12 @@ pub async fn admin_for_path(mirror: &Path, path: &Path) -> io::Result<Option<Com
         Err(e) => return Err(e),
     };
     #[cfg(windows)]
-    let base_lower = base.to_lowercase();
+    let base_folded = crate::win_path::fold_ordinal_wide(std::ffi::OsStr::new(&base));
     while let Some(entry) = dir.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
         #[cfg(windows)]
-        let matches_prefix = name.to_lowercase().starts_with(&base_lower);
+        let matches_prefix = crate::win_path::fold_ordinal_wide(std::ffi::OsStr::new(&name))
+            .starts_with(&base_folded);
         #[cfg(not(windows))]
         let matches_prefix = name.starts_with(&base);
         if name != base
@@ -769,6 +881,335 @@ mod tests {
         assert!(error.to_string().contains("rollback incomplete"));
     }
 
+    #[cfg(windows)]
+    mod windows_rollback_tests {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        use parking_lot::Mutex;
+
+        use super::*;
+        use crate::runner::RunnerConfig;
+        use crate::runner::windows_tests::{
+            AFTER_ATTACH_HOOK, AfterAttachHook, BEFORE_SPAWN_HOOK, BeforeSpawnHook, REAP_BUDGET,
+        };
+        use crate::win_job::tests::{FAIL_THREAD_ENUM, open_sync_handle, wait_handle_dead};
+
+        async fn init_bare_mirror(runner: &GitRunner, mirror: &Path) {
+            runner
+                .run(GitCall::new(["init", "--bare", "--initial-branch=main"]).arg(mirror))
+                .await
+                .unwrap();
+            let tree = runner
+                .run(GitCall::new(["mktree"]).git_dir(mirror).stdin(Vec::new()))
+                .await
+                .unwrap()
+                .stdout_trimmed();
+            let commit = runner
+                .run(
+                    GitCall::new(["commit-tree", &tree, "-m", "init"])
+                        .git_dir(mirror)
+                        .env("GIT_AUTHOR_NAME", "test")
+                        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                        .env("GIT_COMMITTER_NAME", "test")
+                        .env("GIT_COMMITTER_EMAIL", "test@example.com"),
+                )
+                .await
+                .unwrap()
+                .stdout_trimmed();
+            runner
+                .run(GitCall::new(["update-ref", "refs/heads/main", &commit]).git_dir(mirror))
+                .await
+                .unwrap();
+        }
+
+        fn is_worktree_add_cmd(cmd: &std::process::Command) -> bool {
+            let mut has_worktree = false;
+            let mut has_add = false;
+            for arg in cmd.get_args() {
+                has_worktree |= arg == "worktree";
+                has_add |= arg == "add";
+            }
+            has_worktree && has_add
+        }
+
+        fn assert_interrupted_rollback(error: &GitError) {
+            assert!(
+                matches!(error, GitError::Io { source, .. } if source.kind() == io::ErrorKind::Interrupted),
+                "expected Interrupted without rollback error, got {error}"
+            );
+            assert!(
+                !error.to_string().contains("rollback incomplete"),
+                "setup cancellation must allow branch rollback: {error}"
+            );
+        }
+
+        async fn setup_mirror() -> (tempfile::TempDir, PathBuf, PathBuf, GitRunner) {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mirror, wt_path) = (tmp.path().join("mirror.git"), tmp.path().join("wt"));
+            let runner = GitRunner::new(RunnerConfig {
+                max_concurrency: 2,
+                isolate_config: true,
+                ..RunnerConfig::default()
+            });
+            init_bare_mirror(&runner, &mirror).await;
+            (tmp, mirror, wt_path, runner)
+        }
+
+        #[tokio::test]
+        async fn windows_queued_setup_cancel_rolls_back_branch() {
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+
+            let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let armed = Arc::new(AtomicBool::new(true));
+            let hook: BeforeSpawnHook = Arc::new(move |cmd| {
+                if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = queued_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            });
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("queued-cancel");
+            let error = {
+                let (mut reply, receiver) = tokio::sync::oneshot::channel();
+                let add = checkout(
+                    &guard,
+                    &mirror,
+                    &wt_path,
+                    "queued-cancel",
+                    Some("HEAD"),
+                    Priority::Interactive,
+                    &mut reply,
+                );
+                let pending = BEFORE_SPAWN_HOOK.scope(hook, add);
+                tokio::pin!(pending);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut pending => panic!("checkout finished early: {res:?}"),
+                        signal = &mut queued_rx => signal.expect("queued hook must signal"),
+                    }
+                })
+                .await
+                .expect("timed out waiting for queued worktree add");
+                assert!(branch_ref.exists());
+                drop(receiver);
+                tokio::time::timeout(Duration::from_secs(10), pending)
+                    .await
+                    .expect("cancelled checkout did not finish rollback")
+                    .expect_err("cancelled checkout must return Err")
+            };
+            drop(guard);
+            assert_interrupted_rollback(&error);
+            assert!(!branch_ref.exists());
+            assert!(!wt_path.exists());
+            let _ = release_tx.send(());
+            let verify = runner
+                .run(
+                    GitCall::new([
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        "refs/heads/queued-cancel",
+                    ])
+                    .git_dir(&mirror)
+                    .check(false),
+                )
+                .await
+                .unwrap();
+            assert_ne!(verify.code, 0);
+        }
+
+        #[tokio::test]
+        async fn windows_unresumed_setup_cancel_rolls_back_branch() {
+            static TWO_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+
+            let pause_attach = Arc::new(AtomicBool::new(false));
+            let armed = Arc::new(AtomicBool::new(true));
+            let pause_for_spawn = Arc::clone(&pause_attach);
+            let before_hook: BeforeSpawnHook = Arc::new(move |cmd| {
+                if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                    pause_for_spawn.store(true, Ordering::Release);
+                }
+            });
+            let (pid_tx, mut pid_rx) = tokio::sync::oneshot::channel();
+            let pid_tx = Arc::new(Mutex::new(Some(pid_tx)));
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let attach_hook: AfterAttachHook = Arc::new(move |pid| {
+                if pause_attach.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = pid_tx.lock().take() {
+                        let _ = tx.send(pid.expect("spawned git child pid"));
+                    }
+                    if let Some(rx) = release_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            });
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("unresumed-cancel");
+            let sentinel = wt_path.join("keep.txt");
+            let (error, child_handle) = {
+                let (mut reply, receiver) = tokio::sync::oneshot::channel();
+                let add = checkout(
+                    &guard,
+                    &mirror,
+                    &wt_path,
+                    "unresumed-cancel",
+                    Some("HEAD"),
+                    Priority::Interactive,
+                    &mut reply,
+                );
+                let pending = REAP_BUDGET.scope(
+                    &TWO_SLOTS,
+                    BEFORE_SPAWN_HOOK.scope(before_hook, AFTER_ATTACH_HOOK.scope(attach_hook, add)),
+                );
+                tokio::pin!(pending);
+                let pid = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut pending => panic!("checkout finished early: {res:?}"),
+                        pid = &mut pid_rx => pid.expect("attach hook must report pid"),
+                    }
+                })
+                .await
+                .expect("timed out waiting for suspended worktree add");
+                let handle = open_sync_handle(pid).expect("suspended git child must exist");
+                assert!(!wait_handle_dead(&handle, 0));
+                assert!(branch_ref.exists());
+                // Create a directory with content at the target path after the
+                // initial absence check while the git child is still suspended.
+                std::fs::create_dir_all(&wt_path).unwrap();
+                std::fs::write(&sentinel, b"external content").unwrap();
+                drop(receiver);
+                // Keep the suspended child blocked past the 500 ms cleanup window:
+                // background cleanup holds one reap slot while rollback deletes the branch.
+                let err = tokio::time::timeout(Duration::from_secs(10), pending)
+                    .await
+                    .expect("cancelled checkout did not finish rollback")
+                    .expect_err("cancelled checkout must return Err");
+                (err, handle)
+            };
+            drop(guard);
+
+            assert_interrupted_rollback(&error);
+            assert!(!branch_ref.exists());
+            assert!(
+                wt_path.is_dir(),
+                "unresumed rollback must leave external directory intact"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
+            assert_eq!(TWO_SLOTS.available_permits(), 1);
+            assert!(!wait_handle_dead(&child_handle, 0));
+
+            let _ = release_tx.send(());
+            let permits = tokio::time::timeout(Duration::from_secs(5), TWO_SLOTS.acquire_many(2))
+                .await
+                .expect("background cleanup must release reap slot after child exit")
+                .unwrap();
+            assert!(wait_handle_dead(&child_handle, 0));
+            drop(permits);
+        }
+
+        #[tokio::test]
+        async fn windows_thread_enum_failure_rolls_back_branch_only() {
+            let (_tmp, mirror, wt_path, runner) = setup_mirror().await;
+            let fail_enum = Arc::new(AtomicBool::new(false));
+            let capture_pid = Arc::new(AtomicBool::new(false));
+            let child_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
+                Arc::new(Mutex::new(None));
+            let sentinel = wt_path.join("keep.txt");
+            let before_hook: BeforeSpawnHook = {
+                let armed = Arc::new(AtomicBool::new(true));
+                let fail_enum = Arc::clone(&fail_enum);
+                let capture_pid = Arc::clone(&capture_pid);
+                let wt_path = wt_path.clone();
+                let sentinel = sentinel.clone();
+                Arc::new(move |cmd| {
+                    if is_worktree_add_cmd(cmd) && armed.swap(false, Ordering::AcqRel) {
+                        std::fs::create_dir_all(&wt_path).unwrap();
+                        std::fs::write(&sentinel, b"external content").unwrap();
+                        capture_pid.store(true, Ordering::Release);
+                        fail_enum.store(true, Ordering::Release);
+                    }
+                })
+            };
+            let attach_hook: AfterAttachHook = {
+                let child_handle = Arc::clone(&child_handle);
+                Arc::new(move |pid| {
+                    if capture_pid.swap(false, Ordering::AcqRel) {
+                        let handle = open_sync_handle(pid.expect("spawned git child pid"))
+                            .expect("suspended git child must exist");
+                        *child_handle.lock() = Some(handle);
+                    }
+                })
+            };
+
+            let guard = runner.lock_repo(&mirror).await;
+            let branch_ref = mirror.join("refs").join("heads").join("enum-fail");
+            let (mut reply, _receiver) = tokio::sync::oneshot::channel();
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                FAIL_THREAD_ENUM.scope(
+                    fail_enum,
+                    BEFORE_SPAWN_HOOK.scope(
+                        before_hook,
+                        AFTER_ATTACH_HOOK.scope(
+                            attach_hook,
+                            checkout(
+                                &guard,
+                                &mirror,
+                                &wt_path,
+                                "enum-fail",
+                                Some("HEAD"),
+                                Priority::Interactive,
+                                &mut reply,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .await
+            .expect("thread enum error checkout timed out")
+            .expect_err("thread enum error must return Err");
+            drop(guard);
+
+            assert!(
+                matches!(error, GitError::Spawn { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+                "expected Spawn PermissionDenied, got {error}"
+            );
+            assert!(
+                !error.to_string().contains("rollback incomplete"),
+                "prompt reap on thread enum error must allow branch rollback: {error}"
+            );
+            assert!(!branch_ref.exists());
+            assert!(
+                wt_path.is_dir(),
+                "thread enum error rollback must leave external directory intact"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"external content");
+            let handle = child_handle
+                .lock()
+                .take()
+                .expect("attach hook must record child handle");
+            assert!(
+                wait_handle_dead(&handle, 0),
+                "suspended child must already be dead after prompt reap"
+            );
+        }
+    }
+
     #[test]
     fn gitdir_file_maps_to_checkout() {
         assert_eq!(
@@ -800,6 +1241,120 @@ mod tests {
         assert!(!valid_admin_name("../x"));
         assert!(!valid_admin_name(".."));
         assert!(!valid_admin_name(""));
+        #[cfg(windows)]
+        {
+            for bad in [
+                "C:",
+                "C:outside",
+                r"C:\outside",
+                "foo:stream",
+                "CON",
+                "con",
+                "NUL",
+                "NUL.txt",
+                "AUX",
+                "PRN",
+                "CONIN$",
+                "CONOUT$",
+                "COM1",
+                "COM9",
+                "com\u{00B2}",
+                "LPT0",
+                "LPT1",
+                "LPT9",
+                "lpt\u{00B3}",
+                "trail.",
+                "trail ",
+                "a\nb",
+                "a<b",
+            ] {
+                assert!(!valid_admin_name(bad), "expected rejection for {bad:?}");
+            }
+            for ok in ["otter-k3vq", "wt.1", "console", "null", "com0", "com10"] {
+                assert!(valid_admin_name(ok), "expected acceptance for {ok:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_path_for_admin_rejects_drive_prefixed_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        std::fs::create_dir_all(mirror.join("worktrees")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("gitdir"), b"C:/escaped/checkout/.git\r\n").unwrap();
+        let drive_name = outside.to_str().unwrap();
+        assert_eq!(path_for_admin(&mirror, drive_name).await.unwrap(), None);
+        assert_eq!(path_for_admin(&mirror, "C:outside").await.unwrap(), None);
+        assert_eq!(path_for_admin(&mirror, "NUL").await.unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_same_path_and_admin_for_path_respect_case_sensitive_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let norm_dir = tmp.path().join("norm");
+        std::fs::create_dir(&norm_dir).unwrap();
+        let norm_wt = norm_dir.join("Checkout");
+        std::fs::create_dir(&norm_wt).unwrap();
+        let alt_case = norm_dir.join("checkout");
+        let slash_spell = PathBuf::from(norm_wt.to_string_lossy().replace('\\', "/"));
+        assert!(same_path(&norm_wt, &alt_case).await);
+        assert!(same_path(&norm_wt, &slash_spell).await);
+
+        let missing_a = norm_dir.join("MissingWt");
+        let missing_b = norm_dir.join("missingwt");
+        assert!(same_path(&missing_a, &missing_b).await);
+
+        let cs_dir = tmp.path().join("cs");
+        std::fs::create_dir(&cs_dir).unwrap();
+        if crate::win_test_util::set_dir_case_sensitive(&cs_dir).is_err() {
+            return;
+        }
+        let wt_lower = cs_dir.join("wt");
+        let wt_upper = cs_dir.join("WT");
+        std::fs::create_dir(&wt_lower).unwrap();
+        std::fs::create_dir(&wt_upper).unwrap();
+
+        assert!(!same_path(&wt_lower, &wt_upper).await);
+        let wt_lower_slash = PathBuf::from(wt_lower.to_string_lossy().replace('\\', "/"));
+        assert!(same_path(&wt_lower, &wt_lower_slash).await);
+
+        let cs_existing = cs_dir.join("only");
+        let cs_missing_sibling = cs_dir.join("ONLY");
+        std::fs::create_dir(&cs_existing).unwrap();
+        assert!(!same_path(&cs_existing, &cs_missing_sibling).await);
+
+        let cs_miss_a = cs_dir.join("gone");
+        let cs_miss_b = cs_dir.join("GONE");
+        assert!(!same_path(&cs_miss_a, &cs_miss_b).await);
+        let cs_miss_a_slash = PathBuf::from(cs_miss_a.to_string_lossy().replace('\\', "/"));
+        assert!(same_path(&cs_miss_a, &cs_miss_a_slash).await);
+
+        let mirror = tmp.path().join("mirror");
+        std::fs::create_dir_all(mirror.join("worktrees/wt")).unwrap();
+        std::fs::create_dir_all(mirror.join("worktrees/wt1")).unwrap();
+        std::fs::write(
+            mirror.join("worktrees/wt/gitdir"),
+            format!("{}/.git\r\n", wt_lower.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+        std::fs::write(
+            mirror.join("worktrees/wt1/gitdir"),
+            format!("{}/.git\r\n", wt_upper.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            admin_for_path(&mirror, &wt_lower).await.unwrap().as_deref(),
+            Some("wt")
+        );
+        assert_eq!(
+            admin_for_path(&mirror, &wt_upper).await.unwrap().as_deref(),
+            Some("wt1")
+        );
     }
 
     #[test]
