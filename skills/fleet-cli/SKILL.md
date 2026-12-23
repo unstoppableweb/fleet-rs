@@ -927,6 +927,7 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   never watches your repository.
 - `--all` includes the main checkout itself, not only linked worktrees. Name paths
   explicitly when you want fewer.
+- A Git worktree lock stops an ordinary `wt rm`. Check why it is locked before retrying.
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.
 - Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes

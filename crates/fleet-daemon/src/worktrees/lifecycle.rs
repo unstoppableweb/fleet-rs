@@ -53,12 +53,11 @@ impl Drop for Draining {
 
 /// What a removal may do at the checkout path. Decided once, before the
 /// removal is recorded; teardown never widens it.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Teardown {
     /// Drop only the row. Whatever is at the path stays.
     RowOnly,
     /// Trash the checkout, which has no changes.
-    Checkout,
+    Checkout(fleet_git::reaper::DirectoryPin),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
 }
@@ -859,6 +858,13 @@ impl Inner {
             }
             Err(e) => format!("could not check its directory: {e}"),
             Ok(true) => {
+                let pin = match fleet_git::reaper::DirectoryPin::open(&row.path).await {
+                    Ok(pin) => pin,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Teardown::RowOnly);
+                    }
+                    Err(_) => return Err(refuse("could not open its directory")),
+                };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
                     Ok(st) => {
                         refuse_dirty(row, &st)?;
@@ -868,7 +874,13 @@ impl Inner {
                             {
                                 return Err(refuse("it has or may have local submodule data"));
                             }
-                            return Ok(Teardown::Checkout);
+                            if !fleet_git::reaper::DirectoryPin::open(&row.path)
+                                .await
+                                .is_ok_and(|current| current == pin)
+                            {
+                                return Err(refuse("checkout directory changed"));
+                            }
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",
@@ -906,18 +918,23 @@ impl Inner {
             )));
         }
         self.scheduler.forget(&row.id);
+        let force = matches!(teardown, Teardown::Force);
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
-            Teardown::Checkout | Teardown::Force => match self.check_dir(project, row).await {
-                Ok(true) => worktree::remove(
+            Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
+                Ok(true) => worktree::remove_checked(
                     &self.deps.git,
                     &project.mirror_path,
                     &row.path,
                     &self.deps.paths.trash,
-                    Priority::Interactive,
+                    match teardown {
+                        Teardown::Checkout(pin) => Some(pin),
+                        _ => None,
+                    },
                 )
                 .await
                 .map(|removed| removed.trashed),
+                _ if !force => Err(GitError::InvalidInput("checkout directory changed".into())),
                 check => {
                     tracing::warn!(
                         path = %row.path.display(),
@@ -934,7 +951,7 @@ impl Inner {
                 self.reaper.enqueue(entry).await;
             }
             Ok(None) => {}
-            Err(GitError::InvalidInput(_)) if teardown == Teardown::Force => {
+            Err(GitError::InvalidInput(_)) if force => {
                 // Not a linked worktree: the leftovers of a failed create.
                 // `check_dir` held above, so the directory is the one fleet
                 // allocated for this row: clear it (otherwise its slug stays
