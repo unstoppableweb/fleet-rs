@@ -117,7 +117,6 @@ pub struct Workspace {
 impl Workspace {
     /// Builds the view tree over `state` and focuses the sidebar.
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        state.update(cx, |_, cx| AppState::track_refresh(window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
         let detail = cx.new(|cx| Detail::new(state.clone(), cx));
         let status_bar = cx.new(|cx| StatusBar::new(state.clone(), cx));
@@ -136,6 +135,7 @@ impl Workspace {
         // Views ask for an overlay through the state; build it here, where
         // there is a window to focus into.
         let overlays = cx.observe_in(&state, window, |this, state, window, cx| {
+            state.update(cx, |s, cx| s.sync_refresh(window.is_visible(), false, cx));
             if let Some(request) = state.update(cx, |s, _| s.overlay.take()) {
                 this.open_overlay(request, window, cx);
             }
@@ -144,6 +144,12 @@ impl Workspace {
             // then, and an overlay this change closes has gone.
             if state.read(cx).focus_composer.is_some() {
                 cx.defer_in(window, Self::route_composer_focus);
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.state
+                    .update(cx, |s, cx| s.sync_refresh(window.is_visible(), true, cx));
             }
         });
 
@@ -171,7 +177,7 @@ impl Workspace {
             overlay: None,
             handoff: None,
             refocus: None,
-            _subscriptions: vec![appearance, overlays, focus_lost],
+            _subscriptions: vec![appearance, overlays, focus_lost, activation],
         }
     }
 

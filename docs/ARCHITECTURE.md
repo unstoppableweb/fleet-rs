@@ -5402,8 +5402,8 @@ updates instead:
   not re-dirty every checkout. Work-tree contents are re-scanned
   on demand only: at turn end of any session in that worktree, on
   `RefreshWorktreeStatus` (`fleet wt refresh`, the GUI's refresh button, and
-  the GUI on open, focus, and each visible minute of a ready worktree page,
-  with a 10 s debounce), and when the watcher reports a change. A running daemon
+  the GUI when a visible, ready worktree page opens or the window gains focus,
+  with a 30 s debounce), and when the watcher reports a change. A running daemon
   has no periodic rescan (a slow tier is deferred); the 6 h age bound below
   applies at start-up only. Never poll every worktree per
   tick. Statuses are persisted as a snapshot with a fingerprint (admin-dir

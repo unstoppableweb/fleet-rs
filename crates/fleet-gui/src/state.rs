@@ -14,7 +14,7 @@ use fleet_core::order::Place;
 use fleet_core::{EndpointId, ProjectId, SessionId, WorktreeId};
 use fleet_protocol::handshake::DaemonInfo;
 use fleet_protocol::{DaemonStatus, EventBody, McpHttpInfo};
-use gpui::{Bounds, Context, Pixels, Point, SharedString, Task, Window};
+use gpui::{Bounds, Context, Pixels, Point, SharedString, Task};
 
 use fleet_client::BuildMatch;
 use fleet_protocol::{GithubAuth, GithubStatus};
@@ -312,40 +312,57 @@ const REOPEN_AFTER: Duration = Duration::from_secs(2);
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Minimum time between automatic refreshes of the same worktree.
-pub const OPEN_REFRESH_DEBOUNCE: Duration = Duration::from_secs(10);
+pub const OPEN_REFRESH_DEBOUNCE: Duration = Duration::from_secs(30);
 
-/// Asks on open, focus, and every minute while a ready worktree is shown,
+/// Decides when opening a page asks for a status refresh: once per *opening*
+/// of a ready worktree's page, including a new window focus,
 /// and not again within [`OPEN_REFRESH_DEBOUNCE`] of the last one for the same
-/// worktree (flicking between two pages is not a reason to run `git status`
-/// each time). Pure: no GPUI.
+/// worktree. Pure: no GPUI.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OpenRefresh {
     /// The worktree page showing now.
     page: Option<WorktreeId>,
     /// The last refresh asked for.
     last: Option<(WorktreeId, Instant)>,
-    next: Option<Instant>,
 }
 
 impl OpenRefresh {
-    fn refreshable(worktree: &fleet_core::model::Worktree) -> bool {
-        matches!(worktree.state, WorktreeState::Ready)
+    fn on_view(
+        &mut self,
+        worktree: Option<&fleet_core::model::Worktree>,
+        focused: bool,
+        visible: bool,
+        conn: &ConnState,
+        now: Instant,
+    ) -> Option<WorktreeId> {
+        if focused {
+            self.page = None;
+        }
+        let available = visible && matches!(conn, ConnState::Connected(_));
+        let page = worktree
+            .filter(|w| matches!(w.state, WorktreeState::Ready))
+            .map(|w| (w.id, available));
+        self.on_page(page, now)
     }
 
     /// The page showing now: `Some((worktree, refreshable))` for a worktree
-    /// page (`refreshable`: ready), `None` for anything else.
+    /// page (`refreshable`: eligible to send), `None` for anything else.
+    /// Returns the worktree whose status to refresh, if opening this page
+    /// asks for it.
     pub fn on_page(
         &mut self,
         page: Option<(WorktreeId, bool)>,
         now: Instant,
     ) -> Option<WorktreeId> {
-        let showing = page.filter(|&(_, ready)| ready).map(|(id, _)| id);
-        if self.page == showing && self.next.is_none_or(|at| now < at) {
+        let showing = page.map(|(id, _)| id);
+        if self.page == showing {
             return None;
         }
         self.page = showing;
-        self.next = showing.map(|_| now + Duration::from_secs(60));
-        let id = showing?;
+        let (id, refreshable) = page?;
+        if !refreshable {
+            return None;
+        }
         let recent = self.last.is_some_and(|(last, at)| {
             last == id && now.saturating_duration_since(at) < OPEN_REFRESH_DEBOUNCE
         });
@@ -604,7 +621,6 @@ pub struct AppState {
     pub scan: ScanModel,
     /// When the shown worktree needs a status refresh.
     pub refresh: OpenRefresh,
-    refresh_timer: Option<Task<()>>,
     /// The new-session picker's starting choice.
     pub new_session: NewSessionDefaults,
     /// The plugins & skills panel's data.
@@ -949,7 +965,6 @@ impl AppState {
             closed_tabs: None,
             scan: ScanModel::default(),
             refresh: OpenRefresh::default(),
-            refresh_timer: None,
             new_session: NewSessionDefaults {
                 harness: HarnessRef::new(if demo {
                     HarnessKind::Fake
@@ -2097,54 +2112,21 @@ impl AppState {
         cx.notify();
     }
 
-    pub(crate) fn track_refresh(window: &mut Window, cx: &mut Context<'_, Self>) {
-        cx.observe_in(&cx.entity(), window, |s, _, w, cx| {
-            s.sync_refresh(w, false, cx)
-        })
-        .detach();
-        cx.observe_window_activation(window, |s, w, cx| {
-            s.sync_refresh(w, w.is_window_active(), cx);
-        })
-        .detach();
-        cx.observe_window_visibility(window, |s, _, w, cx| s.sync_refresh(w, false, cx))
-            .detach();
-    }
-
-    /// Refreshes a shown worktree on open, focus, and once a minute.
-    fn sync_refresh(&mut self, window: &Window, focused: bool, cx: &mut Context<'_, Self>) {
+    /// Refreshes a shown worktree on open or focus.
+    pub fn sync_refresh(&mut self, visible: bool, focused: bool, cx: &mut Context<'_, Self>) {
         let page = match self.model.selection() {
-            Some(NodeKey::Worktree(id)) => {
-                let refreshable = self
-                    .model
-                    .worktree(id)
-                    .is_some_and(|node| OpenRefresh::refreshable(&node.worktree));
-                Some((id, refreshable))
-            }
+            Some(NodeKey::Worktree(id)) => self.model.worktree(id).map(|node| &node.worktree),
             _ => None,
         }
         .filter(|_| {
-            window.is_visible()
-                && !self.settings_page_open()
+            !self.settings_page_open()
                 && !self.plugins_page_open()
                 && !self.interrupted_page_open()
                 && !self.scheduled_page_open()
         });
-        let now = cx.background_executor().now();
-        let before = self.refresh.next;
-        if focused {
-            self.refresh.next = Some(now);
-        }
-        let request = self.refresh.on_page(page, now);
-        if before != self.refresh.next {
-            self.refresh_timer = self.refresh.next.map(|at| {
-                let timer = cx.background_executor().timer(at - now);
-                cx.spawn_in(window, async move |this, cx| {
-                    timer.await;
-                    let _ = this.update_in(cx, |s, w, cx| s.sync_refresh(w, false, cx));
-                })
-            });
-        }
-        if let Some(id) = request
+        if let Some(id) = self
+            .refresh
+            .on_view(page, focused, visible, &self.conn, Instant::now())
             && let Some(bridge) = cx.try_global::<Bridge>()
         {
             // Not `act`: opening a page is not a new action and must not clear
@@ -3099,27 +3081,24 @@ mod tests {
         let snapshot = crate::bridge::DemoWorld::new(80).snapshot();
         let owned = &snapshot.worktrees[0].worktree;
         let (a, b) = (owned.id, WorktreeId::new());
+        let page = Some(owned);
         let t0 = Instant::now();
         let mut open = OpenRefresh::default();
         assert_eq!(open.on_page(None, t0), None, "no page, nothing to refresh");
-        let page = Some((a, OpenRefresh::refreshable(owned)));
-        assert_eq!(open.on_page(page, t0), Some(a));
+        let conn = ConnState::Connected(crate::bridge::demo_daemon_summary());
+        assert_eq!(open.on_view(page, false, true, &conn, t0), Some(a));
+        let early = t0 + Duration::from_secs(29);
+        let due = t0 + Duration::from_secs(30);
+        let offline = ConnState::Connecting;
+        assert_eq!(open.on_view(page, true, true, &offline, early), None);
+        assert_eq!(open.on_view(page, true, true, &conn, early), None);
+        assert_eq!(open.on_view(page, true, true, &conn, due), Some(a));
         // Staying on the page through later updates does not ask again.
         let later = t0 + OPEN_REFRESH_DEBOUNCE * 3;
         assert_eq!(open.on_page(Some((a, true)), later), None);
         // Another attached worktree is its own opening.
         assert_eq!(open.on_page(Some((b, true)), later), Some(b));
         assert_eq!(open.last(), Some(b));
-        let minute = Duration::from_secs(60);
-        assert_eq!(open.on_page(Some((b, true)), t0 + minute), None);
-        assert_eq!(open.on_page(Some((b, true)), later + minute), Some(b));
-        let focused = later + minute + OPEN_REFRESH_DEBOUNCE;
-        open.next = Some(focused);
-        assert_eq!(open.on_page(Some((b, true)), focused), Some(b));
-        open.next = Some(focused);
-        assert_eq!(open.on_page(Some((b, true)), focused), None);
-        assert_eq!(open.on_page(None, focused + minute), None);
-        assert_eq!(open.next, None);
     }
 
     #[test]
@@ -3135,9 +3114,9 @@ mod tests {
             None
         );
         // Away and back after it.
-        assert_eq!(open.on_page(None, t0 + Duration::from_secs(20)), None);
+        assert_eq!(open.on_page(None, t0 + Duration::from_secs(40)), None);
         assert_eq!(
-            open.on_page(Some((a, true)), t0 + Duration::from_secs(21)),
+            open.on_page(Some((a, true)), t0 + Duration::from_secs(41)),
             Some(a)
         );
     }
