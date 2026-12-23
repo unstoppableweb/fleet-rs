@@ -8481,13 +8481,14 @@ impl Actor {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
         if sequence == first_sequence {
+            let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
             let mut turns = self.shared.turns.lock();
             if let Some(active) = &turns.active
                 && active.first_sequence == first_sequence
             {
                 let verdict = if lost {
                     StartVerdict::Unknown
-                } else if result.is_ok() || active.cancelled {
+                } else if result.is_ok() || (active.cancelled && !auth) {
                     StartVerdict::Taken
                 } else {
                     StartVerdict::Refused

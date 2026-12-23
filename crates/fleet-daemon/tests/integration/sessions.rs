@@ -6524,6 +6524,8 @@ async fn custom_antigravity_agent_cannot_hold_input() {
 async fn held_acp_prompt_refusal() {
     let refusal = HeldModeChange::Prompt("refuse", Some("held_turn_not_sent"));
     Box::pin(held_mode_edit(refusal)).await;
+    let interrupted = HeldModeChange::Prompt("auth", Some("held_turn_not_sent"));
+    Box::pin(held_mode_edit(interrupted)).await;
 }
 
 #[cfg(unix)]
@@ -6612,8 +6614,12 @@ async fn held_mode_edit(change: HeldModeChange) {
                         [ "$tries" -lt 3000 ] || exit 0
                         respond "$id" '{"stopReason":"end_turn"}'
                     ) & ;;
-                *'"session/prompt"'*'"abort"'*) ;;
-                *'"session/cancel"'*) wait_file "$1/release"; exit 1 ;;
+                *'"session/prompt"'*'"abort"'*) auth= ;;
+                *'"session/prompt"'*'"auth"'*) auth=$id ;;
+                *'"session/cancel"'*)
+                    wait_file "$1/release"
+                    [ -n "$auth" ] || exit 1
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$auth" ;;
                 *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*)
                     case "$line" in
                         *'"question"'*)
@@ -6740,12 +6746,12 @@ async fn held_mode_edit(change: HeldModeChange) {
             collect_until(&mut events, |label| label == "upsert:awaitingapproval").await;
             std::fs::write(files.path().join("release"), []).unwrap();
         }
-        if text == "abort" {
+        if matches!(text, "abort" | "auth") {
             held_dispatch_event(&mut events, head).await;
             rig.kernel.sessions.interrupt(session).await.unwrap();
             hold_notice(&mut events, tail).await;
             std::fs::write(files.path().join("release"), []).unwrap();
-            let verdict = (Some(head), "delivery_unknown".to_owned());
+            let verdict = (Some(head), expected.unwrap().to_owned());
             assert_eq!(held_verdicts(&mut events, head).await, [verdict]);
             rig.kernel.shutdown().await;
             return;

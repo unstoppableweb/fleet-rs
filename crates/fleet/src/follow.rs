@@ -63,7 +63,7 @@ struct PendingApprovalsLine<'a> {
 
 /// Sends `input` as a turn of `session` and follows it until `TurnEnded`.
 ///
-/// Subscribe before sending, but only follow a turn that started immediately.
+/// Subscribe before sending. A held or queued receipt ends the wait.
 #[expect(
     clippy::too_many_arguments,
     reason = "the send's own fields, passed through to submit_turn unchanged"
@@ -80,33 +80,13 @@ pub(crate) async fn run_turn(
 ) -> Result<ExitCode> {
     let steering = options.steer;
     let events = watch_session(client, session).await?;
-    let receipt = client
-        .submit_turn(session, input, options, if_busy, meta, source_label)
-        .await
-        .context("send the prompt")?;
-    let started = match receipt {
-        TurnSubmission::Started(turn) => turn,
-        TurnSubmission::Held(turn) => {
-            held(session, turn, as_json)?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        TurnSubmission::Queued {
-            turn,
-            queue_position,
-        } => {
-            queued(session, turn, queue_position, as_json)?;
-            return Ok(ExitCode::SUCCESS);
-        }
+    let send = async {
+        client
+            .submit_turn(session, input, options, if_busy, meta, source_label)
+            .await
+            .context("send the prompt")
     };
-    follow_submission(
-        client,
-        session,
-        events,
-        Box::pin(std::future::ready(Ok(started))),
-        as_json,
-        steering,
-    )
-    .await
+    follow_submission(client, session, events, Box::pin(send), as_json, steering).await
 }
 
 /// Starts a turn of `session` with `start` (a send, or a compaction that may
@@ -124,7 +104,7 @@ pub(crate) async fn follow_turn(
         client,
         session,
         watch_session(client, session).await?,
-        Box::pin(start),
+        Box::pin(async { start.await.map(TurnSubmission::Started) }),
         as_json,
         steering,
     )
@@ -139,6 +119,7 @@ pub(crate) async fn follow_created_turn(
     events: Subscription,
     as_json: bool,
 ) -> Result<ExitCode> {
+    let turn = async { turn.await.map(TurnSubmission::Started) };
     follow_submission(client, session, events, Box::pin(turn), as_json, false).await
 }
 
@@ -146,19 +127,25 @@ async fn follow_submission(
     client: &Client,
     session: SessionId,
     mut events: Subscription,
-    mut send: std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnId>>>>,
+    mut send: std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnSubmission>>>>,
     as_json: bool,
     steering: bool,
 ) -> Result<ExitCode> {
     let mut view = View::new();
     let mut turn: Option<TurnId> = None;
+    let mut gap = None;
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
+        if let (Some(turn), Some(reason)) = (turn, &gap) {
+            bail!(
+                "events may have been missed for turn {turn} ({reason}); check `fleet session show {session}`"
+            );
+        }
         if let Some(outcome) = turn.and_then(|t| ended.remove(&t)) {
             break outcome;
         }
-        let mut handle = |item: SubscriptionItem| -> Result<()> {
+        let mut handle = |item: SubscriptionItem| -> Result<Option<String>> {
             if as_json {
                 json(&item)?;
             }
@@ -171,18 +158,25 @@ async fn follow_submission(
                     }
                 }
                 SubscriptionItem::Deltas(batch) => view.deltas(session, &batch, as_json)?,
-                SubscriptionItem::SnapshotRequired(reason) => bail!(
-                    "events may have been missed ({}); check `fleet session show {session}`",
-                    render::snapshot_reason(reason)
-                ),
+                SubscriptionItem::SnapshotRequired(reason) => {
+                    return Ok(Some(render::snapshot_reason(reason).into()));
+                }
             }
-            Ok(())
+            Ok(None)
         };
         tokio::select! {
             sent = &mut send, if turn.is_none() => {
-                let accepted = sent?;
+                let submission = sent?;
+                if !matches!(submission, TurnSubmission::Started(_)) { view.finish(as_json)?; }
+                let accepted = match submission {
+                    TurnSubmission::Started(turn) => turn,
+                    TurnSubmission::Held(turn) => return held(session, turn, as_json).map(|()| ExitCode::SUCCESS),
+                    TurnSubmission::Queued { turn, queue_position } => {
+                        return queued(session, turn, queue_position, as_json).map(|()| ExitCode::SUCCESS);
+                    }
+                };
                 turn = Some(accepted);
-                if steering {
+                if steering && gap.is_none() {
                     // An existing turn's approval may predate this subscription.
                     // Events after the snapshot remain queued in `events`.
                     let pending: Vec<_> = client.get_session_detail(session).await
@@ -205,14 +199,13 @@ async fn follow_submission(
                     }
                 }
             }
-            item = events.next() => {
-                let Some(item) = item else {
-                    let why = client
+            item = events.next(), if gap.is_none() => {
+                gap = match item {
+                    Some(item) => handle(item)?,
+                    None => Some(client
                         .disconnect_reason()
-                        .map_or_else(|| "the subscription ended".into(), |r| r.to_string());
-                    bail!("lost the daemon while waiting for the turn: {why}");
+                        .map_or_else(|| "the subscription ended".into(), |r| r.to_string())),
                 };
-                handle(item)?;
             }
         }
     };

@@ -1168,7 +1168,7 @@ its next turn without steering. This works for agent callers too. Do not
 combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
 `--if-state` must allow `idle` to hold and is checked at delivery.
 `--if-busy` still controls delegate slots, not explicit next-turn holds.
-Held and queued sends print only their receipt and exit 0 even with `--wait`.
+`--wait` streams session events while the send is pending. A held or queued receipt ends the wait with exit 0.
 A held receipt includes the reserved turn ID and, in JSON, `status: "held"`. Do not resend.
 The daemon holds at most 64 messages and 1 MiB of encoded input in total.
 Within that total, non-person callers together may hold 32 messages and 512 KiB.
