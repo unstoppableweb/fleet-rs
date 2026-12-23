@@ -1041,9 +1041,9 @@ pub(crate) enum GhCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum GhPrCommand {
-    /// Read a tracked pull request. Always includes headRefOid.
+    /// Read a live pull request. Always includes headRefOid.
     #[command(
-        after_help = "Requires a running daemon and a local person or verified local session with full access.\nWindows sessions are refused. A local person can still read on Windows.\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses Slack sessions and their delegates, not independent sessions they start.\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
     )]
     View {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]

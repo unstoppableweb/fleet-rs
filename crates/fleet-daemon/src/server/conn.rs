@@ -1143,13 +1143,16 @@ async fn run_request(
         (_, other) => (other, None),
     };
     let reply = Response { id, result };
-    let message = if matches!(
-        &reply.result,
-        Ok(ResponseBody::ToolResult { .. }
-            | ResponseBody::GithubRead(_)
-            | ResponseBody::SessionMcpServers(_)
-            | ResponseBody::SessionMcpToolResult(_))
-    ) {
+    let message = if list
+        .as_ref()
+        .is_some_and(crate::kernel::LocalReadGuard::github_admitted)
+        || matches!(
+            &reply.result,
+            Ok(ResponseBody::ToolResult { .. }
+                | ResponseBody::GithubRead(_)
+                | ResponseBody::SessionMcpServers(_)
+                | ResponseBody::SessionMcpToolResult(_))
+        ) {
         Outbound::RunTool(Box::new(RunToolReply {
             list,
             reply,
@@ -2396,16 +2399,22 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         rig.kernel.shutdown().await;
     }
 
-    fn github_view() -> RequestBody {
+    fn github_view(number: i32) -> RequestBody {
         RequestBody::GithubPrView {
             repo: "acme/widgets".into(),
-            number: 99,
+            number,
             fields: vec!["title".into()],
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn github_read_pending_first_write() {
+        for number in [99, 100] {
+            check_pending_github_reply(number).await;
+        }
+    }
+
+    async fn check_pending_github_reply(number: i32) {
         use crate::github::tests::inflight::SlowGithub;
         use fleet_core::Change;
 
@@ -2419,7 +2428,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         )
         .await;
         let kernel = &rig.kernel;
-        stub.allow_view(kernel);
+        stub.allow_view();
         let change = async {
             let row = kernel
                 .sessions
@@ -2437,7 +2446,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let reply = Box::pin(queued_reply(
             Arc::clone(kernel),
             rig.ctx.clone(),
-            github_view(),
+            github_view(number),
             false,
             false,
             Some(change),
@@ -2499,7 +2508,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         assert!(ctx.tool_credential_generation.is_some());
         assert_eq!(
             rig.kernel
-                .handle(&ctx, github_view())
+                .handle(&ctx, github_view(99))
                 .await
                 .unwrap_err()
                 .code,
@@ -2509,19 +2518,19 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn github_read_caller_and_scope() {
+    async fn github_read_caller_and_slack() {
         let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
         let read = async |ctx: &RequestCtx| {
             rig.kernel
-                .handle(ctx, github_view())
+                .handle(ctx, github_view(99))
                 .await
                 .unwrap_err()
                 .code
         };
         let mut ctx = rig.ctx.clone();
-        assert_eq!(read(&ctx).await, ErrorCode::NotFound);
+        assert_eq!(read(&ctx).await, ErrorCode::Unavailable);
         ctx.caller = Caller::Person;
-        assert_eq!(read(&ctx).await, ErrorCode::NotFound);
+        assert_eq!(read(&ctx).await, ErrorCode::Unavailable);
         for caller in [
             Caller::Internal,
             Caller::Remote(RemoteCaller { controller: None }),
@@ -2556,6 +2565,11 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         ctx = rig.ctx.clone();
         ctx.list_peer = None;
         assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        rig.kernel.remote_control().map_slack_session(rig.id);
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
+        rig.kernel
+            .remote_control()
+            .map_slack_session(SessionId::new());
         rig.kernel
             .deps
             .credentials

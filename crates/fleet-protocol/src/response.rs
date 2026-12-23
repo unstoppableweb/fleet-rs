@@ -108,6 +108,7 @@ impl std::fmt::Debug for SessionMcpToolResult {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GithubRead {
     View {
+        login: String,
         fields: serde_json::Map<String, serde_json::Value>,
     },
     Quota {

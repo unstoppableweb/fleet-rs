@@ -168,21 +168,15 @@ async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
     let result = tokio::time::timeout(std::time::Duration::from_secs(65), request).await;
     let read = match result {
         Ok(Some(Ok(ResponseBody::GithubRead(read)))) => read,
-        Ok(Some(Err(error))) if error.is_not_found() => {
-            out::note(
-                "Tracked repository not found. Check the project origin or add the repository with `fleet project add`.",
-            );
-            return ExitCode::from(70);
-        }
         _ => {
             out::note(
-                "Cannot read the pull request. Check the running daemon, local access, tracked repository and GitHub connection.",
+                "Cannot read the pull request. Check the running daemon, local access and GitHub account.",
             );
             return ExitCode::from(70);
         }
     };
     match read {
-        GithubRead::View { fields } => {
+        GithubRead::View { login, fields } => {
             if fields
                 .get("headRefOid")
                 .and_then(Value::as_str)
@@ -192,6 +186,7 @@ async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
                 out::note("Cannot return the pull request data.");
                 return ExitCode::from(70);
             }
+            out::note(&format!("GitHub account: {login}"));
             ExitCode::SUCCESS
         }
         GithubRead::Quota { retry_at } => {

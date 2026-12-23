@@ -553,6 +553,10 @@ pub(crate) struct LocalReadGuard {
 }
 
 impl LocalReadGuard {
+    pub(crate) fn github_admitted(&self) -> bool {
+        self.github && self.epochs.is_some()
+    }
+
     fn github_refused() -> ServiceError {
         ServiceError::new(
             fleet_protocol::ErrorCode::Unauthorized,
@@ -929,13 +933,15 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 epoch = Self::full_access_authority(&self.reach, &ctx.caller) => epoch.map_err(|_| LocalReadGuard::github_refused())?,
             };
+            let id = *ctx.caller.session().ok_or_else(LocalReadGuard::refused)?;
+            let session = tokio::select! {
+                error = guard.stopped() => return Err(error),
+                row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
+            };
+            if self.remote_control().is_slack_session(session.root) {
+                return Err(LocalReadGuard::github_refused());
+            }
             guard.epochs = Some((epoch, 0));
-        }
-        self.recheck_local_read(ctx, guard).await?;
-        tokio::select! {
-            biased;
-            error = guard.stopped() => return Err(error),
-            tracked = self.deps.github.check_tracked(&repo) => tracked?,
         }
         self.recheck_local_read(ctx, guard).await?;
         let result = tokio::select! {

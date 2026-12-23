@@ -69,6 +69,7 @@ impl SlowGithub {
                                             "isInMergeQueue": false, "mergeQueueEntry": null,
                                         });
                                         json!({"data": {
+                                            "viewer": {"login": "fixture-reader"},
                                             "repository": {"nameWithOwner":"acme/widgets", "pullRequest":{
                                                 "number":99, "headRefOid":"a".repeat(40), "title":"Live view"
                                             }},
@@ -113,12 +114,7 @@ impl SlowGithub {
         }
     }
 
-    pub(crate) fn allow_view(&self, kernel: &crate::Kernel) {
-        kernel.deps.github.track_repo(
-            ProjectId::new(),
-            None,
-            Some(&RepoId::new("acme", "widgets")),
-        );
+    pub(crate) fn allow_view(&self) {
         self.release.add_permits(1);
     }
 
@@ -131,45 +127,10 @@ impl SlowGithub {
 }
 
 #[tokio::test]
-async fn github_pr_view_shares_one_index_refresh() -> TestResult {
-    let (_home, kernel, _token) = test_kernel(fleet_github::Config::default(), None).await?;
-    let service = &kernel.deps.github;
-    let available = service.inner.commands_tx.capacity();
-    let widgets = RepoId::new("acme", "widgets");
-    let other = RepoId::new("acme", "other");
-    let mut first = Box::pin(service.check_tracked(&widgets));
-    let mut second = Box::pin(service.check_tracked(&other));
-    assert!(futures::poll!(&mut first).is_pending());
-    assert!(futures::poll!(&mut second).is_pending());
-    assert_eq!(service.inner.commands_tx.capacity(), available - 1);
-    let replies = async { tokio::join!(first, second) };
-    let (first, second) = tokio::time::timeout(Duration::from_secs(5), replies).await?;
-    for result in [first, second] {
-        assert!(matches!(result, Err(error) if error.code == fleet_protocol::ErrorCode::NotFound));
-    }
-    kernel.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn github_pr_view_before_project_indexing() -> TestResult {
+async fn github_pr_view_without_a_project() -> TestResult {
     let stub = SlowGithub::start().await?;
-    let (home, kernel, token) = test_kernel(stub.config(), None).await?;
-    until(|| token.1.load(std::sync::atomic::Ordering::Relaxed) > 0).await?;
-    let project = test_project(
-        home.path(),
-        ProjectSource::Remote {
-            url: "https://github.com/acme/widgets.git".into(),
-        },
-    )?;
-    kernel
-        .deps
-        .store
-        .write(fleet_store::WriteCmd::UpsertProject(project))
-        .await?;
-    assert_eq!(kernel.deps.github.status().auth, GithubAuth::NoToken);
-    *token.0.lock() = fleet_github::StaticToken(Some(fleet_github::Token::new("fixture")));
-    stub.release.add_permits(1);
+    let (_home, kernel, _token) = test_kernel(stub.config()).await?;
+    stub.allow_view();
     let mut ctx = crate::ctx::RequestCtx::internal();
     ctx.caller = crate::ctx::Caller::Person;
     let request = fleet_protocol::RequestBody::GithubPrView {
@@ -198,14 +159,7 @@ async fn github_pr_view_before_project_indexing() -> TestResult {
     }
     let reply = kernel.handle(&ctx, request).await?;
     assert!(matches!(reply, fleet_protocol::ResponseBody::GithubRead(
-        fleet_protocol::response::GithubRead::View { fields }) if fields["title"] == "Live view"));
-    let index = &kernel.deps.github.inner.projection;
-    assert!(
-        index
-            .read()
-            .repositories
-            .contains_key(&RepoId::new("acme", "widgets"))
-    );
+        fleet_protocol::response::GithubRead::View { login, fields }) if login == "fixture-reader" && fields["title"] == "Live view"));
     kernel.shutdown().await;
     Ok(())
 }

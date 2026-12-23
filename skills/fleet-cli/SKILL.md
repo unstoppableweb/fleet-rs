@@ -261,13 +261,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
 
 Use `fleet run gh pr view <number> -R OWNER/REPO --json <fields>` with a running daemon.
 For example, `fleet run gh pr view 42 --repo acme/widgets --json state,mergeCommit,statusCheckRollup`.
-Only a local person or a verified local session with full access can read a repository that Fleet tracks on github.com.
-The session needs a matching credential and process tree. The repository need not belong to the session's project.
+You can read any repository the daemon GitHub account can read. The CLI prints the account login on stderr on success.
+Only a local person or a verified local session with full access can use this command.
+The session needs a matching credential and process tree. It still needs full access when the answer starts.
+Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
-Fleet checks the poller index at admission. Requests that miss share one refresh. If the repository is not found,
-check the project origin or use `fleet project add` to add the repository. The session still needs full access when the answer starts.
-The daemon uses its GitHub account and shared quota. Do not supply GitHub credentials.
-The answer and any quota stop apply to the account at the time of the read.
+Fleet refuses sessions mapped to Slack threads and all their delegates. This rule does not cover independent sessions they start.
+Do not supply GitHub credentials. The daemon uses one token for all pages and retries.
+If that token changes, the read stops. A quota stop applies to the account that made the read.
 
 Give one comma-separated list: `number`, `state`, `isDraft`, `headRefOid`, `baseRefName`, `mergeable`,
 `mergeStateStatus`, `mergeCommit`, `statusCheckRollup`, `url`, `title`.
@@ -280,7 +281,7 @@ Exit codes for `fleet run gh`:
 - `0`: success. A failed check in a PR view does not change this code.
 - `1`: reserved for a failed check. PR view never returns this code.
 - `2`: usage error or unknown field. An unknown field prints the allowed names.
-- `70`: access, authority, network or other error, including an unavailable daemon.
+- `70`: access, authority, token change, network or other error, including an unavailable daemon.
 - `75`: quota stop. Wait until the UTC reset or retry time on stderr.
 - `76`: the head changed or a page contains data for different heads. Discard the read and request a new view.
 

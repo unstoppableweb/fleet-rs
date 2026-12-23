@@ -1,10 +1,9 @@
 use std::collections::HashSet;
 
 use fleet_core::pull_request::PR_VIEW_FIELDS;
-use http::Method;
 use serde_json::{Map, Value, json};
 
-use crate::{AuthState, Github, GithubError, Lane, RepoId, Resource};
+use crate::{Github, GithubError, RepoId};
 
 const CHECKS: &str = r"
 commits(last: 1) { nodes { commit { oid statusCheckRollup {
@@ -168,6 +167,7 @@ fn query(fields: &[String]) -> String {
         });
     }
     format!("query($owner: String!, $name: String!, $number: Int!{cursor}) {{
+        viewer {{ login }}
         repository(owner: $owner, name: $name) {{ nameWithOwner pullRequest(number: $number) {{ {select} }} }}
         rateLimit {{ cost limit remaining resetAt }}
     }}")
@@ -197,7 +197,7 @@ impl Github {
         repo: &RepoId,
         number: i32,
         fields: &[String],
-    ) -> Result<Fields, GithubError> {
+    ) -> Result<(String, Fields), GithubError> {
         if number <= 0
             || fields.is_empty()
             || fields.len() > PR_VIEW_FIELDS.len()
@@ -207,10 +207,7 @@ impl Github {
         {
             return Err(invalid());
         }
-        if self.auth().await != AuthState::Ready {
-            return Err(GithubError::NotAuthenticated);
-        }
-        let generation = self.generation();
+        let read = self.read_token().await?;
         let query = query(fields);
         let rollup = fields.iter().any(|field| field == "statusCheckRollup");
         let mut checks = Checks::default();
@@ -221,23 +218,17 @@ impl Github {
                 variables["after"] = json!(checks.after);
             }
             let response = self
-                .request(
-                    Method::POST,
-                    self.config().graphql_url.clone(),
-                    Some(json!({"query":query, "variables":variables})),
-                    None,
-                    Lane::Background,
-                    Resource::Graphql,
-                )
+                .read_page(&read, json!({"query":query, "variables":variables}))
                 .await?;
-            if generation != self.generation() {
-                return Err(GithubError::NotAuthenticated);
-            }
             let body = response.body;
             if body
                 .get("errors")
                 .is_some_and(|errors| !errors.as_array().is_some_and(Vec::is_empty))
             {
+                return Err(invalid());
+            }
+            let login = text(&body["data"]["viewer"]["login"])?;
+            if !login.bytes().all(|byte| byte.is_ascii_graphic()) {
                 return Err(invalid());
             }
             let repository = &body["data"]["repository"];
@@ -262,7 +253,7 @@ impl Github {
             if rollup {
                 result.insert("statusCheckRollup".into(), Value::Array(checks.nodes));
             }
-            return Ok(result);
+            return Ok((login.to_owned(), result));
         }
     }
 }

@@ -179,6 +179,15 @@ fn github(server: &LocalServer) -> Github {
 
 #[tokio::test]
 async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
+    struct AfterPage(Arc<Mutex<Vec<RequestRecord>>>);
+    #[async_trait::async_trait]
+    impl fleet_github::TokenSource for AfterPage {
+        async fn token(&self) -> Result<Option<Token>, fleet_github::AuthError> {
+            let initial = self.0.lock().await.is_empty();
+            Ok(Some(Token::new(if initial { "first" } else { "second" })))
+        }
+    }
+
     let head = "a".repeat(40);
     let other = "b".repeat(40);
     let page = |oid: &str, commit: &str, more: bool| {
@@ -190,7 +199,7 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
             json!({"__typename":"StatusContext", "id":"status", "context":"deploy", "state":"SUCCESS",
                 "createdAt":"2026-01-01T00:00:00Z", "targetUrl":null})
         };
-        let data = json!({"data":{"repository":{"nameWithOwner":"Acme/Widgets","pullRequest":{
+        let data = json!({"data":{"viewer":{"login":"fixture-reader"},"repository":{"nameWithOwner":"Acme/Widgets","pullRequest":{
             "headRefOid":oid,"number":42,"mergeCommit":{"oid":other},"body":"omit",
             "commits":{"nodes":[{"commit":{"oid":commit,"statusCheckRollup":{"contexts":{
                 "nodes":[context], "totalCount":2, "pageInfo":{"hasNextPage":more,"endCursor":"next"}
@@ -212,7 +221,8 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
     let repo = RepoId::new("acme", "widgets");
     let fields = ["mergeCommit".into(), "statusCheckRollup".into()];
     let read = || client.pr_view(&repo, 42, &fields);
-    let view = read().await.expect("two valid pages");
+    let (login, view) = read().await.expect("two valid pages");
+    assert_eq!(login, "fixture-reader");
     assert_eq!(
         Value::Object(view),
         json!({"headRefOid":head, "mergeCommit":{"oid":other},"statusCheckRollup":[
@@ -231,6 +241,21 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
     for _ in 0..2 {
         assert!(matches!(read().await, Err(GithubError::InvalidResponse(_))));
     }
+
+    let server = LocalServer::start([page(&head, &head, true), page(&head, &head, false)]).await;
+    let client = Github::new(
+        Config {
+            graphql_url: format!("{}/graphql", server.base_url),
+            token_cache: std::time::Duration::ZERO,
+            ..Config::default()
+        },
+        Arc::new(AfterPage(Arc::clone(&server.requests))),
+    );
+    assert_eq!(
+        client.pr_view(&repo, 42, &fields).await,
+        Err(GithubError::NotAuthenticated)
+    );
+    assert_eq!(server.requests().await.len(), 1);
 }
 
 fn query_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {

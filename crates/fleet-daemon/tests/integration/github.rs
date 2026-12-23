@@ -331,9 +331,6 @@ fn graphql_response(pr: PrFixture) -> Value {
     };
     json!({
         "data": {
-            "repository": {"nameWithOwner":"acme/widgets", "pullRequest":{
-                "headRefOid":"a".repeat(40), "number":42, "state":state, "title":"Live view"
-            }},
             "r0": {
                 "b0": {"nodes": open_nodes},
                 "b0_latest": {"nodes": [node]}
@@ -794,65 +791,6 @@ async fn main_lifecycle() -> TestResult {
     env.stub.assert_graphql_branches(TEST_BRANCH);
     report_counts("pr_lifecycle_settled", settled_counts);
     report_counts("pr_lifecycle_final", after_removal);
-    env.kernel.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn github_pr_view_checks_membership_at_admission() -> TestResult {
-    use fleet_daemon::ctx::Caller;
-    use fleet_protocol::{ErrorCode, response::GithubRead};
-
-    let env = TestEnv::new(NON_GITHUB_ORIGIN, Some("local-fixture")).await?;
-    let mut events = env.subscribe()?;
-    let project = env.add_project().await?.id;
-    let worktree = env.create_ready_worktree(project, TEST_BRANCH).await?;
-    let mut ctx = RequestCtx::internal();
-    ctx.caller = Caller::Person;
-    let request = RequestBody::GithubPrView {
-        repo: "ACME/widgets".into(),
-        number: 42,
-        fields: vec!["title".into()],
-    };
-    let read = || env.kernel.handle(&ctx, request.clone());
-    assert_eq!(
-        read().await.expect_err("untracked").code,
-        ErrorCode::NotFound
-    );
-    assert_eq!(env.stub.counts().graphql, 0);
-    env.activate_github_origin(project).await?;
-    wait_for_pull_request(&mut events, worktree, WAIT)
-        .await?
-        .ok_or("missing PR")?;
-    let ResponseBody::GithubRead(GithubRead::View { fields }) = read().await? else {
-        return Err("expected live data".into());
-    };
-    assert_eq!(
-        Value::Object(fields),
-        json!({"title":"Live view","headRefOid":"a".repeat(40)})
-    );
-    let mut target = env.stub.counts();
-    target.graphql += 1;
-    env.stub
-        .state
-        .block_response
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let change = async {
-        env.stub.wait_for_counts(target, WAIT).await?;
-        git(
-            &env.source,
-            &["remote", "set-url", "origin", NON_GITHUB_ORIGIN],
-        )?;
-        env.stub.state.release_response.notify_one();
-        Ok::<_, Box<dyn std::error::Error>>(())
-    };
-    let (response, changed) = tokio::join!(read(), change);
-    changed?;
-    assert!(matches!(
-        response?,
-        ResponseBody::GithubRead(GithubRead::View { .. })
-    ));
-    assert_eq!(env.stub.counts().graphql, target.graphql);
     env.kernel.shutdown().await;
     Ok(())
 }

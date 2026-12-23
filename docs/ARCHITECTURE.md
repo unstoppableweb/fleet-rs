@@ -5582,23 +5582,22 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
 - **Live reads**: `fleet run gh pr view` requires a running daemon. The
   `github_pr_view` method accepts a repository, a positive number and a fixed
   field list. It does not accept a query, endpoint or GitHub credential.
-  A local person may read any tracked repository, including on Windows.
+  A local person may read any repository the daemon GitHub account can read.
   Sessions must be local, with matching credential and dedicated process
   evidence. Remote, internal and uncertain callers cannot use the method.
-  There is no separate repository approval. The session rules are:
+  The CLI prints the GitHub login from `viewer.login` on stderr on success.
+  Standard output contains only the requested JSON fields and `headRefOid`.
 
-  (1) The only permission: a session with full access, checked at admission, and its present mode again before the first byte of the answer. A delegate has no more than its parent.
+  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
+  2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
+  3. One read = one token. The token is taken once at the start and used for all pages and retries. If it changes, the read stops (exit 70), and a quota stop counts for the account that made the read.
+  4. Windows sessions are refused. The local person keeps the path of today.
+  5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off. Also as a check in code if it costs less than 15 lines: a session that was started by a Slack turn is refused (tell me if main has no way to know that).
 
-  (2) "Tracked" is a limit against accidents, checked one time at admission from the index of the poller. A miss gives one shared refresh for all waiting requests; then "not found", with the words what a person can do.
-
-  (3) The answer holds what the account returned at the time of the read. Nothing is checked again at delivery. A stop by the quota belongs to the account that made the read.
-
-  (4) Windows sessions are refused.
-
-  (5) The entry condition stays: before a session runs without access to this account, this read gets its own permission or is off.
-
-  This condition includes hosted, multi-user and Slack turns. Only the
-  caller check repeats on a pending first write, not the repository or account check.
+  Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
+  This includes every delegate in that tree. An independent session has a new
+  root. The rule does not cover that session or restrict shell commands.
+  Only the caller check repeats on a pending first write.
   The shared broker uses its background lane to respect the quota reserve
   and return a retry time instead of waiting through a rate stop. Each
   GraphQL page checks the canonical repository, PR number and head OID.
