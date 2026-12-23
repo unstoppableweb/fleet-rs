@@ -143,8 +143,7 @@ fn choose_with_keys(app: &mut HeadlessApp, downs: usize, want: &Action) -> Resul
     expect(!app.has_overlay(), "Enter closes the menu")?;
     let sent = app.drain_sent();
     if let Action::Stop { session, .. } = want {
-        let settled = crate::bridge::Update::StopSettled(*session, None);
-        app.push(&mut vec![settled]);
+        app.push(&mut vec![crate::bridge::Update::StopSettled(*session, None)]);
         app.settle();
     }
     expect(
