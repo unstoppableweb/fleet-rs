@@ -2642,7 +2642,7 @@ impl Actor {
             Command::Endpoint(c) => self.change_endpoint(c).await,
             Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
             Command::LinkChild { child } => self.emitter.emit(EventKind::ChildLinked { child }),
-            Command::HoldJob { id, reply } => self.hold_job(id, reply),
+            Command::HoldJob { id, reply } => self.hold_job(&id, reply),
             Command::NoteDelegation { turn } => {
                 if let Some(active) = self.turn.as_mut() {
                     active.note_delegation(turn);

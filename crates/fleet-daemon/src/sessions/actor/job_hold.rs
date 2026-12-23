@@ -57,7 +57,7 @@ impl Actor {
         }
     }
 
-    pub(super) fn hold_job(&mut self, id: String, reply: Reply<Hold>) {
+    pub(super) fn hold_job(&mut self, id: &str, reply: Reply<Hold>) {
         if reply.is_closed()
             || self.closing.is_some()
             || self.env.is_closing()
