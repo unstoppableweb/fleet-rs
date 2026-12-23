@@ -1304,6 +1304,9 @@ impl Kernel {
             })?;
             if summary.disposed > 0
                 || summary.recovered > 0
+                || summary.unconfirmed_record_unlinks > 0
+                || summary.retained_records > 0
+                || summary.deferred_record_dirs > 0
                 || summary.kept_leftovers > 0
                 || summary.skipped_sessions > 0
                 || summary.refused_subtrees > 0
@@ -1312,6 +1315,9 @@ impl Kernel {
                     disposed = summary.disposed,
                     recovered = summary.recovered,
                     records_cleared = summary.records_cleared,
+                    unconfirmed_record_unlinks = summary.unconfirmed_record_unlinks,
+                    retained_records = summary.retained_records,
+                    deferred_record_dirs = summary.deferred_record_dirs,
                     kept_leftovers = summary.kept_leftovers,
                     skipped_sessions = summary.skipped_sessions,
                     refused_subtrees = summary.refused_subtrees,

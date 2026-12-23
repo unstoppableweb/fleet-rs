@@ -577,7 +577,9 @@ thread_local! {
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
     static MOVE_CRASH_POINT: std::cell::Cell<Option<(usize, MoveCrashPoint)>> =
         const { std::cell::Cell::new(None) };
-    static FAIL_FLUSH_DIR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_FLUSH_DIR: std::cell::Cell<Option<(usize, i32)>> =
+        const { std::cell::Cell::new(None) };
+    static FAIL_DIR_ENUM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static BEFORE_PUBLISH_STAGED: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -588,8 +590,13 @@ pub(crate) fn arm_before_publish_staged(hook: impl FnOnce() + 'static) {
 }
 
 #[cfg(test)]
+pub(crate) fn arm_flush_dir_failure_with(skip: usize, os_code: i32) {
+    FAIL_FLUSH_DIR.with(|c| c.set(Some((skip, os_code))));
+}
+
+#[cfg(test)]
 pub(crate) fn arm_flush_dir_failure(skip: usize) {
-    FAIL_FLUSH_DIR.with(|c| c.set(Some(skip)));
+    arm_flush_dir_failure_with(skip, 5);
 }
 
 #[cfg(test)]
@@ -598,8 +605,33 @@ pub(crate) fn clear_flush_dir_failure() {
 }
 
 #[cfg(test)]
-fn take_flush_dir_failure() -> bool {
+fn take_flush_dir_failure() -> Option<i32> {
     FAIL_FLUSH_DIR.with(|c| match c.get() {
+        Some((0, code)) => {
+            c.set(None);
+            Some(code)
+        }
+        Some((skip, code)) => {
+            c.set(Some((skip - 1, code)));
+            None
+        }
+        None => None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn arm_dir_enum_failure(skip: usize) {
+    FAIL_DIR_ENUM.with(|c| c.set(Some(skip)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_dir_enum_failure() {
+    FAIL_DIR_ENUM.with(|c| c.set(None));
+}
+
+#[cfg(test)]
+fn take_dir_enum_failure() -> bool {
+    FAIL_DIR_ENUM.with(|c| match c.get() {
         Some(0) => {
             c.set(None);
             true
@@ -960,6 +992,15 @@ pub(crate) fn create_private_op_record_in(dir: &File, name: &OsStr) -> io::Resul
     })
 }
 
+/// Result of attempting to flush Windows directory metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirFlushOutcome {
+    /// Directory metadata flush succeeded.
+    Flushed,
+    /// Underlying filesystem does not support directory metadata flush.
+    Unsupported,
+}
+
 fn is_flush_dir_unsupported(e: &io::Error) -> bool {
     const ERROR_INVALID_FUNCTION: i32 = 1;
     const ERROR_NOT_SUPPORTED: i32 = 50;
@@ -970,23 +1011,34 @@ fn is_flush_dir_unsupported(e: &io::Error) -> bool {
         )
 }
 
-fn classify_flush_dir_result(res: io::Result<()>) -> io::Result<()> {
+fn classify_dir_flush_result(res: io::Result<()>) -> io::Result<DirFlushOutcome> {
     match res {
-        Ok(()) => Ok(()),
-        Err(ref e) if is_flush_dir_unsupported(e) => Ok(()),
+        Ok(()) => Ok(DirFlushOutcome::Flushed),
+        Err(ref e) if is_flush_dir_unsupported(e) => Ok(DirFlushOutcome::Unsupported),
         Err(e) => Err(e),
     }
 }
 
-/// Flushes directory metadata where supported by the underlying Windows filesystem.
-pub(crate) fn flush_dir_if_supported(dir: &File) -> io::Result<()> {
+/// Attempts to flush directory metadata and distinguishes `Flushed` from `Unsupported`.
+pub(crate) fn flush_dir_metadata(dir: &File) -> io::Result<DirFlushOutcome> {
     #[cfg(test)]
-    if take_flush_dir_failure() {
-        return classify_flush_dir_result(Err(io::Error::from_raw_os_error(5)));
+    if let Some(code) = take_flush_dir_failure() {
+        return classify_dir_flush_result(Err(io::Error::from_raw_os_error(code)));
     }
     let res = reopen_dir_handle_no_follow(dir, wfs::FILE_WRITE_DATA | SYNCHRONIZE, SHARE_ALL)
         .and_then(|h| h.sync_all());
-    classify_flush_dir_result(res)
+    classify_dir_flush_result(res)
+}
+
+/// Requires a confirmed directory metadata flush, returning `Unsupported` when unavailable.
+pub(crate) fn flush_dir_if_supported(dir: &File) -> io::Result<()> {
+    match flush_dir_metadata(dir)? {
+        DirFlushOutcome::Flushed => Ok(()),
+        DirFlushOutcome::Unsupported => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "directory metadata flush is unsupported",
+        )),
+    }
 }
 
 /// Walks parents without following reparse points and creates a brand-new private regular file.
@@ -2385,6 +2437,10 @@ pub(crate) fn for_each_dir_child_id(
     dir: &File,
     mut visit: impl FnMut(&OsStr, u32, i64) -> io::Result<std::ops::ControlFlow<()>>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    if take_dir_enum_failure() {
+        return Err(io::Error::other("simulated dir enumeration failure"));
+    }
     let scan = reopen_dir_handle_no_follow(
         dir,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -6346,27 +6402,47 @@ pub(crate) mod tests {
 
     #[test]
     fn flush_dir_classifier_propagates_denied_and_flushes_ntfs_dir() {
-        assert!(classify_flush_dir_result(Ok(())).is_ok());
-        assert!(classify_flush_dir_result(Err(io::Error::from(ErrorKind::Unsupported))).is_ok());
-        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(1))).is_ok());
-        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(50))).is_ok());
         assert_eq!(
-            classify_flush_dir_result(Err(io::Error::from(ErrorKind::PermissionDenied)))
+            classify_dir_flush_result(Ok(())).unwrap(),
+            DirFlushOutcome::Flushed
+        );
+        assert_eq!(
+            classify_dir_flush_result(Err(io::Error::from(ErrorKind::Unsupported))).unwrap(),
+            DirFlushOutcome::Unsupported
+        );
+        assert_eq!(
+            classify_dir_flush_result(Err(io::Error::from_raw_os_error(1))).unwrap(),
+            DirFlushOutcome::Unsupported
+        );
+        assert_eq!(
+            classify_dir_flush_result(Err(io::Error::from_raw_os_error(50))).unwrap(),
+            DirFlushOutcome::Unsupported
+        );
+        assert_eq!(
+            classify_dir_flush_result(Err(io::Error::from(ErrorKind::PermissionDenied)))
                 .unwrap_err()
                 .kind(),
             ErrorKind::PermissionDenied
         );
         assert_eq!(
-            classify_flush_dir_result(Err(io::Error::from_raw_os_error(5)))
+            classify_dir_flush_result(Err(io::Error::from_raw_os_error(5)))
                 .unwrap_err()
                 .kind(),
             ErrorKind::PermissionDenied
         );
-        assert!(classify_flush_dir_result(Err(io::Error::from_raw_os_error(87))).is_err());
+        assert!(classify_dir_flush_result(Err(io::Error::from_raw_os_error(87))).is_err());
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = create_private_dir(&tmp.path().join("fl")).unwrap();
         flush_dir_if_supported(&dir).unwrap();
+        for code in [1, 50] {
+            arm_flush_dir_failure_with(0, code);
+            assert_eq!(
+                flush_dir_if_supported(&dir).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+            clear_flush_dir_failure();
+        }
         let ro_path = tmp.path().join("fl_ro");
         let ro_dir = create_private_dir(&ro_path).unwrap();
         let ro_wd =
