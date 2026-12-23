@@ -191,6 +191,8 @@ pub(crate) fn run(conn: &mut Connection, path: &Path, steps: &[Step]) -> Result<
     let mut backups = Backups::open(path, Some(conn))?;
     backups.recover()?;
     let snapshot = if is_empty(conn)? {
+        #[cfg(windows)]
+        backups.warn_if_refs();
         None
     } else {
         Some(backup(&mut backups, conn, path, current, target)?)

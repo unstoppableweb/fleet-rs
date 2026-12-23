@@ -4465,6 +4465,20 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   **Deliberate same-UID tampering inside the private namespace is outside the
   contract.** Mode 0700 cannot exclude that actor, and checking a leaf followed
   by unlink is not an atomic inode-conditional deletion.
+  On Windows, the namespace uses handle-verified owner-only DACLs (`TokenUser`,
+  default `TokenOwner`, or `BUILTIN\Administrators`; a process running as
+  `SYSTEM` intentionally accepts its own files), handle-bound NTFS ADS
+  generation tokens (`.generation` fallback only when directory streams are
+  unsupported), and exclusive `namespace.lock`. Incomplete `.generation`
+  recovery opens with `SHARE_NO_DELETE`, unlinks the verified handle, and
+  publishes with `replace = false`; `registry.json` keeps atomic NTFS
+  `FileRenameInformationEx` (`replace = true`) under `namespace.lock` because
+  that API has no target-handle parameter. Sharing conflicts (`32`/`33`) retry
+  within a `250 ms` per-step wait budget and `2 s` total wait-between-tries cap
+  per start, excluding disk flushes. Non-empty migrations refuse ReFS before
+  creating `<db>.fleet-backup-state/`; empty first starts succeed with one ReFS
+  warning. Store open verifies `fleet.db` and `-wal`/`-shm` ownership with
+  recovery guidance.
   SQLite opens the controlled stage with NOFOLLOW; identity checks before and
   after opening precede destination pragmas/copy, with further validation after
   copying. No custom SQLite VFS or unsafe registration is required by this trust

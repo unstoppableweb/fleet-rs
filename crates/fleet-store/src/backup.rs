@@ -381,6 +381,8 @@ fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
 struct LiveFiles {
     paths: Vec<PathBuf>,
     pinned: Vec<namespace::LiveId>,
+    #[cfg(windows)]
+    on_refs: bool,
 }
 
 impl LiveFiles {
@@ -406,8 +408,16 @@ impl LiveFiles {
         let mut live = Self {
             paths,
             pinned: Vec::new(),
+            #[cfg(windows)]
+            on_refs: false,
         };
         for path in &live.paths {
+            #[cfg(windows)]
+            if let Some((id, is_refs)) = namespace::probe_live_path(path)? {
+                live.pinned.push(id);
+                live.on_refs |= is_refs;
+            }
+            #[cfg(not(windows))]
             if let Some(id) = namespace::path_live_id(path)? {
                 live.pinned.push(id);
             }
@@ -675,6 +685,16 @@ impl Backups {
         self.registry_identity =
             Some(namespace.write_registry(&bytes, self.registry_identity, self.live()?)?);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn warn_if_refs(&self) {
+        if self.live.as_ref().is_some_and(|live| live.on_refs) {
+            tracing::warn!(
+                database = %self.database.display(),
+                "store folder is on ReFS; move the data folder to NTFS before future migrations"
+            );
+        }
     }
 
     pub(crate) fn recover(&mut self) -> Result<()> {
