@@ -2377,7 +2377,9 @@ Always stop the daemon you started.
 - Builds: ferric is off by default. With `[agents.build] enabled = true`, the
   ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
-  `[agents.build] incremental = true`. A compiling command can print a wait
+  `[agents.build] incremental = true`. Set `prune_sweep` there to override
+  `FERRIC_PRUNE_SWEEP` (false: `0`, true: `1`; omit to inherit). Restart
+  fleetd after edits. A compiling command can print a wait
   line while all machine-wide slots are in use. Use `ferric slots` to see who
   holds the slots. Do not bypass the shim with another cargo or a `PATH` edit.
   Ferric exit codes include `70` (admission or internal error), `86` (shim loop
