@@ -101,6 +101,11 @@ pub(crate) struct ChildLaunch {
     pub(crate) admission: Option<Box<fleet_store::broker_delivery::LaunchAdmission>>,
 }
 
+pub(super) enum ChoiceSource {
+    Requested,
+    Stored,
+}
+
 #[derive(Default)]
 struct CreateOptions<'a> {
     fork: Option<ForkRequest>,
@@ -204,7 +209,7 @@ impl Env {
     pub(super) async fn create_session(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
     ) -> ServiceResult<Session> {
         Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
             .await
@@ -219,6 +224,7 @@ impl Env {
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
+        let req = (req, ChoiceSource::Requested);
         self.create_session_inner(ctx, req, Some(authority), create_id, method)
             .await
     }
@@ -226,7 +232,7 @@ impl Env {
     async fn create_session_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        mut req: CreateSession,
+        (mut req, source): (CreateSession, ChoiceSource),
         authority: Option<CreateAuthority<'_>>,
         create_id: Option<SessionId>,
         method: &'static str,
@@ -242,7 +248,7 @@ impl Env {
                 let (driver, guard) = self.standalone_driver(ctx, &mut req, authority).await?;
                 self.create_standalone_attempt(
                     ctx,
-                    req,
+                    (req, source),
                     driver,
                     create_id.unwrap_or_default(),
                     None,
@@ -259,7 +265,7 @@ impl Env {
                         "a keyed session create requires a verified caller and request",
                     )
                 })?;
-                self.create_idempotent(ctx, key, req, &binding, authority)
+                self.create_idempotent(ctx, key, (req, source), &binding, authority)
                     .await
             }
         }
@@ -402,7 +408,7 @@ impl Env {
         let id = spec.id.unwrap_or_default();
         self.create_inner(
             ctx,
-            req,
+            (req, ChoiceSource::Requested),
             driver,
             id,
             Some(&lineage),
@@ -422,7 +428,7 @@ impl Env {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         key: &str,
-        mut req: CreateSession,
+        (mut req, source): (CreateSession, ChoiceSource),
         binding: &str,
         authority: Option<CreateAuthority<'_>>,
     ) -> ServiceResult<SessionCreateReceipt> {
@@ -540,6 +546,7 @@ impl Env {
         };
 
         let id = recorded_session(&op).ok_or_else(indeterminate_create)?;
+        let req = (req, source);
         self.create_standalone_attempt(ctx, req, driver, id, Some(op), launch_guard)
             .await
     }
@@ -547,7 +554,7 @@ impl Env {
     async fn create_standalone_attempt(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         op: Option<Operation>,
@@ -623,7 +630,7 @@ impl Env {
         let mut task = tokio::spawn(async move {
             env.create_inner(
                 &ctx,
-                req,
+                (req, ChoiceSource::Stored),
                 driver,
                 SessionId::new(),
                 None,
@@ -654,7 +661,7 @@ impl Env {
     async fn create_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        (req, choice_source): (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         lineage: Option<&Lineage>,
@@ -791,8 +798,8 @@ impl Env {
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
-            if let Some(HarnessSelection::DisableNativeSubagents(disabled)) = select
-                && (fork.is_none() || !disabled)
+            if matches!(choice_source, ChoiceSource::Requested)
+                && matches!(select, Some(HarnessSelection::DisableNativeSubagents(_)))
                 && !driver
                     .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
                     .native_subagents

@@ -2555,6 +2555,26 @@ async fn fork_uses_the_native_override_after_a_round_trip_handoff() {
     sessions.park(id).await.unwrap();
     let acp = rig.get(id).await;
     let forked = sessions.fork(&ctx, id).await.unwrap();
+    let ctx = fleet_daemon::test_support::local_repair_ctx();
+    let mut explicit = create_req(rig.cwd.path());
+    explicit.harness = acp_fixture_harness();
+    explicit.select.clone_from(&acp.select);
+    let create = fleet_protocol::RequestBody::CreateSession(explicit);
+    let denied = rig.kernel.handle(&ctx, create).await.unwrap_err();
+    assert_eq!(denied.code, fleet_protocol::ErrorCode::Unsupported);
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    let turn = acp.last_turn.as_ref().unwrap().turn;
+    let sql = "INSERT INTO session_dispatch_repair_fences VALUES (?1, ?2, zeroblob(16))";
+    db.execute(sql, [id.as_bytes(), turn.as_bytes()]).unwrap();
+    drop(db);
+    let request = fleet_protocol::RequestBody::ForkFreshHistory { id };
+    let result = rig.kernel.handle(&ctx, request).await.unwrap();
+    let fleet_protocol::ResponseBody::Session(fresh) = result else {
+        panic!("expected fresh fork");
+    };
+    assert_eq!(fresh.harness, acp.harness);
+    assert_eq!(fresh.select, acp.select);
+    let id = fresh.id;
     rig.queue(id, CLAUDE, None, false).await.unwrap();
     rig.turn(id, "return to Claude").await.unwrap();
     let returned = rig.get(id).await;
