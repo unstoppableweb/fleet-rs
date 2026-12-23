@@ -1421,12 +1421,12 @@ impl AppState {
                     true
                 }
                 Update::RemovalWarning(message) => {
-                    let id = self.toasts.push(
+                    // No clock: it stays until the person closes it.
+                    self.toasts.push(
                         crate::model::ToastTone::Attention,
                         "Worktree removal".into(),
                         Some(message),
                     );
-                    toasts::run_toast_clock(id, cx);
                     true
                 }
                 Update::InterruptedQueued(count) => {

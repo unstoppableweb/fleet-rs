@@ -1022,14 +1022,14 @@ impl Inner {
             None
         } else if checkout_removed {
             Some(format!(
-                "Removed worktree {}. Its Git registration may remain. If a new worktree with the same path or branch fails, use another name.",
-                row.slug
+                "Branch {} may still be in use by Git. Use another name if a new worktree fails. Removed: {}",
+                row.branch, row.slug
             ))
         } else {
             Some(format!(
-                "Fleet no longer tracks this worktree. Its files, if they exist, are still at {}. Get them back before you use the branch {} again.",
-                row.path.display(),
-                row.branch
+                "Get your files back before you use branch {} again. Fleet no longer tracks this worktree. Its files, if they exist: {}",
+                row.branch,
+                row.path.display()
             ))
         })
     }

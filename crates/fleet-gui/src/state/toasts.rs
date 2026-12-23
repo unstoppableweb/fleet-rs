@@ -45,7 +45,7 @@ impl AppState {
 
 // shortcut: a held clock restarts in full rather than resuming; a card
 // leaves 0-6s after the hold ends, until the stack needs exact timing.
-pub(super) fn run_toast_clock(id: u64, cx: &mut Context<'_, AppState>) {
+fn run_toast_clock(id: u64, cx: &mut Context<'_, AppState>) {
     let timer = cx.background_executor().timer(TOAST_LIFETIME);
     cx.spawn(async move |this, cx| {
         timer.await;

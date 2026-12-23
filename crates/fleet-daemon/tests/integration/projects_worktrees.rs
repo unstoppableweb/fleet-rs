@@ -1832,14 +1832,14 @@ async fn removal_reports_unverified_registration_on_success() -> TestResult {
         );
         let expected = if missing {
             ResponseBody::RemovalWarning(format!(
-                "Fleet no longer tracks this worktree. Its files, if they exist, are still at {}. Get them back before you use the branch {} again.",
-                wt.path.display(),
-                wt.branch
+                "Get your files back before you use branch {} again. Fleet no longer tracks this worktree. Its files, if they exist: {}",
+                wt.branch,
+                wt.path.display()
             ))
         } else if opt_in {
             ResponseBody::RemovalWarning(format!(
-                "Removed worktree {}. Its Git registration may remain. If a new worktree with the same path or branch fails, use another name.",
-                wt.slug
+                "Branch {} may still be in use by Git. Use another name if a new worktree fails. Removed: {}",
+                wt.branch, wt.slug
             ))
         } else {
             ResponseBody::Ok
