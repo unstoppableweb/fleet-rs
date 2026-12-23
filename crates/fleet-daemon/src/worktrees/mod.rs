@@ -131,7 +131,7 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
 }
 
 type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
-type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<fleet_git::attach::PackedRefsCache>>>;
+type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<status::LocalRefCache>>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
 
 /// Aborts the wrapped task when dropped.

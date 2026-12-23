@@ -1831,11 +1831,12 @@ daemon restart without a persisted counter or deleted-child records.
   folder before the store lookup and keeps that reservation through cleanup.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
-  On Windows, callers drop bound file handles before rollback; a rollback conflict
-  or interrupted claim leaves `.claim-*` entries in `.operations/`. While the
-  startup sweep tries to keep a nonempty `.operations` claim directory, it may
-  move that directory during cleanup, and automatic move recovery is not
-  performed.
+  On Windows, attachment moves write private `.fleet-op-*.json` intent records in
+  `.operations/` before renaming. At startup under `InstanceLock`, the sweep
+  reconciles recorded disposals and sole-copy move recoveries (moving private
+  entries back to their recorded home and unlocking empty DACLs in place), while
+  keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
+  leftovers untouched on disk with path-free counts and logs.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -2419,7 +2420,7 @@ approval.
   additive). `Session::needs_plan_answer` (pending, and the session `idle`,
   `parked` or `stopped`) is the one rule every client marks: the GUI's
   `NeedsYou` glyph on the sidebar row and the tab, the status bar's
-  "awaiting" count, the CLI's `idle+plan`, MCP's `plan_waiting`.
+  "needs you" count, the CLI's `idle+plan`, MCP's `plan_waiting`.
 - **It survives what the session can come back from.** One rule: kept
   whenever the session's harness can resume it and fleet did not fail it (a
   park, an idle eviction, a stop, a daemon shutdown, a crash that ends
@@ -5257,11 +5258,18 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged. On Windows, the sweep detects
-     active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target, inspecting each process's live
-     duplicated working-directory handle and 128-bit directory file identity,
-     and walking handle-relative components without following reparse points),
+     stop reuse and leave the old row unchanged. On Windows, the sweep checks
+     executable and live working-directory holders (matching Linux and macOS;
+     processes holding only open file handles or non-cwd directory handles are
+     outside the sweep scope and, when `git` hits a held file during reset,
+     reuse fails closed with the row marked `Failed` and the directory kept).
+     The Windows sweep resolves local disk roots to their validated
+     `HarddiskVolume` target, pins a read-attributes checkout root handle
+     across the scan and re-verifies its 128-bit directory file identity before
+     returning (dropping the handle before `git` runs), inspects each process's
+     live duplicated working-directory handle and 128-bit directory file
+     identity, walks handle-relative components without following reparse
+     points under a single overall sweep deadline and explicit loop bounds,
      reports each PID, executable image name, and static refusal reason for
      unverified processes, and returns conflict without terminating processes.
      Only processes proven to have exited, proven to belong to a different
@@ -5275,9 +5283,10 @@ updates instead:
      empty, drifted, or unverified live working-directory handle, denied
      handle-relative path traversal, or network or directory-mounted volume
      working directory) is classified as `Unknown` and refuses reuse. An
-     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
-     incomplete ancestor walk (for example, a recycled launcher PID) also
-     refuses reuse.
+     empty, truncated, self-missing, duplicate-PID, or unrepresentable-PID
+     snapshot, a sweep timeout or cancellation, a changed checkout root
+     identity, an unconverged rescan, or an incomplete ancestor walk (for
+     example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -5286,7 +5295,11 @@ updates instead:
      rank, a new id, branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
      `WorktreeUpserted(new)`.
-  7. The reset: quit any in-progress operation, disable a sparse checkout and
+  7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
+     run a locked pre-reset holder sweep, run the reset steps under the held
+     lock, and run a locked post-reset holder sweep before dropping the lock
+     and marking the row `Ready`. Quit any in-progress
+     operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch --discard-changes`,
      `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
@@ -12958,6 +12971,10 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
+In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
+explicitly before the last deadline or stop check, and no later
+`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
+again.
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
@@ -12980,12 +12997,18 @@ Windows plugin-directory projection (sealed owner-only directory and file DACLs,
 handle-relative no-reparse checks, and home path masking), Windows `ri`
 executable identity (local `.exe` path validation, handle-relative no-reparse
 local-disk open, and 128-bit `StableFileId` verification between registration
-and launch) and workspace containment checks, owner-only catalog scratch homes
-(setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+and launch) and workspace containment checks, handle-pinned owner-only catalog
+scratch homes (verifying the Fleet home without mutating its DACL, pinning the
+scratch directory chain across probe launch and handle-relative cleanup, and
+setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
 per-segment relative path validation for registry binary commands and package
-binary paths, minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+binary paths (rejecting Windows reserved device names and trailing dots or
+spaces when building Windows host paths), minimal inheritance of essential
+Windows variables (`SYSTEMROOT`,
 `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
-`TEMP`, `TMP`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`TEMP`, `TMP`, `SYSTEMDRIVE`, `HOMEDRIVE`, `HOMEPATH`, `PROGRAMFILES`,
+`PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `NUMBER_OF_PROCESSORS`,
+`PROCESSOR_ARCHITECTURE`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
 `CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
 launch policies. Windows executable identity verification applies to `ri`;
 generic ACP commands and remaining Claude/Codex harness adapter porting, daemon
