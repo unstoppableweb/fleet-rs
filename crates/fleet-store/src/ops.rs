@@ -1160,6 +1160,7 @@ impl WriteCmd {
 
     /// Encodes the command for the writer. Nested batches are flattened.
     pub(crate) fn prepare(self, now: Timestamp) -> Result<Op> {
+        let check_each = matches!(self, Self::BatchOneRowEach(_));
         Ok(match self {
             Self::UpsertProject(p) => Op::UpsertProject {
                 id: *p.id.as_bytes(),
@@ -1872,12 +1873,7 @@ impl WriteCmd {
                 Op::Watch(crate::watches::prepare_fail_sending(at))
             }
             Self::PruneWatches { now } => Op::Watch(crate::watches::prepare_prune(now)),
-            Self::BatchOneRowEach(cmds) => Op::BatchOneRowEach(
-                cmds.into_iter()
-                    .map(|cmd| cmd.prepare(now))
-                    .collect::<Result<_>>()?,
-            ),
-            Self::Batch(cmds) => {
+            Self::Batch(cmds) | Self::BatchOneRowEach(cmds) => {
                 let mut ops = Vec::with_capacity(cmds.len());
                 for cmd in cmds {
                     match cmd.prepare(now)? {
@@ -1885,7 +1881,11 @@ impl WriteCmd {
                         op => ops.push(op),
                     }
                 }
-                Op::Batch(ops)
+                if check_each {
+                    Op::BatchOneRowEach(ops)
+                } else {
+                    Op::Batch(ops)
+                }
             }
         })
     }
@@ -3115,8 +3115,13 @@ impl Op {
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
                      WHERE scope = ?1 AND scope_id = ?2",
                 )?.execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?;
-                if rows == 0 && (*required || crate::plugins::selection(conn, *scope)?.is_some()) {
-                    return Err(StoreError::Constraint("plugin selection update failed".into()));
+                if rows == 0 {
+                    if crate::plugins::selection(conn, *scope)?.is_some() {
+                        return Err(StoreError::Constraint("plugin selection update failed".into()));
+                    }
+                    if *required {
+                        return Err(StoreError::SelectionMissing);
+                    }
                 }
                 rows
             }
