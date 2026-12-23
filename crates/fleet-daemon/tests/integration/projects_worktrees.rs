@@ -2761,6 +2761,15 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
     rewind_create(&env.kernel, "ghosty", &wt).await?;
     let admin = git(&wt.path, &["rev-parse", "--absolute-git-dir"])?;
     std::fs::remove_dir_all(&wt.path)?;
+    let service = &env.kernel.worktrees;
+    let locked = service
+        .create(&Env::ctx(Some("locked")), project.id, None, None, None)
+        .await?
+        .worktree;
+    rewind_create(&env.kernel, "locked", &locked).await?;
+    let kept = PathBuf::from(git(&locked.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::write(kept.join("locked"), "initializing")?;
+    std::fs::remove_dir_all(&locked.path)?;
     let other = env.create_wt(project.id).await?.worktree.path;
     std::fs::write(other.join("README"), "staged")?;
     git(&other, &["add", "README"])?;
@@ -2790,6 +2799,7 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .create(&Env::ctx(None), project.id, slug, None, None)
         .await?;
     assert!(!Path::new(&admin).try_exists()?);
+    assert!(kept.join("index").is_file());
     std::fs::rename(other.with_extension("offline"), &other)?;
     assert_eq!(git(&other, &["show", ":README"])?, "staged");
     Ok(())

@@ -363,7 +363,7 @@ async fn has_deliberate_lock(mirror: &Path, path: &Path) -> Result<bool, GitErro
 }
 
 async fn clear_registration(guard: &RepoGuard, mirror: &Path, path: &Path) -> bool {
-    match Registration::missing(mirror, path).await {
+    match Registration::missing(mirror, path, true).await {
         Some(admin) => admin.clear_missing(guard).await,
         None => false,
     }
@@ -584,6 +584,7 @@ fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bo
 
 #[derive(Debug, PartialEq)]
 pub struct Registration {
+    initializing: bool,
     dir: PathBuf,
     pin: DirectoryPin,
     backlink: Vec<u8>,
@@ -609,10 +610,17 @@ impl Registration {
         }
         let pin = DirectoryPin::read(&dir).ok()?;
         let backlink = crate::attach::read_small_file(&reverse)?;
-        Some(Self { dir, pin, backlink })
+        Some(Self {
+            initializing,
+            dir,
+            pin,
+            backlink,
+        })
     }
 
-    pub async fn missing(mirror: &Path, path: &Path) -> Option<Self> {
+    /// The registration of a missing checkout. Only a retry of its create may
+    /// accept Git's `initializing` lock; a person can use the same word.
+    pub async fn missing(mirror: &Path, path: &Path, initializing: bool) -> Option<Self> {
         if tokio::fs::symlink_metadata(path).await.err()?.kind() != io::ErrorKind::NotFound {
             return None;
         }
@@ -623,7 +631,7 @@ impl Registration {
             }
         }
         let dir = admin_dir(&tokio::fs::canonicalize(mirror).await.ok()?, &target);
-        let admin = tokio::task::spawn_blocking(move || Self::read(dir, true))
+        let admin = tokio::task::spawn_blocking(move || Self::read(dir, initializing))
             .await
             .ok()??;
         let back = path_from_bytes(admin.backlink.trim_ascii_end());
@@ -633,7 +641,7 @@ impl Registration {
     pub async fn clear_missing(self, _guard: &RepoGuard) -> bool {
         tokio::task::spawn_blocking(move || {
             let back = path_from_bytes(self.backlink.trim_ascii_end());
-            if Self::read(self.dir.clone(), true)? != self
+            if Self::read(self.dir.clone(), self.initializing)? != self
                 || back.parent()?.symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
             {
                 return None;
