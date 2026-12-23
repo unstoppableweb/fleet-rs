@@ -160,10 +160,20 @@ pub fn same_dir_checked_with(
     };
     let pa = (!stop()).then(|| prep_one(a))??;
     let pb = (!stop()).then(|| prep_one(b))??;
-    let a_ref = pa.as_deref().unwrap_or(a);
-    let b_ref = pb.as_deref().unwrap_or(b);
-    let mt = |p: &std::path::Path| meta.map_or_else(|| oe(p, &chk).map(|_| ()), |f| f(p));
-    let cn = |p: &std::path::Path| canon.map_or_else(|| cc(p, &chk), |f| f(p));
+    let err_copy = |e: &std::io::Error| {
+        e.raw_os_error().map_or_else(
+            || std::io::Error::from(e.kind()),
+            std::io::Error::from_raw_os_error,
+        )
+    };
+    let mt = |r: &std::io::Result<std::path::PathBuf>| match r {
+        Ok(p) => meta.map_or_else(|| oe(p, &chk).map(|_| ()), |f| f(p)),
+        Err(e) => Err(err_copy(e)),
+    };
+    let cn = |r: &std::io::Result<std::path::PathBuf>| match r {
+        Ok(p) => canon.map_or_else(|| cc(p, &chk), |f| f(p)),
+        Err(e) => Err(err_copy(e)),
+    };
     let id = |p: &std::path::Path| {
         if let Some(f) = id_fn {
             return f(p);
@@ -175,16 +185,16 @@ pub fn same_dir_checked_with(
         (!stop()).then_some(out)
     };
     let abs = || (!stop()).then(|| matches!((&pa, &pb), (Ok(x), Ok(y)) if path_eq_ci(x, y)));
-    let fb = || match ((!stop()).then(|| cn(a_ref))?, (!stop()).then(|| cn(b_ref))?) {
+    let fb = || match ((!stop()).then(|| cn(&pa))?, (!stop()).then(|| cn(&pb))?) {
         (Ok(x), Ok(y)) => Some(x == y),
         _ => abs(),
     };
-    match ((!stop()).then(|| mt(a_ref))?, (!stop()).then(|| mt(b_ref))?) {
-        (Ok(()), Ok(())) => match (
-            (!stop()).then(|| id(a_ref))??,
-            (!stop()).then(|| id(b_ref))??,
-        ) {
-            (Some(x), Some(y)) => Some(x == y),
+    match ((!stop()).then(|| mt(&pa))?, (!stop()).then(|| mt(&pb))?) {
+        (Ok(()), Ok(())) => match (&pa, &pb) {
+            (Ok(ap), Ok(bp)) => match ((!stop()).then(|| id(ap))??, (!stop()).then(|| id(bp))??) {
+                (Some(x), Some(y)) => Some(x == y),
+                _ => fb(),
+            },
             _ => fb(),
         },
         (Err(x), Err(y)) if x.kind() == NF && y.kind() == NF => abs(),
@@ -538,6 +548,20 @@ pub(crate) mod tests {
             Some(false)
         );
         assert_eq!(crate::win_fs::full_path_call_count(), 2);
+        assert_eq!(
+            same_dir_checked_with(&miss_a, &miss_a, &never, None, None, None),
+            Some(true)
+        );
+
+        let bad = std::path::Path::new(" ");
+        crate::win_fs::reset_full_path_call_count();
+        crate::win_fs::reset_native_open_count();
+        assert_eq!(
+            same_dir_checked_with(bad, bad, &never, None, None, None),
+            Some(false)
+        );
+        assert_eq!(crate::win_fs::full_path_call_count(), 2);
+        assert_eq!(crate::win_fs::native_open_count(), 0);
 
         let verb_a = dir_a.path().canonicalize().unwrap();
         crate::win_fs::reset_full_path_call_count();

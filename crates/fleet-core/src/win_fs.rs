@@ -1062,18 +1062,21 @@ fn prepare_verbatim_root(root_w: &[u16]) -> io::Result<Vec<u16>> {
     Err(bad())
 }
 
-fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
-    let verbatim = prepare_verbatim_root(root_w)?;
-    let open_w = verbatim.as_slice();
-    let (p, fl) = (open_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-    chk()?;
+fn open_root_create_file_w(open_w: &[u16], acc: u32, share: u32, fl: u32) -> H {
     #[cfg(test)]
     {
         NATIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
         LAST_ROOT_OPEN_PATH.with(|s| *s.borrow_mut() = open_w.to_vec());
     }
     // SAFETY: `open_w` is NUL-terminated UTF-16.
-    let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
+    unsafe { CreateFileW(open_w.as_ptr(), acc, share, ptr::null(), 3, fl, null_mut()) }
+}
+
+fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32, chk: Step<'_>) -> io::Result<File> {
+    let verbatim = prepare_verbatim_root(root_w)?;
+    chk()?;
+    // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    let raw = open_root_create_file_w(&verbatim, acc, share, 0x0220_0000);
     if raw == INVALID_H {
         return Err(io::Error::last_os_error());
     }
@@ -5041,8 +5044,7 @@ pub(crate) mod tests {
 
     #[test]
     fn long_path_normalization_stops_before_second_full_path_call_and_prepares_verbatim_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut long_path = tmp.path().to_path_buf();
+        let mut long_path = PathBuf::from(r"C:\fleet_long_path_probe");
         while long_path.as_os_str().encode_wide().count() <= 270 {
             long_path.push("segment_1234567890_abcdefghij");
         }
@@ -5087,6 +5089,7 @@ pub(crate) mod tests {
             to_w(r"\\?\C:\")
         );
         assert!(prepare_verbatim_root(&to_w("relative")).is_err());
+        let tmp = tempfile::tempdir().unwrap();
         let (drive, _) = parse_local_drive_path(tmp.path()).unwrap();
         LAST_ROOT_OPEN_PATH.with(|s| s.borrow_mut().clear());
         assert!(open_dir_walk_no_follow(tmp.path()).is_ok());

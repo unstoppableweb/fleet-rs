@@ -12953,7 +12953,8 @@ unsupported on Windows until `fleet-core` Windows delivery preparation lands.
 In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
 normalization attempt and each path open checks the deadline and stop flag
 before running, path opens pass validated verbatim (`\\?\`) paths, and
-canonicalization opens use zero desired access. Each probe lane caps
+canonicalization opens first request zero desired access and retry with
+`SYNCHRONIZE` when access is denied. Each probe lane caps
 concurrency at eight workers and prunes expired queued jobs; a synchronous
 Win32 call already in flight holds its worker, handles, and lane slot until
 Windows returns (if all eight slots stay occupied until the caller's deadline,
