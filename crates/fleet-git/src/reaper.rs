@@ -304,10 +304,6 @@ impl Reaper {
     }
 
     fn try_enqueue(&self, entry: PathBuf) -> Result<bool, PathBuf> {
-        let name = entry.file_name().unwrap_or_default().as_encoded_bytes();
-        if name.starts_with(b".look-op_") {
-            return Ok(false);
-        }
         let spawn_worker = {
             let mut st = self.inner.state.lock();
             let key = entry_known_key(&self.inner, &entry);
@@ -781,11 +777,6 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
     rename_checked(src, dst, None).await
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static OTHER_DISK: PathBuf;
-}
-
 pub(crate) async fn rename_checked(
     src: &Path,
     dst: &Path,
@@ -796,7 +787,7 @@ pub(crate) async fn rename_checked(
         return Err(io::ErrorKind::NotFound.into());
     }
     #[cfg(test)]
-    if matches!(OTHER_DISK.try_with(|root| src.starts_with(root)), Ok(true)) {
+    if tests::OTHER_DISK.take() {
         return Err(io::ErrorKind::CrossesDevices.into());
     }
     #[cfg(not(any(unix, windows)))]
@@ -2451,6 +2442,7 @@ mod tests {
     thread_local! {
         pub(super) static FAIL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static MISS_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static OTHER_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(any(unix, windows))]
@@ -2609,17 +2601,16 @@ mod tests {
         );
         assert!(!MISS_DESTINATION.take());
         assert!(source.is_dir());
-        let pin = DirectoryPin::open(&source).await.unwrap();
-        let held = trash.join(".look-test");
-        let stage = crate::worktree::stage(&source, &held, pin);
-        let err = OTHER_DISK.scope(source.clone(), stage).await;
-        assert!(err.unwrap_err().to_string().contains("--force"));
-        assert!(source.is_dir());
+        let other = tmp.path().join("other");
+        build_tree(&other);
+        OTHER_DISK.set(true);
+        crate::worktree::trash_path(&other, &trash).await.unwrap();
+        assert!(!other.exists());
 
         #[cfg(unix)]
         {
             let git = crate::GitRunner::default();
-            let held = trash.join(".look-op_test");
+            let held = source.with_file_name(".look-op_test");
             let pin = DirectoryPin::open(&source).await.unwrap();
             let check = Some((pin, held.as_path(), false));
             SWAP_SOURCE.set(true);

@@ -609,17 +609,9 @@ impl Client {
 
     /// Removes a worktree; `force` also removes one with uncommitted changes
     /// or live sessions.
-    pub async fn remove_worktree(&self, id: WorktreeId, force: bool) -> Result<Option<String>> {
-        let meta = RequestMeta {
-            include_removal_warning: true,
-            ..RequestMeta::default()
-        };
-        let body = RequestBody::RemoveWorktree { id, force };
-        match self.request_with(meta, body).await? {
-            ResponseBody::Ok => Ok(None),
-            ResponseBody::RemovalWarning(text) => Ok(Some(text)),
-            other => Err(ClientError::unexpected("remove_worktree", &other)),
-        }
+    pub async fn remove_worktree(&self, id: WorktreeId, force: bool) -> Result<()> {
+        self.acknowledged(RequestBody::RemoveWorktree { id, force })
+            .await
     }
 
     /// Scans the project's local repository for existing worktrees (the

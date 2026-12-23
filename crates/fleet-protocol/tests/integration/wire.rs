@@ -3078,12 +3078,6 @@ fn meta_round_trips_and_validates() {
     );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
-    req.meta = RequestMeta {
-        include_removal_warning: true,
-        ..RequestMeta::default()
-    };
-    round_trip(&req);
-    round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [
         RequestMeta::idempotent(""),

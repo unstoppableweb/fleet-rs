@@ -577,8 +577,8 @@ Destructive (confirm with the user first):
   Do not repeat with force without the word of the person. In a batch, report
   the skipped worktree and continue with the next one.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
-  Fleet checks again in trash and reports the path if it cannot restore changes.
-  Moving across disks requires `force: true`.
+  Fleet checks again beside the original path. If it cannot restore the checkout,
+  inspect files and staged changes at the reported path before unlocking it.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.

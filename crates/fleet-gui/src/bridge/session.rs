@@ -480,9 +480,7 @@ async fn run(
             client.create_worktree(params).await?;
         }
         Action::RemoveWorktree { worktree, force } => {
-            if let Some(text) = client.remove_worktree(worktree, force).await? {
-                mailbox.push(Update::RemovalWarning(text));
-            }
+            client.remove_worktree(worktree, force).await?;
         }
         Action::RefreshWorktree(worktree) => {
             client.refresh_worktree_status(vec![worktree]).await?;

@@ -651,14 +651,11 @@ impl Inner {
                 .collect();
             cmds.extend(op.cmd(OperationState::Failed, row.id));
             cmds.push(WriteCmd::DeleteWorktree(row.id));
-            let stored = match self.deps.store.write(WriteCmd::Batch(cmds)).await {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::error!(worktree = %row.id, error = %e, "could not release reserved worktree row");
-                    false
-                }
-            };
-            if stored && let Some(change) = &group_change {
+            if let Err(err) = self.deps.store.write(WriteCmd::Batch(cmds)).await {
+                tracing::error!(worktree = %row.id, error = %err, "could not release reserved worktree row");
+                return map_git(error);
+            }
+            if let Some(change) = &group_change {
                 self.apply_group_change(change);
             }
             let empty = self.state.write().remove(row.id).is_some_and(|(_, e)| e);
@@ -666,7 +663,7 @@ impl Inner {
                 id: row.id,
                 project: project.id,
             });
-            if stored && let Some(change) = &group_change {
+            if let Some(change) = &group_change {
                 self.publish_group_removals(change);
             }
             drop(order);
@@ -794,11 +791,7 @@ impl Inner {
         ))
     }
 
-    pub(super) async fn remove(
-        self: &Arc<Self>,
-        id: WorktreeId,
-        force: bool,
-    ) -> ServiceResult<Option<String>> {
+    pub(super) async fn remove(self: &Arc<Self>, id: WorktreeId, force: bool) -> ServiceResult<()> {
         self.ready().await?;
         if let Some(e) = self.state.read().get(id)
             && e.row.origin.is_attached()
@@ -831,7 +824,7 @@ impl Inner {
             .clone();
         let op = OperationId::new();
         if matches!(teardown, Teardown::Checkout(..)) && row.state != WorktreeState::Ready {
-            let prior = self.deps.paths.trash.join(format!(".look-{op}.json"));
+            let prior = row.path.with_file_name(format!(".look-{op}.json"));
             let bytes = serde_json::to_vec(&row.state)
                 .map_err(|e| ServiceError::internal(e.to_string()))?;
             tokio::fs::write(prior, bytes)
@@ -945,7 +938,7 @@ impl Inner {
         project: &Project,
         row: &Worktree,
         teardown: Teardown,
-    ) -> ServiceResult<Option<String>> {
+    ) -> ServiceResult<()> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
         if row.origin.is_attached() {
@@ -958,10 +951,10 @@ impl Inner {
         let WorktreeState::Removing { op } = row.state else {
             unreachable!()
         };
-        let held = self.deps.paths.trash.join(format!(".look-{op}"));
+        let held = row.path.with_file_name(format!(".look-{op}"));
         let prior = held.with_extension("json");
+        let checked = matches!(teardown, Teardown::Checkout(..));
         let force = matches!(teardown, Teardown::Force);
-        let mut registration_cleared = false;
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
             Teardown::Checkout(..) | Teardown::Force => match self.check_dir(project, row).await {
@@ -976,10 +969,7 @@ impl Inner {
                     },
                 )
                 .await
-                .map(|removed| {
-                    registration_cleared = removed.registration_cleared;
-                    removed.trashed
-                }),
+                .map(|removed| removed.trashed),
                 _ if !force => Err(GitError::InvalidInput("checkout directory changed".into())),
                 check => {
                     tracing::warn!(
@@ -992,7 +982,7 @@ impl Inner {
                 }
             },
         };
-        if !force && !matches!(trashed, Err(GitError::Restored(_))) {
+        if checked && !matches!(trashed, Err(GitError::Restored(_))) {
             let _ = tokio::fs::remove_file(&prior).await;
         }
         match trashed {
@@ -1070,12 +1060,7 @@ impl Inner {
             // (a live watcher would recreate its `worktrees/` directory).
             self.drop_watcher(project.id).await;
         }
-        Ok((!registration_cleared).then(|| {
-            format!(
-                "Removed worktree {}. Its Git registration may remain. If a new worktree with the same path or branch fails, use another name.",
-                row.slug
-            )
-        }))
+        Ok(())
     }
 
     /// Whether `row.path` is exactly the directory fleet allocates for this
@@ -1264,7 +1249,7 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { op } => {
-                let held = self.deps.paths.trash.join(format!(".look-{op}"));
+                let held = row.path.with_file_name(format!(".look-{op}"));
                 let plan = if removal_path_done {
                     Ok(Teardown::RowOnly)
                 } else {

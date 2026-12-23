@@ -2143,7 +2143,7 @@ impl Kernel {
             }
             R::RemoveWorktree { id, force } => {
                 use fleet_protocol::handshake::ClientKind::{Cli, McpHttp, McpStdio};
-                let warning = self.remove_worktree(id, force).await.map_err(|mut error| {
+                self.remove_worktree(id, force).await.map_err(|mut error| {
                     if !force
                         && error.code == fleet_protocol::ErrorCode::Conflict
                         && matches!(ctx.client.kind, Cli | McpHttp | McpStdio)
@@ -2156,9 +2156,7 @@ impl Kernel {
                 })?;
                 // Its sessions' attachments go with it.
                 sweep_attachments(&self.attachments, &self.deps.store);
-                Ok(warning
-                    .filter(|_| ctx.meta.include_removal_warning)
-                    .map_or(S::Ok, S::RemovalWarning))
+                Ok(S::Ok)
             }
             R::ListWorktreeGroups { project } => self
                 .worktrees
@@ -3265,7 +3263,7 @@ impl Kernel {
     ///   admission or opening — wait until the leases are gone, then remove.
     ///   If anything fails the draining mark is cleared, so the worktree is
     ///   usable again.
-    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
+    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
         // Checked before anything is drained or stopped: an attached
         // worktree is the user's, so a forced removal must not even stop its
         // sessions.
@@ -3299,7 +3297,7 @@ impl Kernel {
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }
-        result
+        Ok(())
     }
 
     /// Stops tracking an attached worktree (the checkout is never touched).
