@@ -1558,7 +1558,12 @@ async fn reuse_keeps_what_a_stopped_process_saves() -> TestResult {
         );
         eventually("the holder runs", || async { up.exists() }).await?;
         let result = reuse_named(&env, &wt, false).await;
-        assert!(holder.0.try_wait()?.is_some(), "the reuse stops the holder");
+        // An ending process leaves the checkout before it can be waited for.
+        eventually("the reuse stops the holder", || {
+            let ended = matches!(holder.0.try_wait(), Ok(Some(_)));
+            async move { ended }
+        })
+        .await?;
         let err = result.unwrap_err();
         assert!(err.message.contains("late.txt"), "failed={failed}: {err}");
         assert_eq!(std::fs::read_to_string(wt.path.join("late.txt"))?, "late\n");
