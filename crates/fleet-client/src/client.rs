@@ -1328,6 +1328,16 @@ impl Client {
     ) -> Result<ResponseBody> {
         self.check_request(&body)?;
         meta.validate().map_err(ClientError::Daemon)?;
+        if meta.next_turn
+            && (!self.core.held_turn_replies || !self.manifest().has_feature(feature::NEXT_TURN))
+        {
+            return Err(ClientError::Daemon(
+                fleet_protocol::ProtoError::unsupported(
+                    "next_turn requires held replies and a daemon with send_turn.next_turn",
+                )
+                .with_unsupported_feature(feature::NEXT_TURN),
+            ));
+        }
         if matches!(&body, RequestBody::SendTurn { .. })
             && meta.hold_if_busy
             && !self.core.held_turn_replies

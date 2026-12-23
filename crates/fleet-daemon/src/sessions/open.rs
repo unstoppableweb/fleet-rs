@@ -1019,7 +1019,10 @@ async fn open_session_inner(
             let refused_restore = matches!(e, HarnessError::RestoreRefused(_));
             let known_refusal = matches!(
                 e,
-                HarnessError::Launch { .. } | HarnessError::Unsupported(_) | HarnessError::Auth(_)
+                HarnessError::Launch { .. }
+                    | HarnessError::Unsupported(_)
+                    | HarnessError::Auth(_)
+                    | HarnessError::HistoryUnavailable(_)
             ) || refused_restore
                 || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
@@ -2292,6 +2295,9 @@ mod tests {
         assert_eq!(env, agent_env(&configured, &homes));
         // A root the path list cannot hold makes the chain unknown, never
         // absent, so agents (with a credential or not) start no daemon.
+        #[cfg(windows)]
+        let unlistable = vec![std::path::PathBuf::from(r#"/fleet/test/a"b"#)];
+        #[cfg(not(windows))]
         let unlistable = vec![std::path::PathBuf::from("/fleet/test/a:b")];
         let env = agent_env(&configured, &unlistable);
         let chain = env

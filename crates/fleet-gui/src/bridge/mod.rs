@@ -457,6 +457,7 @@ pub enum Update {
     /// An action failed; shown as a notice on the page showing when it
     /// arrived.
     ActionFailed(String),
+    RemovalWarning(String),
     /// Interrupted sessions whose continuation will be sent later.
     InterruptedQueued(usize),
     /// Failure of an action on a particular worktree, wherever the answer arrives.

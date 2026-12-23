@@ -432,6 +432,9 @@ pub enum HarnessError {
     /// The harness spoke something we could not understand, or broke protocol.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// History could not be loaded before opening. Only Fleet-authored, public text.
+    #[error("{0}")]
+    HistoryUnavailable(String),
     /// The adapter refused the input before submitting it to the harness.
     #[error(transparent)]
     NotDispatched(Box<Self>),
@@ -904,6 +907,13 @@ pub trait HarnessDriver: Send + Sync + 'static {
     async fn shutdown(&self) {}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartVerdict {
+    Taken,
+    Refused,
+    Unknown,
+}
+
 /// A live session handle.
 ///
 /// # Contract
@@ -967,6 +977,18 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     /// Whether the adapter definitely refused to start the reported turn.
     fn start_was_refused(&self, _turn: TurnId) -> bool {
         false
+    }
+
+    /// At turn end or exit, after a successful start call. Claude and the fake
+    /// driver commit on success; Codex supplies refusal and native start proof.
+    fn start_verdict(&self, turn: TurnId) -> StartVerdict {
+        if self.start_was_refused(turn) {
+            StartVerdict::Refused
+        } else if self.history_turn_started(turn) {
+            StartVerdict::Taken
+        } else {
+            StartVerdict::Unknown
+        }
     }
 
     /// Provider-specific boundary recorded with a native turn end.
@@ -1450,6 +1472,8 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     fn ready_for_reuse(&self) -> bool {
         true
     }
+
+    fn begin_tree_stop(&self, _started: tokio::time::Instant) {}
 
     /// Closes the session. `Park` keeps it resumable via the returned ref.
     ///

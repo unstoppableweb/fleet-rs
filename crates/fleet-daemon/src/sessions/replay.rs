@@ -556,7 +556,7 @@ const CLOSING: &str = "End of the handoff history. The new message follows.\n";
 
 /// A harness named by its family: a fleet label, never the configured agent
 /// name or a model id (both come from outside fleet).
-const fn family(harness: &HarnessRef) -> &'static str {
+pub(super) const fn family(harness: &HarnessRef) -> &'static str {
     match harness.kind {
         fleet_core::model::HarnessKind::Claude => "Claude",
         fleet_core::model::HarnessKind::Codex => "Codex",

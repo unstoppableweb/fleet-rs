@@ -375,6 +375,7 @@ pub(crate) struct WorktreeRemoveArgs {
     pub worktree: String,
     /// Remove even if it has uncommitted changes or live sessions. DESTRUCTIVE:
     /// uncommitted work is lost. Default false.
+    /// Local submodule data requires `force=true` even after `git submodule deinit`.
     pub force: Option<bool>,
     /// Makes a retry safe: the daemon replays the first outcome for a repeated key.
     pub idempotency_key: Option<String>,
@@ -498,7 +499,7 @@ mirror_enum! {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionSendArgs {
-    /// Session id (`ses_…`); an active turn requires steer=true.
+    /// Session id.
     pub session: String,
     /// The message to send.
     pub text: String,
@@ -512,11 +513,14 @@ pub(crate) struct SessionSendArgs {
     pub if_state: Option<Vec<StateArg>>,
     /// Steer an active turn; otherwise start one. Default false.
     pub steer: Option<bool>,
+    /// Start now if idle, or hold plain text behind a busy top-level turn.
+    /// Incompatible with `steer`, attachments and `idempotency_key`.
+    pub next_turn: Option<bool>,
     /// Whether to queue or refuse when the delegated receiver needs a slot.
     pub if_busy: Option<SendTurnIfBusyArg>,
     /// Wait for the turn to finish (or to need an approval) and return the
-    /// reply. If the send queues, return the queue receipt immediately.
-    /// Default false: return as soon as the turn has started or queued.
+    /// reply. Held and queued sends return their receipt immediately.
+    /// Default false: return as soon as the send is accepted.
     pub wait: Option<bool>,
     /// Seconds to wait when `wait` is true (default 60, max 600). On timeout the
     /// turn keeps running; use `fleet_session_wait`.

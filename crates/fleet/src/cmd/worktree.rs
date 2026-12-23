@@ -54,11 +54,19 @@ pub(crate) async fn run(ctx: &Ctx, command: WorktreeCommand) -> Result<ExitCode>
         } => move_worktree(ctx, &client, &worktree, before, after).await?,
         WorktreeCommand::Rm { worktree, force } => {
             let id = resolve::worktree(&client, &worktree).await?;
-            client
+            let warning = client
                 .remove_worktree(id, force)
                 .await
                 .context("remove worktree")?;
-            removed(ctx, "worktree", &id.to_string())?;
+            if let Some(text) = warning {
+                if ctx.json {
+                    json(&serde_json::json!({"removed": id, "kind": "worktree", "warning": text}))?;
+                } else {
+                    line(&text)?;
+                }
+            } else {
+                removed(ctx, "worktree", &id.to_string())?;
+            }
         }
         WorktreeCommand::Recycle {
             worktree,
@@ -585,7 +593,9 @@ async fn new(
         }
     }
     if let WorktreeState::Failed { reason } = &entry.worktree.state {
-        bail!("creating worktree {} failed: {reason}", entry.worktree.id);
+        let id = entry.worktree.id;
+        let hint = "with --force if files are left at the path";
+        bail!("creating worktree {id} failed: {reason}. Remove: `fleet wt rm {id}`, {hint}");
     }
     report_new(ctx, &entry)
 }

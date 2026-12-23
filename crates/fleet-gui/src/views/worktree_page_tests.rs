@@ -191,6 +191,74 @@ fn no_pr_means_no_pr_section(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn removal_offers_optional_force_when_status_is_unknown_or_worktree_failed(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("home");
+    let gui = Gui::boot(
+        cx,
+        false,
+        Arc::new(FakeApps::default()),
+        dir.path().join("gui.json"),
+    );
+    for (failed, known_status, optional_force) in [
+        (false, false, true),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let mut snapshot = DemoWorld::new(4).snapshot();
+        snapshot.sessions.clear();
+        let entry = &mut snapshot.worktrees[0];
+        entry.status = known_status.then(fleet_core::model::WorktreeStatus::default);
+        if failed {
+            entry.worktree.state = fleet_core::model::WorktreeState::Failed {
+                reason: "Removal needs force".to_owned(),
+            };
+        }
+        let worktree = entry.worktree.id;
+        gui.state.update(cx, |state, cx| {
+            state.model = Model::from_snapshot(snapshot, ExpandDefaults::default());
+            state.model.select_key(NodeKey::Worktree(worktree));
+            cx.notify();
+        });
+        gui.settle(cx);
+        for &force in if optional_force {
+            &[false, true][..]
+        } else {
+            &[false]
+        } {
+            gui.click(cx, "remove-worktree");
+            assert_eq!(gui.bounds(cx, "force-remove").is_some(), optional_force);
+            if force {
+                gui.click(cx, "force-remove");
+            }
+            gui.click(cx, "confirm-remove");
+            gui.state.read_with(cx, |state, _| {
+                assert_eq!(
+                    state.sent.last(),
+                    Some(&crate::bridge::Action::RemoveWorktree { worktree, force })
+                );
+            });
+        }
+        if !optional_force {
+            // The daemon refuses on its fresh check; the row stays the same.
+            gui.click(cx, "remove-worktree");
+            gui.click(cx, "force-remove");
+            gui.click(cx, "confirm-remove");
+            gui.state.read_with(cx, |state, _| {
+                assert_eq!(
+                    state.sent.last(),
+                    Some(&crate::bridge::Action::RemoveWorktree {
+                        worktree,
+                        force: true
+                    })
+                );
+            });
+        }
+    }
+}
+
+#[gpui::test]
 fn menu_choice_persists_then_primary_opens_the_worktree_directory(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().expect("home");
     let path = dir.path().join("gui.json");
