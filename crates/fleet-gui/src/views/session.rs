@@ -2175,33 +2175,26 @@ impl SessionView {
         let text = approval_text(request, cwd, expanded);
         let warning = cx.global::<Theme>().fg_warning;
         let mut body = div().w_full().flex().flex_col().gap(px(space::TIGHT));
-        let field = div().flex_none().child(Field::new(field.clone()));
+        let reason = div().flex_none().debug_selector(|| "reason".into());
         if !text.warnings.is_empty() {
             let block = div().id(("warn", hash_of(&id))).overflow_y_scroll();
             let block = block.type_xs().debug_selector(|| "approval-warning".into());
             let block = block.flex_none().max_h(px(72.)).text_color(warning);
             card.warning = Some(block.child(text.warnings).into_any_element());
         }
-        let mut height = (window.viewport_size().height * 0.3).min(px(480.));
-        if text.files > 0 {
-            height *= 0.5;
-            let list = div().id(("files", hash_of(&id))).overflow_y_scroll();
-            let label = super::idle_agents::plural(text.files, "file");
-            let files = list.min_h(px(18.)).max_h(height).mono().child(text.targets);
-            body = body.min_h_0().child(label).child(files);
-        }
-        if !text.main.is_empty() || !text.fields.is_empty() {
-            let input = div()
-                .id(("approval-input", hash_of(&id)))
-                .overflow_y_scroll()
-                .min_h(px(if text.files > 0 { 18. } else { 36. }))
-                .max_h(height)
-                .mono()
+        if text.files > 0 || !text.main.is_empty() || !text.fields.is_empty() {
+            let height = (window.viewport_size().height * 0.3).min(px(480.));
+            let count = (text.files > 0).then(|| super::idle_agents::plural(text.files, "file"));
+            let input = div().id(("approval-input", hash_of(&id))).mono();
+            let input = input.overflow_y_scroll().min_h(px(36.)).max_h(height);
+            let input = input
+                .children(count)
+                .children((text.files > 0).then_some(text.targets))
                 .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
                 .children((!text.fields.is_empty()).then_some(text.fields));
             body = body.min_h_0().child(input);
         }
-        body = body.child(field);
+        body = body.child(reason.child(Field::new(field.clone())));
         if expanded || text.hidden.is_some() {
             let label = text.hidden.map(|note| {
                 let label = div().debug_selector(|| "approval-omission".into());
@@ -3145,7 +3138,7 @@ impl Render for SessionView {
                     .children(notices)
             });
         let subagents = self.subagents(snap.id, cx);
-        let background = self.background(snap.id, cx);
+        let mut background = self.background(snap.id, cx);
         let transcript = self.transcript(&snap.phase, snap.rows, window, cx);
         let mut composer = Self::column(
             div()
@@ -3154,8 +3147,9 @@ impl Render for SessionView {
                 .child(self.composer.clone()),
         );
         if approval.is_some() {
-            let clip = div().overflow_hidden().flex_shrink(3.);
-            composer = clip.child(composer).into_any_element();
+            let clip = || div().overflow_hidden().flex_shrink(3.);
+            background = background.map(|row| clip().child(row).into_any_element());
+            composer = clip().child(composer).into_any_element();
         }
 
         div()
@@ -4035,6 +4029,8 @@ mod tests {
                         let slot = state.session.as_mut().unwrap();
                         let mut child = sample::session(SessionId::new());
                         child.parent = Some(slot.id());
+                        let turn = TurnId::new();
+                        child.state = SessionState::Running { turn };
                         state.model.upsert_session(child.into());
                         slot.apply(update);
                     });
@@ -4048,14 +4044,16 @@ mod tests {
                 let mut check = |id| {
                     let bounds = visual.debug_bounds(id).unwrap();
                     assert!(bounds.top() >= px(0.) && bounds.bottom() <= height);
-                    bounds.center()
+                    bounds
                 };
-                check("approval-warning");
-                check("approval-choice-0");
-                check("approval-choice-1");
-                check("approval-choice-2");
+                let reason = check("reason");
                 let toggle = check("approval-show-all");
-                visual.simulate_click(toggle, Modifiers::default());
+                assert!(check("approval-warning").bottom() <= reason.top());
+                assert!(reason.bottom() <= toggle.top());
+                assert!(toggle.bottom() <= check("approval-choice-0").top());
+                assert!(toggle.bottom() <= check("approval-choice-1").top());
+                assert!(toggle.bottom() <= check("approval-choice-2").top());
+                visual.simulate_click(toggle.center(), Modifiers::default());
                 draw_messages(window, cx);
             }
             assert!(visual.debug_bounds("approval-omission").is_some());
