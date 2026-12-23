@@ -3605,7 +3605,7 @@ async fn agent_stderr(kind: HarnessKind, name: &str) {
             },
             supervisor.clone(),
         )),
-        _ => unreachable!(),
+        HarnessKind::Fake => unreachable!(),
     };
     let config = DaemonConfig {
         agent_env: vec![("FIXTURE_COLOR".into(), Some("fake-blue-magenta".into()))],
