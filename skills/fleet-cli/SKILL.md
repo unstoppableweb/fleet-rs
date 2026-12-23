@@ -104,6 +104,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Limits: four running per owner, 64 total, 30 minutes; last 16 results for
   15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
   daemon shutdown cancel jobs and discard results.
+  When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. A start, read or stop that is already in progress can still finish.
 - If Fleet says a background command has no session credential, run the
   Fleet CLI from the original agent session instead. Do not copy credentials
   into a job. Model calls that need Fleet credentials do not work in a job.
