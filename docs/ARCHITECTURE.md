@@ -1719,8 +1719,12 @@ daemon restart without a persisted counter or deleted-child records.
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is
-    refused or unconfirmed cancels the tail. Without proof of a Codex start
-    or an explicit refusal, Fleet posts `delivery_unknown` even on closure.
+    refused or unconfirmed cancels the tail. The actor asks the adapter for
+    one verdict per held start: taken, refused or unknown. Claude commits on
+    enqueue, Codex uses native start evidence and ACP uses work on the turn
+    or the first prompt's receipt, not a steer's. An error after work fails
+    the turn but does not undo delivery. Missing proof at end or exit means
+    `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn

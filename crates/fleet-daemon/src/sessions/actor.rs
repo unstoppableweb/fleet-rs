@@ -104,6 +104,7 @@ use fleet_core::{
     Timestamp, TurnId,
 };
 use fleet_harness::sink::{ApprovalDisplayUpdate, ApprovalItemOrder};
+use fleet_harness::spi::StartVerdict;
 use fleet_harness::{
     AuthorityEpoch, CloseMode, EventStream, HANDLE_CALL_BUDGET, HarnessError, HarnessEvent,
     LaunchCancellation, ModelReportOrigin, TurnModelEvent,
@@ -4994,6 +4995,12 @@ impl Actor {
                         claim.commit();
                     }
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
+                    if (self.finished || !self.has_turn(turn))
+                        && let Some((_, true)) = self.accepted_start.take()
+                    {
+                        Box::pin(self.settle_held_start(turn)).await;
+                        self.flush_items().await;
+                    }
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
                     }
@@ -5082,7 +5089,7 @@ impl Actor {
             }
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown || held_unknown {
-                if !mail_unknown {
+                if !mail_unknown && !held_unknown {
                     self.emitter.emit(EventKind::Notice {
                         notice: Notice {
                             severity: Severity::Warning,
@@ -9991,14 +9998,14 @@ impl Actor {
     }
 
     async fn settle_held_start(&mut self, turn: TurnId) {
-        if self.live.handle.start_was_refused(turn) {
-            self.finish_held_input(false, Some(turn)).await;
-        } else if self.live.row.lock().harness.kind == HarnessKind::Codex
-            && !self.live.handle.history_turn_started(turn)
-        {
-            self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
-                .await;
-            self.finish_held_input(false, None).await;
+        match self.live.handle.start_verdict(turn) {
+            StartVerdict::Taken => {}
+            StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
+            StartVerdict::Unknown => {
+                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                    .await;
+                self.finish_held_input(false, None).await;
+            }
         }
     }
 

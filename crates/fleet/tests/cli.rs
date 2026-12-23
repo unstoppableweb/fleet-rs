@@ -3402,7 +3402,7 @@ async fn next_turn_wait_only_streams_an_immediate_start() {
     };
     use futures::{SinkExt as _, StreamExt as _};
 
-    for (held, as_json) in [(true, true), (true, false), (false, false)] {
+    for (held, as_json) in [(true, true), (true, false), (false, false), (false, true)] {
         let session = SessionId::new();
         let id = session.to_string();
         let turn = TurnId::new();
@@ -3456,15 +3456,37 @@ async fn next_turn_wait_only_streams_an_immediate_start() {
                         message: HELD_TURN_MESSAGE.into(),
                     }
                 } else {
-                    peer.feed(delta).await.unwrap();
+                    let end = if as_json { 1026 } else { 1 };
+                    for seq in 1..end {
+                        let state = fleet_core::model::SessionState::Running { turn };
+                        let event = SessionEvent {
+                            session,
+                            seq,
+                            at: Timestamp(0),
+                            kind: EventKind::State { state },
+                        };
+                        peer.send(ServerMessage::Event(EventEnvelope {
+                            sub,
+                            cursor: Cursor { seq, ..cursor },
+                            body: EventBody::Session {
+                                project: None,
+                                event,
+                            },
+                        }))
+                        .await
+                        .unwrap();
+                    }
+                    if !as_json {
+                        peer.feed(delta).await.unwrap();
+                    }
                     peer.feed(ServerMessage::Event(EventEnvelope {
                         sub,
-                        cursor: Cursor { seq: 1, ..cursor },
+                        cursor: Cursor { seq: end, ..cursor },
                         body: EventBody::Session {
                             project: None,
                             event: SessionEvent {
                                 session,
-                                seq: 1,
+                                seq: end,
                                 at: Timestamp(0),
                                 kind: EventKind::TurnEnded {
                                     turn,
@@ -3499,7 +3521,15 @@ async fn next_turn_wait_only_streams_an_immediate_start() {
         )
         .await;
         assert!(output.status.success(), "{output:?}");
-        if as_json {
+        if as_json && !held {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let mut lines = stdout.lines().rev();
+            let result: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert_eq!(result["type"], "result");
+            assert_eq!(result["turn"], turn.to_string());
+            let last: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert_eq!(last["data"]["cursor"]["seq"], 1026);
+        } else if as_json {
             let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(receipt["status"], "held");
             assert_eq!(receipt["turn"], turn.to_string());

@@ -5,7 +5,7 @@
 //! With `--json`, every event for the session is a JSON line and the last
 //! line is the result.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
@@ -80,7 +80,7 @@ pub(crate) async fn run_turn(
     source_label: Option<compact_str::CompactString>,
 ) -> Result<ExitCode> {
     let steering = options.steer;
-    let defer_output = meta.next_turn || meta.hold_if_busy;
+    let defer_output = meta.next_turn || meta.hold_if_busy || if_busy.is_queue();
     let send = async {
         client
             .submit_turn(session, input, options, if_busy, meta, source_label)
@@ -154,12 +154,33 @@ async fn follow_submission(
 ) -> Result<ExitCode> {
     let mut view = View::new();
     let mut turn: Option<TurnId> = None;
+    let mut buffered = VecDeque::new();
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
         if let Some(outcome) = turn.and_then(|t| ended.remove(&t)) {
             break outcome;
         }
+        let mut handle = |item: SubscriptionItem| -> Result<()> {
+            if as_json {
+                json(&item)?;
+            }
+            match item {
+                SubscriptionItem::Event(envelope) => {
+                    if let EventBody::Session { event, .. } = envelope.body
+                        && event.session == session
+                    {
+                        view.event(session, event.kind, as_json, &mut ended)?;
+                    }
+                }
+                SubscriptionItem::Deltas(batch) => view.deltas(session, &batch, as_json)?,
+                SubscriptionItem::SnapshotRequired(reason) => bail!(
+                    "events may have been missed ({}); check `fleet session show {session}`",
+                    render::snapshot_reason(reason)
+                ),
+            }
+            Ok(())
+        };
         tokio::select! {
             sent = &mut send, if turn.is_none() => {
                 let accepted = match sent? {
@@ -174,6 +195,9 @@ async fn follow_submission(
                     }
                 };
                 turn = Some(accepted);
+                for item in std::mem::take(&mut buffered) {
+                    handle(item)?;
+                }
                 if steering {
                     // An existing turn's approval may predate this subscription.
                     // Events after the snapshot remain queued in `events`.
@@ -197,29 +221,20 @@ async fn follow_submission(
                     }
                 }
             }
-            item = events.next(), if !defer_output || turn.is_some() => {
+            item = events.next() => {
                 let Some(item) = item else {
                     let why = client
                         .disconnect_reason()
                         .map_or_else(|| "the subscription ended".into(), |r| r.to_string());
                     bail!("lost the daemon while waiting for the turn: {why}");
                 };
-                if as_json {
-                    json(&item)?;
-                }
-                match item {
-                    SubscriptionItem::Event(envelope) => {
-                        if let EventBody::Session { event, .. } = envelope.body
-                            && event.session == session
-                        {
-                            view.event(session, event.kind, as_json, &mut ended)?;
-                        }
+                if defer_output && turn.is_none() && !matches!(item, SubscriptionItem::SnapshotRequired(_)) {
+                    if buffered.len() == 1024 {
+                        buffered.pop_front();
                     }
-                    SubscriptionItem::Deltas(batch) => view.deltas(session, &batch, as_json)?,
-                    SubscriptionItem::SnapshotRequired(reason) => bail!(
-                        "events may have been missed ({}); check `fleet session show {session}`",
-                        render::snapshot_reason(reason)
-                    ),
+                    buffered.push_back(item);
+                } else {
+                    handle(item)?;
                 }
             }
         }
