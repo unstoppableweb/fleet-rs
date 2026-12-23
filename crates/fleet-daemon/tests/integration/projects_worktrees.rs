@@ -1467,7 +1467,8 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
     Ok(())
 }
 
-/// Teardown never does more than the check decided.
+/// A checkout whose directory cannot be checked needs force, and teardown
+/// never does more than the check decided.
 #[tokio::test]
 async fn removal_that_skipped_the_status_check_keeps_the_checkout() -> TestResult {
     let env = Env::new().await?;
@@ -1480,12 +1481,21 @@ async fn removal_that_skipped_the_status_check_keeps_the_checkout() -> TestResul
     let precious = wt.path.join("precious.txt");
     std::fs::write(&precious, "work in progress")?;
 
-    // The check cannot tell whose directory it is; teardown could.
     std::fs::remove_file(root)?;
+    let refused = env.kernel.worktrees.remove(wt.id, false).await;
+    let err = refused.expect_err("the worktrees directory cannot be resolved");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("could not check its directory"));
+
+    // The check finds another directory's row; teardown would find its own.
+    let elsewhere = root.with_extension("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, root)?;
     let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
     let kernel = Arc::clone(&env.kernel);
     let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
     eventually("the removal is checked", || async { waits() }).await?;
+    std::fs::remove_file(root)?;
     std::os::unix::fs::symlink(&moved, root)?;
     drop(order);
     removal.await??;

@@ -5202,7 +5202,7 @@ updates instead:
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. Without force it checks fresh
   Git status regardless of the row's state, and that the checkout is the one
-  registered in the mirror. If status is unreadable, only the row of a
+  registered in the mirror. If either cannot be checked, only the row of a
   missing checkout can be removed without force. This decision is made once,
   before `Removing` is recorded, and only reads; teardown does what was
   decided and leaves alone whatever appears at the path later. Recovery

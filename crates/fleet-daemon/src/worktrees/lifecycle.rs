@@ -838,34 +838,38 @@ impl Inner {
 
     /// Decides what a removal without force may touch. Reads only.
     async fn plan_removal(&self, project: &Project, row: &Worktree) -> ServiceResult<Teardown> {
-        // Only the directory fleet allocated for this row is ever removed; a
-        // row whose path points anywhere else (a hand-edited or corrupt
-        // store) just loses its row.
-        if !self.owns_dir(project, row).await {
-            tracing::warn!(
-                path = %row.path.display(),
-                worktree = %row.id,
-                "worktree path is not the directory fleet allocated for it; leaving it in place"
-            );
+        let problem = match self.check_dir(project, row).await {
+            // Only the directory fleet allocated for this row is ever removed;
+            // a row whose path points anywhere else (a hand-edited or corrupt
+            // store) just loses its row.
+            Ok(false) => {
+                tracing::warn!(
+                    path = %row.path.display(),
+                    worktree = %row.id,
+                    "worktree path is not the directory fleet allocated for it; leaving it in place"
+                );
+                return Ok(Teardown::RowOnly);
+            }
+            Err(e) => format!("could not check its directory: {e}"),
+            Ok(true) => {
+                match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
+                    Ok(st) => {
+                        refuse_dirty(row, &st)?;
+                        if self.is_own_checkout(project, row).await {
+                            return Ok(Teardown::Checkout);
+                        }
+                        "it is not the checkout that fleet made for this worktree".to_owned()
+                    }
+                    Err(e) => format!("could not read git status: {e}"),
+                }
+            }
+        };
+        // A checkout that is already gone has nothing to lose.
+        if let Err(e) = tokio::fs::symlink_metadata(&row.path).await
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
             return Ok(Teardown::RowOnly);
         }
-        let problem =
-            match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
-                Ok(st) => {
-                    refuse_dirty(row, &st)?;
-                    if self.is_own_checkout(project, row).await {
-                        return Ok(Teardown::Checkout);
-                    }
-                    "it is not the checkout that fleet made for this worktree".to_owned()
-                }
-                Err(e) => match tokio::fs::symlink_metadata(&row.path).await {
-                    // A checkout that is already gone has nothing to lose.
-                    Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(Teardown::RowOnly);
-                    }
-                    _ => format!("could not read git status: {e}"),
-                },
-            };
         Err(ServiceError::conflict(format!(
             "worktree {} at {} was not removed: {problem}. Use --force to remove it anyway",
             row.slug,
@@ -970,11 +974,21 @@ impl Inner {
     /// Whether `row.path` is exactly the directory fleet allocates for this
     /// row: `<worktrees>/<project slug>/<slug>`.
     pub(super) async fn owns_dir(&self, project: &Project, row: &Worktree) -> bool {
+        self.check_dir(project, row).await.unwrap_or(false)
+    }
+
+    /// Like [`Self::owns_dir`]; fails when the worktrees directory cannot be
+    /// resolved, so that a path in it cannot be told from any other.
+    async fn check_dir(&self, project: &Project, row: &Worktree) -> std::io::Result<bool> {
         let root = &self.deps.paths.worktrees;
-        let root = tokio::fs::canonicalize(root)
-            .await
-            .unwrap_or_else(|_| root.clone());
-        row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        let is_in = |root: &std::path::Path| {
+            row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        };
+        match tokio::fs::canonicalize(root).await {
+            Ok(root) => Ok(is_in(&root)),
+            Err(_) if is_in(root) => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     /// Persists and announces `Failed{reason}`.
