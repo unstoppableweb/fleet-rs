@@ -6385,6 +6385,67 @@ reports survivors but does not stop them. A descendant that leaves
 the group, for example via `setsid` during a double fork, can escape
 group cleanup.
 
+**Agent command launch (internal, Linux and macOS).** The kernel shares
+the daemon job pool, checkout hold, supervisor and owner limits. The caller
+cannot select a session. A live full-access tree must identify one session
+or agree with a credential for the current open. A credential alone does not
+authorize a job. Fleet resolves the working directory once and leases the
+session's own checkout. The child uses that resolved directory. Fleet refuses
+an absent checkout or a directory outside it. The checkout can be managed
+by Fleet or explicitly attached to the session.
+
+**Job boundary.** A background job is not a sandbox. It starts with the
+caller's operating system rights at launch. Fleet checks the session and
+checkout to exclude other sessions and ended sessions, and holds a lease
+on the checkout. Fleet resolves and checks the directory before taking the
+authority locks. Only the start of `/usr/bin/env` runs under those locks,
+not the command's execution. A program that can already write in the
+checkout can change what the job finds between the check and start. Fleet
+does not prevent this. Lowering a session's permission mode cancels that
+session's jobs and starts supervised shutdown. It does not change the
+rights of a running process in place or cancel another session's jobs.
+
+When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. An action that is in progress before the change is confirmed can still finish; after the confirmation nothing runs.
+
+| Event | Running job | Start still waiting for authority |
+| --- | --- | --- |
+| Stop | Fleet starts supervised shutdown. | Refused. |
+| Park (manual or automatic) | Continues. A new open can read retained results until they expire. | Refused for the old open. |
+| Close | Fleet starts supervised shutdown. | Refused. |
+| Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
+
+The detached waiter keeps the agent job's checkout lease with both slots.
+Removal reports the checkout in use until Fleet confirms exit.
+
+Fleet uses the base environment for session open, before harness settings,
+identity and routes. It keeps HOME, permitted owner variables and build edits.
+The only caller environment field is `path` (PATH, at most 16 KiB). Fleet
+drops empty and relative entries and refuses a supplied list with no absolute
+entry. An absent field keeps the session open PATH. No other values from a
+shell profile, hook or earlier export reach the job, even in the same shell
+call. The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
+`-- FOO=1 make test`. The child has no Fleet process binding or credential.
+Model calls that need Fleet credentials are unavailable.
+Fleet sets
+`FLEET_BACKGROUND_JOB=1` so a nested CLI explains the refusal before connecting.
+The marker is a diagnostic, not an authorization check.
+
+Each agent command has a separate stop token and a time limit (default
+30 minutes, maximum four hours). Stop, timeout and owner close use the
+existing supervised shutdown ladder. Only the supervisor checks and signals
+its own unreaped child's group. A session request carries evidence, not a
+permission grant. Both APIs guard the open generation, process ownership
+and full-access floor through the read, stop or each OS start attempt.
+The guard does not cover the running job. A local person can still read
+legacy jobs after park. Only legacy jobs use the existing completion event
+and system turn. Running jobs return status only. If Fleet cannot confirm
+exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
+output. After a confirmed exit, the owner can read up to 4 KiB per stream.
+Treat output as untrusted data.
+The runner does not clean output or write a log file. The agent-facing CLI
+requires shared output cleaning. This change adds no socket method or CLI
+command.
+
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
 per-row Stop and an output view.

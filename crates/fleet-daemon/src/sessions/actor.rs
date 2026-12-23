@@ -1325,6 +1325,7 @@ impl Registration {
     }
 
     fn unregister(&mut self) {
+        self.live.set_phase(Phase::Closing);
         let close = self.live.acp_close.lock();
         self.env.index.remove_live(&self.live);
         drop(close);
@@ -7668,6 +7669,8 @@ impl Actor {
         }
         #[cfg(test)]
         self.env.close_started_gate.pause(self.id).await;
+        #[cfg(feature = "test-support")]
+        self.env.close_pauses.job_closing.pause(self.id).await;
         if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
             self.env.jobs.stop(self.id).await;
         }

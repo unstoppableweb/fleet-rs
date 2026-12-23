@@ -39,10 +39,20 @@ pub enum JobStatus {
     Signaled(i32),
     Unknown,
     TimedOut,
+    Stopped,
     ReapUnconfirmed,
 }
 
-/// Owner-only result. Output tails are empty until completion.
+impl std::fmt::Display for JobStatus {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReapUnconfirmed => fmt.write_str("end not known"),
+            status => std::fmt::Debug::fmt(status, fmt),
+        }
+    }
+}
+
+/// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
     pub id: String,

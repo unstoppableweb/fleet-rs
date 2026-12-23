@@ -2426,7 +2426,7 @@ impl Kernel {
             }
             R::BackgroundJob { session, action } => self
                 .sessions
-                .background_job(&self.reach, &ctx.caller, session, action)
+                .background_job(&self.reach, ctx, session, action)
                 .await
                 .map(S::BackgroundJob),
             R::ParkSession { id } => self
