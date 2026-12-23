@@ -553,6 +553,10 @@ impl HarnessDriver for CodexDriver {
         CommandSyntax::Dollar
     }
 
+    fn begin_shutdown(&self, _cutoff: tokio::time::Instant) {
+        self.pool.shutdown.cancel();
+    }
+
     async fn shutdown(&self) {
         self.pool.shutdown().await;
     }

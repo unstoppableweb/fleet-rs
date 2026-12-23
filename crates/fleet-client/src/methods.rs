@@ -1556,16 +1556,18 @@ impl Client {
         selection: PluginSelection,
     ) -> Result<PluginSelection> {
         let mcp_servers = Some(selection.mcp_servers.clone());
-        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(selection) => selection)
+        self.set_project_plugins_with_mcp(project, selection, mcp_servers)
+            .await
     }
 
     /// Replaces project plugins, optionally replacing managed server choices.
     pub async fn set_project_plugins_with_mcp(
         &self,
         project: ProjectId,
-        selection: PluginSelection,
+        mut selection: PluginSelection,
         mcp_servers: Option<Vec<CompactString>>,
     ) -> Result<PluginSelection> {
+        selection.extensions.clear();
         expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(selection) => selection)
     }
 

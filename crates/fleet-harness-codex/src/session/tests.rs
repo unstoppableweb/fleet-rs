@@ -5363,6 +5363,80 @@ async fn account_model_catalog_exposes_ultrafast_only_when_advertised() {
     assert!(!next.await.unwrap()[0].speed_levels.contains(&Ultrafast));
 }
 
+#[tokio::test(start_paused = true)]
+async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
+    for delay_ms in [20_000, 29_999, 30_000, 10_000] {
+        let mut rig = rig_with(CodexConfig::default(), 8, 1);
+        let mut server = None;
+        let mut target = rig.open(&mut server, spec(), "th-1").await;
+        let mut peer = rig.open(&mut server, spec(), "th-2").await;
+        let server = server.as_mut().unwrap();
+        start_turn(&target, server, "work").await;
+        let (turn, _) = start_turn(&peer, server, "other").await;
+        let handle = super::test_registry::handle_of(&target.session);
+        let start = tokio::time::Instant::now();
+        target.session.close(CloseMode::Stop).await.unwrap();
+        server.expect("turn/interrupt").await;
+        let archive = server.expect("thread/archive").await;
+        if delay_ms == 30_000 {
+            handle.conn.closed().await;
+            assert_eq!(start.elapsed().as_secs(), 30);
+            while next(&mut target.events).await != (HarnessEvent::Exited { error: None }) {}
+            assert!(start.elapsed() < Duration::from_secs(40));
+            continue;
+        }
+        let limit = start + Duration::from_millis(delay_ms);
+        let closed = tokio::time::timeout_at(limit, handle.conn.closed()).await;
+        assert!(closed.is_err(), "retired during peer turn");
+        let end = |id, status| turn_notice("turn/completed", id, status);
+        if delay_ms == 10_000 {
+            let held = handle.conn.reserve().await.unwrap();
+            let approval = json!({"id": 7, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": "th-1", "turnId": "turn-1", "itemId": "ask"}});
+            server.send(approval).await;
+            server.send(end("th-1", "interrupted")).await;
+            let events = &mut target.events;
+            while !matches!(next_any(events).await, HarnessEvent::LocalTurnEnd { .. }) {}
+            let followup = turn_notice_for("turn/started", "th-1", "second", "inProgress");
+            server.send(followup).await;
+            while handle.shared.lock().turn.is_none() {
+                next(events).await;
+            }
+            drop(held);
+            while next(events).await != (HarnessEvent::Exited { error: None }) {}
+            assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
+            let line = crate::connection::LAST_NOWAIT.take();
+            let request: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(request["method"], "turn/interrupt");
+            assert_eq!(request["params"]["turnId"], "second");
+            continue;
+        }
+        if delay_ms == 20_000 {
+            server.reply(&archive, json!({})).await;
+        } else {
+            server.send(end("th-1", "interrupted")).await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        while next(&mut target.events).await != (HarnessEvent::UnconfirmedExit { error: None }) {}
+        server.send(end("th-2", "completed")).await;
+        let outcome = turn_end_of(&mut peer.events, turn).await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+    }
+    let mut rig = rig(test_config());
+    let (mut resumed, server, _) = open_resumed(&mut rig, Value::Null, None).await;
+    let mut server = Some(server);
+    let _peer = rig.open(&mut server, spec(), "th-2").await;
+    let server = server.as_mut().unwrap();
+    let handle = super::test_registry::handle_of(&resumed.session);
+    resumed.session.close(CloseMode::Stop).await.unwrap();
+    server.expect("thread/archive").await;
+    let followup = turn_notice("turn/started", "th-old", "inProgress");
+    server.send(followup).await;
+    let exit = HarnessEvent::Exited { error: None };
+    while resumed.events.recv().await.unwrap() != exit {}
+    assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
+}
+
 #[tokio::test]
 async fn a_turn_end_queued_with_a_failed_archive_still_counts() {
     let mut rig = rig(test_config());

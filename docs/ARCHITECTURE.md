@@ -94,6 +94,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-harness-acp` | lib | ACP v1 client on the official `agent-client-protocol` crate; one active session per adapter process. |
 | `fleet-mcp` | lib | MCP servers (rmcp): fleet tool surface for external clients (stdio + streamable HTTP) and per-session injected tools. |
 | `fleet-plugins` | lib | Plugin projection (Claude layout ↔ Codex layout), content-addressed immutable plugin roots, per-harness injection plans. |
+| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. No product starts or packages it. |
 | `fleet-import` | lib | Readers for other tools' data (Canopy first): a tool's data roots, read into source-neutral import items with an intent each (register this repository, ingest this plugin, wrap these skills). Synchronous, read-only, runs no git, never depends on the daemon; credential values are discarded inside the reader; managed MCP imports carry unfilled slots. |
 | `fleet-gateway` | lib | Loopback HTTP broker for endpoint routing (base-URL swap, secret injection, attribution headers). |
 | `fleet-oauth` | lib | Headless OAuth building blocks shared with Canopy-cloud: PKCE, one-shot loopback callbacks, protected-resource and authorization-server discovery, registration, code exchange, refresh and revocation. No dependency on `fleet-daemon`. |
@@ -479,7 +480,8 @@ daemon restart without a persisted counter or deleted-child records.
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
-    does not count), still stops the process at once: then all
+    does not count), stops the process. For missing proof alone, shared sessions
+    outside shutdown wait up to 30 s from close (one cutoff per tree). Then all
     threads on it await the same process-stop barrier before publishing their
     exit, confirmed termination permits
     parking and resume, and unconfirmed termination keeps the failed-close
@@ -505,7 +507,7 @@ daemon restart without a persisted counter or deleted-child records.
     resume such as an ACP agent without `loadSession`) is `Stopped`, with a
     `stopped_at_shutdown` notice saying why. All sessions close in parallel
     (256 at a time, sessions with a turn running first) under one 20 s
-    budget; Codex's exit grace is 16 s (up to 6 s of teardown RPCs plus the
+    budget; Codex's normal 40 s exit grace is clipped here (no extra wait before the
     9 s process-stop ladder), other harnesses' is 10 s. The daemon logs the count,
     the parked/stopped/failed totals and the elapsed time. A close that finds
     its actor already gone counts as `ended_before_close`, not as a failure. Whatever is still open
@@ -6494,7 +6496,7 @@ home reported by the running Codex connection at `initialize`, not the pool's
 selection profile. If the server reports no home or an empty home, carryover
 fails without starting a replacement thread.
 
-When a session closes, fleet caps `thread/archive` at 2 s.
+When a session closes, fleet caps the initial `thread/archive` wait at 2 s.
 This cap applies to park, stop, and daemon shutdown, independently of the normal
 RPC timeout. An archive error or timeout on an open connection quarantines
 the thread: the process drains and takes no new placements, its
@@ -10968,6 +10970,40 @@ harness projections. A valid member appears as `inventory.extension` with its ID
 and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
+**Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
+It does not start with Fleet. It accepts synthetic input only in this phase.
+No daemon, CLI, build script or installer depends on it. The worker has no
+WASI linker, guest logging or ambient file, network or process functions.
+The sole host function, `invalidate()`, sets a bit in the calling store.
+M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
+
+Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
+the tag, not the four-byte length. Both directions enforce it. A bad frame
+ends the stream. Each request has one reply in order. The worker takes no
+paths, precompiled code or plugin consent decisions. Its inputs are:
+
+1. `begin` with `size` (1 byte through 16 MiB) and lowercase hex `sha256`,
+   then one or more `chunk` frames with base64 `data`, then `compile`.
+   The worker checks the exact byte count and component digest before its
+   single compile attempt. This digest is not the plugin root used for consent.
+2. `open`, `invoke` and `close` with a `scope` of two unsigned 64-bit numbers,
+   `session` and `activation`. The process fixes the component identity.
+   An `invoke` carries an `operation` with an `op` of `call-tool`, `render`
+   or `on-event` and the WIT arguments (use `arguments_json` for the JSON string).
+3. The worker returns `ok: true`, an `output` with `invalidated`, or a fixed
+   `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
+   or the string `event`. A trap removes only the affected store. A closed
+   scope loses its state. End of input releases all stores and compiled code.
+
+One process has at most four stores. Each has one linear memory of at most
+64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
+The 256 MiB total bounds linear memory, not process RSS. Instantiation and
+each invocation get 10 million fuel units and a two-second epoch deadline.
+Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
+compilation. Production use needs independent process supervision, compile
+limits, admission checks and panel validation. To reproduce the components,
+run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
 that pass the copy projection, including a sole case-variant `SKILL.md`, but do not offer
@@ -11069,8 +11105,9 @@ and `disable` operations. Enable and mode changes require the exact reviewed
 values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 `panel_only` requires `ui.session_panel`. Disable needs only the ID. A mixed
 patch changes all choices together or none. Empty lists have no wire cost.
-Clients ignore new fields and treat unknown modes as inactive. Requests
-reject unknown modes and restrictions. A new restriction on an approval must
+Selection reads preserve unfamiliar approval fields and mode names. Such
+approvals stay inactive. Replacement helpers send only ordinary choices.
+Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
 treating the approval as its wider mode. Only a person can remove a project
