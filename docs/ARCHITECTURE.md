@@ -1831,11 +1831,12 @@ daemon restart without a persisted counter or deleted-child records.
   folder before the store lookup and keeps that reservation through cleanup.
   A create in another session does not wait for the sweep.
   A known refusal rolls back the copies. A successful or uncertain dispatch keeps them.
-  On Windows, callers drop bound file handles before rollback; a rollback conflict
-  or interrupted claim leaves `.claim-*` entries in `.operations/`. While the
-  startup sweep tries to keep a nonempty `.operations` claim directory, it may
-  move that directory during cleanup, and automatic move recovery is not
-  performed.
+  On Windows, attachment moves write private `.fleet-op-*.json` intent records in
+  `.operations/` before renaming. At startup under `InstanceLock`, the sweep
+  reconciles recorded disposals and sole-copy move recoveries (moving private
+  entries back to their recorded home and unlocking empty DACLs in place), while
+  keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
+  leftovers untouched on disk with path-free counts and logs.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -2419,7 +2420,7 @@ approval.
   additive). `Session::needs_plan_answer` (pending, and the session `idle`,
   `parked` or `stopped`) is the one rule every client marks: the GUI's
   `NeedsYou` glyph on the sidebar row and the tab, the status bar's
-  "awaiting" count, the CLI's `idle+plan`, MCP's `plan_waiting`.
+  "needs you" count, the CLI's `idle+plan`, MCP's `plan_waiting`.
 - **It survives what the session can come back from.** One rule: kept
   whenever the session's harness can resume it and fleet did not fail it (a
   park, an idle eviction, a stop, a daemon shutdown, a crash that ends
@@ -11236,12 +11237,15 @@ content**: nothing refers to the other tool's files afterwards.
   that cannot be read (a symbolic link, whether the skill folder, the folder
   above it or a file inside, or a file over the plugin size caps) fails
   alone; the reader lists a linked skill as unavailable and the staging step
-  refuses it again. On Windows, fleet does not traverse directory reparse
-  points: a symlinked or junctioned top-level `skills/` directory is skipped
-  with no items or warning, a symlinked or junctioned direct child folder under
-  `skills/` emits a single warning note instead of per-skill unavailable rows,
-  and a linked skill subfolder inside a real source directory or a linked
-  `SKILL.md` is listed as unavailable.
+  refuses it again. On Windows, fleet does not traverse directory
+  reparse points: a symlinked or junctioned top-level `skills/`
+  directory is skipped with a warning note and no items, a symlinked or
+  junctioned direct child folder under `skills/` emits a single warning
+  note instead of per-skill unavailable rows, a linked skill subfolder
+  inside a real source directory emits a warning note and is listed as
+  unavailable (while skipped non-directory links also emit a warning
+  note), a linked `SKILL.md` is listed as unavailable, and a nested link
+  inside a skill directory is skipped with a warning note.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
@@ -12069,6 +12073,8 @@ Retries of accepted commands do not consume another attempt. Replies carry
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
+Slack sends and status reads require 1 to 1,024 UTF-8 bytes in each of these IDs.
+This limit lets status reads use IDs that earlier sends accepted.
 The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
 It contains no agent text. An unknown thread or message gives only `state: not_found`.
 The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps
@@ -12956,6 +12962,10 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
+In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
+explicitly before the last deadline or stop check, and no later
+`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
+again.
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
@@ -12975,10 +12985,25 @@ errors and unlinking multiply-linked read-only files via
 `FileDispositionInfoEx` `IGNORE_READONLY_ATTRIBUTE` on Windows). `fleet-github`
 suppresses console creation for its `gh` helper. `fleet-harness-acp` supports
 Windows plugin-directory projection (sealed owner-only directory and file DACLs,
-handle-relative no-reparse checks, and home path masking) and Windows `ri`
-executable identity and workspace containment checks. Remaining ACP/Claude/Codex
-harness adapter porting, daemon worktree wiring, and the GUI follow in later
-changes.
+handle-relative no-reparse checks, and home path masking), Windows `ri`
+executable identity (local `.exe` path validation, handle-relative no-reparse
+local-disk open, and 128-bit `StableFileId` verification between registration
+and launch) and workspace containment checks, handle-pinned owner-only catalog
+scratch homes (verifying the Fleet home without mutating its DACL, pinning the
+scratch directory chain across probe launch and handle-relative cleanup, and
+setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+per-segment relative path validation for registry binary commands and package
+binary paths (rejecting Windows reserved device names and trailing dots or
+spaces when building Windows host paths), minimal inheritance of essential
+Windows variables (`SYSTEMROOT`,
+`WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+`TEMP`, `TMP`, `SYSTEMDRIVE`, `HOMEDRIVE`, `HOMEPATH`, `PROGRAMFILES`,
+`PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `NUMBER_OF_PROCESSORS`,
+`PROCESSOR_ARCHITECTURE`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
+launch policies. Windows executable identity verification applies to `ri`;
+generic ACP commands and remaining Claude/Codex harness adapter porting, daemon
+worktree wiring, and the GUI follow in later changes.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain, the Linux

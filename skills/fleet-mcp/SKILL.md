@@ -932,6 +932,10 @@ local drive path: UNC, device, and non-local drive paths are refused with
    `already_imported`, `conflict`, `unavailable`), `selected` (what the app would
    pre-select), `facts` and `notes`. Warnings in `notes` tell the user what to do, for
    example fill an unfilled managed-server slot or sign in with `fleet mcp-server`.
+   Top-level scan `notes` also include `mcp-migrations` warnings when Fleet refuses the
+   Canopy import staging directory (such as a symbolic link, Windows reparse point,
+   non-local drive, or unreadable path) and `mcp-migrations/<plugin>` warnings when
+   Fleet skips an unreadable or symlinked `canopy-mcp-*` wrapper directory.
 3. `fleet_import_apply {root, items: [ids], dry_run?, attach_worktrees?}` (at most 100
    ids; use the ids exactly as scanned) is the person's: fleetd refuses it, dry runs
    included, to an agent session and to the HTTP endpoint. From an agent, scan, show
