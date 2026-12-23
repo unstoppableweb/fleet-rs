@@ -799,7 +799,7 @@ async fn main_lifecycle() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn github_pr_view_checks_the_current_origin_before_and_after_io() -> TestResult {
+async fn github_pr_view_checks_membership_at_admission() -> TestResult {
     use fleet_daemon::ctx::Caller;
     use fleet_protocol::{ErrorCode, response::GithubRead};
 
@@ -814,6 +814,27 @@ async fn github_pr_view_checks_the_current_origin_before_and_after_io() -> TestR
         number: 42,
         fields: vec!["title".into()],
     };
+    #[cfg(windows)]
+    {
+        use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+        let pid = std::process::id();
+        let mut session = ctx.clone();
+        session.caller = Caller::Session(SessionCaller {
+            session: Some(fleet_core::SessionId::new()),
+            harness: Some(ProcessIdentity {
+                pid,
+                start_time: fleet_proc::process_start_time(pid).expect("test process"),
+            }),
+            evidence: Evidence::Both,
+        });
+        let error = env
+            .kernel
+            .handle(&session, request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        assert!(error.message.contains("Windows sessions are refused"));
+    }
     let read = || env.kernel.handle(&ctx, request.clone());
     assert_eq!(
         read().await.expect_err("untracked").code,
@@ -848,14 +869,10 @@ async fn github_pr_view_checks_the_current_origin_before_and_after_io() -> TestR
     };
     let (response, changed) = tokio::join!(read(), change);
     changed?;
-    assert_eq!(
-        response.expect_err("changed during read").code,
-        ErrorCode::NotFound
-    );
-    assert_eq!(
-        read().await.expect_err("changed origin").code,
-        ErrorCode::NotFound
-    );
+    assert!(matches!(
+        response?,
+        ResponseBody::GithubRead(GithubRead::View { .. })
+    ));
     assert_eq!(env.stub.counts().graphql, target.graphql);
     env.kernel.shutdown().await;
     Ok(())

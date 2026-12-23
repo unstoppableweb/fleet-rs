@@ -53,6 +53,8 @@ fn run_gh_pr_view_usage_and_offline() {
     let fleet = Fleet::new();
     let args = ["run", "gh", "pr", "view", "42", "-R", "acme/widgets"];
     let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
+    let help = invoke(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Windows sessions are refused"));
     let offline = invoke(&["--json", "title"]);
     assert_eq!(offline.status.code(), Some(70));
     assert_eq!(offline.stdout, b"");
@@ -114,6 +116,12 @@ async fn run_gh_pr_view_output() {
     };
     let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
     let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
+    let missing = json!({"err":ProtoError::new(ErrorCode::NotFound,"fixture-detail")});
+    let output = run_scripted_cli(&args, [(request.clone(), missing)]).await;
+    assert_eq!(output.status.code(), Some(70));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("not found") && message.contains("fleet project add"));
+    assert!(!message.contains("fixture-detail"));
     for (reply, code) in [
         (read(json!({"kind":"view","fields":object})), 0),
         (

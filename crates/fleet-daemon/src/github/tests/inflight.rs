@@ -195,6 +195,16 @@ async fn github_pr_view_before_project_indexing() -> TestResult {
         .await?;
     assert!(matches!(reply, fleet_protocol::ResponseBody::GithubRead(
         fleet_protocol::response::GithubRead::View { fields }) if fields["title"] == "Live view"));
+    assert!(
+        kernel
+            .deps
+            .github
+            .inner
+            .projection
+            .read()
+            .repositories
+            .contains_key(&RepoId::new("acme", "widgets"))
+    );
     kernel.shutdown().await;
     Ok(())
 }
