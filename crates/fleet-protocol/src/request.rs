@@ -699,6 +699,11 @@ pub enum RequestBody {
     /// Lists managed MCP servers permitted to the authenticated Claude session.
     ListSessionMcpServers,
     CallSessionMcpTool(#[serde(deserialize_with = "crate::decode_mcp_payload")] CallSessionMcpTool),
+    GithubPrView {
+        repo: String,
+        number: i32,
+        fields: Vec<String>,
+    },
     /// Answered with `Sessions`.
     ListSessions {
         /// Server-side filter.
@@ -2030,6 +2035,7 @@ impl RequestBody {
         "set_remote_messaging",
         "background_job",
         "call_session_mcp_tool",
+        "github_pr_view",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2066,6 +2072,7 @@ impl RequestBody {
             Self::RunTool { .. } => "run_tool",
             Self::ListSessionMcpServers => "list_session_mcp_servers",
             Self::CallSessionMcpTool(_) => "call_session_mcp_tool",
+            Self::GithubPrView { .. } => "github_pr_view",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSession { .. } => "get_session",
             Self::GetSessionUsage { .. } => "get_session_usage",

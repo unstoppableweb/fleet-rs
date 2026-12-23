@@ -29,9 +29,9 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "DIR", env = "FLEET_HOME")]
     pub(crate) home: Option<PathBuf>,
     /// Machine-readable output: JSON (JSON lines for streams).
-    #[arg(long, global = true)]
-    pub(crate) json: bool,
-    /// Never start fleetd. If no daemon is running, exit 3 (env: FLEET_NO_START=1).
+    #[arg(long, global = true, num_args = 0, default_missing_value = "true")]
+    pub(crate) json: Option<String>,
+    /// Never start fleetd (env: FLEET_NO_START=1). If fleetd is down, most commands exit 3. `fleet run gh` exits 70.
     #[arg(
         long,
         global = true,
@@ -97,7 +97,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Run a Fleet operation from a live local session.
+    /// Run a local Fleet operation through a running daemon.
     Run {
         #[command(subcommand)]
         command: RunCommand,
@@ -1000,6 +1000,11 @@ pub(crate) struct PluginToggles {
 
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
+    /// Read live GitHub data through Fleet's broker.
+    Gh {
+        #[command(subcommand)]
+        command: GhCommand,
+    },
     #[command(
         about = "List permitted managed stdio servers for this Claude session or call a permitted tool. Returns JSON."
     )]
@@ -1023,10 +1028,36 @@ pub(crate) enum RunCommand {
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
         })
     }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GhCommand {
+    /// Read a pull request.
+    Pr {
+        #[command(subcommand)]
+        command: GhPrCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GhPrCommand {
+    /// Read a live pull request. Always includes headRefOid.
+    #[command(
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses Slack sessions and their delegates, not independent sessions they start.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+    )]
+    View {
+        #[arg(value_parser = clap::value_parser!(i32).range(1..))]
+        number: i32,
+        #[arg(short = 'R', long, value_name = "OWNER/REPO")]
+        repo: String,
+        #[arg(long, value_name = "FIELDS", help = format!("Comma-separated fields: {}", fleet_core::pull_request::PR_VIEW_FIELDS.join(", ")))]
+        json: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
