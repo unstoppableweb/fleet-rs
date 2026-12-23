@@ -13012,7 +13012,7 @@ async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
     tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
     assert!(!inner.state.lock().notices[&parent].has_news());
     let (armed, deliver) = inner.gates.timer_claim.arm(parent);
-    let (delivered, _delivered_signal) = inner.gates.timer_exited.arm(parent);
+    let (committed, dispatch) = inner.gates.report_acceptance_committed.arm(parent);
     release.send(()).unwrap();
     assert!(matches!(
         resume.await.unwrap().unwrap(),
@@ -13021,11 +13021,13 @@ async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
     assert!(inner.state.lock().notices[&parent].timer.is_some());
     tokio::time::timeout(WAIT, armed).await.unwrap().unwrap();
     deliver.send(()).unwrap();
-    tokio::time::timeout(WAIT, delivered)
+    tokio::time::timeout(WAIT, committed)
         .await
         .unwrap()
         .unwrap();
-    rig.wait_state(parent, &SessionState::Idle).await;
+    let turn = retry_owner(&rig, parent).await.turn.unwrap().turn;
+    dispatch.send(()).unwrap();
+    rig.turn_ended(parent, turn).await;
     let texts = rig.user_texts(parent).await.join("\n");
     assert_eq!(texts.matches(&direct.to_string()).count(), 1, "{texts}");
     rig.kernel.shutdown().await;
