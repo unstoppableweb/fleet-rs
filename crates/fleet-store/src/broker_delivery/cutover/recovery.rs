@@ -841,6 +841,7 @@ fn interrupted_record(
     record.notified = false;
     record.updated_at = now;
     record.push_result(DelegationResult {
+        unconfirmed_child: None,
         generation: id.generation,
         status: record.status,
         item: None,

@@ -531,11 +531,16 @@ impl Inner {
             .unwrap_or(MAX_OUTPUT_PAGE)
             .clamp(MIN_OUTPUT_PAGE, MAX_OUTPUT_PAGE);
         fit_answer(&mut out, &text, offset, limit)?;
-        if rec.parent == caller
-            && self.delivery.get().is_some()
-            && let Some(batch) = self.state.lock().notices.get_mut(&caller)
-        {
-            batch.output_read((child, result.generation));
+        if rec.parent == caller && self.delivery.get().is_some() {
+            let mut state = self.state.lock();
+            let key = (child, result.generation);
+            let batch = state.notices.get_mut(&caller);
+            let pending = batch.is_some_and(|batch| batch.output_read(key));
+            if let Some(run) = state.runs.get_mut(&caller)
+                && (pending || run.unresolved_delivery.contains(&key))
+            {
+                run.read_reports.insert(key);
+            }
         }
         Ok(out)
     }

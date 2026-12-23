@@ -251,6 +251,7 @@ fn stopped(mut record: Delegation, reason: &str, now: Timestamp) -> Delegation {
     record.notified = false;
     record.updated_at = now;
     record.push_result(DelegationResult {
+        unconfirmed_child: None,
         generation: record.generation,
         status: record.status,
         item: None,

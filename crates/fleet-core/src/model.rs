@@ -1472,6 +1472,9 @@ pub struct DelegationResult {
     /// Start of that message (at most [`MAX_RESULT_EXCERPT`] bytes).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub excerpt: String,
+    /// A child whose report the completed run may not have read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_child: Option<SessionId>,
     /// Why the generation did not complete (`stopped_by_parent`,
     /// `ancestor_stopped`, a failure message, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]

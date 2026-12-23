@@ -141,6 +141,9 @@ fn line(e: &NoticeEntry) -> String {
     } else {
         s.push_str("; call fleet_delegate_output for details");
     }
+    if let Some(child) = e.unconfirmed_child {
+        let _ = write!(s, "\nIt may not have read the report of {child}.");
+    }
     s
 }
 
@@ -2328,6 +2331,7 @@ mod tests {
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
         NoticeEntry {
+            unconfirmed_child: None,
             child: SessionId::new(),
             generation,
             status,

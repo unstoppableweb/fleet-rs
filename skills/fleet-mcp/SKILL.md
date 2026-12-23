@@ -638,6 +638,8 @@ If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Codex and ACP keep their existing turn-end settlement behavior.
+A completed delegate keeps its answer even if Fleet cannot confirm a child report.
+The notice can name a child whose report the delegate may not have read.
 
 **Idle is not always successful either.** A turn that fails (a provider error, an expired
 login) or is interrupted ends with the session `idle`, so `state` alone cannot tell. When the
