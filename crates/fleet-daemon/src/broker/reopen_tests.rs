@@ -49,8 +49,8 @@ use crate::sessions::{Reopen, ReopenId, SessionEnd};
 use crate::test_support::ManualClock;
 use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
 
-/// A delegate that runs until it is interrupted (about 20 s otherwise).
-const LONG: &str = "fake:chunks=200,interval_ms=100";
+/// A delegate that runs until it is interrupted (about 15 minutes otherwise).
+const LONG: &str = "fake:chunks=9000,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
 
 async fn run_tool_refusal(case: &str) {
