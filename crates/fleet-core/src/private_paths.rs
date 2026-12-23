@@ -146,7 +146,6 @@ fn cached_short_user_home(raw: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn hide_with_users(text: &str, fleet_homes: &[String], user_homes: &[String]) -> String {
-    let sep = |c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`');
     let mut spans = Vec::new();
     for (src, rep, is_fleet) in [(fleet_homes, "$FLEET_HOME", true), (user_homes, "~", false)] {
         for p in src
@@ -158,14 +157,22 @@ fn hide_with_users(text: &str, fleet_homes: &[String], user_homes: &[String]) ->
             while let Some(rel) = text[off..].find(p) {
                 let st = off + rel;
                 let en = st + p.len();
-                if is_fleet || text[en..].chars().next().is_none_or(sep) {
+                let mut after = text[en..].chars();
+                let ok = match after.next() {
+                    None => true,
+                    Some('.') => after
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || r#""'`)]}>"#.contains(c)),
+                    Some(c) => c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`'),
+                };
+                if is_fleet || ok {
                     spans.push((st, en, rep, is_fleet));
                 }
                 off = st + text[st..].chars().next().map_or(1, char::len_utf8);
             }
         }
-        for v in collect_windows_variants(src) {
-            scan_windows_spans(text, &v, rep, is_fleet, true, &mut spans);
+        for (v, mode) in collect_windows_variants(src) {
+            scan_windows_spans(text, &v, mode, rep, is_fleet, true, &mut spans);
         }
     }
     apply_spans(text, spans)
@@ -209,7 +216,15 @@ fn windows_local_drive_letter(path: &Path) -> Option<u8> {
 }
 
 #[cfg(windows)]
-fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum SepMode {
+    AnySingle,
+    SlashOnly,
+    DoubleBackslashOnly,
+}
+
+#[cfg(windows)]
+fn collect_windows_variants(inputs: &[String]) -> Vec<(String, SepMode)> {
     let mut variants = Vec::new();
     for raw in inputs {
         let trimmed = raw.trim_end_matches(['\\', '/']);
@@ -241,14 +256,20 @@ fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
             }
             let norm = rest.replace('/', "\\");
             let drive = norm.as_bytes()[0].to_ascii_lowercase() as char;
-            variants.push(format!("/{drive}{}", norm[2..].replace('\\', "/")));
+            variants.push((
+                format!("/{drive}{}", norm[2..].replace('\\', "/")),
+                SepMode::SlashOnly,
+            ));
             [format!(r"\\?\{norm}"), norm]
         };
         for form in base_forms {
-            variants.extend([form.replace('\\', r"\\"), form]);
+            variants.extend([
+                (form.replace('\\', r"\\"), SepMode::DoubleBackslashOnly),
+                (form, SepMode::AnySingle),
+            ]);
         }
     }
-    variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    variants.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
     variants.dedup();
     variants
 }
@@ -260,12 +281,12 @@ thread_local! {
 }
 
 #[cfg(windows)]
-fn ascii_prefix_matches(text: &[u8], needle: &[u8]) -> bool {
+fn ascii_prefix_matches(text: &[u8], needle: &[u8], mode: SepMode) -> bool {
     needle.iter().take(3).enumerate().all(|(i, &nb)| {
         !nb.is_ascii()
             || text.get(i).is_some_and(|&tb| match (tb.is_ascii(), nb) {
                 (false, _) => nb.is_ascii_alphabetic(),
-                (true, b'\\' | b'/') => matches!(tb, b'\\' | b'/'),
+                (true, b'\\' | b'/') if mode == SepMode::AnySingle => matches!(tb, b'\\' | b'/'),
                 (true, b) if b.is_ascii_alphabetic() => tb.eq_ignore_ascii_case(&b),
                 (true, b) => tb == b,
             })
@@ -280,7 +301,15 @@ fn replace_windows_bounded(
     prefilter: bool,
 ) -> String {
     let mut spans = Vec::new();
-    scan_windows_spans(text, needle, with, true, prefilter, &mut spans);
+    scan_windows_spans(
+        text,
+        needle,
+        SepMode::AnySingle,
+        with,
+        true,
+        prefilter,
+        &mut spans,
+    );
     apply_spans(text, spans)
 }
 
@@ -288,14 +317,22 @@ fn replace_windows_bounded(
 fn scan_windows_spans(
     text: &str,
     needle: &str,
+    mode: SepMode,
     rep: &'static str,
     is_fleet: bool,
     prefilter: bool,
     spans: &mut Vec<(usize, usize, &'static str, bool)>,
 ) {
+    let norm = |c: char| {
+        if mode == SepMode::AnySingle && c == '/' {
+            '\\'
+        } else {
+            c
+        }
+    };
     let (mut needle_w, mut enc) = (Vec::with_capacity(needle.len()), [0u16; 2]);
     for ch in needle.chars() {
-        needle_w.extend_from_slice((if ch == '/' { '\\' } else { ch }).encode_utf16(&mut enc));
+        needle_w.extend_from_slice(norm(ch).encode_utf16(&mut enc));
     }
     let n = needle_w.len();
     if n == 0 || text.is_empty() {
@@ -307,19 +344,25 @@ fn scan_windows_spans(
         let left_ok = match prev {
             None => true,
             Some('/') => {
-                pos >= 8 && text.as_bytes()[pos - 8..pos].eq_ignore_ascii_case(b"file:///")
+                pos >= 8
+                    && text.as_bytes()[pos - 8..pos].eq_ignore_ascii_case(b"file:///")
+                    && text[..pos - 8]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '+' | '-' | '.' | '_'))
             }
             Some(c) => !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\',
         };
         if left_ok
-            && (!prefilter || ascii_prefix_matches(&text.as_bytes()[pos..], needle.as_bytes()))
+            && (!prefilter
+                || ascii_prefix_matches(&text.as_bytes()[pos..], needle.as_bytes(), mode))
         {
             #[cfg(test)]
             WINDOWS_ENCODE_PROBES.with(|c| c.set(c.get() + 1));
             scratch.clear();
             let (mut end, mut probe) = (pos, text[pos..].char_indices());
             for (rel, pc) in &mut probe {
-                let units = (if pc == '/' { '\\' } else { pc }).encode_utf16(&mut enc);
+                let units = norm(pc).encode_utf16(&mut enc);
                 if scratch.len() + units.len() > n {
                     break;
                 }
@@ -335,7 +378,7 @@ fn scan_windows_spans(
                 None => true,
                 Some((_, '.')) => probe
                     .next()
-                    .is_none_or(|(_, c)| c.is_whitespace() || r#""'`)]}>,;"#.contains(c)),
+                    .is_none_or(|(_, c)| c.is_whitespace() || r#""'`)]}>"#.contains(c)),
                 Some((_, c)) => c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c),
             };
             if scratch.len() == n && trail_ok && crate::win_fs::eq_wide_ci(&scratch, &needle_w) {
@@ -547,8 +590,9 @@ mod tests {
         }
         let s83 = Some(r"C:\Users\ALICE~1");
         assert_eq!(hw(r"in C:\Users\ALICE~1\x", &[], s83), r"in ~\x");
-        let dir = std::env::temp_dir().join(format!("Fleet Long Home Dir {}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Fleet Long Home Dir");
+        std::fs::create_dir_all(&dir).unwrap();
         let dl = dir.to_string_lossy();
         if let Some(sh) = crate::win_fs::short_path_name(&dir)
             && !sh.to_string_lossy().eq_ignore_ascii_case(&dl)
@@ -558,7 +602,6 @@ mod tests {
             let m = hide(&format!("in {}\\x", sh.display()));
             assert_eq!(m, r"in $FLEET_HOME\x");
         }
-        let _ = std::fs::remove_dir_all(&dir);
         let fh = [f0, "//srv/team/.fleet", "/u/me/.fleet"].map(String::from);
         let uh = [u0, "//srv/u/alice", "/u/me"].map(String::from);
         for (inp, exp) in [
@@ -586,5 +629,38 @@ mod tests {
             Some("/alex/alex"),
         );
         assert!(!ov.contains("alex") && ov == "$FLEET_HOME/log", "{ov}");
+        let fl = [f0.to_owned(), r"\\srv\team\.fleet".to_owned()];
+        for (inp, exp) in [
+            (
+                r"in \c\Users\alice\repo and \\c\\Users\\alice\\repo",
+                r"in \c\Users\alice\repo and \\c\\Users\\alice\\repo",
+            ),
+            (
+                r"in \\srv\team\.fleet\a and //srv/team/.fleet/b",
+                r"in $FLEET_HOME\a and $FLEET_HOME/b",
+            ),
+            (
+                "(file:///C:/Users/alice/a) profile:///C:/Users/alice/a my-file:///C:/Users/alice/a",
+                "(file:///~/a) profile:///C:/Users/alice/a my-file:///C:/Users/alice/a",
+            ),
+            (
+                r"a C:\Users\alice.,archive b C:\Users\alice.;x c (C:\Users\alice.)",
+                r"a C:\Users\alice.,archive b C:\Users\alice.;x c (~.)",
+            ),
+        ] {
+            assert_eq!(hw(inp, &fl, ua), exp, "{inp}");
+        }
+        for (inp, exp) in [
+            (
+                "in /Users/alice. \"/Users/alice.\" (/Users/alice.)",
+                "in ~. \"~.\" (~.)",
+            ),
+            (
+                "/Users/alice.exe /Users/alice./x /Users/alice.. /Users/alice.,archive",
+                "/Users/alice.exe /Users/alice./x /Users/alice.. /Users/alice.,archive",
+            ),
+        ] {
+            assert_eq!(hw(inp, &[], Some("/Users/alice")), exp, "{inp}");
+        }
     }
 }
