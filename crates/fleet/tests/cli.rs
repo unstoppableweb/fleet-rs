@@ -2509,7 +2509,9 @@ fn session_lifecycle_commands() {
         fleet.json(&["session", "show", &id])["state"]["state"],
         "parked"
     );
-    fleet.ok(&["session", "stop", &id]);
+    let stop = fleet.output(&["session", "stop", &id]);
+    assert!(stop.status.success());
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("Stopping"));
     assert_eq!(
         fleet.json(&["session", "show", &id])["state"]["state"],
         "stopped"

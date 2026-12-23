@@ -2764,7 +2764,7 @@ impl Actor {
             if let Some(pending) = pending {
                 pending.abort();
             }
-            warn!(thread = %self.thread_id, %err, "neither the turn interrupt nor the codex thread unload was confirmed; retiring its app-server");
+            warn!(thread = %self.thread_id, %err, other_active_turns = self.conn.other_active_turns(&self.thread_id), "neither the turn interrupt nor the codex thread unload was confirmed; retiring its app-server");
             lease.retire(&format!(
                 "The running turn could not be interrupted and the thread unload was not confirmed ({err})"
             ));

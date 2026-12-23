@@ -498,7 +498,10 @@ daemon restart without a persisted counter or deleted-child records.
     removal) is the **user's decision** to end the agent: a running turn is
     ended as `Interrupted` and the state is `Stopped`. The row still keeps
     the native id (Claude conversation id, Codex thread id), so `Stopped` is
-    not strictly final.
+    not strictly final. Concurrent Stops share the live actor's close result.
+    The app and CLI show `Stopping` while waiting. At the MCP deadline the daemon
+    sets `stop_accepted` on `Timeout` only for a request that started or joined
+    a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,

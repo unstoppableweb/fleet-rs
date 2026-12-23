@@ -169,6 +169,7 @@ async fn cutover_idle_control_stale_park_stays_on_the_old_actor() {
             reply,
             ancestor: false,
             tree_stop: None,
+            accepted: None,
             guard: None,
         })
         .await;

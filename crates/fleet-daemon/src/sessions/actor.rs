@@ -556,6 +556,7 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
+        accepted: Option<Arc<std::sync::atomic::AtomicBool>>,
         guard: Option<ParkGuard>,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
@@ -2716,6 +2717,7 @@ impl Actor {
                 reply,
                 ancestor,
                 tree_stop,
+                accepted,
                 guard,
             } => {
                 if policy == ClosePolicy::Unused
@@ -2751,6 +2753,9 @@ impl Actor {
                 }
                 self.close(mode, policy, reply, tree_stop.as_deref(), guard.as_ref())
                     .await;
+                if let Some(flag) = accepted.filter(|_| self.close_reply.is_some()) {
+                    flag.store(true, Ordering::Release);
+                }
                 if ancestor && !self.finished && self.closing.is_none() {
                     self.closing_ancestor = false;
                 }
@@ -7659,7 +7664,7 @@ impl Actor {
             ) => MailboxClose::ParkBeforeDispatch,
             _ => MailboxClose::Other,
         });
-        if acp {
+        if acp || policy == ClosePolicy::Stop {
             *self.live.acp_close.lock() = Some(super::index::AcpClose {
                 mode,
                 tree_stop_admitted: policy == ClosePolicy::Stop,
@@ -7722,7 +7727,7 @@ impl Actor {
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
                 let error = ServiceError::from(e);
-                if acp && let Some(close) = self.live.acp_close.lock().take() {
+                if let Some(close) = self.live.acp_close.lock().take() {
                     close.result.send_replace(Some(Err(error.clone())));
                 }
                 let _ = reply.send(Err(error.into()));

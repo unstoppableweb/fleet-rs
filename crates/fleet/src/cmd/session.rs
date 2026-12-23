@@ -642,6 +642,9 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
         }
         SessionCommand::Stop { session, tree } => {
             let id = session_id(&session)?;
+            if !ctx.json {
+                note("Stopping");
+            }
             client
                 .stop_session_scoped(id, scope_of(tree))
                 .await

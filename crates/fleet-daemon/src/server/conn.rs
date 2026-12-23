@@ -1065,6 +1065,8 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+    let receipt = (deadline.is_some() && matches!(body, RequestBody::StopSession { .. }))
+        .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let subscribed_create = match subscribed_create {
         Some(watch) => {
             let Some(started) = watch.start(id).await else {
@@ -1084,6 +1086,12 @@ async fn run_request(
             list.as_mut(),
         ))
         .catch_unwind();
+        let work = match &receipt {
+            Some(flag) => crate::sessions::STOP_ACCEPTED
+                .scope((Instant::now(), Arc::clone(flag)), work)
+                .left_future(),
+            None => work.right_future(),
+        };
         tokio::pin!(work);
 
         match deadline {
@@ -1096,10 +1104,11 @@ async fn run_request(
                         if observing {
                             ctx.cancel.cancel();
                         }
-                        let error = ProtoError::new(
+                        let mut error = ProtoError::new(
                             fleet_protocol::ErrorCode::Timeout,
                             format!("deadline of {} ms exceeded", limit.as_millis()),
                         );
+                        error.stop_accepted = receipt.is_some_and(|flag| flag.load(Ordering::Acquire));
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
                         // Let the work finish (see above); nobody is waiting.
                         let _ = work.await;

@@ -16560,6 +16560,67 @@ async fn acp_resume_waits_for_a_closing_live_actor_to_retire() {
 }
 
 #[tokio::test]
+async fn stop_deadline_reports_only_this_requests_acceptance() {
+    use HarnessKind::{Acp, Codex};
+    for (kind, seconds) in [(Acp, 24), (Acp, 25), (Codex, 25)] {
+        let gate = Arc::new(Gate::new());
+        let probe = Arc::new(Probe {
+            accepted_close_gate: Some(gate.clone()),
+            acp: kind == Acp,
+            codex: kind == Codex,
+            ..Probe::default()
+        });
+        let rig = rig_with(limits(8, 4), probe_registry(&probe, true)).await;
+        let sessions = &rig.kernel.sessions;
+        let mut req = rig.req((kind == Acp).then_some("synthetic"), None);
+        req.harness.kind = kind;
+        let id = sessions.create(&hold_person(), req).await.unwrap().id;
+        let client = hold_client(&rig, false).await;
+        let client = client.with_timeout(Some(Duration::from_secs(30)));
+        let scope = StopScope::Session;
+        let stop = || {
+            let client = client.clone();
+            let mut meta = hold_person().meta;
+            meta.deadline_ms = Some(25_000);
+            let body = RequestBody::StopSession { id, scope };
+            tokio::spawn(async move { client.request_with(meta, body).await })
+        };
+        let (blocked, allow) = sessions.close_pauses().observed.arm(id);
+        let pending = stop();
+        blocked.await.unwrap();
+        let first = stop();
+        gate.wait().await;
+        let joined = stop();
+        while sessions.acp_close_waiters(id) != Some(1) {
+            assert!(!joined.is_finished());
+            tokio::task::yield_now().await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+        let wait = Duration::from_millis(500);
+        for (task, accepted) in [(first, true), (joined, true), (pending, false)] {
+            let reply = tokio::time::timeout(wait, task).await.unwrap();
+            let Err(fleet_client::ClientError::Daemon(error)) = reply.unwrap() else {
+                panic!()
+            };
+            assert_eq!(error.code, ErrorCode::Timeout);
+            assert_eq!(error.stop_accepted, accepted);
+            let answer = fleet_mcp::FleetMcp::test_error_reply(error);
+            assert_eq!(answer.is_error, Some(!accepted));
+            let text = serde_json::to_string(&answer.content).unwrap();
+            assert_eq!(text.contains("in_progress"), accepted);
+        }
+        drop(allow);
+        gate.release.add_permits(1);
+        sessions.stop(id).await.unwrap();
+        assert_eq!(probe.closes.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.state(id).await, SessionState::Stopped);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn acp_duplicate_stop_joins_the_accepted_close_result() {
     let probe = Arc::new(Probe {
         close_gate: Some(Gate {

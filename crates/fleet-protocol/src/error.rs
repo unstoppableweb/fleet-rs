@@ -70,6 +70,8 @@ pub struct ProtoError {
     /// Delivery uses `send_turn.options` or `steer_mid_turn`; absent for other causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_feature: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_accepted: bool,
 }
 
 /// The holder of a retry reservation. This is not connection identity.
@@ -103,6 +105,7 @@ impl ProtoError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            stop_accepted: false,
         }
     }
 

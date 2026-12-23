@@ -1516,6 +1516,9 @@ pub(super) async fn run(
                     events.clear();
                     world.act(&action, &mut events);
                     batch.extend(events.drain(..).map(Update::Event));
+                    if let Action::Stop { session, .. } = &action {
+                        batch.push(Update::StopSettled(*session, None));
+                    }
                     mailbox.push_batch(&mut batch);
                     // A new (or retried) project gets its mirror "made".
                     match &action {

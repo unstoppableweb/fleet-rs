@@ -59,6 +59,7 @@ pub struct ServiceError {
     pub harness_open: bool,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
+    pub(crate) stop_accepted: bool,
 }
 
 impl ServiceError {
@@ -84,6 +85,7 @@ impl ServiceError {
             harness_open: false,
             acp_admission_deferred: false,
             stale_settings: false,
+            stop_accepted: false,
         }
     }
 
@@ -171,6 +173,7 @@ impl From<ServiceError> for ProtoError {
             holder: e.holder,
             actual_state: e.actual_state,
             unsupported_feature: e.unsupported_feature,
+            stop_accepted: e.stop_accepted,
         }
     }
 }

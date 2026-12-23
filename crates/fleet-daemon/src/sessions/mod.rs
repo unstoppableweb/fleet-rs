@@ -143,6 +143,10 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
+
+tokio::task_local! {
+    pub(crate) static STOP_ACCEPTED: (Instant, Arc<std::sync::atomic::AtomicBool>);
+}
 type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
 
@@ -1772,6 +1776,7 @@ impl SessionManager {
                 reply,
                 ancestor: false,
                 tree_stop: None,
+                accepted: None,
                 guard: None,
             });
             let _ = stop.await;
@@ -1804,6 +1809,10 @@ impl SessionManager {
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
         let deadline = start + limit;
+        let reply_margin = std::time::Duration::from_secs(1).min(limit / 2);
+        let deadline = STOP_ACCEPTED
+            .try_with(|(at, _)| *at + limit - reply_margin)
+            .unwrap_or(deadline);
         let close = async {
             match mode {
                 fleet_harness::CloseMode::Park => self
@@ -1840,7 +1849,10 @@ impl SessionManager {
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(crate::error::ServiceError::unavailable("ACP close requester disconnected")),
-            () = tokio::time::sleep_until(deadline) => Err(crate::error::ServiceError::unavailable("ACP close deadline expired")),
+            () = tokio::time::sleep_until(deadline) => Err(STOP_ACCEPTED.try_with(|(_, flag)| ServiceError {
+                stop_accepted: flag.load(Ordering::Acquire),
+                ..ServiceError::new(fleet_protocol::ErrorCode::Timeout, "ACP close deadline expired")
+            }).unwrap_or_else(|_| ServiceError::unavailable("ACP close deadline expired"))),
             result = close => result,
         }
     }

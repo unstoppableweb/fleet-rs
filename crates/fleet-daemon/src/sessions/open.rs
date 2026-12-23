@@ -1519,6 +1519,7 @@ async fn open_session_inner(
             reply,
             ancestor: false,
             tree_stop: None,
+            accepted: None,
             guard: None,
         });
         if is_fork {
