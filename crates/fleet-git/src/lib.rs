@@ -298,7 +298,7 @@ pub(crate) mod win_path {
 }
 
 /// Maximum plain Windows path length (UTF-16 code units) passed to Git CLI
-/// arguments (`worktree add`, `clone --bare`, and `--git-dir`).
+/// arguments (`worktree add` and `clone`).
 pub const MAX_WIN_GIT_PATH_UNITS: usize = 200;
 
 /// Validates a path for a Git CLI argument and converts a Windows verbatim
@@ -747,12 +747,31 @@ mod win_path_tests {
             .unwrap();
         assert_eq!(outcome.default_branch, "main");
 
-        // --git-dir with verbatim mirror succeeds.
+        // --git-dir with verbatim mirror succeeds, and a 210-char plain --git-dir is not refused.
         let tip = r
             .run(GitCall::new(["rev-parse", "--verify", main_ref]).git_dir(&mirror_dir))
             .await
             .unwrap();
         assert_ne!(tip.stdout_trimmed(), "");
+        let mut dir210 = strip_verbatim_path(&root);
+        let mut rem = 210usize
+            .checked_sub(dir210.to_string_lossy().len())
+            .expect("tempdir path shorter than 210 chars");
+        while rem > 40 {
+            dir210.push("d".repeat(30));
+            rem -= 31;
+        }
+        dir210.push("g".repeat(rem - 1));
+        assert_eq!(dir210.to_string_lossy().len(), 210);
+        std::fs::create_dir_all(&dir210).unwrap();
+        r.run(GitCall::new(["init", "--bare", "--quiet"]).arg(&dir210))
+            .await
+            .unwrap();
+        let is_bare = r
+            .run(GitCall::new(["rev-parse", "--is-bare-repository"]).git_dir(&dir210))
+            .await
+            .unwrap();
+        assert_eq!(is_bare.stdout_trimmed(), "true");
 
         // worktree add with verbatim mirror and verbatim checkout path succeeds.
         let wt_dir = root.join("wt-1");
@@ -801,11 +820,6 @@ mod win_path_tests {
             ));
             assert!(matches!(
                 mirror::clone_mirror(&r, &src_str, &bad).await,
-                Err(GitError::InvalidInput(_))
-            ));
-            assert!(matches!(
-                r.run(GitCall::new(["rev-parse", "--git-dir"]).git_dir(&bad))
-                    .await,
                 Err(GitError::InvalidInput(_))
             ));
         }
