@@ -1978,7 +1978,7 @@ async fn acp_deferred_plan_uses_fixed_text_for_a_malformed_routed_restore() {
     let write = fleet_store::WriteCmd::UpsertSession(row);
     store.write(write).await.unwrap();
     std::fs::write(rig.cwd.path().join("malformed-open"), []).unwrap();
-    let decision = Decision::Selected {
+    let decision = fleet_core::event::Decision::Selected {
         option: IMPLEMENT.into(),
         effect: fleet_core::event::DecisionEffect::AllowOnce,
         message: None,
