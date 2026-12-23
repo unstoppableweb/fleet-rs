@@ -172,7 +172,11 @@ impl Default for ServerOptions {
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
     /// Another daemon already serves this data root.
-    #[error("another fleetd is already running (socket {})", socket.display())]
+    #[cfg_attr(
+        not(windows),
+        error("another fleetd is already running (socket {})", socket.display())
+    )]
+    #[cfg_attr(windows, error("another fleetd is already running"))]
     AlreadyRunning {
         /// The live socket.
         socket: PathBuf,
@@ -405,6 +409,8 @@ pub struct InstanceLock {
     pub(super) mcp_token_id: std::sync::OnceLock<fleet_core::win_fs::StableFileId>,
     #[cfg(windows)]
     swept_shared_session: bool,
+    #[cfg(windows)]
+    pending_pipe_rollback: Option<fleet_core::win_fs::StableFileId>,
 }
 
 /// Owned handle keeping the Windows instance lock alive across blocking startup sweeps.
@@ -457,6 +463,8 @@ fn pin_run_dir_under(
         );
         return Err(ServerError::io("validate run dir", abs, m));
     }
+    crate::win_fs::verify_private_handle(&pin, true, true)
+        .map_err(|err| ServerError::io("validate run dir", abs, err))?;
     Ok(pin)
 }
 
@@ -824,6 +832,7 @@ impl InstanceLock {
                     starting,
                     mcp_token_id: std::sync::OnceLock::new(),
                     swept_shared_session,
+                    pending_pipe_rollback: None,
                 })
             })
             .await
@@ -852,8 +861,21 @@ impl InstanceLock {
         }
     }
     #[cfg(windows)]
+    fn commit_pipe_rotation(&mut self) {
+        use fleet_core::win_ipc_acl as acl;
+        if self.pending_pipe_rollback.take().is_some() {
+            warn_rollback(
+                "unlock lock holder",
+                acl::unlock_range(&self.file, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN),
+            );
+        }
+    }
+    #[cfg(windows)]
     fn teardown_windows(&mut self, before_unpin: impl FnOnce()) {
         use fleet_core::win_ipc_acl as acl;
+        if let Some(id) = self.pending_pipe_rollback.take() {
+            rollback_rotated_pipe_blocking(self, id);
+        }
         let _ = acl::unlock_range(&self.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN);
         before_unpin();
         self.pipe_name_file = None;
@@ -987,21 +1009,29 @@ struct PendingPipeRotation {
 
 #[cfg(windows)]
 impl PendingPipeRotation {
-    fn commit(mut self) -> Option<InstanceLock> {
-        let lock = self
-            .rollback
-            .take()
-            .and_then(|mut guard| guard.lock.take())?;
-        let _ = fleet_core::win_ipc_acl::unlock_range(
-            &lock.file,
-            fleet_core::win_ipc_acl::LOCK_HOLDER_OFFSET,
-            fleet_core::win_ipc_acl::LOCK_HOLDER_LEN,
-        );
+    fn into_uncommitted_lock(mut self) -> Option<InstanceLock> {
+        let mut guard = self.rollback.take()?;
+        let mut lock = guard.lock.take()?;
+        lock.pending_pipe_rollback = Some(guard.new_pipe_id);
+        Some(lock)
+    }
+
+    #[cfg(test)]
+    fn commit(self) -> Option<InstanceLock> {
+        let mut lock = self.into_uncommitted_lock()?;
+        lock.commit_pipe_rotation();
         Some(lock)
     }
 
     fn take_rollback(mut self) -> Option<RollbackOnDrop> {
         self.rollback.take()
+    }
+}
+
+#[cfg(windows)]
+fn warn_rollback(step: &'static str, res: std::io::Result<()>) {
+    if let Err(error) = res {
+        tracing::warn!(step, %error, "pipe rotation rollback step failed");
     }
 }
 
@@ -1023,17 +1053,18 @@ impl Drop for PendingPipeRotation {
 fn rotate_pipe_name_blocking(
     mut lock: InstanceLock,
     run_dir: &Path,
-    pipe_name: &Path,
+    _pipe_name: &Path,
     fresh: &Path,
     #[cfg(test)] before_return: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)] on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
 ) -> Result<PendingPipeRotation> {
     use fleet_core::win_ipc_acl as acl;
+    let (lock_lbl, pipe_name) = (Path::new("run/fleetd.lock"), Path::new("run/pipe-name"));
     let pf = std::ffi::OsStr::new(win_pipe::PIPE_NAME_FILE);
     let write_guard =
         files::lock_holder_write_guard(run_dir, &lock.file, files::LOCK_RETRY_BUDGET)?;
     acl::unlock_range(&lock.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN)
-        .map_err(|err| ServerError::io("unlock lock marker", run_dir, err))?;
+        .map_err(|err| ServerError::io("unlock lock marker", lock_lbl, err))?;
     lock.pipe_name_file = None;
     let new_pipe_id = files::write_atomic_in_dir(
         lock.run_dir(),
@@ -1072,7 +1103,7 @@ fn rotate_pipe_name_blocking(
         );
         holder
             .write_to_file(&lock.file)
-            .map_err(|err| ServerError::io("write lock holder", run_dir, err))?;
+            .map_err(|err| ServerError::io("write lock holder", lock_lbl, err))?;
         files::lock_marker_exclusive_blocking(run_dir, &lock.file, files::LOCK_RETRY_BUDGET)?;
         Ok((pin, pinned_pipe))
     })();
@@ -1097,17 +1128,25 @@ fn rotate_pipe_name_blocking(
             Ok(pending)
         }
         Err(err) => {
-            let _ = lock.file.set_len(0);
-            let _ = std::io::Write::flush(&mut &*lock.file);
-            let _ = crate::win_fs::delete_private_child_in_dir(
-                lock.run_dir(),
-                win_pipe::PIPE_NAME_FILE,
-                new_pipe_id,
-            );
+            rollback_lock_and_pipe(&lock.file, lock.run_dir(), new_pipe_id);
             drop(write_guard);
             Err(err)
         }
     }
+}
+
+#[cfg(windows)]
+fn rollback_lock_and_pipe(
+    file: &std::fs::File,
+    run_dir: &std::fs::File,
+    new_pipe_id: fleet_core::win_fs::StableFileId,
+) {
+    warn_rollback("truncate lock holder", file.set_len(0));
+    warn_rollback("flush lock holder", std::io::Write::flush(&mut &*file));
+    warn_rollback("sync lock holder", file.sync_data());
+    let del =
+        crate::win_fs::delete_private_child_in_dir(run_dir, win_pipe::PIPE_NAME_FILE, new_pipe_id);
+    warn_rollback("delete pipe name", del);
 }
 
 #[cfg(windows)]
@@ -1116,16 +1155,16 @@ fn rollback_rotated_pipe_blocking(
     new_pipe_id: fleet_core::win_fs::StableFileId,
 ) {
     use fleet_core::win_ipc_acl as acl;
-    let _ = acl::unlock_range(&lock.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN);
-    let _ = lock.file.set_len(0);
-    let _ = std::io::Write::flush(&mut &*lock.file);
-    lock.pipe_name_file = None;
-    let _ = crate::win_fs::delete_private_child_in_dir(
-        lock.run_dir(),
-        win_pipe::PIPE_NAME_FILE,
-        new_pipe_id,
+    warn_rollback(
+        "unlock lock marker",
+        acl::unlock_range(&lock.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN),
     );
-    let _ = acl::unlock_range(&lock.file, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
+    lock.pipe_name_file = None;
+    rollback_lock_and_pipe(&lock.file, lock.run_dir(), new_pipe_id);
+    warn_rollback(
+        "unlock lock holder",
+        acl::unlock_range(&lock.file, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN),
+    );
 }
 
 #[cfg(any(unix, windows))]
@@ -1238,17 +1277,17 @@ impl Server {
                 .map_err(|err| {
                     ServerError::io(
                         "rotate named pipe",
-                        &paths.run_dir,
+                        Path::new("run/pipe-name"),
                         std::io::Error::other(err),
                     )
                 })??;
                 socket_buf = pending.new_pipe.clone();
                 match bind_pipe(socket_buf.clone()) {
                     Ok(l) => {
-                        let Some(rotated_lock) = pending.commit() else {
+                        let Some(rotated_lock) = pending.into_uncommitted_lock() else {
                             return Err(ServerError::io(
                                 "rotate named pipe",
-                                &paths.run_dir,
+                                Path::new("run/pipe-name"),
                                 std::io::Error::other("missing rotated instance lock"),
                             ));
                         };
@@ -1260,7 +1299,7 @@ impl Server {
                         }
                         return Err(ServerError::io(
                             "bind named pipe from run/pipe-name",
-                            &socket_buf,
+                            Path::new("run/pipe-name"),
                             e2.1,
                         ));
                     }
@@ -1269,7 +1308,7 @@ impl Server {
             Err(e) => {
                 return Err(ServerError::io(
                     "bind named pipe from run/pipe-name",
-                    &socket_buf,
+                    Path::new("run/pipe-name"),
                     e.1,
                 ));
             }
@@ -1335,6 +1374,7 @@ impl Server {
                 &json,
             )?);
         }
+        #[cfg(unix)]
         files.lock.startup_complete();
 
         tracing::info!(
@@ -1355,6 +1395,11 @@ impl Server {
             path: paths.run_dir.clone(),
             source,
         })?;
+        #[cfg(windows)]
+        {
+            files.lock.commit_pipe_rotation();
+            files.lock.startup_complete();
+        }
         Ok((listener, files, token, sessions))
     }
 
@@ -2311,5 +2356,62 @@ mod win_tests {
         );
         assert!(!p2.pipe_name.exists(), "replacement run/pipe-name remained");
         assert_eq!(std::fs::read(&lock_path2).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn finalize_ipc_rollback_reopen_permissions_and_relative_errors() {
+        use files::lock_holder_write_guard as wguard;
+        use fleet_core::win_fs::open_dir_walk_no_follow as open_dir;
+        use fleet_core::win_ipc_acl as acl;
+        use std::io::{Error, ErrorKind};
+        use win_pipe::{BindError, BindStage};
+
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let p = crate::config::Paths::new(d.path());
+        let h = d.path().to_string_lossy();
+        let info = fleet_protocol::DaemonInfo {
+            pid: 1,
+            version: "t".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let deny = || BindError(BindStage::AnchorCreate, Error::from_raw_os_error(5));
+        let lp = p.run_dir.join("fleetd.lock");
+        let (ho, hl) = (acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
+        let lock = InstanceLock::acquire(&p).await.unwrap();
+        let rd = acl::open_private_read(&lp).unwrap();
+        assert!(acl::try_lock_range(&rd, ho, hl, false).unwrap());
+        let busy = wguard(&p.run_dir, &lock.file, Duration::ZERO)
+            .err()
+            .unwrap();
+        let _ = acl::unlock_range(&rd, ho, hl);
+        drop(rd);
+        let rot = Server::publish_ipc_with(&p, &info, None, lock, |_| Err(deny())).await;
+        for e in [&busy, &rot.unwrap_err()] {
+            assert!(!e.to_string().contains(&*h) && !format!("{e:?}").contains(&*h));
+        }
+        let already = ServerError::AlreadyRunning { socket: lp.clone() }.to_string();
+        assert!(already.contains("another fleetd is already running") && !already.contains(&*h));
+        let (mut calls, lock) = (0usize, InstanceLock::acquire(&p).await.unwrap());
+        let err = Server::publish_ipc_with(&p, &info, None, lock, |pipe| {
+            calls += 1;
+            if calls == 1 {
+                return Err(deny());
+            }
+            std::fs::create_dir(&p.discovery).unwrap();
+            win_pipe::WinPipeListener::bind(pipe)
+        })
+        .await;
+        assert!(matches!(err, Err(ServerError::Io { .. })) && calls == 2 && !p.pipe_name.exists());
+        assert_eq!(std::fs::read(&lp).unwrap(), b"");
+        std::fs::remove_dir(&p.discovery).unwrap();
+        let hh = open_dir(&p.home).unwrap();
+        let rh = open_dir(&p.run_dir).unwrap();
+        let lf = std::ffi::OsStr::new("run");
+        pin_run_dir_under(&hh, lf, &rh, &p.run_dir).unwrap();
+        crate::win_fs::test_apply_sddl(&p.run_dir, "D:(A;;FA;;;WD)", true);
+        let perm_err = pin_run_dir_under(&hh, lf, &rh, &p.run_dir).unwrap_err();
+        let pd = ErrorKind::PermissionDenied;
+        assert!(matches!(perm_err, ServerError::Io { ref source, .. } if source.kind() == pd));
     }
 }

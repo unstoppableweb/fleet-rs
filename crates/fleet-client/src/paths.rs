@@ -82,14 +82,29 @@ impl Paths {
     pub fn daemon_is_locked(&self) -> Result<bool> {
         #[cfg(unix)]
         {
-            use rustix::fs::{FlockOperation, flock};
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            use rustix::fs::{FlockOperation, OFlags, flock};
             let path = self.run_dir.join("fleetd.lock");
-            let file = match std::fs::File::open(&path) {
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits().cast_signed())
+                .open(&path)
+            {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(ClientError::io("open daemon lock", error)),
             };
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            let metadata = file
+                .metadata()
+                .map_err(|error| ClientError::io("inspect daemon lock", error))?;
+            if !metadata.is_file() {
+                return Err(ClientError::io(
+                    "inspect daemon lock",
+                    io::Error::new(io::ErrorKind::InvalidData, "expected a regular file"),
+                ));
+            }
+            match flock(&file, FlockOperation::NonBlockingLockShared) {
                 Ok(()) => {
                     drop(FileLock::adopt(file));
                     Ok(false)

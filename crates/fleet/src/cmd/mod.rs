@@ -66,7 +66,7 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
             if ctx.json {
                 crate::out::json(&job)?;
             } else {
-                crate::out::line(&format!("{} {:?}", job.id, job.status))?;
+                crate::out::line(&format!("{} {}", job.id, job.status))?;
                 for (name, tail, cut) in [
                     ("stdout", job.stdout, job.stdout_cut),
                     ("stderr", job.stderr, job.stderr_cut),
