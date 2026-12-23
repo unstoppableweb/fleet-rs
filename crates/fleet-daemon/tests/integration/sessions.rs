@@ -15986,7 +15986,7 @@ mod leases {
                         collect_until(&mut events, |label| label == "turn_ended:completed").await;
                     };
                     tokio::time::timeout(WAIT, async {
-                        tokio::join!(send, async {
+                        tokio::join!(Box::pin(send), async {
                             opened.await.unwrap();
                             assert_eq!(supervisor.live_count(), 1);
                             release.send(()).unwrap();

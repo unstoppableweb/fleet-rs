@@ -536,7 +536,8 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     assert_eq!(output.status, Status::ReapUnconfirmed);
     tokio::time::pause();
     let cutoff = deadline + Duration::from_mins(15);
-    tokio::time::advance(cutoff - Instant::now() - Duration::from_millis(1)).await;
+    let before_cutoff = cutoff.checked_sub(Duration::from_millis(1)).unwrap();
+    tokio::time::advance(before_cutoff - Instant::now()).await;
     assert!(output.expires < Instant::now());
     let owner = rig.owner.0;
     assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
