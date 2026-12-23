@@ -405,6 +405,7 @@ pub struct ApprovalChoice {
 pub struct ApprovalCard {
     title: SharedString,
     detail: Option<SharedString>,
+    pub(crate) warning: Option<AnyElement>,
     preview: Option<AnyElement>,
     field: Option<AnyElement>,
     choices: SmallVec<[(ApprovalChoice, ClickHandler); 4]>,
@@ -417,6 +418,7 @@ impl ApprovalCard {
         Self {
             title: title.into(),
             detail: None,
+            warning: None,
             preview: None,
             field: None,
             choices: SmallVec::new(),
@@ -475,7 +477,7 @@ impl RenderOnce for ApprovalCard {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(space::ITEM))
+            .gap(px(space::INLINE))
             .p(px(space::ITEM))
             .rounded(px(radius::LG))
             .hairline(hw)
@@ -512,6 +514,7 @@ impl RenderOnce for ApprovalCard {
                             ),
                     ),
             )
+            .children(self.warning)
             .children(self.preview)
             .children(self.field)
             .child(

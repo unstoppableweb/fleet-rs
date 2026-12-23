@@ -187,30 +187,28 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         Value::Null | Value::String(_) | Value::Object(_) => text.main.clone_from(title),
         other => text.main = other.to_string(),
     }
-    {
-        let mut left = 64 * 1024;
-        let mut hidden = 0; // Warnings are never folded.
-        let first = [&mut text.warnings, &mut text.targets];
-        let rest = [&mut text.main, &mut text.fields];
-        for (index, part) in first.into_iter().chain(rest).enumerate() {
-            let mut end = part.floor_char_boundary(left);
-            text.limited |= end < part.len();
-            left = left.saturating_sub(part.len());
-            if !expanded && index >= 2 {
-                end = clamp_lines(part, 4, end.min(384)).0.len();
-            }
-            if end < part.len() {
-                hidden += part[end..].chars().count();
-                part.truncate(end);
-            }
+    let mut left = 64 * 1024;
+    let mut hidden = 0;
+    let first = [&mut text.warnings, &mut text.targets];
+    let rest = [&mut text.main, &mut text.fields];
+    for (index, part) in first.into_iter().chain(rest).enumerate() {
+        let mut end = part.floor_char_boundary(left);
+        text.limited |= end < part.len();
+        left = left.saturating_sub(part.len());
+        if !expanded && index >= 2 {
+            end = clamp_lines(part, 4, end.min(384)).0.len();
         }
-        if hidden > 0 {
-            let count = crate::format::int(hidden as u64);
-            let suffix = if hidden == 1 { "" } else { "s" };
-            let limit = ". The complete text cannot be shown here.";
-            let more = if text.limited { limit } else { "" };
-            text.hidden = Some(format!("Not shown: {count} character{suffix}{more}"));
+        if end < part.len() {
+            hidden += part[end..].chars().count();
+            part.truncate(end);
         }
+    }
+    if hidden > 0 {
+        let count = crate::format::int(hidden as u64);
+        let suffix = if hidden == 1 { "" } else { "s" };
+        let limit = ". The complete text cannot be shown here.";
+        let more = if text.limited { limit } else { "" };
+        text.hidden = Some(format!("Not shown: {count} character{suffix}{more}"));
     }
     text
 }
@@ -1465,7 +1463,7 @@ impl SessionView {
                     .id("plan-card-plan")
                     .w_full()
                     .flex_shrink(3.)
-                    .min_h(px(36.))
+                    .min_h(px(20.))
                     .max_h(px(PLAN_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .type_s()
@@ -1476,8 +1474,7 @@ impl SessionView {
         if let Some(detail) = detail {
             card = card.detail(detail);
         }
-        let (fields, limited) = self.approval_fields(snap, request, &self.feedback, window, cx);
-        card = card.field(fields);
+        let (mut card, limited) = self.card_fields(card, snap, request, &self.feedback, window, cx);
         for option in &request.options {
             if limited && option.effect == DecisionEffect::AllowAlways {
                 continue;
@@ -2162,47 +2159,49 @@ impl SessionView {
         cx.notify();
     }
 
-    fn approval_fields(
+    fn card_fields(
         &self,
+        mut card: ApprovalCard,
         snap: &Snap,
         request: &ApprovalRequest,
         field: &Entity<TextInput>,
         window: &Window,
         cx: &Context<'_, Self>,
-    ) -> (gpui::Div, bool) {
+    ) -> (ApprovalCard, bool) {
         let id = request.id;
         let row = self.state.read(cx).model.session(snap.id);
         let cwd = row.map_or(Path::new(""), |row| row.cwd.as_path());
         let expanded = self.expanded_approval == Some(id);
         let text = approval_text(request, cwd, expanded);
         let warning = cx.global::<Theme>().fg_warning;
-        let mut body = div().w_full().flex().flex_col().gap(px(space::ITEM));
+        let mut body = div().w_full().flex().flex_col().gap(px(space::TIGHT));
         let field = div().flex_none().child(Field::new(field.clone()));
+        if !text.warnings.is_empty() {
+            let block = div().id(("warn", hash_of(&id))).overflow_y_scroll();
+            let block = block.type_xs().debug_selector(|| "approval-warning".into());
+            let block = block.flex_none().max_h(px(72.)).text_color(warning);
+            card.warning = Some(block.child(text.warnings).into_any_element());
+        }
         let mut height = (window.viewport_size().height * 0.3).min(px(480.));
         if text.files > 0 {
             height *= 0.5;
             let list = div().id(("files", hash_of(&id))).overflow_y_scroll();
             let label = super::idle_agents::plural(text.files, "file");
             let files = list.min_h(px(18.)).max_h(height).mono().child(text.targets);
-            body = body.child(label).child(files);
-        } else if text.main.is_empty() && text.warnings.is_empty() && text.fields.is_empty() {
-            return (body.child(field), false);
+            body = body.min_h_0().child(label).child(files);
         }
-        let lines = div()
-            .pt(px(space::ITEM * f32::from(!text.main.is_empty())))
-            .children(
-                (!text.warnings.is_empty()).then(|| div().text_color(warning).child(text.warnings)),
-            )
-            .children((!text.fields.is_empty()).then(|| div().child(text.fields)));
-        let input = div()
-            .id(("approval-input", hash_of(&id)))
-            .overflow_y_scroll()
-            .min_h(px(if text.files > 0 { 18. } else { 36. }))
-            .max_h(height)
-            .mono()
-            .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
-            .child(lines);
-        body = body.min_h_0().child(input).child(field);
+        if !text.main.is_empty() || !text.fields.is_empty() {
+            let input = div()
+                .id(("approval-input", hash_of(&id)))
+                .overflow_y_scroll()
+                .min_h(px(if text.files > 0 { 18. } else { 36. }))
+                .max_h(height)
+                .mono()
+                .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
+                .children((!text.fields.is_empty()).then_some(text.fields));
+            body = body.min_h_0().child(input);
+        }
+        body = body.child(field);
         if expanded || text.hidden.is_some() {
             let label = text.hidden.map(|note| {
                 let label = div().debug_selector(|| "approval-omission".into());
@@ -2216,7 +2215,7 @@ impl SessionView {
             let line = div().flex().items_center().gap(px(space::INLINE));
             body = body.child(line.flex_none().children(label).child(show));
         }
-        (body, text.limited)
+        (card.field(body), text.limited)
     }
 
     /// The approval card, or a notice when the request itself is unknown.
@@ -2320,11 +2319,10 @@ impl SessionView {
         } else {
             detail
         };
-        let mut card = ApprovalCard::new(title).detail(detail);
+        let card = ApprovalCard::new(title).detail(detail);
         let free_form = matches!(request.subject, ApprovalSubject::Question { .. })
             && request.options.is_empty();
-        let (fields, limited) = self.approval_fields(snap, request, &self.deny, window, cx);
-        card = card.field(fields);
+        let (mut card, limited) = self.card_fields(card, snap, request, &self.deny, window, cx);
         if free_form {
             card = card.choice(
                 ApprovalChoice {
@@ -3993,9 +3991,9 @@ mod tests {
         let text = approval_text(&request, Path::new("/work"), false);
         assert!((0..30).all(|index| text.targets.contains(&format!("src/file{index}.rs"))));
         assert_eq!(text.files, 30);
-        let input = serde_json::json!({"changes": [{"path": "a\nb", "movePath": "c\nd"}]});
+        let input = serde_json::json!({"changes":[{"path":"a\n\t\u{202e}b", "movePath":"c\rd"}]});
         let text = approval_text(&sample::approval_with(input), Path::new("/work"), false);
-        assert_eq!(text.targets, r"File a\nb -> c\nd");
+        assert_eq!(text.targets, r"File a\n\t\u{202e}b -> c\rd");
     }
 
     #[test]
@@ -4018,9 +4016,11 @@ mod tests {
     #[gpui::test]
     fn approval_shows_the_count_until_show_all(cx: &mut TestAppContext) {
         let height = px(500. - crate::ui::TAB_BAR_HEIGHT - 28.);
-        let command = sample::approval_for(&"echo test\n".repeat(1000));
-        let files = sample::approval_with(sample::changes(6));
-        let mut plan = command.clone();
+        let cmd = "echo test\n".repeat(1000);
+        let command = sample::approval_with(serde_json::json!({"command":cmd,"grantRoot":"/out"}));
+        let paths = vec![serde_json::json!({"path": "src/main.rs"}); 200];
+        let files = sample::approval_with(serde_json::json!({"changes":paths,"grantRoot":"/out"}));
+        let mut plan = files.clone();
         if let ApprovalSubject::Tool { name, input, .. } = &mut plan.subject {
             *name = CLAUDE_EXIT_PLAN.into();
             input["plan"] = "Check the build.\n\n".repeat(100).into();
@@ -4050,6 +4050,7 @@ mod tests {
                     assert!(bounds.top() >= px(0.) && bounds.bottom() <= height);
                     bounds.center()
                 };
+                check("approval-warning");
                 check("approval-choice-0");
                 check("approval-choice-1");
                 check("approval-choice-2");
