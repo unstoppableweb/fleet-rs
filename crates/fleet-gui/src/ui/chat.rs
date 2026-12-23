@@ -472,6 +472,7 @@ impl RenderOnce for ApprovalCard {
             });
         div()
             .w_full()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(space::ITEM))
@@ -482,6 +483,7 @@ impl RenderOnce for ApprovalCard {
             .bg(t.bg_primary)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_start()
@@ -514,6 +516,7 @@ impl RenderOnce for ApprovalCard {
             .children(self.field)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .flex_wrap()
