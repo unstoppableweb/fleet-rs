@@ -1432,6 +1432,8 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         true
     }
 
+    fn begin_tree_stop(&self, _started: tokio::time::Instant) {}
+
     /// Closes the session. `Park` keeps it resumable via the returned ref.
     ///
     /// Enqueue-only: it returns once the close is accepted, before the

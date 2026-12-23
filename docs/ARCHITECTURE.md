@@ -480,7 +480,8 @@ daemon restart without a persisted counter or deleted-child records.
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
-    does not count), still stops the process at once: then all
+    does not count), stops the process. For missing proof alone, shared sessions
+    outside shutdown wait up to 30 s from close (one cutoff per tree). Then all
     threads on it await the same process-stop barrier before publishing their
     exit, confirmed termination permits
     parking and resume, and unconfirmed termination keeps the failed-close
@@ -506,7 +507,7 @@ daemon restart without a persisted counter or deleted-child records.
     resume such as an ACP agent without `loadSession`) is `Stopped`, with a
     `stopped_at_shutdown` notice saying why. All sessions close in parallel
     (256 at a time, sessions with a turn running first) under one 20 s
-    budget; Codex's exit grace is 16 s (up to 6 s of teardown RPCs plus the
+    budget; Codex's normal 40 s exit grace is clipped here (no extra wait before the
     9 s process-stop ladder), other harnesses' is 10 s. The daemon logs the count,
     the parked/stopped/failed totals and the elapsed time. A close that finds
     its actor already gone counts as `ended_before_close`, not as a failure. Whatever is still open
@@ -6490,7 +6491,7 @@ home reported by the running Codex connection at `initialize`, not the pool's
 selection profile. If the server reports no home or an empty home, carryover
 fails without starting a replacement thread.
 
-When a session closes, fleet caps `thread/archive` at 2 s.
+When a session closes, fleet caps the initial `thread/archive` wait at 2 s.
 This cap applies to park, stop, and daemon shutdown, independently of the normal
 RPC timeout. An archive error or timeout on an open connection quarantines
 the thread: the process drains and takes no new placements, its
