@@ -130,7 +130,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
     use std::fmt::Write as _;
     const FILE_LIST: usize = 0;
     let escape = |raw: &str, multiline: bool| {
-        let keep = |ch| matches!(ch, '"' | '\'' | '\\') || multiline && matches!(ch, '\n' | '\t');
+        let keep = |ch: char| "\"'\\\u{fe0f}".contains(ch) || multiline && "\n\t".contains(ch);
         let mut out = String::with_capacity(raw.len());
         for piece in raw.split_inclusive(keep) {
             let body = piece.strip_suffix(keep).unwrap_or(piece);
