@@ -631,11 +631,16 @@ impl Inner {
                 })
             }
             Err(e) => {
-                remove_dir_blocking(&mirror_path).await;
-                if let Some(cmd) = ledger_op(
-                    OperationState::Failed,
-                    serde_json::json!({ "project": id, "error": e.message }),
-                ) && let Err(werr) = self.deps.store.write(cmd).await
+                let aborted = is_cleanup_aborted(&e);
+                if !aborted {
+                    remove_dir_blocking(&mirror_path).await;
+                }
+                let mut data = serde_json::json!({ "error": e.message });
+                if !aborted {
+                    data["project"] = serde_json::json!(id);
+                }
+                if let Some(cmd) = ledger_op(OperationState::Failed, data)
+                    && let Err(werr) = self.deps.store.write(cmd).await
                 {
                     tracing::warn!(error = %werr, "could not record failed add_project");
                 }
@@ -674,6 +679,7 @@ impl Inner {
                     tracing::warn!(project = %id, "{note}");
                     (self.clone_from_url(&clone_source, mirror_path).await?, None)
                 }
+                SeedTry::CleanupAborted => return Err(cleanup_aborted_error(&name)),
             },
             Seeding::Missing(note) => {
                 tracing::warn!(project = %id, "{note}");
@@ -883,6 +889,10 @@ impl Inner {
             seed,
             |p| async move { stored_git_path(&p).await },
             |s| async move {
+                #[cfg(test)]
+                if tests::take_seed_cleanup_abort(mirror_path) {
+                    return Err(SeedError::CleanupAborted);
+                }
                 fleet_git::seed::seed_mirror(&self.deps.git, url, &s, mirror_path).await
             },
             || remove_dir_blocking(mirror_path),
@@ -908,6 +918,7 @@ impl Inner {
         };
         let error = match res {
             Ok(cloned) => return SeedTry::Seeded(cloned),
+            Err(SeedError::CleanupAborted) => return SeedTry::CleanupAborted,
             Err(e) => e,
         };
         let why = match &error {
@@ -917,6 +928,7 @@ impl Inner {
                 .find(|l| !l.trim().is_empty())
                 .map_or_else(|| "git failed".to_owned(), |l| l.trim().to_owned()),
             SeedError::Git(other) => other.to_string(),
+            SeedError::CleanupAborted => unreachable!(),
         };
         // A partly made mirror must not be in the way of the clone.
         cleanup().await;
@@ -1160,7 +1172,9 @@ impl Inner {
                     .await;
             }
             Err(e) => {
-                remove_dir_blocking(&mirror_path).await;
+                if !is_cleanup_aborted(&e) {
+                    remove_dir_blocking(&mirror_path).await;
+                }
                 tracing::info!(project = %id, error = %e.message, "project mirror failed");
                 self.finish_failed(id, e.message).await;
             }
@@ -1192,6 +1206,9 @@ impl Inner {
         };
         let (cloned, origin) = match attempt {
             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
+            Some(SeedTry::CleanupAborted) => {
+                return Err(cleanup_aborted_error(project.slug.as_str()));
+            }
             Some(SeedTry::Fallback(note)) => {
                 tracing::warn!(project = %id, "{note}");
                 self.set_step(id, PrepareStep::Cloning, Change::Set(note))
@@ -1322,6 +1339,9 @@ impl Inner {
             .find(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(id))?;
+        if state_cleanup_aborted(&project.state) {
+            return Err(cleanup_aborted_error(project.slug.as_str()));
+        }
         if !matches!(project.state, ProjectState::Failed { .. }) {
             return Err(ServiceError::conflict(format!(
                 "project {} is not failed; only a failed project can be retried",
@@ -1781,7 +1801,7 @@ impl Inner {
         // removal that is refused or fails must not leave a project
         // `Preparing` with nothing preparing it. The cancelled task removes
         // the half-made mirror itself.
-        if !self.cancel_prepare(id) {
+        if !self.cancel_prepare(id) && !state_cleanup_aborted(&project.state) {
             self.trash_mirror(id, &project.mirror_path).await;
         }
         Ok(())
@@ -2099,6 +2119,21 @@ enum SeedTry {
     Seeded(CloneOutcome),
     /// Not usable; the text tells the user why the URL is cloned instead.
     Fallback(String),
+    CleanupAborted,
+}
+
+const CLEANUP_ABORTED_NOTE: &str = "mirror cleanup aborted because the directory could not be verified; add the project again to use a new mirror";
+
+fn cleanup_aborted_error(project: &str) -> ServiceError {
+    ServiceError::conflict(format!("project {project}: {CLEANUP_ABORTED_NOTE}"))
+}
+
+fn is_cleanup_aborted(e: &ServiceError) -> bool {
+    e.code == ErrorCode::Conflict && e.message.ends_with(CLEANUP_ABORTED_NOTE)
+}
+
+fn state_cleanup_aborted(state: &ProjectState) -> bool {
+    matches!(state, ProjectState::Failed { reason } if reason.ends_with(CLEANUP_ABORTED_NOTE))
 }
 
 /// How a mirror came to be.
@@ -4596,5 +4631,102 @@ mod tests {
         .unwrap();
         let drive_tid = observed.lock().expect("drive check ran");
         assert_ne!(drive_tid, async_tid);
+    }
+
+    static SEED_ABORT_CAP: Mutex<(Option<PathBuf>, Option<PathBuf>)> = Mutex::new((None, None));
+    pub(super) fn take_seed_cleanup_abort(mirror: &Path) -> bool {
+        let mut s = SEED_ABORT_CAP.lock();
+        let hit = s.0.as_ref().is_some_and(|p| mirror.starts_with(p));
+        if hit {
+            let _ = std::fs::create_dir_all(mirror);
+            let _ = std::fs::write(mirror.join("k"), "k");
+            *s = (None, Some(mirror.to_path_buf()));
+        }
+        hit
+    }
+
+    #[tokio::test]
+    async fn seed_cleanup_abort_keeps_dir_and_allows_readd() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let cases = [
+            (SeedError::CleanupAborted, false),
+            (SeedError::Git(GitError::InvalidInput("d".into())), true),
+        ];
+        for (err, expect_clean) in cases {
+            let f = AtomicBool::new(false);
+            let r = Inner::try_seed_with(
+                "https://example.invalid/r.git",
+                Path::new("seed"),
+                |p| async { Ok(p) },
+                |_| async move { Err(err) },
+                || async { f.store(true, SeqCst) },
+            )
+            .await;
+            assert_eq!(f.load(SeqCst), expect_clean);
+            assert_eq!(matches!(r, SeedTry::CleanupAborted), !expect_clean);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let (home, up, seed) = (p.join("h"), p.join("u.git"), p.join("s"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        let git = |d: &Path, a: &str| {
+            let mut c = std::process::Command::new("git");
+            c.envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "")]);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+            let out = c.args(a.split_whitespace()).current_dir(d).output();
+            assert!(out.unwrap().status.success());
+        };
+        let id = "-c user.name=t -c user.email=t@e -c commit.gpgsign=false";
+        git(&seed, "init -b main");
+        git(&seed, &format!("{id} commit --allow-empty -m i"));
+        git(p, "clone --bare s u.git");
+        let paths = crate::config::Paths::new(&home);
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let cfg = crate::DaemonConfig {
+            vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+            canopy_roots: Some(Vec::new()),
+            ..crate::DaemonConfig::default()
+        };
+        let (dr, sup) = (crate::DriverRegistry::new(), fleet_proc::Supervisor::new());
+        let rt = crate::endpoints::RoutingConfig::default();
+        let sw = fleet_proc::SweepReport::default();
+        let open = crate::Kernel::open_after_sweep(paths, cfg, dr, sup, rt, &sw, &lock);
+        let k = open.await.unwrap();
+        let raw = up.to_string_lossy().replace('\\', "/");
+        let src = ProjectSource::Remote {
+            url: format!("file:///{}", raw.trim_start_matches('/')),
+        };
+        let add = |c: RequestCtx, n: &str, bg: bool| {
+            let (k, src, seed, n) = (&k, src.clone(), seed.clone(), Some(n.into()));
+            async move { k.projects.add_with(&c, n, src, None, bg, Some(seed)).await }
+        };
+        let mut ctx = RequestCtx::internal();
+        ctx.meta.idempotency_key = Some("k1".into());
+        let hs = home.to_string_lossy();
+        let chk = |msg: &str, n: &str, d: &Path| {
+            assert!(msg.contains(n) && !msg.contains(hs.as_ref()) && d.join("k").is_file());
+        };
+        *SEED_ABORT_CAP.lock() = (Some(home.clone()), None);
+        let e = add(ctx.clone(), "demo", false).await.unwrap_err();
+        let fg = SEED_ABORT_CAP.lock().1.take().unwrap();
+        chk(&e.message, "demo", &fg);
+        let ok = add(ctx, "demo", false).await.unwrap();
+        assert!(ok.mirror_path != fg && fg.join("k").is_file());
+        *SEED_ABORT_CAP.lock() = (Some(home.clone()), None);
+        let bg = add(RequestCtx::internal(), "bg", true).await.unwrap();
+        let why = loop {
+            if let ProjectState::Failed { reason } = k.projects.get(bg.id).await.unwrap().state {
+                break reason;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let bg_dir = SEED_ABORT_CAP.lock().1.take().unwrap();
+        chk(&why, bg.slug.as_str(), &bg_dir);
+        let re = k.projects.retry(bg.id).await.unwrap_err();
+        chk(&re.message, bg.slug.as_str(), &bg_dir);
+        k.shutdown().await;
     }
 }

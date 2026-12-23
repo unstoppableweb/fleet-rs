@@ -39,6 +39,9 @@ pub enum SeedError {
     /// Git failed while using the seed (a corrupt object store, a full disk).
     #[error(transparent)]
     Git(#[from] GitError),
+    /// Partial mirror cleanup stopped because the directory could not be verified.
+    #[error("partial mirror cleanup aborted because the directory could not be verified")]
+    CleanupAborted,
 }
 
 /// What the seed knows of the upstream.
@@ -348,6 +351,10 @@ pub async fn seed_mirror(
             .await
         {
             Ok(Ok(())) => {}
+            Ok(Err(e)) if crate::reaper::is_cleanup_abort(&e) => {
+                tracing::warn!(kind = ?e.kind(), "partial mirror cleanup aborted");
+                return Err(SeedError::CleanupAborted);
+            }
             Ok(Err(e)) => {
                 tracing::warn!(kind = ?e.kind(), "failed to clean up partial mirror");
             }
