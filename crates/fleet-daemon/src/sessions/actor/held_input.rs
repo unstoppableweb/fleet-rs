@@ -94,6 +94,7 @@ struct Entry {
     options: SendOptions,
     charge: Charge,
     applied: Applied,
+    steer: bool,
 }
 
 pub(super) struct Queue {
@@ -103,10 +104,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn has_sender(&self, sender: &Provenance) -> bool {
+    pub(super) fn has_steer_from(&self, sender: &Provenance) -> bool {
         self.entries
             .iter()
-            .any(|entry| entry.sender.provenance == *sender)
+            .any(|entry| entry.steer && entry.sender.provenance == *sender)
     }
 
     pub(super) fn waits_for(&self, turn: TurnId) -> bool {
@@ -121,6 +122,7 @@ impl Actor {
         mut input: TurnInput,
         options: &SendOptions,
         sender: Sender,
+        steer: bool,
     ) -> bool {
         if let Some(settings) = self.live.handle.held_settings() {
             input.meta.set_held_settings(settings);
@@ -148,6 +150,7 @@ impl Actor {
                 options: options.clone(),
                 charge,
                 applied,
+                steer,
             });
         true
     }

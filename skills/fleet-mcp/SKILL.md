@@ -1027,7 +1027,7 @@ reserved person can retry without a notice. An agent cannot claim the reservatio
 For start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
-If the steer queue is full or your earlier message is held, `fleet_session_send`
+If the steer queue is full or your earlier steer is held, `fleet_session_send`
 can return the same `held` receipt, even with `wait: true`. Claude can have
 eight steers waiting for a tool boundary, Codex eight waiting for the turn ID.
 Only plain text to a top-level session qualifies, without a key or attachments;

@@ -3389,7 +3389,7 @@ impl Actor {
                 interactive_person,
                 origin,
             };
-            if self.hold_input(turn, input, options, sender) {
+            if self.hold_input(turn, input, options, sender, false) {
                 return Ok(StartTurnOutcome::Held(turn));
             }
             super::ops::check_state(self.id, actual, Some(options))
@@ -3524,7 +3524,7 @@ impl Actor {
                         interactive_person,
                         origin,
                     };
-                    if self.hold_input(turn, input, options, sender) {
+                    if self.hold_input(turn, input, options, sender, true) {
                         return Ok(StartTurnOutcome::Held(turn));
                     }
                 }
@@ -6411,7 +6411,7 @@ impl Actor {
             if self
                 .held_input
                 .as_ref()
-                .is_some_and(|queue| queue.has_sender(provenance))
+                .is_some_and(|queue| queue.has_steer_from(provenance))
             {
                 return Err(ServiceError::conflict(
                     "earlier message held; message not sent. Send it again later.",

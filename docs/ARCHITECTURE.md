@@ -1675,7 +1675,8 @@ daemon restart without a persisted counter or deleted-child records.
     for the native turn ID from `turn/start`. Only a definite `SteerFull`
     refusal (including an exact ACP `full` receipt) permits fallback, never
     a timeout, unknown outcome or generic busy error. A later steer from
-    the same sender cannot pass held input, even if a slot opens.
+    the same sender cannot pass a held steer, even if a slot opens.
+    It may pass a message that the sender held for the next turn.
     In either case `send_turn` may join the FIFO with `hold_if_busy`,
     negotiated held replies and `if_busy: queue`. The same top-level, text,
     key, deadline and idle requirements apply. Otherwise, including when

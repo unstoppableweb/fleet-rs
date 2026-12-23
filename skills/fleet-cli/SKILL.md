@@ -1185,7 +1185,7 @@ and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
 later records that outcome.
 
 `send --steer` can return the same `held` receipt when the steer queue
-is full or the sender already has a held message. Claude can have eight
+is full or the sender already has a held steer. Claude can have eight
 waiting for a tool boundary, Codex eight waiting for the turn ID. This
 fallback requires plain text, a top-level target and a predicate allowing
 idle if supplied. `--wait`, `--if-busy reject`, a key or `--attach` prevents
