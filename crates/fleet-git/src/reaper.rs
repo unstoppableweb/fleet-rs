@@ -603,6 +603,10 @@ fn pin_root(path: &Path) -> io::Result<std::fs::File> {
 fn pin_root(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(test)]
     assert!(!tests::ON_WORKER.get(), "root open on the async worker");
+    #[cfg(test)]
+    if tests::FAIL_PIN_ROOT.take() {
+        return Err(io::Error::from_raw_os_error(5));
+    }
     fleet_core::win_fs::open_dir_walk_no_follow(&path.canonicalize()?)
 }
 
@@ -757,21 +761,32 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// True when [`remove_dir_all_repairing`] stopped on an unverified path.
-pub(crate) fn is_cleanup_abort(err: &io::Error) -> bool {
-    let not_dir = err.kind() == io::ErrorKind::NotADirectory;
+pub(crate) const DEPTH_EXCEEDED: &str = "directory cleanup depth exceeded";
+
+/// True only when [`remove_dir_all_repairing`] hit an ordinary cleanup error
+/// after root verification.
+pub(crate) fn is_ordinary_cleanup_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Other
+        && err.raw_os_error().is_none()
+        && err.to_string() == DEPTH_EXCEEDED
+    {
+        return true;
+    }
     #[cfg(windows)]
-    return not_dir
-        || win_reaper::is_attempt_abort(err)
-        || (err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none());
+    return err.raw_os_error().is_some_and(|r| {
+        matches!(r, 5 | 32 | 33 | 145 | 303)
+            || r == 0xC000_0056_u32.cast_signed()
+            || r == 0xC000_0101_u32.cast_signed()
+    });
     #[cfg(unix)]
-    return not_dir
-        || err.raw_os_error().is_some_and(|r| {
-            r == rustix::io::Errno::LOOP.raw_os_error()
-                || r == rustix::io::Errno::NOTDIR.raw_os_error()
-        });
+    return err.raw_os_error().is_some_and(|r| {
+        use rustix::io::Errno;
+        [Errno::ACCESS, Errno::PERM, Errno::BUSY, Errno::NOTEMPTY]
+            .into_iter()
+            .any(|e| r == e.raw_os_error())
+    });
     #[cfg(not(any(unix, windows)))]
-    return not_dir;
+    return false;
 }
 
 /// `remove_dir_all` that, on `PermissionDenied`, updates owner permissions on
@@ -790,7 +805,7 @@ pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
             win_reaper::remove_at(&dir, &name, case_sensitive)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(error) => Err(win_reaper::abort_err(error.kind(), "parent pin failed")),
     }
 }
 
@@ -875,7 +890,7 @@ pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
     match pin_root(parent) {
         Ok(dir) => remove_at(&dir, name),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(error) => Err(io::Error::new(error.kind(), "parent pin failed")),
     }
 }
 
@@ -914,7 +929,13 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
     use std::os::fd::AsFd as _;
     let stat = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => return Ok(()),
-        result => result?,
+        Err(e) => {
+            return Err(io::Error::new(
+                io::Error::from(e).kind(),
+                "root stat failed",
+            ));
+        }
+        Ok(stat) => stat,
     };
     if !repair && FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
         return unlinkat(parent, name, AtFlags::empty()).map_err(Into::into);
@@ -1815,7 +1836,7 @@ mod win_reaper {
         }
     }
     impl std::error::Error for AttemptAbort {}
-    fn abort_err(kind: io::ErrorKind, msg: &'static str) -> io::Error {
+    pub(super) fn abort_err(kind: io::ErrorKind, msg: &'static str) -> io::Error {
         io::Error::new(kind, AttemptAbort(msg))
     }
     pub(super) fn is_attempt_abort(err: &io::Error) -> bool {
@@ -2252,6 +2273,9 @@ mod win_reaper {
                 Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
+                Err(e) if root_id.is_none() => {
+                    return Err(abort_err(e.kind(), "root identity unverified"));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -2357,6 +2381,7 @@ mod tests {
         static WIN_REOPEN_SWAP: std::cell::Cell<Option<(PathBuf, PathBuf, Option<i32>)>> = const { std::cell::Cell::new(None) };
         static WIN_ROOT_SWAP: std::cell::Cell<Option<(std::fs::File, PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
         pub(super) static ZERO_ID_OVERRIDE: std::cell::Cell<Option<(usize, u64, u128)>> = const { std::cell::Cell::new(None) };
+        pub(super) static FAIL_PIN_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(windows)]
@@ -3393,14 +3418,37 @@ mod tests {
         ZERO_ID_OVERRIDE.set(Some((1, 0, 1)));
         let de = rep("ro-dir").unwrap_err();
         let ro_still = fs::metadata(&ro_dir).unwrap().permissions().readonly();
-        assert!(win_reaper::is_attempt_abort(&de) && is_cleanup_abort(&de) && ro_still);
+        assert!(win_reaper::is_attempt_abort(&de) && !is_ordinary_cleanup_error(&de) && ro_still);
         remove_dir_all_repairing(&ro_dir).unwrap();
         ZERO_ID_OVERRIDE.set(Some((1, 0, 1)));
         let le = rep("at-limit").unwrap_err();
         let depth = rep("at-limit").unwrap_err();
-        assert!(win_reaper::is_attempt_abort(&le) && is_cleanup_abort(&le));
-        assert!(!win_reaper::is_attempt_abort(&depth) && !is_cleanup_abort(&depth));
+        assert!(win_reaper::is_attempt_abort(&le) && !is_ordinary_cleanup_error(&le));
+        assert!(!win_reaper::is_attempt_abort(&depth) && is_ordinary_cleanup_error(&depth));
         assert!(ZERO_ID_OVERRIDE.take().is_none());
+        FAIL_PIN_ROOT.set(true);
+        let pe = remove_dir_all_repairing(&tmp.path().join("at-limit")).unwrap_err();
+        assert!(win_reaper::is_attempt_abort(&pe) && !is_ordinary_cleanup_error(&pe));
+        let ok = [
+            5,
+            32,
+            33,
+            145,
+            303,
+            0xC000_0056_u32.cast_signed(),
+            0xC000_0101_u32.cast_signed(),
+        ];
+        assert!(
+            ok.into_iter()
+                .all(|c| is_ordinary_cleanup_error(&io::Error::from_raw_os_error(c)))
+        );
+        assert!(!is_ordinary_cleanup_error(&io::Error::from_raw_os_error(1)));
+        assert!(!is_ordinary_cleanup_error(
+            &io::ErrorKind::PermissionDenied.into()
+        ));
+        assert!(!is_ordinary_cleanup_error(
+            &io::ErrorKind::NotADirectory.into()
+        ));
     }
 
     #[tokio::test]

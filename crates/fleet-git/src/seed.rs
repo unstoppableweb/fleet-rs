@@ -27,7 +27,9 @@ use compact_str::CompactString;
 
 use crate::attach::{normalize_url, origin_url};
 use crate::error::GitError;
-use crate::mirror::{CloneOutcome, MIRROR_REFSPEC};
+use crate::mirror::{
+    CloneOutcome, KeepState, MIRROR_REFSPEC, keep_marker_state, mirror_guard_path, mirror_keep_path,
+};
 use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
 
 /// Why [`seed_mirror`] did not produce a mirror.
@@ -333,6 +335,15 @@ pub async fn seed_mirror(
     }
     let upstream = inspect(runner, url, seed).await?;
     let guard = runner.lock_repo(mirror).await;
+    match keep_marker_state(mirror).await {
+        KeepState::Absent => {}
+        KeepState::Present => return Err(SeedError::CleanupAborted),
+        KeepState::Unreadable(e) => {
+            return Err(
+                GitError::io(format!("stat {}", mirror_keep_path(mirror).display()), e).into(),
+            );
+        }
+    }
     if tokio::fs::try_exists(mirror)
         .await
         .map_err(|e| GitError::io(format!("stat {}", mirror.display()), e))?
@@ -344,26 +355,61 @@ pub async fn seed_mirror(
             .await
             .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
     }
+    let guard_path = mirror_guard_path(mirror);
+    tokio::fs::File::create(&guard_path)
+        .await
+        .map_err(|e| GitError::io(format!("create {}", guard_path.display()), e))?;
     let result = seed_steps(runner, &guard, url, seed, mirror, &upstream).await;
-    if result.is_err() {
-        let target = mirror.to_owned();
-        match tokio::task::spawn_blocking(move || crate::reaper::remove_dir_all_repairing(&target))
+    match result {
+        Ok(outcome) => {
+            let _ = tokio::fs::remove_file(&guard_path).await;
+            Ok(outcome)
+        }
+        Err(err) => {
+            let (target, keep) = (mirror.to_owned(), mirror_keep_path(mirror));
+            match tokio::task::spawn_blocking(move || {
+                cleanup_partial_seed(&target, &guard_path, &keep)
+            })
             .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if crate::reaper::is_cleanup_abort(&e) => {
-                tracing::warn!(kind = ?e.kind(), "partial mirror cleanup aborted");
-                return Err(SeedError::CleanupAborted);
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(kind = ?e.kind(), "failed to clean up partial mirror");
-            }
-            Err(e) => {
-                tracing::warn!(panic = e.is_panic(), "partial mirror cleanup task failed");
+            {
+                Ok(Ok(())) => Err(err.into()),
+                Ok(Err(abort)) => Err(abort),
+                Err(e) => {
+                    tracing::warn!(panic = e.is_panic(), "partial mirror cleanup task failed");
+                    Err(SeedError::CleanupAborted)
+                }
             }
         }
     }
-    Ok(result?)
+}
+
+fn cleanup_partial_seed(mirror: &Path, guard: &Path, keep: &Path) -> Result<(), SeedError> {
+    if let Err(e) = std::fs::rename(guard, keep) {
+        tracing::warn!(kind = ?e.kind(), "partial mirror guard rename failed");
+        return Err(SeedError::CleanupAborted);
+    }
+    let remove_keep = match crate::reaper::remove_dir_all_repairing(mirror) {
+        Ok(()) => true,
+        Err(e) if crate::reaper::is_ordinary_cleanup_error(&e) => {
+            tracing::warn!(kind = ?e.kind(), "failed to clean up partial mirror");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(kind = ?e.kind(), "partial mirror cleanup aborted");
+            false
+        }
+    };
+    if !remove_keep {
+        return Err(SeedError::CleanupAborted);
+    }
+    match std::fs::remove_file(keep) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            tracing::warn!(kind = ?e.kind(), "failed to remove partial mirror keep marker");
+            Err(SeedError::CleanupAborted)
+        }
+    }
 }
 
 async fn seed_steps(
@@ -525,5 +571,32 @@ mod tests {
                 oid(2)
             )
         );
+    }
+
+    #[test]
+    fn guard_rename_cleans_partial_mirror_without_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("p1.git");
+        let (guard, keep) = (mirror_guard_path(&mirror), mirror_keep_path(&mirror));
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::fs::write(mirror.join("x"), "1").unwrap();
+        // Missing guard refuses cleanup without creating a keep file.
+        assert!(matches!(
+            cleanup_partial_seed(&mirror, &guard, &keep),
+            Err(SeedError::CleanupAborted)
+        ));
+        assert!(mirror.join("x").is_file() && !keep.exists());
+        // Pre-created guard renames to keep, cleans mirror, and removes keep.
+        std::fs::write(&guard, "").unwrap();
+        cleanup_partial_seed(&mirror, &guard, &keep).unwrap();
+        assert!(!mirror.exists() && !guard.exists() && !keep.exists());
+        // Non-ordinary cleanup error leaves both mirror and keep on disk.
+        std::fs::write(&mirror, "file").unwrap();
+        std::fs::write(&guard, "").unwrap();
+        assert!(matches!(
+            cleanup_partial_seed(&mirror, &guard, &keep),
+            Err(SeedError::CleanupAborted)
+        ));
+        assert!(mirror.is_file() && keep.is_file() && !guard.exists());
     }
 }
