@@ -1274,6 +1274,16 @@ The CLI generates an idempotency key. To retry a queued send after a timeout or
 disconnect, specify `--idempotency-key KEY` on the first call and reuse it for
 the same input. Use a different key for a separate send, even with the same
 text. A disconnect does not cancel a queued send; stopping the session does.
+Once the broker assigns a slot to a waiting delegate's send, the same key
+works across restarts until seven days after the turn ends. After that it
+starts a new send. If submission is not confirmed, check the transcript
+before using a new key. Changing the input conflicts while the key is
+bound. If Codex refuses the start of the turn in time, the key is free
+immediately. A late refusal, or one from an ACP agent, does not free it
+immediately. Otherwise, if Fleet proves nothing was submitted, the key is
+reusable once the live receipt expires or the daemon restarts.
+"Started" does not mean that the agent accepted the turn: use `--wait`
+or read how the turn ended.
 
 `--attach PATH` (repeatable; at most 10 files, 32 MB each, 64 MB together; a relative path is
 the caller's) attaches files. The daemon copies each into the session's folder
@@ -1289,7 +1299,10 @@ attachments or local file references. Linux attachments must be on a supported d
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
-Unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
+Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
+On a repeated key, `--wait` follows a running turn or returns its stored
+outcome and exit code. If the end is unknown it exits 1 without waiting.
+Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```

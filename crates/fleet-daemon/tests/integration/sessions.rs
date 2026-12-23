@@ -9688,6 +9688,10 @@ async fn model_guard_gate_fork_refuses_until_turn_end_is_durable() {
     let (rig, probe, source, route) = fork_with_route_gate().await;
     let sessions = &rig.kernel.sessions;
     let ctx = RequestCtx::internal();
+    probe.definite_start_refusal.store(true, Ordering::Release);
+    rig.send(source, "refused start").await.unwrap_err();
+    probe.definite_start_refusal.store(false, Ordering::Release);
+    assert_eq!(checkpoint_turn(&rig.kernel, source).await, None);
     let turn = start_fork_source_turn(&rig, &probe, source).await;
     let started = rig
         .kernel

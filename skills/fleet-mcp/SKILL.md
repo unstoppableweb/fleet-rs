@@ -1023,6 +1023,17 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
+Once the broker assigns a slot to a waiting delegate's send, the same key
+works across restarts until seven days after the turn ends. After that it
+starts a new send. If submission is not confirmed, check the transcript
+before using a new key. Changing the input conflicts while the key is
+bound. If Codex refuses the start of the turn in time, the key is free
+immediately. A late refusal, or one from an ACP agent, does not free it
+immediately. Otherwise, if Fleet proves nothing was submitted, the key is
+reusable once the live receipt expires or the daemon restarts.
+"Started" does not mean that the agent accepted the turn: set `wait: true`
+or read how the turn ended.
+The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:

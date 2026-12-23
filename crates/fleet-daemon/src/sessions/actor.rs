@@ -4811,6 +4811,7 @@ impl Actor {
                 self.prior_last_turn = self.live.row.lock().last_turn.take();
             }
             self.pending_turn = Some((turn, provenance.clone()));
+            *self.live.replay_turn.lock() = Some(turn);
             self.accepted_start = None;
             #[cfg(feature = "test-support")]
             self.env.dispatch_pause.pause(self.id).await;
@@ -5218,6 +5219,7 @@ impl Actor {
 
     fn restore_failed_start(&mut self) {
         self.pending_turn = None;
+        *self.live.replay_turn.lock() = None;
         self.pending_restart_continuation = None;
         self.usage_turn_started = None;
         self.limit_hit = None;
@@ -8573,6 +8575,7 @@ impl Actor {
             let applied = self.live.settings.lock();
             (applied.model.clone(), applied.effort.clone(), applied.speed)
         };
+        *self.live.replay_turn.lock() = Some(turn);
         self.turn = Some(ActiveTurn {
             id: turn,
             started_at: now,
@@ -8607,6 +8610,12 @@ impl Actor {
             ended_at: None,
             outcome: None,
         });
+        let record =
+            if self.charged_turn() == Some(turn) && self.live.handle.history_turn_started(turn) {
+                WriteCmd::Batch(vec![record, WriteCmd::ConfirmPersonStart(self.id, turn)])
+            } else {
+                record
+            };
         if self.history_checkpoint == Some(turn) && self.live.handle.history_turn_started(turn) {
             let start = WriteCmd::Batch(vec![record, WriteCmd::ConfirmHistoryStart(self.id, turn)]);
             if let Ok(start) =
@@ -10749,7 +10758,20 @@ impl Actor {
             ended_at: Some(ended_at),
             outcome: Some(outcome.clone()),
         };
-        if self.requires_history_checkpoint {
+        if self.live.handle.start_was_refused(turn) {
+            let cmd = WriteCmd::Batch(vec![
+                WriteCmd::UpsertTurn(record),
+                WriteCmd::RefusePersonStart(self.id, turn),
+            ]);
+            match self.env.store().write(cmd).await {
+                Ok(_) => {
+                    if let Some(hooks) = self.env.hooks() {
+                        hooks.start_refused(turn);
+                    }
+                }
+                Err(error) => tracing::warn!(%turn, %error, "could not store start refusal"),
+            }
+        } else if self.requires_history_checkpoint {
             self.history_ends.insert(turn, record);
             let written = self.write_history_end(turn, false).await;
             if let Err(
@@ -10776,6 +10798,10 @@ impl Actor {
         } else {
             self.persist_nowait(WriteCmd::UpsertTurn(record)).await;
         }
+        self.live
+            .replay_turn
+            .lock()
+            .take_if(|active| *active == turn);
         if let Some(worktree) = self.live.worktree {
             self.env.worktrees.touched(worktree);
         }

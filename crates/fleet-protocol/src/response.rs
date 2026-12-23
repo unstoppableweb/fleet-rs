@@ -828,6 +828,16 @@ pub struct AcpFencePage {
     pub next: Option<OperationId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnReplay {
+    Running,
+    Ended {
+        outcome: fleet_core::event::TurnOutcome,
+    },
+    EndUnknown,
+}
+
 /// Successful result of a request. Wire shape:
 /// `{"type": "sessions", "data": {..}}`; payload-less variants omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -895,6 +905,10 @@ pub enum ResponseBody {
     TurnStarted {
         /// The new turn.
         turn: TurnId,
+    },
+    TurnReplayed {
+        turn: TurnId,
+        state: TurnReplay,
     },
     /// Answer to `send_turn` when it is queued for a delegation slot. Only
     /// sent to a client that lists `send_turn.queued_reply` in its hello.

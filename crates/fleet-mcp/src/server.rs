@@ -1968,7 +1968,8 @@ impl FleetMcp {
             )
             .await?;
         let turn = match submission {
-            TurnSubmission::Started(turn) => turn,
+            // The bridge does not ask for stored outcomes: a repeat is waited for.
+            TurnSubmission::Started(turn) | TurnSubmission::Replayed(turn, _) => turn,
             TurnSubmission::Held(turn) => {
                 return to_text(&serde_json::json!({
                     "session": session,

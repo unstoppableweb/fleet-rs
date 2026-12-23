@@ -1169,6 +1169,8 @@ async fn failed_turn_start_ends_the_turn_failed_and_frees_the_session() {
         .await;
     // ... and the failure is an event: exactly one start and one failed end.
     let events = until_turn_end(&mut o.events).await;
+    assert!(o.session.start_was_refused(turn));
+    assert!(!o.session.history_turn_started(turn));
     assert!(matches!(&events[0], EventKind::TurnStarted { turn: t, .. } if *t == turn));
     assert!(
         matches!(events.last(),
