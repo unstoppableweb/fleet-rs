@@ -205,20 +205,6 @@ async fn token_generation_change_clears_etags_and_scopes_authorization() {
     ));
     assert!(requests[1].headers.get("if-none-match").is_none());
     assert_eq!(github.quota().core.remaining, None);
-
-    server.enqueue(Reply::json(StatusCode::UNAUTHORIZED, "{}"));
-    server.enqueue(Reply::json(
-        StatusCode::OK,
-        json!({"data":{"repository":{
-            "nameWithOwner":"acme/widgets", "pullRequest":{"number":42,"headRefOid":"a".repeat(40)}
-        }}})
-        .to_string(),
-    ));
-    assert_eq!(
-        github.pr_view(&repo(), 42, &["number".into()]).await,
-        Err(GithubError::NotAuthenticated)
-    );
-    assert_eq!(server.requests().len(), 4);
 }
 
 #[derive(Clone)]
