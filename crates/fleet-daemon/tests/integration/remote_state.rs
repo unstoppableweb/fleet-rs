@@ -186,6 +186,19 @@ async fn messaging_permission_survives_a_failed_save() {
     for mode in ["full_access", "ask"] {
         assert!(kernel.handle(&ctx, slack_mode(mode)).await.is_err());
         assert_eq!(kernel.remote_control().get_remote_messaging(), saved);
+        provider.second_account.store(true, Ordering::SeqCst);
+        sign_in(&kernel.deps.canopy).await;
+        let remote = kernel.remote_control();
+        assert_ne!(remote.get_remote_messaging(), saved);
+        let gate = remote.hold_remote_commit().await;
+        let mut change = Box::pin(kernel.handle(&ctx, slack_mode(mode)));
+        assert!(futures::poll!(&mut change).is_pending());
+        provider.second_account.store(false, Ordering::SeqCst);
+        sign_in(&kernel.deps.canopy).await;
+        drop(gate);
+        let code = change.await.err().map(|error| error.code);
+        assert_eq!(code, Some(ErrorCode::Conflict), "Account change: {mode}");
+        assert_eq!(remote.get_remote_messaging(), saved);
     }
     kernel.shutdown().await;
     drop(kernel);

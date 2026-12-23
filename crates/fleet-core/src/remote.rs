@@ -114,12 +114,26 @@ fn deserialize_channels<'de, D: serde::Deserializer<'de>>(
     Ok(channels)
 }
 
+fn permission_change<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<(PermissionChannel, MessagingMode), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        channel: PermissionChannel,
+        permission_mode: MessagingMode,
+    }
+    let fields = Fields::deserialize(input)?;
+    Ok((fields.channel, fields.permission_mode))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "scope", rename_all = "snake_case")]
 pub enum MessagingChange {
     Master {
         enabled: bool,
     },
+    #[serde(deserialize_with = "permission_change")]
     PermissionMode {
         channel: PermissionChannel,
         permission_mode: MessagingMode,

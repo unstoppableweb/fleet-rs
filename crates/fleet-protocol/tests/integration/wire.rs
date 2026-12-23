@@ -2415,6 +2415,17 @@ fn messaging_permission_change_accepts_only_slack() {
 }
 
 #[test]
+fn messaging_change_extra_fields_follow_scope() {
+    for scope in ["master", "channel", "permission_mode"] {
+        let body = serde_json::json!({"method":"set_remote_messaging", "params":{
+            "scope":scope, "channel":"slack", "enabled":true, "permission_mode":"ask", "extra":1
+        }});
+        let accepted = serde_json::from_value::<RequestBody>(body).is_ok();
+        assert_eq!(accepted, scope != "permission_mode", "Extra field: {scope}");
+    }
+}
+
+#[test]
 fn messaging_accepts_distinct_unknown_channels_only_in_settings() {
     use fleet_core::remote::MessagingChannel::{self, Discord, Slack, Telegram};
 

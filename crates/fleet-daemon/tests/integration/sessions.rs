@@ -15112,6 +15112,7 @@ mod leases {
         let (rig, _provider) = slack_rig().await;
         let kernel = &rig.kernel;
         let id = slack_thread(kernel, rig.worktree).await;
+        set_slack_mode(kernel, "full_access").await;
         let remote = kernel.remote_control();
         let prepare = async || {
             let status = remote.read_slack(None, "thread", "msg", || true);
@@ -15133,15 +15134,21 @@ mod leases {
             assert!(remote.slack_slots_match(2).await);
             assert!(!before(), "Thread insert");
             let during = prepare().await;
+            let status = remote.read_slack(None, "other", "msg", || true);
+            let (_, pending) = status.await.unwrap();
+            set_slack_mode(kernel, "ask").await;
+            assert!(pending(), "Status after a lower send limit");
+            wait_for("Open checkout", || async { during().then_some(()) }).await;
             active.store(false, Ordering::Release);
             resume.send(()).unwrap();
-            during
+            (during, pending)
         };
-        let (reply, during) = tokio::join!(send, change);
+        let (reply, (during, pending)) = tokio::join!(send, change);
         let off = Err("This computer isn't listening for Slack mentions yet.");
         assert_eq!(reply, off);
         assert!(remote.slack_slots_match(1).await);
         assert!(!during(), "Thread rollback");
+        assert!(!pending(), "Status after thread rollback");
         kernel.sessions.stop(id).await.unwrap();
         let stopped = prepare().await;
         remote.advance_slack_time();

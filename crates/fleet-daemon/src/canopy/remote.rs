@@ -472,6 +472,11 @@ impl RemoteService {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn hold_remote_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.commit.lock().await
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn pause_slack(&self) -> (oneshot::Receiver<SessionId>, oneshot::Sender<()>) {
         let (send, ready) = oneshot::channel();
         let (resume, wait) = oneshot::channel();
@@ -992,6 +997,9 @@ impl RemoteService {
                 permission_mode, ..
             } = change
             {
+                if owner.inner.lock().account() != account.as_deref() {
+                    return Err(ServiceError::conflict("The Canopy account changed."));
+                }
                 next.slack_account = match permission_mode {
                     MessagingMode::Ask => None,
                     _ => Some(account.ok_or_else(|| {
@@ -1012,8 +1020,11 @@ impl RemoteService {
                 || (old.channels["slack"].enabled && !new.channels["slack"].enabled)
                 || old.channels["slack"].worktree != new.channels["slack"].worktree;
             inner.messaging = next;
+            if changed {
+                inner.slack.withdraw_status();
+            }
             if changed || !previous.within(inner.slack_mode().session_mode()) {
-                Self::cancel_slack(&mut inner);
+                Self::cancel_slack_send(&inner);
             }
             let settings = inner.visible_messaging();
             drop(inner);
@@ -1077,8 +1088,7 @@ impl RemoteService {
         }
     }
 
-    fn cancel_slack(inner: &mut Inner) {
-        inner.slack.withdraw_status();
+    fn cancel_slack_send(inner: &Inner) {
         if let Some(pending) = &inner.slack.pending {
             pending.cancel.cancel();
         }
@@ -1088,7 +1098,8 @@ impl RemoteService {
             session.pinned.store(false, Ordering::Release);
             session.end.send_replace(Some(reason));
         }
-        Self::cancel_slack(inner);
+        inner.slack.withdraw_status();
+        Self::cancel_slack_send(inner);
     }
     // A request whose approval is saving is left in place: its commit
     // answers it, so the host and the person always get the same outcome.
