@@ -117,6 +117,7 @@ pub struct Workspace {
 impl Workspace {
     /// Builds the view tree over `state` and focuses the sidebar.
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        state.update(cx, |_, cx| AppState::track_refresh(window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
         let detail = cx.new(|cx| Detail::new(state.clone(), cx));
         let status_bar = cx.new(|cx| StatusBar::new(state.clone(), cx));
