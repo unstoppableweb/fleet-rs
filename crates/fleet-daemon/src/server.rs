@@ -1411,7 +1411,6 @@ impl Server {
                  as unverified callers"
             );
         }
-        kernel.sessions.exclude_socket_token(&token);
         let compaction_observers = Arc::new(tokio::sync::Semaphore::new(opts.max_requests));
         #[cfg(windows)]
         let instance_id = files.lock.instance_id();

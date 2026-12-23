@@ -396,136 +396,6 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[tokio::test]
-async fn background_command_requires_an_unambiguous_live_full_access_owner() {
-    use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
-    use fleet_daemon::sessions::BackgroundCommand;
-    use fleet_proc::{OrphanRegistry, SupervisorConfig};
-    use fleet_protocol::response::JobStatus;
-
-    let home = TempDir::new().unwrap();
-    let supervisor = Supervisor::with_config(SupervisorConfig {
-        orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
-        ..SupervisorConfig::default()
-    });
-    let kernel = fleet_daemon::test_support::open(
-        Paths::new(home.path()),
-        DaemonConfig::default(),
-        fake(FakeConfig::default()),
-        supervisor.clone(),
-    )
-    .await
-    .unwrap();
-    let cwd = TempDir::new().unwrap();
-    let person = RequestCtx::internal();
-    let pid = std::process::id();
-    let start_time = fleet_proc::process_start_time(pid).unwrap();
-    let credentials = &kernel.deps.credentials;
-    let mut req = create_req(cwd.path(), None, None);
-    req.permission_mode = Some(PermissionMode::FullAccess);
-    let owner = kernel
-        .sessions
-        .create(&person, req.clone())
-        .await
-        .unwrap()
-        .id;
-    let other = kernel.sessions.create(&person, req).await.unwrap().id;
-    let mut agent = person.clone();
-    agent.caller = Caller::Session(SessionCaller {
-        session: Some(owner),
-        harness: Some(ProcessIdentity { pid, start_time }),
-        evidence: Evidence::Tree,
-    });
-    let start = || BackgroundCommand::Start {
-        argv: vec!["/bin/cat".into(), "gate".into()],
-        cwd: home.path().to_owned(),
-        env: vec![("PROBE".into(), "private-value".into())],
-        timeout: None,
-    };
-    assert!(!format!("{:?}", start()).contains("private-value"));
-    assert!(
-        kernel
-            .run_background_command(&person, start())
-            .await
-            .is_err()
-    );
-    assert!(
-        kernel
-            .run_background_command(&agent, start())
-            .await
-            .is_err()
-    );
-    let binding = credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
-    let extra = credentials.bind_process(pid, start_time, other, PermissionMode::FullAccess);
-    assert!(
-        kernel
-            .run_background_command(&agent, start())
-            .await
-            .is_err()
-    );
-    assert_eq!(supervisor.spawned_total(), 0);
-    drop(extra);
-    assert!(
-        tokio::process::Command::new("/usr/bin/mkfifo")
-            .arg(home.path().join("gate"))
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-    let job = kernel
-        .run_background_command(&agent, start())
-        .await
-        .unwrap();
-    assert_eq!(job.status, JobStatus::Running);
-    let get = || BackgroundCommand::Get(job.id.clone());
-    assert_eq!(
-        kernel
-            .run_background_command(&agent, get())
-            .await
-            .unwrap()
-            .status,
-        JobStatus::Running
-    );
-    let (queued, release) = kernel.sessions.close_pauses().job_inspection.arm(owner);
-    let stop = kernel.run_background_command(&agent, BackgroundCommand::Stop(job.id.clone()));
-    let replace = async {
-        queued.await.unwrap();
-        let (_, next) = credentials.issue(owner);
-        release.send(()).unwrap();
-        next
-    };
-    let (result, _next) = tokio::time::timeout(WAIT, async { tokio::join!(stop, replace) })
-        .await
-        .unwrap();
-    assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
-    assert_eq!(supervisor.live_count(), 1);
-    drop(binding);
-    let _other = credentials.bind_process(pid, start_time, other, PermissionMode::FullAccess);
-    assert!(kernel.run_background_command(&agent, get()).await.is_err());
-    if let Caller::Session(caller) = &mut agent.caller {
-        caller.session = Some(other);
-    }
-    assert!(
-        kernel
-            .run_background_command(&agent, BackgroundCommand::Stop(job.id))
-            .await
-            .is_err()
-    );
-    assert_eq!(supervisor.live_count(), 1);
-    credentials.lower_floor(ProcessIdentity { pid, start_time }, PermissionMode::Ask);
-    assert!(
-        kernel
-            .run_background_command(&agent, start())
-            .await
-            .is_err()
-    );
-    kernel.sessions.stop(owner).await.unwrap();
-    assert_eq!(supervisor.live_count(), 0);
-    kernel.shutdown().await;
-}
-
 async fn next_body(sub: &mut Subscription) -> EventBody {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -15783,6 +15653,159 @@ mod leases {
 
         fn worktree_exists(&self) -> bool {
             self.path.exists()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod background_command {
+        use super::*;
+        use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+        use fleet_daemon::sessions::BackgroundCommand;
+        use fleet_proc::{OrphanRegistry, SupervisorConfig};
+        use fleet_protocol::response::JobStatus;
+
+        enum Race {
+            CloseRead,
+            ReplaceRead,
+            LowerStop,
+            CloseStart,
+            ShareTree,
+        }
+
+        #[tokio::test]
+        async fn close_before_read() {
+            exercise(Race::CloseRead).await;
+        }
+
+        #[tokio::test]
+        async fn replace_before_read() {
+            exercise(Race::ReplaceRead).await;
+        }
+
+        #[tokio::test]
+        async fn lower_before_stop() {
+            exercise(Race::LowerStop).await;
+        }
+
+        #[tokio::test]
+        async fn close_before_spawn() {
+            exercise(Race::CloseStart).await;
+        }
+
+        #[tokio::test]
+        async fn second_tree_owner_before_read() {
+            exercise(Race::ShareTree).await;
+        }
+
+        async fn exercise(race: Race) {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let drivers = fake(FakeConfig::default());
+            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor.clone()).await;
+            let kernel = &rig.kernel;
+            let person = RequestCtx::internal();
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let first = kernel.sessions.create(&person, req.clone()).await.unwrap();
+            let owner = first.id;
+            let other = kernel.sessions.create(&person, req).await.unwrap().id;
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let root = ProcessIdentity { pid, start_time };
+            let credentials = &kernel.deps.credentials;
+            let mut agent = person.clone();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(root),
+                evidence: Evidence::Tree,
+            });
+            let cwd = rig.path.join("subdir");
+            std::fs::create_dir(&cwd).unwrap();
+            let start = |dir: &Path| BackgroundCommand::Start {
+                argv: vec!["/bin/cat".into(), "gate".into()],
+                cwd: dir.to_owned(),
+                path: None,
+                timeout: None,
+            };
+            let run = |command| kernel.run_background_command(&agent, command);
+            assert!(
+                kernel
+                    .run_background_command(&person, start(&cwd))
+                    .await
+                    .is_err()
+            );
+            assert!(run(start(&cwd)).await.is_err());
+            let _binding =
+                credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+            if matches!(race, Race::CloseStart) {
+                let sibling = kernel
+                    .worktrees
+                    .create(&person, rig.project, None, None, None)
+                    .await
+                    .unwrap()
+                    .worktree
+                    .path;
+                let escape = cwd.join("escape");
+                std::os::unix::fs::symlink(&sibling, &escape).unwrap();
+                for outside in [home.path(), &sibling, &escape] {
+                    let err = run(start(outside)).await.unwrap_err();
+                    assert!(err.to_string().contains("own checkout"));
+                }
+            }
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(cwd.join("gate")).status().unwrap().success());
+            let pauses = kernel.sessions.close_pauses();
+            let (request, pause) = if matches!(race, Race::CloseStart) {
+                (start(&cwd), pauses.job_start.as_ref())
+            } else {
+                let job = run(start(&cwd)).await.unwrap();
+                assert_eq!(job.status, JobStatus::Running);
+                let get = BackgroundCommand::Get(job.id.clone());
+                assert_eq!(run(get).await.unwrap().status, JobStatus::Running);
+                let request = match race {
+                    Race::LowerStop => BackgroundCommand::Stop(job.id),
+                    _ => BackgroundCommand::Get(job.id),
+                };
+                (request, &pauses.job_inspection)
+            };
+            let before = supervisor.spawned_total();
+            let (queued, release) = pause.arm(owner);
+            let act = run(request);
+            let change = async {
+                queued.await.unwrap();
+                let mut extra = None;
+                let mut replacement = None;
+                match race {
+                    Race::CloseStart | Race::CloseRead => {
+                        kernel.sessions.park(owner).await.unwrap();
+                    }
+                    Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
+                    Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
+                    Race::ShareTree => {
+                        extra = Some(credentials.bind_process(
+                            pid,
+                            start_time,
+                            other,
+                            PermissionMode::FullAccess,
+                        ));
+                    }
+                }
+                release.send(()).unwrap();
+                (extra, replacement)
+            };
+            let (result, _extra) = tokio::time::timeout(WAIT, async { tokio::join!(act, change) })
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+            assert_eq!(supervisor.spawned_total(), before);
+            assert_eq!(
+                supervisor.live_count(),
+                usize::from(!matches!(race, Race::CloseStart))
+            );
+            kernel.shutdown().await;
         }
     }
 

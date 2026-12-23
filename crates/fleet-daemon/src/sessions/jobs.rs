@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use fleet_core::model::PermissionMode;
 use fleet_core::{SessionId, WorktreeId};
 use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::request::BackgroundAction;
+pub use fleet_protocol::request::BackgroundCommand;
 use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{ErrorCode, EventBody};
 use futures::FutureExt as _;
@@ -27,7 +28,6 @@ use crate::reach::{Reach, SendGuard};
 use crate::{ServiceError, ServiceResult};
 
 mod agent;
-pub use agent::BackgroundCommand;
 use agent::Launch;
 
 const TAIL: usize = 4096;
@@ -86,8 +86,6 @@ pub(super) enum Event {
 #[derive(Clone)]
 pub(super) struct Pool {
     owners: Arc<Mutex<HashMap<SessionId, Seat>>>,
-    socket_token: Arc<OnceLock<[u8; 32]>>,
-    mcp_token: Arc<OnceLock<[u8; 32]>>,
     supervisor: Supervisor,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -99,8 +97,6 @@ impl Pool {
     pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
         Self {
             owners: Arc::default(),
-            socket_token: Arc::default(),
-            mcp_token: Arc::default(),
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
             shutdown: shutdown.child_token(),
@@ -133,10 +129,9 @@ struct Reservation {
 
 type Reply = oneshot::Sender<ServiceResult<BackgroundJob>>;
 type Authorize = Box<dyn FnOnce(CancellationToken) -> ServiceResult<Launch> + Send>;
-type Prepare = Box<dyn FnOnce() -> ServiceResult<Launch> + Send>;
 
 enum Action {
-    Start(Vec<String>, Option<Prepare>),
+    Start(Vec<String>, Option<Box<Launch>>),
     Get(String),
     Stop(String),
 }
@@ -147,6 +142,9 @@ enum JobAccess {
         credentials: Arc<crate::credentials::Credentials>,
         session: SessionId,
         generation: u64,
+        root: crate::ctx::ProcessIdentity,
+        tree_only: bool,
+        epoch: u64,
     },
 }
 
@@ -158,8 +156,11 @@ impl JobAccess {
                 credentials,
                 session,
                 generation,
+                root,
+                tree_only,
+                epoch,
             } => credentials
-                .with_job_generation(*session, *generation, action)
+                .with_job_authority(*session, *generation, *root, *tree_only, *epoch, action)
                 .ok_or_else(stopped)?,
         }
     }
@@ -280,7 +281,7 @@ impl SessionManager {
             BackgroundAction::Get { id } => Action::Get(id),
             BackgroundAction::Start { argv } => Action::Start(argv, None),
         };
-        self.request_job(reach, ctx, session, None, action).await
+        self.request_job(reach, ctx, session, false, action).await
     }
 
     async fn request_job(
@@ -288,7 +289,7 @@ impl SessionManager {
         reach: &Arc<Reach>,
         ctx: &RequestCtx,
         session: SessionId,
-        generation: Option<u64>,
+        agent: bool,
         action: Action,
     ) -> ServiceResult<BackgroundJob> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -298,7 +299,9 @@ impl SessionManager {
         }
         let caller = &ctx.caller;
         let live = self.env.index.live(session);
-        let agent = generation.is_some();
+        let seen = reach
+            .settled_check(|| authorize(reach, caller, session, agent))
+            .await?;
         let access = if caller.is_person() && !agent {
             JobAccess::Local
         } else {
@@ -306,25 +309,23 @@ impl SessionManager {
                 .as_ref()
                 .and_then(|seat| seat.credential_generation)
                 .ok_or_else(stopped)?;
-            if generation.is_some_and(|expected| expected != current)
-                || !matches!(caller, Caller::Session(owner) if owner.session == Some(session)
-                    && matches!((owner.evidence, ctx.tool_credential_generation),
-                        (Evidence::Tree, None) | (Evidence::Both, Some(_))))
-                || ctx
-                    .tool_credential_generation
-                    .is_some_and(|expected| expected != current)
-            {
+            let Caller::Session(owner) = caller else {
                 return Err(stopped());
-            }
+            };
+            let tree_only = match (owner.evidence, ctx.tool_credential_generation) {
+                (Evidence::Tree, None) => true,
+                (Evidence::Both, Some(expected)) if current == expected => false,
+                _ => return Err(stopped()),
+            };
             JobAccess::Session {
                 credentials: Arc::clone(&self.env.deps.credentials),
                 session,
                 generation: current,
+                root: owner.harness.ok_or_else(stopped)?,
+                tree_only,
+                epoch: seen,
             }
         };
-        let seen = reach
-            .settled_check(|| authorize(reach, caller, session, agent))
-            .await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let command = match action {
@@ -352,23 +353,43 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
-                let (cwd, checkout, project) = live.with_shown_row(|row| {
+                let (cwd, checkout, project, harness) = live.with_shown_row(|row| {
                     (
                         row.cwd.clone(),
                         row.worktree_id.or(row.checkout),
                         row.project_id,
+                        row.harness.kind,
                     )
                 });
-                let hold = self.env.hold(checkout)?;
+                let (hold, mut prepared) = if let Some(mut launch) = launch {
+                    let outside = || {
+                        ServiceError::invalid(
+                            "The working directory must be inside this session's own checkout.",
+                        )
+                    };
+                    let (hold, canonical) = self
+                        .env
+                        .hold_for_cwd(&launch.cwd)
+                        .await
+                        .map_err(|_| outside())?;
+                    if checkout.is_none() || hold.worktree_id() != checkout {
+                        return Err(outside());
+                    }
+                    launch.cwd = canonical;
+                    launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
+                    (hold, *launch)
+                } else {
+                    (self.env.hold(checkout)?, Launch::legacy(cwd))
+                };
+                prepared.access = access;
+                #[cfg(feature = "test-support")]
+                {
+                    prepared.pause = Some((session, Arc::clone(&self.env.close_pauses.job_start)));
+                }
                 hold.set_project(project);
                 let reach = Arc::clone(reach);
                 let caller = caller.clone();
                 let check = move |token: CancellationToken| {
-                    let mut prepared = match launch {
-                        Some(prepare) => prepare()?,
-                        None => Launch::legacy(cwd),
-                    };
-                    prepared.access = access;
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
                             () = token.cancelled() => Err(stopped()),
@@ -604,16 +625,13 @@ impl Registry {
                 cwd,
                 env,
                 limit,
-                excluded,
+                removals,
                 access,
                 agent,
+                #[cfg(feature = "test-support")]
+                pause,
             } = launch;
             let (child, permit) = tokio::task::spawn_blocking(move || {
-                if agent && argv.iter().any(|arg| excluded.contains(arg.as_bytes())) {
-                    return Err(ServiceError::invalid(
-                        "background command contains a Fleet credential",
-                    ));
-                }
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")
                     .stdin(StdioMode::Null)
@@ -621,11 +639,27 @@ impl Registry {
                     .stderr_tail_bytes(TAIL)
                     .private_stderr()
                     .args(argv);
-                if cancel.is_cancelled() || closing.is_cancelled() {
-                    return Err(stopped());
-                }
-                access.checked(|| Ok(()))?;
-                let child = supervisor.spawn(spec.cwd(cwd)).map_err(|_| failed())?;
+                let mut refused = false;
+                let child = supervisor
+                    .spawn_guarded_with_env_removals(&spec.cwd(cwd), removals.as_deref(), |start| {
+                        #[cfg(feature = "test-support")]
+                        if let Some((session, pause)) = &pause {
+                            tokio::runtime::Handle::current().block_on(pause.pause(*session));
+                        }
+                        access
+                            .checked(|| {
+                                if cancel.is_cancelled() || closing.is_cancelled() {
+                                    return Err(stopped());
+                                }
+                                start();
+                                Ok(())
+                            })
+                            .map_err(|_| {
+                                refused = true;
+                                std::io::ErrorKind::PermissionDenied.into()
+                            })
+                    })
+                    .map_err(|_| if refused { stopped() } else { failed() })?;
                 Ok((child, permit))
             })
             .await

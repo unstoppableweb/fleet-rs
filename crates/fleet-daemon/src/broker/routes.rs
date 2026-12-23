@@ -106,10 +106,6 @@ impl ToolRoutes {
         }
     }
 
-    pub(crate) fn job_route_digest(&self, session: SessionId) -> Option<[u8; 32]> {
-        self.table.lock().by_session.get(&session).copied()
-    }
-
     /// Number of live tokens (one per session with a route).
     #[must_use]
     pub fn len(&self) -> usize {
