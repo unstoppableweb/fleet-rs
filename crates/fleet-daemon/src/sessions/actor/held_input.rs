@@ -34,15 +34,13 @@ impl Write for EncodedBytes {
     }
 }
 
-pub(super) struct Charge(Arc<AtomicU64>, u64);
+struct Reservation(Arc<AtomicU64>, u64);
 
-impl Charge {
-    fn reserve(pool: &Arc<AtomicU64>, input: &TurnInput) -> Option<Self> {
-        let mut bytes = EncodedBytes::default();
-        serde_json::to_writer(&mut bytes, input).ok()?;
-        let charge = ONE_ENTRY + bytes.0;
+impl Reservation {
+    fn reserve(pool: &Arc<AtomicU64>, bytes: u64, max_count: u64, max_bytes: u64) -> Option<Self> {
+        let charge = ONE_ENTRY + bytes;
         pool.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            (used / ONE_ENTRY < COUNT && used % ONE_ENTRY + bytes.0 <= BYTES)
+            (used / ONE_ENTRY < max_count && used % ONE_ENTRY + bytes <= max_bytes)
                 .then_some(used + charge)
         })
         .ok()?;
@@ -50,9 +48,35 @@ impl Charge {
     }
 }
 
-impl Drop for Charge {
+impl Drop for Reservation {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Charge {
+    _total: Reservation,
+    _non_person: Option<Reservation>,
+}
+
+impl Charge {
+    fn reserve(env: &super::Env, input: &TurnInput, interactive_person: bool) -> Option<Self> {
+        let mut bytes = EncodedBytes::default();
+        serde_json::to_writer(&mut bytes, input).ok()?;
+        let non_person = if interactive_person {
+            None
+        } else {
+            Some(Reservation::reserve(
+                &env.non_person_held_input_pool,
+                bytes.0,
+                COUNT / 2,
+                BYTES / 2,
+            )?)
+        };
+        Some(Self {
+            _total: Reservation::reserve(&env.held_input_pool, bytes.0, COUNT, BYTES)?,
+            _non_person: non_person,
+        })
     }
 }
 
@@ -99,7 +123,7 @@ impl Actor {
         let Some(predecessor) = self.hold_predecessor(&input) else {
             return false;
         };
-        let Some(charge) = Charge::reserve(&self.env.held_input_pool, &input) else {
+        let Some(charge) = Charge::reserve(&self.env, &input, sender.interactive_person) else {
             return false;
         };
         self.held_input

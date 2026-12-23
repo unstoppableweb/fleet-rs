@@ -964,7 +964,8 @@ Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
 `idle` to hold and is checked at delivery. Holds run in order after normal
 completion. An interrupt, failure, stop or shutdown cancels them; check the
 transcript for `held_turn_not_sent` or `delivery_unknown`. The shared limit
-is 64 messages and 1 MiB of encoded input. For peer mail, use
+is 64 messages and 1 MiB of encoded input. Within that total, non-person
+callers together may hold 32 messages and 512 KiB. For peer mail, use
 `fleet_send_message` with `next_turn: true` instead (see delegation).
 
 If the person sends to an idle delegate that is waiting and its tree has no

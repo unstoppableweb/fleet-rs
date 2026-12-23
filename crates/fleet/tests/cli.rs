@@ -3389,6 +3389,134 @@ async fn session_send_held_json_and_wait() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn next_turn_wait_only_streams_an_immediate_start() {
+    use fleet_core::event::{Delta, EventKind, SessionEvent, TurnOutcome};
+    use fleet_core::{ItemId, SessionId, Timestamp, TurnId};
+    use fleet_protocol::event::DeltaEntry;
+    use fleet_protocol::response::HELD_TURN_MESSAGE;
+    use fleet_protocol::{
+        ClientMessage, Cursor, DeltaBatch, Epoch, EventBody, EventEnvelope, Manifest, ProtoError,
+        RequestBody, Response, ResponseBody, ServerMessage, SubscriptionId,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+
+    for (held, as_json) in [(true, true), (true, false), (false, false)] {
+        let session = SessionId::new();
+        let id = session.to_string();
+        let turn = TurnId::new();
+        let mut args = vec!["session", "send", &id, "go", "--next-turn", "--wait"];
+        if as_json {
+            args.push("--json");
+        }
+        let output = run_with_scripted_daemon(
+            &args,
+            Manifest::current(),
+            async |mut command| command.output().await.unwrap(),
+            async move |mut peer, _| {
+                let Some(Ok(Ok(ClientMessage::Request(watch)))) = peer.next().await else {
+                    panic!("expected subscribe");
+                };
+                assert!(matches!(watch.body, RequestBody::Subscribe { .. }));
+                let sub = SubscriptionId(1);
+                let cursor = Cursor {
+                    epoch: Epoch(1),
+                    seq: 0,
+                };
+                let delta = ServerMessage::Deltas(DeltaBatch {
+                    sub,
+                    after: cursor,
+                    items: vec![DeltaEntry {
+                        session,
+                        project: None,
+                        item: ItemId::new(),
+                        delta: Delta::Text {
+                            text: "partial line".into(),
+                        },
+                    }],
+                });
+                peer.feed(ServerMessage::Response(Response::ok(
+                    watch.id,
+                    ResponseBody::Subscribed { sub, cursor },
+                )))
+                .await
+                .unwrap();
+                if held {
+                    peer.feed(delta.clone()).await.unwrap();
+                }
+                peer.flush().await.unwrap();
+                let Some(Ok(Ok(ClientMessage::Request(send)))) = peer.next().await else {
+                    panic!("expected send");
+                };
+                assert!(send.meta.next_turn && matches!(send.body, RequestBody::SendTurn { .. }));
+                let receipt = if held {
+                    ResponseBody::TurnHeld {
+                        turn,
+                        message: HELD_TURN_MESSAGE.into(),
+                    }
+                } else {
+                    peer.feed(delta).await.unwrap();
+                    peer.feed(ServerMessage::Event(EventEnvelope {
+                        sub,
+                        cursor: Cursor { seq: 1, ..cursor },
+                        body: EventBody::Session {
+                            project: None,
+                            event: SessionEvent {
+                                session,
+                                seq: 1,
+                                at: Timestamp(0),
+                                kind: EventKind::TurnEnded {
+                                    turn,
+                                    outcome: TurnOutcome::Completed,
+                                    usage: None,
+                                },
+                            },
+                        },
+                    }))
+                    .await
+                    .unwrap();
+                    ResponseBody::TurnStarted { turn }
+                };
+                peer.send(ServerMessage::Response(Response::ok(send.id, receipt)))
+                    .await
+                    .unwrap();
+                while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                    match request.body {
+                        RequestBody::GetSessionDetail { .. } if !held => {
+                            peer.send(ServerMessage::Response(Response::err(
+                                request.id,
+                                ProtoError::not_found("test session detail"),
+                            )))
+                            .await
+                            .unwrap();
+                        }
+                        RequestBody::Unsubscribe { .. } => break,
+                        _ => panic!("unexpected request"),
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        if as_json {
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["status"], "held");
+            assert_eq!(receipt["turn"], turn.to_string());
+        } else {
+            let expected = if held {
+                HELD_TURN_MESSAGE
+            } else {
+                "partial line"
+            };
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("{expected}\n")
+            );
+        }
+    }
+}
+
 #[test]
 fn session_send_help_explains_holding() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))

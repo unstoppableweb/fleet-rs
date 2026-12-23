@@ -80,6 +80,7 @@ pub(crate) async fn run_turn(
     source_label: Option<compact_str::CompactString>,
 ) -> Result<ExitCode> {
     let steering = options.steer;
+    let defer_output = meta.next_turn || meta.hold_if_busy;
     let send = async {
         client
             .submit_turn(session, input, options, if_busy, meta, source_label)
@@ -87,7 +88,16 @@ pub(crate) async fn run_turn(
             .context("send the prompt")
     };
     let events = watch_session(client, session).await?;
-    follow_submission(client, session, events, Box::pin(send), as_json, steering).await
+    follow_submission(
+        client,
+        session,
+        events,
+        Box::pin(send),
+        as_json,
+        steering,
+        defer_output,
+    )
+    .await
 }
 
 /// Starts a turn of `session` with `start` (a send, or a compaction that may
@@ -108,6 +118,7 @@ pub(crate) async fn follow_turn(
         Box::pin(async { start.await.map(TurnSubmission::Started) }),
         as_json,
         steering,
+        false,
     )
     .await
 }
@@ -127,6 +138,7 @@ pub(crate) async fn follow_created_turn(
         Box::pin(async { turn.await.map(TurnSubmission::Started) }),
         as_json,
         false,
+        false,
     )
     .await
 }
@@ -138,6 +150,7 @@ async fn follow_submission(
     mut send: std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnSubmission>>>>,
     as_json: bool,
     steering: bool,
+    defer_output: bool,
 ) -> Result<ExitCode> {
     let mut view = View::new();
     let mut turn: Option<TurnId> = None;
@@ -184,7 +197,7 @@ async fn follow_submission(
                     }
                 }
             }
-            item = events.next() => {
+            item = events.next(), if !defer_output || turn.is_some() => {
                 let Some(item) = item else {
                     let why = client
                         .disconnect_reason()

@@ -1688,8 +1688,10 @@ daemon restart without a persisted counter or deleted-child records.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
     Both policies share one pool of 1 MiB of encoded input and 64 messages
-    per daemon. Overflow refuses the send without changing the queue. Charges
-    drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
+    per daemon. Within that total, all callers other than the person together
+    may hold at most 32 messages and 512 KiB. The actor checks both limits
+    before enqueueing. Overflow refuses the send without changing the queue.
+    Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those

@@ -5856,6 +5856,74 @@ async fn next_turn_precedes_a_racing_schedule() {
 }
 
 #[tokio::test]
+async fn next_turn_capacity_is_shared_across_sessions_and_released() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    let (rig, probe, first, _, _starts) = next_turn_rig(HarnessKind::Claude).await;
+    let mut request = rig.req(None, None);
+    request.harness.kind = HarnessKind::Claude;
+    request.permission_mode = Some(PermissionMode::Plan);
+    let second = rig
+        .kernel
+        .sessions
+        .create(&hold_person(), request)
+        .await
+        .unwrap()
+        .id;
+    let mut events = rig.subscribe();
+    let active = rig.send(second, "active").await.unwrap();
+    hold_start_event(&probe, second, active).await;
+    assert!(matches!(
+        held_dispatch_event(&mut events, active).await,
+        EventKind::TurnStarted { .. }
+    ));
+    let mut person = hold_person();
+    person.meta.next_turn = true;
+    let mut sender = person.clone();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(SessionId::new()),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let send = async |caller: &RequestCtx, session, text: &str| {
+        rig.kernel
+            .handle(caller, hold_request(session, TurnInput::text(text)))
+            .await
+    };
+    for _ in 0..32 {
+        assert!(matches!(
+            send(&sender, first, "waiting").await.unwrap(),
+            ResponseBody::TurnHeld { .. }
+        ));
+    }
+    let full = send(&sender, second, "more").await.unwrap_err();
+    assert!(full.not_sent && full.code == ErrorCode::Conflict);
+    assert!(matches!(
+        send(&person, second, "continue").await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+    rig.kernel.sessions.interrupt(first).await.unwrap();
+    let empty = TurnInput::text("").with_source(sender.sent_source(None).unwrap());
+    let overhead = serde_json::to_vec(&empty).unwrap().len();
+    let large = "x".repeat(512 * 1024 - overhead);
+    assert!(matches!(
+        send(&sender, second, &large).await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+    let full = send(&sender, first, "more").await.unwrap_err();
+    assert!(full.not_sent && full.code == ErrorCode::Conflict);
+    assert!(matches!(
+        send(&person, first, "continue").await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+    rig.kernel.sessions.interrupt(second).await.unwrap();
+    assert!(matches!(
+        send(&sender, first, &large).await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+}
+
+#[tokio::test]
 async fn next_turn_shares_capacity_and_cancels_on_interrupt() {
     let (rig, probe, session) = hold_session(
         true,

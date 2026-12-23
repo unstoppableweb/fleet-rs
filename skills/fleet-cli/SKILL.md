@@ -1146,6 +1146,7 @@ combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
 A held send returns immediately even with `--wait`: an acceptance message,
 or `status: "held"` and the reserved turn ID in JSON. Do not resend.
 The daemon holds at most 64 messages and 1 MiB of encoded input in total.
+Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.

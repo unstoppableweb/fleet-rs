@@ -125,6 +125,8 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
+const DELIVERY_UNKNOWN: &str =
+    "The previous turn's delivery is unknown. It will not be sent again automatically.";
 const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
@@ -5041,7 +5043,8 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                    .await;
                 self.flush_items().await;
                 self.held_start.take();
             }
@@ -5052,7 +5055,7 @@ impl Actor {
                         notice: Notice {
                             severity: Severity::Warning,
                             code: "delivery_unknown".into(),
-                            message: "The previous turn's delivery is unknown. It will not be sent again automatically.".into(),
+                            message: DELIVERY_UNKNOWN.into(),
                             limit: None,
                             compaction: None,
                         },
@@ -10046,8 +10049,10 @@ impl Actor {
         };
         let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
         let known = matches!(&self.turn, Some(t) if t.id == turn) || pending;
+        let refused_start =
+            source == TurnEndSource::Provider && self.live.handle.start_was_refused(turn);
         let native_end = source == TurnEndSource::Provider
-            && !self.live.handle.start_was_refused(turn)
+            && !refused_start
             && (history_proven || self.live.handle.history_turn_closed(turn));
         if !known && (self.history_checkpoint == Some(turn) || self.owned_history.contains(&turn)) {
             if self.history_checkpoint == Some(turn) && native_end && !self.is_busy() {
@@ -10316,11 +10321,17 @@ impl Actor {
             outcome
         };
         if known && !compacting {
-            if self
-                .accepted_start
-                .is_some_and(|(started, _)| started == turn)
-            {
-                self.accepted_start = None;
+            if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
+                if refused_start {
+                    Box::pin(self.finish_held_input(false, Some(turn))).await;
+                } else if source == TurnEndSource::AdapterLocal
+                    && matches!(outcome, TurnOutcome::Failed { .. })
+                    && !self.live.handle.history_turn_started(turn)
+                    && self.live.row.lock().harness.kind == HarnessKind::Codex
+                {
+                    self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                        .await;
+                }
             }
             self.note_held_input_end(
                 turn,

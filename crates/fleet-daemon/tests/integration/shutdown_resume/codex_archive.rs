@@ -59,6 +59,7 @@ struct ServerFactory {
     close_connection_on_close: bool,
     stop_gate: Arc<StopGate>,
     turn_gate: Arc<tokio::sync::Semaphore>,
+    start_pending: Arc<tokio::sync::Notify>,
     connections: std::sync::Mutex<Vec<Connection>>,
     /// The permission mode of each started process, in start order.
     modes: std::sync::Mutex<Vec<PermissionMode>>,
@@ -133,6 +134,7 @@ impl Connector for ServerFactory {
             home: self.rollouts.path().to_owned(),
             archive: self.archive,
             turn_gate: Arc::clone(&self.turn_gate),
+            start_pending: Arc::clone(&self.start_pending),
             process,
         };
         let (client, server) = tokio::io::duplex(256 * 1024);
@@ -157,6 +159,7 @@ struct FakeServer {
     home: PathBuf,
     archive: Archive,
     turn_gate: Arc<tokio::sync::Semaphore>,
+    start_pending: Arc<tokio::sync::Notify>,
     process: usize,
 }
 
@@ -173,6 +176,7 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
         home,
         archive,
         turn_gate,
+        start_pending,
         process,
     } = fake;
     let (read, mut write) = tokio::io::split(io);
@@ -310,13 +314,16 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
                     .collect::<Vec<_>>()
                     .join("\n");
                 if text == SILENT_START {
+                    start_pending.notify_one();
                     continue;
                 }
                 if text == REFUSED_START {
                     let refusal = json!({"id": req["id"], "error": {"code": -32600, "message": "turn refused"}});
                     let later = later_tx.clone();
+                    let delay = tokio::time::sleep(REFUSAL_DELAY);
+                    start_pending.notify_one();
                     tokio::spawn(async move {
-                        tokio::time::sleep(REFUSAL_DELAY).await;
+                        delay.await;
                         let _ = later.send(refusal);
                     });
                     continue;
@@ -411,6 +418,7 @@ fn factory(archive: Archive) -> Arc<ServerFactory> {
         close_connection_on_close: false,
         stop_gate: Arc::new(StopGate::new()),
         turn_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        start_pending: Arc::default(),
         connections: std::sync::Mutex::new(Vec::new()),
         modes: std::sync::Mutex::new(Vec::new()),
         starts: AtomicUsize::new(0),
@@ -569,6 +577,93 @@ async fn say(rig: &Rig, session: SessionId, text: &str) {
     crate::wait::turn_ended(&rig.kernel, session, turn).await;
     rig.wait_state(session, "idle", |s| *s == SessionState::Idle)
         .await;
+}
+
+#[tokio::test]
+async fn held_codex_start_reports_refusal_and_timeout() {
+    for (text, expected, advance) in [
+        (REFUSED_START, "held_turn_not_sent", Duration::from_secs(1)),
+        (SILENT_START, "delivery_unknown", Duration::from_secs(6)),
+    ] {
+        tokio::time::timeout(WAIT, check_held_start(text, expected, advance))
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_held_start(text: &str, expected: &str, advance: Duration) {
+    use fleet_daemon::ctx::Caller;
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let factory = factory(Archive::Hang);
+    let rig = Rig::new(drivers(&factory, 64)).await;
+    let session = create(&rig).await.id;
+    let mut events = rig.subscribe();
+    let active = rig.send(session, GATED_TURN).await;
+    loop {
+        if let Delivery::Event(entry) = events.next().await.unwrap()
+            && let EventBody::Session { event, .. } = &*entry.body
+            && matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active)
+        {
+            break;
+        }
+    }
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Person;
+    sender.held_turn_replies = true;
+    sender.meta.next_turn = true;
+    let hold = async |message: &str| {
+        let request = RequestBody::SendTurn {
+            session,
+            input: TurnInput::text(message),
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::Queue,
+            source_label: None,
+        };
+        let ResponseBody::TurnHeld { turn, .. } =
+            rig.kernel.handle(&sender, request).await.unwrap()
+        else {
+            panic!("expected a held turn");
+        };
+        turn
+    };
+    let head = hold(text).await;
+    let tail = hold("must not start").await;
+    factory.turn_gate.add_permits(1);
+    factory.start_pending.notified().await;
+    tokio::time::pause();
+    tokio::time::advance(advance).await;
+    tokio::time::resume();
+    let mut verdicts = Vec::new();
+    loop {
+        let Delivery::Event(entry) = events.next().await.unwrap() else {
+            continue;
+        };
+        let EventBody::Session { event, .. } = &*entry.body else {
+            continue;
+        };
+        assert!(!matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == tail));
+        if let EventKind::ItemUpserted { item } = &event.kind
+            && let ItemBody::Notice(notice) = &item.body
+            && matches!(
+                notice.code.as_str(),
+                "delivery_unknown" | "held_turn_not_sent"
+            )
+        {
+            verdicts.push((item.turn, notice.code.to_string()));
+            if item.turn == Some(tail) {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        verdicts,
+        [
+            (Some(head), expected.to_owned()),
+            (Some(tail), "held_turn_not_sent".to_owned())
+        ]
+    );
 }
 
 #[tokio::test]
