@@ -1539,6 +1539,33 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_rechecks_status_before_moving_the_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for broken in [false, true] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
+        let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
+        let kernel = Arc::clone(&env.kernel);
+        let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
+        eventually("checkout checked", || async { waits() }).await?;
+        let saved = wt.path.join("late.txt");
+        std::fs::write(&saved, "keep")?;
+        if broken {
+            std::fs::write(wt.path.join(index), "bad index")?;
+        }
+        drop(order);
+        let err = removal.await?.expect_err("checkout must stay in place");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        let expected = if broken { "status" } else { "late.txt" };
+        assert!(err.message.contains(expected), "{err:?}");
+        assert_eq!(std::fs::read_to_string(saved)?, "keep");
+        assert_eq!(env.kernel.worktrees.get(wt.id).await?.state, wt.state);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn removal_respects_a_lock_created_after_proof() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -1788,9 +1815,10 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     let before = log.entries().len();
     svc.remove(fresh.id, false).await?;
     let calls = log.entries().split_off(before);
-    // One status and one index listing, whatever the number of worktrees.
+    // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
-    assert_eq!(local.count(), 2);
+    let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
+    assert_eq!(commands, ["status", "ls-files", "status"]);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;
@@ -1802,13 +1830,61 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
 }
 
 #[tokio::test]
+async fn removal_reports_unverified_registration_on_success() -> TestResult {
+    use fleet_protocol::ResponseBody;
+
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for (opt_in, missing, force) in [
+        (true, false, true),
+        (false, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+        if missing {
+            std::fs::rename(&wt.path, wt.path.with_extension("saved"))?;
+        } else {
+            std::fs::write(admin.join("locked"), "keep")?;
+        }
+        let mut ctx = Env::ctx(None);
+        ctx.meta.include_removal_warning = opt_in;
+        let request = RequestBody::RemoveWorktree { id: wt.id, force };
+        let reply = env.kernel.handle(&ctx, request).await?;
+        assert!(!wt.path.try_exists()?);
+        assert!(admin.join("index").is_file());
+        assert_eq!(
+            code(env.kernel.worktrees.get(wt.id).await),
+            ErrorCode::NotFound
+        );
+        let expected = if missing {
+            ResponseBody::RemovalWarning(format!(
+                "Get your files back before you use branch {} again. Fleet no longer tracks this worktree. Its files, if they exist: {}",
+                wt.branch,
+                wt.path.display()
+            ))
+        } else if opt_in {
+            ResponseBody::RemovalWarning(format!(
+                "Branch {} may still be in use by Git. Use another name if a new worktree fails. Removed: {}",
+                wt.branch, wt.slug
+            ))
+        } else {
+            ResponseBody::Ok
+        };
+        assert_eq!(reply, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn remove_clean_worktree() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let wt = env.create_wt(project.id).await?.worktree;
     let mut sub = env.subscribe()?;
 
-    env.kernel.worktrees.remove(wt.id, false).await?;
+    assert!(env.kernel.worktrees.remove(wt.id, false).await?.is_none());
     let ev = expect(
         &mut sub,
         "Removing",

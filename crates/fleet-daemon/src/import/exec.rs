@@ -624,7 +624,6 @@ async fn migrate_mcp_atomic(
         } => (1_u8, session.to_string()),
         _ => (2_u8, String::new()),
     });
-    let selection_write_count = writes.len();
     writes.insert(
         0,
         WriteCmd::PutMcpServer {
@@ -636,13 +635,7 @@ async fn migrate_mcp_atomic(
 
     // A SQL failure in any later write rolls back the server insert, all
     // selection generations and the plugin deletion as one savepoint.
-    let outcome = deps.store.write(WriteCmd::Batch(writes)).await?;
-    let expected_rows = u64::try_from(selection_write_count + 2).unwrap_or(u64::MAX);
-    if outcome.rows != expected_rows {
-        return Err(ServiceError::internal(
-            "MCP migration batch did not write its complete catalog and selection set",
-        ));
-    }
+    deps.store.write(WriteCmd::BatchOneRowEach(writes)).await?;
 
     affected_sessions.sort_unstable();
     affected_sessions.dedup();

@@ -103,6 +103,12 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::var_os(fleet_core::session_credential::BACKGROUND_JOB_ENV).is_some() {
+        out::note(
+            "Fleet cannot run inside a background command: the job has no session credential.",
+        );
+        return ExitCode::FAILURE;
+    }
     let cli = match cli::Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => return parse_failed(&error),

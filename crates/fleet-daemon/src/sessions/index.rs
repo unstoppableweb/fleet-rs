@@ -609,7 +609,12 @@ impl Live {
     }
 
     pub(super) fn set_phase(&self, phase: Phase) {
+        let _claim = (phase == Phase::Closing).then(|| self.job_claim());
         self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(super) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.process_bindings.credentials.job_claim()
     }
 
     pub(super) fn set_mailbox_close(&self, cause: MailboxClose) {

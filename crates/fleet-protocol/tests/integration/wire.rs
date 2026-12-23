@@ -44,6 +44,23 @@ fn json<T: Serialize>(value: &T) -> String {
 
 #[test]
 fn background_job_result_round_trips_privately() {
+    let command = request::BackgroundCommand::Start {
+        argv: vec!["make".into()],
+        cwd: "/work".into(),
+        path: Some("/custom/bin".into()),
+        timeout: None,
+    };
+    round_trip(&command);
+    let mut wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["start"]["path"], "/custom/bin");
+    assert!(wire["start"].get("env").is_none());
+    wire["start"]["env"] = serde_json::json!([["EXTRA", "unexpected"]]);
+    assert!(serde_json::from_value::<request::BackgroundCommand>(wire).is_err());
+    assert!(!format!("{command:?}").contains("custom"));
+    assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
+    let unconfirmed = response::JobStatus::ReapUnconfirmed;
+    assert_eq!(json(&unconfirmed), r#""reap_unconfirmed""#);
+    assert_eq!(unconfirmed.to_string(), "end not known");
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),
         action: request::BackgroundAction::Get { id: "job".into() },
@@ -3078,6 +3095,12 @@ fn meta_round_trips_and_validates() {
     );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
+    req.meta = RequestMeta {
+        include_removal_warning: true,
+        ..RequestMeta::default()
+    };
+    round_trip(&req);
+    round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [
         RequestMeta::idempotent(""),

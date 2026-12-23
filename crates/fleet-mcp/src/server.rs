@@ -1745,7 +1745,8 @@ impl FleetMcp {
 
     async fn worktree_remove(&self, args: WorktreeRemoveArgs) -> Result<String, ToolError> {
         let id = parse_id::<WorktreeId>("worktree", "wt", &args.worktree)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.include_removal_warning = true;
         let client = self.client().await?;
         let body = RequestBody::RemoveWorktree {
             id,
@@ -1756,6 +1757,7 @@ impl FleetMcp {
                 None,
                 Some("removal accepted; the checkout is deleted in the background"),
             ),
+            ResponseBody::RemovalWarning(text) => ack(None, Some(&text)),
             other => Err(unexpected("remove_worktree", &other)),
         }
     }
