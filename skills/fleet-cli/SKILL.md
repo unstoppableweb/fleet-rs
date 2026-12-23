@@ -1180,6 +1180,14 @@ fleet session new --harness claude --worktree app/fix-x \
   --title "retry bug" --prompt "Find why the retry loop never backs off" --wait
 ```
 
+- Use `fleet_delegate` for delegation. In Fleet's `config.toml`, set
+  `disable_native_subagents` by harness: `[codex]` defaults to `true`
+  (no native spawn or wait tools); `[claude]` defaults to `false`
+  (leave `Agent`, `Task` and `Workflow` available to plugins). On `fleet session new`,
+  `--disable-native-subagents true|false` overrides that setting for the session.
+  `false` leaves the harness's tools alone. The choice applies at launch and
+  on reopen, never to a running session. Omit the flag to inherit the setting.
+  `true` survives all handoffs. A harness without native subagents drops `false`.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list

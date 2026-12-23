@@ -29,6 +29,7 @@ pub(crate) struct Server {
     write: WriteHalf<DuplexStream>,
     skills: SkillsScript,
     auto_config: bool,
+    pub(crate) user_agent: &'static str,
     /// The params of every `skills/list` seen, answered or not.
     pub(crate) skills_asked: Vec<Value>,
 }
@@ -43,6 +44,7 @@ impl Server {
             write,
             skills: SkillsScript::Auto(no_skills()),
             auto_config: false,
+            user_agent: "fake/0.0.0",
             skills_asked: Vec::new(),
         }
     }
@@ -130,7 +132,7 @@ impl Server {
         assert_eq!(init["method"], "initialize");
         assert!(init.get("jsonrpc").is_none());
         assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
-        let mut result = json!({"userAgent": "fake/0.0.0"});
+        let mut result = json!({"userAgent": self.user_agent});
         if let Some(home) = home {
             result["codexHome"] = json!(home);
         }
