@@ -28,7 +28,9 @@ pub fn set_fleet_home(home: &Path) {
     let abs = std::path::absolute(home).ok();
     forms.extend(abs.as_deref().map(|p| p.to_string_lossy().into_owned()));
     let probe = abs.as_deref().unwrap_or(home);
-    forms.extend(local_short_path(probe));
+    if let Some(sh) = local_short_path(probe) {
+        forms.extend(expand_short_long_forms(&probe.to_string_lossy(), &sh));
+    }
     if let Some(drive) = windows_local_drive_letter(probe)
         && let Some(final_path) = w::ensure_local_drive_letter(drive)
             .ok()
@@ -39,7 +41,9 @@ pub fn set_fleet_home(home: &Path) {
     {
         let raw = final_path.to_string_lossy().into_owned();
         let plain = w::strip_verbatim(&raw);
-        forms.extend(local_short_path(Path::new(&plain)));
+        if let Some(sh) = local_short_path(Path::new(&plain)) {
+            forms.extend(expand_short_long_forms(&plain, &sh));
+        }
         forms.extend([plain, raw]);
     }
     if let Ok(mut homes) = FLEET_HOME.write() {
@@ -69,12 +73,12 @@ pub fn hide(text: &str) -> String {
             && !val.is_empty()
             && !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&val))
         {
-            let short = cached_short_user_home(&val);
+            let extra = cached_short_user_home(&val);
             users.push(val);
-            if let Some(s) = short
-                && !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&s))
-            {
-                users.push(s);
+            for s in extra {
+                if !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&s)) {
+                    users.push(s);
+                }
             }
         }
     }
@@ -141,15 +145,50 @@ fn local_short_path_with(
 }
 
 #[cfg(windows)]
-fn cached_short_user_home(raw: &str) -> Option<String> {
-    static CACHE: std::sync::Mutex<Vec<(String, Option<String>)>> =
-        std::sync::Mutex::new(Vec::new());
+fn expand_short_long_forms(long: &str, short: &str) -> Vec<String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let lc: Vec<_> = Path::new(long).components().collect();
+    let sc: Vec<_> = Path::new(short).components().collect();
+    if lc.len() != sc.len() {
+        return vec![long.into(), short.into()];
+    }
+    let w = |s: &std::ffi::OsStr| s.encode_wide().collect::<Vec<u16>>();
+    let eq = |a, b| crate::win_fs::eq_wide_ci(&w(a), &w(b));
+    let diff: Vec<usize> = (0..lc.len())
+        .filter(|&i| !eq(lc[i].as_os_str(), sc[i].as_os_str()))
+        .collect();
+    if !(1..=3).contains(&diff.len()) {
+        return if eq(long.as_ref(), short.as_ref()) {
+            vec![long.into()]
+        } else {
+            vec![long.into(), short.into()]
+        };
+    }
+    (0..(1usize << diff.len()))
+        .map(|m| {
+            let mut cur = lc.clone();
+            for (b, &i) in diff.iter().enumerate() {
+                if (m >> b) & 1 != 0 {
+                    cur[i] = sc[i];
+                }
+            }
+            let pb: std::path::PathBuf = cur.into_iter().collect();
+            pb.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn cached_short_user_home(raw: &str) -> Vec<String> {
+    static CACHE: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
     if let Ok(g) = CACHE.lock()
         && let Some((_, hit)) = g.iter().find(|(k, _)| k == raw)
     {
         return hit.clone();
     }
-    let out = local_short_path(Path::new(raw));
+    let out = local_short_path(Path::new(raw))
+        .map(|sh| expand_short_long_forms(raw, &sh))
+        .unwrap_or_default();
     if let Ok(mut g) = CACHE.lock()
         && !g.iter().any(|(k, _)| k == raw)
     {
@@ -695,5 +734,22 @@ mod tests {
         ] {
             assert_eq!(hw(inp, &[], Some("/Users/alice")), exp, "{inp}");
         }
+        let exp = expand_short_long_forms;
+        let mx = exp(
+            r"C:\Users\Alice Long\Fleet Home",
+            r"C:\Users\ALICEL~1\FLEETH~1",
+        );
+        assert_eq!(mx.len(), 4);
+        for s in [
+            r"in C:\Users\Alice Long\Fleet Home\x",
+            r"in C:\Users\ALICEL~1\Fleet Home\x",
+            r"in C:\Users\Alice Long\FLEETH~1\x",
+            r"in C:\Users\ALICEL~1\FLEETH~1\x",
+        ] {
+            assert_eq!(hw(s, &mx, None), r"in $FLEET_HOME\x", "{s}");
+        }
+        let other_mix = r"a C:\Users\BOBLON~1\Fleet Home\x b C:\Users\ALICEL~1\Other Home\y";
+        assert_eq!(hw(other_mix, &mx, None), other_mix);
+        assert_eq!(exp(r"C:\a1\a2\a3\a4", r"C:\b1\b2\b3\b4").len(), 2);
     }
 }
