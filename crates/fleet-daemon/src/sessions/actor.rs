@@ -4563,7 +4563,10 @@ impl Actor {
                     }
                     rechecks += 1;
                 };
-                if let Err(refused) = own {
+                if let Err(mut refused) = own {
+                    if self.held_start.is_some() {
+                        refused = refused.unsent(UnsentCause::HeldSenderRefused);
+                    }
                     if committed_input.is_some() {
                         if !reports_committed
                             && owner.is_some_and(|owner| owner.key.reservation.is_none())
@@ -4590,9 +4593,6 @@ impl Actor {
                         }
                         self.end_refused_input(turn, refused).await;
                         return Ok(());
-                    }
-                    if self.held_start.is_some() {
-                        return Err(refused.unsent(UnsentCause::HeldSenderRefused).into());
                     }
                     return Err(CallError::Rejected(refused).into());
                 }
@@ -4882,14 +4882,14 @@ impl Actor {
                 claim.set_may_run(true);
             }
             let mut mail_submission = None;
+            let receiver_changed = |actor: &Self| {
+                actor.held_start.as_ref().is_some_and(|(_, applied)| {
+                    !actor.can_receive_held_input(restart.checkpoint)
+                        || *applied != *actor.live.settings.lock()
+                })
+            };
             let result = match dispatch.clone() {
-                _ if self.held_start.as_ref().is_some_and(|(_, applied)| {
-                    !self.can_receive_held_input(restart.checkpoint)
-                        || *applied != *self.live.settings.lock()
-                }) =>
-                {
-                    Err(HarnessError::AuthorityChanged)
-                }
+                _ if receiver_changed(self) => Err(HarnessError::AuthorityChanged),
                 Dispatch::Turn { cancel, .. } => {
                     if let (Some(echo), Some(mail)) = (echo, &mail)
                         && input.meta.origins().contains(&InputOrigin::Mail)
@@ -5091,9 +5091,17 @@ impl Actor {
                     outcome,
                 });
             }
+            let recheck = matches!(error, HarnessError::AuthorityChanged)
+                && rechecks < AUTHORITY_RECHECKS
+                && !receiver_changed(self);
             if committed_input.is_some() {
                 if !pending || self.finished {
                     return Ok(());
+                }
+                if held && recheck && !retried_refusal {
+                    retried_refusal = true;
+                    rechecks += 1;
+                    continue;
                 }
                 if outcome == StartOutcome::Ambiguous {
                     if matches!(error, HarnessError::Timeout(_))
@@ -5185,10 +5193,7 @@ impl Actor {
             {
                 claim.set_may_run(false);
             }
-            if !held
-                && matches!(error, HarnessError::AuthorityChanged)
-                && rechecks < AUTHORITY_RECHECKS
-            {
+            if recheck {
                 rechecks += 1;
                 continue;
             }

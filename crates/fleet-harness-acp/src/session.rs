@@ -882,6 +882,10 @@ struct TurnState {
 }
 
 impl TurnState {
+    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) {
+        self.start_verdict.get_or_insert((turn, verdict));
+    }
+
     fn register_mode_edit(&mut self) -> u64 {
         self.next_mode_edit += 1;
         self.mode_edits.insert(self.next_mode_edit, None);
@@ -6185,13 +6189,13 @@ impl HarnessSession for AcpSession {
             .work_until(Instant::now() + ENQUEUE_BUDGET)
             .await?;
         shared.check_open()?;
-        let (first_sequence, turn) = {
+        let first_sequence = {
             let turns = shared.turns.lock();
             let Some(active) = &turns.active else {
                 shared.finish_prompt(turns, None, |_, _| Err(HarnessError::Closed));
                 return Ok(());
             };
-            (active.first_sequence, active.id)
+            active.first_sequence
         };
         let permit = reserve(&self.tx).await?;
         let mut turns = shared.turns.lock();
@@ -6207,9 +6211,6 @@ impl HarnessSession for AcpSession {
                 deadline: Instant::now() + shared.tuning.cancel_grace,
             }));
             shared.send_cancel(&mut turns)?;
-            turns
-                .start_verdict
-                .get_or_insert((turn, StartVerdict::Taken));
         }
         Ok(())
     }
@@ -7232,9 +7233,7 @@ impl Actor {
         {
             let mut turns = self.shared.turns.lock();
             if turns.active.as_ref().map(|active| active.id) == Some(turn) {
-                turns
-                    .start_verdict
-                    .get_or_insert((turn, StartVerdict::Taken));
+                turns.record_start(turn, StartVerdict::Taken);
                 self.noted_prompt_work = true;
             }
         }
@@ -8401,7 +8400,7 @@ impl Actor {
             return self.then_flush().await;
         }
         {
-            let turns = self.shared.turns.lock();
+            let mut turns = self.shared.turns.lock();
             let Some(active) = turns
                 .active
                 .as_ref()
@@ -8421,6 +8420,7 @@ impl Actor {
                 charge,
                 prompt,
             ) {
+                turns.record_start(turn, StartVerdict::Taken);
                 self.norm.flush_text(&mut self.out);
                 self.out.push(EventKind::ApprovalRequested { request });
             } else {
@@ -8493,7 +8493,7 @@ impl Actor {
                     StartVerdict::Refused
                 };
                 let id = active.id;
-                turns.start_verdict.get_or_insert((id, verdict));
+                turns.record_start(id, verdict);
             }
         }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {

@@ -2210,13 +2210,24 @@ async fn mail_timer_rig() -> (
 
 #[tokio::test]
 async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
+    for writer in [false, true] {
+        Box::pin(recheck_held_sender(writer)).await;
+    }
+}
+
+async fn recheck_held_sender(writer: bool) {
     use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
     use fleet_core::event::EventKind;
     use fleet_protocol::event::{EventBody, SubscriptionFilter};
     use std::sync::atomic::AtomicBool;
 
     let rig = Box::pin(Rig::new()).await;
-    let root = rig.root_with("fake:chunks=1,steer=1").await;
+    if writer {
+        enable_cutover(&rig).await;
+    }
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1").await;
     let mut events = rig
         .kernel
         .bus()
@@ -2231,7 +2242,10 @@ async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
     let allowed = Arc::new(AtomicBool::new(true));
     let check = Arc::clone(&allowed);
     let sessions = &rig.kernel.sessions;
-    let active = rig.send(root, "!wait").await;
+    let (active, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        let start = retry_dispatch(&mut attempts).await;
+        start.reply.send(Ok(())).unwrap();
+    });
     restart_event(&mut events, |body| {
         matches!(body, EventBody::Session { event, .. }
             if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
@@ -2275,11 +2289,18 @@ async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
         .await
         .unwrap();
     assert!(held);
-    allowed.store(false, Ordering::Release);
     sessions
         .steer(root, TurnInput::text("finish"))
         .await
         .unwrap();
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_eq!(attempt.turn, turn);
+    allowed.store(false, Ordering::Release);
+    let refused = Err(HarnessError::AuthorityChanged);
+    attempt.reply.send(refused).unwrap();
+    let next = retry_dispatch(&mut attempts).await;
+    assert_eq!(next.turn, later);
+    next.reply.send(Ok(())).unwrap();
     restart_event(&mut events, |body| {
         matches!(body, EventBody::Session { event, .. }
             if matches!(&event.kind, EventKind::ItemUpserted { item }

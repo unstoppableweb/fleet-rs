@@ -2226,7 +2226,7 @@ pub(crate) enum SessionCommand {
         /// Queue when a waiting delegate needs a slot, or reject without queueing.
         #[arg(long, value_enum, default_value = "queue")]
         if_busy: SendTurnIfBusyArg,
-        /// Stream the turn until it ends, or return its queue receipt if queued.
+        /// Stream an immediate turn until it ends. For held or queued sends, print the receipt and exit.
         #[arg(long)]
         wait: bool,
         /// A short name for the program that sends this (for example

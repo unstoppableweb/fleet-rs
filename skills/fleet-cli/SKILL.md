@@ -73,7 +73,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   To use the current install, run `fleet session park`, then send a message or
   run `fleet session resume`. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
-  Use `fleet session send --wait` to wait for the turn that the send accepts.
+  Use `fleet session send --wait` to follow a turn that starts immediately.
 - **`idle+bg` and `running+bg`** mean Fleet tracks background work.
   `idle+bg` is not finished: the agent is between turns, and Claude Code
   starts a new turn when the background work ends.
@@ -1168,10 +1168,8 @@ its next turn without steering. This works for agent callers too. Do not
 combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
 `--if-state` must allow `idle` to hold and is checked at delivery.
 `--if-busy` still controls delegate slots, not explicit next-turn holds.
-A held send returns immediately even with `--wait`: an acceptance message,
-or `status: "held"` and the reserved turn ID in JSON. Do not resend.
-While awaiting the receipt, `--wait` keeps the latest 1,024 subscription items.
-It displays them in order only if the turn starts immediately.
+Held and queued sends print only their receipt and exit 0 even with `--wait`.
+A held receipt includes the reserved turn ID and, in JSON, `status: "held"`. Do not resend.
 The daemon holds at most 64 messages and 1 MiB of encoded input in total.
 Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
@@ -1221,7 +1219,7 @@ attachments or local file references. Linux attachments must be on a supported d
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
-Unless the send returns a queue receipt, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
+Unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```
