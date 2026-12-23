@@ -59,6 +59,12 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 const MAX_ATTEMPTS: u32 = 50;
 const ACP_REOPEN_GATE: Duration = Duration::from_secs(40);
 
+fn receiver_busy(error: &ServiceError) -> bool {
+    error.code == fleet_protocol::ErrorCode::Conflict
+        && error.not_sent
+        && error.message == "receiver_busy"
+}
+
 #[cfg(feature = "test-support")]
 pub(super) static REOPEN_PREPARED_PAUSE: std::sync::LazyLock<super::env::TestPause> =
     std::sync::LazyLock::new(super::env::TestPause::default);
@@ -519,7 +525,7 @@ impl Env {
                         self.source_uses.check_priority(id)?;
                     }
                     if let Ok(claim) = self.claim(id) {
-                        return Box::pin(self.reopen_cold(
+                        let mut result = Box::pin(self.reopen_cold(
                             claim,
                             id,
                             (reach, gate_deadline),
@@ -528,6 +534,12 @@ impl Env {
                             guard,
                         ))
                         .await;
+                        if let Err(error) = &mut result
+                            && receiver_busy(error)
+                        {
+                            error.message = self.busy_resume_message(id).await;
+                        }
+                        return result;
                     }
                 }
             }
@@ -560,6 +572,28 @@ impl Env {
             Err(error.acp_admission_deferred())
         } else {
             Err(error)
+        }
+    }
+
+    async fn busy_resume_message(&self, id: SessionId) -> String {
+        use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+        const RETRY: &str =
+            "Fleet couldn't finish the previous turn. Try resuming this session again shortly.";
+        let store = self.store();
+        let owner = store.read(move |conn| owner_snapshot(conn, id)).await;
+        let cold = self.index.live(id).is_none();
+        match owner {
+            Ok(Some(owner)) if cold && owner.has_execution_fence() => {
+                "Fleet can't tell whether the last message in this session was delivered. \
+                 Check the transcript before sending it again. To continue, stop this session, \
+                 then resume it."
+                    .into()
+            }
+            Ok(Some(owner)) if cold && owner.phase == OwnerPhase::InputCommitted => {
+                format!("{RETRY} If that fails, restart the Fleet daemon and try again.")
+            }
+            _ => RETRY.into(),
         }
     }
 
@@ -745,7 +779,7 @@ impl Env {
                     )
                     .await
                     .map_err(|mut e| {
-                        if !applying {
+                        if !applying && !receiver_busy(&e) {
                             e.message = format!("session {id} could not be started: {}", e.message);
                         }
                         e

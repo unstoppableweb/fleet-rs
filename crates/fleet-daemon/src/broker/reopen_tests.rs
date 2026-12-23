@@ -2965,6 +2965,7 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
     use fleet_protocol::error::ErrorCode;
     use fleet_protocol::request::{RequestBody, SendOptions, SendTurnIfBusy};
     use fleet_protocol::response::ResponseBody;
+    use fleet_store::broker_delivery::{Acceptance, InputConditions, InputTarget, cutover};
     use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
     tokio::time::timeout(WAIT, Box::pin(async {
@@ -2984,6 +2985,15 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         }).await;
         let mut ctx = RequestCtx::internal();
         ctx.caller = crate::ctx::Caller::Person;
+        let resume = |id| rig.kernel.handle(&ctx, RequestBody::ResumeSession {
+            id, scope: StopScope::Session,
+        });
+        let fenced = resume(child).await.unwrap_err();
+        assert_eq!(fenced.code, ErrorCode::Conflict);
+        assert!(fenced.not_sent);
+        assert!(fenced.message.contains("whether the last message in this session was delivered"));
+        assert!(fenced.message.contains("Check the transcript before sending it again"));
+        assert!(fenced.message.contains("stop this session, then resume it"));
         let send = || RequestBody::SendTurn {
             session: child,
             input: TurnInput::text("first input after clearing the stale turn"),
@@ -3014,6 +3024,25 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         assert!(matches!(result.unwrap(), ResponseBody::TurnStarted { turn } if turn == sent));
         rig.turn_ended(child, sent).await;
         assert!(sends.try_recv().is_err());
+
+        let parked = rig.root().await;
+        rig.kernel.sessions.park(parked).await.unwrap();
+        let input = Acceptance {
+            parent: parked,
+            target: InputTarget { turn: TurnId::new(), steer: None },
+            input: TurnInput::text("accepted but not submitted"),
+            reports: Vec::new(),
+        };
+        assert_eq!(cutover::commit_owned_input(
+            store, uuid::Uuid::now_v7(), input, retry_owner(&rig, parked).await.key,
+            InputConditions::default(), || true,
+        ).await, cutover::InputCommit::Committed);
+        let unsent = resume(parked).await.unwrap_err();
+        assert_eq!(unsent.code, ErrorCode::Conflict);
+        assert!(unsent.not_sent);
+        assert!(unsent.message.contains("Try resuming this session again shortly"));
+        assert!(unsent.message.contains("restart the Fleet daemon"));
+        assert!(!unsent.message.contains("stop this session"));
         rig.kernel.shutdown().await;
     })).await.unwrap();
 }
