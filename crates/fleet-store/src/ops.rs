@@ -716,6 +716,7 @@ pub enum WriteCmd {
     },
     /// Several commands applied atomically: all or none, with one ack.
     Batch(Vec<WriteCmd>),
+    BatchOneRowEach(Vec<WriteCmd>),
 }
 
 /// Result of a successfully applied command.
@@ -1088,6 +1089,7 @@ pub(crate) enum Op {
     },
     Watch(crate::watches::WatchOp),
     Batch(Vec<Op>),
+    BatchOneRowEach(Vec<Op>),
 }
 
 /// Names `turn` by `item` as its user message, unless it already has one
@@ -1870,6 +1872,11 @@ impl WriteCmd {
                 Op::Watch(crate::watches::prepare_fail_sending(at))
             }
             Self::PruneWatches { now } => Op::Watch(crate::watches::prepare_prune(now)),
+            Self::BatchOneRowEach(cmds) => Op::BatchOneRowEach(
+                cmds.into_iter()
+                    .map(|cmd| cmd.prepare(now))
+                    .collect::<Result<_>>()?,
+            ),
             Self::Batch(cmds) => {
                 let mut ops = Vec::with_capacity(cmds.len());
                 for cmd in cmds {
@@ -3195,10 +3202,15 @@ impl Op {
                 }
                 return guarded.op.apply(conn, seqs, close_deadline, delivery);
             }
-            Self::Batch(ops) => {
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                let require_one = matches!(self, Self::BatchOneRowEach(_));
                 let mut total = 0;
                 for op in ops {
-                    total += op.apply(conn, seqs, close_deadline, delivery)?;
+                    let count = op.apply(conn, seqs, close_deadline, delivery)?;
+                    if require_one && count != 1 {
+                        return Err(StoreError::Constraint("expected one row per batch command".into()));
+                    }
+                    total += count;
                 }
                 return Ok(total);
             }
@@ -3213,7 +3225,9 @@ impl Op {
             Self::BrokerDelivery(command) => command.needs_own_transaction(),
             Self::Guarded(guarded) => guarded.op.needs_commit_check(),
             Self::GuardHistory(_, op) => op.needs_commit_check(),
-            Self::Batch(ops) => ops.iter().any(Self::needs_commit_check),
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                ops.iter().any(Self::needs_commit_check)
+            }
             _ => self.may_publish_close_success(),
         }
     }
@@ -3227,7 +3241,9 @@ impl Op {
             } => outcome.is_ok(),
             Self::AcpCloseCommitBefore { .. } => true,
             Self::Guarded(guarded) => guarded.op.may_publish_close_success(),
-            Self::Batch(ops) => ops.iter().any(Self::may_publish_close_success),
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                ops.iter().any(Self::may_publish_close_success)
+            }
             _ => false,
         }
     }
@@ -3274,6 +3290,7 @@ impl Op {
                 | Self::Watch(_)
                 | Self::BrokerDelivery(_)
                 | Self::Batch(_)
+                | Self::BatchOneRowEach(_)
         )
     }
 }

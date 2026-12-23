@@ -1517,6 +1517,16 @@ impl PluginService {
             .checked_change(&current.selection, change, None)
             .await?;
         if next == current.selection {
+            if self
+                .db
+                .read(move |conn| fleet_store::projects::get(conn, project))
+                .await?
+                .is_none()
+            {
+                return Err(ServiceError::conflict(
+                    "plugin selection owner no longer exists",
+                ));
+            }
             return Ok(current);
         }
         let record = SelectionRecord {

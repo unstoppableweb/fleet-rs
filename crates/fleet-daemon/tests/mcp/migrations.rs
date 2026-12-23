@@ -606,25 +606,42 @@ async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() 
         &rig.kernel.deps.paths.db,
         "DROP TRIGGER fail_mcp_migration;",
     );
-    sqlite(
-        &rig.kernel.deps.paths.db,
-        "CREATE TRIGGER omit_selection BEFORE UPDATE ON plugin_selections
-         WHEN OLD.scope = 'session' BEGIN SELECT RAISE(IGNORE); END;",
-    );
-    let incomplete = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
-    assert_eq!(incomplete.results[0].outcome, ImportOutcome::Failed);
-    assert_eq!(rig.kernel.deps.mcp_servers.list().await.unwrap().len(), 0);
-    assert!(rig.kernel.deps.plugins.get(PLUGIN).await.is_ok());
-    assert_eq!(
-        rig.kernel
-            .deps
-            .plugins
-            .project_selection(project)
-            .await
-            .unwrap(),
-        project_before
-    );
-    sqlite(&rig.kernel.deps.paths.db, "DROP TRIGGER omit_selection;");
+    for step in [
+        "INSERT ON mcp_servers",
+        "UPDATE ON plugin_selections WHEN OLD.scope = 'session'",
+        "DELETE ON plugins",
+    ] {
+        sqlite(
+            &rig.kernel.deps.paths.db,
+            &format!("CREATE TRIGGER omit_step BEFORE {step} BEGIN SELECT RAISE(IGNORE); END;"),
+        );
+        let incomplete = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
+        assert_eq!(
+            incomplete.results[0].outcome,
+            ImportOutcome::Failed,
+            "{step}"
+        );
+        assert_eq!(
+            rig.kernel.deps.mcp_servers.list().await.unwrap(),
+            [] as [McpServerEntry; 0],
+            "{step}"
+        );
+        let plugins = &rig.kernel.deps.plugins;
+        assert!(plugins.get(PLUGIN).await.is_ok(), "{step}");
+        assert_eq!(
+            plugins.project_selection(project).await.unwrap(),
+            project_before
+        );
+        assert_eq!(
+            plugins
+                .session_selection(session.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            session_before
+        );
+        sqlite(&rig.kernel.deps.paths.db, "DROP TRIGGER omit_step;");
+    }
     let retried = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
     assert_eq!(retried.results[0].outcome, ImportOutcome::Imported);
     assert_eq!(rig.kernel.deps.mcp_servers.list().await.unwrap().len(), 1);
