@@ -596,6 +596,24 @@ async fn job_holds_survive_harness_replacement_and_expire_without_losing_records
         })
     };
     let dir = rig.cwd.path();
+    {
+        let database = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_job BEFORE INSERT ON kv WHEN NEW.key GLOB 'agent-job:*'
+             BEGIN SELECT RAISE(ABORT, 'job write refused'); END;",
+            )
+            .unwrap();
+        let before = supervisor.spawned_total();
+        assert!(
+            call(start(vec!["/usr/bin/true".into()], dir.to_owned()))
+                .await
+                .is_err()
+        );
+        assert_eq!(supervisor.spawned_total(), before);
+        assert!(records().await.unwrap().is_empty());
+        database.execute_batch("DROP TRIGGER reject_job").unwrap();
+    }
     assert!(
         call(start(vec!["true".into()], dir.join("absent")))
             .await
