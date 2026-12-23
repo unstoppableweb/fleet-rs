@@ -36,8 +36,10 @@ failures retain `resume_error`. Per-session `restart_resumed`, `restart_continue
 
 After restart, each affected parent gets one grouped report of interrupted child
 turns and delegate runs. It can lead your continuation, arrive as a notice turn,
-or wait until your parked session reopens. A stopped run can already have a new
-generation. Check `fleet_sessions` and `fleet_delegates` before sending a follow-up;
+or wait until your parked session reopens. Resume outcomes reflect the current
+daemon startup only. Unrelated completions can still arrive during a native wait.
+A stopped run can already have a new generation. Check `fleet_sessions` and
+`fleet_delegates` before sending a follow-up;
 do not resume all children just because the previous runs were interrupted.
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and

@@ -968,6 +968,28 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn interruption_cleared(&self, session: SessionId) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = inner.state.lock();
+        if state.restart_outcomes.is_none() || !inner.sessions.is_live(session) {
+            return;
+        }
+        let Some(batch) = state.notices.get_mut(&session) else {
+            return;
+        };
+        let released = batch.release_restart();
+        if batch.delivering && batch.only_restart_news() {
+            batch.redo = true;
+        }
+        if released {
+            inner.arm_notice_locked(&mut state, session);
+            drop(state);
+            inner.repin(session);
+        }
+    }
+
     fn prepare_turn(
         &self,
         session: SessionId,
@@ -1132,10 +1154,10 @@ impl Broker {
             );
         }
         let mut state = self.inner.state.lock();
-        state.restart_finished = true;
+        state.restart_outcomes = Some(outcomes);
         let mut wakes = Vec::new();
         for (&parent, batch) in &mut state.notices {
-            if self.inner.sessions.is_live(parent) && batch.release_restart(Some(&outcomes)) {
+            if self.inner.sessions.is_live(parent) && batch.release_restart() {
                 wakes.push(parent);
             }
         }

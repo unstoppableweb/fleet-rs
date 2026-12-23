@@ -1020,8 +1020,29 @@ impl Notices {
     }
 
     pub(crate) fn take_for_delivery(&mut self, quiet: Duration) -> Vec<NoticeEntry> {
+        self.take_ready(quiet, false)
+    }
+
+    pub(super) fn take_for_steer(&mut self, quiet: Duration, waiting: bool) -> Vec<NoticeEntry> {
+        let defer_restart = self.has_direct();
+        if defer_restart && !waiting && self.only_restart_news() {
+            return Vec::new();
+        }
+        self.take_ready(quiet, defer_restart)
+    }
+
+    fn take_ready(&mut self, quiet: Duration, defer_restart: bool) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
-        let mut entries = self.take();
+        let mut entries = if defer_restart || self.loading() {
+            self.entries
+                .extract_if(.., |entry| !entry.restart())
+                .inspect(|entry| {
+                    self.keys.remove(&entry.key());
+                })
+                .collect()
+        } else {
+            self.take()
+        };
         for entry in &mut entries {
             if let Some(timing) = self.reports.get_mut(&entry.key()) {
                 if let (ReportTiming::Queued(_), Some(claimed)) = (*timing, claimed) {
@@ -1194,27 +1215,29 @@ impl Notices {
         self.entries.iter().any(|e| e.hold == Hold::No)
     }
 
-    pub(super) fn has_direct(&self) -> bool {
+    fn has_direct(&self) -> bool {
         self.entries
             .iter()
             .any(|entry| matches!(entry.run, NoticeRun::Interruption(_)))
     }
 
-    pub(super) fn release_restart(
-        &mut self,
-        outcomes: Option<&HashMap<SessionId, Recovery>>,
-    ) -> bool {
-        let ready = !self.loading();
+    pub(super) fn has_input_reports(&self) -> bool {
+        if self.loading() {
+            self.entries.iter().any(|entry| !entry.restart())
+        } else {
+            !self.is_empty()
+        }
+    }
+
+    pub(super) fn release_restart(&mut self) -> bool {
+        if self.loading() {
+            return false;
+        }
         let mut changed = false;
         for entry in &mut self.entries {
-            if entry.restart() {
-                if let Some(&outcome) = outcomes.and_then(|values| values.get(&entry.child)) {
-                    entry.recovery = Some(outcome);
-                }
-                if ready && entry.hold != Hold::No {
-                    entry.hold = Hold::No;
-                    changed = true;
-                }
+            if entry.restart() && entry.hold != Hold::No {
+                entry.hold = Hold::No;
+                changed = true;
             }
         }
         changed
@@ -1427,7 +1450,7 @@ pub(crate) struct State {
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
-    pub(super) restart_finished: bool,
+    pub(super) restart_outcomes: Option<HashMap<SessionId, Recovery>>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
@@ -1480,6 +1503,16 @@ impl State {
         Self {
             startup_wakes: Some(HashSet::new()),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn apply_restart_outcomes(&self, entries: &mut [NoticeEntry]) {
+        if let Some(outcomes) = &self.restart_outcomes {
+            for entry in entries {
+                if entry.restart() {
+                    entry.recovery = outcomes.get(&entry.child).copied();
+                }
+            }
         }
     }
 

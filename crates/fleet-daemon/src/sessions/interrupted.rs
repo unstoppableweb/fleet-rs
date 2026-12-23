@@ -173,6 +173,11 @@ impl Env {
             )
             .await?;
         if row.interrupted.is_none() {
+            if row.state == SessionState::Idle
+                && let Some(hooks) = self.hooks()
+            {
+                hooks.interruption_cleared(id);
+            }
             self.supersede_usage_resume(id, before).await;
         }
         Ok(row)

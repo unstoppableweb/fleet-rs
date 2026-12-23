@@ -9957,11 +9957,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     interrupted mid-turn into one restart summary per immediate parent. A
     personal turn or restart continuation can take the batch first. When
     startup recovery finishes, remaining restart reports become news for
-    live parents, with available resume outcomes. Busy parents use the usual
-    notice path; batches with direct children wait for an input turn because
-    the steer journal accepts only generation IDs. A parked parent is not
-    launched for the summary. Its next eligible turn takes it, or a successful
-    idle reopen releases it. Manual policy still launches nothing at startup.
+    live parents. The broker keeps this startup's session outcomes in memory
+    for parents that reopen later. A paged scan keeps restart reports together
+    until the last page. A summary with direct children waits for an input
+    turn because the steer journal accepts only generation IDs. Unrelated
+    completions can still reach a native wait. A parked parent is not launched
+    for the summary. Its next eligible turn takes it, or a successful idle
+    reopen releases it after any mid-turn interruption is cleared. Manual
+    policy still launches nothing at startup.
 
     Generation reports keep their exact unread and acceptance keys. Before
     automatic resume can clear interruptions, the store captures shutdown

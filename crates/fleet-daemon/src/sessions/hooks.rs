@@ -489,6 +489,8 @@ pub trait SessionHooks: Send + Sync + 'static {
         let _ = (session, id);
     }
 
+    fn interruption_cleared(&self, _session: SessionId) {}
+
     /// A turn is about to be sent to `session` on behalf of someone other
     /// than the hook's own delivery paths (`from` says whose it is).
     fn prepare_turn(

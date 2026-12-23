@@ -792,11 +792,10 @@ impl Inner {
                 .is_some_and(|record| record.mid_turn)
                 && batch.only_restart_news()
             {
-                batch.hold_all();
+                if !batch.redo {
+                    batch.hold_all();
+                }
                 return Delivery::Held;
-            }
-            if matches!(row.state, SessionState::Running { .. }) && batch.has_direct() {
-                return Delivery::Later;
             }
             if fallback_only
                 && matches!(row.state, SessionState::Parked | SessionState::Idle)
@@ -885,9 +884,13 @@ impl Inner {
             let mut st = self.state.lock();
             let waiting = st.runs.contains_key(&parent);
             let limits = self.limits();
-            let entries = match st.notices_in(parent, life) {
+            let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.has_news() => {
-                    let mut entries = n.take_for_delivery(limits.notice_quiet);
+                    let mut entries = if steer.is_some() {
+                        n.take_for_steer(limits.notice_quiet, waiting)
+                    } else {
+                        n.take_for_delivery(limits.notice_quiet)
+                    };
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
@@ -897,6 +900,7 @@ impl Inner {
                 }
                 _ => Vec::new(),
             };
+            st.apply_restart_outcomes(&mut entries);
             let kids = Self::kids_after_reports(&st, parent, &entries);
             (entries, kids)
         };
@@ -1501,8 +1505,8 @@ impl Inner {
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
-            let (entries, life) = match st.notices.get_mut(&session) {
-                Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
+            let (mut entries, life) = match st.notices.get_mut(&session) {
+                Some(n) if takes_notices && !n.delivering && n.has_input_reports() => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
                         return PreparedTurn {
                             refused_for_reports: true,
@@ -1542,6 +1546,7 @@ impl Inner {
                 tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, ?floor, ?ceiling, "dropped queued mail outside sender reach");
                 false
             });
+            st.apply_restart_outcomes(&mut entries);
             let kids = Self::kids_after_reports(&st, session, &entries);
             (entries, life, mail, mail_life, kids)
         };

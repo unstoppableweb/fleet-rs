@@ -1490,7 +1490,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   Fleet groups interrupted delegate runs and direct child turns into one
   restart summary per parent. A live parent can receive it without a new
   message from you. A parked parent gets it on its next eligible turn or
-  reopen. `manual` does not launch sessions to deliver the summary. Check
+  reopen. Resume outcomes reflect the current daemon startup only. Unrelated
+  completions can still arrive during a native wait.
+  `manual` does not launch sessions to deliver the summary. Check
   `fleet session interrupted list` before retrying work that may have resumed.
 
   ```bash

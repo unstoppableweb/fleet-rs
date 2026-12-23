@@ -12276,6 +12276,218 @@ async fn cutover_startup_drains_unread_reports_beyond_the_first_page() {
     .expect("startup must not strand the 501st unread report");
 }
 
+async fn capture_direct_report(rig: &Rig, parent: SessionId) -> SessionId {
+    use fleet_store::{WriteCmd, broker_delivery::Write};
+
+    let child = SessionId::new();
+    let mut row = rig.kernel.sessions.get(parent).await.unwrap();
+    row.id = child;
+    row.parent = Some(parent);
+    row.depth = 1;
+    row.state = SessionState::Parked;
+    let store = &rig.inner().deps.store;
+    store.write(WriteCmd::UpsertSession(row)).await.unwrap();
+    mark_expiry_gate_interruption(rig, child).await;
+    store
+        .write(WriteCmd::BrokerDelivery(Box::new(
+            Write::CaptureRestartReports,
+        )))
+        .await
+        .unwrap();
+    child
+}
+
+fn restarted_delegate(
+    parent: SessionId,
+    child: SessionId,
+    generation: u32,
+) -> fleet_core::model::Delegation {
+    let mut record = settled_delegate(parent, child);
+    record.generation = generation;
+    record.status = DelegationStatus::Stopped;
+    record.reason = Some(super::settle::DAEMON_RESTARTED.into());
+    record.results[0].generation = generation;
+    record.results[0].status = record.status;
+    record.results[0].reason.clone_from(&record.reason);
+    record
+}
+
+#[tokio::test]
+async fn native_wait_steers_completions_without_splitting_restart_reports() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root_with("fake:chunks=1,steer=1").await;
+    let inner = rig.inner();
+    let direct = capture_direct_report(&rig, parent).await;
+    let interrupted = rig.root().await;
+    let child = rig.root().await;
+    let turn = rig.send_into_wait(parent, "!wait").await;
+    let restart = commit_test_settlement(inner, restarted_delegate(parent, interrupted, 1)).await;
+    let completed = commit_test_report(inner, parent, child).await;
+    inner.seed_cutover_parent(parent).await.unwrap();
+    assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
+    rig.turn_ended(parent, turn).await;
+    rig.actor_idle(parent).await;
+    let store = &inner.deps.store;
+    let receipt = accepted_test_report(store, completed).await.unwrap();
+    assert_eq!(receipt.target.turn, turn);
+    assert!(receipt.target.steer.is_some());
+    assert_eq!(receipt.reports, [completed]);
+    assert!(accepted_test_report(store, restart).await.is_none());
+    rig.person_writes(parent, "read the restart summary").await;
+    let texts = rig.user_texts(parent).await;
+    let last = texts.last().unwrap();
+    assert!(last.contains(&direct.to_string()), "{texts:?}");
+    assert!(last.contains(&interrupted.to_string()), "{texts:?}");
+    assert_eq!(texts.join("\n").matches("The daemon restarted;").count(), 1);
+    assert!(accepted_test_report(store, restart).await.is_some());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_idle_resume_rearms_a_summary_held_before_marker_clear() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root().await;
+    let direct = capture_direct_report(&rig, parent).await;
+    rig.kernel.sessions.stop(parent).await.unwrap();
+    mark_expiry_gate_interruption(&rig, parent).await;
+    rig.kernel.broker.finish_restart(None);
+    rig.set_notice_quiet(0).await;
+    let inner = rig.inner();
+    let (held, _held_signal) = inner.gates.timer_exited.arm(parent);
+    let (clearing, release) = rig.kernel.sessions.interruption_clear_pause().arm(parent);
+    let kernel = Arc::clone(&rig.kernel);
+    let resume = tokio::spawn(async move {
+        kernel
+            .handle(
+                &RequestCtx::internal(),
+                RequestBody::ResumeSession {
+                    id: parent,
+                    scope: StopScope::Session,
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT, clearing).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+    assert!(!inner.state.lock().notices[&parent].has_news());
+    let (armed, deliver) = inner.gates.timer_claim.arm(parent);
+    let (delivered, _delivered_signal) = inner.gates.timer_exited.arm(parent);
+    release.send(()).unwrap();
+    assert!(matches!(
+        resume.await.unwrap().unwrap(),
+        ResponseBody::Resumed(_)
+    ));
+    assert!(inner.state.lock().notices[&parent].timer.is_some());
+    tokio::time::timeout(WAIT, armed).await.unwrap().unwrap();
+    deliver.send(()).unwrap();
+    tokio::time::timeout(WAIT, delivered)
+        .await
+        .unwrap()
+        .unwrap();
+    rig.wait_state(parent, &SessionState::Idle).await;
+    let texts = rig.user_texts(parent).await.join("\n");
+    assert_eq!(texts.matches(&direct.to_string()).count(), 1, "{texts}");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_parent_loads_startup_outcomes_on_its_first_input() {
+    use fleet_protocol::response::{InterruptedOutcome, ResumeRefusal};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root().await;
+    let child = rig.root().await;
+    let direct = capture_direct_report(&rig, parent).await;
+    rig.kernel.sessions.park(parent).await.unwrap();
+    commit_test_settlement(rig.inner(), restarted_delegate(parent, child, 1)).await;
+    rig.kernel.broker.finish_restart(Some(&InterruptedOutcome {
+        resumed: vec![child],
+        failed: vec![ResumeRefusal {
+            session: direct,
+            reason: "unavailable".into(),
+        }],
+        ..InterruptedOutcome::default()
+    }));
+    assert!(!rig.kernel.sessions.is_live(parent));
+    rig.person_writes(parent, "back").await;
+    let text = rig.user_texts(parent).await.join("\n");
+    assert!(
+        text.contains(&format!("{direct}: interrupted; resume failed")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{child}, run 1: stopped; session resumed")),
+        "{text}"
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn timed_out_reopen_keeps_restart_reports_together_until_the_tail() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root().await;
+    let direct = capture_direct_report(&rig, parent).await;
+    let (first, last) = seed_test_report_backlog(&rig, parent).await;
+    let inner = rig.inner();
+    let tail = commit_test_settlement(
+        inner,
+        restarted_delegate(parent, last.child, last.generation + 1),
+    )
+    .await;
+    rig.kernel.sessions.stop(parent).await.unwrap();
+    rig.kernel.broker.finish_restart(None);
+    let (first_read, apply_first) = inner.gates.load_read.arm(parent);
+    let mut reopen = Box::pin(rig.person_writes(parent, "read available completions"));
+    tokio::select! {
+        reached = first_read => reached.unwrap(),
+        () = &mut reopen => panic!("missing first page"),
+    }
+    let (tail_read, apply_tail) = inner.gates.load_read.arm(parent);
+    apply_first.send(()).unwrap();
+    tokio::select! {
+        reached = tail_read => reached.unwrap(),
+        () = &mut reopen => panic!("missing tail page"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    reopen.await;
+    rig.actor_idle(parent).await;
+    assert!(
+        accepted_test_report(&inner.deps.store, first)
+            .await
+            .is_some()
+    );
+    assert!(
+        !rig.user_texts(parent)
+            .await
+            .join("\n")
+            .contains("The daemon restarted;")
+    );
+    apply_tail.send(()).unwrap();
+    wait_for("the complete restart summary", || async {
+        let state = inner.state.lock();
+        let batch = state.notices.get(&parent)?;
+        (!batch.loading() && batch.has_news()).then_some(())
+    })
+    .await;
+    assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
+    let receipt = accepted_test_report(&inner.deps.store, tail).await.unwrap();
+    rig.turn_ended(parent, receipt.target.turn).await;
+    let text = rig.user_texts(parent).await.join("\n");
+    assert_eq!(text.matches("The daemon restarted;").count(), 1);
+    assert!(text.contains(&format!("{direct}: interrupted")), "{text}");
+    assert!(
+        text.contains(&format!("{}, run {}: stopped", tail.child, tail.generation)),
+        "{text}"
+    );
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn cutover_reopen_drains_unread_reports_beyond_the_first_page() {
     tokio::time::timeout(WAIT, async {

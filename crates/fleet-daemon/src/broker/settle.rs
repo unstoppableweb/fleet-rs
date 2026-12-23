@@ -2927,10 +2927,10 @@ impl Inner {
                     limits.notice_cap,
                 )
             });
-            let restart = st.restart_finished && self.sessions.is_live(parent);
+            let restart = st.restart_outcomes.is_some() && self.sessions.is_live(parent);
             let news = st.notices.get_mut(&parent).is_some_and(|batch| {
                 let news = batch.opened(busy_steer_at);
-                (restart && batch.release_restart(None)) || news
+                (restart && batch.release_restart()) || news
             });
             self.reconcile_parent_wait_locked(&mut st, parent);
             // A delegate waiting for its reports: a delivery tried during
@@ -2973,14 +2973,14 @@ struct Loading<'a> {
 impl Drop for Loading<'_> {
     fn drop(&mut self) {
         let mut st = self.inner.state.lock();
-        let restart = st.restart_finished
+        let restart = st.restart_outcomes.is_some()
             && !st.away.contains_key(&self.parent)
             && self.inner.sessions.is_live(self.parent);
         let Some(batch) = st.notices_in(self.parent, self.life) else {
             return;
         };
         batch.end_load();
-        let wake = restart && batch.release_restart(None);
+        let wake = restart && batch.release_restart();
         if batch.is_idle() && !batch.delivering {
             st.notices.remove(&self.parent);
         }
