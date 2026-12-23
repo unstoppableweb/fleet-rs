@@ -731,7 +731,7 @@ pub fn render_session_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         app.deliver_pending_approvals(id, vec![request]);
         if case == "open" {
             let view = app.window.read_with(&app.cx, Workspace::session_view)?;
-            view.update(&mut app.cx, |view, cx| view.show_all(request_id, cx));
+            view.update(&mut app.cx, |view, cx| view.toggle_all(request_id, cx));
         }
         for theme in ["light", "dark"] {
             let path = dir.join(format!("approval-{case}-{theme}.png"));

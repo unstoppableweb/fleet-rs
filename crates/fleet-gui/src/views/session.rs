@@ -151,7 +151,10 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                         continue;
                     }
                 };
-                warnings.push(format!("{warning}: {value}"));
+                warnings.push(match value {
+                    Value::Bool(_) => warning.to_owned(),
+                    _ => format!("{warning}: {value}"),
+                });
             }
             text.warnings = warnings.join("\n");
             text.fields = fields.join("\n");
@@ -2115,8 +2118,8 @@ impl SessionView {
         out
     }
 
-    pub(crate) fn show_all(&mut self, id: RequestId, cx: &mut Context<'_, Self>) {
-        self.expanded_approval = Some(id);
+    pub(crate) fn toggle_all(&mut self, id: RequestId, cx: &mut Context<'_, Self>) {
+        self.expanded_approval = (self.expanded_approval != Some(id)).then_some(id);
         cx.notify();
     }
 
@@ -2130,33 +2133,40 @@ impl SessionView {
         let id = request.id;
         let row = self.state.read(cx).model.session(snap.id);
         let cwd = row.map_or(Path::new(""), |row| row.cwd.as_path());
-        let text = approval_text(request, cwd, self.expanded_approval == Some(id));
+        let expanded = self.expanded_approval == Some(id);
+        let text = approval_text(request, cwd, expanded);
         let warning = cx.global::<Theme>().fg_warning;
         let mut body = div().w_full().flex().flex_col().gap(px(space::ITEM));
         let field = Field::new(field.clone());
         if text.main.is_empty() && text.warnings.is_empty() && text.fields.is_empty() {
             return body.child(field);
         }
+        let lines = div()
+            .pt(px(space::ITEM * f32::from(!text.main.is_empty())))
+            .children(
+                (!text.warnings.is_empty()).then(|| div().text_color(warning).child(text.warnings)),
+            )
+            .children((!text.fields.is_empty()).then(|| div().child(text.fields)));
         let input = div()
             .id(("approval-input", hash_of(&id)))
             .overflow_y_scroll()
             .max_h(px(2. * PLAN_MAX_HEIGHT))
             .mono()
             .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
-            .children(
-                (!text.warnings.is_empty()).then(|| div().text_color(warning).child(text.warnings)),
-            )
-            .children((!text.fields.is_empty()).then(|| div().child(text.fields)));
+            .child(lines);
         body = body.child(input).child(field);
-        if let Some(note) = text.hidden {
-            let label = div().debug_selector(|| "approval-omission".into());
-            let label = label.text_color(warning).child(note);
-            let show = Button::new("approval-show-all", "Show all")
+        if expanded || text.hidden.is_some() {
+            let label = text.hidden.map(|note| {
+                let label = div().debug_selector(|| "approval-omission".into());
+                label.text_color(warning).child(note)
+            });
+            let word = if expanded { "Show less" } else { "Show all" };
+            let show = Button::new("approval-show-all", word)
                 .size(ButtonSize::Compact)
                 .variant(ButtonVariant::Secondary)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_all(id, cx)));
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
             let line = div().flex().items_center().gap(px(space::INLINE));
-            body = body.child(line.child(label).child(show));
+            body = body.child(line.children(label).child(show));
         }
         body
     }
@@ -3901,6 +3911,7 @@ mod tests {
             assert!(text.warnings.contains(word), "missing {word}");
         }
         assert!(text.warnings.contains("build.example"));
+        assert!(!text.warnings.contains("Sandbox off:"));
         let same = approval_text(&request, Path::new("/other"), false);
         assert!(!same.warnings.contains("/other") && same.fields.contains("/other"));
     }
@@ -3948,6 +3959,10 @@ mod tests {
         draw_messages(window, cx);
         assert!(visual.debug_bounds("approval-omission").is_none());
         assert!(visual.debug_bounds("approval-choice-0").is_some());
+        let less = visual.debug_bounds("approval-show-all").unwrap();
+        visual.simulate_click(less.center(), Modifiers::default());
+        draw_messages(window, cx);
+        assert!(visual.debug_bounds("approval-omission").is_some());
     }
 
     fn question(delivery: QuestionDelivery) -> ApprovalRequest {
