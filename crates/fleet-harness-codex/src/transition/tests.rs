@@ -269,6 +269,27 @@ fn newest_rollout_directories_are_searched_first() {
         find_rollout(home.path(), ROLLOUT_V4_ID, 5),
         RolloutLookup::Found(new)
     );
+
+    let local = jiff::Timestamp::from_second(1)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::system());
+    let day = home
+        .path()
+        .join(local.strftime("sessions/%Y/%m/%d").to_string());
+    std::fs::create_dir_all(&day).unwrap();
+    let target = day.join(format!(
+        "rollout-{}-{ROLLOUT_V7_ID}.jsonl",
+        local.strftime("%Y-%m-%dT%H-%M-%S")
+    ));
+    std::fs::write(&target, "").unwrap();
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::LimitReached("sessions")
+    );
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 5),
+        RolloutLookup::Found(target)
+    );
 }
 
 const ROLLOUT_V7_ID: &str = "00000000-0000-7000-8000-000000000001";
