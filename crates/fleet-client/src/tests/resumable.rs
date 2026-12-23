@@ -2546,6 +2546,7 @@ mod paused_gate {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::oneshot::{Receiver, Sender};
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
     pub(super) struct PausedGate([AtomicBool; 4]);
     impl std::task::Wake for PausedGate {
         fn wake(self: Arc<Self>) {
@@ -2558,15 +2559,25 @@ mod paused_gate {
             (Arc::clone(&g), g)
         }
         pub(super) fn sl<T>(&self, v: T) -> T {
+            let lim = std::time::Instant::now() + WAIT_TIMEOUT;
             while !self.0[3].load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < lim,
+                    "paused driver did not enter wait"
+                );
                 std::thread::yield_now();
             }
             self.0[1].store(true, Ordering::Release);
             v
         }
         pub(super) fn st(&self, active: &dyn Fn() -> bool) {
+            let lim = std::time::Instant::now() + WAIT_TIMEOUT;
             self.0[2].store(true, Ordering::Release);
             while active() {
+                assert!(
+                    std::time::Instant::now() < lim,
+                    "stalled worker stayed active"
+                );
                 std::thread::yield_now();
             }
         }
@@ -2582,13 +2593,13 @@ mod paused_gate {
                     return v;
                 }
                 g.0[3].store(true, Ordering::Release);
-                let lim = std::time::Instant::now() + Duration::from_secs(5);
+                let lim = std::time::Instant::now() + WAIT_TIMEOUT;
                 while !g.0[0].load(Ordering::Acquire) {
+                    assert!(std::time::Instant::now() < lim, "paused driver timed out");
                     adv |= g.0[2].swap(false, Ordering::AcqRel);
                     if adv {
                         tokio::time::advance(Duration::from_millis(1)).await;
                     } else {
-                        assert!(std::time::Instant::now() < lim);
                         std::thread::yield_now();
                     }
                 }
@@ -2599,16 +2610,19 @@ mod paused_gate {
             let w = std::task::Waker::from(Arc::clone(&g));
             let mut cx = std::task::Context::from_waker(&w);
             assert!(f.as_mut().poll(&mut cx).is_pending());
-            let ok = tokio::time::timeout(Duration::from_secs(5), got).await;
+            let ok = tokio::time::timeout(WAIT_TIMEOUT, got).await;
             ok.unwrap().unwrap();
             tokio::time::pause();
             if let Some((ms, tx)) = rep {
                 tokio::time::advance(Duration::from_millis(ms)).await;
-                let lim = std::time::Instant::now() + Duration::from_secs(5);
+                let lim = std::time::Instant::now() + WAIT_TIMEOUT;
                 g.0[0].store(false, Ordering::Release);
                 tx.send(()).unwrap();
                 while !g.0[0].load(Ordering::Acquire) {
-                    assert!(std::time::Instant::now() < lim);
+                    assert!(
+                        std::time::Instant::now() < lim,
+                        "paused reply wait timed out"
+                    );
                     tokio::task::yield_now().await;
                 }
                 assert!(f.as_mut().poll(&mut cx).is_pending());
