@@ -405,4 +405,47 @@ mod tests {
         srv.await.unwrap().unwrap();
         drop((lf, dir_h));
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_no_start_mcp_client_bounds_outdated_discovery_wait() {
+        use fleet_core::win_ipc_acl as acl;
+
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let cli = <crate::cli::Cli as clap::Parser>::parse_from([
+            "fleet",
+            "--no-start",
+            "--home",
+            home.path().to_str().unwrap(),
+            "run",
+            "mcp",
+        ]);
+        let ctx = Ctx::new(&cli);
+        acl::ensure_private_dir(&ctx.paths.home).unwrap();
+        acl::ensure_private_dir(&ctx.paths.run_dir).unwrap();
+        let old = u32::from(std::process::id() == 1) + 1;
+        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": r"\\.\pipe\fleetd-000000000000cafe"});
+        write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
+        let lock = acl::open_private_file(&ctx.paths.run_dir.join("fleetd.lock"), true).unwrap();
+        assert!(acl::try_lock_range(&lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
+        let unavail = "unavailable: cannot list managed MCP servers";
+        let started = tokio::time::Instant::now();
+        let held = tokio::time::timeout(Duration::from_secs(5), connect_mcp_client(&ctx, unavail))
+            .await
+            .expect("no-start MCP connect must finish within 5s")
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(held.to_string(), unavail);
+        drop(lock);
+        let disabled =
+            tokio::time::timeout(Duration::from_secs(5), connect_mcp_client(&ctx, unavail))
+                .await
+                .expect("no-start MCP connect without lock must finish within 5s")
+                .unwrap_err();
+        assert!(matches!(
+            disabled.downcast_ref::<ClientError>(),
+            Some(ClientError::StartDisabled(_))
+        ));
+    }
 }
