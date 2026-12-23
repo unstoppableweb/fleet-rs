@@ -1101,7 +1101,11 @@ impl McpServerService {
                 }
                 _ => continue,
             };
-            writes.push(WriteCmd::PutPluginSelection { scope, record });
+            writes.push(WriteCmd::UpdatePluginSelection {
+                scope,
+                record,
+                required: false,
+            });
         }
         Ok((writes, sessions, projects))
     }

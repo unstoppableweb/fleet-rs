@@ -58,6 +58,9 @@ fn background_job_result_round_trips_privately() {
     assert!(serde_json::from_value::<request::BackgroundCommand>(wire).is_err());
     assert!(!format!("{command:?}").contains("custom"));
     assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
+    let unconfirmed = response::JobStatus::ReapUnconfirmed;
+    assert_eq!(json(&unconfirmed), r#""reap_unconfirmed""#);
+    assert_eq!(unconfirmed.to_string(), "end not known");
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),
         action: request::BackgroundAction::Get { id: "job".into() },
@@ -3092,6 +3095,12 @@ fn meta_round_trips_and_validates() {
     );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
+    req.meta = RequestMeta {
+        include_removal_warning: true,
+        ..RequestMeta::default()
+    };
+    round_trip(&req);
+    round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [
         RequestMeta::idempotent(""),
@@ -4181,9 +4190,11 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
     entry.inventory.extension =
         Some(from_value(json!({"id":entry.name,"executable":true,"grants":grants})).unwrap());
     let mut row = json!({"id":entry.name,"digest":entry.root,"grants":grants,"mode":"future"});
-    let replace = json!({"method":"set_project_plugins","params":{
-        "project":project_id(),"selection":{"extensions":[row]}}});
-    assert!(from_value::<RequestBody>(replace).is_err());
+    let replace = |value: &serde_json::Value| {
+        from_value::<RequestBody>(json!({"method":"set_project_plugins","params":{
+            "project":project_id(),"selection":{"extensions":[value]}}}))
+    };
+    assert!(replace(&row).is_err());
     for op in ["enable", "set_mode"] {
         let mut change = row.clone();
         change["op"] = json!(op);
@@ -4193,13 +4204,24 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         change["restriction"] = json!(true);
         assert!(patch(change).is_err());
     }
-    row["restriction"] = json!(true);
-    let mut selection: PluginSelection =
+    let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert_eq!(selection.extensions[0].mode.as_str(), "unknown");
     assert!(selection.active_extension(&entry).is_none());
-    selection.extensions[0].mode = fleet_core::plugins::ExtensionMode::Declared;
+    assert_eq!(
+        serde_json::to_value(&selection).unwrap()["extensions"][0],
+        row
+    );
+    row["mode"] = json!("declared");
+    let selection: PluginSelection =
+        from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(selection.active_extension(&entry).is_some());
+    row["restriction"] = json!({"limit": 1});
+    let restricted: PluginSelection =
+        from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
+    assert!(restricted.active_extension(&entry).is_none());
+    round_trip(&ResponseBody::ProjectPlugins(restricted));
+    assert!(replace(&row).is_err());
     round_trip(&RequestBody::SetProjectPlugins {
         project: project_id(),
         selection,

@@ -428,7 +428,7 @@ async fn remove_renames_prunes_and_reaper_deletes() -> Result<()> {
         "admin dir pruned"
     );
 
-    let reaper = Reaper::new(&trash, 2);
+    let reaper = Reaper::shared(&trash, 2);
     assert!(reaper.enqueue(entry.clone()).await);
     reaper.wait_idle().await;
     assert!(!entry.exists());
@@ -461,11 +461,10 @@ async fn remove_is_resumable_after_a_crash() -> Result<()> {
         "git marks it prunable: {stale:?}"
     );
 
-    // Replaying the whole removal after restart: path gone => just prune.
     let again = worktree::remove(&fx.runner, &fx.mirror, &wt, &trash, P).await?;
     assert_eq!(again.trashed, None);
     assert!(
-        !worktree::list(&fx.runner, &fx.mirror, P)
+        worktree::list(&fx.runner, &fx.mirror, P)
             .await?
             .iter()
             .any(|e| e.path == wt)

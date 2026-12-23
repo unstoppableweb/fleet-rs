@@ -82,6 +82,11 @@ pub struct FleetMcp {
 }
 
 impl FleetMcp {
+    #[cfg(feature = "test-support")]
+    pub fn test_error_reply(error: fleet_protocol::ProtoError) -> CallToolResult {
+        reply(Err(fleet_client::ClientError::Daemon(error).into()))
+    }
+
     /// A server that talks to the daemon described by `options`.
     #[must_use]
     pub fn new(options: McpOptions) -> Self {
@@ -801,7 +806,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,
@@ -1740,7 +1745,8 @@ impl FleetMcp {
 
     async fn worktree_remove(&self, args: WorktreeRemoveArgs) -> Result<String, ToolError> {
         let id = parse_id::<WorktreeId>("worktree", "wt", &args.worktree)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.include_removal_warning = true;
         let client = self.client().await?;
         let body = RequestBody::RemoveWorktree {
             id,
@@ -1751,6 +1757,7 @@ impl FleetMcp {
                 None,
                 Some("removal accepted; the checkout is deleted in the background"),
             ),
+            ResponseBody::RemovalWarning(text) => ack(None, Some(&text)),
             other => Err(unexpected("remove_worktree", &other)),
         }
     }

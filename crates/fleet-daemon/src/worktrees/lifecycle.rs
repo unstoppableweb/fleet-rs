@@ -51,13 +51,35 @@ impl Drop for Draining {
     }
 }
 
+/// What a removal may do at the checkout path. Decided once, before the
+/// removal is recorded; teardown never widens it.
+pub(super) enum Teardown {
+    /// Drop only the row. Whatever is at the path stays.
+    RowOnly,
+    /// Trash the checkout, which has no changes.
+    Checkout(fleet_git::reaper::DirectoryPin),
+    /// Trash whatever is in the directory: the caller asked for force.
+    Force,
+}
+
 /// Outcome of trying to claim a worktree for crash recovery.
 enum Claimed {
-    Yes(Busy, Box<Worktree>),
+    Yes(Busy, Box<Worktree>, bool),
     /// Someone else (boot or a retried create) is settling it right now.
     Busy,
     /// Nothing to settle (gone, or no longer `Creating`/`Removing`).
     Settled,
+}
+
+fn refuse_dirty(row: &Worktree, st: &fleet_core::model::WorktreeStatus) -> ServiceResult<()> {
+    if !st.is_dirty() {
+        return Ok(());
+    }
+    Err(ServiceError::conflict(format!(
+        "worktree {} has uncommitted changes ({} staged, {} unstaged, {} untracked, \
+         {} conflicted); use --force to remove it anyway",
+        row.slug, st.staged, st.unstaged, st.untracked, st.conflicted
+    )))
 }
 
 /// How long a retried create waits for a concurrent recovery of its row.
@@ -239,11 +261,6 @@ impl Inner {
         } else {
             self.resolve_base(&project, base_ref).await?
         };
-        // A pending prune only matters when the new checkout can collide with
-        // a stale registration: a caller-chosen slug (path) or branch.
-        // Generated slugs and `fleet/<slug>` branches are fresh by
-        // construction, so the common create never pays the O(worktrees)
-        // prune.
         let reuses_name = explicit_slug || branch.is_some();
         let row = self
             .reserve(&project, &op, slug, branch, base, base_branch)
@@ -493,7 +510,7 @@ impl Inner {
         {
             return ServiceError::conflict(format!(
                 "retained failed worktree {}/{} reserves this slug; retry with another slug \
-                 or remove it with `fleet wt rm {}`",
+                 or run `fleet wt rm {}`, with --force if files are left at the path",
                 project.slug, row.slug, row.id
             ));
         }
@@ -748,7 +765,11 @@ impl Inner {
         ))
     }
 
-    pub(super) async fn remove(self: &Arc<Self>, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub(super) async fn remove(
+        self: &Arc<Self>,
+        id: WorktreeId,
+        force: bool,
+    ) -> ServiceResult<Option<String>> {
         self.ready().await?;
         if let Some(e) = self.state.read().get(id)
             && e.row.origin.is_attached()
@@ -764,9 +785,11 @@ impl Inner {
         // that is about to be trashed.
         let (_busy, _draining, row) = self.claim(id, force)?;
         let project = self.project(row.project_id).await?;
-        if !force && matches!(row.state, WorktreeState::Ready) {
-            self.refuse_if_dirty(&row).await?;
-        }
+        let teardown = if force {
+            Teardown::Force
+        } else {
+            self.plan_removal(&project, &row).await?
+        };
         let order = self.order_lock(row.project_id).await;
         // A metadata write may have held the order lock when claim copied
         // the row. Preserve its publication before rewriting the whole row.
@@ -797,23 +820,83 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing).await
+        self.finish_removal(&project, &removing, teardown, Some(row.state))
+            .await
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
     /// never discarded without `force`.
     pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
         match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
-            Ok(st) if st.is_dirty() => Err(ServiceError::conflict(format!(
-                "worktree {} has uncommitted changes ({} staged, {} unstaged, {} untracked, \
-                 {} conflicted); use force to remove it anyway",
-                row.slug, st.staged, st.unstaged, st.untracked, st.conflicted
-            ))),
-            Ok(_) => Ok(()),
+            Ok(st) => refuse_dirty(row, &st),
             // A checkout that is already gone has nothing to lose.
             Err(_) if !tokio::fs::try_exists(&row.path).await.unwrap_or(true) => Ok(()),
             Err(e) => Err(map_git(e)),
         }
+    }
+
+    /// Decides what a removal without force may touch. Reads only.
+    async fn plan_removal(&self, project: &Project, row: &Worktree) -> ServiceResult<Teardown> {
+        let refuse = |problem: &str| {
+            ServiceError::conflict(format!(
+                "worktree {} at {} was not removed: {problem}. Use --force to remove it anyway",
+                row.slug,
+                row.path.display()
+            ))
+        };
+        let problem = match self.check_dir(project, row).await {
+            // Only the directory fleet allocated for this row is ever removed;
+            // a row whose path points anywhere else (a hand-edited or corrupt
+            // store) just loses its row.
+            Ok(false) => {
+                tracing::warn!(
+                    path = %row.path.display(),
+                    worktree = %row.id,
+                    "worktree path is not the directory fleet allocated for it; leaving it in place"
+                );
+                return Ok(Teardown::RowOnly);
+            }
+            Err(e) => format!("could not check its directory: {e}"),
+            Ok(true) => {
+                let pin = match fleet_git::reaper::DirectoryPin::open(&row.path).await {
+                    Ok(pin) => pin,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Teardown::RowOnly);
+                    }
+                    Err(_) => return Err(refuse("could not open its directory")),
+                };
+                match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
+                    Ok((st, _)) => {
+                        refuse_dirty(row, &st)?;
+                        if let Some(admin) = self.owned_admin(project, row).await {
+                            if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
+                                .await
+                            {
+                                return Err(refuse("it has or may have local submodule data"));
+                            }
+                            if !fleet_git::reaper::DirectoryPin::open(&row.path)
+                                .await
+                                .is_ok_and(|current| current == pin)
+                            {
+                                return Err(refuse("checkout directory changed"));
+                            }
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
+                        }
+                        return Err(refuse(
+                            "it is not the checkout that fleet made for this worktree",
+                        ));
+                    }
+                    Err(e) => format!("could not read git status: {e}"),
+                }
+            }
+        };
+        // A checkout that is already gone has nothing to lose.
+        if let Err(e) = tokio::fs::symlink_metadata(&row.path).await
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            return Ok(Teardown::RowOnly);
+        }
+        Err(refuse(&problem))
     }
 
     /// Trash the checkout, reap it in the background, drop the row. The
@@ -824,7 +907,9 @@ impl Inner {
         self: &Arc<Self>,
         project: &Project,
         row: &Worktree,
-    ) -> ServiceResult<()> {
+        teardown: Teardown,
+        previous: Option<WorktreeState>,
+    ) -> ServiceResult<Option<String>> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
         if row.origin.is_attached() {
@@ -834,31 +919,69 @@ impl Inner {
             )));
         }
         self.scheduler.forget(&row.id);
-        // Only the directory fleet allocated for this row is ever moved to
-        // the trash; a row whose path points anywhere else (a hand-edited or
-        // corrupt store) just loses its row.
-        let trashed = if self.owns_dir(project, row).await {
-            worktree::trash_checkout(&row.path, &self.deps.paths.trash).await
-        } else {
-            tracing::warn!(
-                path = %row.path.display(),
-                worktree = %row.id,
-                "worktree path is not the directory fleet allocated for it; leaving it in place"
-            );
-            Ok(None)
+        let force = matches!(teardown, Teardown::Force);
+        let mut checkout_removed = false;
+        let mut registration_cleared = false;
+        let trashed = match teardown {
+            Teardown::RowOnly => Ok(None),
+            Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
+                Ok(true) => worktree::remove_checked(
+                    &self.deps.git,
+                    &project.mirror_path,
+                    &row.path,
+                    &self.deps.paths.trash,
+                    match teardown {
+                        Teardown::Checkout(pin) => Some(pin),
+                        _ => None,
+                    },
+                )
+                .await
+                .map(|removed| {
+                    checkout_removed = removed.checkout_removed;
+                    registration_cleared = removed.registration_cleared;
+                    removed.trashed
+                }),
+                _ if !force => Err(GitError::InvalidInput("checkout directory changed".into())),
+                check => {
+                    tracing::warn!(
+                        path = %row.path.display(),
+                        worktree = %row.id,
+                        reason = %check.err().map_or_else(|| "path differs from allocated directory".to_owned(), |e| e.to_string()),
+                        "could not confirm the worktree directory; leaving it in place"
+                    );
+                    Ok(None)
+                }
+            },
         };
         match trashed {
+            Err(GitError::RemovalRefused(reason)) => {
+                let state = previous.unwrap_or_else(|| WorktreeState::Failed {
+                    reason: reason.clone(),
+                });
+                self.settle_row(row, state, false).await;
+                self.scheduler
+                    .mark_dirty(row.id, row.path.clone(), Priority::Visible);
+                return Err(ServiceError::conflict(reason));
+            }
             Ok(Some(entry)) => {
                 self.reaper.enqueue(entry).await;
             }
             Ok(None) => {}
-            Err(GitError::InvalidInput(_)) => {
+            Err(GitError::InvalidInput(_)) if force => {
                 // Not a linked worktree: the leftovers of a failed create.
-                // `owns_dir` held above, so the directory is the one fleet
+                // `check_dir` held above, so the directory is the one fleet
                 // allocated for this row: clear it (otherwise its slug stays
                 // blocked forever).
-                match worktree::trash_path(&row.path, &self.deps.paths.trash).await {
+                tracing::warn!(worktree = %row.id, "no proven worktree registration");
+                match worktree::trash_path_with_deletion(
+                    &row.path,
+                    &self.deps.paths.trash,
+                    &mut checkout_removed,
+                )
+                .await
+                {
                     Ok(Some(entry)) => {
+                        checkout_removed = true;
                         self.reaper.enqueue(entry).await;
                     }
                     Ok(None) => {}
@@ -873,13 +996,14 @@ impl Inner {
                 return Err(map_git(e));
             }
         }
-        self.pruner.request(project.id, project.mirror_path.clone());
         let order = self.order_lock(row.project_id).await;
-        let current = self
-            .state
-            .read()
-            .get(row.id)
-            .map_or_else(|| row.clone(), |entry| entry.row.clone());
+        let current = self.state.write().get_mut(row.id).map_or_else(
+            || row.clone(),
+            |entry| {
+                entry.removal_path_done = true;
+                entry.row.clone()
+            },
+        );
         let group_change = self.plan_group_leave(&current);
         let mut cmds: Vec<WriteCmd> = group_change
             .as_ref()
@@ -905,17 +1029,49 @@ impl Inner {
             // (a live watcher would recreate its `worktrees/` directory).
             self.drop_watcher(project.id).await;
         }
-        Ok(())
+        Ok(if registration_cleared {
+            None
+        } else if checkout_removed {
+            Some(format!(
+                "Branch {} may still be in use by Git. Use another name if a new worktree fails. Removed: {}",
+                row.branch, row.slug
+            ))
+        } else {
+            Some(format!(
+                "Get your files back before you use branch {} again. Fleet no longer tracks this worktree. Its files, if they exist: {}",
+                row.branch,
+                row.path.display()
+            ))
+        })
     }
 
     /// Whether `row.path` is exactly the directory fleet allocates for this
     /// row: `<worktrees>/<project slug>/<slug>`.
     pub(super) async fn owns_dir(&self, project: &Project, row: &Worktree) -> bool {
         let root = &self.deps.paths.worktrees;
-        let root = tokio::fs::canonicalize(root)
-            .await
-            .unwrap_or_else(|_| root.clone());
-        row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        self.check_dir(project, row).await.unwrap_or_else(|_| {
+            row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+        })
+    }
+
+    /// Like [`Self::owns_dir`]; fails when the worktrees directory cannot be
+    /// resolved, so that a path in it cannot be told from any other.
+    async fn check_dir(&self, project: &Project, row: &Worktree) -> std::io::Result<bool> {
+        let root = &self.deps.paths.worktrees;
+        let resolved = tokio::fs::canonicalize(root).await;
+        #[cfg(feature = "test-support")]
+        let resolved = if self
+            .unresolved_worktrees_root
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            resolved
+        };
+        Ok(row.path
+            == resolved?
+                .join(project.slug.as_str())
+                .join(row.slug.as_str()))
     }
 
     /// Persists and announces `Failed{reason}`.
@@ -929,13 +1085,18 @@ impl Inner {
         reason: String,
         leave_group: bool,
     ) {
-        let mut failed = Worktree {
-            state: WorktreeState::Failed { reason },
+        self.settle_row(row, WorktreeState::Failed { reason }, leave_group)
+            .await;
+    }
+
+    async fn settle_row(&self, row: &Worktree, state: WorktreeState, leave_group: bool) {
+        let mut next = Worktree {
+            state,
             ..row.clone()
         };
-        let _order = self.order_lock(failed.project_id).await;
-        if let Err(e) = self.preserve_rank(&mut failed).await {
-            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before recording failure");
+        let _order = self.order_lock(next.project_id).await;
+        if let Err(e) = self.preserve_rank(&mut next).await {
+            tracing::error!(worktree = %row.id, error = %e, "could not read the worktree rank before settling the row");
             return;
         }
         let current = self
@@ -949,10 +1110,10 @@ impl Inner {
         let persisted = if leave_group {
             Worktree {
                 group: None,
-                ..failed.clone()
+                ..next.clone()
             }
         } else {
-            failed.clone()
+            next.clone()
         };
         let command = group_change.as_ref().map_or_else(
             || WriteCmd::UpsertWorktree(persisted.clone()),
@@ -969,11 +1130,11 @@ impl Inner {
                 // Still settle it in memory: a row left `Creating`/`Removing`
                 // until a restart is worse than one the store has not caught up
                 // with (the next write of the row or recovery persists it).
-                tracing::error!(worktree = %row.id, error = %e, "could not persist failed worktree");
+                tracing::error!(worktree = %row.id, error = %e, "could not persist settled worktree");
                 false
             }
         };
-        let settled = if stored { persisted } else { failed };
+        let settled = if stored { persisted } else { next };
         let published = {
             let mut state = self.state.write();
             state.set_row(settled.clone());
@@ -1008,8 +1169,8 @@ impl Inner {
         id: WorktreeId,
         admin: Option<CompactString>,
     ) -> bool {
-        let (_busy, row) = match self.claim_for_recovery(id) {
-            Claimed::Yes(busy, row) => (busy, *row),
+        let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
+            Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
             Claimed::Busy => return false,
             Claimed::Settled => return true,
         };
@@ -1070,8 +1231,18 @@ impl Inner {
                 }
             }
             WorktreeState::Removing { .. } => {
-                if let Err(e) = self.finish_removal(project, &row).await {
-                    tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
+                let plan = if removal_path_done {
+                    Ok(Teardown::RowOnly)
+                } else {
+                    self.plan_removal(project, &row).await
+                };
+                match plan {
+                    Err(e) => self.mark_failed(&row, e.message).await,
+                    Ok(teardown) => {
+                        if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
+                            tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
+                        }
+                    }
                 }
             }
             WorktreeState::Ready | WorktreeState::Archived | WorktreeState::Failed { .. } => {}
@@ -1098,12 +1269,15 @@ impl Inner {
             let Ok(project) = self.project(row.project_id).await else {
                 return;
             };
-            let admin = match worktree::admin_for_path(&project.mirror_path, &row.path).await {
-                Ok(admin) => admin,
-                Err(e) => {
-                    tracing::warn!(worktree = %id, error = %e, "could not look up admin dir");
-                    None
-                }
+            let admin = if matches!(row.state, WorktreeState::Creating { .. }) {
+                worktree::admin_for_path(&project.mirror_path, &row.path)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(worktree = %id, %error, "could not look up admin dir");
+                        None
+                    })
+            } else {
+                None
             };
             if self.recover_row(&project, id, admin).await
                 || tokio::time::Instant::now() >= deadline
@@ -1131,6 +1305,7 @@ impl Inner {
         }
         entry.busy = true;
         let row = entry.row.clone();
+        let removal_path_done = entry.removal_path_done;
         drop(st);
         Claimed::Yes(
             Busy {
@@ -1138,6 +1313,7 @@ impl Inner {
                 id,
             },
             Box::new(row),
+            removal_path_done,
         )
     }
 
@@ -1155,6 +1331,12 @@ impl Inner {
                 Err(e) => tracing::warn!(error = %e, "partial checkout cleanup task failed"),
             }
         }
-        self.pruner.request(project.id, project.mirror_path.clone());
+        if owned {
+            let mirror = &project.mirror_path;
+            let _guard = self.deps.git.lock_repo(mirror).await;
+            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
+                self.pruner.request(project.id, mirror.clone(), admin);
+            }
+        }
     }
 }

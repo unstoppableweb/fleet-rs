@@ -113,8 +113,9 @@ effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals
 at admission. A resume uses the saved session choices. A checkout path alone
 does not give consent. JSON omits `extensions` when the selection has no approvals.
-An unknown mode is inactive. Only a person can use `fleet project rm` while
-the project has any extension approval, even an inactive or stale one.
+An approval with an unknown field or mode is inactive. Only a person can use
+`fleet project rm` while the project has any extension approval, even an inactive
+or stale one.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
 - Fleet stores a session change at once. A running turn continues with its current configuration.

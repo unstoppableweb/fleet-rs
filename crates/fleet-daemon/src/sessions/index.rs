@@ -278,7 +278,6 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
-    pub(super) job_pin: AtomicBool,
     pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
@@ -531,7 +530,6 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
-            job_pin: AtomicBool::new(false),
             jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
@@ -596,12 +594,8 @@ impl Live {
     /// [`Live::parkable_now`] leaving the broker's pin aside.
     fn parkable_unpinned(&self) -> bool {
         self.resumable.load(Ordering::Relaxed)
-            && !self.has_background_work()
+            && !self.background.load(Ordering::Relaxed)
             && self.handle.parkable()
-    }
-
-    pub(super) fn has_background_work(&self) -> bool {
-        self.background.load(Ordering::Relaxed) || self.job_pin.load(Ordering::Acquire)
     }
 
     /// A person is at this session now (see `opened`).
@@ -615,7 +609,12 @@ impl Live {
     }
 
     pub(super) fn set_phase(&self, phase: Phase) {
+        let _claim = (phase == Phase::Closing).then(|| self.job_claim());
         self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(super) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.process_bindings.credentials.job_claim()
     }
 
     pub(super) fn set_mailbox_close(&self, cause: MailboxClose) {
@@ -735,6 +734,7 @@ struct HoldInfo {
 /// The index plus the registry of holds.
 #[derive(Default)]
 pub(super) struct Index {
+    jobs: Option<super::jobs::Pool>,
     map: RwLock<HashMap<SessionId, Slot>>,
     /// Claim count and most recent live generation per session, even after the slot is released.
     claims: Mutex<HashMap<SessionId, (u64, Option<Generation>)>>,
@@ -750,6 +750,29 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub(super) fn with_jobs(jobs: super::jobs::Pool) -> Self {
+        Self {
+            jobs: Some(jobs),
+            ..Self::default()
+        }
+    }
+
+    fn blocking_job(&self, id: SessionId) -> Option<String> {
+        self.jobs.as_ref()?.blocking_job(id)
+    }
+
+    pub(super) fn begin_close(&self, live: &Live, check_jobs: bool) -> ServiceResult<()> {
+        let _claim = live.job_claim();
+        if check_jobs && let Some(id) = self.blocking_job(live.id) {
+            return Err(ServiceError::conflict(format!(
+                "Job {id} prevents park. The owner can use --stop {id}. Unlike park, fleet session stop {} ends the job.",
+                live.id
+            )));
+        }
+        live.phase.store(Phase::Closing as u8, Ordering::Release);
+        Ok(())
+    }
+
     #[cfg(feature = "test-support")]
     pub(super) fn arm_close_choice_check(&self, id: SessionId) -> oneshot::Receiver<bool> {
         let (send, receive) = oneshot::channel();
@@ -973,6 +996,7 @@ impl Index {
                         l.phase() == Phase::Idle
                             && !l.evicting.load(Ordering::Relaxed)
                             && l.parkable_now()
+                            && self.blocking_job(l.id).is_none()
                     })
                     .min_by_key(|l| l.last_active.load(Ordering::Relaxed))
                     .map(Arc::clone)
@@ -1008,6 +1032,7 @@ impl Index {
                             && !l.evicting.load(Ordering::Relaxed)
                             && l.delegates.load(Ordering::Relaxed) > 0
                             && l.parkable_unpinned()
+                            && self.blocking_job(l.id).is_none()
                     })
                     .min_by_key(|l| {
                         (
@@ -1060,7 +1085,8 @@ impl Index {
                 Phase::Idle
                     if l.delegates.load(Ordering::Relaxed) == 0
                         && l.resumable.load(Ordering::Relaxed)
-                        && !l.has_background_work()
+                        && !l.background.load(Ordering::Relaxed)
+                        && self.blocking_job(l.id).is_none()
                         && !l.handle.parkable()
                         && now_ms.saturating_sub(l.last_active.load(Ordering::Relaxed))
                             < settling_ms =>
@@ -1115,6 +1141,7 @@ impl Index {
                 l.phase() == Phase::Idle
                     && l.last_active.load(Ordering::Relaxed) <= cutoff_ms
                     && l.parkable_now()
+                    && self.blocking_job(l.id).is_none()
             })
             .filter_map(EvictionClaim::take)
             .collect()
@@ -1378,6 +1405,24 @@ mod tests {
         live.set_phase(Phase::Idle);
         assert!(index.promote(id, Arc::clone(&live)));
         live
+    }
+
+    #[test]
+    fn park_takes_the_job_claim_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::default();
+        let live = idle_live(&index, dir.path());
+        let (send, done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            index.begin_close(&live, true).unwrap();
+            send.send(live.phase()).unwrap();
+        });
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Phase::Closing
+        );
+        worker.join().unwrap();
     }
 
     #[test]

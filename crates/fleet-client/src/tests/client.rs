@@ -1793,6 +1793,51 @@ async fn consent_feature() {
 }
 
 #[tokio::test]
+async fn project_replacements_send_only_ordinary_choices() {
+    use fleet_core::plugins::PluginSelection;
+
+    let (client, mut fake) = pair().await;
+    let project = fleet_core::ProjectId::new();
+    let original: PluginSelection = serde_json::from_value(serde_json::json!({
+        "enabled": ["notes"], "mcp_servers": ["docs"],
+        "extensions": [{"id":"notes", "digest":"1".repeat(64), "grants":[], "mode":"future"}]
+    }))
+    .unwrap();
+    for explicit in [false, true] {
+        let replace = async {
+            if explicit {
+                client
+                    .set_project_plugins_with_mcp(project, original.clone(), None)
+                    .await
+            } else {
+                client.set_project_plugins(project, original.clone()).await
+            }
+        };
+        let respond = async {
+            let request = fake.request().await;
+            let RequestBody::SetProjectPlugins {
+                selection,
+                mcp_servers,
+                ..
+            } = request.body
+            else {
+                panic!("expected a replacement");
+            };
+            assert_eq!(selection.extensions.len(), 0);
+            assert_eq!(selection.enabled, original.enabled);
+            assert_eq!(
+                mcp_servers,
+                (!explicit).then(|| original.mcp_servers.clone())
+            );
+            fake.respond(request.id, ResponseBody::ProjectPlugins(original.clone()))
+                .await;
+        };
+        let (result, ()) = tokio::join!(replace, respond);
+        assert_eq!(result.unwrap(), original);
+    }
+}
+
+#[tokio::test]
 async fn managed_mcp_values_require_selection_feature_before_sending() {
     use fleet_core::plugins::{PluginPatch, PluginSelection};
     let mut script = Script::default();
@@ -3372,4 +3417,35 @@ fn windows_issuer_lookup_timeout_does_not_stall_runtime_drop_and_stops_on_cancel
     let out = f(p("a"), p("b"), &stop, Some(&ok), Some(&id), Some(&ca));
     assert!(out.is_none() && ids.load(Ordering::Acquire) == 1);
     assert!(!step2_called.load(Ordering::Acquire));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shutdown_and_wait_rejects_generic_stream_without_sending_shutdown() {
+    for pid in [u32::MAX - 3, std::process::id()] {
+        let script = Script {
+            daemon_pid: Some(pid),
+            ..Script::default()
+        };
+        let opts = ConnectOptions {
+            session_credential: None,
+            ..ConnectOptions::default()
+        };
+        let (client, mut fake) = pair_with(script, opts).await;
+        let srv = tokio::spawn(async move {
+            let req = fake.request().await;
+            assert_eq!(req.body, RequestBody::Ping, "unexpected request for {pid}");
+            fake.respond(req.id, ResponseBody::Pong).await;
+        });
+        let err = client.shutdown_and_wait(Duration::from_millis(50)).await;
+        assert!(matches!(
+            &err,
+            Err(ClientError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::Unsupported
+                    && source.to_string().contains("use shutdown()")
+        ));
+        assert!(client.is_connected());
+        client.ping().await.unwrap();
+        srv.await.unwrap();
+    }
 }

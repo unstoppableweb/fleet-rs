@@ -375,6 +375,7 @@ pub(crate) struct WorktreeRemoveArgs {
     pub worktree: String,
     /// Remove even if it has uncommitted changes or live sessions. DESTRUCTIVE:
     /// uncommitted work is lost. Default false.
+    /// Local submodule data requires `force=true` even after `git submodule deinit`.
     pub force: Option<bool>,
     /// Makes a retry safe: the daemon replays the first outcome for a repeated key.
     pub idempotency_key: Option<String>,

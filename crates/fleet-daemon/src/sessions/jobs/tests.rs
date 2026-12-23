@@ -3,16 +3,6 @@ use crate::DaemonConfig;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
-impl Registry {
-    fn start(
-        &mut self,
-        argv: Vec<String>,
-        authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
-    ) -> ServiceResult<Key> {
-        self.start_for(argv, authorize, None)
-    }
-}
-
 struct Rig {
     home: crate::test_tempdir::TempDir,
     pool: Pool,
@@ -240,8 +230,22 @@ async fn agent_job_exports_only_the_permitted_environment() {
     };
     let model = gateway.register(spec()).unwrap();
     let mcp = gateway.register(spec().mcp_profile()).unwrap();
+    let issued = [
+        (
+            fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
+            credential.to_env_value(),
+        ),
+        ("FLEET_TOOL_BEARER", tools.bearer),
+        (
+            fleet_harness::endpoint::CODEX_KEY_ENV,
+            model.token().to_owned(),
+        ),
+        ("FLEET_MCP_BEARER", mcp.token().to_owned()),
+        ("FLEET_SOCKET_TOKEN", crate::server::new_token()),
+        ("FLEET_HTTP_TOKEN", crate::server::new_token()),
+    ];
     let path = "/open/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
-    let config = DaemonConfig {
+    let mut config = DaemonConfig {
         agent_env: vec![
             ("PATH".into(), Some(path.into())),
             ("HOME".into(), Some("/owner".into())),
@@ -249,6 +253,11 @@ async fn agent_job_exports_only_the_permitted_environment() {
         ],
         ..DaemonConfig::default()
     };
+    config.agent_env.extend(
+        issued
+            .iter()
+            .map(|(name, value)| (String::from(*name), Some(value.clone()))),
+    );
     let launch = Launch::agent(rig.home.path().to_owned(), &config, None, LIFETIME).unwrap();
     let key = jobs
         .start(args(&["env", "FOO=1", "/usr/bin/env"]), move |_| Ok(launch))
@@ -260,14 +269,7 @@ async fn agent_job_exports_only_the_permitted_environment() {
     ));
     let result = jobs.agent_snapshot(&key, false).unwrap();
     assert!(!result.stdout_cut && result.stderr.is_empty());
-    for value in [
-        credential.to_env_value(),
-        tools.bearer,
-        model.token().to_owned(),
-        mcp.token().to_owned(),
-        crate::server::new_token(),
-        crate::server::new_token(),
-    ] {
+    for (_, value) in issued {
         assert!(!result.stdout.contains(&value));
     }
     for expected in [
@@ -413,30 +415,45 @@ async fn timeout_reaps_before_releasing_capacity() {
     rig.drained();
 }
 
-async fn recorded_job(
-    rig: &Rig,
-) -> (
-    RunningJob,
-    fleet_store::Store,
-    impl Future<Output = ()> + use<>,
-) {
+async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
     let store = fleet_store::Store::open(
         rig.home.path().join("jobs.db"),
         fleet_store::StoreConfig::default(),
     )
     .unwrap();
-    let (hold, released) = JobHold::for_test(store.clone());
-    hold.record().await.unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    rig.pool.owners.lock().insert(
+        rig.owner.0,
+        Seat {
+            epoch: rig.owner.1,
+            worktree: None,
+            stop: rig.revoked.clone(),
+            tx,
+            jobs: HashMap::new(),
+        },
+    );
+    let record = Record {
+        changed: Arc::default(),
+        key: Key {
+            owner: rig.owner,
+            id: "test".into(),
+        },
+        pool: rig.pool.clone(),
+        store: store.clone(),
+    };
+    record.write().await.unwrap();
+    let deadline = record.start(LIFETIME).unwrap();
     let job = RunningJob {
         revoked: rig.revoked.clone(),
         owner_stop: CancellationToken::new(),
-        hold: Some(hold),
+        record: Some(Arc::new(record)),
         permit: Reservation {
+            checkout: None,
             open: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             global: rig.pool.slots.clone().try_acquire_owned().unwrap(),
         },
     };
-    (job, store, released)
+    (job, store, deadline)
 }
 
 async fn recorded(store: &fleet_store::Store) -> bool {
@@ -449,7 +466,7 @@ async fn recorded(store: &fleet_store::Store) -> bool {
 #[tokio::test]
 async fn completed_child_keeps_its_result_and_record() {
     let rig = Rig::new();
-    let (job, store, released) = recorded_job(&rig).await;
+    let (job, store, _) = recorded_job(&rig).await;
     let child = rig
         .pool
         .supervisor
@@ -459,9 +476,9 @@ async fn completed_child_keeps_its_result_and_record() {
     job.owner_stop.cancel();
     let result = shutdown_for(&child, Ok(Status::Stopped)).await;
     assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
-    job.finish(child, &result).await;
+    job.finish(child, &result, None).await;
     assert!(recorded(&store).await);
-    assert!(released.now_or_never().is_none());
+    assert!(rig.pool.blocking_job(rig.owner.0).is_none());
     rig.drained();
 }
 
@@ -469,7 +486,7 @@ async fn completed_child_keeps_its_result_and_record() {
 async fn first_shutdown_cause_decides_the_record() {
     for expected in [Ok(Status::Stopped), Err(stopped()), Ok(Status::TimedOut)] {
         let rig = Rig::new();
-        let (job, store, released) = recorded_job(&rig).await;
+        let (job, store, _) = recorded_job(&rig).await;
         let gate = rig.home.path().join("gate");
         make_fifo(&gate).await;
         let child = rig
@@ -491,19 +508,19 @@ async fn first_shutdown_cause_decides_the_record() {
         assert!(child.try_status().is_some());
         rig.revoked.cancel();
         rig.pool.close();
-        job.finish(child, &result).await;
+        job.finish(child, &result, None).await;
         assert_eq!(result, expected);
         assert_eq!(recorded(&store).await, !owner_first);
-        assert_eq!(released.now_or_never().is_some(), owner_first);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_none());
         rig.drained();
     }
 }
 
 #[tokio::test]
-async fn pending_reap_defers_notice_grace() {
+async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     let mut rig = Rig::new();
     rig.pool.simulate_reap_timeout = true;
-    let (job, store, released) = recorded_job(&rig).await;
+    let (job, store, deadline) = recorded_job(&rig).await;
     let gate = rig.home.path().join("gate");
     make_fifo(&gate).await;
     let child = rig
@@ -511,32 +528,65 @@ async fn pending_reap_defers_notice_grace() {
         .supervisor
         .spawn(SpawnSpec::new("/bin/cat").arg(&gate).stdin(StdioMode::Null))
         .unwrap();
+    job.record.as_ref().unwrap().started(child.pid());
     job.owner_stop.cancel();
-    let output = collect(
-        child,
-        Instant::now() + LIFETIME,
-        job,
-        rig.pool.clone(),
-        true,
-    )
-    .await
-    .unwrap();
+    let output = collect(child, deadline, job, rig.pool.clone(), true)
+        .await
+        .unwrap();
     assert_eq!(output.status, Status::ReapUnconfirmed);
-    tokio::pin!(released);
     tokio::time::pause();
-    tokio::time::advance(Duration::from_mins(16)).await;
-    assert!(released.as_mut().now_or_never().is_none());
+    let cutoff = deadline + Duration::from_mins(15);
+    tokio::time::advance(cutoff - Instant::now() - Duration::from_millis(1)).await;
+    assert!(output.expires < Instant::now());
+    let owner = rig.owner.0;
+    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(rig.pool.blocking_job(owner).is_none());
+    assert!(rig.pool.expire_one(owner).is_some());
+    assert!(rig.pool.expire_one(owner).is_none());
+    assert_eq!(rig.pool.slots.available_permits(), 63);
+    assert_eq!(rig.pool.supervisor.live_count(), 1);
+    {
+        let mut replacement = rig.pool.owners.lock();
+        let seat = replacement.get_mut(&owner).unwrap();
+        seat.epoch += 1;
+        seat.jobs.insert("test".into(), (cutoff + LIFETIME, None));
+    }
     tokio::time::resume();
     tokio::fs::write(gate, []).await.unwrap();
     let all = rig.pool.slots.acquire_many(64);
     drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
     rig.drained();
     assert!(recorded(&store).await);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_mins(14)).await;
-    assert!(released.as_mut().now_or_never().is_none());
-    tokio::time::advance(Duration::from_mins(1)).await;
-    timeout(Duration::from_secs(1), released).await.unwrap();
+    assert!(rig.pool.blocking_job(owner).is_some());
+}
+
+#[tokio::test]
+async fn unconfirmed_job_has_no_final_output() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let key = Key {
+        owner: rig.owner,
+        id: "unconfirmed".into(),
+    };
+    jobs.results.push_back((
+        key.clone(),
+        Output {
+            expires: Instant::now() + RETENTION,
+            agent: true,
+            status: Status::ReapUnconfirmed,
+            stdout: "partial".into(),
+            stderr: "partial".into(),
+            stdout_cut: true,
+            stderr_cut: true,
+        },
+    ));
+    for stop in [false, true] {
+        let job = jobs.agent_snapshot(&key, stop).unwrap();
+        assert_eq!(job.status, JobStatus::ReapUnconfirmed);
+        assert!(job.stdout.is_empty() && job.stderr.is_empty());
+        assert!(!job.stdout_cut && !job.stderr_cut);
+    }
 }
 
 #[tokio::test]
@@ -683,6 +733,7 @@ async fn queued_wake_rechecks_owner_epoch_and_revocation() {
     let (tx, _rx) = mpsc::channel(1);
     let stop = rig.revoked.clone();
     let seat = Seat {
+        jobs: HashMap::new(),
         epoch,
         worktree: None,
         stop,

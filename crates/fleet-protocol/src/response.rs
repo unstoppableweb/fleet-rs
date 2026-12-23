@@ -43,6 +43,15 @@ pub enum JobStatus {
     ReapUnconfirmed,
 }
 
+impl std::fmt::Display for JobStatus {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReapUnconfirmed => fmt.write_str("end not known"),
+            status => std::fmt::Debug::fmt(status, fmt),
+        }
+    }
+}
+
 /// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
@@ -928,7 +937,10 @@ pub enum ResponseBody {
     /// Durable session totals and a bounded page of turn usage.
     SessionUsage(SessionUsage),
     /// The broker's JSON result, including any tool error.
-    ToolResult { text: String, is_error: bool },
+    ToolResult {
+        text: String,
+        is_error: bool,
+    },
     /// Answer to `list_session_mcp_servers`.
     SessionMcpServers(SessionMcpServers),
     SessionMcpToolResult(
@@ -1020,6 +1032,7 @@ pub enum ResponseBody {
     McpServers(Vec<McpServerEntry>),
     /// Answer to managed MCP server read and mutation requests.
     McpServer(McpServerEntry),
+    RemovalWarning(String),
 }
 
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";

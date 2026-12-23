@@ -115,7 +115,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 mod held_input;
-pub(super) mod job_hold;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
@@ -170,9 +169,9 @@ const _: () = assert!(
 );
 /// How long after `close` returned the adapter may take to report `Exited`.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
-/// Codex can spend 6 s on teardown RPCs, then 9 s stopping a retired
+/// Codex can spend 30 s awaiting shared teardown, then 9 s stopping a retired
 /// app-server. Its sessions must not fail while awaiting that stop barrier.
-const CODEX_EXIT_GRACE: Duration = Duration::from_secs(16);
+const CODEX_EXIT_GRACE: Duration = Duration::from_secs(40);
 /// How long a session whose turn is running gets, at daemon shutdown, to end
 /// that turn cleanly after the interrupt (both the call and the wait for the
 /// harness to report the end), before the process is closed regardless.
@@ -268,6 +267,8 @@ pub(super) enum ClosePolicy {
     IdleOnly,
     Unused,
     RequestPark(OpenOrigin),
+    Restart(OpenOrigin),
+    KeepJobs,
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
     /// Park the old harness of a harness handoff: an idle session only, but
@@ -431,13 +432,14 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
 
 struct PendingReportSteer {
     identity: steer::Identity,
     acceptance: Acceptance,
-    deadline: Instant,
+    deadline: Option<Instant>,
     reply: Reply<ReportSteerOutcome>,
 }
 
@@ -494,10 +496,6 @@ pub(super) struct ExpireWait {
 /// pays for a command channel block of `size_of::<Command>() * 32`, so the
 /// enum is kept to a couple of words.
 pub(super) enum Command {
-    HoldJob {
-        id: String,
-        reply: Reply<job_hold::Hold>,
-    },
     #[cfg(test)]
     ReadActiveTurn(oneshot::Sender<Option<TurnId>>),
     StartTurn(Box<StartTurnCmd>),
@@ -1329,6 +1327,7 @@ impl Registration {
     }
 
     fn unregister(&mut self) {
+        self.live.set_phase(Phase::Closing);
         let close = self.live.acp_close.lock();
         self.env.index.remove_live(&self.live);
         drop(close);
@@ -1507,7 +1506,6 @@ pub(super) struct Actor {
     handoff_run: Option<Box<HandoffRun>>,
     /// Keep the delegate live across task clear, before its native follow-up starts.
     background_followup: bool,
-    job_holds: job_hold::Holds,
     background_grace: Option<Box<BackgroundGrace>>,
     reclaiming: bool,
     /// Restart timestamp carried by a start that has not announced its turn.
@@ -1795,7 +1793,6 @@ impl Actor {
             buffered_history_checkpoint: false,
             handoff_run: None,
             background_followup: false,
-            job_holds: job_hold::Holds::default(),
             background_grace: None,
             reclaiming: false,
             pending_restart_continuation: None,
@@ -1904,7 +1901,6 @@ impl Actor {
             let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
             tokio::select! {
                 biased;
-                () = self.job_holds.released(), if !self.job_holds.is_empty() => self.refresh_job_pin(),
                 () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
                     self.reclaiming = true;
                     let (reply, _unused) = oneshot::channel();
@@ -1915,8 +1911,8 @@ impl Actor {
                         grace.at = Instant::now() + Duration::from_secs(1);
                     }
                 }
-                () = sleep_until_opt(self.report_steer.as_ref().map(|steer| steer.deadline)) => {
-                    Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
+                () = sleep_until_opt(self.report_steer.as_ref().and_then(|steer| steer.deadline)) => {
+                    Box::pin(self.finish_report_steer(false)).await;
                 }
                 () = sleep_until_opt(self.model_report_retry.as_ref().map(|retry| retry.at)) => {
                     if let Some(retry) = self.model_report_retry.take()
@@ -2433,9 +2429,6 @@ impl Actor {
                 Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
                 // Nobody reads a link announced while the session is ending.
                 Command::LinkChild { .. } | Command::NoteDelegation { .. } => {}
-                Command::HoldJob { reply, .. } => {
-                    let _ = reply.send(Err(CallError::Gone));
-                }
                 Command::Notice { reply, .. } => {
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(CallError::Gone));
@@ -2642,7 +2635,6 @@ impl Actor {
             Command::Endpoint(c) => self.change_endpoint(c).await,
             Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
             Command::LinkChild { child } => self.emitter.emit(EventKind::ChildLinked { child }),
-            Command::HoldJob { id, reply } => self.hold_job(&id, reply),
             Command::NoteDelegation { turn } => {
                 if let Some(active) = self.turn.as_mut() {
                     active.note_delegation(turn);
@@ -2741,7 +2733,9 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     return;
                 }
-                let policy = if let ClosePolicy::RequestPark(origin) = policy {
+                let policy = if let ClosePolicy::RequestPark(origin)
+                | ClosePolicy::Restart(origin) = policy
+                {
                     if let Err(error) = self
                         .env
                         .check_harness_launch(&self.live.row.lock().harness, origin)
@@ -2749,7 +2743,11 @@ impl Actor {
                         let _ = reply.send(Err(error.into()));
                         return;
                     }
-                    ClosePolicy::IdleOnly
+                    if origin == OpenOrigin::Person || matches!(policy, ClosePolicy::Restart(_)) {
+                        ClosePolicy::KeepJobs
+                    } else {
+                        ClosePolicy::IdleOnly
+                    }
                 } else {
                     policy
                 };
@@ -2930,7 +2928,7 @@ impl Actor {
             Some(ServiceError::unsupported(
                 "session cannot resume its conversation after changing authentication",
             ))
-        } else if self.live.has_background_work() || !self.live.handle.parkable() {
+        } else if self.live.background.load(Ordering::Relaxed) || !self.live.handle.parkable() {
             Some(ServiceError::conflict(
                 "session has background work or cannot be parked right now",
             ))
@@ -2947,7 +2945,7 @@ impl Actor {
         }
         self.endpoint_change = Some(command);
         let (reply, mut result) = oneshot::channel();
-        self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+        self.close(CloseMode::Park, ClosePolicy::KeepJobs, reply, None, None)
             .await;
         if self.closing.is_none() && !self.finished {
             // A close failure leaves the old live process and row intact.
@@ -5404,7 +5402,7 @@ impl Actor {
 
     fn can_restart_for_plugins(&self) -> bool {
         self.live.resumable.load(Ordering::Relaxed)
-            && !self.live.has_background_work()
+            && !self.live.background.load(Ordering::Relaxed)
             && self.live.delegates.load(Ordering::Relaxed) == 0
             && self.live.handle.parkable()
     }
@@ -5660,7 +5658,8 @@ impl Actor {
     fn restart_blocker(&self) -> Option<&'static str> {
         if !self.live.resumable.load(Ordering::Relaxed) {
             Some("cannot be resumed once it is stopped")
-        } else if self.live.has_background_work() || self.live.delegates.load(Ordering::Relaxed) > 0
+        } else if self.live.background.load(Ordering::Relaxed)
+            || self.live.delegates.load(Ordering::Relaxed) > 0
         {
             Some("is busy with background work")
         } else if !self.live.handle.parkable() {
@@ -6168,7 +6167,11 @@ impl Actor {
                 )
                 .await;
                 let verdict = match result {
-                    Ok(Ok(())) => {
+                    Ok(Err(_)) => not_submitted,
+                    Err(_) if request.method == steer::Method::NativeWait => {
+                        steer::Verdict::Unresolved
+                    }
+                    _ => {
                         self.report_steer = Some(Box::new(PendingReportSteer {
                             identity,
                             acceptance: Acceptance {
@@ -6180,13 +6183,12 @@ impl Actor {
                                 input: request.input,
                                 reports: request.reports,
                             },
-                            deadline: Instant::now() + STEER_ECHO_BUDGET,
+                            deadline: (request.method == steer::Method::NativeWait)
+                                .then(|| Instant::now() + STEER_ECHO_BUDGET),
                             reply,
                         }));
                         return;
                     }
-                    Ok(Err(_)) => not_submitted,
-                    Err(_) => steer::Verdict::Unresolved,
                 };
                 self.forget_echo(echo);
                 verdict
@@ -6200,7 +6202,7 @@ impl Actor {
             _ => not_submitted,
         };
         let result = self.resolve_report_steer(identity, verdict).await;
-        self.note_report_steer_result(identity.turn(), &request.reports, result);
+        self.note_report_steer_result(identity, &request.reports, result);
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
@@ -6211,7 +6213,7 @@ impl Actor {
         if !self.has_turn(turn)
             || pending.identity.turn() != turn
             || pending.identity.steer != steer.as_uuid()
-            || Instant::now() >= pending.deadline
+            || pending.deadline.is_some_and(|end| Instant::now() >= end)
         {
             return;
         }
@@ -6238,31 +6240,68 @@ impl Actor {
             self.resolve_report_steer(identity, steer::Verdict::Unresolved)
                 .await
         };
-        self.note_report_steer_result(identity.turn(), &reports, result);
+        self.note_report_steer_result(identity, &reports, result);
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
-    async fn finish_report_steer(&mut self, verdict: steer::Verdict) {
+    async fn finish_report_steer(&mut self, completed: bool) {
         if let Some(pending) = self.report_steer.take() {
+            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
+            let verdict = if retry {
+                steer::Verdict::CodexEndedWithoutEcho
+            } else {
+                steer::Verdict::Unresolved
+            };
+            if retry {
+                let store = self.env.deps.store.clone();
+                let shutdown = self.env.deps.shutdown.clone();
+                let identity = pending.identity;
+                tokio::spawn(async move {
+                    let command = steer_write(steer::Write::Resolve { identity, verdict });
+                    let mut write = std::pin::pin!(store.write(command));
+                    let release = async {
+                        let result = tokio::select! {
+                            result = &mut write => result,
+                            () = tokio::time::sleep(STEER_WRITE_BUDGET) => {
+                                tracing::warn!(parent = %identity.parent, "Codex report release still pending");
+                                write.await
+                            }
+                        };
+                        if result.is_err() {
+                            let read = store.read(move |conn| steer::resolution(conn, identity));
+                            let resolution = read.await.ok().flatten();
+                            return resolution.unwrap_or(steer::Resolution::Unresolved);
+                        }
+                        steer::Resolution::Released
+                    };
+                    if let Some(result) = shutdown.run_until_cancelled(release).await {
+                        let outcome = match result {
+                            steer::Resolution::Released => ReportSteerOutcome::ReleasedWithoutEcho,
+                            other => ReportSteerOutcome::Resolved(other),
+                        };
+                        let _ = pending.reply.send(Ok(outcome));
+                    }
+                });
+                return;
+            }
             let result = self.resolve_report_steer(pending.identity, verdict).await;
-            self.note_report_steer_result(
-                pending.identity.turn(),
-                &pending.acceptance.reports,
-                result,
-            );
+            self.note_report_steer_result(pending.identity, &pending.acceptance.reports, result);
             let _ = pending.reply.send(Ok(ReportSteerOutcome::Resolved(result)));
         }
     }
 
     fn note_report_steer_result(
         &mut self,
-        turn: TurnId,
+        identity: steer::Identity,
         reports: &[GenerationId],
         result: steer::Resolution,
     ) {
+        let turn = identity.turn();
         if result == steer::Resolution::Unresolved && self.has_turn(turn) {
             self.unresolved_report_turn = Some(turn);
-            if let Some(hooks) = self.env.hooks() {
+            if identity.method == steer::Method::NativeWait
+                && let Some(hooks) = self.env.hooks()
+            {
                 hooks.report_steer_unresolved(self.id, turn, reports);
             }
         }
@@ -6906,7 +6945,7 @@ impl Actor {
         if failing {
             let _ = reply.send(Err(ServiceError::conflict("test: the park fails").into()));
         } else {
-            self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+            self.close(CloseMode::Park, ClosePolicy::KeepJobs, reply, None, None)
                 .await;
         }
         if let Ok(Err(error)) = refused.try_recv() {
@@ -7477,6 +7516,11 @@ impl Actor {
                 return;
             }
         }
+        let check_jobs = matches!(policy, ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout);
+        let policy = match policy {
+            ClosePolicy::KeepJobs => ClosePolicy::IdleOnly,
+            other => other,
+        };
         if matches!(
             policy,
             ClosePolicy::Stop | ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout
@@ -7509,7 +7553,7 @@ impl Actor {
                     "session cannot be resumed after parking; stop it instead",
                 ))
             } else if mode == CloseMode::Park
-                && (self.live.has_background_work() || !self.live.handle.parkable())
+                && (self.live.background.load(Ordering::Relaxed) || !self.live.handle.parkable())
             {
                 Some(ServiceError::conflict(
                     "session has background work and cannot be parked right now",
@@ -7541,6 +7585,7 @@ impl Actor {
         }
         if let Some(stopping) = tree_stop {
             stopping.announce(&self.env);
+            self.live.handle.begin_tree_stop(stopping.started);
         }
         let usage = if mode == CloseMode::Stop
             && matches!(policy, ClosePolicy::Stop | ClosePolicy::Force)
@@ -7600,16 +7645,16 @@ impl Actor {
             return;
         }
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
-        let closing = !stale()
-            && self.live.with_shown_row(|_| {
-                if stale() {
-                    return false;
-                }
-                self.live.set_phase(Phase::Closing);
-                true
-            });
-        if !closing {
-            let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
+        let closing = self.live.with_shown_row(|_| {
+            if stale() {
+                return Err(crate::credentials::authority_unsettled());
+            }
+            self.env
+                .index
+                .begin_close(&self.live, mode == CloseMode::Park && check_jobs)
+        });
+        if let Err(error) = closing {
+            let _ = reply.send(Err(error.into()));
             return;
         }
         self.close_started = Some(started);
@@ -7637,6 +7682,8 @@ impl Actor {
         }
         #[cfg(test)]
         self.env.close_started_gate.pause(self.id).await;
+        #[cfg(feature = "test-support")]
+        self.env.close_pauses.job_closing.pause(self.id).await;
         if mode == CloseMode::Stop || policy == ClosePolicy::Handoff {
             self.env.jobs.stop(self.id).await;
         }
@@ -8204,10 +8251,10 @@ impl Actor {
             } => {
                 if !self.closing_report_wait()
                     && self.unresolved_report_turn != Some(turn)
-                    && self
-                        .report_steer
-                        .as_ref()
-                        .is_none_or(|pending| pending.identity.turn() != turn)
+                    && self.report_steer.as_ref().is_none_or(|pending| {
+                        pending.identity.turn() != turn
+                            || pending.identity.method == steer::Method::CodexTransport
+                    })
                 {
                     Box::pin(self.on_turn_ended(turn, outcome, usage, TurnEndSource::AdapterLocal))
                         .await;
@@ -10029,7 +10076,10 @@ impl Actor {
             .as_ref()
             .is_some_and(|pending| pending.identity.turn() == turn)
         {
-            Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
+            let completed = source == TurnEndSource::Provider
+                && outcome == TurnOutcome::Completed
+                && self.closing.is_none();
+            Box::pin(self.finish_report_steer(completed)).await;
         }
         // The model the stopped turn ran on, before the turn closes (the
         // row's model may have changed since the turn started).
@@ -11507,7 +11557,7 @@ impl Actor {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
         if self.report_steer.is_some() {
-            Box::pin(self.finish_report_steer(steer::Verdict::Unresolved)).await;
+            Box::pin(self.finish_report_steer(false)).await;
         }
         let _history = self.env.source_uses.invalidate(self.id).await;
         for item in self.stream.take_tool_approval_displays() {

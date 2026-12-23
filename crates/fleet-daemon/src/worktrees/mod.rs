@@ -31,9 +31,7 @@
 //!   (refusing new leases) atomically with checking the lease count, so no
 //!   session can slip in between the check and the removal.
 //! * **Removal.** Rename into the trash, hand to the shared
-//!   [`fleet_git::Reaper`], delete the row, and *debounce* `git worktree
-//!   prune` per mirror (it is O(worktrees)); `create` flushes a pending prune
-//!   only when it reuses a user-chosen slug or branch.
+//!   [`fleet_git::Reaper`] with the proven registration, then delete the row.
 //! * **Cancellation.** Mutations run as detached tasks, so a client that
 //!   disconnects mid-request cannot leave a half-applied operation behind.
 
@@ -161,6 +159,8 @@ struct Inner {
     state: RwLock<Index>,
     /// Canonical checkout root, fixed when the service is constructed.
     owned_root: PathBuf,
+    #[cfg(feature = "test-support")]
+    unresolved_worktrees_root: std::sync::atomic::AtomicBool,
     /// Flips to `true` once the index is loaded.
     ready: watch::Sender<bool>,
     /// A failed boot read must never advertise a complete empty hint snapshot.
@@ -332,6 +332,8 @@ impl WorktreeService {
                 deps: deps.clone(),
                 state: RwLock::new(Index::default()),
                 owned_root,
+                #[cfg(feature = "test-support")]
+                unresolved_worktrees_root: std::sync::atomic::AtomicBool::new(false),
                 ready: watch::channel(false).0,
                 index_complete: std::sync::atomic::AtomicBool::new(false),
                 scheduler: StatusScheduler::with_diff_inputs(runner, concurrency, tx, diff_inputs),
@@ -777,6 +779,25 @@ impl WorktreeService {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn set_unresolved_worktrees_root(&self, unresolved: bool) {
+        self.inner
+            .unresolved_worktrees_root
+            .store(unresolved, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Holds the project's order lock: a removal stops between its check and
+    /// its record. Also returns whether one waits there.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_order(
+        &self,
+        project: ProjectId,
+    ) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
+        let guard = self.inner.order_lock(project).await;
+        let waits = guard.contended();
+        (guard, waits)
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn index_held(&self) -> bool {
         self.inner.state.try_write().is_none()
     }
@@ -947,7 +968,7 @@ impl WorktreeService {
     /// refusal or failure unless the caller had set it with
     /// [`WorktreeService::set_draining`]. With `force`, held leases do not
     /// block: the caller is expected to have drained and stopped the sessions.
-    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
         let inner = Arc::clone(&self.inner);
         ledger::detached(async move { inner.remove(id, force).await }).await
     }

@@ -34,11 +34,156 @@ const DEL_ACC: u32 = win_fs::DELETE | PROBE_ACC;
 const READ_CTRL: u32 = win_fs::FILE_GENERIC_READ | win_fs::READ_CONTROL;
 
 #[cfg(test)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HighFileIdMode {
+    Off,
+    All,
+    Except(StableFileId),
+}
+
+const OVERALL_WAIT_CAP: Duration = Duration::from_secs(2);
+const STEP_WAIT_BUDGET: Duration = win_ipc_acl::SHARING_RETRY_BUDGET;
+#[derive(Clone, Copy)]
+struct WaitBudget(Duration, Option<Duration>);
+thread_local! {
+    static WAIT_BUDGET: Cell<Option<WaitBudget>> = const { Cell::new(None) };
+}
+struct BudgetScope(u8);
+impl Drop for BudgetScope {
+    fn drop(&mut self) {
+        WAIT_BUDGET.with(|c| match (self.0, c.get()) {
+            (1, _) => c.set(None),
+            (2, Some(WaitBudget(o, _))) => c.set(Some(WaitBudget(o, None))),
+            _ => {}
+        });
+    }
+}
+fn with_budget(overall: Option<Duration>, step: Option<Duration>) -> BudgetScope {
+    WAIT_BUDGET.with(|c| match c.get() {
+        None => {
+            let cap = overall.unwrap_or(OVERALL_WAIT_CAP);
+            c.set(Some(WaitBudget(cap, step.map(|s| s.min(cap)))));
+            BudgetScope(1)
+        }
+        Some(WaitBudget(o, None)) if step.is_some() => {
+            c.set(Some(WaitBudget(o, step.map(|s| s.min(o)))));
+            BudgetScope(2)
+        }
+        Some(_) => BudgetScope(0),
+    })
+}
+pub(super) fn with_migration_wait_budget<T>(f: impl FnOnce() -> T) -> T {
+    let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+    f()
+}
+fn remaining_wait() -> Duration {
+    WAIT_BUDGET.with(|c| match c.get() {
+        Some(WaitBudget(o, s)) => s.map_or(o, |s| s.min(o)),
+        None => STEP_WAIT_BUDGET,
+    })
+}
+fn consume_wait(d: Duration) {
+    WAIT_BUDGET.with(|c| {
+        c.set(c.get().map(|WaitBudget(o, s)| {
+            WaitBudget(o.saturating_sub(d), s.map(|x| x.saturating_sub(d)))
+        }));
+    });
+}
+fn spend_wait(delay_ms: &mut u64, pause: &mut impl FnMut(Duration)) -> bool {
+    let rem = remaining_wait();
+    if rem.is_zero() {
+        return false;
+    }
+    // The initial yield_now() is not charged against the wait budget.
+    if *delay_ms == 0 {
+        std::thread::yield_now();
+        *delay_ms = 1;
+        return true;
+    }
+    let sleep_for = Duration::from_millis(*delay_ms).min(rem);
+    let t0 = Instant::now();
+    pause(sleep_for);
+    consume_wait(t0.elapsed().max(sleep_for));
+    *delay_ms = (*delay_ms * 2).min(25);
+    !remaining_wait().is_zero()
+}
+
+#[cfg(test)]
 thread_local! {
     static FORCE_NO_STREAMS: Cell<bool> = const { Cell::new(false) };
     static FORCE_NO_DIR_ADS: Cell<bool> = const { Cell::new(false) };
+    static FORCE_REFS_VOLUME: Cell<bool> = const { Cell::new(false) };
     static FORCE_SYNC_DIR_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
     static FORCE_FILE_SYNC_ERR: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static FORCE_SYNC_DELAY_MS: Cell<u64> = const { Cell::new(0) };
+    static FORCE_HIGH_FILE_ID: Cell<HighFileIdMode> = const { Cell::new(HighFileIdMode::Off) };
+    static ZERO_SLEEP_RETRY: Cell<bool> = const { Cell::new(false) };
+    static INJECT_TARGET: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static INJECT_OPEN_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_ADS_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_ADS_READ_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_READ_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static INJECT_ANY_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static IN_POST_OPEN_RECHECK: Cell<bool> = const { Cell::new(false) };
+    static POST_OPEN_RECHECK_HIT: Cell<bool> = const { Cell::new(false) };
+    static INJECT_DELETE_ERR: Cell<(i32, usize)> = const { Cell::new((0, 0)) };
+    static OP_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static PRE_RETRY_PAUSE_MS: Cell<u64> = const { Cell::new(0) };
+    static ON_DELETE_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static ON_OPEN_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static ON_DOTGEN_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static ON_DOTGEN_REOPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn try_mut_op(leaf: &OsStr, op: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        OP_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        take_injected_os_err(&INJECT_DELETE_ERR, Some(leaf))?;
+    }
+    let _ = leaf;
+    op()
+}
+
+fn check_retry_budget(last_err: &mut Option<io::Error>, p: &Path, op: &'static str) -> Result<()> {
+    #[cfg(test)]
+    if last_err.is_some() {
+        let ms = PRE_RETRY_PAUSE_MS.with(|c| c.replace(0));
+        if ms > 0 {
+            consume_wait(Duration::from_millis(ms));
+        }
+    }
+    if let Some(prev) = last_err.take()
+        && remaining_wait().is_zero()
+    {
+        return Err(error(p, op, prev));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn take_injected_os_err(
+    slot: &'static std::thread::LocalKey<Cell<(i32, usize)>>,
+    leaf: Option<&OsStr>,
+) -> io::Result<()> {
+    if let Some(want) = INJECT_TARGET.with(Cell::get)
+        && leaf != Some(OsStr::new(want))
+    {
+        return Ok(());
+    }
+    let code = slot.with(|c| {
+        let (code, rem) = c.get();
+        if rem > 0 {
+            c.set((code, rem - 1));
+            Some(code)
+        } else {
+            None
+        }
+    });
+    match code {
+        Some(c) => Err(io::Error::from_raw_os_error(c)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -51,7 +196,16 @@ fn take_fault(slot: &'static std::thread::LocalKey<Cell<Option<&'static str>>>, 
         hit
     })
 }
+#[cfg(test)]
+fn test_sync_delay() {
+    let ms = FORCE_SYNC_DELAY_MS.with(Cell::get);
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
 fn sync_file(file: &File, path: &Path, op: &'static str) -> Result<()> {
+    #[cfg(test)]
+    test_sync_delay();
     #[cfg(test)]
     if take_fault(&FORCE_FILE_SYNC_ERR, op) {
         return Err(error(path, op, io::Error::other("injected file sync err")));
@@ -81,23 +235,116 @@ pub(super) fn sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 const OE: ChildDisposition = ChildDisposition::OpenExisting;
+const MAX_SHARING_ATTEMPTS: usize = 16;
+
+fn is_sharing_conflict(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn pause_wait(d: Duration) {
+    #[cfg(test)]
+    if ZERO_SLEEP_RETRY.with(Cell::get) {
+        return;
+    }
+    std::thread::sleep(d);
+}
+
+fn retry_sharing_with<T>(
+    step_cap: Duration,
+    max_attempts: usize,
+    mut pause: impl FnMut(Duration),
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let _step = with_budget(None, Some(step_cap));
+    let (mut attempts, mut delay_ms) = (0usize, 0u64);
+    loop {
+        attempts += 1;
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(err) if is_sharing_conflict(&err) && attempts < max_attempts => {
+                if !spend_wait(&mut delay_ms, &mut pause) {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn retry_sharing_open<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_sharing_with(STEP_WAIT_BUDGET, MAX_SHARING_ATTEMPTS, pause_wait, op)
+}
+
 fn open_file(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
-    win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::File)
+    let leaf = name.as_ref();
+    retry_sharing_open(|| {
+        #[cfg(test)]
+        if let Err(err) = take_injected_os_err(&INJECT_OPEN_ERR, Some(leaf)) {
+            if let Some(cb) = ON_OPEN_RETRY.with(|c| c.borrow_mut().take()) {
+                cb();
+            }
+            return Err(err);
+        }
+        win_fs::open_child_no_follow(dir, leaf, acc, share, OE, ChildKind::File)
+    })
 }
 fn open_dir(dir: &File, name: impl AsRef<OsStr>, share: u32) -> io::Result<File> {
-    let acc = win_fs::DIR_READ_ACCESS;
-    win_fs::open_child_no_follow(dir, name.as_ref(), acc, share, OE, ChildKind::Directory)
+    let (leaf, acc) = (name.as_ref(), win_fs::DIR_READ_ACCESS);
+    retry_sharing_open(|| {
+        win_fs::open_child_no_follow(dir, leaf, acc, share, OE, ChildKind::Directory)
+    })
 }
 fn open_any(dir: &File, name: impl AsRef<OsStr>, acc: u32) -> io::Result<File> {
-    win_fs::open_child_no_follow(dir, name.as_ref(), acc, SHARE_ALL, OE, ChildKind::Any)
+    let leaf = name.as_ref();
+    retry_sharing_open(|| {
+        #[cfg(test)]
+        if IN_POST_OPEN_RECHECK.with(Cell::get) {
+            POST_OPEN_RECHECK_HIT.with(|c| c.set(true));
+            take_injected_os_err(&INJECT_ANY_ERR, Some(leaf))?;
+        }
+        win_fs::open_child_no_follow(dir, leaf, acc, SHARE_ALL, OE, ChildKind::Any)
+    })
 }
 fn create_child(dir: &File, name: impl AsRef<OsStr>, acc: u32, share: u32) -> io::Result<File> {
-    win_ipc_acl::create_private_child_file_in(dir, name.as_ref(), acc, share)
+    let leaf = name.as_ref();
+    retry_sharing_open(|| win_ipc_acl::create_private_child_file_in(dir, leaf, acc, share))
+}
+
+const REFS_UNSUPPORTED: &str = "the backup folder is on ReFS; move the data folder to NTFS";
+
+fn is_refs_volume(handle: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    if FORCE_REFS_VOLUME.with(Cell::get) {
+        return Ok(true);
+    }
+    win_fs::volume_is_refs(handle)
+}
+
+pub(super) fn refs_unsupported_err() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, REFS_UNSUPPORTED)
+}
+
+fn require_not_refs(handle: &File) -> io::Result<()> {
+    if is_refs_volume(handle)? {
+        return Err(refs_unsupported_err());
+    }
+    Ok(())
+}
+
+fn stable_id_of(file: &File) -> io::Result<StableFileId> {
+    let stable = win_fs::file_identity(file)?.stable_id()?;
+    #[cfg(test)]
+    let stable = match FORCE_HIGH_FILE_ID.with(Cell::get) {
+        HighFileIdMode::All => (stable.0, stable.1 | (1u128 << 64)),
+        HighFileIdMode::Except(parent) if stable != parent => (stable.0, stable.1 | (1u128 << 64)),
+        HighFileIdMode::Off | HighFileIdMode::Except(_) => stable,
+    };
+    Ok(stable)
 }
 
 fn id_from_stable(stable: win_fs::StableFileId) -> io::Result<Identity> {
     let inode = u64::try_from(stable.1)
-        .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "128-bit file ID exceeds u64"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, REFS_UNSUPPORTED))?;
     Ok(Identity {
         device: stable.0,
         inode,
@@ -106,7 +353,7 @@ fn id_from_stable(stable: win_fs::StableFileId) -> io::Result<Identity> {
 }
 
 fn handle_identity(file: &File) -> io::Result<(StableFileId, Identity)> {
-    let stable = win_fs::file_identity(file)?.stable_id()?;
+    let stable = stable_id_of(file)?;
     Ok((stable, id_from_stable(stable)?))
 }
 fn require_named_streams(handle: &File) -> io::Result<()> {
@@ -135,12 +382,12 @@ fn classify_generation(b: &[u8]) -> io::Result<DirGen> {
     if let Some(id) = decode_generation(b) {
         Ok(DirGen::Valid(id))
     } else if b.is_empty() || (b.len() < 17 && b[0] == 2) {
-        Ok(DirGen::Incomplete)
+        Ok(DirGen::Incomplete(None))
     } else {
         Err(invalid("malformed ownership generation"))
     }
 }
-fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
+fn open_ads_once(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
     #[cfg(test)]
     if is_dir && FORCE_NO_DIR_ADS.with(Cell::get) {
         return Err(io::Error::new(
@@ -148,18 +395,31 @@ fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Resu
             "dir streams unsupported",
         ));
     }
+    #[cfg(test)]
+    if !is_dir {
+        take_injected_os_err(&INJECT_ADS_ERR, Some(OsStr::new("file-ads")))?;
+    }
     let _ = is_dir;
     win_fs::open_handle_ads(handle, GEN_STREAM, acc, SHARE_ALL, create_new)
 }
+fn open_ads(handle: &File, is_dir: bool, acc: u32, create_new: bool) -> io::Result<File> {
+    retry_sharing_open(|| open_ads_once(handle, is_dir, acc, create_new))
+}
 fn read_ads_bytes(handle: &File, is_dir: bool) -> io::Result<Option<Vec<u8>>> {
-    let s = match open_ads(handle, is_dir, win_fs::FILE_READ_DATA, false) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut buf = Vec::with_capacity(18);
-    s.take(18).read_to_end(&mut buf)?;
-    Ok(Some(buf))
+    retry_sharing_open(|| {
+        let s = match open_ads_once(handle, is_dir, win_fs::FILE_READ_DATA, false) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut buf = Vec::with_capacity(18);
+        s.take(18).read_to_end(&mut buf)?;
+        #[cfg(test)]
+        if !is_dir {
+            take_injected_os_err(&INJECT_ADS_READ_ERR, Some(OsStr::new("file-ads")))?;
+        }
+        Ok(Some(buf))
+    })
 }
 fn read_ads_generation(handle: &File, is_dir: bool) -> io::Result<Option<Uuid>> {
     Ok(read_ads_bytes(handle, is_dir)?.and_then(|b| decode_generation(&b)))
@@ -168,7 +428,10 @@ fn stamp_ads(handle: &File, is_dir: bool, token: Uuid, recover: bool) -> io::Res
     let acc = win_fs::FILE_WRITE_DATA | if recover { win_fs::FILE_READ_DATA } else { 0 };
     let mut s = open_ads(handle, is_dir, acc, !recover)?;
     if recover {
-        if classify_generation(&read_bounded_from_zero(&s, 18)?)? != DirGen::Incomplete {
+        if !matches!(
+            classify_generation(&read_bounded_from_zero(&s, 18)?)?,
+            DirGen::Incomplete(_)
+        ) {
             return Err(invalid("existing generation is not incomplete"));
         }
         s.set_len(0)?;
@@ -181,7 +444,7 @@ fn stamp_ads(handle: &File, is_dir: bool, token: Uuid, recover: bool) -> io::Res
 enum DirGen {
     Missing,
     Valid(Uuid),
-    Incomplete,
+    Incomplete(Option<StableFileId>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirGenMode {
@@ -212,17 +475,24 @@ fn inspect_dir_generation(dir: &File, live: &LiveFiles) -> io::Result<(DirGen, D
                 Err(e) => return Err(e),
             };
             verify_private_handle(&file, false)?;
-            if live.protects(handle_identity(&file)?.1)? {
+            let (dot_stable, dot_id) = handle_identity(&file)?;
+            if live.protects(dot_id)? {
                 return Err(invalid(".generation aliases live file"));
             }
             let b = read_bounded_from_zero(&file, 18)?;
-            Ok((classify_generation(&b)?, DirGenMode::DotGeneration))
+            let state = match classify_generation(&b)? {
+                DirGen::Incomplete(_) => DirGen::Incomplete(Some(dot_stable)),
+                other => other,
+            };
+            Ok((state, DirGenMode::DotGeneration))
         }
         Err(e) => Err(e),
     }
 }
 
 fn sync_lock(lock: &LockedNamespace, path: &Path, op: &'static str) -> Result<()> {
+    #[cfg(test)]
+    test_sync_delay();
     #[cfg(test)]
     if take_fault(&FORCE_SYNC_DIR_ERR, op) {
         return Err(error(path, op, io::Error::other("injected dir sync err")));
@@ -265,26 +535,31 @@ type Hook<'a> = &'a mut dyn FnMut(Boundary, &Path) -> Result<()>;
 fn stamp_dir_generation(
     dir: &File,
     m: DirGenMode,
-    recover: bool,
+    prior: DirGen,
     p: &Path,
     lock: &LockedNamespace,
     live: &LiveFiles,
     hook: Hook<'_>,
 ) -> Result<Identity> {
-    let (token, (_, mut id)) = (Uuid::now_v7(), handle_identity(dir).bctx(p, "ns id")?);
+    let token = Uuid::now_v7();
+    let mut id = id_from_stable(stable_id_of(dir).bctx(p, "ns id")?)?;
     match m {
-        DirGenMode::Ads => stamp_ads(dir, true, token, recover).bctx(p, "stamp dir generation")?,
+        DirGenMode::Ads => stamp_ads(dir, true, token, matches!(prior, DirGen::Incomplete(_)))
+            .bctx(p, "stamp dir generation")?,
         DirGenMode::DotGeneration => {
             let (gp, np) = (p.join(DOT_GEN), p.join("registry.next"));
             if let Some((old, _, _, _)) =
                 open_verified_file(dir, p, OsStr::new("registry.next"), DEL_ACC, live)?
             {
-                win_fs::delete_handle(&old).bctx(&np, "reclaim .generation scratch")?;
+                retry_sharing_open(|| {
+                    try_mut_op(OsStr::new("registry.next"), || win_fs::delete_handle(&old))
+                })
+                .bctx(&np, "reclaim .generation scratch")?;
                 drop(old);
             }
             let rw = win_fs::FILE_READ_DATA | win_fs::FILE_WRITE_DATA;
             let mut f = create_child(dir, "registry.next", rw, SHARE_ALL).bctx(&np, "stage gen")?;
-            let (staged_id, _) = handle_identity(&f).bctx(&np, "stat gen scratch")?;
+            let staged_id = stable_id_of(&f).bctx(&np, "stat gen scratch")?;
             f.write_all(&encode_generation(token))
                 .bctx(&np, "write gen scratch")?;
             sync_file(&f, &np, "sync gen scratch")?;
@@ -295,19 +570,45 @@ fn stamp_dir_generation(
             if cur_id != staged_id {
                 return fail(&np, "verify gen scratch", "scratch changed");
             }
-            if recover {
-                let (cur_f, _, _, _) =
-                    open_verified_file(dir, p, OsStr::new(DOT_GEN), READ_CTRL, live)?
-                        .ok_or_else(|| error(&gp, "verify incomplete .generation", "missing"))?;
+            if let DirGen::Incomplete(expected_id) = prior {
+                let Some(expected_id) = expected_id else {
+                    return fail(&gp, "verify incomplete .generation", "missing id");
+                };
+                #[cfg(test)]
+                if let Some(cb) = ON_DOTGEN_REOPEN.with(|c| c.borrow_mut().take()) {
+                    cb();
+                }
+                let (dot, acc) = (OsStr::new(DOT_GEN), DEL_ACC | win_fs::FILE_READ_DATA);
+                let Some((cur_f, _, cur_dot_id, _)) =
+                    open_verified_file_with(dir, p, dot, acc, SHARE_NO_DELETE, live)?
+                else {
+                    return fail(&gp, "verify incomplete .generation", "missing");
+                };
+                if cur_dot_id != expected_id {
+                    return fail(&gp, "verify incomplete .generation", ".generation changed");
+                }
                 let cur_b = read_bounded_from_zero(&cur_f, 18).bctx(&gp, "read .generation")?;
-                if classify_generation(&cur_b).bctx(&gp, "classify .generation")?
-                    != DirGen::Incomplete
-                {
+                let kind = classify_generation(&cur_b).bctx(&gp, "classify .generation")?;
+                if !matches!(kind, DirGen::Incomplete(_)) {
                     return fail(&gp, "verify incomplete .generation", "not incomplete");
                 }
+                if stable_at(dir, DOT_GEN).bctx(&gp, "recheck .generation")? != Some(cur_dot_id) {
+                    return fail(&gp, "recheck .generation", ".generation changed");
+                }
+                retry_sharing_open(|| try_mut_op(dot, || win_fs::delete_handle(&cur_f)))
+                    .bctx(&gp, "remove incomplete .generation")?;
+                drop(cur_f);
             }
-            win_fs::rename_handle_to(&del_h, dir, OsStr::new(DOT_GEN), recover)
-                .bctx(&gp, "publish .generation")?;
+            #[cfg(test)]
+            if let Some(cb) = ON_DOTGEN_PUBLISH.with(|c| c.borrow_mut().take()) {
+                cb();
+            }
+            retry_sharing_open(|| {
+                try_mut_op(OsStr::new(DOT_GEN), || {
+                    win_fs::rename_handle_to(&del_h, dir, OsStr::new(DOT_GEN), false)
+                })
+            })
+            .bctx(&gp, "publish .generation")?;
             drop(del_h);
         }
     }
@@ -326,39 +627,23 @@ fn stamp_file(file: &File, path: &Path, hook: Hook<'_>) -> Result<Identity> {
     stamp_ads(file, false, token, false).bctx(path, "stamp ownership generation")?;
     hook(Boundary::GenerationWritten, path)?;
     sync(file).bctx(path, "sync stamped file")?;
-    let (_, mut id) = handle_identity(file).bctx(path, "read stamped id")?;
+    let mut id = id_from_stable(stable_id_of(file).bctx(path, "read stamped id")?)?;
     id.generation = Some(token);
     Ok(id)
 }
 fn is_transient_win_io(err: &io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32))
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-fn step_backoff(deadline: Instant, delay_ms: &mut u64) -> bool {
-    let Some(rem) = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-    else {
-        return false;
-    };
-    if *delay_ms == 0 {
-        std::thread::yield_now();
-        *delay_ms = 1;
-    } else {
-        std::thread::sleep(Duration::from_millis(*delay_ms).min(rem));
-        *delay_ms = (*delay_ms * 2).min(25);
-    }
-    true
+fn step_backoff(delay_ms: &mut u64) -> bool {
+    spend_wait(delay_ms, &mut pause_wait)
 }
 
 /// Resolves a live database or sidecar path on local disk following symlinks/junctions
 /// (matching Unix `fs::metadata`/`getxattr`) without disturbing SQLite locks.
 fn open_live_follow(path: &Path) -> io::Result<Option<File>> {
-    let (mut opt, deadline, mut delay_ms) = (
-        OpenOptions::new(),
-        Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET,
-        0u64,
-    );
+    let _step = with_budget(None, Some(STEP_WAIT_BUDGET));
+    let (mut opt, mut delay_ms) = (OpenOptions::new(), 0u64);
     opt.access_mode(win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE)
         .share_mode(SHARE_ALL)
         .custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
@@ -366,7 +651,7 @@ fn open_live_follow(path: &Path) -> io::Result<Option<File>> {
         match opt.open(path) {
             Ok(f) => break f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) if is_transient_win_io(&e) && step_backoff(deadline, &mut delay_ms) => {}
+            Err(e) if is_transient_win_io(&e) && step_backoff(&mut delay_ms) => {}
             Err(e) => return Err(e),
         }
     };
@@ -374,10 +659,22 @@ fn open_live_follow(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-pub(super) fn path_identity(path: &Path) -> io::Result<Option<Identity>> {
+pub(super) type LiveId = StableFileId;
+
+pub(super) fn path_live_id(path: &Path) -> io::Result<Option<LiveId>> {
     open_live_follow(path)?
-        .map(|f| handle_identity(&f).map(|(_, id)| id))
+        .map(|f| stable_id_of(&f))
         .transpose()
+}
+
+pub(super) fn probe_live_path(path: &Path) -> io::Result<Option<(LiveId, bool)>> {
+    open_live_follow(path)?
+        .map(|f| Ok((stable_id_of(&f)?, is_refs_volume(&f).unwrap_or(false))))
+        .transpose()
+}
+
+pub(super) fn live_id_matches(live: LiveId, identity: Identity) -> bool {
+    live.0 == identity.device && live.1 == u128::from(identity.inode)
 }
 
 pub(super) fn live_generation(path: &Path) -> io::Result<Option<Uuid>> {
@@ -391,27 +688,37 @@ pub(super) fn live_generation(path: &Path) -> io::Result<Option<Uuid>> {
 }
 
 fn read_bounded_from_zero(file: &File, limit: u64) -> io::Result<Vec<u8>> {
-    let (mut out, mut chunk, mut offset) = (Vec::new(), [0u8; 8192], 0u64);
-    while let n @ 1.. = file.seek_read(&mut chunk, offset)? {
-        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if out.len().saturating_add(n) > usize::try_from(limit).unwrap_or(usize::MAX) {
-            return Err(invalid("backup metadata exceeds size limit"));
+    retry_sharing_open(|| {
+        let (mut out, mut chunk, mut offset) = (Vec::new(), [0u8; 8192], 0u64);
+        while let n @ 1.. = file.seek_read(&mut chunk, offset)? {
+            offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if out.len().saturating_add(n) > usize::try_from(limit).unwrap_or(usize::MAX) {
+                return Err(invalid("backup metadata exceeds size limit"));
+            }
+            out.extend_from_slice(&chunk[..n]);
         }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    Ok(out)
+        #[cfg(test)]
+        take_injected_os_err(&INJECT_READ_ERR, None)?;
+        Ok(out)
+    })
 }
 
-fn identity_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<(StableFileId, Identity)>> {
+fn stable_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<StableFileId>> {
     let acc = win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE;
     match open_any(dir, n, acc) {
-        Ok(f) => Ok(Some(handle_identity(&f)?)),
+        Ok(f) => Ok(Some(stable_id_of(&f)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
+fn identity_at(dir: &File, n: impl AsRef<OsStr>) -> io::Result<Option<(StableFileId, Identity)>> {
+    let Some(stable) = stable_at(dir, n)? else {
+        return Ok(None);
+    };
+    Ok(Some((stable, id_from_stable(stable)?)))
+}
 fn live_at(dir: &File, name: impl AsRef<OsStr>, live: &LiveFiles) -> io::Result<bool> {
-    identity_at(dir, name)?.map_or(Ok(false), |(_, id)| live.protects(id))
+    stable_at(dir, name)?.map_or(Ok(false), |s| live.protects_stable(s))
 }
 fn exclude_live_at(dir: &File, name: impl AsRef<OsStr>, live: &LiveFiles) -> io::Result<()> {
     if live_at(dir, name, live)? {
@@ -458,7 +765,7 @@ fn parse_root_binding(
 ) -> Result<(Option<Binding>, Option<Vec<u8>>)> {
     let (max, mut v1) = (usize::try_from(MAX_BYTES).unwrap_or(usize::MAX), None);
     let binding = if bytes.is_empty() {
-        if has_root && identity_at(pdir, dir_name).bctx(dir_path, "dir")?.is_none() {
+        if has_root && stable_at(pdir, dir_name).bctx(dir_path, "dir")?.is_none() {
             return fail(rp, "parse root binding", "empty root without bootstrap dir");
         }
         None
@@ -519,9 +826,21 @@ fn open_verified_file(
     acc: u32,
     live: &LiveFiles,
 ) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
+    open_verified_file_with(dir, path, name, acc, SHARE_ALL, live)
+}
+
+fn open_verified_file_with(
+    dir: &File,
+    path: &Path,
+    name: &OsStr,
+    acc: u32,
+    share: u32,
+    live: &LiveFiles,
+) -> Result<Option<(File, FileIdentity, StableFileId, Identity)>> {
+    let _step = with_budget(None, Some(STEP_WAIT_BUDGET));
     let ep = path.join(name);
     exclude_live_at(dir, name, live).bctx(&ep, "exclude live file")?;
-    let file = match open_file(dir, name, acc, SHARE_ALL) {
+    let file = match open_file(dir, name, acc, share) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(error(&ep, "open managed file", e)),
@@ -529,9 +848,13 @@ fn open_verified_file(
     verify_private_handle(&file, false).bctx(&ep, "validate managed file")?;
     let fid = win_fs::file_identity(&file).bctx(&ep, "read managed metadata")?;
     let stable = fid.stable_id().bctx(&ep, "read managed file id")?;
-    let mut id = id_from_stable(stable).bctx(&ep, "read managed id")?;
+    let mut id = id_from_stable(stable)?;
     id.generation = read_ads_generation(&file, false).bctx(&ep, "read managed gen")?;
-    let fresh = identity_at(dir, name).bctx(&ep, "recheck")?.map(|(s, _)| s);
+    #[cfg(test)]
+    let recheck = tests::set_flag(&IN_POST_OPEN_RECHECK);
+    let fresh = stable_at(dir, name).bctx(&ep, "recheck")?;
+    #[cfg(test)]
+    drop(recheck);
     if live.protects(id).bctx(&ep, "exclude live file")? || fresh != Some(stable) {
         return fail(&ep, "verify managed file", "path changed/live alias");
     }
@@ -573,10 +896,10 @@ fn read_pending_marker(dir: &File, path: &Path, live: &LiveFiles) -> Result<Opti
     };
     let binding: Binding = serde_json::from_slice(json).bctx(&jp, "parse binding journal")?;
     let (dir_gen, _) = inspect_dir_generation(dir, live).bctx(path, "read journal dir gen")?;
-    let (_, mut dir_id) = handle_identity(dir).bctx(path, "read journal dir id")?;
+    let mut dir_id = id_from_stable(stable_id_of(dir).bctx(path, "read journal dir id")?)?;
     dir_id.generation = match dir_gen {
         DirGen::Valid(token) => Some(token),
-        DirGen::Missing | DirGen::Incomplete => None,
+        DirGen::Missing | DirGen::Incomplete(_) => None,
     };
     if binding.format != 2 || !binding.namespace.same_generation(dir_id) {
         return fail(&jp, "validate binding journal", "namespace gen mismatch");
@@ -674,16 +997,19 @@ fn validate_unbound(
 struct Pin<'a>(&'a PinnedParent, &'a Path, StableFileId, &'a OsStr);
 
 fn verify_pins(pin: &Pin<'_>, dir: &File) -> io::Result<()> {
-    win_ipc_acl::verify_trusted_parent_dir(pin.0.dir())?;
-    if win_fs::file_identity(&win_fs::open_dir_walk_no_follow(pin.1)?)?.stable_id()? != pin.2 {
+    retry_sharing_open(|| win_ipc_acl::verify_trusted_parent_dir(pin.0.dir()))?;
+    if stable_id_of(&retry_sharing_open(|| {
+        win_fs::open_dir_walk_no_follow(pin.1)
+    })?)?
+        != pin.2
+    {
         return Err(invalid("parent directory replaced"));
     }
-    let dir_stable = win_fs::file_identity(dir)?.stable_id()?;
+    let dir_stable = stable_id_of(dir)?;
     if dir_stable.0 != pin.2.0 {
         return Err(invalid("namespace directory on another volume"));
     }
-    if win_fs::file_identity(&open_dir(pin.0.dir(), pin.3, SHARE_ALL)?)?.stable_id()? != dir_stable
-    {
+    if stable_id_of(&open_dir(pin.0.dir(), pin.3, SHARE_ALL)?)? != dir_stable {
         return Err(invalid("namespace directory replaced"));
     }
     Ok(())
@@ -693,11 +1019,11 @@ fn verify_ns_dir(dir: &File, path: &Path, pvol: u64) -> Result<(StableFileId, Id
     verify_private_handle(dir, true).bctx(path, "validate namespace")?;
     win_fs::ensure_handle_on_local_disk(dir).bctx(path, "check namespace disk")?;
     require_named_streams(dir).bctx(path, "check namespace named streams")?;
-    let (stable, id) = handle_identity(dir).bctx(path, "read ns id")?;
+    let stable = stable_id_of(dir).bctx(path, "read ns id")?;
     if stable.0 != pvol {
         return fail(path, "validate namespace volume", "namespace on other vol");
     }
-    Ok((stable, id))
+    Ok((stable, id_from_stable(stable)?))
 }
 
 fn probe_rootless(pin: &Pin<'_>, path: &Path, live: &LiveFiles) -> Result<()> {
@@ -754,7 +1080,7 @@ impl LockedNamespace {
             return Err(invalid("namespace lock contains data"));
         }
         let stable_id = fid.stable_id()?;
-        if live.protects(id_from_stable(stable_id)?)? {
+        if live.protects_stable(stable_id)? {
             return Err(invalid("namespace lock aliases live file"));
         }
         if !win_ipc_acl::try_lock_range(&file, 0, 1, true)? {
@@ -809,6 +1135,10 @@ pub(super) struct Namespace {
 }
 
 impl Namespace {
+    pub(super) fn require_not_refs(&self) -> io::Result<()> {
+        require_not_refs(&self.directory)
+    }
+
     pub(super) fn open(database: &Path, create: bool, live: &LiveFiles) -> Result<Option<Self>> {
         Self::open_with_hook(database, create, live, &mut |_, _| Ok(()))
     }
@@ -819,12 +1149,15 @@ impl Namespace {
         live: &LiveFiles,
         hook: Hook<'_>,
     ) -> Result<Option<Self>> {
-        let parent_path = fs::canonicalize(parent(database)).bctx(database, "resolve parent")?;
-        let parent =
-            win_fs::open_dir_walk_pinned_no_follow(&parent_path).bctx(database, "pin parent")?;
+        let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+        let parent_path = retry_sharing_open(|| fs::canonicalize(parent(database)))
+            .bctx(database, "resolve parent")?;
+        let parent = retry_sharing_open(|| win_fs::open_dir_walk_pinned_no_follow(&parent_path))
+            .bctx(database, "pin parent")?;
         win_fs::ensure_handle_on_local_disk(parent.dir()).bctx(&parent_path, "check local disk")?;
-        win_ipc_acl::verify_trusted_parent_dir(parent.dir()).bctx(&parent_path, "verify parent")?;
-        let (parent_stable, _) = handle_identity(parent.dir()).bctx(&parent_path, "parent id")?;
+        retry_sharing_open(|| win_ipc_acl::verify_trusted_parent_dir(parent.dir()))
+            .bctx(&parent_path, "verify parent")?;
+        let parent_stable = stable_id_of(parent.dir()).bctx(&parent_path, "parent id")?;
 
         let base = database
             .file_name()
@@ -848,9 +1181,11 @@ impl Namespace {
 
         let bytes = if let Some(root) = &root {
             verify_private_handle(root, false).bctx(&rp, "validate root binding")?;
-            if handle_identity(root).bctx(&rp, "read root id")?.0.0 != parent_stable.0 {
+            let root_stable = stable_id_of(root).bctx(&rp, "read root id")?;
+            if root_stable.0 != parent_stable.0 {
                 return fail(&rp, "validate root volume", "root on another volume");
             }
+            id_from_stable(root_stable)?;
             read_bounded_from_zero(root, ROOT_LIMIT).bctx(&rp, "read root binding")?
         } else {
             Vec::new()
@@ -862,22 +1197,68 @@ impl Namespace {
                 Err(e) => (None, None, Some(e)),
             };
         let (bootstrap, no_err) = (binding.is_none(), parse_error.is_none());
-        let directory = if bootstrap && create && no_err {
+        if create {
+            require_not_refs(parent.dir())?;
+        }
+        let (directory, dir_stable, mut dir_base_id) = if bootstrap && create && no_err {
             require_named_streams(parent.dir()).bctx(&path, "check volume named streams")?;
-            let dl = Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET;
-            win_ipc_acl::create_private_child_dir_pinned(parent.dir(), &dir_name, dl)
-                .bctx(&path, "create namespace")?
+            id_from_stable(parent_stable)?;
+            match win_ipc_acl::create_private_child_dir_new(parent.dir(), &dir_name) {
+                Ok(fresh) => {
+                    let (ds, did) = match verify_ns_dir(&fresh, &path, parent_stable.0) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = win_fs::delete_handle(&fresh);
+                            return Err(err);
+                        }
+                    };
+                    let meta = match win_fs::reopen_dir_handle_no_follow(
+                        &fresh,
+                        win_fs::FILE_READ_ATTRIBUTES | win_fs::SYNCHRONIZE,
+                        SHARE_ALL,
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return Err(error(
+                                &path,
+                                "pin created namespace",
+                                win_fs::delete_handle_on_error(&fresh, e),
+                            ));
+                        }
+                    };
+                    if stable_id_of(&meta).bctx(&path, "stat created namespace")? != ds {
+                        let _ = win_fs::delete_handle(&fresh);
+                        return fail(&path, "verify created namespace", "directory id changed");
+                    }
+                    drop(fresh);
+                    let ro = open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE)
+                        .bctx(&path, "reopen created namespace")?;
+                    if stable_id_of(&ro).bctx(&path, "stat reopened namespace")? != ds {
+                        return fail(&path, "verify created namespace", "directory changed");
+                    }
+                    verify_private_handle(&ro, true).bctx(&path, "validate created namespace")?;
+                    drop(meta);
+                    (ro, ds, did)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let d = open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE)
+                        .bctx(&path, "pin namespace")?;
+                    let (ds, did) = verify_ns_dir(&d, &path, parent_stable.0)?;
+                    (d, ds, did)
+                }
+                Err(e) => return Err(error(&path, "create namespace", e)),
+            }
         } else {
-            match open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE) {
+            let d = match open_dir(parent.dir(), &dir_name, SHARE_NO_DELETE) {
                 Ok(d) => d,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && bootstrap && !create && no_err => {
                     return Ok(None);
                 }
                 Err(e) => return Err(error(&path, "pin namespace", e)),
-            }
+            };
+            let (ds, did) = verify_ns_dir(&d, &path, parent_stable.0)?;
+            (d, ds, did)
         };
-
-        let (dir_stable, mut dir_base_id) = verify_ns_dir(&directory, &path, parent_stable.0)?;
 
         let lock_opt = LockedNamespace::acquire(&directory, create, live)
             .bctx(&path, "acquire exclusive namespace ownership")?;
@@ -920,13 +1301,12 @@ impl Namespace {
                     dir_base_id.generation = Some(token);
                     dir_base_id
                 }
-                DirGen::Missing | DirGen::Incomplete => {
+                DirGen::Missing | DirGen::Incomplete(_) => {
                     verify_pins(&pin, &directory).bctx(&path, "verify before stamping")?;
-                    let recover = dir_gen == DirGen::Incomplete;
                     stamp_dir_generation(
                         &directory,
                         dir_gen_mode,
-                        recover,
+                        dir_gen,
                         &path,
                         &lock,
                         live,
@@ -960,10 +1340,11 @@ impl Namespace {
             create_child(parent.dir(), &root_name, ra, SHARE_NO_DELETE)
                 .bctx(&rp, "reserve root binding")?
         };
-        let (root_stable, root_identity) = handle_identity(&root).bctx(&rp, "read root id")?;
+        let root_stable = stable_id_of(&root).bctx(&rp, "read root id")?;
         if root_stable.0 != parent_stable.0 {
             return fail(&rp, "validate root volume", "root on another volume");
         }
+        let root_identity = id_from_stable(root_stable)?;
 
         let mut ns = Self {
             path,
@@ -1091,7 +1472,7 @@ impl Namespace {
         exclude_live_at(self.parent.dir(), &self.root_name, live).bctx(rp, "live root")?;
         let rc = open_file(self.parent.dir(), &self.root_name, PROBE_ACC, SHARE_ALL)
             .bctx(rp, "verify root path")?;
-        let (rs, _) = handle_identity(&rc).bctx(rp, "stat root path")?;
+        let rs = stable_id_of(&rc).bctx(rp, "stat root path")?;
         let root_live = live.protects(self.root_identity).bctx(rp, "exclude live")?;
         if rs != self.root_stable
             || rs.0 != self.parent_stable.0
@@ -1112,6 +1493,7 @@ impl Namespace {
     }
 
     pub(super) fn recover_slots(&self, registry: &Registry, live: &LiveFiles) -> Result<()> {
+        let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
         self.verify(live)?;
         sync_file(&self.root, &self.root_path, "sync recovered binding")?;
         self.sync_dir("sync recovered binding")?;
@@ -1155,7 +1537,8 @@ impl Namespace {
             {
                 return fail(&sp, "revalidate slot", "identity changed/live alias");
             }
-            win_fs::delete_handle(&file).bctx(&sp, "reclaim unpublished slot")?;
+            retry_sharing_open(|| try_mut_op(OsStr::new(name), || win_fs::delete_handle(&file)))
+                .bctx(&sp, "reclaim unpublished slot")?;
             drop(file);
             self.sync_dir("sync reclaimed slot")?;
         }
@@ -1288,6 +1671,7 @@ impl Namespace {
         live: &LiveFiles,
         hook: Hook<'_>,
     ) -> Result<Identity> {
+        let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
         let (rp, np) = (
             self.path.join("registry.json"),
             self.path.join("registry.next"),
@@ -1352,6 +1736,7 @@ impl Namespace {
         live: &LiveFiles,
         hook: Hook<'_>,
     ) -> Result<()> {
+        let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
         self.verify(live)?;
         if live.protects(id).bctx(&self.path, "exclude live")? {
             return fail(&self.path.join(from), "publish backup", "changed/live");
@@ -1402,7 +1787,9 @@ impl Namespace {
         live: &LiveFiles,
     ) -> Result<()> {
         let (fp, tp) = (self.path.join(from), self.path.join(to));
-        let (deadline, mut delay_ms) = (Instant::now() + win_ipc_acl::SHARING_RETRY_BUDGET, 0u64);
+        let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+        let _step = with_budget(None, Some(STEP_WAIT_BUDGET));
+        let (mut delay_ms, mut last_err) = (0u64, None);
         loop {
             self.verify(live)?;
             let Some((del_h, _, _, found)) =
@@ -1416,13 +1803,17 @@ impl Namespace {
             if replace && self.identity(OsStr::new(to), live)? != expected_target {
                 return fail(&tp, "revalidate target", "target identity changed");
             }
-            match win_fs::rename_handle_to(&del_h, &self.directory, OsStr::new(to), replace) {
+            check_retry_budget(&mut last_err, &tp, "atomic handle-relative rename")?;
+            match try_mut_op(OsStr::new(from), || {
+                win_fs::rename_handle_to(&del_h, &self.directory, OsStr::new(to), replace)
+            }) {
                 Ok(()) => return Ok(()),
                 Err(e) if is_transient_win_io(&e) => {
                     drop(del_h);
-                    if !step_backoff(deadline, &mut delay_ms) {
+                    if !step_backoff(&mut delay_ms) {
                         return Err(error(&tp, "atomic handle-relative rename", e));
                     }
+                    last_err = Some(e);
                 }
                 Err(e) => return Err(error(&tp, "atomic handle-relative rename", e)),
             }
@@ -1439,18 +1830,54 @@ impl Namespace {
         l: &LiveFiles,
         h: Hook<'_>,
     ) -> Result<bool> {
+        let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+        let _step = with_budget(None, Some(STEP_WAIT_BUDGET));
+        let (mut delay_ms, mut hooked, mut last_err, mut pinned) = (0u64, false, None, None);
+        loop {
+            let done = self.unlink_once(n, id, l, h, (&mut hooked, &mut last_err, &mut pinned))?;
+            if last_err.is_none() {
+                return Ok(done);
+            }
+            if !step_backoff(&mut delay_ms) {
+                let e = last_err
+                    .take()
+                    .unwrap_or_else(|| io::Error::other("timeout"));
+                return Err(error(&self.path.join(n), "unlink owned file", e));
+            }
+        }
+    }
+    fn unlink_once(
+        &self,
+        n: &OsStr,
+        id: Identity,
+        l: &LiveFiles,
+        h: Hook<'_>,
+        (hooked, last_err, pinned): (&mut bool, &mut Option<io::Error>, &mut Option<StableFileId>),
+    ) -> Result<bool> {
+        let mut prev = last_err.take();
         let ep = self.path.join(n);
         self.verify(l)?;
-        if live_at(&self.directory, n, l)? {
+        let Some(probed_stable) = stable_at(&self.directory, n)? else {
+            return Ok(true);
+        };
+        if l.protects_stable(probed_stable)? {
+            return Ok(false);
+        }
+        let expected_stable = *pinned.get_or_insert(probed_stable);
+        if probed_stable != expected_stable {
             return Ok(false);
         }
         let (file, found_stable, found) =
             match open_verified_file(&self.directory, &self.path, n, DEL_ACC, l)? {
                 None => return Ok(true),
-                Some((fd, _, sid, got)) if got.same_generation(id) => (fd, sid, got),
+                Some((fd, _, sid, got)) if sid == expected_stable && got.same_generation(id) => {
+                    (fd, sid, got)
+                }
                 Some(_) => return Ok(false),
             };
-        h(Boundary::BeforeOwnedUnlink, &ep)?;
+        if !std::mem::replace(hooked, true) {
+            h(Boundary::BeforeOwnedUnlink, &ep)?;
+        }
         self.verify(l)?;
         if live_at(&self.directory, n, l)? {
             return Ok(false);
@@ -1465,11 +1892,25 @@ impl Namespace {
             return Ok(false);
         }
         self.ensure_registry_durable(l)?;
-        win_fs::delete_handle(&file).bctx(&ep, "unlink owned file")?;
-        drop(file);
-        h(Boundary::AfterOwnedUnlink, &ep)?;
-        self.sync_dir("sync owned unlink")?;
-        Ok(true)
+        check_retry_budget(&mut prev, &ep, "unlink owned file")?;
+        match try_mut_op(n, || win_fs::delete_handle(&file)) {
+            Ok(()) => {
+                drop(file);
+                h(Boundary::AfterOwnedUnlink, &ep)?;
+                self.sync_dir("sync owned unlink")?;
+                Ok(true)
+            }
+            Err(e) if is_sharing_conflict(&e) => {
+                drop(file);
+                #[cfg(test)]
+                if let Some(cb) = ON_DELETE_RETRY.with(|c| c.borrow_mut().take()) {
+                    cb();
+                }
+                *last_err = Some(e);
+                Ok(false)
+            }
+            Err(e) => Err(error(&ep, "unlink owned file", e)),
+        }
     }
 }
 
@@ -1485,14 +1926,16 @@ mod tests {
     };
     use rusqlite::{Connection, OpenFlags};
 
-    struct FlagGuard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+    pub(super) struct FlagGuard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
     impl Drop for FlagGuard {
         fn drop(&mut self) {
             self.0.with(|c| c.set(false));
         }
     }
 
-    fn set_flag(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> FlagGuard {
+    pub(super) fn set_flag(
+        flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+    ) -> FlagGuard {
         flag.with(|c| c.set(true));
         FlagGuard(flag)
     }
@@ -1732,7 +2175,10 @@ mod tests {
         assert!(ns.identity(OsStr::new(".bak-v1"), &live).is_err());
         assert!(ns.unlink(OsStr::new(".bak-v1"), id, &live).is_err());
         fs::remove_file(&alias).unwrap();
-        assert!(live.protects(path_identity(&db).unwrap().unwrap()).unwrap());
+        assert!(
+            live.protects_stable(path_live_id(&db).unwrap().unwrap())
+                .unwrap()
+        );
 
         let dir2 = tempfile::tempdir().unwrap();
         let (db2, live2) = init_db(dir2.path());
@@ -2026,5 +2472,716 @@ mod tests {
             drop(ns);
             assert_eq!(open_gen(&db, &live), Some(token));
         }
+    }
+
+    #[test]
+    fn refs_empty_first_start_reopen_and_non_empty_migration_refusal() {
+        const STEPS: [crate::migrate::Step; 2] = [
+            crate::migrate::Step {
+                sql: "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);",
+            },
+            crate::migrate::Step {
+                sql: "ALTER TABLE items ADD COLUMN note TEXT NOT NULL DEFAULT 'ok';",
+            },
+        ];
+        struct HighGuard;
+        impl Drop for HighGuard {
+            fn drop(&mut self) {
+                FORCE_HIGH_FILE_ID.with(|c| c.set(HighFileIdMode::Off));
+            }
+        }
+        let set_high = |mode: HighFileIdMode| {
+            FORCE_HIGH_FILE_ID.with(|c| c.set(mode));
+            HighGuard
+        };
+        let assert_refs_err = |err: StoreError, dir: &Path, db: &Path| {
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, StoreError::Io(io_e) if io_e.kind() == io::ErrorKind::Unsupported),
+                "expected Unsupported io error, got: {err:?}"
+            );
+            assert!(msg.contains(REFS_UNSUPPORTED), "unexpected msg: {msg}");
+            assert!(
+                !msg.contains(&dir.display().to_string()),
+                "path leaked: {msg}"
+            );
+            assert!(!namespace_path(db).exists(), "orphan namespace dir left");
+        };
+
+        // 1. Brand-new empty DB first start and subsequent up-to-date reopen succeed on ReFS.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fleet.db");
+        {
+            let _g = set_high(HighFileIdMode::All);
+            let store = crate::Store::open(&db, crate::StoreConfig::default()).unwrap();
+            drop(store);
+            let reopened = crate::Store::open(&db, crate::StoreConfig::default()).unwrap();
+            drop(reopened);
+        }
+        assert!(!namespace_path(&db).exists());
+        assert!(!db.with_file_name("fleet.db.fleet-backups.json").exists());
+
+        // 2. Live exclusion compares full 128-bit IDs without low-64 truncation.
+        let db_live = dir.path().join("live128.db");
+        fs::write(&db_live, b"db").unwrap();
+        let raw = win_fs::file_identity(&File::open(&db_live).unwrap())
+            .unwrap()
+            .stable_id()
+            .unwrap();
+        {
+            let _g = set_high(HighFileIdMode::All);
+            let live = LiveFiles::capture(&db_live, None).unwrap();
+            assert!(
+                live.protects_stable((raw.0, raw.1 | (1u128 << 64)))
+                    .unwrap()
+            );
+            assert!(
+                !live
+                    .protects_stable((raw.0, raw.1 | (2u128 << 64)))
+                    .unwrap()
+            );
+            assert!(!live.protects_stable(raw).unwrap());
+        }
+
+        // 3. Non-empty older DB migration refuses cleanly with plain message and zero orphan dir
+        //    both when parent ID > u64::MAX and when low-ID parent creates > u64::MAX child dir.
+        let parent_dir = win_fs::open_dir_walk_no_follow(dir.path()).unwrap();
+        let parent_raw = win_fs::file_identity(&parent_dir)
+            .unwrap()
+            .stable_id()
+            .unwrap();
+        drop(parent_dir);
+        for (name, mode) in [
+            ("migrate-all.db", HighFileIdMode::All),
+            ("migrate-child.db", HighFileIdMode::Except(parent_raw)),
+        ] {
+            let mdb = dir.path().join(name);
+            let mut conn = Connection::open(&mdb).unwrap();
+            crate::migrate::run(&mut conn, &mdb, &STEPS[..1]).unwrap();
+            let _g = set_high(mode);
+            let err = crate::migrate::run(&mut conn, &mdb, &STEPS).unwrap_err();
+            assert_refs_err(err, dir.path(), &mdb);
+        }
+
+        // 4. Existing bound root whose ID overflows 64 bits also yields path-free Unsupported.
+        let bound_db = dir.path().join("migrate-bound.db");
+        let mut conn = Connection::open(&bound_db).unwrap();
+        crate::migrate::run(&mut conn, &bound_db, &STEPS[..1]).unwrap();
+        {
+            let mut b = Backups::open(&bound_db, Some(&conn)).unwrap();
+            let _ = b.copy(&conn, 1).unwrap();
+        }
+        {
+            let _g = set_high(HighFileIdMode::All);
+            let err = crate::migrate::run(&mut conn, &bound_db, &STEPS).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, StoreError::Io(e) if e.kind() == io::ErrorKind::Unsupported),
+                "expected Unsupported io error for existing binding, got: {err:?}"
+            );
+            assert!(msg.contains(REFS_UNSUPPORTED), "unexpected msg: {msg}");
+            assert!(
+                !msg.contains(&dir.path().display().to_string()),
+                "path leaked: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn sharing_conflict_retry_recovers_short_conflicts_and_bounds_failures() {
+        struct ErrGuard(&'static std::thread::LocalKey<Cell<(i32, usize)>>);
+        impl Drop for ErrGuard {
+            fn drop(&mut self) {
+                self.0.with(|c| c.set((0, 0)));
+            }
+        }
+        let zs = set_flag(&ZERO_SLEEP_RETRY);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, live) = init_db(dir.path());
+        let ns = Namespace::open(&db, true, &live).unwrap().unwrap();
+        let (f, id) = mk(&ns, "stage", &live);
+        drop(f);
+
+        // 1. Short ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) recover on open.
+        for code in [32, 33] {
+            let _g = ErrGuard(&INJECT_OPEN_ERR);
+            INJECT_OPEN_ERR.with(|c| c.set((code, 2)));
+            assert_eq!(ns.identity(OsStr::new("stage"), &live).unwrap(), Some(id));
+            assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 0);
+        }
+
+        // 2. Persistent sharing conflict stops at bounded MAX_SHARING_ATTEMPTS cap.
+        {
+            let _cap = with_budget(Some(OVERALL_WAIT_CAP), Some(Duration::from_secs(1)));
+            let _g = ErrGuard(&INJECT_OPEN_ERR);
+            INJECT_OPEN_ERR.with(|c| c.set((32, MAX_SHARING_ATTEMPTS + 2)));
+            assert!(ns.identity(OsStr::new("stage"), &live).is_err());
+            assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 2);
+        }
+
+        // 3. Access-denied (5) on managed open is never retried.
+        {
+            let _g = ErrGuard(&INJECT_OPEN_ERR);
+            INJECT_OPEN_ERR.with(|c| c.set((5, 3)));
+            assert!(ns.identity(OsStr::new("stage"), &live).is_err());
+            assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 2);
+        }
+
+        // 4. Zero budget stops after one attempt, and post-pause exhaustion stops before retry.
+        let mut calls = 0usize;
+        let expired_err = retry_sharing_with(
+            Duration::ZERO,
+            MAX_SHARING_ATTEMPTS,
+            |_| {},
+            || {
+                calls += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(32))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(expired_err.raw_os_error(), Some(32));
+        assert_eq!(calls, 1);
+
+        let mut post_calls = 0usize;
+        let post_err = retry_sharing_with(
+            Duration::from_millis(100),
+            MAX_SHARING_ATTEMPTS,
+            |_| std::thread::sleep(Duration::from_millis(120)),
+            || {
+                post_calls += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(32))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(post_err.raw_os_error(), Some(32));
+        assert_eq!(post_calls, 2);
+
+        // 5. Active namespace lock contention returns WouldBlock immediately without retrying.
+        let lock_err = LockedNamespace::acquire(&ns.directory, false, &live).unwrap_err();
+        assert_eq!(lock_err.kind(), io::ErrorKind::WouldBlock);
+
+        // 6. One shared wait budget governs open, ADS read, post-open recheck, and delete on "stage".
+        for (slot, target, expected_op, need_recheck) in [
+            (&INJECT_OPEN_ERR, "stage", "open managed file", false),
+            (&INJECT_ADS_ERR, "file-ads", "read managed gen", false),
+            (&INJECT_ANY_ERR, "stage", "recheck", true),
+            (&INJECT_DELETE_ERR, "stage", "unlink owned file", false),
+        ] {
+            let _dl = with_budget(Some(Duration::ZERO), Some(Duration::ZERO));
+            POST_OPEN_RECHECK_HIT.with(|c| c.set(false));
+            INJECT_TARGET.with(|c| c.set(Some(target)));
+            let _g = ErrGuard(slot);
+            slot.with(|c| c.set((32, 1)));
+            let err = ns.unlink(OsStr::new("stage"), id, &live).unwrap_err();
+            INJECT_TARGET.with(|c| c.set(None));
+            if need_recheck {
+                assert!(POST_OPEN_RECHECK_HIT.with(Cell::get));
+            }
+            assert!(err.to_string().contains(expected_op), "unexpected: {err}");
+            assert_eq!(slot.with(Cell::get).1, 0);
+            assert!(ns.path.join("stage").exists());
+        }
+
+        // 6b. Transient sharing/lock error during ADS stream read retries open+read from byte 0.
+        {
+            let _g = ErrGuard(&INJECT_ADS_READ_ERR);
+            INJECT_ADS_READ_ERR.with(|c| c.set((33, 2)));
+            assert_eq!(ns.identity(OsStr::new("stage"), &live).unwrap(), Some(id));
+            assert_eq!(INJECT_ADS_READ_ERR.with(Cell::get).1, 0);
+        }
+
+        // 6d. Short lock conflict during bounded stream reads retries in sync and ADS recovery.
+        {
+            let _g = ErrGuard(&INJECT_READ_ERR);
+            let dir_gen = ns.directory_identity.generation.unwrap();
+            INJECT_READ_ERR.with(|c| c.set((33, 2)));
+            sync_dir_generation(
+                &ns.directory,
+                ns.dir_gen_mode,
+                dir_gen,
+                &ns.path,
+                &ns.lock,
+                &live,
+            )
+            .unwrap();
+            assert_eq!(INJECT_READ_ERR.with(Cell::get).1, 0);
+
+            let rec_p = ns.path.join("recover-stream");
+            let rec_f = win_ipc_acl::create_private_file_new(&rec_p).unwrap();
+            let mut s = open_ads(&rec_f, false, win_fs::FILE_WRITE_DATA, true).unwrap();
+            s.write_all(&[2u8]).unwrap();
+            drop(s);
+            let tok = Uuid::now_v7();
+            INJECT_READ_ERR.with(|c| c.set((33, 2)));
+            stamp_ads(&rec_f, false, tok, true).unwrap();
+            assert_eq!(INJECT_READ_ERR.with(Cell::get).1, 0);
+            assert_eq!(read_ads_generation(&rec_f, false).unwrap(), Some(tok));
+            drop(rec_f);
+            fs::remove_file(&rec_p).unwrap();
+        }
+
+        // 6c-7a. Rename and unlink retries stop before mutating if re-checks exhaust the deadline.
+        for is_rename in [true, false] {
+            let _dl = with_budget(
+                Some(Duration::from_millis(60)),
+                Some(Duration::from_millis(60)),
+            );
+            let _g = ErrGuard(&INJECT_DELETE_ERR);
+            OP_ATTEMPTS.with(|c| c.set(0));
+            INJECT_DELETE_ERR.with(|c| c.set((32, 1)));
+            PRE_RETRY_PAUSE_MS.with(|c| c.set(100));
+            let err = if is_rename {
+                ns.rename_checked("stage", "published", id, false, None, &live)
+                    .unwrap_err()
+            } else {
+                ns.unlink(OsStr::new("stage"), id, &live).unwrap_err()
+            };
+            PRE_RETRY_PAUSE_MS.with(|c| c.set(0));
+            assert!(err.to_string().contains("os error 32"), "unexpected: {err}");
+            assert_eq!(OP_ATTEMPTS.with(Cell::get), 1);
+            assert!(ns.path.join("stage").exists() && !ns.path.join("published").exists());
+        }
+
+        // 7b. Unlink retry re-runs pre-delete checks (sparing replaced file) and retries cleanly.
+        {
+            let (_g, sp) = (ErrGuard(&INJECT_DELETE_ERR), ns.path.join("stage"));
+            INJECT_DELETE_ERR.with(|c| c.set((32, 1)));
+            ON_DELETE_RETRY.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&sp).unwrap();
+                    let f = win_ipc_acl::create_private_file_new(&sp).unwrap();
+                    stamp_ads(&f, false, Uuid::now_v7(), false).unwrap();
+                }));
+            });
+            assert!(!ns.unlink(OsStr::new("stage"), id, &live).unwrap());
+            let new_id = ns.identity(OsStr::new("stage"), &live).unwrap().unwrap();
+            assert_ne!(new_id.generation, id.generation);
+
+            // Same-generation replacement during unlink retry is spared and returns Ok(false).
+            let (sp2, alt) = (ns.path.join("stage"), ns.path.join("stage.alt"));
+            let same_gen = new_id.generation.unwrap();
+            INJECT_DELETE_ERR.with(|c| c.set((32, 1)));
+            ON_DELETE_RETRY.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move || {
+                    let f = win_ipc_acl::create_private_file_new(&alt).unwrap();
+                    stamp_ads(&f, false, same_gen, false).unwrap();
+                    drop(f);
+                    fs::remove_file(&sp2).unwrap();
+                    fs::rename(&alt, &sp2).unwrap();
+                }));
+            });
+            assert!(!ns.unlink(OsStr::new("stage"), new_id, &live).unwrap());
+            let after = ns.identity(OsStr::new("stage"), &live).unwrap().unwrap();
+            assert_eq!(after.generation, new_id.generation);
+            assert_ne!(after.inode, new_id.inode);
+
+            // Same-generation replacement during open_file sharing retry is spared.
+            let _og = ErrGuard(&INJECT_OPEN_ERR);
+            let (sp3, alt3) = (ns.path.join("stage"), ns.path.join("stage.alt2"));
+            INJECT_TARGET.with(|c| c.set(Some("stage")));
+            INJECT_OPEN_ERR.with(|c| c.set((32, 1)));
+            ON_OPEN_RETRY.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move || {
+                    let f = win_ipc_acl::create_private_file_new(&alt3).unwrap();
+                    stamp_ads(&f, false, same_gen, false).unwrap();
+                    drop(f);
+                    fs::remove_file(&sp3).unwrap();
+                    fs::rename(&alt3, &sp3).unwrap();
+                }));
+            });
+            assert!(!ns.unlink(OsStr::new("stage"), after, &live).unwrap());
+            INJECT_TARGET.with(|c| c.set(None));
+            let after = ns.identity(OsStr::new("stage"), &live).unwrap().unwrap();
+            assert!(after.generation == new_id.generation && after.inode != new_id.inode);
+
+            INJECT_DELETE_ERR.with(|c| c.set((32, 2)));
+            assert!(ns.unlink(OsStr::new("stage"), after, &live).unwrap());
+            assert!(INJECT_DELETE_ERR.with(Cell::get).1 == 0 && !ns.path.join("stage").exists());
+        }
+
+        // 8a-b. 2s wait-between-tries cap halts retries; slow flushes (> 2s) do not consume it.
+        {
+            let _overall = with_budget(Some(OVERALL_WAIT_CAP), None);
+            let err32 = || Err::<(), _>(io::Error::from_raw_os_error(32));
+            for _ in 0..8 {
+                assert_eq!(
+                    retry_sharing_open(err32).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
+            }
+            let late = Cell::new(0usize);
+            let hit = retry_sharing_open(|| {
+                late.set(late.get() + 1);
+                err32()
+            });
+            assert!(hit.is_err() && remaining_wait().is_zero() && late.get() == 1);
+        }
+        drop(zs);
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, live2) = init_db(dir2.path());
+        let (_g, t0) = (ErrGuard(&INJECT_OPEN_ERR), Instant::now());
+        FORCE_SYNC_DELAY_MS.with(|c| c.set(350));
+        let mut arm = |bound, _: &Path| {
+            if t0.elapsed() >= OVERALL_WAIT_CAP || bound == Boundary::BindingSynced {
+                FORCE_SYNC_DELAY_MS.with(|c| c.set(0));
+            }
+            if bound == Boundary::BindingSynced {
+                INJECT_OPEN_ERR.with(|c| c.set((32, 2)));
+            }
+            Ok(())
+        };
+        let res = Namespace::open_with_hook(&db2, true, &live2, &mut arm);
+        FORCE_SYNC_DELAY_MS.with(|c| c.set(0));
+        assert!(res.unwrap().is_some() && t0.elapsed() > OVERALL_WAIT_CAP);
+        assert_eq!(INJECT_OPEN_ERR.with(Cell::get).1, 0);
+
+        // 9. Short sharing conflict on database parent folder during open succeeds on retry.
+        {
+            let sub = dir2.path().join("open-retry");
+            fs::create_dir(&sub).unwrap();
+            let (sub_db, sub_live) = init_db(&sub);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sub_hold = sub.clone();
+            let holder = std::thread::spawn(move || {
+                let h = OpenOptions::new()
+                    .access_mode(win_fs::FILE_READ_DATA)
+                    .share_mode(0)
+                    .custom_flags(0x0200_0000)
+                    .open(&sub_hold)
+                    .unwrap();
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+                drop(h);
+            });
+            rx.recv().unwrap();
+            assert!(Namespace::open(&sub_db, true, &sub_live).unwrap().is_some());
+            holder.join().unwrap();
+        }
+    }
+
+    fn seed_reopen_db(dir: &Path) -> (PathBuf, Connection, PathBuf) {
+        let db = dir.join("fleet.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE t (v TEXT NOT NULL);
+             INSERT INTO t VALUES ('v1-row');",
+        )
+        .unwrap();
+        let mut b = Backups::open(&db, Some(&conn)).unwrap();
+        let prior = b.copy(&conn, 1).unwrap();
+        drop(b);
+        conn.execute("INSERT INTO t VALUES ('v2-row')", []).unwrap();
+        (db, conn, prior)
+    }
+
+    fn read_rows(path: &Path) -> Vec<String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(path, flags).unwrap();
+        let mut stmt = conn.prepare("SELECT v FROM t ORDER BY v").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    fn has_stage_file(ns_dir: &Path) -> bool {
+        fs::read_dir(ns_dir).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let s = name.to_string_lossy();
+            s == "stage" || s.contains(".tmp-")
+        })
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_before_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut stop = |bound, p: &Path| {
+                if bound == Boundary::BeforeNoReplaceRename
+                    && p.file_name() == Some(OsStr::new(".bak-v2"))
+                {
+                    Err(io::Error::other("stop before rename").into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut stop).is_err());
+        }
+        assert!(has_stage_file(&ns_dir) && !ns_dir.join(".bak-v2").exists());
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert!(!ns_dir.join(".bak-v2").exists() && !has_stage_file(&ns_dir));
+        let fresh = reopened.copy(&conn, 2).unwrap();
+        assert_eq!(read_rows(&fresh), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_post_rename_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut arm = |bound, p: &Path| {
+                if bound == Boundary::BeforeNoReplaceRename
+                    && p.file_name() == Some(OsStr::new(".bak-v2"))
+                {
+                    FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync backup publication")));
+                }
+                Ok(())
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut arm).is_err());
+        }
+        assert!(ns_dir.join(".bak-v2").exists());
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert!(!ns_dir.join(".bak-v2").exists() && !has_stage_file(&ns_dir));
+        let fresh = reopened.copy(&conn, 2).unwrap();
+        assert_eq!(read_rows(&fresh), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_post_complete_rename_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        let v2_bak = ns_dir.join(".bak-v2");
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut arm = |bound, _: &Path| {
+                if bound == Boundary::PublicationSynced {
+                    FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync registry publication")));
+                }
+                Ok(())
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut arm).is_err());
+        }
+        assert!(v2_bak.exists());
+
+        // Re-arm one-shot flush fault on reopen: must fail closed leaving completed snapshot intact.
+        FORCE_SYNC_DIR_ERR.with(|c| c.set(Some("sync loaded registry")));
+        assert!(Backups::open(&db, Some(&conn)).is_err());
+        assert_eq!(read_rows(&v2_bak), vec!["v1-row", "v2-row"]);
+
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert_eq!(read_rows(&v2_bak), vec!["v1-row", "v2-row"]);
+        assert!(!has_stage_file(&ns_dir));
+        let next = reopened.copy(&conn, 3).unwrap();
+        assert_eq!(read_rows(&next), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn reopen_after_interrupted_publication_before_stage_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn, prior) = seed_reopen_db(dir.path());
+        let ns_dir = namespace_path(&db);
+        // Seed a failed migration snapshot for version 2 so retry cleanup has a real victim.
+        let failed = {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let f = b.copy(&conn, 2).unwrap();
+            b.failed_attempt(&f).unwrap();
+            f
+        };
+        let mut replacement = PathBuf::new();
+        {
+            let mut b = Backups::open(&db, Some(&conn)).unwrap();
+            let mut stop = |bound, p: &Path| {
+                if bound == Boundary::CompleteRegistered {
+                    replacement = p.to_path_buf();
+                    Err(io::Error::other("stop before cleanup unlink").into())
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(b.copy_with_hook(&conn, 2, &mut stop).is_err());
+        }
+        assert!(failed.exists() && replacement.exists() && replacement != failed);
+        // Materialize a matching leftover stage file for the completed entry so reopen
+        // exercises the leftover-stage unlink path in Backups::recover.
+        let reg: Registry =
+            serde_json::from_slice(&fs::read(ns_dir.join("registry.json")).unwrap()).unwrap();
+        let completed = reg
+            .entries
+            .iter()
+            .find(|e| e.phase == Phase::Complete && ns_dir.join(&e.destination) == replacement)
+            .unwrap();
+        let leftover_stage = ns_dir.join(&completed.stage);
+        let stage_f = win_ipc_acl::create_private_file_new(&leftover_stage).unwrap();
+        stamp_ads(
+            &stage_f,
+            false,
+            completed.identity.generation.unwrap(),
+            false,
+        )
+        .unwrap();
+        drop(stage_f);
+        assert!(leftover_stage.exists());
+
+        let mut reopened = Backups::open(&db, Some(&conn)).unwrap();
+        reopened.recover().unwrap();
+        assert!(!leftover_stage.exists() && !failed.exists());
+        assert_eq!(read_rows(&prior), vec!["v1-row"]);
+        assert_eq!(read_rows(&replacement), vec!["v1-row", "v2-row"]);
+        assert!(!has_stage_file(&ns_dir));
+        let next = reopened.copy(&conn, 3).unwrap();
+        assert_eq!(read_rows(&next), vec!["v1-row", "v2-row"]);
+    }
+
+    #[test]
+    fn dot_generation_recovery_retries_and_refs_checks() {
+        use std::sync::{Arc, atomic::*};
+        use tracing::{Event, Level, Metadata, Subscriber, field::*, span::*};
+        struct WarnCount(Arc<AtomicUsize>);
+        impl Visit for WarnCount {
+            fn record_debug(&mut self, f: &Field, v: &dyn std::fmt::Debug) {
+                if f.name() == "message" && format!("{v:?}").contains("ReFS") {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        impl Subscriber for WarnCount {
+            fn enabled(&self, m: &Metadata<'_>) -> bool {
+                *m.level() == Level::WARN
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, e: &Event<'_>) {
+                if *e.metadata().level() == Level::WARN {
+                    e.record(&mut WarnCount(Arc::clone(&self.0)));
+                }
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wr_priv = |p: &Path, b: &[u8]| {
+            let mut f = win_ipc_acl::create_private_file_new(p).unwrap();
+            f.write_all(b).unwrap();
+            f
+        };
+        let mk_inc = |tag: &str| {
+            let sub = dir.path().join(tag);
+            fs::create_dir(&sub).unwrap();
+            let (db, live) = init_db(&sub);
+            let (ns_p, _) = mk_ns_dir(&db);
+            let gp = ns_p.join(DOT_GEN);
+            drop(wr_priv(&gp, &[2u8]));
+            (db, live, ns_p, gp)
+        };
+        let open_ok = |db: &Path, l: &LiveFiles| Namespace::open(db, true, l).unwrap().unwrap();
+        let set_del = |t, c, n| {
+            INJECT_TARGET.with(|x| x.set(t));
+            INJECT_DELETE_ERR.with(|e| e.set((c, n)));
+        };
+        let is_refs_err = |e: &StoreError| {
+            matches!(e, StoreError::Io(i) if i.kind() == io::ErrorKind::Unsupported)
+                && e.to_string().contains(REFS_UNSUPPORTED)
+        };
+        macro_rules! cb {
+            ($s:ident, $b:expr) => {
+                $s.with(|c| *c.borrow_mut() = Some(Box::new($b)));
+            };
+        }
+        let _zs = set_flag(&ZERO_SLEEP_RETRY);
+        {
+            let _fb = set_flag(&FORCE_NO_DIR_ADS);
+            // 1. Swapping .generation before publish stops with AlreadyExists.
+            let (db, live, _, gp) = mk_inc("d1");
+            let (swapped, gp_h) = (encode_generation(Uuid::now_v7()), gp.clone());
+            cb!(ON_DOTGEN_PUBLISH, move || drop(wr_priv(&gp_h, &swapped)));
+            let err = Namespace::open(&db, true, &live).unwrap_err().to_string();
+            assert!(err.contains("already exists") || err.contains("183"));
+            assert_eq!(fs::read(&gp).unwrap(), swapped);
+            // 2. Failed rename after delete leaves DirGen::Missing and next open repairs.
+            let (db, live, _, gp) = mk_inc("d2");
+            cb!(ON_DOTGEN_PUBLISH, move || set_del(Some(DOT_GEN), 5, 1));
+            assert!(Namespace::open(&db, true, &live).is_err());
+            set_del(None, 0, 0);
+            assert!(!gp.exists() && open_ok(&db, &live).directory_identity.generation.is_some());
+            assert!(gp.is_file());
+            // 3. Sharing retries on scratch delete, .generation delete & publish, recover_slots.
+            let (db, live, ns_p, _) = mk_inc("d3");
+            drop(win_ipc_acl::create_private_file_new(&ns_p.join("registry.next")).unwrap());
+            set_del(Some("registry.next"), 32, 2);
+            cb!(ON_DOTGEN_PUBLISH, move || {
+                assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
+                set_del(Some(DOT_GEN), 32, 2);
+            });
+            let ns = open_ok(&db, &live);
+            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
+            drop(mk(&ns, "stage", &live).0);
+            set_del(Some("stage"), 32, 2);
+            ns.recover_slots(&Registry::default(), &live).unwrap();
+            assert!(INJECT_DELETE_ERR.with(Cell::get).1 == 0 && !ns.path.join("stage").exists());
+            let (db, live, _, _) = mk_inc("d4");
+            set_del(Some(DOT_GEN), 32, 2);
+            assert!(open_ok(&db, &live).directory_identity.generation.is_some());
+            assert_eq!(INJECT_DELETE_ERR.with(Cell::get).1, 0);
+            set_del(None, 0, 0);
+            // 4. Swapping .generation with another incomplete file before reopen refuses without delete.
+            let (db, live, _, gp) = mk_inc("d5");
+            let (gp_sw, sw_id) = (gp.clone(), std::rc::Rc::new(Cell::new(None)));
+            let sw_c = std::rc::Rc::clone(&sw_id);
+            cb!(ON_DOTGEN_REOPEN, move || {
+                fs::remove_file(&gp_sw).unwrap();
+                sw_c.set(Some(stable_id_of(&wr_priv(&gp_sw, &[2u8, 9u8])).unwrap()));
+            });
+            let err = Namespace::open(&db, true, &live).unwrap_err().to_string();
+            assert!(err.contains(".generation changed") && fs::read(&gp).unwrap() == [2u8, 9u8]);
+            let cur_id = stable_id_of(&File::open(&gp).unwrap()).unwrap();
+            assert_eq!(cur_id, sw_id.get().unwrap());
+        }
+        // 5. FORCE_REFS_VOLUME refuses non-empty migrations (unbound & bound before recover), warns on empty.
+        let st = |sql| crate::migrate::Step { sql };
+        let steps = [
+            st("CREATE TABLE t(x INT); INSERT INTO t VALUES (1);"),
+            st("ALTER TABLE t ADD COLUMN y INT NOT NULL DEFAULT 0;"),
+            st("ALTER TABLE t ADD COLUMN z INT NOT NULL DEFAULT 0;"),
+        ];
+        let mdb = dir.path().join("mig.db");
+        let mut conn = Connection::open(&mdb).unwrap();
+        let mig = |c: &mut Connection, n| crate::migrate::run(c, &mdb, &steps[..n]);
+        mig(&mut conn, 1).unwrap();
+        {
+            let _rf = set_flag(&FORCE_REFS_VOLUME);
+            assert!(is_refs_err(&mig(&mut conn, 2).unwrap_err()) && !namespace_path(&mdb).exists());
+            let (empty_db, warns) = (dir.path().join("empty.db"), Arc::new(AtomicUsize::new(0)));
+            tracing::subscriber::with_default(WarnCount(Arc::clone(&warns)), || {
+                drop(crate::Store::open(&empty_db, crate::StoreConfig::default()).unwrap());
+            });
+            assert!(warns.load(Ordering::Relaxed) == 1 && !namespace_path(&empty_db).exists());
+        }
+        // Bind namespace on NTFS, seed leftover registry.next, then refuse ReFS before recover runs.
+        mig(&mut conn, 2).unwrap();
+        let leftover = namespace_path(&mdb).join("registry.next");
+        drop(win_ipc_acl::create_private_file_new(&leftover).unwrap());
+        {
+            let _rf = set_flag(&FORCE_REFS_VOLUME);
+            assert!(is_refs_err(&mig(&mut conn, 3).unwrap_err()) && leftover.exists());
+        }
+        // 6. open + recover + copy share one 2 s overall wait cap across migrate::run.
+        INJECT_TARGET.with(|t| t.set(Some("registry.json")));
+        INJECT_OPEN_ERR.with(|e| e.set((32, 1)));
+        cb!(ON_OPEN_RETRY, move || {
+            let cut = Duration::from_millis(1950);
+            let sub = |WaitBudget(o, s)| WaitBudget(o.saturating_sub(cut), s);
+            WAIT_BUDGET.with(|b| b.set(b.get().map(sub)));
+            set_del(Some("stage"), 32, 8);
+        });
+        assert!(mig(&mut conn, 3).is_err());
+        let rem_del = INJECT_DELETE_ERR.with(Cell::get).1;
+        set_del(None, 0, 0);
+        assert!(rem_del > 0 && !leftover.exists() && INJECT_OPEN_ERR.with(Cell::get).1 == 0);
     }
 }

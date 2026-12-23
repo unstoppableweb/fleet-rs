@@ -48,6 +48,7 @@ impl Kernel {
 }
 
 pub(super) struct Launch {
+    pub(super) checkout: Option<std::sync::Arc<super::super::env::Hold>>,
     pub(super) cwd: PathBuf,
     pub(super) env: EnvPolicy,
     pub(super) removals: Option<GatewayEnvNames>,
@@ -64,6 +65,7 @@ pub(super) struct Launch {
 impl Launch {
     pub(super) fn legacy(cwd: PathBuf) -> Self {
         Self {
+            checkout: None,
             cwd,
             env: EnvPolicy::clean().set("PATH", "/usr/bin:/bin"),
             removals: None,

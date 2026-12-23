@@ -830,6 +830,10 @@ impl Credentials {
         })
     }
 
+    pub(crate) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.generation.fork_claim.lock()
+    }
+
     pub(crate) fn with_job_authority<T>(
         &self,
         session: SessionId,
@@ -841,6 +845,9 @@ impl Credentials {
     ) -> Option<T> {
         let (inner, status) = self.probed_process(root);
         let bound = inner.processes.get(&root)?;
+        // Agent jobs stat the directory before these locks. Hold inner then the
+        // epoch claim through one /usr/bin/env start, never through the job.
+        let _claim = self.job_claim();
         (inner.issued.get(&session)?.generation == generation
             && inner.checked_floor(root, status) == Some(PermissionMode::FullAccess)
             && bound.iter().any(|(id, _)| *id == session)
@@ -1416,6 +1423,33 @@ mod tests {
         drop(idle_binding);
         assert_eq!(registry.process_history_len(), 1, "only the idle live one");
         assert_eq!(registry.sticky_floor(idle_id), Some(PermissionMode::Ask));
+    }
+
+    #[test]
+    fn shared_job_serializes_the_epoch_through_commit() {
+        let registry = Credentials::new();
+        let root = current_process();
+        let session = SessionId::new();
+        let (_, open) = registry.issue(session);
+        let bind = |owner| {
+            registry.bind_process(root.pid, root.start_time, owner, PermissionMode::FullAccess)
+        };
+        let _owner = bind(session);
+        let _peer = bind(SessionId::new());
+        let epoch = registry.authority_generation();
+        let commit = || {
+            registry.with_job_authority(session, open.generation, root, false, epoch, || {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| registry.generation.fork_claim.try_lock().is_none())
+                        .join()
+                        .unwrap()
+                })
+            })
+        };
+        assert_eq!(commit(), Some(true));
+        registry.floor_lowered();
+        assert_eq!(commit(), None);
     }
 
     /// What the fake probe answers, for the one test that drives it.
