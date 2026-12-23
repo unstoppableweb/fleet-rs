@@ -3866,8 +3866,9 @@ that harness is gone or at its usage limit and costs no model call.
   A native start or exact native end confirms the original turn. Replays
   leave automatic resumes unchanged. An unconfirmed submission
   does not submit again. An exact undo or a definitive unsent End clears
-  the stored binding. A provider start refusal clears both stored and live
-  receipts. Different input still conflicts while a live receipt
+  the stored binding. A Codex start refusal that arrives in time clears both
+  stored and live receipts; a late one, or one from an ACP agent, does not.
+  Different input still conflicts while a live receipt
   exists; once that receipt is gone, a freed key starts a new send.
   Otherwise the binding lasts until seven days after the turn ends, when
   the key can be reused. Without an end it does not expire. Removing the
