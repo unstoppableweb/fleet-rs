@@ -682,12 +682,40 @@ impl StagingCoordinator {
             },
         )
     }
+    pub(super) fn lock_shared(
+        self: &Arc<Self>,
+        dir: &directory::Directory,
+        (sid, ep): (SessionId, u64),
+        budget: Duration,
+    ) -> io::Result<Option<StagedLockGuard>> {
+        let (dl, mut i) = (std::time::Instant::now() + budget, 0usize);
+        loop {
+            match dir.try_lock_staged_shared() {
+                Ok(l) => {
+                    let g = StagedLockGuard::adopt_shared(l, Some((self, sid)));
+                    return Ok((!self.is_cut_off(sid, ep)).then_some(g));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.is_cut_off(sid, ep) {
+                        return Ok(None);
+                    }
+                    let Some(r) = dl.checked_duration_since(std::time::Instant::now()) else {
+                        return Err(e);
+                    };
+                    let ms = Duration::from_millis(RESTORE_BACKOFF_MS[i]);
+                    i = (i + 1).min(RESTORE_BACKOFF_MS.len() - 1);
+                    std::thread::sleep(ms.min(r));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     #[expect(
         clippy::too_many_arguments,
         reason = "internal rollback helper carries entry token, identity, and restore lease"
     )]
     pub(super) fn execute_restore(
-        &self,
+        self: &Arc<Self>,
         store: &Attachments,
         dir: &directory::Directory,
         now: &std::ffi::OsStr,
@@ -711,26 +739,8 @@ impl StagingCoordinator {
         if self.is_cut_off(sid, upload_epoch) {
             return discard();
         }
-        let deadline = std::time::Instant::now() + RESTORE_LOCK_BUDGET;
-        let mut idx = 0usize;
-        let shared = loop {
-            match dir.try_lock_staged_shared() {
-                Ok(lock) => break StagedLockGuard::adopt_shared(lock, Some((&store.staging, sid))),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if self.is_cut_off(sid, upload_epoch) {
-                        return discard();
-                    }
-                    let t = std::time::Instant::now();
-                    if t >= deadline {
-                        return Err(err);
-                    }
-                    let wait = Duration::from_millis(RESTORE_BACKOFF_MS[idx])
-                        .min(deadline.saturating_duration_since(t));
-                    idx = (idx + 1).min(RESTORE_BACKOFF_MS.len() - 1);
-                    std::thread::sleep(wait);
-                }
-                Err(err) => return Err(err),
-            }
+        let Some(shared) = self.lock_shared(dir, (sid, upload_epoch), RESTORE_LOCK_BUDGET)? else {
+            return discard();
         };
         let cut_off = {
             let mut st = self.inner.lock();

@@ -1057,6 +1057,7 @@ impl Attachments {
         let home = self.home.clone();
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
+            const STAGE_LOCK_BUDGET: Duration = Duration::from_secs(2);
             let upload_epoch = ticket.epoch;
             let _ticket = ticket;
             #[cfg(test)]
@@ -1065,20 +1066,20 @@ impl Attachments {
             this.note_session_dir_access();
             let parent = Directory::session(&home, session)
                 .map_err(|e| internal("create the uploads folder", &e))?;
-            let shared_lock = parent.try_lock_staged_shared().map_err(|error| {
+            let st = &this.staging;
+            let locked = st.lock_shared(&parent, (session, upload_epoch), STAGE_LOCK_BUDGET);
+            let Some(shared) = locked.map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
-                    ServiceError::conflict("staged uploads are in use")
+                    ServiceError::conflict("staged uploads are in use, try again")
                 } else {
                     internal("lock the uploads folder", &error)
                 }
-            })?;
-            let shared =
-                StagedLockGuard::adopt_shared(shared_lock, Some((&this.staging, session)));
-            if this.staging.is_cut_off(session, upload_epoch) {
+            })?
+            else {
                 return Err(ServiceError::conflict(
                     "session stopped while staging attachment",
                 ));
-            }
+            };
             let dir = parent
                 .child(STAGED)
                 .map_err(|e| internal("create the uploads folder", &e))?;
@@ -2315,6 +2316,7 @@ mod tests {
             .unwrap();
         let pinned = store.cleanup_root().unwrap().folder(session).unwrap();
         store.discard_staged(session).await;
+        wait_idle(&store).await;
         let fresh = store
             .stage_local(session, "new.txt".into(), b"new".to_vec())
             .await
@@ -3248,7 +3250,7 @@ fn main() {
     #[tokio::test]
     async fn stop_cleanup_and_detached_retry_keep_post_stop_uploads() {
         let (_base, store) = test_store();
-        store.staging.config.write().inline_budget = Duration::from_millis(15);
+        store.staging.config.write().inline_budget = Duration::ZERO;
         let (s1, old1) = new_staged(&store, "old.txt", b"old").await;
         let shared = store.hold_shared_lock_for_test(s1);
         store.discard_staged(s1).await;
@@ -3279,6 +3281,7 @@ fn main() {
             tokio::spawn(async move { st1.stage_local(s1, "a.txt".into(), b"a".to_vec()).await });
         rx1.await.unwrap();
         store.discard_staged(s1).await;
+        wait_idle(&store).await;
         rel1.send(()).unwrap();
         assert_eq!(t1.await.unwrap().unwrap_err().code, ErrorCode::Conflict);
         assert!(!store.session_dir(s1).join(STAGED).exists());
@@ -3318,6 +3321,7 @@ fn main() {
         let (s1, old) = new_staged(&store, "old.txt", b"old").await;
         let (in1, undo1) = resolve_one(s1, &old).await.unwrap().into_parts();
         store.discard_staged(s1).await;
+        wait_idle(&store).await;
         drop(in1);
         store.undo(undo1).await.unwrap();
         assert!(!store.session_dir(s1).join("old.txt").exists() && !old.exists());
@@ -3327,6 +3331,7 @@ fn main() {
         let post = stage_bytes(&store, s2, "post.txt", b"post").await;
         let (in2, undo2) = resolve_one(s2, &post).await.unwrap().into_parts();
         store.discard_staged_up_to(s2, cutoff).await;
+        wait_idle(&store).await;
         assert!(!pre.exists() && !store.session_dir(s2).join(STAGED).exists());
         let dir = Directory::session(base.path(), s2).unwrap();
         let excl = dir.try_lock_staged_exclusive().unwrap();
@@ -3346,7 +3351,7 @@ fn main() {
     #[tokio::test]
     async fn repeated_stops_and_orphan_coalesce_without_losing_cutoff_or_orphan() {
         let (base, store) = test_store();
-        store.staging.config.write().inline_budget = Duration::from_millis(15);
+        store.staging.config.write().inline_budget = Duration::ZERO;
         let (s1, f1) = new_staged(&store, "one.txt", b"1").await;
         let shared = store.hold_shared_lock_for_test(s1);
         store.discard_staged(s1).await;
@@ -3594,7 +3599,8 @@ fn main() {
         }
         let t0 = std::time::Instant::now();
         store.discard_staged_batch(tickets).await;
-        assert!(t0.elapsed() < Duration::from_millis(200) && store.active_cleanup_count() == 4);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        wait_until(|| store.active_cleanup_count() == 4).await;
         drop(locks);
         wait_idle(&store).await;
         assert!(files.iter().all(|p| !p.exists()) && store.staging.session_count() == 0);
@@ -3631,12 +3637,12 @@ fn main() {
     #[tokio::test]
     async fn inline_deadline_detached_queue_and_stage_finalize_rollback() {
         let (_base, store) = test_store();
-        // 1. Shared inline deadline bounds a slow blocking scan join.
-        store.staging.config.write().inline_budget = Duration::from_millis(60);
+        // 1. Shared inline deadline bounds a slow blocking scan join; post-stop upload waits.
+        store.staging.config.write().inline_budget = Duration::from_millis(15);
         let (s1, f1) = new_staged(&store, "slow.txt", b"s").await;
         let (rx1, rel1) = arm_pause(&store.access_probes.scan_pause);
         let ticket1 = store.stop_ticket(s1);
-        let st1 = store.clone();
+        let (st1, c1) = (store.clone(), store.clone());
         let batch = tokio::spawn(async move { st1.discard_staged_batch(vec![ticket1]).await });
         rx1.await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), batch)
@@ -3647,6 +3653,16 @@ fn main() {
         rel1.send(()).unwrap();
         wait_idle(&store).await;
         assert!(!f1.exists() && store.staging.session_count() == 0);
+        let d1 = Directory::session(&store.home, s1).unwrap();
+        let (excl1, st) = (d1.try_lock_staged_exclusive().unwrap(), &store.staging);
+        let err1 = st.lock_shared(&d1, (s1, u64::MAX), Duration::from_millis(25));
+        assert_eq!(err1.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let hits = store.access_counts().0;
+        let up1 = tokio::spawn(async move { stage_bytes(&c1, s1, "post.txt", b"post").await });
+        wait_until(|| store.access_counts().0 > hits).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop((excl1, d1));
+        assert_eq!(fs::read(up1.await.unwrap()).unwrap(), b"post");
 
         // 2. Full detached pool queues first cleanup attempt and drains it on completion.
         {
