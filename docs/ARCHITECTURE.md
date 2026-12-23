@@ -1244,8 +1244,11 @@ daemon restart without a persisted counter or deleted-child records.
     refusal of that turn keeps `due`, and the next qualifying turn carries
     the context again; otherwise `due` (and a return's earlier entry) goes. A
     target that does not open refuses the turn, not sent, keeps the old
-    harness parked, drops the pending record (and a failed return's earlier
+    harness parked, drops the pending record (and a failed resume's earlier
     entry) and writes a failed transition with a fixed `HandoffFailure` code.
+    Codex history loading precedes resume: a load refusal keeps the earlier
+    entry so a retry after fixing the history cannot start an empty thread.
+    The caller gets Fleet's history instructions, not a provider diagnostic.
     Background work refuses the request without `force`, and a turn that
     meets work started later is refused the same way; with `force` the work
     is listed in the transition and the context. Edits wait while a session

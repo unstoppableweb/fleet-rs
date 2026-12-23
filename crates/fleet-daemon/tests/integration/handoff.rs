@@ -122,6 +122,7 @@ struct Log {
     closing: AtomicBool,
     /// The Fake probe refuses to open.
     fake_fails: AtomicBool,
+    history_limit: AtomicBool,
     /// Each opened harness session's event sink, in open order.
     sinks: Mutex<Vec<EventSink>>,
 }
@@ -211,6 +212,11 @@ impl HarnessDriver for Probe {
             model: spec.model.as_ref().map(ToString::to_string),
             mode: spec.permission_mode,
         });
+        if self.kind == HarnessKind::Fake && self.log.history_limit.swap(false, Ordering::Relaxed) {
+            return Err(HarnessError::HistoryUnavailable(
+                "History search limit reached".into(),
+            ));
+        }
         if self.fail_open.load(Ordering::Relaxed)
             || (self.kind == HarnessKind::Fake && self.log.fake_fails.load(Ordering::Relaxed))
         {
@@ -2816,6 +2822,27 @@ async fn a_return_resumes_the_earlier_conversation() {
     );
     let items = rig.items(s.id).await;
     assert!(transitions(&items).last().unwrap().1.resumed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_limit_keeps_the_return_thread() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "first").await.unwrap();
+    let saved = rig.get(id).await.native;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "away").await.unwrap();
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    rig.log.history_limit.store(true, Ordering::Relaxed);
+    let error = rig.turn(id, "return").await.unwrap_err();
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    rig.turn(id, "retry").await.unwrap();
+    assert_eq!(
+        rig.opens_of(HarnessKind::Fake).last().unwrap().resume,
+        Some(saved)
+    );
+    assert!(error.not_sent && error.code.is_transient());
+    assert_eq!(error.message, "History search limit reached");
 }
 
 /// D4, D10: a cancel (or picking the current harness) drops the record, and a

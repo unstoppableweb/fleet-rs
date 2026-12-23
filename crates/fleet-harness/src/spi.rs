@@ -410,6 +410,9 @@ pub enum HarnessError {
     /// The harness spoke something we could not understand, or broke protocol.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// History could not be loaded before opening. Only Fleet-authored, public text.
+    #[error("{0}")]
+    HistoryUnavailable(String),
     /// The adapter refused the input before submitting it to the harness.
     #[error(transparent)]
     NotDispatched(Box<Self>),
