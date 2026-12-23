@@ -60,10 +60,14 @@ FLEET_HOME="$(mktemp -d /tmp/fl.XXXX)" cargo run -p fleet-gui --features headles
 
 Root `cargo test` skips `fleet-gui` and `fleet-ext-host`. Linux CI uses
 `--workspace --exclude fleet-gui --exclude fleet-ext-host` for Clippy and tests.
-The separate `fleet-ext-host` job runs only for changes to `crates/fleet-ext-host/`
-(including fixtures), `wit/fleet-extension.wit`, `Cargo.toml`, `Cargo.lock` or
-`.github/workflows/ci.yml`. Otherwise the job is skipped. For a verification
-batch that changes any of these inputs, also run:
+The separate `fleet-ext-host` job runs for changes to `crates/fleet-ext-host/`
+(including fixtures), `crates/fleet-protocol/`, `crates/fleet-core/`,
+`wit/fleet-extension.wit`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
+`.cargo/`, `clippy.toml`, `rustfmt.toml` or `.github/workflows/ci.yml`.
+Otherwise the job is skipped. The required `linux (headless crates)` check
+always checks the results of `linux-workspace` and `extension-inputs`. It
+accepts a skipped worker job only when the filter found no input changes.
+For a verification batch that changes any of these inputs, also run:
 
 ```bash
 cargo fmt -p fleet-ext-host --check &&

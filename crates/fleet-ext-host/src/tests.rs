@@ -170,10 +170,19 @@ fn checks_digest_before_compilation() {
 }
 
 #[test]
-fn rejects_a_large_prefix_without_a_body() {
+fn enforces_the_one_mib_frame_limit_including_the_tag() {
     let mut output = Vec::new();
-    assert!(serve(&u32::MAX.to_be_bytes()[..], &mut output).is_err());
-    assert_eq!(output.as_slice(), b"");
+    let oversized = 1_048_577_u32.to_be_bytes();
+    let error = serve(&oversized[..], &mut output).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(output.is_empty());
+
+    let mut input = 1_048_576_u32.to_be_bytes().to_vec();
+    input.push(Codec::TAG_JSON);
+    input.extend_from_slice(&serde_json::to_vec(&upload(GUEST)[0]).unwrap());
+    input.resize(4 + 1_048_576, b' ');
+    serve(&input[..], &mut output).unwrap();
+    assert_eq!(&output[5..], br#"{"ok":true}"#);
 }
 
 #[test]
