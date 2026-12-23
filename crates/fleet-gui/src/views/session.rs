@@ -4013,12 +4013,12 @@ mod tests {
         assert_eq!(text.hidden.as_deref(), Some(note));
         let files = sample::approval_with(serde_json::json!({"changes":[{"path":"界"}]}));
         let short = approval_text(&files, cwd, false);
-        assert!(short.fields.is_empty());
+        assert_eq!(short.fields, "");
         assert_eq!(short.hidden.unwrap(), "Not shown: 23 characters");
         let raw = r#"changes: [{"path":"界"}]"#;
         assert_eq!(approval_text(&files, cwd, true).fields, raw);
         let mixed = sample::approval_with(serde_json::json!({"changes":[{"path":"a"},{}]}));
-        assert!(!approval_text(&mixed, cwd, false).fields.is_empty());
+        assert_ne!(approval_text(&mixed, cwd, false).fields, "");
     }
 
     #[cfg(debug_assertions)]
