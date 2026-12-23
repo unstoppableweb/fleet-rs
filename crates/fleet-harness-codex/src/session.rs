@@ -2218,7 +2218,7 @@ impl Actor {
                     Some(frame) => self.teardown_frame(frame),
                     None => inbox_open = false,
                 },
-                delivered = deliver_next(&self.sink, &self.shared, &mut self.delivery), if events_open && !matches!(self.delivery.front(), None | Some(HarnessEvent::LocalTurnEnd { .. })) => {
+                delivered = deliver_next(&self.sink, &self.shared, &mut self.delivery), if events_open && !self.delivery.is_empty() && !(matches!(self.delivery.front(), Some(HarnessEvent::LocalTurnEnd { .. })) && self.lease.as_ref().is_some_and(|lease| lease.siblings() > 0)) => {
                     events_open = delivered.is_ok();
                 }
             }
