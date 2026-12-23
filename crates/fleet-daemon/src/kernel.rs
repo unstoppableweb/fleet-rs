@@ -539,9 +539,9 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct LocalReadGuard {
-    github: Option<crate::github::ReadScope>,
+    github: bool,
     call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
@@ -568,7 +568,7 @@ impl LocalReadGuard {
     }
 
     fn request_error(&self, error: ServiceError) -> ServiceError {
-        if self.github.is_some() && error.code == fleet_protocol::ErrorCode::Unauthorized {
+        if self.github && error.code == fleet_protocol::ErrorCode::Unauthorized {
             Self::github_refused()
         } else if self.call.is_some() && error.code == fleet_protocol::ErrorCode::Unauthorized {
             Self::call_refused()
@@ -590,7 +590,7 @@ impl LocalReadGuard {
 
     fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
         let expired = now() >= self.deadline;
-        if self.github.is_some() {
+        if self.github {
             if self.shutdown.is_cancelled()
                 || self.server_stop.is_cancelled()
                 || self.cancel.is_cancelled()
@@ -740,13 +740,7 @@ impl LocalReadGuard {
             let result: ServiceResult<T> = tokio::select! {
                 biased;
                 error = self.stopped() => return Err(error),
-                result = async {
-                    let poll = |cx: &mut Context<'_>| attempt(self, cx, &mut retry);
-                    match &self.github {
-                        Some(scope) => scope.while_tracked(poll).await,
-                        None => poll_fn(poll).await,
-                    }
-                } => result,
+                result = poll_fn(|cx| attempt(self, cx, &mut retry)) => result,
             };
             if let Err(error) = &result
                 && error.code == fleet_protocol::ErrorCode::Unauthorized
@@ -770,13 +764,8 @@ impl LocalReadGuard {
         write: impl FnOnce(&mut Context<'_>) -> T,
     ) -> Poll<ServiceResult<T>> {
         self.check_time()?;
-        if let Some(scope) = &self.github {
-            if !scope.credentials_current() {
-                return Poll::Ready(Err(Self::github_refused()));
-            }
-            if matches!(caller, Caller::Person) {
-                return Poll::Ready(Ok(write(cx)));
-            }
+        if self.github && matches!(caller, Caller::Person) {
+            return Poll::Ready(Ok(write(cx)));
         }
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
         self.poll_caller(cx, retry, |retry, cx| {
@@ -791,16 +780,9 @@ impl LocalReadGuard {
                 caller,
                 generation,
                 authority,
-                self.github.is_none(),
+                !self.github,
                 |current, _| {
                     self.check_release(recheck(), selection == current)?;
-                    if self
-                        .github
-                        .as_ref()
-                        .is_some_and(|scope| !scope.credentials_current())
-                    {
-                        return Err(Self::github_refused());
-                    }
                     Ok(write(cx))
                 },
             )
@@ -822,7 +804,7 @@ impl Kernel {
             _ => return None,
         };
         Some(LocalReadGuard {
-            github: None,
+            github: matches!(body, RequestBody::GithubPrView { .. }),
             call: matches!(
                 body,
                 RequestBody::CallSessionMcpTool(_) | RequestBody::GithubPrView { .. }
@@ -932,12 +914,16 @@ impl Kernel {
                 "invalid GitHub pull request number or fields",
             ));
         }
-        guard.github = Some(crate::github::ReadScope::new(
-            self.deps.github.clone(),
-            Arc::clone(&self.projects),
-            repo,
-        )?);
+        let (owner, name) = fleet_core::pull_request::github_repo_parts(repo)
+            .ok_or_else(|| ServiceError::invalid("expected OWNER/REPO"))?;
+        let repo = fleet_github::RepoId::new(owner, name);
         if !matches!(ctx.caller, Caller::Person) {
+            if cfg!(windows) {
+                return Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "Windows sessions are refused",
+                ));
+            }
             let epoch = tokio::select! {
                 biased;
                 error = guard.stopped() => return Err(error),
@@ -946,28 +932,17 @@ impl Kernel {
             guard.epochs = Some((epoch, 0));
         }
         self.recheck_local_read(ctx, guard).await?;
-        let timer = guard.clone();
-        let read = async {
-            guard
-                .github
-                .as_mut()
-                .ok_or_else(LocalReadGuard::github_refused)?
-                .bind()
-                .await?;
-            self.recheck_local_read(ctx, guard).await?;
-            guard
-                .github
-                .as_mut()
-                .ok_or_else(LocalReadGuard::github_refused)?
-                .view(number, fields)
-                .await
-        };
+        tokio::select! {
+            biased;
+            error = guard.stopped() => return Err(error),
+            tracked = self.deps.github.check_tracked(&repo) => tracked?,
+        }
+        self.recheck_local_read(ctx, guard).await?;
         let result = tokio::select! {
             biased;
-            error = timer.stopped() => return Err(error),
-            result = read => result?,
+            error = guard.stopped() => return Err(error),
+            result = self.deps.github.pr_view(&repo, number, fields) => result?,
         };
-        self.recheck_local_read(ctx, guard).await?;
         Ok(ResponseBody::GithubRead(result))
     }
 
@@ -3713,7 +3688,7 @@ async fn mcp_list_guard_stop_order() {
         (true, false, true, true, shutting_down),
     ] {
         let guard = LocalReadGuard {
-            github: None,
+            github: false,
             call: None,
             #[cfg(unix)]
             peer: None,

@@ -5,10 +5,8 @@
 //! shared pull-request projection. Explicit live reads share the driver's broker.
 
 use std::collections::{HashMap, HashSet};
-use std::future::poll_fn;
 use std::path::Path;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use fleet_core::model::{Project, ProjectSource, Worktree, WorktreeState, WorktreeStatus};
@@ -23,13 +21,12 @@ use fleet_protocol::event::{EventBody, SubscriptionFilter, Topics};
 use fleet_protocol::response::{GithubAuth, GithubStatus, RateLimit};
 use fleet_store::{MAX_PAGE_LIMIT, Page, Store, projects};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::bus::{Delivery, EventBus, Subscription};
 use crate::error::{ServiceError, ServiceResult};
-use crate::projects::ProjectService;
 use crate::worktrees::WorktreeService;
 
 const COMMAND_CAPACITY: usize = 64;
@@ -56,6 +53,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct Projection {
+    refresh: Option<watch::Receiver<bool>>,
     repositories: HashMap<RepoId, HashSet<ProjectId>>,
     pull_requests: HashMap<WorktreeId, Box<PullRequest>>,
     status: GithubStatus,
@@ -63,6 +61,7 @@ struct Projection {
 
 #[derive(Debug)]
 enum Command {
+    RefreshProjects(watch::Sender<bool>),
     Refresh { ids: Vec<WorktreeId> },
 }
 
@@ -85,6 +84,7 @@ impl Service {
                 bus,
                 shutdown,
                 projection: RwLock::new(Projection {
+                    refresh: None,
                     repositories: HashMap::new(),
                     pull_requests: HashMap::new(),
                     status: GithubStatus {
@@ -140,16 +140,6 @@ impl Service {
         }
     }
 
-    async fn resolve_repo(&self, project: &Project) -> Option<RepoId> {
-        if !project.is_ready() {
-            return None;
-        }
-        match &project.source {
-            ProjectSource::Remote { url } => parse_github_remote(url),
-            ProjectSource::Local { path } => resolve_local_repo(&self.inner.git, path).await,
-        }
-    }
-
     /// Requests an interactive refresh without waiting for GitHub. A full or
     /// stopped driver drops this hint; normal polling still refreshes state.
     pub fn refresh(&self, ids: &[WorktreeId]) {
@@ -158,125 +148,48 @@ impl Service {
             .commands_tx
             .try_send(Command::Refresh { ids: ids.to_vec() });
     }
-}
 
-#[derive(Debug, Clone)]
-pub(crate) struct ReadScope {
-    service: Service,
-    projects: Arc<ProjectService>,
-    repo: RepoId,
-    project: Option<ProjectId>,
-    generation: Option<u64>,
-}
-
-impl ReadScope {
-    pub(crate) fn new(
-        service: Service,
-        projects: Arc<ProjectService>,
-        repo: &str,
-    ) -> ServiceResult<Self> {
-        let (owner, name) = fleet_core::pull_request::github_repo_parts(repo)
-            .ok_or_else(|| ServiceError::invalid("expected OWNER/REPO"))?;
-        Ok(Self {
-            service,
-            projects,
-            repo: RepoId::new(owner, name),
-            project: None,
-            generation: None,
-        })
-    }
-
-    pub(crate) async fn bind(&mut self) -> ServiceResult<()> {
-        let candidates = self
-            .service
-            .inner
-            .projection
-            .read()
-            .repositories
-            .get(&self.repo)
-            .cloned()
-            .unwrap_or_default();
-        for &id in &candidates {
-            if self.tracked(id).await? {
-                self.project = Some(id);
+    pub(crate) async fn check_tracked(&self, repo: &RepoId) -> ServiceResult<()> {
+        let unavailable = || ServiceError::unavailable("cannot refresh the GitHub project index");
+        let mut refresh = {
+            let mut index = self.inner.projection.write();
+            if index.repositories.contains_key(repo) {
                 return Ok(());
             }
-        }
-        let projects = load_projects(&self.service.inner.store)
-            .await
-            .map_err(|_| ServiceError::unavailable("cannot read GitHub projects"))?;
-        for project in projects {
-            if !candidates.contains(&project.id)
-                && self.service.resolve_repo(&project).await.as_ref() == Some(&self.repo)
-            {
-                self.project = Some(project.id);
-                return Ok(());
+            if let Some(pending) = &index.refresh {
+                pending.clone()
+            } else {
+                let (sender, receiver) = watch::channel(false);
+                self.inner
+                    .commands_tx
+                    .try_send(Command::RefreshProjects(sender))
+                    .map_err(|_| unavailable())?;
+                index.refresh = Some(receiver.clone());
+                receiver
             }
-        }
-        Err(ServiceError::not_found("tracked GitHub repository"))
-    }
-
-    async fn tracked(&self, id: ProjectId) -> ServiceResult<bool> {
-        let project = self
-            .service
-            .inner
-            .store
-            .read(move |conn| projects::get(conn, id))
-            .await
-            .map_err(|_| ServiceError::unavailable("cannot read GitHub project"))?;
-        let Some(project) = project else {
-            return Ok(false);
         };
-        Ok(self.service.resolve_repo(&project).await.as_ref() == Some(&self.repo))
+        refresh.changed().await.map_err(|_| unavailable())?;
+        if !*refresh.borrow() {
+            return Err(unavailable());
+        }
+        if !self.inner.projection.read().repositories.contains_key(repo) {
+            return Err(ServiceError::new(
+                fleet_protocol::ErrorCode::NotFound,
+                "Tracked repository not found. Check the project origin or add the repository with `fleet project add`.",
+            ));
+        }
+        Ok(())
     }
 
-    pub(crate) fn credentials_current(&self) -> bool {
-        self.generation
-            .is_none_or(|generation| generation == self.service.inner.github.generation())
-    }
-
-    pub(crate) async fn while_tracked<T>(
+    pub(crate) async fn pr_view(
         &self,
-        mut attempt: impl FnMut(&mut Context<'_>) -> Poll<ServiceResult<T>>,
-    ) -> ServiceResult<T> {
-        let Some(id) = self.project else {
-            return poll_fn(attempt).await;
-        };
-        loop {
-            let mut lock = Some(self.projects.lock_source(id).await);
-            if !self.tracked(id).await? {
-                return Err(ServiceError::not_found("tracked GitHub repository"));
-            }
-            let outcome = poll_fn(|cx| {
-                let Some(_held) = lock.take() else {
-                    return Poll::Ready(None);
-                };
-                attempt(cx).map(Some)
-            })
-            .await;
-            if let Some(result) = outcome {
-                return result;
-            }
-        }
-    }
-
-    pub(crate) async fn view(
-        &mut self,
+        repo: &RepoId,
         number: i32,
         fields: &[String],
     ) -> ServiceResult<fleet_protocol::response::GithubRead> {
         use fleet_protocol::response::GithubRead;
-        if self.project.is_none() || !self.credentials_current() {
-            return Err(ServiceError::not_found("tracked GitHub repository"));
-        }
-        let broker = &self.service.inner.github;
-        let response = broker.pr_view(&self.repo, number, fields).await;
-        self.generation = Some(broker.generation());
-        match response {
-            Ok((generation, fields)) => {
-                self.generation = Some(generation);
-                Ok(GithubRead::View { fields })
-            }
+        match self.inner.github.pr_view(repo, number, fields).await {
+            Ok(fields) => Ok(GithubRead::View { fields }),
             Err(GithubError::RateLimited { retry_at, .. }) => Ok(GithubRead::Quota { retry_at }),
             Err(GithubError::HeadChanged) => Ok(GithubRead::HeadChanged),
             Err(_) => Err(ServiceError::unavailable(
@@ -437,7 +350,7 @@ impl Driver {
                 }
                 command = self.commands_rx.recv() => {
                     let Some(command) = command else { return; };
-                    self.handle_command(command);
+                    self.handle_command(command).await;
                 }
                 delivery = subscription.next() => {
                     let Some(next) = self.handle_delivery(delivery, subscription).await else {
@@ -479,7 +392,7 @@ impl Driver {
                 () = wait_until(auth_wake) => self.start_auth_check(),
                 command = self.commands_rx.recv() => {
                     let Some(command) = command else { return; };
-                    self.handle_command(command);
+                    self.handle_command(command).await;
                 }
                 delivery = subscription.next() => {
                     let Some(next) = self.handle_delivery(delivery, subscription).await else {
@@ -702,8 +615,18 @@ impl Driver {
         true
     }
 
-    fn handle_command(&mut self, command: Command) {
+    async fn handle_command(&mut self, command: Command) {
         match command {
+            Command::RefreshProjects(done) => {
+                let shutdown = self.service.inner.shutdown.clone();
+                let loaded = tokio::select! {
+                    () = shutdown.cancelled() => false,
+                    result = self.refresh_projects() => result,
+                };
+                let mut index = self.service.inner.projection.write();
+                index.refresh = None;
+                let _ = done.send(loaded);
+            }
             Command::Refresh { ids } => {
                 if self.auth == Some(AuthState::Ready) {
                     let now = Instant::now();
@@ -755,11 +678,7 @@ impl Driver {
         }
     }
 
-    async fn load_snapshot(&mut self) -> bool {
-        if self.auth != Some(AuthState::Ready) {
-            self.next_snapshot_retry = None;
-            return true;
-        }
+    async fn refresh_projects(&mut self) -> bool {
         let projects = match load_projects(&self.service.inner.store).await {
             Ok(projects) => projects,
             Err(error) => {
@@ -767,14 +686,6 @@ impl Driver {
                 return false;
             }
         };
-        let entries = match self.worktrees.github_snapshot().await {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(error = %error, "GitHub poller could not read its worktree snapshot");
-                return false;
-            }
-        };
-
         let project_ids: HashSet<ProjectId> = projects.iter().map(|project| project.id).collect();
         let removed_projects: Vec<ProjectId> = self
             .projects
@@ -788,6 +699,24 @@ impl Driver {
         for project in projects {
             self.upsert_project(project).await;
         }
+        true
+    }
+
+    async fn load_snapshot(&mut self) -> bool {
+        if self.auth != Some(AuthState::Ready) {
+            self.next_snapshot_retry = None;
+            return true;
+        }
+        if !self.refresh_projects().await {
+            return false;
+        }
+        let entries = match self.worktrees.github_snapshot().await {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(error = %error, "GitHub poller could not read its worktree snapshot");
+                return false;
+            }
+        };
 
         let worktree_ids: HashSet<WorktreeId> =
             entries.iter().map(|entry| entry.worktree.id).collect();
@@ -818,7 +747,7 @@ impl Driver {
     }
 
     async fn upsert_project(&mut self, project: Project) {
-        let repo = self.service.resolve_repo(&project).await;
+        let repo = self.resolve_repo(&project).await;
         let id = project.id;
         let previous = self.projects.insert(id, repo.clone());
         if previous.as_ref() != Some(&repo) {
@@ -837,6 +766,18 @@ impl Driver {
             }
         }
         self.refresh_projection_status();
+    }
+
+    async fn resolve_repo(&self, project: &Project) -> Option<RepoId> {
+        if !project.is_ready() {
+            return None;
+        }
+        match &project.source {
+            ProjectSource::Remote { url } => parse_github_remote(url),
+            ProjectSource::Local { path } => {
+                resolve_local_repo(&self.service.inner.git, path).await
+            }
+        }
     }
 
     fn remove_project(&mut self, id: ProjectId) {

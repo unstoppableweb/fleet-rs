@@ -113,30 +113,13 @@ impl SlowGithub {
         }
     }
 
-    pub(crate) async fn track_local(&self, kernel: &crate::Kernel, path: &Path) -> TestResult {
-        let service = &kernel.deps.github;
-        until(|| service.status().auth == GithubAuth::Ready).await?;
-        kernel
-            .deps
-            .git
-            .run(GitCall::new(["init", "-q"]).cwd(path))
-            .await?;
-        set_origin(kernel, path, "widgets").await?;
-        let project = test_project(
-            path,
-            ProjectSource::Local {
-                path: path.to_owned(),
-            },
-        )?;
-        let id = project.id;
-        kernel
-            .deps
-            .store
-            .write(fleet_store::WriteCmd::UpsertProject(project))
-            .await?;
-        service.track_repo(id, None, Some(&RepoId::new("acme", "widgets")));
-        self.release.add_permits(2);
-        Ok(())
+    pub(crate) fn allow_view(&self, kernel: &crate::Kernel) {
+        kernel.deps.github.track_repo(
+            ProjectId::new(),
+            None,
+            Some(&RepoId::new("acme", "widgets")),
+        );
+        self.release.add_permits(1);
     }
 
     async fn sweep_started(&self) -> TestResult {
@@ -147,18 +130,24 @@ impl SlowGithub {
     }
 }
 
-pub(crate) async fn set_origin(
-    kernel: &crate::Kernel,
-    path: &Path,
-    repo: &str,
-) -> crate::ServiceResult<()> {
-    let url = format!("https://github.com/acme/{repo}.git");
-    kernel
-        .deps
-        .git
-        .run(GitCall::new(["config", "remote.origin.url", &url]).cwd(path))
-        .await
-        .map_err(|_| ServiceError::unavailable("cannot set fixture origin"))?;
+#[tokio::test]
+async fn github_pr_view_shares_one_index_refresh() -> TestResult {
+    let (_home, kernel, _token) = test_kernel(fleet_github::Config::default(), None).await?;
+    let service = &kernel.deps.github;
+    let available = service.inner.commands_tx.capacity();
+    let widgets = RepoId::new("acme", "widgets");
+    let other = RepoId::new("acme", "other");
+    let mut first = Box::pin(service.check_tracked(&widgets));
+    let mut second = Box::pin(service.check_tracked(&other));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(service.inner.commands_tx.capacity(), available - 1);
+    let replies = async { tokio::join!(first, second) };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), replies).await?;
+    for result in [first, second] {
+        assert!(matches!(result, Err(error) if error.code == fleet_protocol::ErrorCode::NotFound));
+    }
+    kernel.shutdown().await;
     Ok(())
 }
 
@@ -183,24 +172,36 @@ async fn github_pr_view_before_project_indexing() -> TestResult {
     stub.release.add_permits(1);
     let mut ctx = crate::ctx::RequestCtx::internal();
     ctx.caller = crate::ctx::Caller::Person;
-    let reply = kernel
-        .handle(
-            &ctx,
-            fleet_protocol::RequestBody::GithubPrView {
-                repo: "acme/widgets".into(),
-                number: 99,
-                fields: vec!["title".into()],
-            },
-        )
-        .await?;
+    let request = fleet_protocol::RequestBody::GithubPrView {
+        repo: "acme/widgets".into(),
+        number: 99,
+        fields: vec!["title".into()],
+    };
+    #[cfg(windows)]
+    {
+        use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+        let pid = std::process::id();
+        let mut session = ctx.clone();
+        session.caller = Caller::Session(SessionCaller {
+            session: Some(fleet_core::SessionId::new()),
+            harness: Some(ProcessIdentity {
+                pid,
+                start_time: fleet_proc::process_start_time(pid).ok_or("missing test process")?,
+            }),
+            evidence: Evidence::Both,
+        });
+        let denied = kernel.handle(&session, request.clone()).await;
+        assert!(
+            matches!(denied, Err(error) if error.code == fleet_protocol::ErrorCode::Unauthorized
+            && error.message.contains("Windows sessions are refused"))
+        );
+    }
+    let reply = kernel.handle(&ctx, request).await?;
     assert!(matches!(reply, fleet_protocol::ResponseBody::GithubRead(
         fleet_protocol::response::GithubRead::View { fields }) if fields["title"] == "Live view"));
+    let index = &kernel.deps.github.inner.projection;
     assert!(
-        kernel
-            .deps
-            .github
-            .inner
-            .projection
+        index
             .read()
             .repositories
             .contains_key(&RepoId::new("acme", "widgets"))

@@ -263,7 +263,11 @@ Use `fleet run gh pr view <number> -R OWNER/REPO --json <fields>` with a running
 For example, `fleet run gh pr view 42 --repo acme/widgets --json state,mergeCommit,statusCheckRollup`.
 Only a local person or a verified local session with full access can read a repository that Fleet tracks on github.com.
 The session needs a matching credential and process tree. The repository need not belong to the session's project.
+Windows sessions are refused. A local person can still read on Windows.
+Fleet checks the poller index at admission. Requests that miss share one refresh. If the repository is not found,
+check the project origin or use `fleet project add` to add the repository. The session still needs full access when the answer starts.
 The daemon uses its GitHub account and shared quota. Do not supply GitHub credentials.
+The answer and any quota stop apply to the account at the time of the read.
 
 Give one comma-separated list: `number`, `state`, `isDraft`, `headRefOid`, `baseRefName`, `mergeable`,
 `mergeStateStatus`, `mergeCommit`, `statusCheckRollup`, `url`, `title`.

@@ -1034,7 +1034,7 @@ pub(crate) enum GhCommand {
 pub(crate) enum GhPrCommand {
     /// Read a tracked pull request. Always includes headRefOid.
     #[command(
-        after_help = "Requires a running daemon and a local person or verified local session with full access.\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nWindows sessions are refused. A local person can still read on Windows.\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
     )]
     View {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]

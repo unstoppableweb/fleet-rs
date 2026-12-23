@@ -2406,7 +2406,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn github_read_pending_first_write() {
-        use crate::github::tests::inflight::{SlowGithub, set_origin};
+        use crate::github::tests::inflight::SlowGithub;
         use fleet_core::Change;
 
         let stub = SlowGithub::start().await.unwrap();
@@ -2419,40 +2419,32 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         )
         .await;
         let kernel = &rig.kernel;
-        let path = rig.dir.path();
-        stub.track_local(kernel, path).await.unwrap();
-        for expected in [ErrorCode::NotFound, ErrorCode::Unauthorized] {
-            set_origin(kernel, path, "widgets").await.unwrap();
-            let change = async {
-                if expected == ErrorCode::NotFound {
-                    set_origin(kernel, path, "other").await?;
-                } else {
-                    let row = kernel
-                        .sessions
-                        .update_settings(
-                            rig.id,
-                            Change::Keep,
-                            Change::Keep,
-                            Some(PermissionMode::Ask),
-                            None,
-                        )
-                        .await?;
-                    assert_eq!(row.permission_mode, PermissionMode::Ask);
-                }
-                Ok(())
-            };
-            let reply = Box::pin(queued_reply(
-                Arc::clone(kernel),
-                rig.ctx.clone(),
-                github_view(),
-                false,
-                false,
-                Some(change),
-            ))
-            .await
-            .unwrap();
-            assert_eq!(reply.result.unwrap_err().code, expected);
-        }
+        stub.allow_view(kernel);
+        let change = async {
+            let row = kernel
+                .sessions
+                .update_settings(
+                    rig.id,
+                    Change::Keep,
+                    Change::Keep,
+                    Some(PermissionMode::Ask),
+                    None,
+                )
+                .await?;
+            assert_eq!(row.permission_mode, PermissionMode::Ask);
+            Ok(())
+        };
+        let reply = Box::pin(queued_reply(
+            Arc::clone(kernel),
+            rig.ctx.clone(),
+            github_view(),
+            false,
+            false,
+            Some(change),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
         kernel.shutdown().await;
     }
 

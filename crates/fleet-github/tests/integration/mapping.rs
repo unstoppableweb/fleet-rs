@@ -212,7 +212,7 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
     let repo = RepoId::new("acme", "widgets");
     let fields = ["mergeCommit".into(), "statusCheckRollup".into()];
     let read = || client.pr_view(&repo, 42, &fields);
-    let (_, view) = read().await.expect("two valid pages");
+    let view = read().await.expect("two valid pages");
     assert_eq!(
         Value::Object(view),
         json!({"headRefOid":head, "mergeCommit":{"oid":other},"statusCheckRollup":[

@@ -197,7 +197,7 @@ impl Github {
         repo: &RepoId,
         number: i32,
         fields: &[String],
-    ) -> Result<(u64, Fields), GithubError> {
+    ) -> Result<Fields, GithubError> {
         if number <= 0
             || fields.is_empty()
             || fields.len() > PR_VIEW_FIELDS.len()
@@ -262,7 +262,7 @@ impl Github {
             if rollup {
                 result.insert("statusCheckRollup".into(), Value::Array(checks.nodes));
             }
-            return Ok((generation, result));
+            return Ok(result);
         }
     }
 }

@@ -5544,20 +5544,23 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
 - **Live reads**: `fleet run gh pr view` requires a running daemon. The
   `github_pr_view` method accepts a repository, a positive number and a fixed
   field list. It does not accept a query, endpoint or GitHub credential.
-  The local person or a live local session with matching credential and
-  dedicated process evidence and effective full access may read any tracked
-  repository. Remote, internal and uncertain callers cannot use the method.
-  The caller rule controls access to the daemon's GitHub account. Tracking
-  limits accidental reads, not permissions. Before Fleet runs sessions that
-  must not use this account (hosted, multi-user or Slack turns), give this
-  read a separate permission or disable it.
-  The daemon uses the poller index as a hint. It binds the repository to
-  a Ready project with a matching current source before it calls GitHub.
-  Before each attempt to write the first reply byte, the daemon locks that
-  project against edits and removal and checks its source again, including
-  the local Git origin. It checks the broker credential generation and the
-  caller's effective full access at the write. If the socket is not ready,
-  the daemon releases the lock and repeats these checks when the writer wakes.
+  A local person may read any tracked repository, including on Windows.
+  Sessions must be local, with matching credential and dedicated process
+  evidence. Remote, internal and uncertain callers cannot use the method.
+  There is no separate repository approval. The session rules are:
+
+  (1) The only permission: a session with full access, checked at admission, and its present mode again before the first byte of the answer. A delegate has no more than its parent.
+
+  (2) "Tracked" is a limit against accidents, checked one time at admission from the index of the poller. A miss gives one shared refresh for all waiting requests; then "not found", with the words what a person can do.
+
+  (3) The answer holds what the account returned at the time of the read. Nothing is checked again at delivery. A stop by the quota belongs to the account that made the read.
+
+  (4) Windows sessions are refused.
+
+  (5) The entry condition stays: before a session runs without access to this account, this read gets its own permission or is off.
+
+  This condition includes hosted, multi-user and Slack turns. Only the
+  caller check repeats on a pending first write, not the repository or account check.
   The shared broker uses its background lane to respect the quota reserve
   and return a retry time instead of waiting through a rate stop. Each
   GraphQL page checks the canonical repository, PR number and head OID.
