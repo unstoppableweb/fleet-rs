@@ -1418,6 +1418,33 @@ mod tests {
         assert_eq!(registry.sticky_floor(idle_id), Some(PermissionMode::Ask));
     }
 
+    #[test]
+    fn shared_job_serializes_the_epoch_through_commit() {
+        let registry = Credentials::new();
+        let root = current_process();
+        let session = SessionId::new();
+        let (_, open) = registry.issue(session);
+        let bind = |owner| {
+            registry.bind_process(root.pid, root.start_time, owner, PermissionMode::FullAccess)
+        };
+        let _owner = bind(session);
+        let _peer = bind(SessionId::new());
+        let epoch = registry.authority_generation();
+        let commit = || {
+            registry.with_job_authority(session, open.generation, root, false, epoch, || {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| registry.generation.fork_claim.try_lock().is_none())
+                        .join()
+                        .unwrap()
+                })
+            })
+        };
+        assert_eq!(commit(), Some(true));
+        registry.floor_lowered();
+        assert_eq!(commit(), None);
+    }
+
     /// What the fake probe answers, for the one test that drives it.
     /// A snapshot settles only when no lowering happened since it was taken
     /// and none was in progress then: a cold lowering is in progress from
