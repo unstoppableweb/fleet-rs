@@ -3389,6 +3389,8 @@ async fn session_send_replayed_turn() {
     let turn = fleet_core::TurnId::new();
     for (status, wait, code) in [
         ("legacy", false, 0),
+        ("running", false, 0),
+        ("completed", false, 0),
         ("end_unknown", false, 0),
         ("end_unknown", true, 1),
         ("completed", true, 0),
@@ -3410,7 +3412,7 @@ async fn session_send_replayed_turn() {
                     RequestBody::Subscribe { .. } => json!({"type":"subscribed","data":{"sub":1,"cursor":{"epoch":1,"seq":0}}}),
                     RequestBody::SendTurn { .. } if status == "legacy" => json!({"type":"turn_started","data":{"turn":turn}}),
                     RequestBody::SendTurn { .. } => {
-                        let state = if status == "end_unknown" { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status}}) };
+                        let state = if matches!(status, "end_unknown" | "running") { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status}}) };
                         json!({"type":"turn_replayed","data":{"turn":turn,"state":state}})
                     }
                     RequestBody::GetSessionDetail { .. } => json!({"type":"ok"}),
@@ -3431,6 +3433,13 @@ async fn session_send_replayed_turn() {
             assert_eq!(result["turn"], turn.to_string());
             if wait {
                 assert_eq!(result["outcome"]["outcome"], status);
+            } else if status != "legacy" {
+                let expected = match status {
+                    "running" => "already running",
+                    "completed" => "already ended: completed",
+                    _ => "end not known",
+                };
+                assert_eq!(result["status"], expected);
             }
         }
     }

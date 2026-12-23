@@ -4789,6 +4789,7 @@ impl Actor {
                 self.prior_last_turn = self.live.row.lock().last_turn.take();
             }
             self.pending_turn = Some((turn, provenance.clone()));
+            *self.live.replay_turn.lock() = Some(turn);
             self.accepted_start = None;
             #[cfg(feature = "test-support")]
             self.env.dispatch_pause.pause(self.id).await;
@@ -5186,6 +5187,7 @@ impl Actor {
 
     fn restore_failed_start(&mut self) {
         self.pending_turn = None;
+        *self.live.replay_turn.lock() = None;
         self.pending_restart_continuation = None;
         self.usage_turn_started = None;
         self.limit_hit = None;
@@ -8498,6 +8500,7 @@ impl Actor {
             let applied = self.live.settings.lock();
             (applied.model.clone(), applied.effort.clone(), applied.speed)
         };
+        *self.live.replay_turn.lock() = Some(turn);
         self.turn = Some(ActiveTurn {
             id: turn,
             started_at: now,
@@ -10708,6 +10711,10 @@ impl Actor {
         } else {
             self.persist_nowait(WriteCmd::UpsertTurn(record)).await;
         }
+        self.live
+            .replay_turn
+            .lock()
+            .take_if(|active| *active == turn);
         if let Some(worktree) = self.live.worktree {
             self.env.worktrees.touched(worktree);
         }

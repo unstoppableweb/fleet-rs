@@ -10862,6 +10862,9 @@ async fn person_send_expires_seven_days_after_end() {
         enable_cutover(&rig).await;
         let root = rig.root().await;
         let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        sessions.park(receiver).await.unwrap();
+        let (starting, start) = sessions.local_end_batch_gate().arm(receiver);
         let ResponseBody::TurnStarted { turn } = retry_person_send(&rig, receiver)
             .await
             .unwrap()
@@ -10869,11 +10872,14 @@ async fn person_send_expires_seven_days_after_end() {
         else {
             panic!("expected a turn");
         };
-        rig.finish_start_batch(receiver, turn).await;
         let check = async |state| {
             let reply = person_send_input(&rig, receiver, "!wait", true).await.unwrap().unwrap();
             assert_eq!(reply, ResponseBody::TurnReplayed { turn, state });
         };
+        starting.await.unwrap();
+        check(TurnReplay::Running).await;
+        start.send(()).unwrap();
+        rig.finish_start_batch(receiver, turn).await;
         check(TurnReplay::Running).await;
         let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
         let ended = || {
@@ -10885,7 +10891,15 @@ async fn person_send_expires_seven_days_after_end() {
             .unwrap()
         };
         assert_eq!(ended(), None);
-        rig.end_person_send_wait(receiver).await;
+        let running = sessions.get(receiver).await.unwrap();
+        let (published, resume) = sessions.turn_idle_pause().arm(receiver);
+        tokio::join!(rig.end_person_send_wait(receiver), async {
+            published.await.unwrap();
+            sessions.show_replay_row(receiver, Some(Box::new(running)));
+            check(TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed }).await;
+            sessions.show_replay_row(receiver, None);
+            resume.send(()).unwrap();
+        });
         let end = ended().unwrap();
         let session = receiver;
         let hit = crate::sessions::UsageLimitHit {
