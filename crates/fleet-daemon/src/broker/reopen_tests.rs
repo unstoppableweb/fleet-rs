@@ -2309,6 +2309,7 @@ async fn cutover_restart_clears_only_the_provider_turn_with_cessation_proof() {
             survivors: vec![fleet_proc::OrphanRecord {
                 pid: process.pid, pgid: process.pid, start_time: Some(process.start_time),
                 label: "test provider".into(), program: String::new(), spawned_at: 0,
+                job_owned: false,
             }],
             gone: [(process.pid, process.start_time + 1)].into_iter().collect(),
             ..fleet_proc::SweepReport::default()
@@ -7512,6 +7513,7 @@ async fn assert_swept_child_recovery(later_sweep: bool) {
                     label: "test provider".into(),
                     program: String::new(),
                     spawned_at: 0,
+                    job_owned: false,
                 }],
                 ..fleet_proc::SweepReport::default()
             };

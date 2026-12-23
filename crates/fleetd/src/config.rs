@@ -2061,6 +2061,7 @@ esac
                     label: label.into(),
                     program: "codex".into(),
                     spawned_at: 0,
+                    job_owned: false,
                 },
                 why: "no recorded start time",
             }],

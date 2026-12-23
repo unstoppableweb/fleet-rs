@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use crate::capture::{LineLogger, StderrBuf};
 use crate::child::{Child, ChildShared, ExitResult, ShutdownLadder, ShutdownStage};
 use crate::error::{ProcError, Result};
-use crate::orphan::{OrphanRecord, OrphanRegistry};
+use crate::orphan::{OrphanRecord, OrphanRegistry, RegistrationToken};
 use crate::reaper::{self, Leader, ReaperKind};
 use crate::spec::{Priority, SpawnSpec};
 use crate::sys;
@@ -521,9 +521,10 @@ impl Supervisor {
                 test.pause();
             }
             shared.gate.while_open(|| {
-                let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
+                let mut record = OrphanRecord::for_pid(pid, pgid, label.to_string())
                     .with_program(spec.program.to_string_lossy());
-                orphans.record_tracked(record)
+                record.job_owned = cfg!(windows);
+                orphans.record_with_token(record)
             })
         });
         let lines = spec.log_stderr.then(|| LineLogger::new(label));
@@ -629,14 +630,14 @@ struct Deregister {
     inner: Arc<Inner>,
     id: u64,
     pid: u32,
-    orphan_token: Option<u64>,
+    orphan_token: Option<RegistrationToken>,
 }
 
 impl Drop for Deregister {
     fn drop(&mut self) {
         self.inner.children.lock().remove(&self.id);
         if let (Some(orphans), Some(token)) = (&self.inner.config.orphans, self.orphan_token) {
-            orphans.remove_tracked(self.pid, token);
+            let _ = orphans.remove_with_token(self.pid, token);
         }
     }
 }
@@ -827,6 +828,7 @@ mod spawn_tests {
             label: "current".into(),
             program: "fixture".into(),
             spawned_at: 20,
+            job_owned: false,
         };
         orphans.record(current.clone());
         resume.send(()).unwrap();

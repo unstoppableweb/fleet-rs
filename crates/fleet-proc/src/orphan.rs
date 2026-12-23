@@ -77,6 +77,10 @@ pub struct OrphanRecord {
     pub program: String,
     /// Wall-clock spawn time, milliseconds since the Unix epoch.
     pub spawned_at: u64,
+    /// Whether the OS terminates the child tree on owner death (Windows Job
+    /// Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job_owned: bool,
 }
 
 impl OrphanRecord {
@@ -90,6 +94,7 @@ impl OrphanRecord {
             label: label.into(),
             program: String::new(),
             spawned_at: now_ms(),
+            job_owned: false,
         }
     }
 
@@ -196,6 +201,10 @@ struct Inherited {
     gone: HashSet<(u32, StartTime)>,
 }
 
+/// Opaque token identifying one tracked live registration in [`OrphanRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegistrationToken(u64);
+
 struct Inner {
     path: PathBuf,
     /// The file could not be read or parsed at open: it is never written
@@ -203,7 +212,7 @@ struct Inner {
     problem: Option<String>,
     coalesce: Duration,
     next_token: AtomicU64,
-    live: Mutex<HashMap<u32, (u64, OrphanRecord)>>,
+    live: Mutex<HashMap<u32, (Option<RegistrationToken>, OrphanRecord)>>,
     inherited: Mutex<Inherited>,
     dirty: AtomicBool,
     flusher_running: AtomicBool,
@@ -344,31 +353,53 @@ impl OrphanRegistry {
         self.inner.live.lock().len()
     }
 
-    /// Record a live child. Persisted within one coalescing window.
+    /// Record an untracked live child. Persisted within one coalescing window.
+    ///
+    /// Leaves an existing tracked registration for the same pid untouched.
     pub fn record(&self, rec: OrphanRecord) {
-        let _ = self.record_tracked(rec);
+        let mut live = self.inner.live.lock();
+        if live.get(&rec.pid).is_some_and(|(token, _)| token.is_some()) {
+            return;
+        }
+        live.insert(rec.pid, (None, rec));
+        drop(live);
+        self.mark_dirty();
     }
 
-    pub(crate) fn record_tracked(&self, rec: OrphanRecord) -> u64 {
-        let token = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
-        self.inner.live.lock().insert(rec.pid, (token, rec));
+    /// Record a tracked live child and return its removal token.
+    #[must_use]
+    pub fn record_with_token(&self, rec: OrphanRecord) -> RegistrationToken {
+        let token = RegistrationToken(self.inner.next_token.fetch_add(1, Ordering::Relaxed));
+        self.inner.live.lock().insert(rec.pid, (Some(token), rec));
         self.mark_dirty();
         token
     }
 
-    /// Forget a reaped child.
+    /// Forget an untracked reaped child.
+    ///
+    /// Tracked registrations must be removed with [`Self::remove_with_token`].
     pub fn remove(&self, pid: u32) {
-        if self.inner.live.lock().remove(&pid).is_some() {
+        let mut live = self.inner.live.lock();
+        if live.get(&pid).is_some_and(|(token, _)| token.is_none()) {
+            live.remove(&pid);
+            drop(live);
             self.mark_dirty();
         }
     }
 
-    pub(crate) fn remove_tracked(&self, pid: u32, token: u64) {
+    /// Forget a tracked child if `token` still owns `pid`'s live entry.
+    pub fn remove_with_token(&self, pid: u32, token: RegistrationToken) -> bool {
         let mut live = self.inner.live.lock();
-        if live.get(&pid).is_some_and(|&(stored, _)| stored == token) {
+        if live
+            .get(&pid)
+            .is_some_and(|&(stored, _)| stored == Some(token))
+        {
             live.remove(&pid);
             drop(live);
             self.mark_dirty();
+            true
+        } else {
+            false
         }
     }
 
@@ -580,7 +611,7 @@ impl Reads for Os {
 /// A process is a survivor only when the same identity is read before and
 /// after the group listings and its state reads as not a zombie.
 fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
-    let own_group = rec.pgid == rec.pid;
+    let own_group = rec.pgid == rec.pid && !rec.job_owned;
     let Some(recorded) = rec.start_time else {
         // Without a start time the leader's identity cannot be proven; only
         // proof that nothing of it can still exist makes it stale.
@@ -1079,6 +1110,7 @@ mod tests {
                 label: "x".into(),
                 program: String::new(),
                 spawned_at: 0,
+                job_owned: false,
             });
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1157,6 +1189,7 @@ mod decision_tests {
             label: "agent".into(),
             program: "agent".into(),
             spawned_at: 0,
+            job_owned: false,
         }
     }
 
@@ -1586,19 +1619,138 @@ mod decision_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("children.json");
         let reg = super::OrphanRegistry::open(&path).expect("open");
-        let old = reg.record_tracked(record(Some(10)));
-        let new = reg.record_tracked(OrphanRecord {
+        let old = reg.record_with_token(record(Some(10)));
+        let new = reg.record_with_token(OrphanRecord {
             label: "newer".into(),
             ..record(Some(20))
         });
-        reg.remove_tracked(500, old);
+        assert!(!reg.remove_with_token(500, old));
         reg.flush_now();
         let kept = super::OrphanRegistry::open(&path)
             .expect("reopen")
             .inherited();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].label, "newer");
-        reg.remove_tracked(500, new);
+        assert!(reg.remove_with_token(500, new));
         assert_eq!(reg.live_len(), 0);
+    }
+
+    #[test]
+    fn untracked_record_and_remove_leave_tracked_entries_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let tracked = reg.record_with_token(OrphanRecord {
+            label: "tracked".into(),
+            ..record(Some(10))
+        });
+        let other = reg.record_with_token(OrphanRecord {
+            pid: 501,
+            pgid: 501,
+            label: "other".into(),
+            ..record(Some(11))
+        });
+        reg.record(OrphanRecord {
+            label: "untracked".into(),
+            ..record(Some(20))
+        });
+        reg.remove(500);
+        assert!(!reg.remove_with_token(500, other));
+        reg.flush_now();
+        let kept = super::OrphanRegistry::open(&path)
+            .expect("reopen")
+            .inherited();
+        assert_eq!(kept.len(), 2);
+        let row = kept.iter().find(|r| r.pid == 500).expect("pid 500");
+        assert_eq!((row.label.as_str(), row.start_time), ("tracked", Some(10)));
+
+        assert!(reg.remove_with_token(500, tracked));
+        assert!(!reg.remove_with_token(500, tracked));
+        reg.record(OrphanRecord {
+            label: "plain".into(),
+            ..record(Some(30))
+        });
+        reg.record(OrphanRecord {
+            label: "plain-next".into(),
+            ..record(Some(31))
+        });
+        reg.flush_now();
+        let kept = super::OrphanRegistry::open(&path)
+            .expect("reopen")
+            .inherited();
+        let row = kept.iter().find(|r| r.pid == 500).expect("plain pid 500");
+        assert_eq!(row.label, "plain-next");
+        reg.remove(500);
+        assert_eq!(reg.live_len(), 1);
+        assert!(reg.remove_with_token(501, other));
+        assert_eq!(reg.live_len(), 0);
+    }
+
+    #[test]
+    fn legacy_json_defaults_job_owned_false_and_keeps_unknown_without_group_listing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"children":[{"pid":500,"pgid":500,"start_time":7,"label":"legacy","program":"agent","spawned_at":1}]}"#,
+        )
+        .expect("write legacy json");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let inherited = reg.inherited();
+        assert_eq!(inherited.len(), 1);
+        assert!(!inherited[0].job_owned);
+
+        let mut os = Fake::default();
+        os.groups.insert(500, None);
+        let report = reg.check_with(false, &os);
+        assert!(report.may_be_alive());
+        assert_eq!(report.incomplete.len(), 1);
+        assert_eq!(report.stale, 0);
+
+        let out_path = dir.path().join("out.json");
+        let out = super::OrphanRegistry::open(&out_path).expect("open out");
+        out.record(record(Some(7)));
+        out.flush_now();
+        let raw = std::fs::read_to_string(&out_path).expect("read out");
+        assert!(!raw.contains("job_owned"), "unexpected field in {raw}");
+    }
+
+    #[test]
+    fn job_owned_record_classifies_leader_cessation_without_group_listing() {
+        let mut os = Fake::default();
+        os.groups.insert(500, None);
+        let owned = |start| OrphanRecord {
+            job_owned: true,
+            ..record(start)
+        };
+        assert_eq!(discover(&owned(Some(7)), &os), Discovery::Stale);
+        assert_eq!(discover(&owned(None), &os), Discovery::Stale);
+
+        let mut alive = Fake::default();
+        alive.groups.insert(500, None);
+        alive.start.insert(500, 7);
+        alive.exists.insert(500, Some(true));
+        assert_eq!(
+            discover(&owned(Some(7)), &alive),
+            Discovery::Survivor(vec![(500, 7)])
+        );
+        assert!(matches!(
+            discover(&owned(None), &alive),
+            Discovery::Unknown("no recorded start time")
+        ));
+
+        let mut reused = Fake::default();
+        reused.groups.insert(500, None);
+        reused.start.insert(500, 9);
+        reused.exists.insert(500, Some(true));
+        assert_eq!(discover(&owned(Some(7)), &reused), Discovery::Stale);
+
+        let mut unreadable = Fake::default();
+        unreadable.groups.insert(500, None);
+        unreadable.exists.insert(500, None);
+        assert_eq!(
+            discover(&owned(Some(7)), &unreadable),
+            Discovery::Unknown("the leader's state cannot be read")
+        );
     }
 }

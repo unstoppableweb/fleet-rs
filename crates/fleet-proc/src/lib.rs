@@ -16,7 +16,8 @@
 //! - [`OrphanRegistry`] records `{pid, pgid, start_time}` of live children in
 //!   a file so a restarted daemon can [`sweep`](OrphanRegistry::sweep) groups a
 //!   crashed predecessor left behind, with pid-reuse protection. Unix
-//!   enumerates group members; Windows fails closed on crash-left records.
+//!   enumerates group members; Windows marks job-owned records so exited
+//!   leaders prove gone while legacy records fail closed.
 //!
 //! Unix (Linux, macOS) and Windows are supported. On Windows, each child is
 //! spawned suspended via `CreateProcessW` with `CREATE_NO_WINDOW` and assigned
@@ -119,7 +120,9 @@ pub use identity::{
     StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
     session_id, start_time_unix_secs,
 };
-pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
+pub use orphan::{
+    Incomplete, OrphanRecord, OrphanRegistry, RegistrationToken, RunningProcess, SweepReport,
+};
 pub use reaper::ReaperKind;
 pub use spec::{
     EnvPolicy, HARNESS_FALLBACK_DIRS, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode,
