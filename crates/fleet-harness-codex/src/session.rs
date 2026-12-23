@@ -2319,7 +2319,7 @@ impl Actor {
             _ => Instant::now() + EXIT_GRACE,
         };
         if matches!(&self.lease, Some(lease) if lease.siblings() == 0) {
-            deadline -= EXIT_GRACE - Duration::from_secs(16);
+            deadline -= Duration::from_secs(24); // A lone session keeps 16 s.
         }
         match exit {
             Exit::Closed { .. } => {
