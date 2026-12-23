@@ -2268,6 +2268,8 @@ Sign in with the same account to use the raise again. A new raise replaces it. S
 `accept_edits` permits edits and commands in the workspace without approval.
 With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.
 Everyone who can start a turn from your Slack channel gets this level.
+With `--json`, a successful change to `accept_edits` or `full_access` prints this warning on stderr only.
+Stdout contains one settings object.
 Fleet checks the hosted Slack client, not the Slack author.
 Fleet refuses a send above the limit. It does not change an existing chat's mode.
 A lower limit or either switch in the off position cancels pending sends. A running turn continues.

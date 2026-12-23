@@ -12449,6 +12449,8 @@ controller code over the stub relay.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
   All `fleet remote messaging` commands return the full `RemoteMessaging` object.
+  With `--json`, a successful change to `accept_edits` or `full_access` prints the Slack warning on stderr only.
+  Stdout contains one settings object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.
   It then returns one JSON line per decision: `{request, approved, result: ok | expired}`.

@@ -96,7 +96,9 @@ fn setting<T>(value: Option<T>, clear: bool) -> Change<T> {
 
 async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Result<()> {
     use MessagingChannel::{Discord, Slack, Telegram};
+    use fleet_core::remote::MessagingMode;
 
+    let mut raise = false;
     let change = match command {
         MessagingCommand::Show => None,
         MessagingCommand::Master { enabled } => Some(MessagingChange::Master {
@@ -110,6 +112,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
             if channel != Slack {
                 bail!("Only Slack accepts --permission-mode.");
             }
+            raise = permission_mode != MessagingMode::Ask;
             Some(MessagingChange::PermissionMode {
                 channel: PermissionChannel::Slack,
                 permission_mode,
@@ -135,6 +138,9 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
         None => client.get_remote_messaging().await?,
     };
     if ctx.json {
+        if raise {
+            note("Everyone who can start a turn from your Slack channel gets this level.");
+        }
         return json(&settings).map_err(Into::into);
     }
     let switch = |enabled| if enabled { "on" } else { "off" };
