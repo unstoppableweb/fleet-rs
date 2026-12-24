@@ -1219,6 +1219,9 @@ fn materialize_windows_mcp_config(
 fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
     let raw = child.stderr_tail();
     let tail = tail_of(&raw, STDERR_TAIL_IN_ERROR, child.stderr_dropped_bytes() > 0);
+    let raw = raw.trim();
+    let from = raw.len().saturating_sub(STDERR_TAIL_IN_ERROR);
+    let recent = &raw[raw.ceil_char_boundary(from)..];
     let looks_like_auth = |s: &str| {
         let s = s.to_ascii_lowercase();
         [
@@ -1233,7 +1236,7 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
     };
     match error {
         HarnessError::Launch { program, message }
-            if looks_like_auth(&format!("{message} {raw}")) =>
+            if looks_like_auth(&format!("{message} {recent}")) =>
         {
             HarnessError::Auth(format!("{program}: {message}"))
         }
