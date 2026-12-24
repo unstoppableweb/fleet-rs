@@ -40,6 +40,27 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
         PluginCommand::AddMarketplace(args) => return add_marketplace(ctx, &client, args).await,
         PluginCommand::Update(args) => return update(ctx, &client, args).await,
         PluginCommand::Usage { name } => usage(ctx, &client, name.as_deref()).await?,
+        PluginCommand::Approvals => {
+            let mut after = None;
+            let mut rows = Vec::new();
+            loop {
+                let page = client.extension_approvals(after).await?;
+                rows.extend(page.rows);
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            if ctx.json {
+                json(&rows)?;
+            } else if rows.is_empty() {
+                line("No current extension approvals")?;
+            } else {
+                for row in rows {
+                    line(&row.to_string())?;
+                }
+            }
+        }
         PluginCommand::List => {
             let entries = client.list_plugins().await.context("list plugins")?;
             if ctx.json {

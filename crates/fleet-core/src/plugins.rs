@@ -222,6 +222,80 @@ impl ExtensionMode {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalStamp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<CompactString>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CompactString>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub seen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalScope {
+    Project(ProjectId),
+    Session(SessionId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalKey {
+    pub scope: ApprovalScope,
+    pub id: CompactString,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    Seen,
+    Disable,
+}
+
+pub type ApprovalCursor = (Option<Timestamp>, ApprovalScope, CompactString);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRow {
+    pub key: ApprovalKey,
+    pub approval: ExtensionConsent,
+}
+
+impl fmt::Display for ApprovalRow {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = match self.key.scope {
+            ApprovalScope::Project(id) => format!("project {id}"),
+            ApprovalScope::Session(id) => format!("session {id}"),
+        };
+        let stamp = &self.approval.stamp;
+        let time = stamp
+            .changed_at
+            .map_or_else(|| "unknown time".to_owned(), Timestamp::utc);
+        let actor = stamp.changed_by.as_deref().unwrap_or("unknown");
+        let session = stamp.session.map(|id| format!(" {id}")).unwrap_or_default();
+        let origin = stamp.origin.as_deref().unwrap_or("unknown");
+        let new = if stamp.seen { "" } else { "new: " };
+        write!(
+            formatter,
+            "{new}{} ({}) · {scope} · {time} · {actor}{session} · {origin}",
+            self.key.id,
+            self.approval.mode.as_str()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPage {
+    pub rows: Vec<ApprovalRow>,
+    pub next: Option<ApprovalCursor>,
+    pub unseen: usize,
+}
+
 /// The member and full grant set the person reviewed, independent of plugin selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionConsent {
@@ -231,6 +305,8 @@ pub struct ExtensionConsent {
     pub mode: ExtensionMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    #[serde(flatten)]
+    pub stamp: ApprovalStamp,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -256,11 +332,29 @@ impl ExtensionConsent {
 }
 
 fn strict_consent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ExtensionConsent, D::Error> {
-    let consent = ExtensionConsent::deserialize(de)?;
-    if !consent.is_supported() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Review {
+        id: CompactString,
+        digest: String,
+        grants: Vec<String>,
+        mode: ExtensionMode,
+        #[serde(default)]
+        stale: bool,
+    }
+    let review = Review::deserialize(de)?;
+    if matches!(review.mode, ExtensionMode::Unknown(_)) {
         return Err(serde::de::Error::custom("unsupported extension approval"));
     }
-    Ok(consent)
+    Ok(ExtensionConsent {
+        id: review.id,
+        digest: review.digest,
+        grants: review.grants,
+        mode: review.mode,
+        stale: review.stale,
+        stamp: ApprovalStamp::default(),
+        extra: serde_json::Map::new(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

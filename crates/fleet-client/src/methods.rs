@@ -1405,6 +1405,21 @@ impl Client {
 
     // -- plugins ----------------------------------------------------------------
 
+    pub async fn extension_approvals(
+        &self,
+        after: Option<fleet_core::plugins::ApprovalCursor>,
+    ) -> Result<fleet_core::plugins::ApprovalPage> {
+        expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)
+    }
+
+    pub async fn edit_extension_approval(
+        &self,
+        key: fleet_core::plugins::ApprovalKey,
+        action: fleet_core::plugins::ApprovalAction,
+    ) -> Result<String> {
+        expect!(self, RequestBody::EditExtensionApproval { key, action }, ResponseBody::ExtensionApprovalEdited(message) => message)
+    }
+
     /// The plugin catalog with each plugin's inventory.
     pub async fn list_plugins(&self) -> Result<Vec<PluginEntry>> {
         expect!(self, RequestBody::ListPlugins, ResponseBody::Plugins(plugins) => plugins)

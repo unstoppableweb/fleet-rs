@@ -1053,6 +1053,13 @@ pub enum RequestBody {
     /// Every plugin in the catalog with its inventory (skills, commands,
     /// agents, MCP servers). Answered with `Plugins`.
     ListPlugins,
+    ListExtensionApprovals {
+        after: Option<fleet_core::plugins::ApprovalCursor>,
+    },
+    EditExtensionApproval {
+        key: fleet_core::plugins::ApprovalKey,
+        action: fleet_core::plugins::ApprovalAction,
+    },
     /// Ingests a plugin (Claude, Codex, agent-plugins source or Antigravity)
     /// from a directory or a git URL into the content-addressed store and
     /// the catalog. Adding a plugin that is already in the catalog (same
@@ -1940,6 +1947,8 @@ impl RequestBody {
         "test_endpoint",
         "get_session_route",
         "list_plugins",
+        "list_extension_approvals",
+        "edit_extension_approval",
         "add_plugin",
         "remove_plugin",
         "add_marketplace",
@@ -2109,6 +2118,8 @@ impl RequestBody {
             Self::TestEndpoint { .. } => "test_endpoint",
             Self::GetSessionRoute { .. } => "get_session_route",
             Self::ListPlugins => "list_plugins",
+            Self::ListExtensionApprovals { .. } => "list_extension_approvals",
+            Self::EditExtensionApproval { .. } => "edit_extension_approval",
             Self::AddPlugin { .. } => "add_plugin",
             Self::RemovePlugin { .. } => "remove_plugin",
             Self::AddMarketplace { .. } => "add_marketplace",

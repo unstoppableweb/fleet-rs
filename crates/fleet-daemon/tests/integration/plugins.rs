@@ -1394,6 +1394,96 @@ pub(super) fn notes_patch(digest: &str, mode: &str) -> PluginPatch {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_project_scope() {
+    use fleet_daemon::test_support::selection_project;
+    let rig = rig().await;
+    let kernel = &rig.kernel;
+    let digest = install_notes(kernel, &rig.cwd.join("notes")).await;
+    let service = &kernel.deps.plugins;
+    let first = selection_project(kernel).await.unwrap();
+    let other = selection_project(kernel).await.unwrap();
+    let mut patch = notes_patch(&digest, "declared");
+    patch.enable.push("notes".into());
+    let saved = service
+        .change_project_selection(first, SelectionChange::Patch(patch))
+        .await
+        .unwrap();
+    let copied = service
+        .change_project_selection(other, SelectionChange::Replace(saved.selection))
+        .await
+        .unwrap();
+    assert!(copied.selection.consent("notes").is_none());
+    assert!(copied.selection.is_enabled("notes"));
+}
+
+async fn approvals(kernel: &Kernel, person: &RequestCtx) -> fleet_core::plugins::ApprovalPage {
+    let request = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let fleet_protocol::ResponseBody::ExtensionApprovals(page) =
+        kernel.handle(person, request).await.unwrap()
+    else {
+        panic!()
+    };
+    page
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_switch_on() {
+    use fleet_core::plugins::ApprovalAction;
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
+    use fleet_protocol::RequestBody as Request;
+    let rig = rig().await;
+    let kernel = &rig.kernel;
+    let digest = install_notes(kernel, &rig.cwd.join("notes")).await;
+    let session = rig.create(Some(vec![]), &[]).await.id;
+    let mut person = RequestCtx::internal();
+    person.caller = Caller::Person;
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(session),
+        harness: None,
+        evidence: Evidence::Tree,
+    });
+    let patch = notes_patch(&digest, "declared");
+    let enable = Request::UpdateSessionPlugins { session, patch };
+    kernel.handle(&person, enable).await.unwrap();
+    assert!(approvals(kernel, &person).await.rows.is_empty());
+    let toggle = |enabled_plugins| Request::SetSessionPlugins {
+        session,
+        enabled_plugins,
+        disabled_skills: vec![],
+        mcp_servers: None,
+    };
+    let start = fleet_core::Timestamp::now();
+    let on = toggle(vec!["notes".into()]);
+    kernel.handle(&agent, on.clone()).await.unwrap();
+    let page = approvals(kernel, &person).await;
+    assert_eq!(page.unseen, 1);
+    let row = &page.rows[0];
+    let stamp = &row.approval.stamp;
+    assert!(stamp.changed_at.unwrap() >= start);
+    assert_eq!(stamp.changed_by.as_deref(), Some("session"));
+    assert_eq!(stamp.session, Some(session));
+    let edit = |action| Request::EditExtensionApproval {
+        key: row.key.clone(),
+        action,
+    };
+    let mark = edit(ApprovalAction::Seen);
+    kernel.handle(&person, mark).await.unwrap();
+    let seen = approvals(kernel, &person).await;
+    assert_eq!((seen.unseen, seen.rows.len()), (0, 1));
+    kernel.handle(&agent, toggle(vec![])).await.unwrap();
+    assert!(approvals(kernel, &person).await.rows.is_empty());
+    kernel.handle(&agent, on).await.unwrap();
+    for action in [ApprovalAction::Seen, ApprovalAction::Disable] {
+        assert_eq!(
+            kernel.handle(&person, edit(action)).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+    assert_eq!(approvals(kernel, &person).await.unseen, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_scope() {
     use fleet_protocol::RequestBody as Request;
     use serde_json::{json, to_value};
@@ -1530,17 +1620,22 @@ async fn consent_scope() {
         mode(service.project_selection(project).await.unwrap().selection),
         "panel_only"
     );
-    let clear = serde_json::from_value(json!({"extensions":[duplicate]})).unwrap();
-    kernel
-        .handle(
-            &person,
-            Request::UpdateProjectPlugins {
-                project,
-                patch: clear,
-            },
-        )
-        .await
-        .unwrap();
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    let rows = approvals(kernel, &person).await.rows;
+    let project_row =
+        |row: &fleet_core::plugins::ApprovalRow| row.key.scope == ApprovalScope::Project(project);
+    let key = rows.into_iter().find(project_row).unwrap().key;
+    let action = ApprovalAction::Disable;
+    let request = Request::EditExtensionApproval { key, action };
+    let result = kernel.handle(&person, request).await.unwrap();
+    let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {
+        panic!()
+    };
+    assert!(
+        message.contains("2 session") && message.contains("Disable"),
+        "{message}"
+    );
+    assert_eq!(approvals(kernel, &person).await.rows.len(), 2);
     kernel.handle(&person, set(stored.selection)).await.unwrap();
     assert!(mode(service.project_selection(project).await.unwrap().selection).is_null());
 }

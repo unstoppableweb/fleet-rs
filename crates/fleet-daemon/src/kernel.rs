@@ -2048,6 +2048,34 @@ impl Kernel {
         list: Option<&mut LocalReadGuard>,
     ) -> ServiceResult<ResponseBody> {
         use RequestBody as R;
+        use fleet_protocol::handshake::ClientKind;
+        let origin = match &body {
+            R::ApplyImport { .. } => "import",
+            R::AddPlugin { .. } | R::AddMarketplace { .. } | R::UpdatePlugin { .. } => "catalog",
+            _ => match ctx.client.kind {
+                ClientKind::Cli => "cli",
+                ClientKind::Gui => "app",
+                ClientKind::McpStdio | ClientKind::McpHttp => "mcp",
+                _ => "other",
+            },
+        };
+        crate::plugins::attributed(
+            ctx,
+            origin,
+            self.dispatch(ctx, body, create_id, lifecycle_caller, list),
+        )
+        .await
+    }
+
+    async fn dispatch(
+        &self,
+        ctx: &RequestCtx,
+        body: RequestBody,
+        create_id: Option<SessionId>,
+        lifecycle_caller: Option<&Caller>,
+        list: Option<&mut LocalReadGuard>,
+    ) -> ServiceResult<ResponseBody> {
+        use RequestBody as R;
         use ResponseBody as S;
         if self.deps.shutdown.is_cancelled() {
             return Err(ServiceError::unavailable("daemon is shutting down"));
@@ -2950,6 +2978,26 @@ impl Kernel {
                 Ok(S::SessionRoute(self.deps.endpoints.route_stats(id)))
             }
             R::ListPlugins => self.deps.plugins.list().await.map(S::Plugins),
+            R::ListExtensionApprovals { .. } | R::EditExtensionApproval { .. }
+                if !matches!(ctx.caller, Caller::Person) =>
+            {
+                Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "Only the local person can manage extension approvals.",
+                ))
+            }
+            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals(
+                self.deps
+                    .store
+                    .read(move |conn| fleet_store::plugins::approvals(conn, after.as_ref()))
+                    .await?,
+            )),
+            R::EditExtensionApproval { key, action } => self
+                .deps
+                .plugins
+                .edit_approval(key, action)
+                .await
+                .map(S::ExtensionApprovalEdited),
             R::AddPlugin { source } => {
                 let (entry, change) = self.deps.plugins.add(source).await?;
                 self.sessions

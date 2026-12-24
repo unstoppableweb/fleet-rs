@@ -3427,6 +3427,8 @@ that harness is gone or at its usage limit and costs no model call.
     Both replacement methods preserve approvals, even when a project selection
     includes an `extensions` list. Clients check `extensions.consent` before
     sending extension changes. The existing selection events apply (§10).
+    `list_extension_approvals` and `edit_extension_approval` require a local
+    person. The list uses a cursor (time, scope, ID) and returns up to 32 rows.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -11318,12 +11320,23 @@ with approvals. The store checks this in the transaction that removes it.
 
 Ordinary choices never grant or remove consent. Only an effective plugin can
 use a current approval. Removing the plugin from the selection leaves that
-approval inactive. Catalog removal clears it. A changed root or grant set, or
+approval inactive. The earlier approval stays valid, so an agent can switch
+on an approved extension. Catalog removal clears it. A changed root or grant set, or
 loss of the executable member, marks it stale until the person approves again.
 This includes changes outside the extension files and a return to old content.
 Fleet publishes the catalog and affected selections in one store batch under
 the selection lock. Each changed selection advances one generation. Sessions
 publish `session_plugins`. Projects publish `catalog_changed` for `project_plugins`.
+
+The daemon stamps added, changed, inherited and newly active approvals with
+`changed_at`, `changed_by`, the caller session if known, and the origin.
+The notice reports a change but does not prove who made it.
+The list includes all matching project approvals and only matching session
+approvals with the plugin on. Missing stamps mean unknown time and unseen.
+Marking a row seen changes only the new count. Disable removes that approval
+and reports remaining session approvals for the same project and extension
+when applied to a project. Both actions check the selection generation under
+the selection lock. Removals do not create notices.
 
 New sessions, forks and delegated children copy only valid project approvals
 under the selection lock after admission, before opening the harness. This also

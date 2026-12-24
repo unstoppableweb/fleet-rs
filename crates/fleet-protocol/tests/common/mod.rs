@@ -1147,6 +1147,15 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             number: 42,
             fields: vec!["title".into()],
         },
+        RequestBody::ListExtensionApprovals { after: None },
+        RequestBody::EditExtensionApproval {
+            key: fleet_core::plugins::ApprovalKey {
+                scope: fleet_core::plugins::ApprovalScope::Project(project_id()),
+                id: "notes".into(),
+                generation: 1,
+            },
+            action: fleet_core::plugins::ApprovalAction::Seen,
+        },
     ]
 }
 
@@ -1887,6 +1896,8 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             structured_content: None,
         }),
         ResponseBody::GithubRead(response::GithubRead::Quota { retry_at: T0 }),
+        ResponseBody::ExtensionApprovals(fleet_core::plugins::ApprovalPage::default()),
+        ResponseBody::ExtensionApprovalEdited("Marked as seen".into()),
     ]
 }
 

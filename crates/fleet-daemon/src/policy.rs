@@ -216,6 +216,8 @@ pub fn authority(body: &RequestBody) -> Authority {
             Authority::Person(PersonOnly::Code)
         }
         R::AddPlugin { .. }
+        | R::ListExtensionApprovals { .. }
+        | R::EditExtensionApproval { .. }
         | R::RemovePlugin { .. }
         | R::AddMarketplace { .. }
         | R::UpdatePlugin { .. }
