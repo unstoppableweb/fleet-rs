@@ -5365,6 +5365,7 @@ updates instead:
   state. Only the running daemon knows that state. A write between the end of
   the second check and the move, or through an open file after the move, can
   still be lost.
+  If a check fails after a good status, removal, recycle and reuse refuse, also when the checkout is gone.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If registration cleanup is unconfirmed, `remove_worktree` still succeeds.
   Callers setting `meta.include_removal_warning` receive `RemovalWarning`
