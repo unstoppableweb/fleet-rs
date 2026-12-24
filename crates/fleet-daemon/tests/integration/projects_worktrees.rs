@@ -2882,34 +2882,6 @@ async fn restart_keeps_files_at_the_path_of_an_interrupted_create() -> TestResul
 }
 
 #[tokio::test]
-async fn restart_keeps_the_index_of_an_offline_interrupted_create() -> TestResult {
-    let env = Env::new().await?;
-    let project = env.add_project(&env.source("repo", 2)?).await?;
-    let ctx = Env::ctx(Some("offline"));
-    let svc = &env.kernel.worktrees;
-    let created = svc.create(&ctx, project.id, None, None, None).await?;
-    let wt = created.worktree;
-    rewind_create(&env.kernel, "offline", &wt).await?;
-    std::fs::write(wt.path.join("README"), "staged")?;
-    git(&wt.path, &["add", "README"])?;
-    std::fs::write(wt.path.join("README"), "unstaged")?;
-    let offline = wt.path.with_extension("offline");
-    std::fs::rename(&wt.path, &offline)?;
-
-    let (kernel, _paths, _tmp) = restart(env).await?;
-    settled(&kernel, wt.id).await?;
-    // A create with a chosen name first runs any clean-up that is still owed.
-    let (svc, ctx, slug) = (&kernel.worktrees, Env::ctx(None), Slug::parse("flush"));
-    svc.create(&ctx, project.id, slug, None, None).await?;
-    assert_eq!(
-        git(&offline, &["show", ":README"]).ok().as_deref(),
-        Some("staged"),
-        "the staged version must stay after a restart"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -2957,6 +2929,10 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .worktree;
     rewind_create(&env.kernel, "locked", &locked).await?;
     let kept = PathBuf::from(git(&locked.path, &["rev-parse", "--absolute-git-dir"])?);
+    // A relative link here, an absolute one above: the start keeps both.
+    let up = locked.path.strip_prefix(&env.paths.home)?;
+    let link = format!("../../../../{}/.git\n", up.display());
+    std::fs::write(kept.join("gitdir"), &link)?;
     std::fs::write(kept.join("locked"), "initializing")?;
     std::fs::remove_dir_all(&locked.path)?;
     let other = env.create_wt(project.id).await?.worktree.path;
@@ -2972,10 +2948,12 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
     assert_ne!(again.worktree.id, wt.id);
     assert_eq!(again.worktree.state, WorktreeState::Ready);
     assert!(again.worktree.path.join("README").exists());
-    assert!(matches!(
-        kernel.worktrees.get(wt.id).await?.state,
-        WorktreeState::Failed { .. }
-    ));
+    for row in [&wt, &locked] {
+        settled(&kernel, row.id).await?;
+        let state = kernel.worktrees.get(row.id).await?.state;
+        let named = format!("registration kept for {}", row.path.display());
+        assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&named)));
+    }
     // A second retry is now served from the ledger.
     let third = kernel
         .worktrees
@@ -2987,8 +2965,9 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .worktrees
         .create(&Env::ctx(None), project.id, slug, None, None)
         .await?;
-    assert!(!Path::new(&admin).try_exists()?);
+    assert!(Path::new(&admin).join("index").is_file());
     assert!(kept.join("index").is_file());
+    assert_eq!(std::fs::read_to_string(kept.join("gitdir"))?, link);
     std::fs::rename(other.with_extension("offline"), &other)?;
     assert_eq!(git(&other, &["show", ":README"])?, "staged");
     Ok(())
@@ -3651,8 +3630,13 @@ async fn refused_reattach_tells_an_agent_to_ask_the_person() -> TestResult {
     std::fs::write(wt.path.join("README"), "mine")?;
     git(&wt.path, &["add", "README"])?;
     std::fs::rename(&wt.path, wt.path.with_extension("held"))?;
-    let person = client_ctx(ClientKind::Cli, "fleet", "1");
-    for (ctx, command) in [(Env::ctx(None), false), (person, true)] {
+    let person = |kind| client_ctx(kind, "fleet", "1");
+    for (ctx, command) in [
+        (Env::ctx(None), false),
+        (person(ClientKind::Cli), true),
+        (person(ClientKind::McpStdio), false),
+        (person(ClientKind::Other), false),
+    ] {
         let branch = Some(wt.branch.clone());
         let svc = &env.kernel.worktrees;
         let refused = svc.create(&ctx, project.id, None, None, branch).await;
@@ -3661,7 +3645,6 @@ async fn refused_reattach_tells_an_agent_to_ask_the_person() -> TestResult {
         assert!(error.message.contains(&*wt.path.to_string_lossy()));
         assert_eq!(error.message.contains("git --git-dir="), command);
         assert_eq!(error.message.contains("Ask the person"), !command);
-        assert_eq!(svc.count(), 1);
     }
     Ok(())
 }

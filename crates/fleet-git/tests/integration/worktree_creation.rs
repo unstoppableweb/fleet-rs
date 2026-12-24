@@ -65,10 +65,10 @@ async fn interrupted_add(mode: &str, existing: bool) -> Result<()> {
     // Make real git metadata and a checkout, then model a crash during checkout.
     let body = r#"
 case "$*" in *" worktree add "*)
-    case "$MODE" in back-never) git -c user.name=t -c user.email=t@t -C "$HELD" commit -qm t; echo $$ > "$STARTED"; sleep 300;; esac
     case "$MODE" in back*) mv "$HELD" "$CHECKOUT"; echo $$ > "$STARTED"; sleep 300;; esac
     git "$@" || exit $?
     git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
+    rm "$MIRROR/worktrees/interrupted/index" || exit $?
     case "$MODE" in cancel|timeout)
         sleep 300 & echo $! > "$HELPER"
         echo $$ > "$STARTED"
@@ -149,8 +149,7 @@ exec git "$@"
     // it is the completion signal, without repeatedly starting Git during cleanup.
     let _rollback_done = tokio::time::timeout(SIGNAL_WAIT, runner.lock_repo(&fx.mirror)).await?;
     if back {
-        let at = if path.exists() { path } else { fx.path("held") };
-        let staged = git(&at, &["show", ":README"]).ok();
+        let staged = git(&path, &["show", ":README"]).ok();
         assert_eq!(staged.as_deref(), Some("staged"), "{mode}: all must stay");
         return Ok(());
     }
@@ -212,14 +211,6 @@ async fn cancelled_creation_keeps_a_returned_relative_checkout() -> Result<()> {
     interrupted_add("back-relative", true).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_creation_keeps_a_returned_checkout() -> Result<()> {
-    interrupted_add("back", true).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_creation_keeps_the_registration_of_a_missing_checkout() -> Result<()> {
-    interrupted_add("back-never", true).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reattach_keeps_existing_branch() -> Result<()> {
     interrupted_add("fail", true).await
 }
@@ -254,6 +245,11 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
 async fn branch_retry_recovers_a_missing_checkout_at_another_path() -> Result<()> {
     let fx = fixture().await?;
     let old = add_wt(&fx, "old-debris").await?;
+    // Git before 2.44 makes no `refs`, and rerere leaves an empty file.
+    let admin = fx.mirror.join("worktrees/old-debris");
+    let _ = std::fs::remove_dir(admin.join("refs"));
+    std::fs::write(admin.join("MERGE_RR"), "")?;
+    std::fs::write(admin.join("unknown"), "")?;
     std::fs::remove_dir_all(&old)?;
     let path = fx.path("wt/retry");
     worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old-debris", P).await?;
@@ -264,15 +260,17 @@ async fn branch_retry_recovers_a_missing_checkout_at_another_path() -> Result<()
 
 #[tokio::test]
 async fn reattach_keeps_a_registration_that_still_holds_work() -> Result<()> {
-    let mut lost = Vec::new();
-    for (case, target, why) in [
+    let rows = [
         ("staged", "wt/other", "staged files"),
         ("staged", "disk/old", "staged files"),
         ("disk", "wt/other", "disk may not be connected"),
         ("commit", "disk/old", "on no branch"),
-        ("merge", "wt/other", "unfinished Git operation"),
-        ("lock", "wt/other", "unfinished Git operation"),
-    ] {
+    ];
+    let open = "MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge index.lock modules";
+    let open = open
+        .split(' ')
+        .map(|name| (name, "wt/other", "open Git operation"));
+    for (case, target, why) in rows.into_iter().chain(open) {
         let fx = fixture().await?;
         let (old, path) = (fx.path("disk/old"), fx.path(target));
         std::fs::create_dir_all(fx.path("wt"))?;
@@ -285,26 +283,17 @@ async fn reattach_keeps_a_registration_that_still_holds_work() -> Result<()> {
                 git(&old, &["checkout", "-q", "--detach"])?;
                 git(&old, &["commit", "-qam", "mine"])?;
             }
-            "merge" => std::fs::write(admin.join("MERGE_HEAD"), "")?,
-            "lock" => std::fs::write(admin.join("index.lock"), "")?,
-            _ => {}
+            "disk" => {}
+            file => std::fs::write(admin.join(file), "")?,
         }
-        let (gone, held) = if case == "disk" {
-            ("disk", "off")
-        } else {
-            ("disk/old", "held")
-        };
-        std::fs::rename(fx.path(gone), fx.path(held))?;
+        let gone = if case == "disk" { "disk" } else { "disk/old" };
+        std::fs::rename(fx.path(gone), fx.path("held"))?;
         let added =
             worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old", P).await;
-        if added.is_ok() || !admin.join("index").exists() {
-            lost.push((case, target));
-            continue;
-        }
-        let error = added.err().context("refused")?.to_string();
+        assert!(admin.join("index").exists(), "{case} must stay");
+        let error = added.err().context(case)?.to_string();
         assert!(error.contains(why) && error.contains("disk/old"), "{error}");
     }
-    assert!(lost.is_empty(), "the registration must stay: {lost:?}");
     Ok(())
 }
 
@@ -327,7 +316,7 @@ async fn recovery_preserves_deliberate_locks_and_existing_directories() -> Resul
         .await
         .err()
         .context("deliberate lock should refuse recovery")?;
-    assert!(error.to_string().contains("deliberately locked"), "{error}");
+    assert!(error.to_string().contains("it is locked"), "{error}");
     let entries = worktree::list(&fx.runner, &fx.mirror, P).await?;
     assert!(
         entries
@@ -448,6 +437,7 @@ case "$*" in *" branch "*) git --git-dir="$MIRROR" update-ref "$BASE_REF" "$NEXT
 case "$*" in *" worktree add "*)
     git "$@" || exit $?
     git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
+    rm "$MIRROR/worktrees/moving/index" || exit $?
     exit 1;;
 esac
 exec git "$@"

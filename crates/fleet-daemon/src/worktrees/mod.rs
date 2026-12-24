@@ -48,7 +48,6 @@ pub(crate) mod ledger;
 mod lifecycle;
 mod listing;
 mod order;
-mod prune;
 mod resume;
 mod reuse;
 mod snapshot;
@@ -82,7 +81,6 @@ use self::attach::AttachItem;
 use self::hints::LabelHints;
 use self::index::Index;
 use self::ledger::KeyedLocks;
-use self::prune::Pruner;
 
 pub(crate) use self::snapshot::key as status_snapshot_key;
 
@@ -200,7 +198,6 @@ struct Inner {
     /// What other tools called the checkouts being attached (`hints.rs`).
     label_hints: LabelHints,
     reaper: Reaper,
-    pruner: Pruner,
     locks: KeyedLocks,
     /// Projects whose status snapshot has unsaved changes.
     snapshots: snapshot::Dirty,
@@ -318,7 +315,6 @@ impl WorktreeService {
     #[must_use]
     pub(crate) fn with_reaper(deps: Deps, reaper: Reaper) -> Self {
         let (tx, rx) = mpsc::channel(STATUS_RESULTS);
-        let pruner = Pruner::new(deps.clone());
         let owned_root = std::fs::canonicalize(&deps.paths.worktrees)
             .unwrap_or_else(|_| deps.paths.worktrees.clone());
         let canopy_roots = deps.config.canopy_roots.clone();
@@ -358,7 +354,6 @@ impl WorktreeService {
                 attach_lock: tokio::sync::Mutex::new(()),
                 label_hints: LabelHints::new(canopy_roots),
                 reaper,
-                pruner,
                 locks: KeyedLocks::default(),
                 snapshots: snapshot::Dirty::default(),
             }
@@ -570,7 +565,7 @@ impl WorktreeService {
         created
             .await
             .map_err(|mut error| match error.for_person.take() {
-                Some(person) if matches!(ctx.caller, Caller::Person) => *person,
+                Some(person) if ctx.is_direct_person() => *person,
                 _ => error,
             })
     }
@@ -1280,7 +1275,7 @@ fn missing_checkout(text: &str, mirror: &Path, path: &Path) -> ServiceError {
         mirror.display(),
         path.display()
     );
-    if run.matches('\'').count() == 4 {
+    if run.matches('\'').count() == 4 && !text.contains(fleet_git::worktree::LOCKED) {
         person += ". If you deleted the folder and need nothing from it, run: ";
         person += &run;
     }
@@ -1355,10 +1350,13 @@ mod tests {
 
     #[test]
     fn a_quote_in_a_path_leaves_the_command_out() {
-        for (path, command) in [("/a b", true), ("/a'b", false)] {
-            let error = missing_checkout("text", Path::new("/m"), Path::new(path));
-            let person = error.for_person.unwrap().message;
-            assert_eq!(person.contains("git --git-dir="), command, "{person}");
+        for text in ["text", fleet_git::worktree::LOCKED] {
+            for path in ["/a b", "/a'b"] {
+                let error = missing_checkout(text, Path::new("/m"), Path::new(path));
+                let person = error.for_person.unwrap().message;
+                let command = text == "text" && path == "/a b";
+                assert_eq!(person.contains("git --git-dir="), command, "{person}");
+            }
         }
     }
 }
