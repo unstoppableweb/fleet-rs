@@ -35,6 +35,8 @@ mod expected_tools;
 mod fleet;
 #[path = "cli/mcp_stdio.rs"]
 mod mcp_stdio;
+#[path = "cli/no_start.rs"]
+mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
 #[path = "cli/skill_drift.rs"]
@@ -47,6 +49,38 @@ use daemon_guard::ChildGuard;
 use fleet::{Fleet, bench, fleetd_bin, metric};
 #[cfg(unix)]
 use steer_agent::install_steering_fixture;
+
+#[test]
+fn run_gh_pr_view_usage_and_offline() {
+    let fleet = Fleet::new();
+    let args = ["run", "gh", "pr", "view", "42", "-R", "acme/widgets"];
+    let invoke = |extra: &[&str]| fleet.output(&[&args[..], extra].concat());
+    let help = invoke(&["--help"]);
+    let help = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains(
+        "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
+    ));
+    assert!(help.contains("Windows sessions are refused"));
+    assert!(help.contains("any repository the daemon GitHub account can read"));
+    for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
+        let offline = invoke(extra);
+        assert_eq!(offline.status.code(), Some(70));
+        assert_eq!(offline.stdout, b"");
+    }
+    assert!(fleet.daemon_pid().is_none());
+    let unknown = invoke(&["--json", "title,body"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&unknown.stderr);
+    for field in "number,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,mergeCommit,statusCheckRollup,url,title".split(',') {
+        assert!(error.contains(field), "missing {field}: {error}");
+    }
+    for extra in [&[][..], &["title"], &["--json", "title", "-q", ".title"]] {
+        assert_eq!(invoke(extra).status.code(), Some(2));
+    }
+}
 
 #[test]
 fn run_mcp_compat() {
@@ -69,6 +103,66 @@ fn run_mcp_compat() {
     let output = fleet.output_with_stdin(&["run", "mcp", "docs", "get", "-"], &input);
     assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the limit"));
     assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_gh_pr_view_output() {
+    use fleet_protocol::{ErrorCode, ProtoError, RequestBody};
+    use serde_json::json;
+
+    let args = [
+        "run",
+        "gh",
+        "pr",
+        "view",
+        "42",
+        "--json",
+        "title,mergeCommit",
+        "-R",
+        "acme/widgets",
+    ];
+    let request = RequestBody::GithubPrView {
+        repo: "acme/widgets".into(),
+        number: 42,
+        fields: vec!["title".into(), "mergeCommit".into()],
+    };
+    let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
+    let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
+    for (reply, code) in [
+        (
+            read(json!({"kind":"view","login":"fixture-reader","fields":object})),
+            0,
+        ),
+        (
+            read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
+            75,
+        ),
+        (read(json!({"kind":"head_changed"})), 76),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            70,
+        ),
+    ] {
+        let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
+        assert_eq!(output.status.code(), Some(code));
+        if code == 0 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                object
+            );
+        } else {
+            assert_eq!(output.stdout, b"");
+            assert_ne!(output.stderr, b"");
+            if code == 70 {
+                assert!(String::from_utf8_lossy(&output.stderr).contains(
+                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
+                ));
+            } else if code == 75 {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -146,6 +240,20 @@ async fn run_mcp_call_io() {
         assert!(error.contains(expected));
         assert!(!error.contains("fixture-detail"));
     }
+}
+
+#[test]
+fn daemon_job_refuses_nested_fleet_before_connecting() {
+    let fleet = Fleet::new();
+    let output = fleet
+        .cmd(&["--json", "status"])
+        .env("FLEET_BACKGROUND_JOB", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no session credential"));
+    assert!(fleet.daemon_pid().is_none());
 }
 
 #[test]
@@ -3280,6 +3388,7 @@ async fn session_send_during_model_confirmation_exits_without_started_turn_json(
 #[cfg(unix)]
 #[tokio::test]
 async fn session_send_held_json_and_wait() {
+    use fleet_core::event::{EventKind, SessionEvent};
     use fleet_core::{SessionId, TurnId, event::TurnInput};
     use fleet_protocol::SessionStateKind::{Idle, Parked};
     use fleet_protocol::response::HELD_TURN_MESSAGE;
@@ -3287,6 +3396,7 @@ async fn session_send_held_json_and_wait() {
         ClientMessage, Cursor, Epoch, ProtoError, RequestBody, Response, ResponseBody,
         ServerMessage, SubscriptionId,
     };
+    use fleet_protocol::{EventBody, EventEnvelope, SnapshotReason};
     use futures::{SinkExt as _, StreamExt as _};
 
     let session = SessionId::new();
@@ -3294,8 +3404,19 @@ async fn session_send_held_json_and_wait() {
     let turn = TurnId::new();
     let text = "Continue.";
     let busy = "session is busy";
-    for (wait, guarded) in [(false, false), (false, true), (true, false)] {
+    for (wait, guarded, next_turn) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let started = wait && guarded && next_turn;
         let mut args = vec!["--json", "session", "send", &session_arg, text];
+        if next_turn {
+            args.push("--next-turn");
+        }
         if guarded {
             args.extend(["--if-state", "idle,parked"]);
         }
@@ -3337,8 +3458,26 @@ async fn session_send_held_json_and_wait() {
                     if id == session && input == TurnInput::text(text) && !options.steer
                         && if_busy.is_queue() && options.if_state == guarded.then(|| vec![Idle, Parked]))
                 );
-                assert_eq!(send.meta.hold_if_busy, !wait);
-                let reply = if wait {
+                assert_eq!(send.meta.next_turn, next_turn);
+                assert_eq!(send.meta.hold_if_busy, !wait && !next_turn);
+                if wait && next_turn {
+                    let state = fleet_core::model::SessionState::Running { turn };
+                    for seq in 1..=1026 {
+                        let body = if seq == 1026 {
+                            EventBody::SnapshotRequired { reason: SnapshotReason::Lagged }
+                        } else {
+                            let kind = EventKind::State { state: state.clone() };
+                            let event = SessionEvent { session, seq, at: fleet_core::Timestamp(0), kind };
+                            EventBody::Session { project: None, event }
+                        };
+                        let cursor = Cursor { epoch: Epoch(1), seq };
+                        let event = EventEnvelope { sub: SubscriptionId(1), cursor, body };
+                        peer.feed(ServerMessage::Event(event)).await.unwrap();
+                    }
+                }
+                let reply = if started {
+                    Response::ok(send.id, ResponseBody::TurnStarted { turn })
+                } else if wait && !next_turn {
                     Response::err(send.id, ProtoError::conflict(busy))
                 } else {
                     Response::ok(
@@ -3356,14 +3495,19 @@ async fn session_send_held_json_and_wait() {
             },
         )
         .await;
-        if wait {
+        if started {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(error.contains(&format!("events may have been missed for turn {turn}")));
+        } else if wait && !next_turn {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(output.stdout, b"");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(busy), "{stderr}");
         } else {
             assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
-            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let value: Value = serde_json::from_str(stdout.lines().next_back().unwrap()).unwrap();
             assert_eq!(value["status"], "held");
             assert_eq!(value["turn"], turn.to_string());
             let message = value["message"].as_str().unwrap();
@@ -3375,6 +3519,80 @@ async fn session_send_held_json_and_wait() {
                     && !message.contains("for the next turn"),
                 "{message}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_send_replayed_turn() {
+    use fleet_protocol::{ClientMessage, Manifest, RequestBody, encode_message_into};
+    use futures::{SinkExt as _, StreamExt as _};
+    use serde_json::json;
+
+    let session = fleet_core::SessionId::new().to_string();
+    let turn = fleet_core::TurnId::new();
+    for (status, wait, code) in [
+        ("legacy", false, 0),
+        ("running", false, 0),
+        ("completed", false, 0),
+        ("end_unknown", false, 0),
+        ("end_unknown", true, 1),
+        ("completed", true, 0),
+        ("interrupted", true, 1),
+        ("failed", false, 0),
+        ("failed", true, 1),
+    ] {
+        let mut args = vec!["--json", "session", "send", &session, "hi"];
+        if status == "failed" {
+            args.remove(0);
+        }
+        args.extend(["--idempotency-key", "retry"]);
+        if wait {
+            args.push("--wait");
+        }
+        let mut manifest = Manifest::current();
+        let feature = "send_turn.replayed_reply";
+        if status == "legacy" {
+            manifest.features.retain(|name| name != feature);
+        }
+        let output = run_with_scripted_daemon(&args, manifest, async |mut command| command.output().await.unwrap(), async move |mut peer, codec| {
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                let body = match request.body {
+                    RequestBody::Subscribe { .. } => json!({"type":"subscribed","data":{"sub":1,"cursor":{"epoch":1,"seq":0}}}),
+                    RequestBody::SendTurn { .. } if status == "legacy" => json!({"type":"turn_started","data":{"turn":turn}}),
+                    RequestBody::SendTurn { .. } => {
+                        let state = if matches!(status, "end_unknown" | "running") { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status,"message":"bad\u{1b}[2J\u{7}","retryable":false}}) };
+                        json!({"type":"turn_replayed","data":{"turn":turn,"state":state}})
+                    }
+                    RequestBody::GetSessionDetail { .. } => json!({"type":"ok"}),
+                    RequestBody::Unsubscribe { .. } => break,
+                    _ => panic!("unexpected request"),
+                };
+                let reply = json!({"type":"response","data":{"id":request.id,"result":{"ok":body}}});
+                encode_message_into(peer.write_buffer_mut(), codec, &reply, fleet_protocol::MAX_FRAME_LEN).unwrap();
+                peer.flush().await.unwrap();
+            }
+        }).await;
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        if wait && status == "end_unknown" {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("sent before; the end is not known"));
+        } else if status == "failed" {
+            let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+            assert!(text.contains("bad?[2J?") && !text.contains('\u{1b}'));
+        } else {
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["turn"], turn.to_string());
+            if wait {
+                assert_eq!(result["outcome"]["outcome"], status);
+            } else if status != "legacy" {
+                let expected = match status {
+                    "running" => "already running",
+                    "completed" => "already ended: completed",
+                    _ => "end not known",
+                };
+                assert_eq!(result["status"], expected);
+            }
         }
     }
 }
@@ -3731,6 +3949,7 @@ async fn run_with_scripted_daemon<T>(
         .env_remove("FLEET_SESSION_CREDENTIAL")
         .env_remove("FLEET_SESSION_HOME")
         .env("FLEET_SPAWN_TIMEOUT", "5")
+        .env_remove("FLEET_NO_START")
         .env("TOKIO_WORKER_THREADS", "2")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3742,6 +3961,9 @@ async fn run_with_scripted_daemon<T>(
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
             panic!("expected hello");
         };
+        if args.contains(&"--idempotency-key") {
+            assert!(hello.understands("send_turn.replayed_reply"));
+        }
         peer.codec_mut().set_codec(hello.codec);
         let nonce = Nonce::random();
         peer.send(ServerMessage::Challenge(Challenge {
@@ -3828,9 +4050,6 @@ async fn session_new_wait_wire(legacy: bool) {
     ];
     let (seen, streamed) = tokio::sync::oneshot::channel();
     let run = async |mut cmd: tokio::process::Command| {
-        if legacy {
-            return cmd.output().await.unwrap();
-        }
         let mut child = cmd.spawn().unwrap();
         let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let mut seen = Some(seen);
@@ -3926,12 +4145,6 @@ async fn session_new_wait_wire(legacy: bool) {
             }}});
             serde_json::from_value(response).unwrap()
         };
-        let receipt = if legacy {
-            peer.feed(ServerMessage::Response(response)).await.unwrap();
-            None
-        } else {
-            Some(response)
-        };
         let item = ItemId::new();
         for text in ["first chunk ", "last chunk"] {
             peer.feed(ServerMessage::Deltas(DeltaBatch {
@@ -3944,10 +4157,8 @@ async fn session_new_wait_wire(legacy: bool) {
                 session, seq: 1, at: Timestamp(0), kind: EventKind::TurnEnded { turn, outcome: TurnOutcome::Completed, usage: None },
             } },
         })).await.unwrap();
-        if let Some(receipt) = receipt {
-            streamed.await.unwrap();
-            peer.send(ServerMessage::Response(receipt)).await.unwrap();
-        }
+        streamed.await.unwrap();
+        peer.send(ServerMessage::Response(response)).await.unwrap();
         while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
             let response = match request.body {
                 RequestBody::GetSessionDetail { id } if id == session => Response::err(request.id, ProtoError::not_found("test session detail")),
@@ -4885,6 +5096,7 @@ async fn delegates_reads_the_overdue_diagnostic_from_the_daemon() {
             .args(args)
             .env("FLEET_HOME", home.path())
             .env("FLEETD_BIN", home.path().join("do-not-spawn"))
+            .env_remove("FLEET_NO_START")
             .env("TOKIO_WORKER_THREADS", "2")
             .output()
             .await

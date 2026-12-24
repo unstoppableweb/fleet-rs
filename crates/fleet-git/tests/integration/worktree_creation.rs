@@ -26,8 +26,22 @@ async fn checkout_longer_than_sixty_seconds_succeeds() -> Result<()> {
     Ok(())
 }
 
+async fn disconnect_checkout(fx: &common::Fixture) -> Result<std::path::PathBuf> {
+    let other = add_wt(fx, "offline").await?;
+    std::fs::write(other.join("README"), "staged")?;
+    git(&other, &["add", "README"])?;
+    std::fs::write(other.join("README"), "unstaged")?;
+    std::fs::rename(&other, fx.path("held"))?;
+    Ok(other)
+}
+
 async fn interrupted_add(mode: &str, existing: bool) -> Result<()> {
     let fx = fixture().await?;
+    let offline = if mode == "fail" && !existing {
+        Some(disconnect_checkout(&fx).await?)
+    } else {
+        None
+    };
     let path = fx.path("wt/interrupted");
     let original_tip = git(&fx.mirror, &["rev-parse", BASE])?;
     if existing {
@@ -117,6 +131,8 @@ exec git "$@"
         let err = task.await?.err().context("checkout should fail")?;
         if mode == "timeout" {
             assert!(matches!(err, GitError::Timeout { .. }), "{err:?}");
+        } else if mode == "fail" {
+            assert_eq!(err.exit_code(), Some(1), "{err:?}");
         }
     }
     // The background creator holds the repo lock through rollback. Acquiring
@@ -137,6 +153,10 @@ exec git "$@"
         branch_exists, preserve,
         "rollback must preserve an existing branch and remove one it created"
     );
+    if let Some(other) = offline {
+        std::fs::rename(fx.path("held"), &other)?;
+        assert_eq!(git(&other, &["show", ":README"])?, "staged");
+    }
     if mode == "move" {
         assert_eq!(
             git(&fx.mirror, &["rev-parse", "refs/heads/fleet/interrupted"])?,
@@ -179,6 +199,7 @@ async fn failed_reattach_keeps_existing_branch() -> Result<()> {
 #[tokio::test]
 async fn missing_initializing_checkout_is_recovered() -> Result<()> {
     let fx = fixture().await?;
+    let other = disconnect_checkout(&fx).await?;
     let path = add_wt(&fx, "debris").await?;
     git(
         &fx.mirror,
@@ -193,7 +214,9 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
     std::fs::remove_dir_all(&path)?;
     worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/debris", P).await?;
     assert!(path.join("README").exists());
-    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 1);
+    std::fs::rename(fx.path("held"), &other)?;
+    assert_eq!(git(&other, &["show", ":README"])?, "staged");
+    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 2);
     Ok(())
 }
 

@@ -397,8 +397,9 @@ async fn gc_since(store: &fleet_store::Store) -> Result<SystemTime, fleet_store:
 ///
 /// # Errors
 ///
-/// Filesystem failures writing the blob (the item is left unchanged).
+/// Filesystem failures writing the blob leave the cleaned output inline.
 pub fn offload_tool_output(dir: &Path, item: &mut Item) -> std::io::Result<bool> {
+    fleet_core::session_credential::item(item);
     let ItemBody::ToolCall(call) = &mut item.body else {
         return Ok(false);
     };
@@ -446,7 +447,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let big = "line of output\n".repeat(10_000);
         assert!(big.len() > OFFLOAD_ABOVE);
-        let mut item = tool(&big);
+        let foreign = fleet_core::SessionId::new();
+        let mut item = tool(&format!("{big}{foreign}.{}", "bc".repeat(32)));
         assert!(offload_tool_output(dir.path(), &mut item).unwrap());
         let ItemBody::ToolCall(call) = &item.body else {
             unreachable!()
@@ -465,7 +467,7 @@ mod tests {
                 None => break,
             }
         }
-        assert_eq!(rebuilt, big);
+        assert_eq!(rebuilt, format!("{big}{foreign}.[redacted]"));
     }
 
     #[test]

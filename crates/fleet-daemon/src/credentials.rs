@@ -830,6 +830,32 @@ impl Credentials {
         })
     }
 
+    pub(crate) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.generation.fork_claim.lock()
+    }
+
+    pub(crate) fn with_job_authority<T>(
+        &self,
+        session: SessionId,
+        generation: u64,
+        root: ProcessIdentity,
+        tree_only: bool,
+        epoch: u64,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let (inner, status) = self.probed_process(root);
+        let bound = inner.processes.get(&root)?;
+        // Agent jobs stat the directory before these locks. Hold inner then the
+        // epoch claim through one /usr/bin/env start, never through the job.
+        let _claim = self.job_claim();
+        (inner.issued.get(&session)?.generation == generation
+            && inner.checked_floor(root, status) == Some(PermissionMode::FullAccess)
+            && bound.iter().any(|(id, _)| *id == session)
+            && (!tree_only || bound.iter().all(|(id, _)| *id == session))
+            && self.authority_settled(epoch))
+        .then(action)
+    }
+
     /// Sample the process without locks on each attempt. Busy is not a refusal.
     pub(crate) fn with_tool_probe<T>(
         &self,
@@ -1399,6 +1425,33 @@ mod tests {
         assert_eq!(registry.sticky_floor(idle_id), Some(PermissionMode::Ask));
     }
 
+    #[test]
+    fn shared_job_serializes_the_epoch_through_commit() {
+        let registry = Credentials::new();
+        let root = current_process();
+        let session = SessionId::new();
+        let (_, open) = registry.issue(session);
+        let bind = |owner| {
+            registry.bind_process(root.pid, root.start_time, owner, PermissionMode::FullAccess)
+        };
+        let _owner = bind(session);
+        let _peer = bind(SessionId::new());
+        let epoch = registry.authority_generation();
+        let commit = || {
+            registry.with_job_authority(session, open.generation, root, false, epoch, || {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| registry.generation.fork_claim.try_lock().is_none())
+                        .join()
+                        .unwrap()
+                })
+            })
+        };
+        assert_eq!(commit(), Some(true));
+        registry.floor_lowered();
+        assert_eq!(commit(), None);
+    }
+
     /// What the fake probe answers, for the one test that drives it.
     /// A snapshot settles only when no lowering happened since it was taken
     /// and none was in progress then: a cold lowering is in progress from
@@ -1628,8 +1681,8 @@ mod tests {
     fn an_inherited_credential_is_the_person_only_for_another_home() {
         let nonce = Nonce::random();
         let inherited = SessionCredential::generate(SessionId::new());
-        let mine = Path::new("/fleet/test/home").to_path_buf();
-        let other = Path::new("/fleet/test/other-home").to_path_buf();
+        let mine = std::path::absolute(Path::new("/fleet/test/home")).unwrap();
+        let other = std::path::absolute(Path::new("/fleet/test/other-home")).unwrap();
         let check = |registry: &Credentials| registry.check(&proof(&inherited, &nonce), &nonce);
         // A test daemon an agent started for another root: its creator is its
         // person, and its own agents learn the whole chain above them.

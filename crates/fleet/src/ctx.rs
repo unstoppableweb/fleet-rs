@@ -46,21 +46,33 @@ impl Ctx {
             && matches!(cli.command, crate::cli::Command::Run { .. }))
         .then(fleet_core::session_credential::session_homes_from_env)
         .and_then(|homes| homes.into_iter().next());
+        let spawn = SpawnOptions {
+            no_start: cli.no_start,
+            fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
+            ..SpawnOptions::default()
+        };
+        // Without a start there is no start to wait for.
+        #[cfg(windows)]
+        let spawn = if cli.no_start {
+            spawn.timeout(Self::RUNNING_CONNECT_BUDGET)
+        } else {
+            spawn
+        };
         Self {
             paths: Paths::resolve(home.or(session_home.as_deref())),
-            json: cli.json,
-            spawn: SpawnOptions {
-                fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),
-                ..SpawnOptions::default()
-            },
+            json: cli.json.is_some(),
+            spawn,
         }
     }
 
     fn options() -> ConnectOptions {
-        ConnectOptions::new(ClientKind::Cli, "fleet")
+        use fleet_protocol::handshake::feature::REPLAYED_TURN_REPLIES;
+        let mut options = ConnectOptions::new(ClientKind::Cli, "fleet")
             .build_id(crate::BUILD_ID)
             .queued_turn_replies()
-            .held_turn_replies()
+            .held_turn_replies();
+        options.features.push(REPLAYED_TURN_REPLIES.into());
+        options
     }
 
     /// The options every command connects with (they carry the session
@@ -91,7 +103,7 @@ impl Ctx {
         loop {
             tokio::select! {
                 result = &mut connect => return result.context("could not reach or start the fleet daemon"),
-                _ = progress.tick(), if !shown => {
+                _ = progress.tick(), if !shown && !self.spawn.no_start => {
                     let message = if self.starting_pid_async().await.is_some() {
                         "fleetd is starting (opening/migrating the database)…"
                     } else {
@@ -144,7 +156,7 @@ impl Ctx {
     /// after the full connect timeout has expired.
     #[cfg(windows)]
     pub(crate) const FALLBACK_CLASSIFY_BUDGET: std::time::Duration =
-        std::time::Duration::from_millis(500);
+        fleet_client::spawn::FALLBACK_CLASSIFY_BUDGET;
 
     /// Returns the bounded diagnostic deadline for classifying the live
     /// Windows daemon lock after a connect loop ends without connecting.

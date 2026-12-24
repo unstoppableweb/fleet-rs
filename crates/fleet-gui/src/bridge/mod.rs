@@ -458,6 +458,7 @@ pub enum Update {
     /// An action failed; shown as a notice on the page showing when it
     /// arrived.
     ActionFailed(String),
+    RemovalWarning(String),
     /// Interrupted sessions whose continuation will be sent later.
     InterruptedQueued(usize),
     /// Failure of an action on a particular worktree, wherever the answer arrives.
@@ -1609,7 +1610,8 @@ mod tests {
             let stale = send(start(old), active);
             assert!(stale.is_none(), "sent on a replacement connection");
             let fresh = send(start(active), active);
-            assert_eq!(fresh, Some(Some(Box::new(choice.clone()))));
+            let expected = fleet_core::capabilities::HarnessSelection::Acp(choice.clone());
+            assert_eq!(fresh, Some(Some(Box::new(expected))));
         }
     }
 

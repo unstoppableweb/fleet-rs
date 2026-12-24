@@ -2,7 +2,7 @@
 //! state and the daemon status, and is the only place bridge updates are
 //! applied.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -558,6 +558,9 @@ pub struct AppState {
     /// per refused session, dropped when its row turns Focus Mode on or the
     /// session goes away.
     focus_refused: HashMap<SessionId, crate::model::FocusRefusal>,
+    /// Worktrees whose removal without force was sent and that still exist:
+    /// their dialog offers force, because the daemon may have refused.
+    removal_tried: HashSet<WorktreeId>,
     /// New connections made so far: a Focus Mode request names the one it
     /// went out on.
     conn_count: u64,
@@ -932,6 +935,7 @@ impl AppState {
             session: None,
             usage_dismissed: HashMap::new(),
             focus_refused: HashMap::new(),
+            removal_tried: HashSet::new(),
             conn_count: 0,
             action_error: None,
             interrupted_queued: None,
@@ -1424,6 +1428,15 @@ impl AppState {
                     self.fail_on_page(message);
                     true
                 }
+                Update::RemovalWarning(message) => {
+                    // No clock: it stays until the person closes it.
+                    self.toasts.push(
+                        crate::model::ToastTone::Attention,
+                        "Worktree removal".into(),
+                        Some(message),
+                    );
+                    true
+                }
                 Update::InterruptedQueued(count) => {
                     self.interrupted_queued = (count > 0).then_some(count);
                     true
@@ -1566,6 +1579,8 @@ impl AppState {
         changed |= self.clear_stale_error();
         changed |= self.sync_session(cx);
         changed |= self.sync_focus();
+        self.removal_tried
+            .retain(|id| self.model.worktree(*id).is_some());
         if !self.focus_refused.is_empty() {
             let expired: Vec<SessionId> = self
                 .focus_refused
@@ -2042,6 +2057,12 @@ impl AppState {
                 self.messages_in_flight.push(*session);
                 cx.notify();
             }
+            Action::RemoveWorktree {
+                worktree,
+                force: false,
+            } => {
+                self.removal_tried.insert(*worktree);
+            }
             _ => {}
         }
         #[cfg(any(test, feature = "headless"))]
@@ -2049,6 +2070,11 @@ impl AppState {
         if let Some(bridge) = cx.try_global::<Bridge>() {
             bridge.act(action);
         }
+    }
+
+    /// Whether a removal of `worktree` without force was sent before.
+    pub(crate) fn removal_tried(&self, worktree: WorktreeId) -> bool {
+        self.removal_tried.contains(&worktree)
     }
 
     /// Takes the daemon's answer to the message sent to `session`, if one

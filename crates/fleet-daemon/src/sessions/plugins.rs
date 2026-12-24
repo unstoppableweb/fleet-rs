@@ -104,6 +104,18 @@ impl super::SessionManager {
         epoch: u64,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Result<Option<T>, ToolBusy> {
+        self.with_full_access_caller(retry, caller, generation, epoch, true, use_caller)
+    }
+
+    pub(crate) fn with_full_access_caller<T>(
+        &self,
+        retry: &mut ToolRetry,
+        caller: &crate::ctx::Caller,
+        generation: Option<u64>,
+        epoch: u64,
+        managed_mcp: bool,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
+    ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
         use fleet_core::model::PermissionMode::FullAccess;
 
@@ -122,8 +134,7 @@ impl super::SessionManager {
         credentials.with_tool_probe(retry, caller, generation, |probed| {
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
-                    || !live.tool_grant
-                    || !live.fleet_tools
+                    || (managed_mcp && (!live.tool_grant || !live.fleet_tools))
                     || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
                     || live.try_autonomy()?.floor != FullAccess
@@ -131,10 +142,14 @@ impl super::SessionManager {
                 {
                     return Ok(None);
                 }
-                let selection = live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?;
+                let selection = if managed_mcp {
+                    Some(live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?)
+                } else {
+                    None
+                };
                 live.try_with_shown_row(|session| {
                     if !session.state.is_live()
-                        || session.harness.kind != HarnessKind::Claude
+                        || (managed_mcp && session.harness.kind != HarnessKind::Claude)
                         || session.permission_mode != FullAccess
                         || live.mode_edits_pending()
                     {
@@ -144,7 +159,10 @@ impl super::SessionManager {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }
-                        Some(use_caller(*selection, &live.plugins.managed_at_open))
+                        Some(match selection {
+                            Some(epoch) => use_caller(*epoch, &live.plugins.managed_at_open),
+                            None => use_caller(0, &[]),
+                        })
                     })
                 })
             })

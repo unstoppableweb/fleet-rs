@@ -582,14 +582,14 @@ async fn worker(inner: Arc<Inner>) {
 fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
     let name = entry.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let root = inner.root.get().ok_or(io::ErrorKind::InvalidInput)?;
-    remove_at(root, name)
+    remove_at(root, name, None)
 }
 
 #[cfg(windows)]
 fn remove_trash_entry(inner: &Inner, entry: &Path) -> io::Result<()> {
     let name = entry.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let trash = inner.root.get().ok_or(io::ErrorKind::InvalidInput)?;
-    win_reaper::remove_at(trash.dir.as_ref(), name, trash.case_sensitive)
+    win_reaper::remove_at(trash.dir.as_ref(), name, trash.case_sensitive, None)
 }
 
 #[cfg(unix)]
@@ -718,7 +718,70 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<PinnedTrash> {
         .cloned()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryPin {
+    pub(crate) handle: Arc<same_file::Handle>,
+    worktree_lock: Option<PathBuf>,
+    #[cfg(windows)]
+    id: fleet_core::win_fs::StableFileId,
+}
+
+impl DirectoryPin {
+    pub async fn open(path: &Path) -> io::Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::read(&path)).await?
+    }
+
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let file = fleet_core::attachment::paths::open_directory(path)?;
+        #[cfg(windows)]
+        let file = fleet_core::win_fs::open_dir_walk_no_follow(path)?;
+        Ok(Self {
+            #[cfg(windows)]
+            id: fleet_core::win_fs::file_identity(&file)?.stable_id()?,
+            handle: Arc::new(same_file::Handle::from_file(file)?),
+            worktree_lock: None,
+        })
+    }
+
+    #[must_use]
+    pub fn require_unlocked(mut self, admin: &Path) -> Self {
+        self.worktree_lock = Some(admin.join("locked"));
+        self
+    }
+
+    fn check_unlocked(&self) -> io::Result<()> {
+        let Some(lock) = &self.worktree_lock else {
+            return Ok(());
+        };
+        match lock.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other("Git worktree is locked")),
+        }
+    }
+
+    #[cfg(unix)]
+    fn verify(&self, parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
+        let held = rustix::fs::fstat(self.handle.as_file())?;
+        let now = rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if (held.st_dev, held.st_ino) != (now.st_dev, now.st_ino) {
+            return Err(io::Error::other("directory identity changed"));
+        }
+        Ok(())
+    }
+}
+
 pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_checked(src, dst, None).await
+}
+
+pub(crate) async fn rename_checked(
+    src: &Path,
+    dst: &Path,
+    pin: Option<DirectoryPin>,
+) -> io::Result<()> {
     #[cfg(test)]
     if tests::MISS_DESTINATION.take() {
         return Err(io::ErrorKind::NotFound.into());
@@ -735,7 +798,7 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
         let trash = open_trash(&slot, parent).await?;
         let source = src.to_owned();
         tokio::task::spawn_blocking(move || {
-            win_reaper::rename_into_pinned(&source, trash.dir.as_ref(), &name)
+            win_reaper::rename_into_pinned(&source, trash.dir.as_ref(), &name, pin.as_ref())
         })
         .await?
     }
@@ -751,9 +814,35 @@ pub async fn rename_into_trash(src: &Path, dst: &Path) -> io::Result<()> {
             if root.metadata()?.nlink() == 0 {
                 return Err(rustix::io::Errno::STALE.into());
             }
+            if let Some(pin) = pin {
+                let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                let dir = fleet_core::attachment::paths::open_directory(parent)?;
+                let leaf = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                pin.check_unlocked()?;
+                pin.verify(&dir, leaf)?;
+                return rustix::fs::renameat(&dir, leaf, root.as_ref(), name).map_err(Into::into);
+            }
             rustix::fs::renameat(rustix::fs::CWD, source, root.as_ref(), name).map_err(Into::into)
         })
         .await?
+    }
+}
+
+pub(crate) fn delete_pinned(path: &Path, pin: &DirectoryPin) -> io::Result<()> {
+    pin.check_unlocked()?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = DirectoryPin::read(parent)?;
+    let dir = parent.handle.as_file();
+    #[cfg(unix)]
+    {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        remove_at(dir, name, Some(pin))
+    }
+    #[cfg(windows)]
+    {
+        let name = win_reaper::direct_child_name(path).ok_or(io::ErrorKind::InvalidInput)?;
+        let sensitive = crate::win_path::dir_is_case_sensitive(dir)?;
+        win_reaper::remove_at(dir, &name, sensitive, Some(pin.id))
     }
 }
 
@@ -770,7 +859,7 @@ pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
     match pin_root(parent) {
         Ok(dir) => {
             let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
-            win_reaper::remove_at(&dir, &name, case_sensitive)
+            win_reaper::remove_at(&dir, &name, case_sensitive, None)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -856,22 +945,36 @@ pub(crate) fn remove_dir_all_repairing(root: &Path) -> io::Result<()> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     match pin_root(parent) {
-        Ok(dir) => remove_at(&dir, name),
+        Ok(dir) => remove_at(&dir, name, None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(unix)]
-fn remove_at(parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
-    let delete = || walk_at(parent, name, false);
+fn remove_at(parent: &std::fs::File, name: &OsStr, pin: Option<&DirectoryPin>) -> io::Result<()> {
+    let walk = |repair| {
+        let Some(pin) = pin else {
+            return walk_at(parent, name, repair);
+        };
+        pin.verify(parent, name)?;
+        let file = pin.handle.as_file();
+        if repair {
+            use rustix::fs::{Mode, fchmod, fstat};
+            let mode = Mode::from_raw_mode(fstat(file)?.st_mode);
+            let _ = fchmod(file, mode | Mode::RWXU);
+        }
+        let root = rustix::fs::Dir::read_from(file)?;
+        walk_open(parent, name, repair, root, Some(pin))
+    };
+    let delete = || walk(false);
     #[cfg(test)]
     let first = tests::first_delete(name).and_then(|()| delete());
     #[cfg(not(test))]
     let first = delete();
     match first {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let _ = walk_at(parent, name, true);
+            let _ = walk(true);
             delete()
         }
         other => other,
@@ -906,6 +1009,20 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
         Err(Errno::NOENT) => return Ok(()),
         result => result?,
     };
+    walk_open(parent, name, repair, root, None)
+}
+
+#[cfg(unix)]
+fn walk_open(
+    parent: &std::fs::File,
+    name: &OsStr,
+    repair: bool,
+    root: rustix::fs::Dir,
+    pin: Option<&DirectoryPin>,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::io::Errno;
+    use std::os::fd::AsFd as _;
     let limit = 1024;
     #[cfg(test)]
     let limit = if name == "at-limit" { 1 } else { limit };
@@ -917,6 +1034,9 @@ fn walk_at(parent: &std::fs::File, name: &OsStr, repair: bool) -> io::Result<()>
             if let Some((_, child)) = stack.pop()
                 && !repair
             {
+                if let Some(pin) = pin.filter(|_| stack.is_empty()) {
+                    pin.verify(parent, name)?;
+                }
                 let base = match stack.last() {
                     Some((dir, _)) => dir.fd()?,
                     None => parent.as_fd(),
@@ -990,8 +1110,9 @@ mod win_reaper {
 
     use fleet_core::win_fs::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, SHARE_ALL, SYNCHRONIZE, StableFileId, delete_handle,
-        file_identity, open_dir_walk_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
+        FILE_READ_ATTRIBUTES, FILE_TRAVERSE, FileIdentity, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE,
+        StableFileId, delete_handle, file_identity, is_reserved_device_name,
+        open_dir_walk_no_follow, rename_handle_to, reopen_dir_handle_no_follow,
     };
 
     use super::{MAX_ENTRIES, MAX_OPEN_DIRS};
@@ -1441,7 +1562,9 @@ mod win_reaper {
         if units.is_empty()
             || units == [u16::from(b'.')]
             || units == [u16::from(b'.'), u16::from(b'.')]
+            || matches!(units.last(), Some(0x20 | 0x2E))
             || units.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C))
+            || is_reserved_device_name(&name.to_string_lossy())
         {
             return None;
         }
@@ -1478,7 +1601,12 @@ mod win_reaper {
         Ok(info.number_of_links == 0 || info.delete_pending != 0)
     }
 
-    pub(super) fn rename_into_pinned(source: &Path, root: &File, name: &OsStr) -> io::Result<()> {
+    pub(super) fn rename_into_pinned(
+        source: &Path,
+        root: &File,
+        name: &OsStr,
+        pin: Option<&super::DirectoryPin>,
+    ) -> io::Result<()> {
         if is_handle_deleted(root)? {
             return Err(io::Error::other("trash directory was deleted"));
         }
@@ -1487,6 +1615,13 @@ mod win_reaper {
             .share_mode(SHARE_ALL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(source)?;
+        if let Some(pin) = pin {
+            let current = file_identity(&src_file)?;
+            if current.is_reparse_point() || current.stable_id()? != pin.id {
+                return Err(io::Error::other("directory identity changed"));
+            }
+            pin.check_unlocked()?;
+        }
         rename_handle_to(&src_file, root, name, false)
     }
 
@@ -1777,26 +1912,115 @@ mod win_reaper {
         });
     }
 
-    pub(super) fn delete_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
-        let entry = match nt_open_child(
+    #[derive(Debug)]
+    struct AttemptAbort(&'static str);
+    impl std::fmt::Display for AttemptAbort {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for AttemptAbort {}
+    fn abort_err(kind: io::ErrorKind, msg: &'static str) -> io::Error {
+        io::Error::new(kind, AttemptAbort(msg))
+    }
+    fn is_attempt_abort(err: &io::Error) -> bool {
+        matches!(err.get_ref(), Some(e) if e.is::<AttemptAbort>())
+    }
+    fn pin_root_id(root_id: &mut Option<StableFileId>, sid: StableFileId) -> io::Result<()> {
+        if *root_id.get_or_insert(sid) != sid {
+            return Err(abort_err(io::ErrorKind::Other, "root identity changed"));
+        }
+        Ok(())
+    }
+    fn checked_file_identity(file: &File) -> io::Result<(FileIdentity, StableFileId)> {
+        let id = file_identity(file).map_err(|e| abort_err(e.kind(), "file identity failed"))?;
+        #[cfg(test)]
+        let id = super::tests::override_id(id);
+        let sid = id
+            .stable_id()
+            .map_err(|_| abort_err(io::ErrorKind::PermissionDenied, "missing file id"))?;
+        Ok((id, sid))
+    }
+
+    enum DeleteOpen {
+        Missing,
+        DeletePending,
+        Dir(File, StableFileId),
+        Leaf(File, StableFileId),
+    }
+
+    fn open_dir_for_delete(
+        parent: &File,
+        name: &OsStr,
+        case_sensitive: bool,
+        root_id: Option<&mut Option<StableFileId>>,
+    ) -> io::Result<DeleteOpen> {
+        let opened = match nt_open_child(
             parent,
             name,
-            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            SHARE_ALL,
+            DIR_DELETE_ACCESS,
+            SHARE_NO_DELETE,
             case_sensitive,
         ) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DeleteOpen::Missing),
+            Err(e) if is_delete_pending(&e) => return Ok(DeleteOpen::DeletePending),
+            Err(orig_err) if orig_err.kind() == io::ErrorKind::PermissionDenied => {
+                let fb = match nt_open_child(
+                    parent,
+                    name,
+                    DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    SHARE_NO_DELETE,
+                    case_sensitive,
+                ) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(DeleteOpen::Missing);
+                    }
+                    Err(e) if is_delete_pending(&e) => return Ok(DeleteOpen::DeletePending),
+                    result => result?,
+                };
+                let (id, stable_id) = checked_file_identity(&fb)?;
+                if let Some(slot) = root_id {
+                    pin_root_id(slot, stable_id)?;
+                }
+                if id.is_reparse_point() || !id.is_dir() {
+                    return Ok(DeleteOpen::Leaf(fb, stable_id));
+                }
+                return Err(orig_err);
+            }
             result => result?,
         };
-        let id = file_identity(&entry)?;
-        if id.is_reparse_point() {
-            return unlink_handle(&entry);
+        let (id, stable_id) = checked_file_identity(&opened)?;
+        if let Some(slot) = root_id {
+            pin_root_id(slot, stable_id)?;
         }
-        if !id.is_dir() {
-            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        if id.is_reparse_point() || !id.is_dir() {
+            Ok(DeleteOpen::Leaf(opened, stable_id))
+        } else {
+            Ok(DeleteOpen::Dir(opened, stable_id))
         }
-        let root_dir = reopen_dir_handle_no_follow(&entry, DIR_DELETE_ACCESS, SHARE_ALL)?;
-        drop(entry);
+    }
+
+    pub(super) fn delete_at(
+        parent: &File,
+        name: &OsStr,
+        case_sensitive: bool,
+        root_id: &mut Option<StableFileId>,
+    ) -> io::Result<()> {
+        let root_dir = match open_dir_for_delete(parent, name, case_sensitive, Some(root_id))? {
+            DeleteOpen::Missing => return Ok(()),
+            DeleteOpen::DeletePending => {
+                return Err(io::Error::from_raw_os_error(
+                    STATUS_DELETE_PENDING.cast_signed(),
+                ));
+            }
+            DeleteOpen::Leaf(entry, _) => {
+                if checked_file_identity(&entry)?.0.is_reparse_point() {
+                    return unlink_handle(&entry);
+                }
+                return Err(io::Error::from(io::ErrorKind::NotADirectory));
+            }
+            DeleteOpen::Dir(dir, _) => dir,
+        };
 
         let limit = MAX_OPEN_DIRS;
         #[cfg(test)]
@@ -1826,6 +2050,8 @@ mod win_reaper {
                 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
             if !is_dir_hint {
                 #[cfg(test)]
+                super::tests::swap_file_to_dir();
+                #[cfg(test)]
                 if super::tests::REMOVE_FIRST.take()
                     && let Ok(vanished) = nt_open_child(
                         &stack[depth - 1].dir,
@@ -1841,7 +2067,7 @@ mod win_reaper {
                     &stack[depth - 1].dir,
                     &child_name,
                     DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    SHARE_ALL,
+                    SHARE_NO_DELETE,
                     true,
                 ) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1851,7 +2077,7 @@ mod win_reaper {
                     }
                     result => result?,
                 };
-                let cid = file_identity(&child)?;
+                let (cid, first_id) = checked_file_identity(&child)?;
                 if cid.is_reparse_point() || !cid.is_dir() {
                     unlink_handle(&child)?;
                     continue;
@@ -1859,9 +2085,23 @@ mod win_reaper {
                 if depth >= limit {
                     return Err(io::Error::other("directory cleanup depth exceeded"));
                 }
-                let sub = reopen_dir_handle_no_follow(&child, DIR_DELETE_ACCESS, SHARE_ALL)?;
                 drop(child);
-                descend_into_dir(&mut stack, &mut total_pending, sub);
+                #[cfg(test)]
+                let reopened = super::tests::swap_on_reopen().map_or_else(
+                    || open_dir_for_delete(&stack[depth - 1].dir, &child_name, true, None),
+                    Err,
+                );
+                #[cfg(not(test))]
+                let reopened = open_dir_for_delete(&stack[depth - 1].dir, &child_name, true, None);
+                match reopened {
+                    Ok(DeleteOpen::Leaf(leaf, lid)) if lid == first_id => unlink_handle(&leaf)?,
+                    Ok(DeleteOpen::Dir(sub, did)) if did == first_id => {
+                        descend_into_dir(&mut stack, &mut total_pending, sub);
+                    }
+                    Ok(_) => return Err(abort_err(io::ErrorKind::Other, "entry identity changed")),
+                    Err(e) if is_attempt_abort(&e) => return Err(e),
+                    Err(e) => return Err(abort_err(e.kind(), "entry check failed")),
+                }
                 continue;
             }
             if depth >= limit {
@@ -1869,7 +2109,7 @@ mod win_reaper {
                     &stack[depth - 1].dir,
                     &child_name,
                     DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    SHARE_ALL,
+                    SHARE_NO_DELETE,
                     true,
                 ) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1879,43 +2119,33 @@ mod win_reaper {
                     }
                     result => result?,
                 };
-                let cid = file_identity(&child)?;
+                let (cid, _) = checked_file_identity(&child)?;
                 if cid.is_dir() && !cid.is_reparse_point() {
                     return Err(io::Error::other("directory cleanup depth exceeded"));
                 }
                 unlink_handle(&child)?;
                 continue;
             }
-            let child = match nt_open_child(
-                &stack[depth - 1].dir,
-                &child_name,
-                DIR_DELETE_ACCESS,
-                SHARE_ALL,
-                true,
-            ) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) if is_delete_pending(&e) => {
-                    stack[depth - 1].saw_delete_pending = true;
-                    continue;
+            match open_dir_for_delete(&stack[depth - 1].dir, &child_name, true, None)? {
+                DeleteOpen::Missing => {}
+                DeleteOpen::DeletePending => stack[depth - 1].saw_delete_pending = true,
+                DeleteOpen::Leaf(child, _) => unlink_handle(&child)?,
+                DeleteOpen::Dir(child, _) => {
+                    #[cfg(test)]
+                    super::tests::try_move_open_dir();
+                    descend_into_dir(&mut stack, &mut total_pending, child);
                 }
-                result => result?,
-            };
-            let cid = file_identity(&child)?;
-            if cid.is_reparse_point() || !cid.is_dir() {
-                unlink_handle(&child)?;
-            } else {
-                descend_into_dir(&mut stack, &mut total_pending, child);
             }
         }
         Ok(())
     }
 
-    fn repair_readonly_file(parent: &File, name: &OsStr, case_sensitive: bool) {
+    fn repair_readonly_file(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
         let opened = nt_open_child(
             parent,
             name,
             DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-            SHARE_ALL,
+            SHARE_NO_DELETE,
             case_sensitive,
         )
         .or_else(|e| {
@@ -1926,18 +2156,16 @@ mod win_reaper {
                 parent,
                 name,
                 DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                SHARE_ALL,
+                SHARE_NO_DELETE,
                 case_sensitive,
             )
         });
         let Ok(file) = opened else {
-            return;
+            return Ok(());
         };
-        let Ok(id) = file_identity(&file) else {
-            return;
-        };
+        let (id, _) = checked_file_identity(&file)?;
         if id.is_reparse_point() || id.is_dir() || (id.attributes & FILE_ATTRIBUTE_READONLY) == 0 {
-            return;
+            return Ok(());
         }
         #[cfg(test)]
         super::tests::swap_before_repair();
@@ -1946,6 +2174,7 @@ mod win_reaper {
         } else {
             let _ = clear_readonly_by_handle(&file, id.attributes);
         }
+        Ok(())
     }
 
     fn clear_dir_readonly(dir: &File, attrs: u32) {
@@ -1957,7 +2186,7 @@ mod win_reaper {
         if let Ok(rw) = reopen_dir_handle_no_follow(
             dir,
             FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-            SHARE_ALL,
+            SHARE_NO_DELETE,
         ) {
             let _ = clear_readonly_by_handle(&rw, attrs);
         }
@@ -1968,31 +2197,57 @@ mod win_reaper {
         started: bool,
     }
 
-    pub(super) fn repair_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
+    pub(super) fn repair_at(
+        parent: &File,
+        name: &OsStr,
+        case_sensitive: bool,
+        root_id: &mut Option<StableFileId>,
+    ) -> io::Result<()> {
         #[cfg(test)]
         if super::tests::FAIL_REPAIR.take() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let entry = match nt_open_child(
+        let root_dir = match nt_open_child(
             parent,
             name,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            SHARE_ALL,
+            DIR_WALK_ACCESS,
+            SHARE_NO_DELETE,
             case_sensitive,
         ) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(orig_err) if orig_err.kind() == io::ErrorKind::PermissionDenied => {
+                // Metadata-only fallback classifies the entry without mutating attributes.
+                let fb = match nt_open_child(
+                    parent,
+                    name,
+                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    SHARE_NO_DELETE,
+                    case_sensitive,
+                ) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    result => result?,
+                };
+                let (id, sid) = checked_file_identity(&fb)?;
+                pin_root_id(root_id, sid)?;
+                if id.is_reparse_point() {
+                    return Ok(());
+                }
+                if !id.is_dir() {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                return Err(orig_err);
+            }
             result => result?,
         };
-        let id = file_identity(&entry)?;
+        let (id, sid) = checked_file_identity(&root_dir)?;
+        pin_root_id(root_id, sid)?;
         if id.is_reparse_point() {
             return Ok(());
         }
         if !id.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
-        clear_dir_readonly(&entry, id.attributes);
-        let root_dir = reopen_dir_handle_no_follow(&entry, DIR_WALK_ACCESS, SHARE_ALL)?;
-        drop(entry);
+        clear_dir_readonly(&root_dir, id.attributes);
 
         let limit = MAX_OPEN_DIRS;
         #[cfg(test)]
@@ -2018,7 +2273,7 @@ mod win_reaper {
                         &stack[depth - 1].dir,
                         &child_name,
                         FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                        SHARE_ALL,
+                        SHARE_NO_DELETE,
                         true,
                     ) && let Ok(cid) = file_identity(&child)
                         && cid.is_dir()
@@ -2032,14 +2287,12 @@ mod win_reaper {
                     &stack[depth - 1].dir,
                     &child_name,
                     DIR_WALK_ACCESS,
-                    SHARE_ALL,
+                    SHARE_NO_DELETE,
                     true,
                 ) else {
                     continue;
                 };
-                let Ok(cid) = file_identity(&child) else {
-                    continue;
-                };
+                let (cid, _) = checked_file_identity(&child)?;
                 if cid.is_reparse_point() || !cid.is_dir() {
                     continue;
                 }
@@ -2050,13 +2303,18 @@ mod win_reaper {
                 });
             } else {
                 // Directory listings cache attributes per link; inspect live attributes on the opened handle.
-                repair_readonly_file(&stack[depth - 1].dir, &child_name, true);
+                repair_readonly_file(&stack[depth - 1].dir, &child_name, true)?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn remove_at(parent: &File, name: &OsStr, case_sensitive: bool) -> io::Result<()> {
+    pub(super) fn remove_at(
+        parent: &File,
+        name: &OsStr,
+        case_sensitive: bool,
+        mut root_id: Option<StableFileId>,
+    ) -> io::Result<()> {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_LOCK_VIOLATION: i32 = 33;
         const ERROR_ACCESS_DENIED: i32 = 5;
@@ -2065,10 +2323,11 @@ mod win_reaper {
             let result = if cfg!(test) && attempt == 0 && name == "force-repair" {
                 Err(io::ErrorKind::PermissionDenied.into())
             } else {
-                delete_at(parent, name, case_sensitive)
+                delete_at(parent, name, case_sensitive, &mut root_id)
             };
             match result {
                 Ok(()) => return Ok(()),
+                Err(e) if is_attempt_abort(&e) => return Err(e),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e)
                     if attempt < 9
@@ -2078,13 +2337,19 @@ mod win_reaper {
                         ) || is_delete_pending(&e)
                             || is_dir_not_empty(&e)) =>
                 {
+                    #[cfg(test)]
+                    super::tests::swap_root_on_retry();
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
                 Err(e)
                     if attempt < 10 && e.kind() == io::ErrorKind::PermissionDenied && !repaired =>
                 {
                     repaired = true;
-                    let _ = repair_at(parent, name, case_sensitive);
+                    if let Err(re) = repair_at(parent, name, case_sensitive, &mut root_id)
+                        && is_attempt_abort(&re)
+                    {
+                        return Err(re);
+                    }
                 }
                 Err(e) if attempt < 9 && e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                     std::thread::sleep(std::time::Duration::from_millis(15));
@@ -2106,7 +2371,7 @@ fn make_tree_writable(root: &Path) -> io::Result<()> {
     match pin_root(parent) {
         Ok(dir) => {
             let case_sensitive = crate::win_path::dir_is_case_sensitive(&dir).unwrap_or(false);
-            win_reaper::repair_at(&dir, &name, case_sensitive)
+            win_reaper::repair_at(&dir, &name, case_sensitive, &mut None)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -2186,19 +2451,82 @@ mod tests {
     #[cfg(windows)]
     thread_local! {
         static WIN_SWAP: std::cell::Cell<Option<WinSwap>> = const { std::cell::Cell::new(None) };
+        static WIN_SWAP_ERR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+        static WIN_DELETE_MOVE: std::cell::Cell<Option<(PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
+        static WIN_DELETE_MOVE_ERR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
         pub(super) static PENDING_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        static WIN_FILE_TO_DIR: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+        static WIN_REOPEN_SWAP: std::cell::Cell<Option<(PathBuf, PathBuf, Option<i32>)>> = const { std::cell::Cell::new(None) };
+        static WIN_ROOT_SWAP: std::cell::Cell<Option<(std::fs::File, PathBuf, PathBuf)>> = const { std::cell::Cell::new(None) };
+        pub(super) static ZERO_ID_OVERRIDE: std::cell::Cell<Option<(usize, u64, u128)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(windows)]
+    pub(super) fn override_id(
+        mut id: fleet_core::win_fs::FileIdentity,
+    ) -> fleet_core::win_fs::FileIdentity {
+        match ZERO_ID_OVERRIDE.take() {
+            Some((0, v, f)) => (id.volume_serial, id.file_id) = (v, f),
+            Some((s, v, f)) => ZERO_ID_OVERRIDE.set(Some((s - 1, v, f))),
+            None => {}
+        }
+        id
+    }
+    #[cfg(windows)]
+    pub(super) fn swap_file_to_dir() {
+        if let Some(path) = WIN_FILE_TO_DIR.take() {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn swap_on_reopen() -> Option<io::Error> {
+        let (victim, repl, err) = WIN_REOPEN_SWAP.take()?;
+        std::fs::remove_dir(&victim).unwrap();
+        if !repl.as_os_str().is_empty() {
+            std::fs::rename(&repl, &victim).unwrap();
+        }
+        err.map(io::Error::from_raw_os_error)
+    }
+    #[cfg(windows)]
+    pub(super) fn swap_root_on_retry() {
+        if let Some((held, entry, repl)) = WIN_ROOT_SWAP.take() {
+            drop(held);
+            std::fs::rename(&entry, entry.with_extension("moved")).unwrap();
+            std::fs::rename(&repl, &entry).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn try_move_open_dir() {
+        if let Some((from, to)) = WIN_DELETE_MOVE.take() {
+            let err = std::fs::rename(&from, &to)
+                .err()
+                .and_then(|e| e.raw_os_error());
+            WIN_DELETE_MOVE_ERR.set(err);
+        }
     }
 
     #[cfg(windows)]
     pub(super) fn swap_before_repair() {
         match WIN_SWAP.take() {
             Some(WinSwap::DirToJunction { entry, outside }) => {
-                std::fs::rename(&entry, entry.with_extension("moved")).unwrap();
-                crate::win_test_util::create_ntfs_junction(&entry, &outside).unwrap();
+                match std::fs::rename(&entry, entry.with_extension("moved")) {
+                    Ok(()) => {
+                        WIN_SWAP_ERR.set(None);
+                        crate::win_test_util::create_ntfs_junction(&entry, &outside).unwrap();
+                    }
+                    Err(e) => WIN_SWAP_ERR.set(e.raw_os_error()),
+                }
             }
             Some(WinSwap::FileToHardLink { entry, external }) => {
-                std::fs::rename(&entry, entry.with_extension("moved")).unwrap();
-                std::fs::hard_link(&external, &entry).unwrap();
+                match std::fs::rename(&entry, entry.with_extension("moved")) {
+                    Ok(()) => {
+                        WIN_SWAP_ERR.set(None);
+                        std::fs::hard_link(&external, &entry).unwrap();
+                    }
+                    Err(e) => WIN_SWAP_ERR.set(e.raw_os_error()),
+                }
             }
             None => {}
         }
@@ -2649,7 +2977,9 @@ mod tests {
         }));
         make_tree_writable(&entry).unwrap();
         assert!(WIN_SWAP.take().is_none() && is_readonly(&outside));
-        assert!(!is_readonly(&entry.with_extension("moved")) && is_readonly(&outside_dir_file));
+        assert_eq!(WIN_SWAP_ERR.take(), Some(32));
+        assert!(!is_readonly(&entry) && is_readonly(&outside_dir_file));
+        assert!(!entry.with_extension("moved").exists());
         set_readonly(&outside, false);
 
         let (seed, tree) = (tmp.path().join("seed.pack"), tmp.path().join("tree"));
@@ -2666,7 +2996,86 @@ mod tests {
         }));
         make_tree_writable(&tree).unwrap();
         assert!(WIN_SWAP.take().is_none() && is_readonly(&seed));
-        assert!(!is_readonly(&solo.with_extension("moved")));
+        assert_eq!(WIN_SWAP_ERR.take(), Some(32));
+        assert!(!is_readonly(&solo));
+        assert!(!solo.with_extension("moved").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_delete_blocks_concurrent_rename_out_of_trash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = tmp.path().join("trash").join("entry");
+        let sub = entry.join("sub");
+        let escaped = tmp.path().join("escaped");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("data.txt"), b"payload").unwrap();
+
+        WIN_DELETE_MOVE.set(Some((sub.clone(), escaped.clone())));
+        remove_dir_all_repairing(&entry).unwrap();
+        assert!(WIN_DELETE_MOVE.take().is_none());
+        assert_eq!(WIN_DELETE_MOVE_ERR.take(), Some(32));
+        assert!(!escaped.exists());
+        assert!(!entry.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reaper_rejects_trailing_dot_space_and_reserved_names() {
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        std::fs::create_dir(&trash).unwrap();
+        let real = trash.join("foo");
+        build_tree(&real);
+
+        let surrogate_nul = {
+            let mut units: Vec<u16> = std::ffi::OsStr::new("NUL.").encode_wide().collect();
+            units.push(0xD800);
+            trash.join(OsString::from_wide(&units))
+        };
+        let invalid = [
+            trash.join("foo."),
+            trash.join("foo "),
+            trash.join("CON"),
+            trash.join("NUL.txt"),
+            surrogate_nul,
+        ];
+
+        let reaper = Reaper::new(&trash, 1);
+        let src = tmp.path().join("src");
+        build_tree(&src);
+        for bad in &invalid {
+            assert!(!bounded(reaper.enqueue(bad.clone())).await);
+            assert_eq!(
+                bounded(rename_into_trash(&src, bad))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                remove_dir_all_repairing(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        bounded(reaper.wait_idle()).await;
+        assert!(real.join("g").is_file());
+        assert!(src.join("g").is_file());
+
+        // Crash recovery sweep still cleans pre-existing literal NT-named entries.
+        let nt_trash = tmp.path().join("nt_trash");
+        std::fs::create_dir(&nt_trash).unwrap();
+        let verb = PathBuf::from(format!(
+            r"\\?\{}\literal.",
+            crate::strip_verbatim_path(&nt_trash).display()
+        ));
+        std::fs::create_dir(&verb).unwrap();
+        let nt_reaper = Reaper::new(&nt_trash, 1);
+        assert_eq!(bounded(nt_reaper.sweep_existing()).await.unwrap(), 1);
+        bounded(nt_reaper.wait_idle()).await;
+        assert!(!verb.exists());
     }
 
     #[cfg(windows)]
@@ -2681,11 +3090,14 @@ mod tests {
         assert!(!leaf_entry.exists());
 
         let deep_entry = tmp.path().join("at-limit");
-        std::fs::create_dir_all(deep_entry.join("nested")).unwrap();
+        let deep_file = deep_entry.join("nested").join("deep.txt");
+        std::fs::create_dir_all(deep_file.parent().unwrap()).unwrap();
+        std::fs::write(&deep_file, b"keep").unwrap();
         let repair_err = make_tree_writable(&deep_entry).unwrap_err();
         assert!(repair_err.to_string().contains("depth exceeded"));
         let delete_err = remove_dir_all_repairing(&deep_entry).unwrap_err();
         assert!(delete_err.to_string().contains("depth exceeded"));
+        assert!(deep_file.is_file());
     }
 
     #[cfg(windows)]
@@ -2734,9 +3146,8 @@ mod tests {
         win_reaper::mark_legacy_delete_pending(&held).unwrap();
 
         let parent = pin_root(tmp.path()).unwrap();
-        let first_err =
-            win_reaper::delete_at(&parent, std::ffi::OsStr::new("pending-child"), false)
-                .unwrap_err();
+        let name = std::ffi::OsStr::new("pending-child");
+        let first_err = win_reaper::delete_at(&parent, name, false, &mut None).unwrap_err();
         assert_eq!(first_err.kind(), io::ErrorKind::DirectoryNotEmpty);
         assert!(!sibling_a.exists());
 
@@ -2751,7 +3162,7 @@ mod tests {
             drop(held);
         });
 
-        win_reaper::delete_at(&parent, std::ffi::OsStr::new("pending-child"), false).unwrap();
+        win_reaper::delete_at(&parent, name, false, &mut None).unwrap();
         releaser.join().unwrap();
         assert!(!entry.exists());
     }
@@ -3012,6 +3423,67 @@ mod tests {
         );
 
         remove_dir_all_repairing(&seed_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reopen_root_swap_and_zero_id_abort_attempt() {
+        use std::{fs, os::windows::fs::OpenOptionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |d: &Path, f: &str, b: &[u8]| {
+            fs::create_dir(d).unwrap();
+            fs::write(d.join(f), b).unwrap();
+        };
+        for (tag, swap, err_code) in [("a", true, None), ("b", true, Some(5)), ("c", false, None)] {
+            let (entry, repl) = (tmp.path().join(tag), tmp.path().join(format!("{tag}r")));
+            let victim = entry.join("v");
+            mk(&entry, "v", b"f");
+            mk(&repl, "keep.txt", b"keep");
+            WIN_FILE_TO_DIR.set(Some(victim.clone()));
+            let next = if swap { repl } else { PathBuf::new() };
+            WIN_REOPEN_SWAP.set(Some((victim.clone(), next, err_code)));
+            let err = remove_dir_all_repairing(&entry).unwrap_err();
+            assert!(WIN_FILE_TO_DIR.take().is_none() && WIN_REOPEN_SWAP.take().is_none());
+            assert!(err.raw_os_error().is_none());
+            if swap {
+                assert_eq!(fs::read(victim.join("keep.txt")).unwrap(), b"keep");
+            }
+        }
+        let (entry, repl) = (tmp.path().join("root"), tmp.path().join("root_r"));
+        mk(&entry, "h", b"h");
+        mk(&repl, "keep.txt", b"keep");
+        let h = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(entry.join("h"));
+        WIN_ROOT_SWAP.set(Some((h.unwrap(), entry.clone(), repl)));
+        let err = remove_dir_all_repairing(&entry).unwrap_err();
+        assert!(WIN_ROOT_SWAP.take().is_none() && err.raw_os_error().is_none());
+        assert_eq!(fs::read(entry.join("keep.txt")).unwrap(), b"keep");
+
+        let zero = tmp.path().join("zero");
+        mk(&zero, "ro.txt", b"ro");
+        let ro = zero.join("ro.txt");
+        let mut perm = fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&ro, perm).unwrap();
+        let (parent, name) = (pin_root(tmp.path()).unwrap(), std::ffi::OsStr::new("zero"));
+        let want = (io::ErrorKind::PermissionDenied, None);
+        for skip in [0, 1] {
+            for (v, f) in [(0, 1), (1, 0)] {
+                ZERO_ID_OVERRIDE.set(Some((skip, v, f)));
+                let e1 = remove_dir_all_repairing(&zero).unwrap_err();
+                ZERO_ID_OVERRIDE.set(Some((skip, v, f)));
+                let e2 = win_reaper::repair_at(&parent, name, false, &mut None).unwrap_err();
+                assert_eq!((e1.kind(), e1.raw_os_error()), want);
+                assert_eq!((e2.kind(), e2.raw_os_error()), want);
+                assert_eq!(fs::read(&ro).unwrap(), b"ro");
+                assert!(fs::metadata(&ro).unwrap().permissions().readonly());
+            }
+        }
+        assert!(ZERO_ID_OVERRIDE.take().is_none());
+        remove_dir_all_repairing(&zero).unwrap();
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
 use fleet_client::BuildMatch;
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PrepareStep, Project, ProjectSource, ProjectState, Session,
     SessionState,
@@ -925,6 +926,8 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
     assert_eq!(request.endpoint, Some(endpoint));
     let choice = request
         .select
+        .as_deref()
+        .and_then(HarnessSelection::acp)
         .context("cold dropdown did not send its choice")?;
     assert_eq!(
         (choice.id.as_str(), choice.value.as_str()),
@@ -1030,8 +1033,12 @@ fn check_second_model_dropdown_sends_only_the_selected_route_choice() -> Result<
         assert_eq!(request.endpoint, Some(route));
         assert_eq!(request.model, None);
         assert_eq!(
-            request.select.map(|pair| (pair.id, pair.value)),
-            expected.map(|value| ("review".to_owned(), value.to_owned()))
+            request
+                .select
+                .as_deref()
+                .and_then(HarnessSelection::acp)
+                .map(|pair| (pair.id.as_str(), pair.value.as_str())),
+            expected.map(|value| ("review", value))
         );
     }
     let stale = catalog(endpoint, [&alternate, &quick], &daemon)?;

@@ -1136,12 +1136,18 @@ mod tests {
     fn unknown_tool_result_is_kept_and_subagent_free() {
         let mut n = Normalizer::default();
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_zz","content":"late","is_error":true}]}}"#;
-        let out = feed(&mut n, &[line.to_owned()], TurnId::new());
+        let foreign = fleet_core::SessionId::new();
+        let line = line.replace("late", &format!("late {foreign}.{}", "d".repeat(64)));
+        let out = feed(&mut n, &[line], TurnId::new());
         let its = items(&out);
         assert_eq!(its.len(), 1);
-        assert!(
-            matches!(&its[0].body, ItemBody::ToolCall(c) if c.status == ToolStatus::Failed && c.output.as_deref() == Some("late"))
-        );
+        let mut item = its[0].clone();
+        fleet_core::session_credential::item(&mut item);
+        let ItemBody::ToolCall(call) = item.body else {
+            panic!("expected tool")
+        };
+        assert_eq!(call.status, ToolStatus::Failed);
+        assert_eq!(call.output.unwrap(), format!("late {foreign}.[redacted]"));
     }
 
     #[test]

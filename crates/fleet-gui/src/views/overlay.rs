@@ -11,6 +11,7 @@
 
 use compact_str::CompactString;
 use fleet_core::group::{GroupColor, MAX_GROUP_LABEL_CHARS};
+use fleet_core::model::WorktreeState;
 use fleet_core::{ProjectId, SessionId, WorktreeGroupId, WorktreeId};
 use gpui::{
     AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
@@ -947,8 +948,8 @@ impl Render for ProjectsMenu {
 
 // -- remove worktree ----------------------------------------------------------
 
-/// The remove-worktree confirmation, with a force option when the worktree is
-/// dirty or has live sessions.
+/// The remove-worktree confirmation, with a force option when needed, when
+/// the checkout's status is uncertain, or after a removal without force.
 pub(super) struct ConfirmRemoveWorktree {
     state: Entity<AppState>,
     worktree: WorktreeId,
@@ -984,7 +985,7 @@ impl Render for ConfirmRemoveWorktree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         let id = self.worktree;
-        let (branch, path, dirty, live) = {
+        let (branch, path, dirty, live, offer_force) = {
             let s = self.state.read(cx);
             match s.model.worktree(id) {
                 Some(node) => (
@@ -994,8 +995,11 @@ impl Render for ConfirmRemoveWorktree {
                         st.staged + st.unstaged + st.untracked + st.conflicted > 0
                     }),
                     s.model.worktree_counts(id).live,
+                    node.status.is_none()
+                        || s.removal_tried(id)
+                        || matches!(node.worktree.state, WorktreeState::Failed { .. }),
                 ),
-                None => (id.to_string(), String::new(), false, 0),
+                None => (id.to_string(), String::new(), false, 0, false),
             }
         };
         let needs_force = dirty || live > 0;
@@ -1009,25 +1013,35 @@ impl Render for ConfirmRemoveWorktree {
                 if live == 1 { "session" } else { "sessions" }
             ));
         }
-        let mut dialog = Dialog::new("Remove this worktree?")
-            .subtitle(branch.clone())
-            .body(
-                div()
-                    .type_xs()
-                    .text_color(t.fg_secondary)
-                    .child("The checkout is deleted from disk. Its sessions keep their history.")
-                    .child(
-                        div()
-                            .mono()
-                            .pt(px(space::TIGHT))
-                            .text_color(t.fg_tertiary)
-                            .child(path),
-                    ),
-            );
-        if needs_force {
+        let folder = div()
+            .mono()
+            .pt(px(space::TIGHT))
+            .text_color(t.fg_tertiary)
+            .child(path);
+        let mut dialog = Dialog::new("Remove this worktree?").subtitle(branch).body(
+            div()
+                .type_xs()
+                .text_color(t.fg_secondary)
+                .child("The checkout is deleted from disk. Its sessions keep their history.")
+                .child(folder),
+        );
+        let show_force = needs_force || offer_force;
+        if show_force {
+            let (label, description) = if needs_force {
+                (
+                    "Remove it anyway",
+                    format!("Needed because {}.", reasons.join(" and ")),
+                )
+            } else {
+                (
+                    "Remove without a check",
+                    "Changes that are not committed are lost, and running sessions are stopped."
+                        .to_owned(),
+                )
+            };
             dialog = dialog.body(
-                Checkbox::new("force-remove", "Remove it anyway", self.force)
-                    .description(format!("Needed because {}.", reasons.join(" and ")))
+                Checkbox::new("force-remove", label, self.force)
+                    .description(description)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.force = !this.force;
                         cx.notify();
@@ -1035,7 +1049,7 @@ impl Render for ConfirmRemoveWorktree {
             );
         }
         let blocked = needs_force && !self.force;
-        let force = self.force;
+        let force = show_force && self.force;
         dialog = dialog
             .action(
                 Button::new("cancel-remove", "Cancel")
