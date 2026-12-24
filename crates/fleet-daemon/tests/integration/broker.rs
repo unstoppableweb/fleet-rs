@@ -11720,10 +11720,14 @@ async fn token_usage_is_durable_and_limited_to_the_callers_project_or_tree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     use fleet_core::model::{InterruptionCause, OnRestart};
+    use fleet_protocol::ErrorCode::Unavailable;
     use fleet_protocol::request::RequestBody;
     use fleet_protocol::response::{InterruptedOutcome, ResponseBody};
 
     let rig = rig(limits()).await;
+    let host = rig.root(FAST).await.id;
+    let (_, child) = rig.delegate_row(host, json!({"prompt": "x"})).await;
+    rig.reported(host, child.id).await;
     let root = rig.root(FAST).await;
     rig.kernel
         .deps
@@ -11764,7 +11768,28 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
             .unwrap()
             .is_some()
     );
-    assert!(kernel.worktrees.lease(worktree).is_err());
+    let ctx = RequestCtx::internal();
+    let send = || kernel.sessions.send_turn(&ctx, host, TurnInput::text("hi"));
+    let refused = send().await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "{refused}");
+    assert!(refused.not_sent && refused.retry_after_ms.is_some());
+    let (id, force) = (worktree, true);
+    let removal = kernel.handle(&ctx, RequestBody::RemoveWorktree { id, force });
+    assert_eq!(removal.await.unwrap_err().code, Unavailable);
+    // A parent outside the worktrees opens; its follow-up waits for the load.
+    let mut row = kernel.sessions.get(host).await.unwrap();
+    row.worktree_id = None;
+    row.cwd.clone_from(&rig.home);
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    kernel.deps.store.write(write).await.unwrap();
+    send().await.unwrap();
+    let args = json!({"delegate": child.id, "message": "again"});
+    let tools = kernel.broker.tool_host(host);
+    let from = fleet_harness::ToolCallCtx::default();
+    let out = tools.call(from, "fleet_delegate_message", args).await;
+    assert!(!out.is_error, "{}", out.text);
+    let waits = tokio::time::timeout(WAIT, wait_entered.notified()).await;
+    waits.expect("the follow-up waits for the worktree index");
 
     for cancel in [true, false] {
         let ctx = RequestCtx::internal();
@@ -11808,6 +11833,12 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
             assert!(outcome.failed.is_empty(), "{outcome:?}");
         }
     }
+    wait_for("the follow-up ran after the load", || async {
+        let page = kernel.broker.list(host, PageRequest::default()).await;
+        let d = page.unwrap().items.remove(0);
+        (d.generation == 2 && d.status == DelegationStatus::Completed).then_some(())
+    })
+    .await;
     kernel.shutdown().await;
 }
 

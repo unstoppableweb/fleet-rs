@@ -5344,7 +5344,9 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count. Without force it checks fresh
+  atomically with checking the lease count. While the start loads the index,
+  a lease or forced drain of a worktree that is not loaded gets a retryable
+  `unavailable`; a delegate follow-up waits. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
   When `HEAD` is detached, one more Git call asks for commits that no branch,

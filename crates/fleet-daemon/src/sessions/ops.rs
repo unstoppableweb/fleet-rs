@@ -1449,7 +1449,7 @@ impl Env {
         let hold = if let Some(worktree) = session.worktree_id {
             self.hold(Some(worktree))
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.code == fleet_protocol::ErrorCode::Unavailable {
                         e
                     } else {
                         ServiceError::conflict(format!(

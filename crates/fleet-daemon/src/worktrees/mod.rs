@@ -808,7 +808,7 @@ impl WorktreeService {
     }
 
     fn lease_locked(&self, st: &mut Index, id: WorktreeId) -> ServiceResult<WorktreeLease> {
-        let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+        let entry = st.get_mut(id).ok_or_else(|| self.inner.unknown(id))?;
         check_leaseable(entry)?;
         entry.leases += 1;
         Ok(WorktreeLease {
@@ -926,9 +926,7 @@ impl WorktreeService {
     /// Acquires the kernel's draining mark without taking another operation's mark.
     pub(crate) fn begin_draining(&self, id: WorktreeId) -> ServiceResult<()> {
         let mut state = self.inner.state.write();
-        let entry = state
-            .get_mut(id)
-            .ok_or_else(|| ServiceError::not_found(id))?;
+        let entry = state.get_mut(id).ok_or_else(|| self.inner.unknown(id))?;
         if entry.busy || entry.draining {
             return Err(ServiceError::conflict(
                 "worktree lifecycle operation already in progress",
@@ -1216,6 +1214,19 @@ impl Inner {
                 Err(ServiceError::unavailable("daemon is shutting down"))
             }
         }
+    }
+
+    /// The answer for a worktree that is not in the index. Call it with the
+    /// index locked: boot fills the index before it sets `ready`.
+    fn unknown(&self, id: WorktreeId) -> ServiceError {
+        if *self.ready.borrow() {
+            return ServiceError::not_found(id);
+        }
+        let mut error = ServiceError::unavailable(format!(
+            "Fleet still loads the worktrees after its start; {id} is not loaded yet, try again"
+        ));
+        error.retry_after_ms = Some(5_000);
+        error
     }
 
     async fn worktree_row(&self, id: WorktreeId) -> ServiceResult<Option<Worktree>> {
