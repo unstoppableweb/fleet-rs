@@ -1076,7 +1076,9 @@ fn scan_session_matches(
     for (op_dir, fd_opt) in [(OpDir::Session, Some(dirs.d3)), (OpDir::Staged, dirs.d4)] {
         let Some(fd) = fd_opt else { continue };
         #[cfg(test)]
-        SESSION_MATCH_SCAN_COUNT.with(|c| c.set(c.get() + 1));
+        if SESSION_MATCH_SCAN_COUNT.with(|c| c.replace(c.get().wrapping_add(1)) == usize::MAX) {
+            return Err(io::Error::other("scan"));
+        }
         for_each_dir_child_id(fd, |name, attrs, fid| {
             let idx = u128::from(fid.cast_unsigned());
             if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) == 0 && wanted.contains(&idx) {
@@ -1217,7 +1219,12 @@ fn sweep_session_dir(
             }
             if !absent_disposes.is_empty() {
                 let wanted: HashSet<u128> = absent_disposes.iter().map(|(r, _)| r.id.1).collect();
-                let matches = scan_session_matches(dirs, &wanted)?;
+                let matches = scan_session_matches(dirs, &wanted).unwrap_or_else(|_| {
+                    ctx.summary
+                        .refuse("session", "scan_failed", &fmt_nt(vol, eid));
+                    absent_disposes.clear();
+                    HashMap::new()
+                });
                 for (r, rf) in absent_disposes {
                     if let Some(cands) = matches.get(&r.id.1) {
                         ctx.note_locked_session_matches(r.id, dirs, cands);
@@ -2348,6 +2355,12 @@ mod tests {
         let mut ctx_m = SweepCtx::new(ow_id.0, d5, &mut sum_m);
         ctx_m.note_locked_session_matches(ow_id, sdirs, &cands);
         assert_eq!(sum_m.kept_leftovers, 1);
+        let ((d, g, o), sn) = (env_b.sess3(), new_stage_name());
+        plant_move(&o, &sn, b"k", false);
+        let _ = sess_disp(&o, (1, 99), OpDir::SessionOps, &new_stage_name());
+        let _ = seed_r(&o, id_f(&o, &sn), "a.txt", &sn, false);
+        let s = SESSION_MATCH_SCAN_COUNT.with(|c| (c.replace(usize::MAX), env_b.sweep()).1);
+        assert!(s.refused_subtrees == 1 && tally(s, &d) == (0, 1, 1, 0, 1) && ex(&g, "a.txt"));
     }
     #[tokio::test]
     async fn inconclusive_root_probe_keeps_record_and_logs_nonzero_file_index() {
