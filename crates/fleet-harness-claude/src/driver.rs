@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use fleet_core::Capabilities;
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::model::{HarnessKind, NativeRef, PermissionMode};
-use fleet_core::session_credential::{cut_start, display_text};
+use fleet_core::session_credential::cut_start;
 use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
@@ -1245,7 +1245,7 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
             }
         }
         HarnessError::Timeout(what) => {
-            tracing::warn!(stderr = %display_text(&tail), "claude did not answer {what} in time");
+            tracing::warn!(stderr = %tail, "claude did not answer {what} in time");
             HarnessError::Timeout(what)
         }
         other => other,
