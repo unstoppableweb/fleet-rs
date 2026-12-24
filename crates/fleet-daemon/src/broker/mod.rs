@@ -234,6 +234,7 @@ pub(crate) struct Inner {
     /// same process and tree floor a socket caller from it is held to.
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
+    send_keys: crate::worktrees::ledger::KeyedLocks,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -302,7 +303,10 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) wake_probing: crate::test_gate::Gate,
+    pub(crate) wake_reading: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
+    pub(crate) wake_undo_lost: crate::test_gate::FailOnce,
     #[cfg(feature = "test-support")]
     pub(crate) background_observed: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
@@ -313,7 +317,6 @@ pub(crate) struct Gates {
     pub(crate) wake_restored: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
     pub(crate) wake_blocked: crate::test_gate::Gate,
-    #[cfg(feature = "test-support")]
     pub(crate) wake_waiting: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
     pub(crate) wake_undo_unknown: crate::test_gate::FailOnce,
@@ -338,7 +341,10 @@ pub(crate) struct Gates {
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) person_key_busy: crate::test_gate::Gate,
+    pub(crate) person_key_read: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
+    pub(crate) followup_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
     /// A follow-up that observed a reopen, while it waits for that reopen.
     pub(crate) reopening: crate::test_gate::Gate,
@@ -705,6 +711,7 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
@@ -715,12 +722,21 @@ impl SessionHooks for Hooks {
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
-                let _ = wait.wake_undo.as_ref().map(|sender| sender.try_send(()));
                 wait.notify_expiry()
             });
             if let Some((proof, epoch)) = check {
                 inner.spawn_due(session, epoch, Some(proof));
             }
+        }
+    }
+
+    fn start_refused(&self, turn: TurnId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner
+                .state
+                .lock()
+                .person_receipts
+                .retain(|_, receipt| receipt.wake.turn != turn);
         }
     }
 
@@ -1051,6 +1067,7 @@ impl Broker {
             drivers,
             reach,
             state: Mutex::new(State::starting()),
+            send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),

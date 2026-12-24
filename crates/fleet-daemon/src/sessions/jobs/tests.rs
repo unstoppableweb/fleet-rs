@@ -1,4 +1,5 @@
 use super::*;
+use crate::DaemonConfig;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
@@ -31,7 +32,7 @@ impl Rig {
 
     fn start(&self, jobs: &mut Registry, argv: &[&str]) -> ServiceResult<Key> {
         let cwd = self.home.path().to_owned();
-        jobs.start(args(argv), move |_| Ok(cwd))
+        jobs.start(args(argv), move |_| Ok(Launch::legacy(cwd)))
     }
 
     async fn blocked(&self, jobs: &mut Registry) -> Key {
@@ -95,7 +96,8 @@ async fn private_tails_survive_reap_without_trace_output() {
                   printf '%131072s' y >&2; printf '\\nprivate-end' >&2; exit 7";
     let key = rig.start(&mut jobs, &["sh", "-c", script]).unwrap();
     assert!(matches!(event(&mut jobs).await, Event::Started(_)));
-    let Event::Finished(done, Status::Exit(ExitKind::Code(7))) = event(&mut jobs).await else {
+    let Event::Finished(done, Status::Exit(ExitKind::Code(7)), false) = event(&mut jobs).await
+    else {
         panic!("missing exit status")
     };
     assert_eq!(key, done);
@@ -116,6 +118,37 @@ async fn private_tails_survive_reap_without_trace_output() {
 }
 
 #[tokio::test]
+async fn output_hides_session_credentials_also_at_the_cut() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let id = SessionId::new();
+    let value = format!("{id}.{}", "ab".repeat(32));
+    // The cut keeps the last 35 characters of the first value.
+    let pad = " ".repeat(TAIL - 35 - 1 - value.len());
+    let text = format!("{value} {value}{pad}");
+    let script = "printf %s \"$1\"; printf %s \"$1\" >&2";
+    let argv = ["sh", "-c", script, "sh", &text];
+    let key = rig.start(&mut jobs, &argv).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
+        panic!("missing output")
+    };
+    let shown = format!(" {id}.[redacted]{pad}");
+    assert!(output.stdout == shown && output.stderr == shown);
+    assert!(output.stdout_cut && output.stderr_cut);
+
+    let key = start_agent(&rig, &mut jobs, &argv);
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let reply = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(reply.status, JobStatus::Exited(0));
+    assert!(reply.stdout == shown && reply.stderr == shown);
+    assert!(reply.stdout_cut && reply.stderr_cut);
+    rig.drained();
+}
+
+#[tokio::test]
 async fn child_gets_only_the_fixed_path() {
     let rig = Rig::new();
     let mut jobs = rig.open();
@@ -123,7 +156,7 @@ async fn child_gets_only_the_fixed_path() {
     assert!(matches!(event(&mut jobs).await, Event::Started(_)));
     assert!(matches!(
         event(&mut jobs).await,
-        Event::Finished(_, Status::Exit(ExitKind::Success))
+        Event::Finished(_, Status::Exit(ExitKind::Success), false)
     ));
     let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
         panic!("missing environment")
@@ -133,10 +166,250 @@ async fn child_gets_only_the_fixed_path() {
 }
 
 #[tokio::test]
+async fn agent_job_uses_caller_context_without_granting_fleet_access() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let cwd = rig.home.path().join("subdir");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("input"), b"job-data").unwrap();
+    let config = DaemonConfig {
+        agent_env: vec![("PROBE".into(), Some("owner value".into()))],
+        ..DaemonConfig::default()
+    };
+    let launch = Launch::agent(
+        cwd,
+        &config,
+        Some(":rel:/bin::.:/usr/bin:"),
+        Duration::from_hours(4),
+    )
+    .unwrap();
+    let script = r#"test "${FLEET_SESSION_CREDENTIAL+x}${ALIAS+x}" = '' &&
+        test "$FLEET_BACKGROUND_JOB" = 1 && test "$PROBE" = 'owner value' &&
+        test "$PATH" = '/bin:/usr/bin' && test "$1" = 'literal $PROBE' &&
+        ! read -r line && cat input"#;
+    let key = jobs
+        .start(
+            args(&["sh", "-c", script, "probe", "literal $PROBE"]),
+            move |_| Ok(launch),
+        )
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(
+        event(&mut jobs).await,
+        Event::Finished(_, Status::Exit(ExitKind::Success), true)
+    ));
+    let result = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(result.stdout, "job-data");
+    rig.drained();
+}
+
+#[test]
+fn agent_job_rejects_invalid_context() {
+    let rig = Rig::new();
+    let cwd = rig.home.path().to_owned();
+    let config = DaemonConfig::default();
+    for duration in [Duration::ZERO, Duration::from_secs(14_401)] {
+        assert!(Launch::agent(cwd.clone(), &config, None, duration).is_err());
+    }
+    for path in [
+        "/bin\0",
+        "::.",
+        "relative",
+        "",
+        &format!("/{}", "x".repeat(16_384)),
+    ] {
+        assert!(Launch::agent(cwd.clone(), &config, Some(path), LIFETIME).is_err());
+    }
+    let mut jobs = rig.open();
+    assert!(rig.start(&mut jobs, &["FOO=1", "make", "test"]).is_err());
+}
+
+#[tokio::test]
+async fn agent_job_exports_only_the_permitted_environment() {
+    use fleet_core::endpoint::EndpointApi;
+    use fleet_gateway::{Gateway, NoCredential, RouteSpec};
+    use fleet_harness::{ToolCallCtx, ToolDef, ToolHost, ToolOutput};
+
+    struct Host;
+    #[async_trait::async_trait]
+    impl ToolHost for Host {
+        fn tools(&self) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        async fn call(&self, _: ToolCallCtx, _: &str, _: serde_json::Value) -> ToolOutput {
+            unreachable!()
+        }
+    }
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let session = rig.owner.0;
+    let credentials = crate::credentials::Credentials::new();
+    let (credential, _guard) = credentials.issue(session);
+    let routes = crate::broker::ToolRoutes::default();
+    routes.set_endpoint("http://127.0.0.1:1/mcp");
+    let tools = routes.grant(session, Arc::new(Host)).unwrap();
+    let gateway = Gateway::bind_loopback(fleet_gateway::GatewayConfig::default())
+        .await
+        .unwrap();
+    let spec = || {
+        RouteSpec::new(
+            session,
+            EndpointApi::OpenAiResponses,
+            "https://example.invalid",
+            Arc::new(NoCredential),
+        )
+    };
+    let model = gateway.register(spec()).unwrap();
+    let mcp = gateway.register(spec().mcp_profile()).unwrap();
+    let issued = [
+        (
+            fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
+            credential.to_env_value(),
+        ),
+        ("FLEET_TOOL_BEARER", tools.bearer),
+        (
+            fleet_harness::endpoint::CODEX_KEY_ENV,
+            model.token().to_owned(),
+        ),
+        ("FLEET_MCP_BEARER", mcp.token().to_owned()),
+        ("FLEET_SOCKET_TOKEN", crate::server::new_token()),
+        ("FLEET_HTTP_TOKEN", crate::server::new_token()),
+    ];
+    let path = "/open/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
+    let mut config = DaemonConfig {
+        agent_env: vec![
+            ("PATH".into(), Some(path.into())),
+            ("HOME".into(), Some("/owner".into())),
+            ("PROBE".into(), Some("kept".into())),
+        ],
+        ..DaemonConfig::default()
+    };
+    config.agent_env.extend(
+        issued
+            .iter()
+            .map(|(name, value)| (String::from(*name), Some(value.clone()))),
+    );
+    let launch = Launch::agent(rig.home.path().to_owned(), &config, None, LIFETIME).unwrap();
+    let key = jobs
+        .start(args(&["env", "FOO=1", "/usr/bin/env"]), move |_| Ok(launch))
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(
+        event(&mut jobs).await,
+        Event::Finished(_, Status::Exit(ExitKind::Success), true)
+    ));
+    let result = jobs.agent_snapshot(&key, false).unwrap();
+    assert!(!result.stdout_cut && result.stderr.is_empty());
+    for (_, value) in issued {
+        assert!(!result.stdout.contains(&value));
+    }
+    for expected in [
+        "FOO=1",
+        "FLEET_BACKGROUND_JOB=1",
+        "HOME=/owner",
+        "PROBE=kept",
+        &format!("PATH={path}"),
+    ] {
+        assert!(result.stdout.lines().any(|line| line == expected));
+    }
+    assert!(result.stdout.lines().all(|line| {
+        let name = line.split_once('=').unwrap().0;
+        fleet_proc::SAFE_ENV_ALLOWLIST.contains(&name)
+            || matches!(name, "PROBE" | "FOO" | "FLEET_BACKGROUND_JOB")
+    }));
+    gateway.shutdown().await;
+    rig.drained();
+}
+
+#[tokio::test]
+async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let other = rig.blocked(&mut jobs).await;
+    let launch = Launch::agent(
+        rig.home.path().to_owned(),
+        &DaemonConfig::default(),
+        None,
+        LIFETIME,
+    )
+    .unwrap();
+    let script = "printf 'out'; printf 'err' >&2; : > ready; exec /bin/cat gate";
+    let key = jobs
+        .start(args(&["/bin/sh", "-c", script]), move |_| Ok(launch))
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    timeout(Duration::from_secs(10), async {
+        while !rig.home.path().join("ready").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let job = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(job.status, JobStatus::Running);
+    assert!(job.stdout.is_empty() && job.stderr.is_empty());
+    assert!(jobs.agent_snapshot(&other, true).is_err());
+    assert!(jobs.legacy_snapshot(&key).is_err());
+    jobs.agent_snapshot(&key, true).unwrap();
+    jobs.agent_snapshot(&key, true).unwrap();
+    assert!(matches!(
+        event(&mut jobs).await,
+        Event::Finished(_, Status::Stopped, true)
+    ));
+    let job = jobs.agent_snapshot(&key, true).unwrap();
+    assert_eq!(job.status, JobStatus::Stopped);
+    assert_eq!((job.stdout.as_str(), job.stderr.as_str()), ("out", "err"));
+    assert!(matches!(jobs.lookup(&other), Some(Lookup::Running)));
+    jobs.cancel();
+    assert!(matches!(event(&mut jobs).await, Event::Closed));
+    rig.drained();
+}
+
+fn start_agent(rig: &Rig, jobs: &mut Registry, argv: &[&str]) -> Key {
+    let cwd = rig.home.path().to_owned();
+    let launch = Launch::agent(cwd, &DaemonConfig::default(), None, LIFETIME).unwrap();
+    jobs.start(args(argv), move |_| Ok(launch)).unwrap()
+}
+
+#[tokio::test]
+async fn completed_worker_still_reports_spawn_before_exit() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let key = start_agent(&rig, &mut jobs, &["/bin/sh", "-c", "exit 7"]);
+    timeout(Duration::from_secs(10), async {
+        while !jobs.active[0].worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(id) if id == key));
+    assert!(
+        matches!(event(&mut jobs).await, Event::Finished(id, Status::Exit(ExitKind::Code(7)), true) if id == key)
+    );
+    assert_eq!(
+        jobs.agent_snapshot(&key, true).unwrap().status,
+        JobStatus::Exited(7)
+    );
+    rig.drained();
+}
+
+#[tokio::test]
 async fn timeout_reaps_before_releasing_capacity() {
     let rig = Rig::new();
     let mut jobs = rig.open();
     let key = rig.blocked(&mut jobs).await;
+    let launch = Launch::agent(
+        rig.home.path().to_owned(),
+        &DaemonConfig::default(),
+        None,
+        Duration::from_hours(4),
+    )
+    .unwrap();
+    let long = jobs
+        .start(args(&["/bin/cat", "gate"]), move |_| Ok(launch))
+        .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
     assert!(matches!(jobs.lookup(&key), Some(Lookup::Running)));
     tokio::select! {
         biased;
@@ -146,11 +419,207 @@ async fn timeout_reaps_before_releasing_capacity() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(1801)).await;
     tokio::time::resume();
-    let Event::Finished(done, Status::TimedOut) = event(&mut jobs).await else {
+    let Event::Finished(done, Status::TimedOut, false) = event(&mut jobs).await else {
         panic!("missing timeout")
     };
     assert_eq!(key, done);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_hours(1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        jobs.agent_snapshot(&long, false).unwrap().status,
+        JobStatus::Running
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_hours(3)).await;
+    tokio::time::resume();
+    assert!(
+        matches!(event(&mut jobs).await, Event::Finished(id, Status::TimedOut, true) if id == long)
+    );
+    assert_eq!(
+        jobs.agent_snapshot(&long, true).unwrap().status,
+        JobStatus::TimedOut
+    );
     rig.drained();
+}
+
+async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
+    let store = fleet_store::Store::open(
+        rig.home.path().join("jobs.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    rig.pool.owners.lock().insert(
+        rig.owner.0,
+        Seat {
+            epoch: rig.owner.1,
+            worktree: None,
+            stop: rig.revoked.clone(),
+            tx,
+            jobs: HashMap::new(),
+        },
+    );
+    let record = Record {
+        changed: Arc::default(),
+        key: Key {
+            owner: rig.owner,
+            id: "test".into(),
+        },
+        pool: rig.pool.clone(),
+        store: store.clone(),
+    };
+    record.write().await.unwrap();
+    let deadline = record.start(LIFETIME).unwrap();
+    let job = RunningJob {
+        revoked: rig.revoked.clone(),
+        owner_stop: CancellationToken::new(),
+        record: Some(Arc::new(record)),
+        permit: Reservation {
+            checkout: None,
+            open: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            global: rig.pool.slots.clone().try_acquire_owned().unwrap(),
+        },
+    };
+    (job, store, deadline)
+}
+
+async fn recorded(store: &fleet_store::Store) -> bool {
+    store
+        .read(|conn| fleet_store::kv::has_prefix(conn, "agent-job:"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn completed_child_keeps_its_result_and_record() {
+    let rig = Rig::new();
+    let (job, store, _) = recorded_job(&rig).await;
+    let child = rig
+        .pool
+        .supervisor
+        .spawn(SpawnSpec::new("/bin/sh").args(["-c", "exit 7"]))
+        .unwrap();
+    child.wait().await.unwrap();
+    job.owner_stop.cancel();
+    let result = shutdown_for(&child, Ok(Status::Stopped)).await;
+    assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
+    job.finish(child, &result, None).await;
+    assert!(recorded(&store).await);
+    assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+    rig.drained();
+}
+
+#[tokio::test]
+async fn first_shutdown_cause_decides_the_record() {
+    for expected in [Ok(Status::Stopped), Err(stopped()), Ok(Status::TimedOut)] {
+        let rig = Rig::new();
+        let (job, store, _) = recorded_job(&rig).await;
+        let gate = rig.home.path().join("gate");
+        make_fifo(&gate).await;
+        let child = rig
+            .pool
+            .supervisor
+            .spawn(SpawnSpec::new("/bin/cat").arg(gate).stdin(StdioMode::Null))
+            .unwrap();
+        let owner_first = expected == Ok(Status::Stopped);
+        if expected.is_err() {
+            rig.revoked.cancel();
+        }
+        job.owner_stop.cancel();
+        let deadline = if expected == Ok(Status::TimedOut) {
+            Instant::now() - Duration::from_secs(1)
+        } else {
+            Instant::now() + LIFETIME
+        };
+        let result = job.wait(&child, &rig.pool, deadline).await;
+        assert!(child.try_status().is_some());
+        rig.revoked.cancel();
+        rig.pool.close();
+        job.finish(child, &result, None).await;
+        assert_eq!(result, expected);
+        assert_eq!(recorded(&store).await, !owner_first);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+        rig.drained();
+    }
+}
+
+#[tokio::test]
+async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
+    let mut rig = Rig::new();
+    rig.pool.simulate_reap_timeout = true;
+    let (job, store, deadline) = recorded_job(&rig).await;
+    let gate = rig.home.path().join("gate");
+    make_fifo(&gate).await;
+    let child = rig
+        .pool
+        .supervisor
+        .spawn(SpawnSpec::new("/bin/cat").arg(&gate).stdin(StdioMode::Null))
+        .unwrap();
+    job.record.as_ref().unwrap().started(child.pid());
+    job.owner_stop.cancel();
+    let output = collect(child, deadline, job, rig.pool.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(output.status, Status::ReapUnconfirmed);
+    tokio::time::pause();
+    let cutoff = deadline + Duration::from_mins(15);
+    let before_cutoff = cutoff.checked_sub(Duration::from_millis(1)).unwrap();
+    tokio::time::advance(before_cutoff - Instant::now()).await;
+    assert!(output.expires < Instant::now());
+    let owner = rig.owner.0;
+    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(rig.pool.blocking_job(owner).is_none());
+    assert!(rig.pool.expire_one(owner).is_some());
+    assert!(rig.pool.expire_one(owner).is_none());
+    assert_eq!(rig.pool.slots.available_permits(), 63);
+    assert_eq!(rig.pool.supervisor.live_count(), 1);
+    {
+        let mut replacement = rig.pool.owners.lock();
+        let seat = replacement.get_mut(&owner).unwrap();
+        seat.epoch += 1;
+        let key = Key {
+            owner: (owner, seat.epoch),
+            id: "test".into(),
+        };
+        seat.jobs.insert(key, (cutoff + LIFETIME, None));
+    }
+    tokio::time::resume();
+    tokio::fs::write(gate, []).await.unwrap();
+    let all = rig.pool.slots.acquire_many(64);
+    drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+    rig.drained();
+    assert!(recorded(&store).await);
+    assert!(rig.pool.blocking_job(owner).is_some());
+}
+
+#[tokio::test]
+async fn unconfirmed_job_has_no_final_output() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let key = Key {
+        owner: rig.owner,
+        id: "unconfirmed".into(),
+    };
+    jobs.results.push_back((
+        key.clone(),
+        Output {
+            expires: Instant::now() + RETENTION,
+            agent: true,
+            status: Status::ReapUnconfirmed,
+            stdout: "partial".into(),
+            stderr: "partial".into(),
+            stdout_cut: true,
+            stderr_cut: true,
+        },
+    ));
+    for stop in [false, true] {
+        let job = jobs.agent_snapshot(&key, stop).unwrap();
+        assert_eq!(job.status, JobStatus::ReapUnconfirmed);
+        assert!(job.stdout.is_empty() && job.stderr.is_empty());
+        assert!(!job.stdout_cut && !job.stderr_cut);
+    }
 }
 
 #[tokio::test]
@@ -165,7 +634,10 @@ async fn unconfirmed_reap_outlives_close() {
             tokio::time::advance(Duration::from_secs(1801)).await;
             tokio::time::resume();
             let done = event(&mut jobs).await;
-            assert!(matches!(done, Event::Finished(_, Status::ReapUnconfirmed)));
+            assert!(matches!(
+                done,
+                Event::Finished(_, Status::ReapUnconfirmed, false)
+            ));
         }
         jobs.cancel();
         assert!(matches!(event(&mut jobs).await, Event::Closed));
@@ -195,7 +667,10 @@ async fn unconfirmed_reaps_hold_open_capacity_until_reaped() {
     tokio::time::resume();
     for _ in 0..4 {
         let done = event(&mut jobs).await;
-        assert!(matches!(done, Event::Finished(_, Status::ReapUnconfirmed)));
+        assert!(matches!(
+            done,
+            Event::Finished(_, Status::ReapUnconfirmed, false)
+        ));
     }
     assert_eq!(rig.pool.supervisor.live_count(), 4);
     assert_eq!(rig.pool.slots.available_permits(), 60);
@@ -251,7 +726,7 @@ read -r ready <ready"#;
     let done = event(&mut jobs).await;
     assert!(matches!(
         done,
-        Event::Finished(_, Status::Exit(ExitKind::Success))
+        Event::Finished(_, Status::Exit(ExitKind::Success), false)
     ));
     let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
         panic!("missing output")
@@ -291,6 +766,7 @@ async fn queued_wake_rechecks_owner_epoch_and_revocation() {
     let (tx, _rx) = mpsc::channel(1);
     let stop = rig.revoked.clone();
     let seat = Seat {
+        jobs: HashMap::new(),
         epoch,
         worktree: None,
         stop,
@@ -370,7 +846,7 @@ async fn stalled_authorization_holds_capacity_after_timeout_or_close() {
             jobs.start(args(&["true"]), move |_| {
                 entered.send(()).unwrap();
                 gate.blocking_recv().map_err(|_| stopped())?;
-                Ok(cwd)
+                Ok(Launch::legacy(cwd))
             })
             .unwrap();
             timeout(Duration::from_secs(5), ready)
@@ -424,7 +900,7 @@ async fn revocation_during_preflight_prevents_spawn() {
             wait.await.unwrap();
         });
         finished.send(()).unwrap();
-        Ok(cwd)
+        Ok(Launch::legacy(cwd))
     })
     .unwrap();
     timeout(Duration::from_secs(10), ready)
@@ -466,7 +942,9 @@ async fn launch_refuses_missing_tracking_and_invalid_programs() {
     let mut untracked = pool.open(rig.owner, &rig.revoked);
     assert!(rig.start(&mut untracked, &["true"]).is_err());
     let missing = rig.home.path().join("missing");
-    let key = jobs.start(args(&["true"]), move |_| Ok(missing)).unwrap();
+    let key = jobs
+        .start(args(&["true"]), move |_| Ok(Launch::legacy(missing)))
+        .unwrap();
     let Event::Failed(done, error) = event(&mut jobs).await else {
         panic!("expected spawn failure")
     };

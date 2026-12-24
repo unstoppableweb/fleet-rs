@@ -132,13 +132,13 @@ impl Render for StatusBar {
         if totals.attention > 0 {
             bar = bar.child(stat(
                 &theme,
-                "awaiting",
+                "needs you",
                 format::int(u64::from(totals.attention)),
             ));
         }
         if let Some(daemon) = &state.daemon {
             bar = bar.child(stat(&theme, "procs", format::int(daemon.child_processes)));
-            // Like "background" and "awaiting": said while there is some. An
+            // Like "background" and "needs you": said while there is some. An
             // idle fleet's rate is 0, and a 0 that never changes says nothing.
             if let Some(rate) = daemon.events_per_sec {
                 bar = bar.child(stat(&theme, "events/s", format::int(rate)));

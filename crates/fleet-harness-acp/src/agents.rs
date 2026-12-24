@@ -236,6 +236,9 @@ pub struct KnownAgentCaps {
 #[cfg(feature = "test-support")]
 pub type SteerInputGate = Arc<parking_lot::Mutex<Option<(Sender<()>, Receiver<()>)>>>;
 
+#[cfg(all(windows, test))]
+type WsResolveHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 #[cfg(windows)]
 type ExecutableId = fleet_core::win_fs::StableFileId;
 #[cfg(not(windows))]
@@ -277,6 +280,8 @@ pub struct AcpAgentConfig {
     ri_executable: Option<(PathBuf, ExecutableId)>,
     #[cfg(all(windows, test))]
     pub(crate) launch_check_gate: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(all(windows, test))]
+    pub(crate) ws_resolve_hook: Option<WsResolveHook>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,
@@ -398,6 +403,8 @@ impl AcpAgentConfig {
             ri_executable: None,
             #[cfg(all(windows, test))]
             launch_check_gate: None,
+            #[cfg(all(windows, test))]
+            ws_resolve_hook: None,
             max_sessions_per_process: DEFAULT_MAX_SESSIONS_PER_PROCESS,
             peer_request_window_configured: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -658,12 +665,13 @@ impl AcpAgentConfig {
 
     #[cfg(windows)]
     pub(crate) fn launch_command(&self) -> Result<VerifiedLaunch, HarnessError> {
-        if self.ri_fleet_home.is_none() {
+        let Some(home) = self.ri_fleet_home.as_deref() else {
             return Ok(VerifiedLaunch {
                 path: self.command.clone(),
+                home_forms: Vec::new(),
                 pin: None,
             });
-        }
+        };
         #[cfg(test)]
         if let Some(hook) = &self.launch_check_gate {
             hook();
@@ -675,8 +683,10 @@ impl AcpAgentConfig {
         if (&final_path, &identity) != (&expected.0, &expected.1) {
             return Err(changed());
         }
+        let home_forms = crate::plugin_dir::home_redaction_forms(home);
         Ok(VerifiedLaunch {
             path: final_path,
+            home_forms,
             pin: Some((parent, file)),
         })
     }
@@ -702,21 +712,35 @@ impl AcpAgentConfig {
         let mut agent = self.clone();
         let workspace = cwd.clone();
         let (agent, workspace) = tokio::task::spawn_blocking(move || {
-            let workspace = workspace.canonicalize()?;
             #[cfg(windows)]
-            let workspace = {
-                let Some(raw) = workspace.to_str() else {
-                    return Err(HarnessError::Unsupported("ri needs UTF-8 launch paths"));
-                };
-                PathBuf::from(fleet_core::win_fs::strip_verbatim(raw))
-            };
+            let (workspace, ws_id, ws_h, ws_final) = resolve_windows_ri_workspace(&workspace)?;
+            #[cfg(all(windows, test))]
+            if let Some(hook) = &agent.ws_resolve_hook {
+                hook(&workspace);
+            }
+            #[cfg(not(windows))]
+            let workspace = workspace.canonicalize()?;
             let mask_home =
                 |err: String| HarnessError::Unavailable(crate::plugin_dir::hide_home(&err, &home));
             let checked_home = crate::checked_fleet_home(&home).map_err(mask_home)?;
             let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
             let acp_dir = checked_home.join("acp");
             let ri_dir = acp_dir.join("ri");
-            let state = ri_dir.join(HEXLOWER.encode(&digest));
+            let state_name = HEXLOWER.encode(&digest);
+            let state = ri_dir.join(&state_name);
+            #[cfg(windows)]
+            {
+                let inside = windows_state_inside_workspace(ws_id, &checked_home, &state_name)
+                    .map_err(|err| {
+                        let masked = crate::plugin_dir::hide_home(&err, &checked_home);
+                        mask_home(masked)
+                    })?;
+                if inside {
+                    return Err(HarnessError::Unsupported("ri state inside workspace"));
+                }
+                verify_windows_ri_workspace_path(&workspace, &ws_h, &ws_final)?;
+            }
+            #[cfg(not(windows))]
             if path_is_inside(&state, &checked_home, &workspace) {
                 return Err(HarnessError::Unsupported("ri state inside workspace"));
             }
@@ -732,6 +756,8 @@ impl AcpAgentConfig {
                     mask_home(masked)
                 })?;
             }
+            #[cfg(windows)]
+            drop(ws_h);
             Ok((agent, workspace))
         })
         .await
@@ -900,52 +926,142 @@ fn shell_word(word: &str) -> String {
 
 /// `<prefix>/node_modules/<package>/<bin>` as a string argument.
 fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
-    prefix
-        .join("node_modules")
-        .join(package)
-        .join(bin)
-        .to_string_lossy()
-        .into_owned()
+    let mut path = prefix.join("node_modules");
+    for part in package.split('/').chain(bin.split('/')) {
+        path.push(part);
+    }
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(windows)]
-fn dir_stable_id(path: &Path) -> std::io::Result<fleet_core::win_fs::StableFileId> {
+fn resolve_windows_ri_workspace(
+    workspace: &Path,
+) -> Result<
+    (
+        PathBuf,
+        fleet_core::win_fs::StableFileId,
+        std::fs::File,
+        PathBuf,
+    ),
+    HarnessError,
+> {
+    use std::path::{Component, Prefix};
+
     use fleet_core::win_fs as w;
-    let handle = w::open_dir_walk_no_follow(path)?;
-    w::file_identity(&handle)?.stable_id()
+
+    let unsupported = || HarnessError::Unsupported("ri requires a local workspace path");
+    let abs_ws = std::path::absolute(workspace)?;
+    let mut comps = abs_ws.components();
+    let drive = match comps.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => return Err(unsupported()),
+        },
+        _ => return Err(unsupported()),
+    };
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return Err(unsupported());
+    }
+    w::ensure_local_drive_letter(drive).map_err(|_| unsupported())?;
+    let ws_h = w::resolve_local_reparse_handle_with(&abs_ws, &mut |d| {
+        w::ensure_local_drive_letter(d).is_ok()
+    })
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            HarnessError::Io(e)
+        } else {
+            unsupported()
+        }
+    })?;
+    w::ensure_handle_on_local_disk(&ws_h).map_err(|_| unsupported())?;
+    let info = w::file_identity(&ws_h).map_err(|_| unsupported())?;
+    if !info.is_dir() || info.is_reparse_point() {
+        return Err(unsupported());
+    }
+    let ws_id = info.stable_id().map_err(|_| unsupported())?;
+    let final_ws = w::handle_final_path(&ws_h)?;
+    let Some(raw) = final_ws.to_str() else {
+        return Err(HarnessError::Unsupported("ri needs UTF-8 launch paths"));
+    };
+    Ok((PathBuf::from(w::strip_verbatim(raw)), ws_id, ws_h, final_ws))
 }
 
 #[cfg(windows)]
-fn path_is_inside(candidate: &Path, existing_base: &Path, root: &Path) -> bool {
-    if !fleet_core::win_fs::path_starts_with_ci(candidate, root) {
-        return false;
-    }
-    let root_depth = root.components().count();
-    let base_depth = existing_base.components().count();
-    let cand_depth = candidate.components().count();
-    if root_depth == 0 || root_depth > cand_depth {
-        return true;
-    }
-    let ancestor_at =
-        |path: &Path, depth: usize| -> PathBuf { path.components().take(depth).collect() };
-    let cmp_depth = root_depth.min(base_depth);
-    let Ok(root_anc_id) = dir_stable_id(&ancestor_at(root, cmp_depth)) else {
-        return true;
-    };
-    let Ok(base_anc_id) = dir_stable_id(&ancestor_at(existing_base, cmp_depth)) else {
-        return true;
-    };
-    if root_anc_id != base_anc_id {
-        return false;
-    }
-    if root_depth > base_depth
-        && let Ok(root_id) = dir_stable_id(root)
-        && let Ok(cand_anc_id) = dir_stable_id(&ancestor_at(candidate, root_depth))
-        && root_id != cand_anc_id
+fn verify_windows_ri_workspace_path(
+    workspace: &Path,
+    pinned: &std::fs::File,
+    expected_final: &Path,
+) -> Result<(), HarnessError> {
+    use fleet_core::win_fs as w;
+
+    let changed = || HarnessError::Unsupported("ri workspace changed during launch");
+    let pinned_id = w::file_identity(pinned)
+        .and_then(|info| info.stable_id())
+        .map_err(|_| changed())?;
+    let pinned_final = w::handle_final_path(pinned).map_err(|_| changed())?;
+    let current = w::resolve_local_reparse_handle_with(workspace, &mut |d| {
+        w::ensure_local_drive_letter(d).is_ok()
+    })
+    .map_err(|_| changed())?;
+    w::ensure_handle_on_local_disk(&current).map_err(|_| changed())?;
+    let info = w::file_identity(&current).map_err(|_| changed())?;
+    let current_final = w::handle_final_path(&current).map_err(|_| changed())?;
+    if !info.is_dir()
+        || info.is_reparse_point()
+        || info.stable_id().map_err(|_| changed())? != pinned_id
+        || !w::path_eq_ci(&current_final, &pinned_final)
+        || !w::path_eq_ci(&current_final, expected_final)
     {
-        return false;
+        return Err(changed());
     }
-    true
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_state_inside_workspace(
+    ws_id: fleet_core::win_fs::StableFileId,
+    checked_home: &Path,
+    state_name: &str,
+) -> Result<bool, String> {
+    use fleet_core::win_fs as w;
+
+    let read_err = |e: std::io::Error| format!("reading {}: {e}", checked_home.display());
+    let pinned = w::open_dir_walk_pinned_no_follow(checked_home).map_err(read_err)?;
+    for ancestor in pinned.ancestors() {
+        let id = w::file_identity(ancestor)
+            .and_then(|info| info.stable_id())
+            .map_err(read_err)?;
+        if id == ws_id {
+            return Ok(true);
+        }
+    }
+    let mut current: Option<std::fs::File> = None;
+    for seg in ["acp", "ri", state_name] {
+        let parent = current.as_ref().unwrap_or_else(|| pinned.dir());
+        match crate::plugin_dir::retry_sharing(|| {
+            w::open_child_no_follow(
+                parent,
+                std::ffi::OsStr::new(seg),
+                w::DIR_READ_ACCESS,
+                w::SHARE_ALL,
+                w::ChildDisposition::OpenExisting,
+                w::ChildKind::Directory,
+            )
+        }) {
+            Ok(next) => {
+                let id = w::file_identity(&next)
+                    .and_then(|info| info.stable_id())
+                    .map_err(read_err)?;
+                if id == ws_id {
+                    return Ok(true);
+                }
+                current = Some(next);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(read_err(e)),
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(not(windows))]
@@ -1014,6 +1130,7 @@ fn validate_windows_local_drive_path(path: &Path) -> std::io::Result<u8> {
 #[cfg(windows)]
 pub(crate) struct VerifiedLaunch {
     pub(crate) path: PathBuf,
+    pub(crate) home_forms: Vec<String>,
     pin: Option<(fleet_core::win_fs::PinnedParent, std::fs::File)>,
 }
 
@@ -1023,7 +1140,7 @@ impl fmt::Debug for VerifiedLaunch {
         f.debug_struct("VerifiedLaunch")
             .field("path", &self.path)
             .field("pinned", &self.pin.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1114,9 +1231,12 @@ mod tests {
         assert_eq!(cfg.id, "claude-acp");
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
+        assert_eq!(cfg.args.len(), 1);
         assert_eq!(
-            cfg.args,
-            vec!["/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"]
+            Path::new(&cfg.args[0]),
+            Path::new(
+                "/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+            )
         );
         assert_eq!(cfg.max_sessions_per_process, 16);
         assert!(cfg.known.resume && cfg.known.mcp_http);
@@ -1128,7 +1248,7 @@ mod tests {
         let cfg = AcpAgentConfig::codex_acp("node", Path::new("/p"));
         assert_eq!(cfg.id, "codex-acp");
         assert_eq!(cfg.version, "2.5.0");
-        assert!(cfg.args[0].ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
+        assert!(Path::new(&cfg.args[0]).ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
         assert_eq!(cfg.env_inherit, ["OPENAI_*", "CODEX_*"]);
     }
 
@@ -1217,6 +1337,67 @@ mod tests {
         let cfg = AcpAgentConfig::new("x", "/bin/x").env("TOKEN", "hunter2");
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains("TOKEN") && !dbg.contains("hunter2"));
+    }
+
+    #[test]
+    fn ri_executable_identity_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ri.exe");
+        let other = dir.path().join("other.exe");
+        std::fs::write(&bin, b"first").unwrap();
+        std::fs::write(&other, b"second").unwrap();
+        assert!(executable_identity(dir.path()).is_err());
+
+        let agent = AcpAgentConfig::ri(&bin, dir.path());
+        assert!(agent.launch_command().is_ok());
+
+        let moved = dir.path().join("moved.exe");
+        std::fs::rename(&bin, &moved).unwrap();
+        std::fs::rename(&other, &bin).unwrap();
+        assert!(agent.launch_command().is_err());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let link = dir.path().join("ri-link.exe");
+            match std::os::windows::fs::symlink_file(&moved, &link) {
+                Ok(()) => {
+                    assert!(
+                        executable_identity(&link).is_err(),
+                        "symlinked executable must be refused"
+                    );
+                }
+                Err(err) if err.raw_os_error() == Some(1314) => {}
+                Err(err) => panic!("unexpected symlink error: {err}"),
+            }
+
+            let real_dir = dir.path().join("real-dir");
+            let junc_dir = dir.path().join("junc-dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            std::fs::write(real_dir.join("ri.exe"), b"target").unwrap();
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:FLEET_JUNC_PATH -Target $env:FLEET_JUNC_TARGET | Out-Null",
+                ])
+                .env("FLEET_JUNC_PATH", &junc_dir)
+                .env("FLEET_JUNC_TARGET", &real_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "junction creation failed: {status}");
+            let res = executable_identity(&junc_dir.join("ri.exe"));
+            let _ = std::fs::remove_dir(&junc_dir);
+            assert!(res.is_err(), "executable behind a junction must be refused");
+        }
     }
 
     #[cfg(windows)]
@@ -1457,5 +1638,152 @@ mod tests {
         let launched = agent.ri_launch(&mut cwd).await.unwrap().unwrap();
         assert!(launched.args.iter().any(|arg| arg == "--state-dir"));
         assert!(sibling_home.join("acp").join("ri").is_dir());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ri_launch_refuses_unc_device_junction_alias_and_missing_ws() {
+        use std::os::windows::process::CommandExt as _;
+
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let container = tmp.path().join("container");
+        let home = container.join("fleet-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&container).unwrap();
+        fleet_core::win_ipc_acl::ensure_private_dir(&home).unwrap();
+        let agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &home);
+
+        // UNC and device workspace paths fail Unsupported before any network I/O.
+        for bad in [
+            PathBuf::from(r"\\127.0.0.1\nonexistent_fleet_share\ws"),
+            PathBuf::from(r"\\?\UNC\127.0.0.1\nonexistent_fleet_share\ws"),
+            PathBuf::from(r"\\.\C:\ws"),
+        ] {
+            let mut cwd = bad.clone();
+            let err = agent.ri_launch(&mut cwd).await.unwrap_err();
+            assert!(
+                matches!(err, HarnessError::Unsupported(_)),
+                "expected Unsupported for {}, got {err:?}",
+                bad.display()
+            );
+        }
+
+        // Missing local workspace path returns HarnessError::Io.
+        let mut missing = tmp.path().join("does-not-exist");
+        let missing_err = agent.ri_launch(&mut missing).await.unwrap_err();
+        assert!(
+            matches!(missing_err, HarnessError::Io(_)),
+            "expected Io for missing workspace, got {missing_err:?}"
+        );
+
+        // Local junction pointing to an ancestor of home is refused by StableFileId.
+        let ws_junction = tmp.path().join("ws-alias");
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:J_LINK -Target $env:J_TARGET | Out-Null",
+            ])
+            .env("J_LINK", &ws_junction)
+            .env("J_TARGET", &container)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "create junction failed: {status}");
+        let mut j_cwd = ws_junction.clone();
+        let j_err = agent.ri_launch(&mut j_cwd).await.unwrap_err();
+        assert!(
+            matches!(
+                j_err,
+                HarnessError::Unsupported("ri state inside workspace")
+            ),
+            "expected containment refusal for junction alias, got {j_err:?}"
+        );
+        assert!(!home.join("acp").exists());
+
+        // Distinct sibling workspace under home (not containing state) succeeds.
+        let sibling_ws = home.join("other-ws");
+        std::fs::create_dir(&sibling_ws).unwrap();
+        let mut sib_cwd = sibling_ws.clone();
+        let launched = agent.ri_launch(&mut sib_cwd).await.unwrap().unwrap();
+        assert!(launched.args.iter().any(|arg| arg == "--state-dir"));
+        assert!(home.join("acp").join("ri").is_dir());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ri_containment_retries_sharing_violation_and_refuses_ws_swap() {
+        use fleet_core::{win_fs as w, win_ipc_acl as acl};
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let (home, ws) = (tmp.path().join("fleet-home"), tmp.path().join("ws"));
+        acl::ensure_private_dir(&home).unwrap();
+        std::fs::create_dir(&ws).unwrap();
+
+        let home_h = w::open_dir_walk_no_follow(&home).unwrap();
+        let held = acl::create_private_child_dir_new(&home_h, std::ffi::OsStr::new("acp")).unwrap();
+        let (_, ws_id, _ws_h, _) = resolve_windows_ri_workspace(&ws).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retries_hook = Arc::clone(&retries);
+        let releaser = std::thread::spawn(move || {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+        });
+        let inside = crate::plugin_dir::with_sharing_retry_hook(
+            move |_| {
+                if retries_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                    let _ = tx.send(());
+                }
+            },
+            || windows_state_inside_workspace(ws_id, &home, "state-id"),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(!inside);
+        assert!(retries.load(std::sync::atomic::Ordering::Acquire) >= 1);
+
+        // Local reparse ancestor matching the pinned handle and final path is accepted.
+        let (real_parent, junc_parent) = (
+            tmp.path().join("real-parent"),
+            tmp.path().join("junc-parent"),
+        );
+        let nested_ws = real_parent.join("nested-ws");
+        std::fs::create_dir_all(&nested_ws).unwrap();
+        w::create_ntfs_junction(&junc_parent, &real_parent).unwrap();
+        let junc_ws = junc_parent.join("nested-ws");
+        let (_, _, nested_h, nested_final) = resolve_windows_ri_workspace(&junc_ws).unwrap();
+        verify_windows_ri_workspace_path(&junc_ws, &nested_h, &nested_final).unwrap();
+        drop(nested_h);
+
+        // Swapping workspace to a new directory or a junction redirect is refused.
+        let other_dir = tmp.path().join("ws-other");
+        std::fs::create_dir(&other_dir).unwrap();
+        for swap_kind in [0u8, 1u8, 2u8] {
+            let swap_home = tmp.path().join(format!("swap-home-{swap_kind}"));
+            let swap_ws = tmp.path().join(format!("swap-ws-{swap_kind}"));
+            let moved = tmp.path().join(format!("swap-moved-{swap_kind}"));
+            acl::ensure_private_dir(&swap_home).unwrap();
+            std::fs::create_dir(&swap_ws).unwrap();
+            let mut agent = AcpAgentConfig::ri(PathBuf::from("ri.exe"), &swap_home);
+            let other = other_dir.clone();
+            agent.ws_resolve_hook = Some(Arc::new(move |resolved: &Path| {
+                std::fs::rename(resolved, &moved).unwrap();
+                match swap_kind {
+                    0 => std::fs::create_dir(resolved).unwrap(),
+                    1 => w::create_ntfs_junction(resolved, &other).unwrap(),
+                    _ => w::create_ntfs_junction(resolved, &moved).unwrap(),
+                }
+            }));
+            let mut cwd = swap_ws;
+            let err = agent.ri_launch(&mut cwd).await.unwrap_err();
+            assert!(matches!(
+                err,
+                HarnessError::Unsupported("ri workspace changed during launch")
+            ));
+            assert!(!swap_home.join("acp").exists());
+        }
     }
 }

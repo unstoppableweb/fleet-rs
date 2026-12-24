@@ -39,8 +39,73 @@ use fleet_proc::{ShutdownLadder, Supervisor};
 #[path = "support/questions.rs"]
 mod questions;
 
+#[cfg(not(windows))]
 #[path = "../../../tests/support/inline_attachment.rs"]
 mod inline_attachment;
+
+#[cfg(windows)]
+mod inline_attachment {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use fleet_core::SessionId;
+    use fleet_core::attachment::{Attachment, AttachmentKind, paths::PreparedAttachment};
+    use fleet_core::event::{ContentBlock, TurnInput};
+
+    pub(super) const ENCODED: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    const IMAGE: &[u8] =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x01L\0;";
+
+    pub(super) fn prepared(
+        home: &Path,
+        owner: SessionId,
+        name: &str,
+        swap: bool,
+    ) -> (PathBuf, TurnInput) {
+        let canonical = home.canonicalize().unwrap();
+        let base = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| canonical.clone(), PathBuf::from);
+        let dir = base.join("attachments").join(owner.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, IMAGE).unwrap();
+        let mut copy =
+            PreparedAttachment::bind(&base, owner, &path, fs::File::open(&path).unwrap()).unwrap();
+        if swap {
+            copy.set_before_read(|path| {
+                let err = fs::rename(path, path.with_extension("blocked"))
+                    .expect_err("Windows SHARE_NO_DELETE must refuse rename during read");
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(32),
+                    "expected sharing violation: {err}"
+                );
+                fs::write(path.with_extension("original"), b"")
+            });
+        }
+        let mut input = TurnInput::blocks(vec![ContentBlock::attached(
+            path.to_str().unwrap(),
+            Attachment {
+                name: name.into(),
+                kind: AttachmentKind::Image,
+                mime: "image/gif".into(),
+                size: IMAGE.len() as u64,
+            },
+        )]);
+        input.meta.add_copy(copy);
+        (path, input)
+    }
+}
+
+fn work_path(name: &str) -> String {
+    if cfg!(windows) {
+        format!("C:/work/{name}")
+    } else {
+        format!("/work/{name}")
+    }
+}
 
 async fn attachment_frame(name: &str, inline: bool, swap: bool) -> (PathBuf, serde_json::Value) {
     let home = tempfile::tempdir().unwrap();
@@ -84,13 +149,14 @@ async fn inline_attachment_delivers_prepared_bytes() {
 
 #[tokio::test]
 async fn attachment_uri_preserves_the_native_filename() {
+    #[cfg(not(windows))]
+    let (name, suffix) = ("colors #?%20.gif", "/colors%20%23%3F%2520.gif");
+    #[cfg(windows)]
+    let (name, suffix) = ("colors #%20.gif", "/colors%20%23%2520.gif");
     for inline in [false, true] {
-        let (path, block) = attachment_frame("colors #?%20.gif", inline, false).await;
+        let (path, block) = attachment_frame(name, inline, false).await;
         let uri = block["uri"].as_str().unwrap();
-        assert!(
-            uri.ends_with("/colors%20%23%3F%2520.gif"),
-            "encoded filename: {uri}"
-        );
+        assert!(uri.ends_with(suffix), "encoded filename: {uri}");
         assert_eq!(url::Url::parse(uri).unwrap().to_file_path().unwrap(), path);
     }
 }
@@ -139,7 +205,7 @@ fn spec(agent: &str) -> SessionSpec {
     spec
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn acp_shell_inherits_only_its_session_identity() {
     let single = mock("mock")
@@ -359,20 +425,18 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
     let (_, bare) = value.split_once('.').unwrap();
-    let wrapped = format!("{}\n{}", &bare[..23], &bare[23..]);
-    let agent = mock("mock")
-        .max_sessions_per_process(1)
-        .env("MOCK_ROUTE_VALUE", format!("crash {value} / {wrapped}"));
+    let agent = mock("mock").max_sessions_per_process(1);
     let (driver, _) = driver(vec![agent]);
     let (session, mut stream) = open_spec(&driver, request).await.unwrap();
     session
-        .start_turn(TurnId::new(), TurnInput::text("crashroute"))
+        .start_turn(TurnId::new(), TurnInput::text("crashcredential"))
         .await
         .unwrap();
     let (_, error) = wait_for_exit(&mut stream).await;
     let message = error.unwrap();
     assert!(
-        message.contains("crash [redacted] / [redacted]") && !message.contains(&bare[..16]),
+        message.contains("crash [value of FLEET_SESSION_CREDENTIAL] / [redacted]")
+            && !message.contains(&bare[..16]),
         "unsafe crash error"
     );
     assert!(!log_text(&log).contains(&value), "unsafe stderr log");
@@ -1709,14 +1773,17 @@ async fn a_changed_tool_call_is_shown_before_the_automatic_allow() {
     s.permission_mode = PermissionMode::FullAccess;
     let (session, mut stream) = open_spec(&driver, s).await.unwrap();
     let events = run_turn(&session, &mut stream, "askchanged").await;
-    let shown = events.iter().position(|e| matches!(
-        e,
-        EventKind::ItemUpserted { item } if matches!(
-            &item.body,
-            ItemBody::ToolCall(call)
-                if call.title.contains("Write other file") && call.title.contains("/work/other.txt")
+    let target = work_path("other.txt");
+    let shown = events.iter().position(|e| {
+        matches!(
+            e,
+            EventKind::ItemUpserted { item } if matches!(
+                &item.body,
+                ItemBody::ToolCall(call)
+                    if call.title.contains("Write other file") && call.title.contains(&target)
+            )
         )
-    ));
+    });
     let approved = events.iter().position(|e| {
         matches!(
             e,
@@ -2075,7 +2142,7 @@ async fn a_replayed_request_for_a_finished_tool_is_never_allowed_automatically()
 /// that moves the target has the moved item queued before the allow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_shown_tool_names_its_target_before_an_automatic_allow() {
-    for (moved, target) in [(false, "/work/x.txt"), (true, "/work/y.txt")] {
+    for (moved, target) in [(false, work_path("x.txt")), (true, work_path("y.txt"))] {
         let mut agent = mock("mock").env("MOCK_MODES", "1");
         if moved {
             agent = agent.env("MOCK_ASK_MOVE", "1");
@@ -2090,7 +2157,7 @@ async fn the_shown_tool_names_its_target_before_an_automatic_allow() {
             EventKind::ItemUpserted { item } if matches!(
                 &item.body,
                 ItemBody::ToolCall(call)
-                    if call.title.contains(target) && call.status == ToolStatus::AwaitingApproval
+                    if call.title.contains(&target) && call.status == ToolStatus::AwaitingApproval
             )
         ));
         let approved = events.iter().position(|e| {
@@ -3013,7 +3080,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
     assert!(message.contains("key (API key)"), "{message}");
     driver.shutdown().await;
 
-    for (listed, methods) in [(true, "key (API key)"), (false, "none listed")] {
+    for listed in [true, false] {
         let mut agent = routed_mock("mock").env("MOCK_AUTH_MESSAGE", "auth-marker");
         if listed {
             agent = agent.env("MOCK_AUTH", "1");
@@ -3025,10 +3092,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
         let HarnessError::Auth(message) = error else {
             panic!("expected Auth");
         };
-        assert!(
-            message.contains(&format!("available methods: {methods}")),
-            "missing auth methods"
-        );
+        assert!(!message.contains("available methods"));
         assert!(message.contains("run mock login"));
         assert!(message.contains("session/new") && message.contains("-32000"));
         assert!(!message.contains("auth-marker"));
@@ -3210,6 +3274,8 @@ async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warn
         (notice.code.as_str(), notice.severity),
         ("model_select_failed", Severity::Warning)
     );
+    assert!(notice.message.contains("-32603"));
+    assert!(notice.message.contains("synthetic-settings-private-marker"));
     let events = run_turn(&session, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     driver.shutdown().await;
@@ -5042,12 +5108,27 @@ fn log_text(log: &tempfile::NamedTempFile) -> String {
     std::fs::read_to_string(log.path()).unwrap()
 }
 
+fn ri_test_home() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        let home = dir.path().join("fleet-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&home).unwrap();
+        (dir, home)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = dir.path().to_path_buf();
+        (dir, home)
+    }
+}
+
 #[tokio::test]
 async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
     let log = tempfile::NamedTempFile::new().unwrap();
-    let home = tempfile::tempdir().unwrap();
+    let (_home_guard, home) = ri_test_home();
     let workspace = tempfile::tempdir().unwrap();
-    let agent = AcpAgentConfig::ri(MOCK, home.path())
+    let agent = AcpAgentConfig::ri(MOCK, &home)
         .env("MOCK_LOG", log.path().display().to_string())
         .env("MOCK_RI_ENDPOINT", "1")
         .env("MOCK_MODES", "1")
@@ -5076,9 +5157,9 @@ async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
 
 #[tokio::test]
 async fn ri_rejects_a_non_chat_endpoint_before_mapping() {
-    let home = tempfile::tempdir().unwrap();
+    let (_home_guard, home) = ri_test_home();
     let workspace = tempfile::tempdir().unwrap();
-    let agent = AcpAgentConfig::ri(MOCK, home.path());
+    let agent = AcpAgentConfig::ri(MOCK, &home);
     let (driver, supervisor) = driver(vec![agent]);
     let mut request = spec("ri");
     request.cwd = workspace.path().to_owned();
@@ -5150,10 +5231,16 @@ async fn routed_process_exit_reports_status() {
 
 #[tokio::test]
 async fn routed_rpc_errors_report_the_failed_operation() {
+    let mut gone = mock("gone");
+    gone.command = "/bin/sh".into();
+    gone.args = vec!["-c".into(), "read line".into()];
     let (driver, _) = driver(vec![
+        gone,
         routed_mock("init").env("MOCK_INIT_ERROR", "1"),
         routed_mock("prompt"),
     ]);
+    let gone = open_spec(&driver, spec("gone")).await.err().unwrap();
+    assert!(gone.to_string().contains("ACP connection closed before"));
     let init = open_spec(&driver, routed_spec("init"))
         .await
         .err()
@@ -5169,7 +5256,6 @@ async fn routed_rpc_errors_report_the_failed_operation() {
     driver.shutdown().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     const MARKER: &str = "http://127.0.0.1:1/v1/mode-marker";
@@ -5214,11 +5300,11 @@ fn routed_spec(id: &str) -> SessionSpec {
 #[tokio::test]
 async fn ri_uses_typed_endpoint_env_without_setting_mode() {
     let log = tempfile::NamedTempFile::new().unwrap();
-    let home = tempfile::tempdir().unwrap();
+    let (_home_guard, home) = ri_test_home();
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().join("a workspace");
     std::fs::create_dir(&cwd).unwrap();
-    let agent = AcpAgentConfig::ri(MOCK, home.path())
+    let agent = AcpAgentConfig::ri(MOCK, &home)
         .env("MOCK_LOG", log.path().display().to_string())
         .env("MOCK_RI_ENDPOINT", "1")
         .env("MOCK_MODES", "1")
@@ -5255,10 +5341,15 @@ async fn ri_uses_typed_endpoint_env_without_setting_mode() {
         2
     );
     assert!(!trace.contains("set_mode"));
-    let mut states = std::fs::read_dir(home.path().join("acp/ri")).unwrap();
+    let mut states = std::fs::read_dir(home.join("acp").join("ri")).unwrap();
     let state = states.next().unwrap().unwrap();
     assert!(states.next().is_none());
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let dir = fleet_core::win_fs::open_dir_walk_no_follow(&state.path()).unwrap();
+        fleet_core::win_ipc_acl::verify_private_handle(&dir, true).unwrap();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = state;
     #[cfg(unix)]
     {
@@ -6458,11 +6549,26 @@ async fn env_report(driver: &AcpDriver, spec: SessionSpec, names: &str) -> Strin
 async fn agent_processes_do_not_inherit_the_daemons_environment() {
     let (driver, supervisor) = driver(vec![mock("mock")]);
     // Minimal: PATH (safe set) yes, CARGO_PKG_NAME no.
-    let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH").await;
-    assert!(
-        report.starts_with("CARGO_PKG_NAME=unset;PATH=/"),
-        "{report}"
-    );
+    #[cfg(not(windows))]
+    {
+        let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH").await;
+        assert!(
+            report.starts_with("CARGO_PKG_NAME=unset;PATH=/"),
+            "{report}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH,SYSTEMROOT").await;
+        let rest = report
+            .strip_prefix("CARGO_PKG_NAME=unset;PATH=")
+            .unwrap_or_else(|| panic!("{report}"));
+        let (path_val, sys_val) = rest
+            .rsplit_once(";SYSTEMROOT=")
+            .unwrap_or_else(|| panic!("{report}"));
+        assert!(!path_val.is_empty() && path_val != "unset", "{report}");
+        assert!(!sys_val.is_empty() && sys_val != "unset", "{report}");
+    }
 
     // The session can widen it by name or prefix; that is a different
     // effective environment, hence a different process.

@@ -834,6 +834,155 @@ fn windows_migrations_accepts_relative_staging_path() {
     assert_eq!(found[0].id.as_str(), "mcp_migration:canopy-mcp-files");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_staging_refusal_classifies_ancestor_junction_and_unc_without_reopen() {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let make_junction = |link: &Path, target: &Path| {
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", link)
+            .env("FLEET_TEST_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "New-Item -ItemType Junction failed: {status}"
+        );
+    };
+
+    let stdio = test_item(
+        json!({"id":"s", "name":"Files", "type":"command", "command":"npx"}),
+        json!({"id":"default", "name":"default"}),
+    );
+    let scan = test_scan(vec![stdio]);
+    let temp = tempfile::tempdir().unwrap();
+
+    // Ancestor junction whose target contains a real non-link `canopy` child:
+    // classification must still report a symbolic link solely from the walk error.
+    let target_parent = temp.path().join("target-parent");
+    fs::create_dir_all(target_parent.join("canopy")).unwrap();
+    let anc_junc = temp.path().join("anc-junc");
+    make_junction(&anc_junc, &target_parent);
+    let through_anc = anc_junc.join("canopy");
+
+    let (items, notes) = super::super::mcp_migrations_with_notes(&scan, &through_anc);
+    assert!(items.is_empty());
+    assert!(
+        notes.iter().any(|n| {
+            n.text == "mcp-migrations: is a symbolic link, which fleet does not follow; skipped"
+        }),
+        "{notes:?}"
+    );
+
+    // UNC staging path is refused before open and classified without touching the network.
+    let (unc_items, unc_notes) =
+        super::super::mcp_migrations_with_notes(&scan, Path::new(r"\\192.0.2.1\share\canopy"));
+    assert!(unc_items.is_empty());
+    let expected_unc = format!(
+        "mcp-migrations: could not be read ({}); skipped",
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(
+        unc_notes.iter().any(|n| n.text == expected_unc),
+        "{unc_notes:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unreadable_wrapper_ledger_emits_warning_while_missing_stays_silent() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("imports").join("canopy");
+    let ledger_json = r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#;
+    let lock_ledger = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let ledger = dir.join("import.json");
+        fs::write(&ledger, ledger_json).unwrap();
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&ledger)
+            .unwrap()
+    };
+
+    let _hold = lock_ledger(&staging.join("canopy-mcp-locked"));
+    fs::create_dir_all(staging.join("canopy-mcp-missing")).unwrap();
+    let invalid_dir = staging.join("canopy-mcp-invalid");
+    fs::create_dir_all(&invalid_dir).unwrap();
+    fs::write(invalid_dir.join("import.json"), "{not json").unwrap();
+
+    let (items, notes) = super::super::mcp_migrations_with_notes(&test_scan(Vec::new()), &staging);
+    assert!(items.is_empty());
+    let warnings: Vec<String> = notes.into_iter().map(|n| n.text).collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("mcp-migrations/canopy-mcp-locked: could not be read")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|w| !w.contains("canopy-mcp-missing") && !w.contains("canopy-mcp-invalid")),
+        "{warnings:?}"
+    );
+
+    let capped_staging = temp.path().join("capped").join("canopy");
+    let locks: Vec<_> = (0..40)
+        .map(|i| lock_ledger(&capped_staging.join(format!("canopy-mcp-locked-{i:02}"))))
+        .collect();
+    let (capped_items, capped_notes) =
+        super::super::mcp_migrations_with_notes(&test_scan(Vec::new()), &capped_staging);
+    assert!(capped_items.is_empty());
+    let capped: Vec<String> = capped_notes.into_iter().map(|n| n.text).collect();
+    assert_eq!(capped.len(), 33, "{capped:?}");
+    assert_eq!(
+        capped.last().map(String::as_str),
+        Some("mcp-migrations: ... and 8 more skipped wrapper(s)")
+    );
+    drop(locks);
+}
+
+#[test]
+fn staging_path_classifier_reports_permission_errors_and_ignores_missing() {
+    use StagingPathCheck as S;
+    use std::io::ErrorKind as K;
+    let s = Path::new("/home/fleet/imports/canopy");
+    let p_imp = Path::new("/home/fleet/imports");
+    assert_eq!(classify_staging_ancestors(s, |_| S::Ready), S::Ready);
+    assert_eq!(
+        classify_staging_ancestors(s, |p| if p == s { S::Missing } else { S::Ready }),
+        S::Missing
+    );
+    assert_eq!(
+        classify_staging_ancestors(s, |p| if p == s {
+            S::Unreadable(K::PermissionDenied)
+        } else {
+            S::Ready
+        }),
+        S::Unreadable(K::PermissionDenied)
+    );
+    assert_eq!(
+        classify_staging_ancestors(s, |p| if p == p_imp { S::Symlink } else { S::Missing }),
+        S::Symlink
+    );
+}
+
 #[test]
 fn migration_ledger_accepts_cap_and_rejects_oversized() {
     let scanned = test_item(

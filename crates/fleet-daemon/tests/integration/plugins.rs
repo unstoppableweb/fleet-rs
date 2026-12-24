@@ -1394,9 +1394,168 @@ pub(super) fn notes_patch(digest: &str, mode: &str) -> PluginPatch {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn consent_scope() {
+async fn approval_project_scope() {
+    use fleet_daemon::test_support::selection_project;
+    let rig = rig().await;
+    let kernel = &rig.kernel;
+    let digest = install_notes(kernel, &rig.cwd.join("notes")).await;
+    let service = &kernel.deps.plugins;
+    let first = selection_project(kernel).await.unwrap();
+    let other = selection_project(kernel).await.unwrap();
+    let mut patch = notes_patch(&digest, "declared");
+    patch.enable.push("notes".into());
+    let saved = service
+        .change_project_selection(first, SelectionChange::Patch(patch))
+        .await
+        .unwrap();
+    let copied = service
+        .change_project_selection(other, SelectionChange::Replace(saved.selection))
+        .await
+        .unwrap();
+    assert!(copied.selection.consent("notes").is_none());
+    assert!(copied.selection.is_enabled("notes"));
+}
+
+async fn approvals(kernel: &Kernel, person: &RequestCtx) -> fleet_core::plugins::ApprovalPage {
+    let request = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let fleet_protocol::ResponseBody::ExtensionApprovals(page) =
+        kernel.handle(person, request).await.unwrap()
+    else {
+        panic!()
+    };
+    page
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_switch_on() {
+    use fleet_core::plugins::{ApprovalAction, ApprovalPage};
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::RequestBody as Request;
-    use serde_json::{json, to_value};
+    let rig = rig().await;
+    let kernel = &rig.kernel;
+    let digest = install_notes(kernel, &rig.cwd.join("notes")).await;
+    let mut person = RequestCtx::internal();
+    person.caller = Caller::Person;
+    let mut request = rig.req("fake", Some(vec![]), &[]);
+    request.title = Some("Notes \u{202e}editor".into());
+    request.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
+    let session = kernel.sessions.create(&person, request).await.unwrap().id;
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(session),
+        harness: None,
+        evidence: Evidence::Tree,
+    });
+    let patch = notes_patch(&digest, "declared");
+    let enable = Request::UpdateSessionPlugins { session, patch };
+    kernel.handle(&person, enable).await.unwrap();
+    let toggle = |enabled_plugins| Request::SetSessionPlugins {
+        session,
+        enabled_plugins,
+        disabled_skills: vec![],
+        mcp_servers: None,
+    };
+    let start = fleet_core::Timestamp::now();
+    let on = toggle(vec!["notes".into()]);
+    kernel.handle(&agent, on.clone()).await.unwrap();
+    let page = approvals(kernel, &person).await;
+    assert_eq!(page.unseen, 1);
+    let row = &page.rows[0];
+    assert!(row.enabled && row.scope_label.contains("Notes editor"));
+    assert_eq!(row.requester.as_deref(), Some("Notes editor"));
+    let stamp = &row.approval.stamp;
+    assert!(stamp.changed_at.unwrap() >= start);
+    assert_eq!(stamp.changed_by.as_deref(), Some("session"));
+    assert_eq!(stamp.session, Some(session));
+    let edit = |action| Request::EditExtensionApproval {
+        key: row.key.clone(),
+        action,
+    };
+    let mark = edit(ApprovalAction::Seen);
+    kernel.handle(&person, mark).await.unwrap();
+    let seen = approvals(kernel, &person).await;
+    assert_eq!((seen.unseen, seen.rows.len()), (0, 1));
+    kernel.handle(&agent, toggle(vec![])).await.unwrap();
+    let ApprovalPage { mut rows, .. } = approvals(kernel, &person).await;
+    let off = rows.pop().expect("the off approval must still be listed");
+    assert!(!off.enabled);
+    kernel.handle(&agent, on).await.unwrap();
+    for action in [ApprovalAction::Seen, ApprovalAction::Disable] {
+        let key = off.key.clone();
+        let request = Request::EditExtensionApproval { key, action };
+        assert_eq!(
+            kernel.handle(&person, request).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+    let mut saved = approvals(kernel, &person).await;
+    assert_eq!(saved.unseen, 1);
+    let mark = Request::EditExtensionApproval {
+        key: saved.rows[0].key.clone(),
+        action: ApprovalAction::Seen,
+    };
+    kernel.handle(&person, mark).await.unwrap();
+    saved.rows[0].approval.stamp.seen = true;
+    saved.unseen = 0;
+    kernel.shutdown().await;
+    let reopened = fleet_daemon::test_support::open(
+        Paths::new(&rig.home),
+        rig.config.clone(),
+        registry(&rig.log, &Options::default()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approvals(&reopened, &person).await, saved);
+    check_approval_pages(&reopened, &person, session).await;
+    let title = format!("\"Notes editor\" {session}");
+    assert_eq!(row.to_string().matches(&title).count(), 2);
+}
+
+async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: SessionId) {
+    use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN, Response, ResponseBody, ServerMessage};
+    use fleet_store::{SelectionScope, WriteCmd};
+    let mut source = kernel.sessions.get(session).await.unwrap();
+    let plugins = &kernel.deps.plugins;
+    let record = plugins.session_selection(session).await.unwrap().unwrap();
+    let store = &kernel.deps.store;
+    source.title = "x".repeat(140_000).into();
+    for _ in 0..31 {
+        let mut copy = source.clone();
+        copy.id = SessionId::new();
+        copy.root = copy.id;
+        let scope = SelectionScope::Session(copy.id);
+        store.write(WriteCmd::UpsertSession(copy)).await.unwrap();
+        let record = record.clone();
+        let write = WriteCmd::PutPluginSelection { scope, record };
+        store.write(write).await.unwrap();
+    }
+    for title in ["x", "\u{1f332}"] {
+        source.title = title.repeat(140_000).into();
+        let write = WriteCmd::UpsertSession(source.clone());
+        store.write(write).await.unwrap();
+        let page = approvals(kernel, person).await;
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire["session_totals"], serde_json::json!([32, 0]));
+        let count = page.rows.len();
+        let more = page.next.is_some();
+        let body = ResponseBody::ExtensionApprovals(page);
+        let reply = ServerMessage::Response(Response::ok(u64::MAX, body));
+        for codec in [Codec::MessagePack, Codec::Json] {
+            assert!(Frame::encode_message(codec, &reply).unwrap().payload.len() < MAX_FRAME_LEN);
+        }
+        assert!(count > 0);
+        assert_eq!(more, title != "x");
+        assert_eq!(count < 32, more);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_scope() {
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
+    use fleet_protocol::RequestBody as Request;
+    use serde_json::json;
 
     let rig = rig().await;
     let kernel = &rig.kernel;
@@ -1426,8 +1585,9 @@ async fn consent_scope() {
     req.cwd = None;
     let source = kernel.sessions.create(&person, req.clone()).await.unwrap();
     let session = source.id;
-    let mode =
-        |selection: PluginSelection| to_value(selection).unwrap()["extensions"][0]["mode"].clone();
+    let mode = |selection: PluginSelection| {
+        json!(selection.consent("notes").map(|item| item.mode.as_str()))
+    };
     let ordinary = PluginPatch {
         enable: vec!["notes".into()],
         ..Default::default()
@@ -1484,6 +1644,7 @@ async fn consent_scope() {
     };
     assert!(kernel.handle(&person, mixed).await.is_err());
     assert!(rig.info(session).await.selection.is_enabled("notes"));
+    req.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
     let inherited = kernel.sessions.create(&person, req.clone()).await.unwrap();
     let initial = rig.info(inherited.id).await;
     assert_eq!(initial.generation, 0);
@@ -1504,6 +1665,7 @@ async fn consent_scope() {
     tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
     release.send(()).unwrap();
     let (admitted, release) = kernel.sessions.fork_admitted_pause().arm(session);
+    let (copied, publish) = kernel.sessions.fork_copy_pause().arm(session);
     let fork = kernel.sessions.fork(&person, session);
     let change = async {
         tokio::time::timeout(WAIT, admitted).await.unwrap().unwrap();
@@ -1512,13 +1674,18 @@ async fn consent_scope() {
             .await
             .unwrap();
         release.send(()).unwrap();
+        tokio::time::timeout(WAIT, copied).await.unwrap().unwrap();
+        publish.send(()).unwrap();
     };
     let (fork, ()) = tokio::join!(fork, change);
     let fork = rig.info(fork.unwrap().id).await.selection;
     assert!(fork.is_enabled("notes"));
     assert_eq!(mode(fork), "panel_only");
     kernel.sessions.park(session).await.unwrap();
+    let (settled, release) = kernel.sessions.turn_idle_pause().arm(session);
     rig.turn(session).await;
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
     assert_eq!(mode(rig.info(session).await.selection), "tools_only");
     assert_eq!(mode(rig.info(inherited.id).await.selection), "declared");
     let stale_review = Request::UpdateProjectPlugins {
@@ -1530,17 +1697,66 @@ async fn consent_scope() {
         mode(service.project_selection(project).await.unwrap().selection),
         "panel_only"
     );
-    let clear = serde_json::from_value(json!({"extensions":[duplicate]})).unwrap();
-    kernel
-        .handle(
-            &person,
-            Request::UpdateProjectPlugins {
-                project,
-                patch: clear,
-            },
-        )
-        .await
-        .unwrap();
+    for pause in [
+        kernel.sessions.fork_copy_pause(),
+        kernel.sessions.fork_held_pause(),
+    ] {
+        kernel
+            .handle(&person, project_patch("panel_only"))
+            .await
+            .unwrap();
+        let rows = approvals(kernel, &person).await.rows;
+        let project_row = |row: &fleet_core::plugins::ApprovalRow| {
+            row.key.scope == ApprovalScope::Project(project)
+        };
+        let default = rows.into_iter().find(project_row).unwrap();
+        assert!(!default.enabled && default.to_string().contains("off"));
+        let key = default.key;
+        let action = ApprovalAction::Disable;
+        let request = Request::EditExtensionApproval { key, action };
+        let (held, resume) = pause.arm(session);
+        let mut pending = Box::pin(kernel.sessions.fork(&person, session));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("fork ended before pause: {:?}", result.map(|child| child.id)),
+            reached = tokio::time::timeout(WAIT, held) =>
+                reached.expect("fork pause timed out: fork still pending").unwrap(),
+        }
+        let result = kernel.handle(&person, request).await.unwrap();
+        resume.send(()).unwrap();
+        let child = rig.info(pending.await.unwrap().id).await.selection;
+        assert!(child.is_enabled("notes"));
+        assert!(child.consent("notes").is_none());
+        let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {
+            panic!()
+        };
+        assert!(
+            message.contains("2 on, 2 off") && message.contains("fleet plugin approvals"),
+            "{message}"
+        );
+        let rows = approvals(kernel, &person).await.rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().filter(|row| row.enabled).count(), 2);
+    }
+    let rows = approvals(kernel, &person).await.rows;
+    let session = inherited.id;
+    let scope = ApprovalScope::Session(session);
+    let copy = rows.into_iter().find(|row| row.key.scope == scope).unwrap();
+    let key = copy.key;
+    let action = ApprovalAction::Disable;
+    let disable = Request::EditExtensionApproval { key, action };
+    kernel.handle(&person, disable).await.unwrap();
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(session),
+        harness: None,
+        evidence: Evidence::Tree,
+    });
+    let patch = serde_json::from_value(json!({"enable":["notes"]})).unwrap();
+    let on = Request::UpdateSessionPlugins { session, patch };
+    kernel.handle(&agent, on).await.unwrap();
+    let selection = rig.info(session).await.selection;
+    assert!(selection.is_enabled("notes") && selection.consent("notes").is_none());
     kernel.handle(&person, set(stored.selection)).await.unwrap();
     assert!(mode(service.project_selection(project).await.unwrap().selection).is_null());
 }
@@ -3157,7 +3373,12 @@ async fn usage_counts_the_projects_and_sessions_that_enable_each_plugin() {
     // Only a switched-off skill of a plugin that is not enabled: no usage.
     rig.create(Some(vec![]), &["fleet-codeword:codeword-beta"])
         .await;
-    let (p1, p2) = (ProjectId::new(), ProjectId::new());
+    let p1 = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
+    let p2 = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
     for (project, enabled) in [(p1, vec![CODEWORD]), (p2, vec![CODEWORD, "ud-perf"])] {
         plugins
             .change_project_selection(
@@ -3206,14 +3427,16 @@ async fn usage_counts_the_projects_and_sessions_that_enable_each_plugin() {
     let mut all = sessions.clone();
     for _ in 0..(MAX_USAGE_SESSIONS + 6) {
         let id = SessionId::new();
-        plugins
-            .put_session_selection(
-                id,
-                SelectionRecord {
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutPluginSelection {
+                scope: fleet_store::SelectionScope::Session(id),
+                record: SelectionRecord {
                     selection: sel(&[CODEWORD], &[]),
                     generation: 0,
                 },
-            )
+            })
             .await
             .unwrap();
         all.push(id);

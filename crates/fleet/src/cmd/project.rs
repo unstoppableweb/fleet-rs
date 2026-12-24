@@ -257,9 +257,12 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
         ProjectCommand::Plugins { project, toggles } => {
             super::plugin::project(ctx, &client, &project, toggles).await?;
         }
-        ProjectCommand::Rm { project } => {
+        ProjectCommand::Rm { project, force } => {
             let id = resolve::project(&client, &project).await?;
-            client.remove_project(id).await.context("remove project")?;
+            client
+                .remove_project(id, force)
+                .await
+                .context("remove project")?;
             removed(ctx, "project", &id.to_string())?;
         }
     }

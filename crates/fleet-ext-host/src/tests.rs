@@ -1,0 +1,342 @@
+use bytes::BytesMut;
+use data_encoding::{BASE64, HEXLOWER};
+use fleet_protocol::{Codec, Frame, FrameCodec};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::codec::{Decoder, Encoder};
+
+use super::serve;
+
+const GUEST: &[u8] = include_bytes!("../fixtures/guest.wasm");
+const SOURCE: &str = include_str!("../fixtures/guest.wat");
+const REFUSED: &[u8] = include_bytes!("../fixtures/refused.wasm");
+
+fn exchange(requests: &[Value]) -> Vec<Value> {
+    let mut codec = FrameCodec::with_max_frame_len(1024 * 1024);
+    let mut input = BytesMut::new();
+    for request in requests {
+        let frame = Frame::new(Codec::Json, serde_json::to_vec(request).unwrap().into());
+        codec.encode(frame, &mut input).unwrap();
+    }
+    let mut output = Vec::new();
+    serve(&input[..], &mut output).unwrap();
+    let mut bytes = BytesMut::from(&output[..]);
+    let mut replies = Vec::new();
+    while let Some(frame) = codec.decode_eof(&mut bytes).unwrap() {
+        assert_eq!(frame.codec, Codec::Json);
+        replies.push(serde_json::from_slice(&frame.payload).unwrap());
+    }
+    assert_eq!(replies.len(), requests.len());
+    replies
+}
+
+fn upload(component: &[u8]) -> Vec<Value> {
+    vec![
+        json!({"op":"begin", "size":component.len(), "sha256":HEXLOWER.encode(&Sha256::digest(component))}),
+        json!({"op":"chunk", "data":BASE64.encode(component)}),
+        json!({"op":"compile"}),
+    ]
+}
+
+#[test]
+fn refuses_a_non_world_import() {
+    assert_eq!(exchange(&upload(REFUSED))[2], json!({"error":"import"}));
+}
+
+#[test]
+fn fixtures_match_their_sources_and_digests() {
+    assert_eq!(wat::parse_str(SOURCE).unwrap(), GUEST);
+    assert_eq!(
+        wat::parse_str(include_str!("../fixtures/refused.wat")).unwrap(),
+        REFUSED
+    );
+    let digest = |bytes: &[u8]| HEXLOWER.encode(&Sha256::digest(bytes));
+    assert_eq!(
+        include_str!("../fixtures/SHA256SUMS"),
+        format!(
+            "{}  guest.wasm\n{}  refused.wasm\n",
+            digest(GUEST),
+            digest(REFUSED)
+        )
+    );
+}
+
+fn open(session: u64, activation: u64) -> Value {
+    json!({"op":"open", "scope":{"session":session, "activation":activation}})
+}
+
+fn call(session: u64, activation: u64) -> Value {
+    json!({"op":"invoke", "scope":{"session":session, "activation":activation},
+        "operation":{"op":"call-tool", "name":"read", "arguments_json":"{}"}})
+}
+
+fn event(handle: u32) -> Value {
+    json!({"op":"invoke", "scope":{"session":1, "activation":1},
+        "operation":{"op":"on-event", "tab":"main", "handle":handle}})
+}
+
+#[test]
+fn scopes_state_and_invalidation_to_session_and_activation() {
+    let mut requests = upload(GUEST);
+    requests.extend([
+        open(1, 1),
+        open(2, 1),
+        open(1, 2),
+        event(7),
+        call(1, 1),
+        call(2, 1),
+        call(1, 2),
+        json!({"op":"invoke", "scope":{"session":1, "activation":1},
+            "operation":{"op":"render", "tab":"main"}}),
+        open(1, 1),
+        open(3, 1),
+        open(4, 1),
+        json!({"op":"close", "scope":{"session":1, "activation":1}}),
+        call(1, 1),
+        open(1, 1),
+        call(1, 1),
+    ]);
+    let replies = exchange(&requests);
+    assert!(
+        replies[..6]
+            .iter()
+            .all(|reply| *reply == json!({"ok":true}))
+    );
+    assert_eq!(replies[6], json!({"output":"event", "invalidated":true}));
+    let read = |value: &str| json!({"output":{"tool":{"Ok": value}}, "invalidated":false});
+    assert_eq!(replies[7..10], [read("7"), read("0"), read("0")]);
+    assert_eq!(replies[10]["output"]["panel"][0]["element"]["Text"], "7");
+    assert_eq!(replies[11], json!({"error":"scope"}));
+    assert_eq!(replies[13], json!({"error":"capacity"}));
+    assert_eq!(replies[15], json!({"error":"scope"}));
+    assert_eq!(replies[17], read("0"));
+}
+
+#[test]
+fn traps_loops_and_memory_growth_discard_only_the_failed_store() {
+    let mut requests = upload(GUEST);
+    requests.push(open(2, 1));
+    for handle in [10, 11, 12] {
+        requests.extend([open(1, 1), event(handle), call(1, 1), call(2, 1)]);
+    }
+    for replies in exchange(&requests)[4..].as_chunks::<4>().0 {
+        assert_eq!(replies[0], json!({"ok":true}));
+        assert_eq!(replies[1], json!({"error":"trap"}));
+        assert_eq!(replies[2], json!({"error":"scope"}));
+        assert_eq!(replies[3]["output"]["tool"]["Ok"], "0");
+    }
+}
+
+#[test]
+fn limits_apply_before_guest_start() {
+    for replacement in [
+        "(memory (export \"memory\") 1025)",
+        "(memory (export \"memory\") 1) (memory 1)",
+        "(memory (export \"memory\") 1) (func $start (loop $spin br $spin)) (start $start)",
+    ] {
+        let guest =
+            wat::parse_str(SOURCE.replace("(memory (export \"memory\") 1)", replacement)).unwrap();
+        let mut requests = upload(&guest);
+        requests.push(open(1, 1));
+        assert_eq!(exchange(&requests)[3], json!({"error":"instantiate"}));
+    }
+}
+
+#[test]
+fn upload_is_ordered_bounded_and_single_use() {
+    let mut requests = upload(GUEST);
+    let (first, second) = GUEST.split_at(20);
+    requests[1]["data"] = json!(BASE64.encode(second));
+    requests.insert(1, json!({"op":"chunk", "data":BASE64.encode(first)}));
+    requests.push(requests[0].clone());
+    let replies = exchange(&requests);
+    assert_eq!(replies[3], json!({"ok":true}));
+    assert_eq!(replies[4], json!({"error":"protocol"}));
+    for size in [0, 16 * 1024 * 1024 + 1] {
+        requests[0]["size"] = json!(size);
+        assert_eq!(exchange(&requests[..1])[0], json!({"error":"size"}));
+    }
+    requests[0]["size"] = json!(21);
+    let replies = exchange(&requests);
+    assert_eq!(replies[2], json!({"error":"size"}));
+    assert_eq!(replies[3], json!({"error":"size"}));
+}
+
+#[test]
+fn checks_digest_before_compilation() {
+    let mut requests = upload(b"not a component");
+    requests[0]["sha256"] = json!("00".repeat(32));
+    assert_eq!(exchange(&requests)[2], json!({"error":"digest"}));
+}
+
+#[test]
+fn enforces_the_one_mib_frame_limit_including_the_tag() {
+    let mut output = Vec::new();
+    let oversized = 1_048_577_u32.to_be_bytes();
+    let error = serve(&oversized[..], &mut output).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(output.as_slice(), b"");
+
+    let mut input = 1_048_576_u32.to_be_bytes().to_vec();
+    input.push(Codec::TAG_JSON);
+    input.extend_from_slice(&serde_json::to_vec(&upload(GUEST)[0]).unwrap());
+    input.resize(4 + 1_048_576, b' ');
+    serve(&input[..], &mut output).unwrap();
+    assert_eq!(&output[5..], br#"{"ok":true}"#);
+}
+
+#[test]
+fn rejects_truncated_or_non_json_frames() {
+    for bytes in [&[0, 0, 0, 2, 1][..], &[0, 0, 0, 1, 2], &[0, 0, 0, 0]] {
+        let mut output = Vec::new();
+        assert!(serve(bytes, &mut output).is_err());
+        assert_eq!(output.as_slice(), b"");
+    }
+}
+
+#[test]
+fn preflight_rejects_unknown_sections_before_entering_children() {
+    use super::{Failure, preflight};
+
+    let mut bytes =
+        wat::parse_str(r#"(component (component (import "child" (component))))"#).unwrap();
+    assert!(matches!(preflight::check(&bytes), Err(Failure::Import)));
+    bytes.splice(8..8, [0x7f, 0]);
+    assert!(matches!(preflight::check(&bytes), Err(Failure::Compile)));
+}
+
+#[test]
+fn counts_nested_components_before_compilation() {
+    let pair = "(component $pair (component $leaf) (instance (instantiate $leaf)))";
+    let sixteen = "(instance (instantiate $pair))".repeat(8);
+    let extra = "(component $one) (instance (instantiate $one))";
+    check_expansion(&format!("{pair}{sixteen}"), extra);
+}
+
+#[test]
+fn counts_repeated_core_instantiations_before_compilation() {
+    let modules = "(core instance (instantiate $empty))".repeat(5);
+    let group = format!("(component $group (core module $empty) {modules})");
+    let fifteen = "(instance (instantiate $group))".repeat(3);
+    let extra = "(core module $more) (core instance (instantiate $more))";
+    check_expansion(&format!("{group}{fifteen}"), extra);
+}
+
+fn compile_with(fields: &str) -> Value {
+    let source = SOURCE.replacen("(component", &format!("(component {fields}"), 1);
+    exchange(&upload(&wat::parse_str(source).unwrap()))[2].clone()
+}
+
+fn check_expansion(at_limit: &str, extra: &str) {
+    assert_eq!(compile_with(at_limit), json!({"ok":true}));
+    let over = format!("{at_limit}{extra}");
+    assert_eq!(compile_with(&over), json!({"error":"capacity"}));
+}
+
+#[test]
+fn bounds_definition_depth_separately_from_instances() {
+    let nested = |depth| format!("{}{}", "(component ".repeat(depth), ")".repeat(depth));
+    assert_eq!(compile_with(&nested(64)), json!({"ok":true}));
+    assert_eq!(compile_with(&nested(65)), json!({"error":"capacity"}));
+}
+
+#[test]
+fn charges_a_definition_only_when_instantiated() {
+    let many = "(instance (instantiate $leaf))".repeat(17);
+    let unused = format!("(component $unused (component $leaf) {many})");
+    check_expansion(&unused, "(instance (instantiate $unused))");
+}
+
+#[test]
+fn refuses_indirect_component_values_even_when_local() {
+    for fields in [
+        r#"(component $leaf)
+           (component $wrap (import "leaf" (component $arg)) (instance (instantiate $arg)))
+           (instance (instantiate $wrap (with "leaf" (component $leaf))))"#,
+        r#"(component $leaf) (instance $local (export "leaf" (component $leaf)))
+           (alias export $local "leaf" (component $alias)) (instance (instantiate $alias))"#,
+    ] {
+        assert_eq!(compile_with(fields), json!({"error":"import"}));
+    }
+}
+
+#[test]
+fn store_counts_generated_adapters_at_open() {
+    let shim = r#"(component $shim
+        (core module $provider (func (export "notify")))
+        (core instance $impl (instantiate $provider))
+        (func (export "notify") (canon lift (core func $impl "notify"))))
+      (instance $shim-instance (instantiate $shim))
+      (alias export $shim-instance "notify" (func $lifted))
+      (core func $notify (canon lower (func $lifted))) (core module $empty)"#;
+    for (count, expected) in [
+        (13, json!({"ok":true})),
+        (14, json!({"error":"instantiate"})),
+    ] {
+        let padding = "(core instance (instantiate $empty))".repeat(count);
+        let source = SOURCE.replace(
+            "(core func $notify (canon lower (func $invalidate)))",
+            &format!("{shim}{padding}"),
+        );
+        let mut requests = upload(&wat::parse_str(source).unwrap());
+        requests.push(open(1, 1));
+        let replies = exchange(&requests);
+        assert_eq!(replies[2], json!({"ok":true}));
+        assert_eq!(replies[3], expected);
+    }
+}
+
+fn check_tables(at_limit: &str, over_limit: &str) {
+    for (tables, expected) in [
+        (at_limit, json!({"ok":true})),
+        (over_limit, json!({"error":"instantiate"})),
+    ] {
+        let source = SOURCE.replace("(global $next", &format!("{tables} (global $next"));
+        let mut requests = upload(&wat::parse_str(source).unwrap());
+        requests.push(open(1, 1));
+        assert_eq!(exchange(&requests)[3], expected);
+    }
+}
+
+#[test]
+fn caps_table_count() {
+    let table = "(table 1 funcref)";
+    check_tables(&table.repeat(4), &table.repeat(5));
+}
+
+#[test]
+fn caps_table_elements() {
+    check_tables("(table 10000 funcref)", "(table 10001 funcref)");
+}
+
+fn check_oversized_reply(length: u32, error: &str, invalidated: bool) {
+    let notify = if invalidated { "call $invalidate" } else { "" };
+    let source = SOURCE.replace("i32.const 0)", &format!("{notify} i32.const 0)"));
+    let mut requests = upload(&wat::parse_str(source).unwrap());
+    requests.extend([open(1, 1), event(length), call(1, 1), open(1, 1)]);
+    let replies = exchange(&requests);
+    assert_eq!(
+        replies[5],
+        json!({"error":error,"message":"the call may have run","invalidated":invalidated})
+    );
+    let reopen = if error == "trap" {
+        json!({"ok":true})
+    } else {
+        json!({"error":"scope"})
+    };
+    assert_eq!(replies[6], reopen);
+}
+
+#[test]
+fn reports_escaped_reply_overflow() {
+    for invalidated in [false, true] {
+        check_oversized_reply(200_000, "output", invalidated);
+    }
+}
+
+#[test]
+fn reports_lift_overflow() {
+    for invalidated in [false, true] {
+        check_oversized_reply(300_000, "trap", invalidated);
+    }
+}

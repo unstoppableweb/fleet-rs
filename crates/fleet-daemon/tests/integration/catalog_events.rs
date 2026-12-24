@@ -264,7 +264,7 @@ async fn project_removal_checks_approvals_at_write_time() {
 
     let rig = rig().await;
     let kernel = &rig.kernel;
-    let id = rig.project;
+    let (id, force) = (rig.project, false);
     let mut ctx = RequestCtx::internal();
     ctx.caller = Caller::Session(SessionCaller {
         session: Some(fleet_core::SessionId::new()),
@@ -292,20 +292,164 @@ async fn project_removal_checks_approvals_at_write_time() {
             .await;
             release.send(()).unwrap();
         };
-        tokio::join!(kernel.handle(&ctx, R::RemoveProject { id }), queued).0
+        tokio::join!(kernel.handle(&ctx, R::RemoveProject { id, force }), queued).0
     };
     let (saved, result) = tokio::join!(store.write_fork(approve, fence, None), remove);
     saved.unwrap();
     let denied = fleet_protocol::ErrorCode::Unauthorized;
     assert_eq!(result.unwrap_err().code, denied);
-    let retry = kernel.handle(&ctx, R::RemoveProject { id }).await;
+    let retry = kernel.handle(&ctx, R::RemoveProject { id, force }).await;
     assert_eq!(retry.unwrap_err().code, denied);
     let plugins = &kernel.deps.plugins;
     assert_eq!(plugins.project_selection(id).await.unwrap(), record);
     ctx.caller = Caller::Person;
-    kernel.handle(&ctx, R::RemoveProject { id }).await.unwrap();
+    kernel
+        .handle(&ctx, R::RemoveProject { id, force })
+        .await
+        .unwrap();
     let empty = SelectionRecord::default();
     assert_eq!(plugins.project_selection(id).await.unwrap(), empty);
+}
+
+async fn delete_project_before_write<T>(rig: &Rig, write: impl Future<Output = T>) -> T {
+    use fleet_store::forks::{CommitFence, CommitPause, CommitStage};
+    use fleet_store::{SelectionScope, WriteCmd};
+
+    let store = &rig.kernel.deps.store;
+    let limit = Duration::from_secs(10);
+    let fence = Arc::new(CommitFence::new(tokio::time::Instant::now() + limit));
+    let (pause, (entered, release)) = CommitPause::new(CommitStage::BeforeClaim);
+    fence.set_pause(pause);
+    let delete = store.write_fork(WriteCmd::DeleteProject(rig.project), fence, None);
+    let update = async {
+        tokio::time::timeout(limit, entered).await.unwrap().unwrap();
+        let queued = async {
+            crate::wait::wait_for_within("selection write", limit, || async {
+                (store.stats().queue_depth > 0).then_some(())
+            })
+            .await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(write, queued).0
+    };
+    let (deleted, result) = tokio::join!(delete, update);
+    deleted.unwrap();
+    let scope = SelectionScope::Project(rig.project);
+    assert_eq!(
+        store
+            .read(move |conn| fleet_store::plugins::selection(conn, scope))
+            .await
+            .unwrap(),
+        None
+    );
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unchanged_project_selection_requires_a_current_owner() {
+    use fleet_core::plugins::{ExtensionChange, SelectionRecord};
+    use fleet_daemon::plugins::SelectionChange;
+    use fleet_store::WriteCmd;
+
+    let rig = rig().await;
+    let project = rig.project;
+    let plugins = &rig.kernel.deps.plugins;
+    let changes = [
+        SelectionChange::Replace(PluginSelection::default()),
+        SelectionChange::Patch(PluginPatch {
+            extensions: vec![ExtensionChange::Disable { id: "notes".into() }],
+            ..Default::default()
+        }),
+    ];
+    for change in changes.clone() {
+        let saved = plugins
+            .change_project_selection(project, change)
+            .await
+            .unwrap();
+        assert_eq!(saved, SelectionRecord::default());
+    }
+    rig.kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteProject(project))
+        .await
+        .unwrap();
+    for change in changes {
+        let result = plugins.change_project_selection(project, change).await;
+        assert_eq!(
+            result.unwrap_err().code,
+            fleet_protocol::ErrorCode::Conflict
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_selection_requires_a_current_owner() {
+    use crate::plugins::{install_notes, notes_patch};
+    use fleet_daemon::plugins::SelectionChange;
+
+    for existing in [false, true] {
+        let rig = rig().await;
+        let project = rig.project;
+        let source = TempDir::new().unwrap();
+        let digest = install_notes(&rig.kernel, &source.path().join("notes")).await;
+        let plugins = &rig.kernel.deps.plugins;
+        let change = |mode| SelectionChange::Patch(notes_patch(&digest, mode));
+        if existing {
+            plugins
+                .change_project_selection(project, change("declared"))
+                .await
+                .unwrap();
+        }
+        let write = plugins.change_project_selection(project, change("tools_only"));
+        let result = delete_project_before_write(&rig, write).await;
+        assert_eq!(
+            result.unwrap_err().code,
+            fleet_protocol::ErrorCode::Conflict
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_removal_skips_a_deleted_project_selection() {
+    use fleet_core::mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport};
+    use fleet_daemon::plugins::SelectionChange;
+
+    let rig = rig().await;
+    let servers = &rig.kernel.deps.mcp_servers;
+    let server = McpServerConfig {
+        name: "docs".parse().unwrap(),
+        description: None,
+        transport: McpServerTransport::Http {
+            url: "https://example.test/mcp".into(),
+            headers: Vec::new(),
+        },
+        auth: McpAuth::None,
+        source: McpServerSource::User,
+    };
+    let name = server.name.clone();
+    servers.put(server, None).await.unwrap();
+    let survivor = fleet_daemon::test_support::selection_project(&rig.kernel)
+        .await
+        .unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    for project in [rig.project, survivor] {
+        let change = SelectionChange::Patch(PluginPatch {
+            enable_mcp: vec!["docs".into()],
+            ..PluginPatch::default()
+        });
+        plugins
+            .change_project_selection(project, change)
+            .await
+            .unwrap();
+    }
+    delete_project_before_write(&rig, servers.remove(name))
+        .await
+        .unwrap();
+    assert_eq!(servers.list().await.unwrap().len(), 0);
+    let saved = plugins.project_selection(survivor).await.unwrap();
+    assert_eq!(saved.selection.mcp_servers.len(), 0);
+    assert_eq!(saved.generation, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

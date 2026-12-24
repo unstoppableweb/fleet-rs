@@ -3,8 +3,10 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use fleet_core::{SessionId, TurnId};
+use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
-use fleet_store::broker_delivery::{EndEvidence, GenerationId};
+use fleet_store::broker_delivery::SendBinding;
+use fleet_store::broker_delivery::{GenerationId, PersonVerdict, PersonWake, person_verdict};
 use fleet_store::slot_reservation::SlotReservationProof;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -17,25 +19,26 @@ use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
+    Replayed(TurnId),
+    QueueReplay(TurnId, u32),
     Queued { turn: TurnId, queue_position: u32 },
 }
 
 pub(super) struct PersonSendReceipt {
-    turn: TurnId,
-    fingerprint: [u8; 32],
+    pub(super) wake: PersonWake,
     verdict: watch::Sender<Option<(Instant, ServiceResult<TurnId>)>>,
 }
 
 impl PersonSendReceipt {
     fn queue_position(&self, child: SessionId, state: &super::state::State) -> Option<u32> {
         let root = state.runs.get(&child)?.rec.root;
-        let position =
-            state.trees.get(&root)?.queue.iter().position(
-                |job| matches!(job, Job::Person(send) if send.receipt.turn == self.turn),
-            )?;
+        let position = state.trees.get(&root)?.queue.iter().position(
+            |job| matches!(job, Job::Person(send) if send.receipt.wake.turn == self.wake.turn),
+        )?;
         u32::try_from(position + 1).ok()
     }
 
@@ -81,15 +84,16 @@ impl PersonSend {
 }
 
 impl Broker {
-    pub(crate) async fn send_waiting_continuation(
+    pub(crate) async fn route_send(
         &self,
         ctx: &RequestCtx,
         child: SessionId,
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
+        binding: &mut Option<crate::sessions::OwnedSend>,
     ) -> ServiceResult<Option<PersonSendResponse>> {
-        if self.inner.delivery.get().is_none() || !ctx.caller.is_person() {
+        if self.inner.delivery.get().is_none() {
             return Ok(None);
         }
         let key = ctx.meta.idempotency_key.as_ref().or_else(|| {
@@ -101,12 +105,47 @@ impl Broker {
             })
         });
         if let Some(key) = key {
-            self.send_keyed_continuation(ctx, child, input, options, if_busy, key)
+            self.send_keyed_continuation(ctx, child, input, options, if_busy, (key, binding))
                 .await
         } else {
             self.send_unkeyed_continuation(ctx, child, input, options, if_busy)
                 .await
                 .map(|turn| turn.map(PersonSendResponse::Started))
+        }
+    }
+
+    pub(crate) async fn stored_send(
+        &self,
+        child: SessionId,
+        binding: SendBinding,
+        original: Option<&ServiceError>,
+    ) -> ServiceResult<Option<TurnId>> {
+        let store = &self.inner.deps.store;
+        let stored = store
+            .read(move |conn| person_verdict(conn, child, binding.key, binding.request))
+            .await;
+        if let Some(error) = original
+            && error.message != "send_key_in_use"
+            && matches!(stored, Err(_) | Ok(None | Some(PersonVerdict::Unknown)))
+        {
+            let mut error = error.clone();
+            if !error.not_sent && matches!(stored, Ok(Some(PersonVerdict::Unknown))) {
+                error.message.push('\n');
+                error.message.push_str(UNCONFIRMED);
+            }
+            return Err(error);
+        }
+        match stored? {
+            None if original.is_none() => Ok(None),
+            verdict => Self::claimed_turn(verdict.as_ref()).map(Some),
+        }
+    }
+
+    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<TurnId> {
+        match verdict {
+            Some(PersonVerdict::Sent(turn)) => Ok(*turn),
+            Some(PersonVerdict::Mismatch) => Err(mismatch()),
+            None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(UNCONFIRMED)),
         }
     }
 
@@ -117,45 +156,102 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        key: &CompactString,
+        (key, ordinary): (&CompactString, &mut Option<crate::sessions::OwnedSend>),
     ) -> ServiceResult<Option<PersonSendResponse>> {
         let inner = &self.inner;
-        let key = (child, key.clone());
-        let idle = inner.sessions.activity(child) == Activity::Free;
-        let probe = {
-            let state = inner.state.lock();
-            let receipt = state.person_receipts.get(&key).cloned();
-            if receipt.is_none() && (!idle || waiting(&state, child).is_none()) {
+        let mut hash = Sha256::new();
+        if !ctx.caller.is_person() {
+            let Some(sender) = ctx.caller.session() else {
                 return Ok(None);
-            }
-            receipt.map(|receipt| {
-                let position = ctx
-                    .queued_turn_replies
-                    .then(|| receipt.queue_position(child, &state))
-                    .flatten();
-                (receipt, position)
-            })
-        };
-        if probe.is_none() && !inner.person_receiver_reachable(child).await? {
-            return Ok(None);
+            };
+            hash.update([0xff]);
+            hash.update(sender.as_bytes());
         }
+        let digest = hash.chain_update(key.as_bytes()).finalize().into();
+        let scope = format!("{child}:{digest:?}");
+        let owner = if let Some(guard) = inner.send_keys.try_lock(scope.clone()) {
+            guard
+        } else {
+            #[cfg(test)]
+            inner.gates.person_key_busy.pause(child).await;
+            inner.send_keys.lock(scope).await
+        };
+        let key = (child, key.clone());
         let encoded = serde_json::to_vec(&(input, options)).map_err(|_| {
             ServiceError::invalid("the send input cannot be compared with an earlier request")
         })?;
         let bytes = encoded.len();
         let fingerprint = Sha256::digest(encoded).into();
-        let (receipt, position) = if let Some(probe) = probe {
-            probe
+        let binding = SendBinding {
+            key: digest,
+            request: fingerprint,
+        };
+        let probe = |state: &mut State| {
+            if !ctx.caller.is_person() {
+                return None;
+            }
+            if let Some(receipt) = state.person_receipts.get(&key) {
+                if receipt.expired(Instant::now()) {
+                    state.person_receipts.remove(&key);
+                    return None;
+                }
+                let position = ctx
+                    .queued_turn_replies
+                    .then(|| receipt.queue_position(child, state))
+                    .flatten();
+                return Some((Arc::clone(receipt), position));
+            }
+            None
+        };
+        let mut live = probe(&mut inner.state.lock());
+        if live.is_none() {
+            let stored = self.stored_send(child, binding, None).await;
+            #[cfg(test)]
+            inner.gates.person_key_read.pause(child).await;
+            live = probe(&mut inner.state.lock());
+            let candidate = live.is_none()
+                && ctx.caller.is_person()
+                && matches!(stored, Ok(None))
+                && options.if_state.as_ref().is_none_or(|states| {
+                    states
+                        .iter()
+                        .any(|state| !matches!(state, Running | AwaitingApproval))
+                })
+                && inner.sessions.activity(child) == Activity::Free
+                && waiting(&inner.state.lock(), child).is_some();
+            let reachable = if candidate {
+                inner.person_receiver_reachable(child).await
+            } else {
+                Ok(false)
+            };
+            let mut state = inner.state.lock();
+            live = live.or_else(|| probe(&mut state));
+            if live.is_none() {
+                if let Some(turn) = stored? {
+                    return Ok(Some(PersonSendResponse::Replayed(turn)));
+                }
+                if !reachable? {
+                    if ctx.meta.idempotency_key.is_some() {
+                        *ordinary = Some((binding, Arc::new(owner)));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        let mut replay = true;
+        let (receipt, position) = if let Some(live) = live {
+            live
         } else {
             let store = inner.sessions.attachment_store();
             let files = Some(input.attachments.clone());
-            let uploads = store.staged_uploads(child, files).await?;
+            let uploads = store.staged_uploads(child, files).await;
             let (receipt, launched, position) = {
                 let mut state = inner.state.lock();
                 let (receipt, launched) =
                     if let Some(receipt) = state.person_receipts.get(&key).cloned() {
                         (receipt, Vec::new())
                     } else {
+                        let uploads = uploads?;
                         let Some(record) = waiting(&state, child) else {
                             return Err(ServiceError::conflict("reservation_stale").not_sent());
                         };
@@ -202,9 +298,13 @@ impl Broker {
                         if let Some((wait, _)) = retry {
                             state.remove_retry(root, child, wait);
                         }
+                        replay = false;
                         let receipt = Arc::new(PersonSendReceipt {
-                            turn: TurnId::new(),
-                            fingerprint,
+                            wake: PersonWake {
+                                turn: TurnId::new(),
+                                key: digest,
+                                request: fingerprint,
+                            },
                             verdict: watch::channel(None).0,
                         });
                         state.person_receipts.insert(key, Arc::clone(&receipt));
@@ -234,22 +334,38 @@ impl Broker {
             inner.launch(launched);
             (receipt, position)
         };
-        if receipt.fingerprint != fingerprint {
-            return Err(ServiceError::conflict(
-                "operation_mismatch: this key names a different send",
-            )
-            .not_sent());
+        drop(owner);
+        if receipt.wake.request != fingerprint {
+            return Err(mismatch());
         }
         if let Some(queue_position) = position {
+            if replay {
+                return Ok(Some(PersonSendResponse::QueueReplay(
+                    receipt.wake.turn,
+                    queue_position,
+                )));
+            }
             return Ok(Some(PersonSendResponse::Queued {
-                turn: receipt.turn,
+                turn: receipt.wake.turn,
                 queue_position,
             }));
         }
-        receipt
-            .wait(ctx, inner)
-            .await
-            .map(|turn| Some(PersonSendResponse::Started(turn)))
+        let result = receipt.wait(ctx, inner).await;
+        let replay = replay || matches!(result, Ok(turn) if turn != receipt.wake.turn);
+        if !replay {
+            return result.map(|turn| Some(PersonSendResponse::Started(turn)));
+        }
+        if result.as_ref().is_err_and(|error| !error.not_sent)
+            && let Some(PersonVerdict::Sent(turn)) = inner
+                .deps
+                .store
+                .read(move |conn| person_verdict(conn, child, digest, fingerprint))
+                .await?
+            && turn == receipt.wake.turn
+        {
+            return Ok(Some(PersonSendResponse::Replayed(turn)));
+        }
+        result.map(|turn| Some(PersonSendResponse::Replayed(turn)))
     }
 
     async fn send_unkeyed_continuation(
@@ -298,13 +414,18 @@ impl Broker {
             .send_person(
                 (ctx, ctx.caller.open_origin()),
                 attempt,
-                TurnId::new(),
+                None,
                 input.clone(),
                 options,
             )
             .await
             .map(Some)
     }
+}
+
+fn mismatch() -> ServiceError {
+    ServiceError::conflict("operation_mismatch: this key was used with different text or options")
+        .not_sent()
 }
 
 fn needs_slot_queue(state: &State, root: SessionId, child: SessionId, cap: u32) -> bool {
@@ -375,7 +496,7 @@ impl Inner {
             .send_person(
                 (&ctx, send.origin),
                 attempt,
-                send.receipt.turn,
+                Some(send.receipt.wake),
                 send.input,
                 &send.options,
             )
@@ -387,13 +508,13 @@ impl Inner {
         self: Arc<Self>,
         request: (&RequestCtx, OpenOrigin),
         attempt: ResumeAttempt,
-        turn: TurnId,
+        person: Option<PersonWake>,
         input: TurnInput,
         options: &SendOptions,
     ) -> ServiceResult<TurnId> {
         let child = attempt.key.child;
         let source = Some(super::state::Continuation::Person);
-        let (claim, sent) = match self.claim_continuation(attempt, source).await {
+        let (claim, sent) = match self.claim_wake(attempt, source, person).await {
             Ok(claim) => {
                 #[cfg(test)]
                 self.gates.person_wake_claimed.pause(child).await;
@@ -402,7 +523,7 @@ impl Inner {
                     .send_person_continuation(
                         request,
                         child,
-                        turn,
+                        person.map_or_else(TurnId::new, |send| send.turn),
                         input,
                         options,
                         Arc::new(FollowupDispatch {
@@ -419,49 +540,41 @@ impl Inner {
             }
             Err(error) => (None, Err(error)),
         };
-        let Some(error) = sent.as_ref().err().filter(|error| error.not_sent) else {
+        let Err(error) = &sent else {
             return sent;
         };
-        let retry = claim.and_then(|(wake, scope)| {
-            let mut state = self.state.lock();
-            let run = state.runs.get_mut(&child)?;
-            let proof = run.owned_wait.filter(|proof| {
-                attempt.can_send(run)
-                    && (run.turn_life, run.rec.root, run.background_epoch) == scope
-                    && proof.key == wake.predecessor
-                    && proof.turn == wake.waiting.stamp
-                    && proof.evidence == EndEvidence::Waiting(wake.waiting.wait)
-            })?;
-            let wait = run.background_wait.as_mut()?;
-            if (wait.epoch, wait.proof) != (scope.2, Some(proof)) {
-                return None;
-            }
-            let (notify, retry) = tokio::sync::mpsc::channel(1);
-            wait.wake_undo = Some(notify);
-            Some(retry)
-        });
+        if claim.is_none() && !error.not_sent {
+            return sent;
+        }
+        let collision = person
+            .filter(|_| claim.is_none() && error.message == "send_key_in_use")
+            .map(|wake| (self.deps.store.clone(), wake));
         let (blocked, waiting) = tokio::sync::oneshot::channel();
-        let mut restore = Box::pin(async move {
-            if let Some((claim, ..)) = claim.as_ref() {
-                self.restore_continuation(claim, retry.map(|retry| (retry, blocked)))
-                    .await?;
+        let restore = tokio::spawn(async move {
+            if let Some(claim) = &claim
+                && let Err(error) = self.restore_continuation(claim, Some(blocked)).await
+            {
+                tracing::warn!(session = %child, %error, "could not restore delegate wait");
+                return;
             }
             let launched =
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
-            Ok::<_, ServiceError>(())
         });
-        if error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck) {
+        if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
+        {
             tokio::select! {
-                result = &mut restore => return result.and(sent),
+                _ = restore => {}
                 Ok(()) = waiting => {}
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
-        tokio::spawn(async move {
-            if let Err(error) = restore.await {
-                tracing::warn!(session = %child, %error, "could not restore delegate wait");
-            }
-        });
+        if let Some((store, wake)) = collision {
+            let verdict = store
+                .read(move |conn| person_verdict(conn, child, wake.key, wake.request))
+                .await?;
+            return Broker::claimed_turn(verdict.as_ref());
+        }
         sent
     }
 }

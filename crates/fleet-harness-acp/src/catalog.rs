@@ -19,8 +19,10 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use crate::AcpAgentConfig;
 use crate::driver::Changed;
-use crate::{AcpAgentConfig, checked_fleet_home, private_level};
+#[cfg(not(windows))]
+use crate::{checked_fleet_home, private_level};
 
 type Key = (CompactString, [u8; 32]);
 const WORKERS: usize = 2;
@@ -230,40 +232,264 @@ impl Drop for Catalog {
     }
 }
 
-struct Scratch(PathBuf, #[cfg(all(test, unix))] Option<tests::Gate>);
+#[cfg(windows)]
+struct WindowsScratch {
+    _home: fleet_core::win_fs::PinnedParent,
+    _acp: std::fs::File,
+    catalog: std::fs::File,
+    leaf_name: std::ffi::OsString,
+    leaf_id: fleet_core::win_fs::StableFileId,
+    leaf: Option<std::fs::File>,
+}
+
+struct Scratch(
+    PathBuf,
+    #[cfg(windows)] WindowsScratch,
+    #[cfg(all(test, unix))] Option<tests::Gate>,
+);
+
+#[cfg(windows)]
+fn clear_readonly_handle(file: &std::fs::File) {
+    if let Ok(info) = fleet_core::win_fs::file_identity(file)
+        && (info.is_dir() || info.links <= 1)
+        && let Ok(meta) = file.metadata()
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY on a single-link non-reparse handle"
+            )]
+            perms.set_readonly(false);
+            let _ = file.set_permissions(perms);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_scratch_tree(
+    catalog: &std::fs::File,
+    leaf_name: &std::ffi::OsStr,
+    expected_id: fleet_core::win_fs::StableFileId,
+) -> std::io::Result<()> {
+    use fleet_core::win_fs as w;
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+
+    let open_dir_del = |parent: &std::fs::File, name: &std::ffi::OsStr| {
+        w::retry_sharing_with(
+            || {
+                w::open_child_no_follow(
+                    parent,
+                    name,
+                    w::DIR_READ_ACCESS | FILE_WRITE_ATTRIBUTES | w::DELETE,
+                    w::SHARE_ALL,
+                    w::ChildDisposition::OpenExisting,
+                    w::ChildKind::Directory,
+                )
+            },
+            |_| {},
+        )
+    };
+    let root = match open_dir_del(catalog, leaf_name) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let info = w::file_identity(&root)?;
+    if info.is_reparse_point() || !info.is_dir() || info.stable_id()? != expected_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "catalog scratch directory identity changed",
+        ));
+    }
+
+    let mut stack = vec![(root, false)];
+    while let Some((dir_h, expanded)) = stack.pop() {
+        if expanded {
+            clear_readonly_handle(&dir_h);
+            w::retry_sharing_with(|| w::delete_handle(&dir_h), |_| {})?;
+            continue;
+        }
+        let mut entries = Vec::new();
+        w::visit_dir_entries(&dir_h, |name, attrs| {
+            entries.push((name, attrs));
+            true
+        })?;
+        let mut subdirs = Vec::new();
+        for (name, attrs) in entries {
+            if (attrs & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                let link_h = w::retry_sharing_with(
+                    || {
+                        w::open_child_no_follow_raw(
+                            &dir_h,
+                            &name,
+                            (
+                                w::DELETE | w::SYNCHRONIZE,
+                                w::SHARE_ALL,
+                                w::ChildDisposition::OpenExisting,
+                                w::ChildKind::Any,
+                            ),
+                        )
+                    },
+                    |_| {},
+                )?;
+                w::retry_sharing_with(|| w::delete_handle(&link_h), |_| {})?;
+            } else if (attrs & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                subdirs.push((open_dir_del(&dir_h, &name)?, false));
+            } else {
+                let file_h = w::retry_sharing_with(
+                    || {
+                        w::open_child_no_follow(
+                            &dir_h,
+                            &name,
+                            w::FILE_READ_ATTRIBUTES
+                                | FILE_WRITE_ATTRIBUTES
+                                | w::DELETE
+                                | w::SYNCHRONIZE,
+                            w::SHARE_ALL,
+                            w::ChildDisposition::OpenExisting,
+                            w::ChildKind::File,
+                        )
+                    },
+                    |_| {},
+                )?;
+                clear_readonly_handle(&file_h);
+                w::retry_sharing_with(|| w::delete_handle(&file_h), |_| {})?;
+            }
+        }
+        stack.push((dir_h, true));
+        stack.extend(subdirs);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn strip_verbatim_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let starts_ascii_ci = |needle: &[u8]| {
+        wide.len() >= needle.len()
+            && wide[..needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(&w, &b)| u8::try_from(w).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+    };
+    if starts_ascii_ci(br"\\?\UNC\") {
+        let mut out = vec![u16::from(b'\\'), u16::from(b'\\')];
+        out.extend_from_slice(&wide[8..]);
+        PathBuf::from(OsString::from_wide(&out))
+    } else if starts_ascii_ci(br"\\?\") {
+        PathBuf::from(OsString::from_wide(&wide[4..]))
+    } else {
+        path.to_path_buf()
+    }
+}
 
 impl Scratch {
     fn create(home: &Path, #[cfg(all(test, unix))] hooks: &Cleanup) -> Option<Self> {
-        let mut dir = checked_fleet_home(home).ok()?;
-        for level in ["acp", "catalog"] {
-            dir.push(level);
-            private_level(&dir).ok()?;
+        #[cfg(windows)]
+        {
+            use std::ffi::{OsStr, OsString};
+
+            use fleet_core::{win_fs as w, win_ipc_acl as acl};
+
+            let abs_home = std::path::absolute(home).ok()?;
+            let home_pin = w::open_dir_walk_pinned_no_follow(&abs_home).ok()?;
+            w::ensure_handle_on_local_disk(home_pin.dir()).ok()?;
+            acl::verify_private_handle(home_pin.dir(), true).ok()?;
+            let deadline = WallInstant::now() + Duration::from_secs(2);
+            let acp =
+                acl::create_private_child_dir_pinned(home_pin.dir(), OsStr::new("acp"), deadline)
+                    .ok()?;
+            w::ensure_handle_on_local_disk(&acp).ok()?;
+            let catalog =
+                acl::create_private_child_dir_pinned(&acp, OsStr::new("catalog"), deadline).ok()?;
+            w::ensure_handle_on_local_disk(&catalog).ok()?;
+            let leaf_name = OsString::from(OperationId::new().to_string());
+            let leaf_h =
+                acl::create_private_child_dir_pinned(&catalog, &leaf_name, deadline).ok()?;
+            w::ensure_handle_on_local_disk(&leaf_h).ok()?;
+            let leaf_id = w::file_identity(&leaf_h).ok()?.stable_id().ok()?;
+            let final_path = w::handle_final_path(&leaf_h).ok()?;
+            let dir = strip_verbatim_path(&final_path);
+            Some(Self(
+                dir,
+                WindowsScratch {
+                    _home: home_pin,
+                    _acp: acp,
+                    catalog,
+                    leaf_name,
+                    leaf_id,
+                    leaf: Some(leaf_h),
+                },
+            ))
         }
-        dir.push(OperationId::new().to_string());
-        let builder = &mut std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-        builder.create(&dir).ok()?;
-        let home = Self(
-            dir,
-            #[cfg(all(test, unix))]
-            hooks.before_remove.lock().take(),
-        );
-        #[cfg(unix)]
-        crate::plugin_dir::clear_acl(&home.0).ok()?;
-        private_level(&home.0).ok()?;
-        Some(home)
+        #[cfg(not(windows))]
+        {
+            let mut dir = checked_fleet_home(home).ok()?;
+            for level in ["acp", "catalog"] {
+                dir.push(level);
+                private_level(&dir).ok()?;
+            }
+            dir.push(OperationId::new().to_string());
+            let builder = &mut std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+            builder.create(&dir).ok()?;
+            let home = Self(
+                dir,
+                #[cfg(all(test, unix))]
+                hooks.before_remove.lock().take(),
+            );
+            #[cfg(unix)]
+            crate::plugin_dir::clear_acl(&home.0).ok()?;
+            private_level(&home.0).ok()?;
+            Some(home)
+        }
     }
+}
+
+#[cfg(windows)]
+fn catalog_env(home: &Path) -> EnvPolicy {
+    let mut policy = EnvPolicy::clean()
+        .set("HOME", home)
+        .set("USERPROFILE", home);
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            policy = policy.set(key, val);
+        }
+    }
+    policy
+}
+
+#[cfg(not(windows))]
+fn catalog_env(home: &Path) -> EnvPolicy {
+    EnvPolicy::clean().set("HOME", home)
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        #[cfg(all(test, unix))]
-        if let Some(gate) = self.1.take() {
-            gate.pause();
+        #[cfg(windows)]
+        {
+            drop(self.1.leaf.take());
+            if let Err(error) =
+                remove_windows_scratch_tree(&self.1.catalog, &self.1.leaf_name, self.1.leaf_id)
+            {
+                tracing::warn!(%error, "could not remove ACP catalog scratch home");
+            }
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            tracing::warn!(%error, "could not remove ACP catalog scratch home");
+        #[cfg(not(windows))]
+        {
+            #[cfg(all(test, unix))]
+            if let Some(gate) = self.1.take() {
+                gate.pause();
+            }
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                tracing::warn!(%error, "could not remove ACP catalog scratch home");
+            }
         }
     }
 }
@@ -339,7 +565,7 @@ async fn probe(
             .args(&agent.catalog_args)
             .arg("--fleet-catalog-v1")
             .arg(agent.id.as_str())
-            .env(EnvPolicy::clean().set("HOME", &home.0))
+            .env(catalog_env(&home.0))
             .cwd(&home.0)
             .stdin(StdioMode::Null)
             .stderr(StdioMode::Null)
@@ -489,28 +715,172 @@ fn parse(bytes: &[u8]) -> Option<Vec<SelectTemplate>> {
 }
 
 #[cfg(test)]
+#[test]
+fn static_select_choice_limit() {
+    let choices: Vec<_> = (0..1025)
+        .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
+        .collect();
+    let offers = |count: usize| {
+        let doc = serde_json::json!({"version": 1, "configOptions": [{
+            "id": "extra", "name": "Extra", "type": "select", "category": "model",
+            "options": &choices[..count]
+        }]});
+        parse(doc.to_string().as_bytes())
+    };
+    assert!(offers(1024).is_some());
+    assert!(offers(1025).is_none());
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_scratch_home_refuses_non_private_home_and_pins_valid_tree() {
+        let root = tempfile::tempdir().expect("create catalog test root");
+        assert!(Scratch::create(&root.path().join("missing")).is_none());
+
+        // Non-private Fleet home must be refused without mutating its DACL.
+        let unprivate = root.path().join("unprivate-home");
+        std::fs::create_dir(&unprivate).expect("create unprivate home");
+        let before = fleet_core::win_fs::open_dir_walk_no_follow(&unprivate)
+            .expect("open unprivate home before");
+        assert!(
+            fleet_core::win_ipc_acl::verify_private_handle(&before, true).is_err(),
+            "new temp subdir must start non-private"
+        );
+        drop(before);
+
+        assert!(
+            Scratch::create(&unprivate).is_none(),
+            "non-private Fleet home must be refused"
+        );
+        let after = fleet_core::win_fs::open_dir_walk_no_follow(&unprivate)
+            .expect("open unprivate home after");
+        assert!(
+            fleet_core::win_ipc_acl::verify_private_handle(&after, true).is_err(),
+            "refused non-private Fleet home DACL must remain unchanged"
+        );
+        assert!(
+            !unprivate.join("acp").exists(),
+            "refused non-private home must not create scratch directories"
+        );
+        drop(after);
+
+        // Private Fleet home creates a pinned handle chain and cleans up on drop.
+        let private_home = root.path().join("private-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&private_home).expect("create private home");
+
+        let scratch = Scratch::create(&private_home).expect("create Windows scratch home");
+        let leaf = scratch.0.clone();
+        let acp_dir = private_home.join("acp");
+        let catalog_dir = acp_dir.join("catalog");
+        for dir in [&acp_dir, &catalog_dir, &leaf] {
+            let handle = fleet_core::win_fs::open_dir_walk_no_follow(dir)
+                .expect("open scratch directory without reparse");
+            fleet_core::win_ipc_acl::verify_private_handle(&handle, true)
+                .expect("scratch directory must carry owner-only DACL");
+        }
+        assert!(
+            std::fs::rename(&leaf, catalog_dir.join("moved-leaf")).is_err(),
+            "pinned scratch leaf must resist rename while active"
+        );
+
+        let nested_dir = leaf.join("nested");
+        std::fs::create_dir(&nested_dir).expect("create nested dir inside scratch");
+        let readonly_file = nested_dir.join("ro.txt");
+        std::fs::write(&readonly_file, b"probe-data").expect("write nested file");
+        let mut perms = std::fs::metadata(&readonly_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&readonly_file, perms).unwrap();
+
+        let policy = catalog_env(&leaf);
+        let mut cmd = tokio::process::Command::new("unused");
+        policy.apply(&mut cmd);
+        let env: HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("HOME")),
+            Some(&Some(leaf.as_os_str().to_os_string()))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("USERPROFILE")),
+            Some(&Some(leaf.as_os_str().to_os_string()))
+        );
+        if std::env::var_os("SYSTEMROOT").is_some() {
+            assert!(env.contains_key(std::ffi::OsStr::new("SYSTEMROOT")));
+        }
+
+        drop(scratch);
+        assert!(!leaf.exists(), "scratch leaf must be removed on drop");
+    }
+
+    #[test]
+    fn windows_scratch_home_refuses_junction_root() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = tempfile::tempdir().expect("create junction test root");
+        let target = root.path().join("target");
+        let junction = root.path().join("junction-home");
+        fleet_core::win_ipc_acl::ensure_private_dir(&target).expect("create private target dir");
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_JUNC_PATH -Target $env:FLEET_JUNC_TARGET | Out-Null",
+            ])
+            .env("FLEET_JUNC_PATH", &junction)
+            .env("FLEET_JUNC_TARGET", &target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("create junction via PowerShell");
+        assert!(status.success(), "junction creation failed: {status}");
+
+        let created = Scratch::create(&junction);
+        let _ = std::fs::remove_dir(&junction);
+        assert!(created.is_none(), "junction home must be refused");
+        assert!(
+            !target.join("acp").exists(),
+            "refused junction must not write into target"
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_path_keeps_unpaired_utf16_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+        let raw: Vec<u16> = [
+            r"\\?\C:\u\".encode_utf16().collect::<Vec<_>>(),
+            vec![0xD800, u16::from(b'x')],
+        ]
+        .concat();
+        let got: Vec<u16> = strip_verbatim_path(&PathBuf::from(OsString::from_wide(&raw)))
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        assert_eq!(got, raw[4..]);
+        let unc = PathBuf::from(r"\\?\UNC\srv\share\a");
+        assert_eq!(strip_verbatim_path(&unc), PathBuf::from(r"\\srv\share\a"));
+    }
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
     use futures::FutureExt as _;
     use std::sync::mpsc;
     use tokio::time::advance;
-
-    #[test]
-    fn static_select_choice_limit() {
-        let choices: Vec<_> = (0..1025)
-            .map(|index| serde_json::json!({"value": index.to_string(), "name": "Choice"}))
-            .collect();
-        let offers = |count: usize| {
-            let doc = serde_json::json!({"version": 1, "configOptions": [{
-                "id": "extra", "name": "Extra", "type": "select", "category": "model",
-                "options": &choices[..count]
-            }]});
-            parse(doc.to_string().as_bytes())
-        };
-        assert!(offers(1024).is_some());
-        assert!(offers(1025).is_none());
-    }
 
     #[derive(Debug)]
     pub(super) struct Gate {

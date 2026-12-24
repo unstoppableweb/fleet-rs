@@ -25,8 +25,8 @@ use fleet_protocol::request::{MAX_ATTACH_PATHS, RequestMeta};
 use fleet_store::{SelectionScope, WriteCmd};
 use sha2::{Digest, Sha256};
 
-use super::plan::{Action, Judged};
-use super::wrapper::{self, SkillInput};
+use super::plan::{Action, FleetView, Judged};
+use super::wrapper::{self, SkillInput, Target};
 use super::{ImportService, RunCtx};
 use crate::ctx::RequestCtx;
 use crate::error::ServiceError;
@@ -163,6 +163,11 @@ impl ImportService {
             found: u32::try_from(worktrees.len()).unwrap_or(u32::MAX),
             ..ImportWorktrees::default()
         };
+        #[cfg(windows)]
+        let checked_worktrees =
+            filter_windows_worktrees_with(worktrees, &mut stats, notes, None).await;
+        #[cfg(windows)]
+        let worktrees = checked_worktrees.as_slice();
         for chunk in worktrees.chunks(MAX_ATTACH_PATHS) {
             let labelled = chunk
                 .iter()
@@ -346,6 +351,7 @@ impl ImportService {
     pub(super) async fn add_skills(
         &self,
         run: &RunCtx,
+        view: &FleetView,
         plugin: &str,
         group: &[&Judged<'_>],
     ) -> Vec<ImportItemResult> {
@@ -363,28 +369,53 @@ impl ImportService {
                 _ => None,
             })
             .collect();
-        let seed = self.catalog_copy(plugin).await;
+        let refuse = |message: String| {
+            group
+                .iter()
+                .map(|item| failed(item, message.clone()))
+                .collect()
+        };
+        let plugins = &self.deps.plugins;
+        let guard = plugins.lock_for_import().await;
+        let entry = match plugins.get(plugin).await {
+            Ok(entry) if view.is_owned(&entry, plugin) => Some(entry),
+            Ok(_) => return refuse(format!("The catalog entry for `{plugin}` changed")),
+            Err(error) if error.code == ErrorCode::NotFound => None,
+            Err(error) => return refuse(error.message),
+        };
         let (home, source, name, description) = (
             run.home.clone(),
             run.source,
             plugin.to_owned(),
             first.plugin_description.clone(),
         );
+        let store = plugins.store().clone();
         let staged = tokio::task::spawn_blocking(move || {
-            wrapper::stage_skills(&home, source, &name, &description, &inputs, seed)
+            let target = match entry {
+                None => Target::New,
+                Some(entry) => {
+                    let reference =
+                        crate::plugins::plugin_ref(&entry).map_err(|err| err.message)?;
+                    Target::Owned(store.read_root(&reference).map_err(|err| err.to_string())?)
+                }
+            };
+            let staged =
+                wrapper::stage_skills(&home, source, &name, &description, &inputs, target)?;
+            Ok::<_, String>((staged, guard))
         })
         .await;
-        let staged = match staged {
+        let (staged, guard) = match staged {
             Ok(Ok(staged)) => staged,
-            Ok(Err(message)) => return group.iter().map(|j| failed(j, message.clone())).collect(),
-            Err(e) => {
-                let message = format!("staging task failed: {e}");
-                return group.iter().map(|j| failed(j, message.clone())).collect();
-            }
+            Ok(Err(message)) => return refuse(message),
+            Err(error) => return refuse(format!("staging task failed: {error}")),
         };
         let any_staged = staged.results.iter().any(Result::is_ok);
         let ingested = if any_staged {
-            Some(self.ingest_wrapper(staged.tree).await)
+            let tree = run.staging.join(plugin).join("plugin");
+            Some(
+                self.ingest_wrapper(staged.tree, (plugin, &tree), staged.created, guard)
+                    .await,
+            )
         } else {
             None
         };
@@ -405,27 +436,50 @@ impl ImportService {
             .collect()
     }
 
-    /// The catalog's copy of a wrapper plugin, to restore a lost staging tree.
-    async fn catalog_copy(&self, plugin: &str) -> Option<fleet_plugins::FileMap> {
-        let entry = self.deps.plugins.get(plugin).await.ok()?;
-        let reference = crate::plugins::plugin_ref(&entry).ok()?;
-        let store = self.deps.plugins.store().clone();
-        tokio::task::spawn_blocking(move || store.read_root(&reference))
-            .await
-            .ok()?
-            .ok()
-    }
-
     /// Ingests a staged wrapper plugin into the catalog.
-    async fn ingest_wrapper(&self, tree: PathBuf) -> Result<PluginEntry, ServiceError> {
-        let (entry, change) = self
-            .deps
-            .plugins
-            .add(PluginSource::Path {
-                path: tree,
-                root: None,
-            })
-            .await?;
+    async fn ingest_wrapper(
+        &self,
+        tree: PathBuf,
+        expected: (&str, &Path),
+        created: Option<wrapper::CreatedWrapper>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<PluginEntry, ServiceError> {
+        let plugins = &self.deps.plugins;
+        let added = plugins
+            .add_locked(
+                PluginSource::Path {
+                    path: tree,
+                    root: None,
+                },
+                Some(expected),
+            )
+            .await;
+        let (entry, change) = match added {
+            Ok(added) => added,
+            Err(mut error) => {
+                if let Some(created) = created
+                    && plugins
+                        .get(expected.0)
+                        .await
+                        .is_err_and(|err| err.code == ErrorCode::NotFound)
+                {
+                    let plugin = expected.0.to_owned();
+                    let rollback = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        created.rollback(&plugin)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(wrapper::occupied_message(expected.0)));
+                    if let Err(reason) = rollback {
+                        error.message.push_str("; ");
+                        error.message.push_str(&reason);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        drop(created);
+        drop(guard);
         self.sessions
             .plugins_catalog_changed(change.affected_sessions)
             .await;
@@ -450,7 +504,7 @@ async fn migrate_mcp_atomic(
     // Catalog mutations consistently take catalog -> server -> selection.
     // Holding all three through the batch prevents a plugin replacement,
     // competing MCP write or selection edit from invalidating the checks.
-    let _catalog_guard = deps.plugins.lock_for_mcp_migration().await;
+    let _catalog_guard = deps.plugins.lock_for_import().await;
     let first = match migration_intent(
         Arc::clone(&scan),
         staging.clone(),
@@ -602,20 +656,23 @@ async fn migrate_mcp_atomic(
             }
             _ => continue,
         };
-        writes.push(WriteCmd::PutPluginSelection { scope, record });
+        writes.push(WriteCmd::UpdatePluginSelection {
+            scope,
+            record,
+            required: true,
+        });
     }
     writes.sort_by_key(|write| match write {
-        WriteCmd::PutPluginSelection {
+        WriteCmd::UpdatePluginSelection {
             scope: SelectionScope::Project(project),
             ..
         } => (0_u8, project.to_string()),
-        WriteCmd::PutPluginSelection {
+        WriteCmd::UpdatePluginSelection {
             scope: SelectionScope::Session(session),
             ..
         } => (1_u8, session.to_string()),
         _ => (2_u8, String::new()),
     });
-    let selection_write_count = writes.len();
     writes.insert(
         0,
         WriteCmd::PutMcpServer {
@@ -627,13 +684,15 @@ async fn migrate_mcp_atomic(
 
     // A SQL failure in any later write rolls back the server insert, all
     // selection generations and the plugin deletion as one savepoint.
-    let outcome = deps.store.write(WriteCmd::Batch(writes)).await?;
-    let expected_rows = u64::try_from(selection_write_count + 2).unwrap_or(u64::MAX);
-    if outcome.rows != expected_rows {
-        return Err(ServiceError::internal(
-            "MCP migration batch did not write its complete catalog and selection set",
-        ));
-    }
+    deps.store
+        .write(WriteCmd::BatchOneRowEach(writes))
+        .await
+        .map_err(|error| match error {
+            fleet_store::StoreError::SelectionMissing => ServiceError::conflict(
+                "a project or session changed during the migration; nothing was changed, try again",
+            ),
+            other => ServiceError::from(other),
+        })?;
 
     affected_sessions.sort_unstable();
     affected_sessions.dedup();
@@ -807,5 +866,145 @@ pub(super) fn skill_plugin(item: &SourceItem) -> Option<&str> {
     match &item.intent {
         Intent::Skill(s) => Some(s.plugin.as_str()),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+async fn filter_windows_worktrees_with(
+    worktrees: &[WorktreeIntent],
+    stats: &mut ImportWorktrees,
+    notes: &mut Vec<ImportNote>,
+    override_drive: Option<fn(u8) -> bool>,
+) -> Vec<WorktreeIntent> {
+    let paths: Vec<std::path::PathBuf> = worktrees.iter().map(|wt| wt.path.clone()).collect();
+    let checks = tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| crate::projects::resolve_local_checkout(&p, override_drive).map(|(c, _)| c))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (0..worktrees.len())
+            .map(|_| Err(std::io::Error::other("cannot inspect checkout path")))
+            .collect()
+    });
+    let mut allowed = Vec::with_capacity(worktrees.len());
+    for (wt, check) in worktrees.iter().zip(checks) {
+        match check {
+            Ok(canon) => allowed.push(WorktreeIntent {
+                path: canon,
+                label: wt.label.clone(),
+            }),
+            Err(e) => {
+                stats.failed = stats.failed.saturating_add(1);
+                if stats.failed == 1 {
+                    let reason = fleet_import::windows_checkout_refusal(&e)
+                        .map_or_else(|| format!("{}: {e}", wt.path.display()), str::to_owned);
+                    notes.push(ImportNote::warning(format!(
+                        "A worktree was not attached: {reason}"
+                    )));
+                }
+            }
+        }
+    }
+    allowed
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn windows_worktree_attach_preflight_skips_disallowed_gitdir_and_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unc = r"\\192.0.2.1\share\repo\.git";
+
+        let bad_gitdir = tmp.path().join("bad_gitdir_wt");
+        std::fs::create_dir_all(&bad_gitdir).unwrap();
+        std::fs::write(bad_gitdir.join(".git"), format!("gitdir: {unc}\n")).unwrap();
+
+        let bad_common = tmp.path().join("bad_common_wt");
+        let bad_admin = tmp.path().join("bad_admin");
+        std::fs::create_dir_all(&bad_common).unwrap();
+        std::fs::create_dir_all(&bad_admin).unwrap();
+        std::fs::write(bad_common.join(".git"), "gitdir: ../bad_admin\n").unwrap();
+        std::fs::write(bad_admin.join("commondir"), format!("{unc}\n")).unwrap();
+
+        let ok_repo = tmp.path().join("ok_repo");
+        let ok_admin = ok_repo.join(".git").join("worktrees").join("wt1");
+        let ok_wt = tmp.path().join("ok_wt");
+        std::fs::create_dir_all(&ok_admin).unwrap();
+        std::fs::create_dir_all(&ok_wt).unwrap();
+        std::fs::write(
+            ok_wt.join(".git"),
+            "gitdir: ../ok_repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(ok_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            ok_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
+        )
+        .unwrap();
+
+        let input = vec![
+            WorktreeIntent {
+                path: bad_gitdir,
+                label: None,
+            },
+            WorktreeIntent {
+                path: bad_common,
+                label: None,
+            },
+            WorktreeIntent {
+                path: ok_wt.clone(),
+                label: None,
+            },
+        ];
+        let mut stats = ImportWorktrees {
+            found: 3,
+            ..ImportWorktrees::default()
+        };
+        let mut notes = Vec::new();
+        let allowed = filter_windows_worktrees_with(&input, &mut stats, &mut notes, None).await;
+        let expected_canon = std::fs::canonicalize(&ok_wt).unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].path, expected_canon);
+        assert_eq!(stats.failed, 2);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("non-removable local drive"));
+        let (mut gs, mut gn, cfg) = (ImportWorktrees::default(), Vec::new(), tmp.path().join("c"));
+        std::fs::create_dir_all(cfg.join(".git")).unwrap();
+        std::fs::write(cfg.join(".git/config"), "[core]\nworktree = x\n").unwrap();
+        let g = [
+            WorktreeIntent {
+                path: cfg,
+                label: None,
+            },
+            WorktreeIntent {
+                path: tmp.path().join("no_wt"),
+                label: None,
+            },
+        ];
+        let kept = filter_windows_worktrees_with(&g, &mut gs, &mut gn, None).await;
+        assert!(
+            kept.is_empty()
+                && gs.failed == 2
+                && gn[0].text.contains(fleet_import::WINDOWS_GIT_CONFIG_ERROR)
+        );
+
+        // Rejecting the drive skips the valid worktree as well.
+        let mut stats2 = ImportWorktrees {
+            found: 1,
+            ..ImportWorktrees::default()
+        };
+        let mut notes2 = Vec::new();
+        let rejected =
+            filter_windows_worktrees_with(&allowed, &mut stats2, &mut notes2, Some(|_| false))
+                .await;
+        assert_eq!(rejected.len(), 0);
+        assert_eq!(stats2.failed, 1);
+        assert_eq!(notes2.len(), 1);
     }
 }

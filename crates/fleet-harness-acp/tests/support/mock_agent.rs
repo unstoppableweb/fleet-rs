@@ -334,8 +334,39 @@ fn config_change(
     }
 }
 
+fn work_path(name: &str) -> String {
+    if cfg!(windows) {
+        format!("C:/work/{name}")
+    } else {
+        format!("/work/{name}")
+    }
+}
+
+#[cfg(windows)]
+fn check_session_identity_child(expected: &str) -> ! {
+    let ok = if expected == "shared" {
+        std::env::var_os("FLEET_SESSION_ID").is_none()
+            && std::env::var_os("FLEET_SESSION_CREDENTIAL").is_none()
+    } else {
+        let expected_cred = format!("{expected}.{}", "0".repeat(64));
+        std::env::var("FLEET_SESSION_ID").as_deref() == Ok(expected)
+            && std::env::var("FLEET_SESSION_HOME").as_deref() == Ok("probe-home")
+            && std::env::var("FLEET_SESSION_CREDENTIAL").as_deref() == Ok(expected_cred.as_str())
+    };
+    std::process::exit(i32::from(!ok));
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--check-session-identity")
+            && let Some(expected) = args.next()
+        {
+            check_session_identity_child(&expected);
+        }
+    }
     if flag("MOCK_RI_ENDPOINT") {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let base = std::env::var_os("RI_OPENAI_BASE_URL");
@@ -683,8 +714,10 @@ async fn main() -> Result<()> {
             async move |req: SetSessionConfigOptionRequest, responder, cx| {
                 log(&format!("set_config {}", req.config_id));
                 if flag("MOCK_SET_CONFIG_FAILS") {
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::internal_error());
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        "synthetic-settings-private-marker",
+                    ));
                 }
                 // `MOCK_CONFIG_DELAY_MS=<n>`: the change takes, and is
                 // answered, only after `n` ms.
@@ -1343,13 +1376,13 @@ async fn script(
                     ToolCall::new(t.clone(), "Edit file")
                         .kind(ToolKind::Edit)
                         .status(ToolCallStatus::Pending)
-                        .locations(vec![ToolCallLocation::new("/work/x.txt")]),
+                        .locations(vec![ToolCallLocation::new(work_path("x.txt"))]),
                 ),
             )?;
             let target = if flag("MOCK_ASK_MOVE") {
-                "/work/y.txt"
+                work_path("y.txt")
             } else {
-                "/work/x.txt"
+                work_path("x.txt")
             };
             let fields = ToolCallUpdateFields::new()
                 .kind(ToolKind::Edit)
@@ -1372,7 +1405,8 @@ async fn script(
         }
         "askdiff" => {
             let t = tool_id("td");
-            let diff = |text: &str| vec![ToolCallContent::Diff(Diff::new("/work/a.txt", text))];
+            let diff =
+                |text: &str| vec![ToolCallContent::Diff(Diff::new(work_path("a.txt"), text))];
             notify(
                 cx,
                 id,
@@ -1428,7 +1462,7 @@ async fn script(
                     ToolCallUpdateFields::new()
                         .kind(ToolKind::Edit)
                         .title("Write other file")
-                        .locations(vec![ToolCallLocation::new("/work/other.txt")]),
+                        .locations(vec![ToolCallLocation::new(work_path("other.txt"))]),
                 ),
                 vec![
                     PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
@@ -1515,7 +1549,7 @@ async fn script(
                     ToolCallUpdateFields::new()
                         .kind(ToolKind::Edit)
                         .title("Write file")
-                        .locations(vec![ToolCallLocation::new("/work/target.txt")])
+                        .locations(vec![ToolCallLocation::new(work_path("target.txt"))])
                         .name(std::env::var("MOCK_ASK_RENAME").ok()),
                 ),
                 [
@@ -1745,6 +1779,19 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashcredential" => {
+            if let Ok(value) = std::env::var("FLEET_SESSION_CREDENTIAL")
+                && let Some((_, bare)) = value.split_once('.')
+            {
+                eprintln!(
+                    "crash {value} / {}\n{}{:2000}",
+                    &bare[..23],
+                    &bare[23..],
+                    ""
+                );
+            }
+            std::process::exit(17);
+        }
         "crashroute" => {
             if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
                 eprintln!("{value}");
@@ -1816,22 +1863,40 @@ async fn script(
             )?;
             notify(cx, id, chunk("switched"))?;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         probe if probe.starts_with("shell-identity:") => {
-            let check = r#"
-                if test "$1" = shared; then
-                    test -z "${FLEET_SESSION_ID+x}" &&
-                    test -z "${FLEET_SESSION_CREDENTIAL+x}"
-                    exit $?
-                fi
-                test "$FLEET_SESSION_ID" = "$1" &&
-                test "$FLEET_SESSION_HOME" = probe-home &&
-                test "$FLEET_SESSION_CREDENTIAL" = "$1.$(printf %064d 0)"
-            "#;
-            let status = tokio::process::Command::new("/bin/sh")
-                .args(["-c", check, "probe", &probe["shell-identity:".len()..]])
-                .status()
-                .await;
+            let expected = &probe["shell-identity:".len()..];
+            #[cfg(unix)]
+            let status = {
+                let check = r#"
+                    if test "$1" = shared; then
+                        test -z "${FLEET_SESSION_ID+x}" &&
+                        test -z "${FLEET_SESSION_CREDENTIAL+x}"
+                        exit $?
+                    fi
+                    test "$FLEET_SESSION_ID" = "$1" &&
+                    test "$FLEET_SESSION_HOME" = probe-home &&
+                    test "$FLEET_SESSION_CREDENTIAL" = "$1.$(printf %064d 0)"
+                "#;
+                tokio::process::Command::new("/bin/sh")
+                    .args(["-c", check, "probe", expected])
+                    .status()
+                    .await
+            };
+            #[cfg(windows)]
+            let status = {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        tokio::process::Command::new(exe)
+                            .args(["--check-session-identity", expected])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .status()
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
+            };
             let reply = if status.is_ok_and(|exit| exit.success()) {
                 "identity matches"
             } else {

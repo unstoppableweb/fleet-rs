@@ -505,7 +505,7 @@ fn sessions_section(counts: &crate::model::Counts) -> FactsSection {
         .fact(count_fact("Total", counts.total))
         .fact(count_fact("Live", counts.live))
         .fact(count_fact("Running", counts.running))
-        .fact(count_fact("Awaiting approval", counts.attention))
+        .fact(count_fact("Needs you", counts.attention))
 }
 
 fn open(
@@ -1101,6 +1101,11 @@ fn worktree_page(
                     notice = notice.body(body);
                 }
                 notice
+            }
+            crate::model::WorktreeNotice::Failed(reason) if !w.origin.is_attached() => {
+                Notice::new(NoticeIntent::Destructive, "Worktree failed").body(format!(
+                    "{reason}. To remove it, run fleet wt rm {id}, with --force if files are left at the path."
+                ))
             }
             crate::model::WorktreeNotice::Failed(reason) => {
                 Notice::new(NoticeIntent::Destructive, "Worktree failed").body(reason.to_owned())

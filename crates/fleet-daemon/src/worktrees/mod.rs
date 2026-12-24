@@ -31,9 +31,7 @@
 //!   (refusing new leases) atomically with checking the lease count, so no
 //!   session can slip in between the check and the removal.
 //! * **Removal.** Rename into the trash, hand to the shared
-//!   [`fleet_git::Reaper`], delete the row, and *debounce* `git worktree
-//!   prune` per mirror (it is O(worktrees)); `create` flushes a pending prune
-//!   only when it reuses a user-chosen slug or branch.
+//!   [`fleet_git::Reaper`] with the proven registration, then delete the row.
 //! * **Cancellation.** Mutations run as detached tasks, so a client that
 //!   disconnects mid-request cannot leave a half-applied operation behind.
 
@@ -50,7 +48,6 @@ pub(crate) mod ledger;
 mod lifecycle;
 mod listing;
 mod order;
-mod prune;
 mod resume;
 mod reuse;
 mod snapshot;
@@ -84,7 +81,6 @@ use self::attach::AttachItem;
 use self::hints::LabelHints;
 use self::index::Index;
 use self::ledger::KeyedLocks;
-use self::prune::Pruner;
 
 pub(crate) use self::snapshot::key as status_snapshot_key;
 
@@ -131,7 +127,7 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
 }
 
 type TrackingBases = HashMap<std::path::PathBuf, HashMap<CompactString, Option<CompactString>>>;
-type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<fleet_git::attach::PackedRefsCache>>>;
+type PackedRefCaches = HashMap<std::path::PathBuf, Arc<Mutex<status::LocalRefCache>>>;
 type DiffInputProvider = Arc<dyn Fn(&WorktreeId) -> Option<DiffInputs> + Send + Sync>;
 
 /// Aborts the wrapped task when dropped.
@@ -161,6 +157,8 @@ struct Inner {
     state: RwLock<Index>,
     /// Canonical checkout root, fixed when the service is constructed.
     owned_root: PathBuf,
+    #[cfg(feature = "test-support")]
+    unresolved_worktrees_root: std::sync::atomic::AtomicBool,
     /// Flips to `true` once the index is loaded.
     ready: watch::Sender<bool>,
     /// A failed boot read must never advertise a complete empty hint snapshot.
@@ -200,7 +198,6 @@ struct Inner {
     /// What other tools called the checkouts being attached (`hints.rs`).
     label_hints: LabelHints,
     reaper: Reaper,
-    pruner: Pruner,
     locks: KeyedLocks,
     /// Projects whose status snapshot has unsaved changes.
     snapshots: snapshot::Dirty,
@@ -318,7 +315,6 @@ impl WorktreeService {
     #[must_use]
     pub(crate) fn with_reaper(deps: Deps, reaper: Reaper) -> Self {
         let (tx, rx) = mpsc::channel(STATUS_RESULTS);
-        let pruner = Pruner::new(deps.clone());
         let owned_root = std::fs::canonicalize(&deps.paths.worktrees)
             .unwrap_or_else(|_| deps.paths.worktrees.clone());
         let canopy_roots = deps.config.canopy_roots.clone();
@@ -332,6 +328,8 @@ impl WorktreeService {
                 deps: deps.clone(),
                 state: RwLock::new(Index::default()),
                 owned_root,
+                #[cfg(feature = "test-support")]
+                unresolved_worktrees_root: std::sync::atomic::AtomicBool::new(false),
                 ready: watch::channel(false).0,
                 index_complete: std::sync::atomic::AtomicBool::new(false),
                 scheduler: StatusScheduler::with_diff_inputs(runner, concurrency, tx, diff_inputs),
@@ -356,7 +354,6 @@ impl WorktreeService {
                 attach_lock: tokio::sync::Mutex::new(()),
                 label_hints: LabelHints::new(canopy_roots),
                 reaper,
-                pruner,
                 locks: KeyedLocks::default(),
                 snapshots: snapshot::Dirty::default(),
             }
@@ -472,13 +469,8 @@ impl WorktreeService {
 
     /// Fetches one worktree row.
     pub async fn get(&self, id: WorktreeId) -> ServiceResult<Worktree> {
-        if let Some(entry) = self.inner.state.read().get(id) {
-            return Ok(entry.row.clone());
-        }
         self.inner
-            .deps
-            .store
-            .read(move |conn| fleet_store::worktrees::get(conn, id))
+            .worktree_row(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(id))
     }
@@ -565,12 +557,17 @@ impl WorktreeService {
     ) -> ServiceResult<WorktreeEntry> {
         let inner = Arc::clone(&self.inner);
         let key = ledger::ledger_key(lifecycle::KIND_CREATE, ctx);
-        ledger::detached(async move {
+        let created = ledger::detached(async move {
             inner
                 .create(key, origin, project, slug, base_ref, branch, group)
                 .await
-        })
-        .await
+        });
+        created
+            .await
+            .map_err(|mut error| match error.for_person.take() {
+                Some(person) if ctx.is_direct_person() => *person,
+                _ => error,
+            })
     }
 
     /// Lists a project's groups in navigation order with their member counts.
@@ -777,6 +774,25 @@ impl WorktreeService {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn set_unresolved_worktrees_root(&self, unresolved: bool) {
+        self.inner
+            .unresolved_worktrees_root
+            .store(unresolved, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Holds the project's order lock: a removal stops between its check and
+    /// its record. Also returns whether one waits there.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_order(
+        &self,
+        project: ProjectId,
+    ) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
+        let guard = self.inner.order_lock(project).await;
+        let waits = guard.contended();
+        (guard, waits)
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn index_held(&self) -> bool {
         self.inner.state.try_write().is_none()
     }
@@ -792,7 +808,7 @@ impl WorktreeService {
     }
 
     fn lease_locked(&self, st: &mut Index, id: WorktreeId) -> ServiceResult<WorktreeLease> {
-        let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+        let entry = st.get_mut(id).ok_or_else(|| self.inner.unknown(id))?;
         check_leaseable(entry)?;
         entry.leases += 1;
         Ok(WorktreeLease {
@@ -910,9 +926,7 @@ impl WorktreeService {
     /// Acquires the kernel's draining mark without taking another operation's mark.
     pub(crate) fn begin_draining(&self, id: WorktreeId) -> ServiceResult<()> {
         let mut state = self.inner.state.write();
-        let entry = state
-            .get_mut(id)
-            .ok_or_else(|| ServiceError::not_found(id))?;
+        let entry = state.get_mut(id).ok_or_else(|| self.inner.unknown(id))?;
         if entry.busy || entry.draining {
             return Err(ServiceError::conflict(
                 "worktree lifecycle operation already in progress",
@@ -947,7 +961,7 @@ impl WorktreeService {
     /// refusal or failure unless the caller had set it with
     /// [`WorktreeService::set_draining`]. With `force`, held leases do not
     /// block: the caller is expected to have drained and stopped the sessions.
-    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    pub async fn remove(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
         let inner = Arc::clone(&self.inner);
         ledger::detached(async move { inner.remove(id, force).await }).await
     }
@@ -1202,6 +1216,30 @@ impl Inner {
         }
     }
 
+    /// The answer for a worktree that is not in the index. Call it with the
+    /// index locked: boot fills the index before it sets `ready`.
+    fn unknown(&self, id: WorktreeId) -> ServiceError {
+        if *self.ready.borrow() {
+            return ServiceError::not_found(id);
+        }
+        let mut error = ServiceError::unavailable(format!(
+            "Fleet still loads the worktrees after its start; {id} is not loaded yet, try again"
+        ));
+        error.retry_after_ms = Some(5_000);
+        error
+    }
+
+    async fn worktree_row(&self, id: WorktreeId) -> ServiceResult<Option<Worktree>> {
+        if let Some(entry) = self.state.read().get(id) {
+            return Ok(Some(entry.row.clone()));
+        }
+        Ok(self
+            .deps
+            .store
+            .read(move |conn| fleet_store::worktrees::get(conn, id))
+            .await?)
+    }
+
     async fn project(&self, id: ProjectId) -> ServiceResult<Project> {
         self.deps
             .store
@@ -1239,6 +1277,24 @@ fn projects_only() -> fleet_protocol::event::SubscriptionFilter {
     }
 }
 
+/// The refusal `text`, with the Git command only in the message for the person:
+/// nobody else runs Git in Fleet's own copy. A quote is not safe to paste.
+fn missing_checkout(text: &str, mirror: &Path, path: &Path) -> ServiceError {
+    let mut person = format!("{text}. If its disk is not connected, connect it");
+    let run = format!(
+        "git --git-dir='{}' worktree remove '{}'",
+        mirror.display(),
+        path.display()
+    );
+    if run.matches('\'').count() == 4 && !text.contains(fleet_git::worktree::LOCKED) {
+        person += ". If you deleted the folder and need nothing from it, run: ";
+        person += &run;
+    }
+    let mut error = ServiceError::conflict(format!("{text}. Ask the person"));
+    error.for_person = Some(Box::new(ServiceError::conflict(person)));
+    error
+}
+
 /// Maps a git failure onto the wire error classes.
 pub(crate) fn map_git(e: GitError) -> ServiceError {
     match e {
@@ -1253,6 +1309,11 @@ pub(crate) fn map_git(e: GitError) -> ServiceError {
         }
         GitError::BadRef(r) => ServiceError::invalid(format!("unknown ref: {r}")),
         GitError::InvalidInput(m) => ServiceError::invalid(m),
+        GitError::MissingCheckout {
+            ref mirror,
+            ref path,
+            ..
+        } => missing_checkout(&e.to_string(), mirror, path),
         e @ GitError::Timeout { .. } => ServiceError::new(ErrorCode::Timeout, e.to_string()),
         other => ServiceError::internal(format!("git: {other}")),
     }
@@ -1291,5 +1352,22 @@ impl Inner {
             row.group = current.group;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quote_in_a_path_leaves_the_command_out() {
+        for text in ["text", fleet_git::worktree::LOCKED] {
+            for path in ["/a b", "/a'b"] {
+                let error = missing_checkout(text, Path::new("/m"), Path::new(path));
+                let person = error.for_person.unwrap().message;
+                let command = text == "text" && path == "/a b";
+                assert_eq!(person.contains("git --git-dir="), command, "{person}");
+            }
+        }
     }
 }

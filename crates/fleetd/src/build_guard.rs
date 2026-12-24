@@ -42,6 +42,7 @@ pub(crate) struct BuildSection {
     enabled: bool,
     ferric_home: Option<PathBuf>,
     incremental: bool,
+    prune_sweep: Option<bool>,
     jobs: Option<u32>,
     slots: Option<u32>,
 }
@@ -89,6 +90,7 @@ pub(crate) async fn prepare(
         #[cfg(not(unix))]
         {
             let _ = (paths, routing, &cfg.ferric_home, cfg.incremental);
+            let _ = cfg.prune_sweep;
             let error = AgentBuild::refusal("ferric build guard is not supported on this platform");
             tracing::error!(%error, "agent session opens are disabled");
             (AgentBuild::Unavailable(error), Vec::new())
@@ -200,6 +202,14 @@ async fn prepare_env(
         .unwrap_or(path)
         .into_string()
         .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
+    let mut env = Vec::new();
+    if !cfg.incremental {
+        env.push(("CARGO_INCREMENTAL".to_owned(), Some("0".to_owned())));
+    }
+    if let Some(sweep) = cfg.prune_sweep {
+        let value = if sweep { "1" } else { "0" };
+        env.push(("FERRIC_PRUNE_SWEEP".to_owned(), Some(value.to_owned())));
+    }
     let file = paths.home.join("claude-env.sh");
     write_claude_env(
         &paths.home,
@@ -207,10 +217,10 @@ async fn prepare_env(
         expected_home,
         &path,
         jobs,
-        cfg.incremental,
+        &env,
         retired_slots,
     )?;
-    let mut env = vec![
+    env.extend([
         ("FERRIC_HOME".to_owned(), Some(reported_home)),
         ("PATH".to_owned(), Some(path)),
         (
@@ -225,10 +235,7 @@ async fn prepare_env(
                     .to_owned(),
             ),
         ),
-    ];
-    if !cfg.incremental {
-        env.push(("CARGO_INCREMENTAL".to_owned(), Some("0".to_owned())));
-    }
+    ]);
     for &name in STALE_VARS {
         env.push((name.to_owned(), None));
     }
@@ -396,7 +403,7 @@ fn write_claude_env(
     ferric_home: &str,
     path: &str,
     jobs: Option<u32>,
-    incremental: bool,
+    overrides: &[(String, Option<String>)],
     retired_slots: &BTreeSet<String>,
 ) -> anyhow::Result<()> {
     let ferric_home = ferric_home.replace('\'', r"'\''");
@@ -411,8 +418,10 @@ fn write_claude_env(
     } else {
         writeln!(tmp, "unset CARGO_BUILD_JOBS")?;
     }
-    if !incremental {
-        writeln!(tmp, "export CARGO_INCREMENTAL='0'")?;
+    for (name, value) in overrides {
+        if let Some(value) = value {
+            writeln!(tmp, "export {name}='{value}'")?;
+        }
     }
     write!(tmp, "unset {}", STALE_VARS.join(" "))?;
     for name in retired_slots {

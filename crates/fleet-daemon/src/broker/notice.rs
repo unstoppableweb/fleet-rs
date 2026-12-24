@@ -17,7 +17,9 @@
 //! | being reopened | held; what settles during the reopen is news once it is over. A reopen that fails or is abandoned leaves what it loaded in memory, held, until the next settlement or reopen for that parent (at most its unread reports) |
 //!
 //! A held notice survives a restart (the `notified` column), and nobody
-//! resumes a user's parked tab just to tell it something. Reports a tab
+//! resumes a user's parked tab just to tell it something. One is news after an automatic
+//! restart: a delegate's wait ended with it, and its tab was idle then, so
+//! nothing else would start a turn there. Reports a tab
 //! missed while it was stopped or parked stay held when it is reopened
 //! without a turn; one that settles *during* a reopen is news once the
 //! reopen is over. Each batch has a [`Life`]: a delivery or turn that took
@@ -46,7 +48,7 @@ use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
-use super::settle::{DAEMON_RESTARTED, Outcome};
+use super::settle::{DAEMON_RESTARTED, DAEMON_RESTARTED_WAITING, Outcome};
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
 };
@@ -105,12 +107,23 @@ pub(super) enum Delivery {
 /// finish, fail or get stopped by anyone: it can simply be continued).
 fn restarted(e: &NoticeEntry) -> bool {
     e.status == DelegationStatus::Stopped
-        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED)
+        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED || waited(e))
+}
+
+/// Whether it waited then, with no turn of its own.
+pub(super) fn waited(e: &NoticeEntry) -> bool {
+    matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED_WAITING)
 }
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    let mut s = if restarted(e) {
+    let mut s = if waited(e) {
+        format!(
+            "delegate {} ({}) was waiting for its own delegates or background tasks \
+             when the daemon restarted",
+            e.title, e.child
+        )
+    } else if restarted(e) {
         format!(
             "delegate {} ({}) was interrupted before it finished: the daemon restarted",
             e.title, e.child
@@ -138,6 +151,9 @@ fn line(e: &NoticeEntry) -> String {
             "; its session is kept: call fleet_delegate_message to continue it, \
              or fleet_delegate_output to see how far it got",
         );
+        if waited(e) {
+            s.push_str(". Stored reports of its delegates come first in its next turn");
+        }
     } else {
         s.push_str("; call fleet_delegate_output for details");
     }
@@ -844,7 +860,7 @@ impl Inner {
             };
             let source = Some(Continuation::Report);
             match self.claim_continuation(attempt, source).await {
-                Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
+                Ok(claim) => *continuation = claim,
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
                     tracing::warn!(session = %parent, %error, "report continuation charge is unresolved");
@@ -1125,15 +1141,17 @@ impl Inner {
             }),
             started: Arc::clone(&started),
         };
-        let result = match tokio::time::timeout(
-            REPORT_STEER_BUDGET,
-            self.sessions.steer_reports(parent, request),
-        )
-        .await
-        {
+        let mut submission = std::pin::pin!(self.sessions.steer_reports(parent, request));
+        let result = match tokio::time::timeout(REPORT_STEER_BUDGET, &mut submission).await {
             Ok(Ok(result)) => result,
             _ if !started.swap(true, Ordering::AcqRel) => {
                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
+            }
+            Err(_) if method == steer::Method::CodexTransport => {
+                tracing::warn!(%parent, %turn, "Codex report steer not confirmed yet");
+                submission
+                    .await
+                    .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
             }
             _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
@@ -1157,9 +1175,20 @@ impl Inner {
                     Delivery::Retry
                 }
             }
+            ReportSteerOutcome::ReleasedWithoutEcho => {
+                let mut st = self.state.lock();
+                if let Some(batch) = st.notices_in(parent, life) {
+                    batch.retry_unconfirmed(entries);
+                } else {
+                    st.drop_reports(parent, entries);
+                }
+                Delivery::Later
+            }
+            _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
-                if let Some(stamp) = owner
+                if method == steer::Method::NativeWait
+                    && let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
                     self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
@@ -1607,6 +1636,9 @@ impl Inner {
 
     fn report_batch(&self, entries: &[NoticeEntry], kids: u32) -> String {
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));
+        if entries.iter().any(|entry| entry.retried) {
+            text.insert_str(0, "This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.\n");
+        }
         if self.delivery.get().is_some() {
             text.push('\n');
             text.push_str(REPORT_INSPECTION);
@@ -2317,6 +2349,7 @@ mod tests {
             status,
             title: title.into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(fleet_core::Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,

@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use self::plan::{Action, FleetView, Judged, Probe, ProjectIndex, judge};
+pub(crate) use self::wrapper::retire;
 use crate::ctx::RequestCtx;
 use crate::error::{ServiceError, ServiceResult};
 use crate::kernel::Deps;
@@ -163,10 +164,10 @@ impl ImportService {
     pub async fn scan(&self, kind: ImportSourceKind, root: &Path) -> ServiceResult<ImportPlan> {
         // Always afresh: this is what the user is about to choose from, and
         // it is what the applies that follow reuse.
-        let scan = self.read_source(kind, root, false).await?;
+        let (scan, home) = self.read_source(kind, root, false).await?;
         let probes = self.probe_projects(&scan.items, None).await;
         let view = self
-            .view(kind, needs_checkout_index(&probes), checkout_key)
+            .view(&scan, home, needs_checkout_index(&probes), checkout_key)
             .await?;
         let judged = judge(&view, &scan.items, &probes);
         let mut items: Vec<ImportItem> = judged.iter().map(Judged::to_item).collect();
@@ -221,8 +222,17 @@ impl ImportService {
         } else {
             Some(self.apply_lock.lock().await)
         };
-        let scan = self.read_source(kind, root, true).await?;
+        let (mut scan, mut home, reused) = self.read_source_checked(kind, root, true).await?;
         let wanted: HashSet<&str> = ids.iter().map(ImportItemId::as_str).collect();
+        if reused
+            && scan.items.iter().any(|item| {
+                wanted.contains(item.id.as_str())
+                    && item.unavailable.is_some()
+                    && matches!(item.intent, Intent::Skill(_))
+            })
+        {
+            (scan, home) = self.read_source(kind, root, false).await?;
+        }
         let wanted_at: HashSet<usize> = scan
             .items
             .iter()
@@ -232,7 +242,7 @@ impl ImportService {
             .collect();
         let probes = self.probe_projects(&scan.items, Some(&wanted_at)).await;
         let include_checkouts = needs_checkout_index(&probes);
-        let view = self.view(kind, include_checkouts, key_fn).await?;
+        let view = self.view(&scan, home, include_checkouts, key_fn).await?;
         let judged = judge(&view, &scan.items, &probes);
         let by_id: HashMap<&str, &Judged<'_>> =
             judged.iter().map(|j| (j.item.id.as_str(), j)).collect();
@@ -274,7 +284,7 @@ impl ImportService {
                 .collect();
             for (n, result) in indices
                 .into_iter()
-                .zip(self.add_skills(&run, &plugin, &group).await)
+                .zip(self.add_skills(&run, &view, &plugin, &group).await)
             {
                 results[n] = Some(result);
             }
@@ -344,7 +354,18 @@ impl ImportService {
         kind: ImportSourceKind,
         root: &Path,
         reuse: bool,
-    ) -> ServiceResult<Arc<SourceScan>> {
+    ) -> ServiceResult<(Arc<SourceScan>, PathBuf)> {
+        let (scan, home, _) = self.read_source_checked(kind, root, reuse).await?;
+        Ok((scan, home))
+    }
+
+    /// [`Self::read_source`], with whether an earlier scan was used again.
+    async fn read_source_checked(
+        &self,
+        kind: ImportSourceKind,
+        root: &Path,
+        reuse: bool,
+    ) -> ServiceResult<(Arc<SourceScan>, PathBuf, bool)> {
         require_absolute(root, "import root")?;
         if !fleet_import::is_valid_local_root(root) {
             return Err(ServiceError::invalid(
@@ -354,18 +375,23 @@ impl ImportService {
         let source = fleet_import::source_for(kind).ok_or_else(|| {
             ServiceError::unsupported(format!("this daemon cannot import from `{kind}`"))
         })?;
+        let home = tokio::fs::canonicalize(&self.deps.paths.home)
+            .await
+            .map_err(|error| ServiceError::internal(format!("resolving Fleet home: {error}")))?;
         let root = root.to_owned();
         let kept = reuse.then(|| self.kept_scan(kind, &root)).flatten();
-        let (source_scan, stamp) = {
+        let (source_scan, stamp, reused) = {
             let root = root.clone();
             tokio::task::spawn_blocking(move || {
                 let stamp = source.stamp(&root);
                 if let (Some((kept, was)), Some(now)) = (kept, stamp)
                     && was == now
                 {
-                    return Ok((kept, stamp));
+                    return Ok((kept, stamp, true));
                 }
-                source.scan(&root).map(|scan| (Arc::new(scan), stamp))
+                source
+                    .scan(&root)
+                    .map(|scan| (Arc::new(scan), stamp, false))
             })
             .await
             .map_err(|e| ServiceError::internal(format!("scan task failed: {e}")))?
@@ -383,18 +409,19 @@ impl ImportService {
             // migration parser must run on every plan/apply. Keep these items
             // out of CachedScan so edits under `$FLEET_HOME/imports` appear
             // even when Canopy's source scan is reused.
-            let staging = self.staging_dir(kind);
+            let staging = wrapper::source_dir(&home, kind.as_str());
             let scan = Arc::clone(&source_scan);
-            let migrations = tokio::task::spawn_blocking(move || {
-                fleet_import::canopy::mcp_migrations(&scan, &staging)
+            let (migrations, notes) = tokio::task::spawn_blocking(move || {
+                fleet_import::canopy::mcp_migrations_with_notes(&scan, &staging)
             })
             .await
             .map_err(|e| ServiceError::internal(format!("MCP migration scan failed: {e}")))?;
             let mut combined = (*source_scan).clone();
             combined.items.extend(migrations);
-            Ok(Arc::new(combined))
+            combined.notes.extend(notes);
+            Ok((Arc::new(combined), home, reused))
         } else {
-            Ok(source_scan)
+            Ok((source_scan, home, reused))
         }
     }
 
@@ -410,7 +437,8 @@ impl ImportService {
     /// What fleet has now.
     async fn view(
         &self,
-        kind: ImportSourceKind,
+        scan: &Arc<SourceScan>,
+        canonical_home: PathBuf,
         include_checkouts: bool,
         key_fn: fn(&Path) -> CheckoutKey,
     ) -> ServiceResult<FleetView> {
@@ -437,7 +465,7 @@ impl ImportService {
                 Ok(out)
             })
             .await?;
-        let plugins = self
+        let plugins: HashMap<_, _> = self
             .deps
             .plugins
             .list()
@@ -453,18 +481,25 @@ impl ImportService {
             .into_iter()
             .map(|entry| (entry.config.name.to_string(), entry))
             .collect();
-        let home = &self.deps.paths.home;
-        let canonical_home = tokio::fs::canonicalize(home)
-            .await
-            .unwrap_or_else(|_| home.clone());
+        let kind = scan.install.source;
         let configured_staging = self.staging_dir(kind);
         let ledger_home = canonical_home.clone();
+        let scan = Arc::clone(scan);
         let source = kind.as_str();
-        let ledger_index = tokio::task::spawn_blocking(move || {
-            wrapper::read_ledger_index_in_home(&ledger_home, source)
-        })
-        .await
-        .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
+        let (ledger_index, conflicts, plugins, configured_staging) =
+            tokio::task::spawn_blocking(move || {
+                let index = wrapper::read_ledger_index_in_home(&ledger_home, source);
+                let staging = index.staging_path.as_deref().unwrap_or(&configured_staging);
+                let conflicts =
+                    wrapper::conflicts(&ledger_home, &scan.items, &index.names, |name| {
+                        plugins.get(name).is_some_and(|entry| {
+                            wrapper::owns(entry, name, staging, &configured_staging)
+                        })
+                    });
+                (index, conflicts, plugins, configured_staging)
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
         let staging = ledger_index
             .staging_path
             .unwrap_or_else(|| wrapper::source_dir(&canonical_home, kind.as_str()));
@@ -490,6 +525,7 @@ impl ImportService {
             staging,
             configured_staging,
             ledgers: ledger_index.items,
+            conflicts,
             rejected_ledgers: ledger_index.rejected,
             staging_ledger_error: ledger_index.staging_error,
             home: canonical_home,
@@ -618,6 +654,28 @@ mod tests {
         Ok((kernel, lock))
     }
 
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:FLEET_TEST_LINK -Target $env:FLEET_TEST_TARGET | Out-Null",
+            ])
+            .env("FLEET_TEST_LINK", link)
+            .env("FLEET_TEST_TARGET", target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction creation failed: {status}");
+    }
+
     #[cfg(any(unix, windows))]
     use super::wrapper::tests::create_dir_link;
 
@@ -649,9 +707,13 @@ mod tests {
         }
 
         async fn view(&self) -> FleetView {
-            self.kernel
-                .imports
-                .view(ImportSourceKind::Canopy, false, checkout_key)
+            let imports = &self.kernel.imports;
+            let (scan, home) = imports
+                .read_source(ImportSourceKind::Canopy, &self.canopy, false)
+                .await
+                .unwrap();
+            imports
+                .view(&scan, home, false, checkout_key)
                 .await
                 .unwrap()
         }
@@ -710,6 +772,12 @@ mod tests {
             wrapper
         }
 
+        async fn skill_conflict(&self, ids: &[ImportItemId], want: &[&str]) {
+            self.assert_conflict(ids, want, &[]).await;
+            let dry = self.apply(ids, true).await;
+            assert_eq!(dry.results[0].outcome, ImportOutcome::Skipped);
+        }
+
         async fn assert_conflict(&self, ids: &[ImportItemId], want: &[&str], forbid: &[&str]) {
             let plan = self.scan().await;
             let report = self.apply(ids, false).await;
@@ -757,6 +825,147 @@ mod tests {
                 notes: Vec::new(),
             }),
         });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_import_and_removal_accept_parent_component_home() {
+        for linked in [false, true] {
+            let base = crate::test_tempdir::tempdir().unwrap();
+            let child = base.path().join("fleet/child");
+            std::fs::create_dir_all(&child).unwrap();
+            let home = if linked {
+                let link = base.path().join("home");
+                create_dir_link(&link, &child);
+                link
+            } else {
+                child.join("..")
+            };
+            let canopy = base.path().join("canopy");
+            write_sample_canopy(&canopy, &[]);
+            let (kernel, lock) = open_test_kernel(&home).await.unwrap();
+            let env = CanopyEnv {
+                kernel,
+                _lock: lock,
+                home,
+                canopy,
+                base,
+            };
+            let report = env
+                .apply(&[ImportItemId::from("skill:custom:app/demo")], false)
+                .await;
+            let result = &report.results[0];
+            assert_eq!(result.outcome, ImportOutcome::Imported, "{result:?}");
+            let name = result.fleet_ref.as_deref().unwrap();
+            let wrapper = env.home.join("imports/canopy").join(name);
+            assert!(wrapper.join("import.json").is_file());
+            env.kernel.deps.plugins.remove(name).await.unwrap();
+            assert!(!wrapper.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_conflict_after_failed_cleanup() {
+        use std::fs;
+
+        let env = CanopyEnv::open(&[], None).await;
+        let ids = [ImportItemId::from("skill:custom:app/demo")];
+        let path = "imports/canopy/canopy-custom-skills";
+        let skill = env.canopy.join("skills/custom%3Aapp/demo");
+        let faults = [skill.join("fail-cleanup"), skill.join("fail-open")];
+        for file in &faults {
+            fs::write(file, "fault").unwrap();
+        }
+        let first = env.apply(&ids, false).await;
+        assert_eq!(first.results[0].outcome, ImportOutcome::Failed);
+        let message = first.results[0].message.as_ref().unwrap();
+        for part in ["copying the skill", "cleaning up the batch", path] {
+            assert!(message.contains(part), "{message}");
+        }
+        for file in faults {
+            fs::remove_file(file).unwrap();
+        }
+        env.skill_conflict(&ids, &[path, "remove", "rescan"]).await;
+        fs::remove_dir_all(env.home.join(path)).unwrap();
+        let retry = env.apply(&ids, false).await;
+        assert_eq!(retry.results[0].outcome, ImportOutcome::Imported);
+    }
+
+    #[tokio::test]
+    async fn wrapper_checks_tree_and_manifest_before_import() {
+        use std::fs;
+
+        let env = CanopyEnv::open(&[], None).await;
+        let ids = [ImportItemId::from("skill:custom:app/demo")];
+        let first = env.apply(&ids, false).await;
+        assert_eq!(first.results[0].outcome, ImportOutcome::Imported);
+        let tree = env.home.join("imports/canopy/canopy-custom-skills/plugin");
+        let manifest = tree.join(".claude-plugin/plugin.json");
+        fs::rename(&manifest, tree.join("saved")).unwrap();
+        fs::create_dir(manifest).unwrap();
+        env.skill_conflict(&ids, &["staging path"]).await;
+        fs::rename(&tree, tree.with_extension("saved")).unwrap();
+        fs::write(tree, "not a directory").unwrap();
+        env.skill_conflict(&ids, &["staging path"]).await;
+    }
+
+    #[tokio::test]
+    async fn wrapper_lookup_respects_disk_case() {
+        use std::fs;
+
+        let env = CanopyEnv::open(&[], Some("imports")).await;
+        let staging = env.home.join("imports/canopy");
+        let name = "canopy-custom-skills";
+        let alias = staging.join("Canopy-Custom-Skills");
+        fs::create_dir(&alias).unwrap();
+        if !staging.join(name).try_exists().unwrap() {
+            eprintln!("skipping wrapper alias checks on a case-sensitive disk");
+            return;
+        }
+        let ids = [ImportItemId::from("skill:custom:app/demo")];
+        env.skill_conflict(&ids, &["rescan"]).await;
+        let saved = staging.join("saved");
+        fs::rename(&alias, &saved).unwrap();
+        assert_eq!(
+            env.apply(&ids, false).await.results[0].outcome,
+            ImportOutcome::Imported
+        );
+        fs::rename(staging.join(name), staging.join("original")).unwrap();
+        fs::rename(saved, &alias).unwrap();
+        env.skill_conflict(&ids, &["name differs"]).await;
+        assert!(env.kernel.deps.plugins.remove(name).await.is_err());
+        assert!(alias.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn wrapper_refuses_skills_junction() {
+        use std::fs;
+        use wrapper::tests::snapshot_tree as snapshot;
+
+        let env = CanopyEnv::open(&[], None).await;
+        let dir = env.canopy.join("skills/custom%3Aapp/second");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "---\nname: second\n---\n").unwrap();
+        let first = env
+            .apply(&[ImportItemId::from("skill:custom:app/demo")], false)
+            .await;
+        assert_eq!(first.results[0].outcome, ImportOutcome::Imported);
+        let staging = env.home.join("imports/canopy");
+        let skills = staging.join("canopy-custom-skills/plugin/skills");
+        let outside = env.base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), "keep").unwrap();
+        crate::win_fs::create_test_junction(&skills.join("demo/linked"), &outside);
+        let before = (snapshot(&staging), snapshot(&outside));
+        let catalog = env.kernel.deps.plugins.list().await.unwrap();
+        let second = env
+            .apply(&[ImportItemId::from("skill:custom:app/second")], false)
+            .await;
+        assert_eq!((snapshot(&staging), snapshot(&outside)), before);
+        assert_eq!(env.kernel.deps.plugins.list().await.unwrap(), catalog);
+        assert_eq!(second.results[0].outcome, ImportOutcome::Failed);
     }
 
     #[cfg(windows)]
@@ -994,6 +1203,16 @@ mod tests {
         );
         env.assert_conflict(&both, &["import.json", "1 MiB"], &[])
             .await;
+        let plugins = &env.kernel.deps.plugins;
+        let catalog = plugins.list().await.unwrap();
+        let snapshot = || wrapper::tests::snapshot_tree(&env.home.join("imports/canopy"));
+        let before = snapshot();
+        for name in [skill_plugin.as_str(), "canopy-mcp-search"] {
+            let error = plugins.remove(name).await.unwrap_err().message;
+            assert!(error.contains("import.json") && error.contains("move aside"));
+            assert_eq!(plugins.list().await.unwrap(), catalog);
+            assert_eq!(snapshot(), before);
+        }
 
         // 4. RefusedLink.
         let outside_a = env.base.path().join("outside-mcp-wrap");
@@ -1097,12 +1316,12 @@ mod tests {
         ] {
             std::fs::write(skill_wrapper.join("import.json"), payload).unwrap();
             let err = wrapper::stage_skills(
-                &env.home,
+                &env.home.canonicalize().unwrap(),
                 "canopy",
                 &skill_plugin,
                 "desc",
                 std::slice::from_ref(&skill_input),
-                None,
+                wrapper::Target::Owned(fleet_plugins::FileMap::new()),
             )
             .unwrap_err();
             assert!(err.contains(expected_msg), "{err}");
@@ -1179,6 +1398,172 @@ mod tests {
         let after = env.view().await;
         assert!(after.staging.ends_with(&expected_suffix));
         assert!(after.is_owned(&after.plugins["canopy-mcp-search"], "canopy-mcp-search"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_plan_surfaces_mcp_staging_warnings() {
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let (kernel, lock) = open_test_kernel(base.path()).await.unwrap();
+
+        let canopy_root = base.path().join("canopy-root");
+        std::fs::create_dir_all(canopy_root.join("workspaces")).unwrap();
+        std::fs::write(
+            canopy_root.join("workspaces").join("index.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+        .unwrap();
+
+        let staging = kernel.deps.paths.home.join("imports").join("canopy");
+        let outside = base.path().join("outside-wrapper");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("import.json"),
+            r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#,
+        )
+        .unwrap();
+        make_junction(&staging.join("canopy-mcp-linked"), &outside);
+
+        let plan = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy_root)
+            .await
+            .unwrap();
+        assert!(
+            plan.notes.iter().any(|n| {
+                n.text
+                    == "mcp-migrations/canopy-mcp-linked: is a symbolic link, which fleet does not follow; skipped"
+            }),
+            "{:?}",
+            plan.notes
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_apply_rechecks_cached_unreadable_skill_descriptor() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let base = crate::test_tempdir::tempdir().unwrap();
+        let (kernel, lock) = open_test_kernel(base.path()).await.unwrap();
+        let canopy_root = base.path().join("canopy-root");
+        let source_dir = canopy_root.join("skills").join("custom%3Aapp");
+        let skill_dir = source_dir.join("recovering");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(canopy_root.join("workspaces")).unwrap();
+        std::fs::write(
+            canopy_root.join("workspaces").join("index.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+        .unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "---\nname: recovered-member\n---\nbody\n").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&skill_md)
+            .unwrap();
+        let plan = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy_root)
+            .await
+            .unwrap();
+        let item = plan
+            .items
+            .iter()
+            .find(|item| item.name == "recovering")
+            .unwrap();
+        assert_eq!(item.state, ImportState::Unavailable);
+        let skill_id = item.id.clone();
+        drop(held);
+
+        let ctx = RequestCtx::internal();
+        let opts = |dry_run| ImportOptions {
+            dry_run,
+            attach_worktrees: false,
+        };
+        let dry = kernel
+            .imports
+            .apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &canopy_root,
+                vec![skill_id.clone()],
+                opts(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dry.results[0].outcome,
+            ImportOutcome::WouldImport,
+            "{:?}",
+            dry.results[0]
+        );
+        let applied = kernel
+            .imports
+            .apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &canopy_root,
+                vec![skill_id],
+                opts(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.results[0].outcome,
+            ImportOutcome::Imported,
+            "{:?}",
+            applied.results[0]
+        );
+
+        // Removing a nested link inside a cached unavailable skill recovers on apply.
+        let linked_skill = source_dir.join("unlinked");
+        let outside = base.path().join("outside-nested");
+        std::fs::create_dir_all(&linked_skill).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(linked_skill.join("SKILL.md"), "body\n").unwrap();
+        let nested_link = linked_skill.join("nested");
+        make_junction(&nested_link, &outside);
+
+        let plan2 = kernel
+            .imports
+            .scan(ImportSourceKind::Canopy, &canopy_root)
+            .await
+            .unwrap();
+        let unlinked_item = plan2
+            .items
+            .iter()
+            .find(|item| item.name == "unlinked")
+            .unwrap();
+        assert_eq!(unlinked_item.state, ImportState::Unavailable);
+        std::fs::remove_dir(&nested_link).unwrap();
+        let recovered = kernel
+            .imports
+            .apply(
+                &ctx,
+                ImportSourceKind::Canopy,
+                &canopy_root,
+                vec![unlinked_item.id.clone()],
+                opts(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.results[0].outcome,
+            ImportOutcome::WouldImport,
+            "{:?}",
+            recovered.results[0]
+        );
+
+        kernel.deps.shutdown.cancel();
+        drop((kernel, lock));
     }
 
     #[cfg(windows)]

@@ -22,8 +22,9 @@ use fleet_protocol::{
     RequestBody, ResponseBody, ServerMessage, SessionProof, SubscriptionFilter,
 };
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
+
+use crate::ipc::{self, IpcStream};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -62,9 +63,7 @@ impl Daemon {
     }
 
     async fn challenge(&self, kind: ClientKind) -> (Wire, Nonce) {
-        let io = UnixStream::connect(&self.paths.socket)
-            .await
-            .expect("connect");
+        let io = ipc::connect_paths(&self.paths).await.expect("connect");
         let mut wire = Wire(Framed::new(io, ClientCodec::new(Codec::MessagePack)));
         wire.0
             .send(ClientMessage::Hello(Hello {
@@ -120,7 +119,7 @@ impl Daemon {
     }
 }
 
-struct Wire(Framed<UnixStream, ClientCodec>);
+struct Wire(Framed<IpcStream, ClientCodec>);
 
 impl Wire {
     async fn recv(&mut self) -> ServerMessage {

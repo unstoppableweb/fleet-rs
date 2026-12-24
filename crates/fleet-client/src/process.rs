@@ -36,35 +36,12 @@ pub(crate) async fn wait_for_exit(pid: u32, timeout: Duration) -> Result<()> {
 
 #[cfg(windows)]
 mod win {
-    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
-    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     use super::{ClientError, Duration, Result};
 
-    fn open_proc(pid: u32) -> std::result::Result<OwnedHandle, u32> {
-        if pid == 0 {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        // SAFETY: `OpenProcess` (`QUERY_LIMITED | SYNCHRONIZE` = 0x0010_1000) returns null or handle.
-        let raw = unsafe { OpenProcess(0x0010_1000, 0, pid) };
-        if raw.is_null() {
-            // SAFETY: Reads thread-local Win32 error set by `OpenProcess`.
-            return Err(unsafe { GetLastError() });
-        }
-        // SAFETY: `raw` is a fresh non-null handle returned by `OpenProcess`.
-        Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
-    }
-    pub(crate) fn is_alive(pid: u32) -> bool {
-        match open_proc(pid) {
-            // SAFETY: `h` is a valid process handle with `SYNCHRONIZE`.
-            Ok(h) => unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 0) != WAIT_OBJECT_0 },
-            Err(err) => err != ERROR_INVALID_PARAMETER,
-        }
-    }
-    pub(crate) fn open_exit_handle(pid: u32) -> Option<OwnedHandle> {
-        open_proc(pid).ok()
-    }
     pub(crate) fn is_handle_exited(h: BorrowedHandle<'_>) -> bool {
         // SAFETY: `h` is a valid open process handle with `SYNCHRONIZE`.
         unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 0) == WAIT_OBJECT_0 }
@@ -94,16 +71,6 @@ mod win {
         timeout: Duration,
     ) -> Result<()> {
         wait_until_deadline(dl, timeout, || is_handle_exited(h)).await
-    }
-    pub(crate) async fn wait_for_exit_until(
-        pid: u32,
-        dl: tokio::time::Instant,
-        timeout: Duration,
-    ) -> Result<()> {
-        if pid == 0 {
-            return Ok(());
-        }
-        wait_until_deadline(dl, timeout, || !is_alive(pid)).await
     }
     #[cfg(test)]
     pub(crate) async fn wait_for_exit_handle(h: BorrowedHandle<'_>, t: Duration) -> Result<()> {
@@ -144,9 +111,7 @@ mod win {
 #[cfg(all(windows, test))]
 pub(crate) use win::wait_for_exit_handle;
 #[cfg(windows)]
-pub(crate) use win::{
-    is_handle_exited, open_exit_handle, wait_for_exit_handle_until, wait_for_exit_until,
-};
+pub(crate) use win::{is_handle_exited, wait_for_exit_handle_until};
 
 /// Polls until process `pid` no longer exists.
 #[cfg(not(any(unix, windows)))]

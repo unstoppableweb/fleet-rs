@@ -2,7 +2,7 @@
 //! state and the daemon status, and is the only place bridge updates are
 //! applied.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,6 +142,13 @@ pub struct AddedProject {
     pub result: Result<ProjectId, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanDismissal {
+    pub session: SessionId,
+    pub request: fleet_core::RequestId,
+    pub listed: bool,
+}
+
 /// A floating surface a view asked for. The workspace builds it and clears the
 /// request, so views never need a window to open one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,6 +239,7 @@ pub enum OverlayRequest {
     /// The confirmation before a harness handoff that stops background work
     /// (the target is staged in [`AppState::handoff_confirm`]).
     ConfirmHandoff,
+    ConfirmDismissPlan(PlanDismissal),
     /// The confirmation that removes a session (stops it and its delegates,
     /// then hides it).
     ConfirmRemoveSession {
@@ -550,6 +558,9 @@ pub struct AppState {
     /// per refused session, dropped when its row turns Focus Mode on or the
     /// session goes away.
     focus_refused: HashMap<SessionId, crate::model::FocusRefusal>,
+    /// Worktrees whose removal without force was sent and that still exist:
+    /// their dialog offers force, because the daemon may have refused.
+    removal_tried: HashSet<WorktreeId>,
     /// New connections made so far: a Focus Mode request names the one it
     /// went out on.
     conn_count: u64,
@@ -924,6 +935,7 @@ impl AppState {
             session: None,
             usage_dismissed: HashMap::new(),
             focus_refused: HashMap::new(),
+            removal_tried: HashSet::new(),
             conn_count: 0,
             action_error: None,
             interrupted_queued: None,
@@ -1416,6 +1428,15 @@ impl AppState {
                     self.fail_on_page(message);
                     true
                 }
+                Update::RemovalWarning(message) => {
+                    // No clock: it stays until the person closes it.
+                    self.toasts.push(
+                        crate::model::ToastTone::Attention,
+                        "Worktree removal".into(),
+                        Some(message),
+                    );
+                    true
+                }
                 Update::InterruptedQueued(count) => {
                     self.interrupted_queued = (count > 0).then_some(count);
                     true
@@ -1558,6 +1579,8 @@ impl AppState {
         changed |= self.clear_stale_error();
         changed |= self.sync_session(cx);
         changed |= self.sync_focus();
+        self.removal_tried
+            .retain(|id| self.model.worktree(*id).is_some());
         if !self.focus_refused.is_empty() {
             let expired: Vec<SessionId> = self
                 .focus_refused
@@ -1700,6 +1723,41 @@ impl AppState {
             }
         }
         self.session = None;
+    }
+
+    pub(crate) fn plan_dismissal(&self, session: SessionId) -> Option<PlanDismissal> {
+        let row = self.model.session(session)?;
+        let request = row.unanswered_plan?;
+        let slot = self.session.as_ref()?;
+        if !matches!(&self.conn, ConnState::Connected(daemon) if daemon.dismiss_plan)
+            || row.kind() != crate::model::StateKind::Stopped
+            || self.session_page() != Some(session)
+            || slot.id() != session
+            || *slot.phase() != Phase::Ready
+            || slot.answering().is_some()
+        {
+            return None;
+        }
+        let offer = slot.approvals().iter().find(|offer| offer.id == request);
+        if offer.is_some_and(|offer| offer.subject.plan().is_none()) {
+            return None;
+        }
+        Some(PlanDismissal {
+            session,
+            request,
+            listed: offer.is_some(),
+        })
+    }
+
+    pub(crate) fn request_plan_dismissal(
+        &mut self,
+        plan: PlanDismissal,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.plan_dismissal(plan.session) == Some(plan) {
+            self.overlay = Some(OverlayRequest::ConfirmDismissPlan(plan));
+            cx.notify();
+        }
     }
 
     pub fn sync_session(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -1999,6 +2057,12 @@ impl AppState {
                 self.messages_in_flight.push(*session);
                 cx.notify();
             }
+            Action::RemoveWorktree {
+                worktree,
+                force: false,
+            } => {
+                self.removal_tried.insert(*worktree);
+            }
             _ => {}
         }
         #[cfg(any(test, feature = "headless"))]
@@ -2006,6 +2070,11 @@ impl AppState {
         if let Some(bridge) = cx.try_global::<Bridge>() {
             bridge.act(action);
         }
+    }
+
+    /// Whether a removal of `worktree` without force was sent before.
+    pub(crate) fn removal_tried(&self, worktree: WorktreeId) -> bool {
+        self.removal_tried.contains(&worktree)
     }
 
     /// Takes the daemon's answer to the message sent to `session`, if one

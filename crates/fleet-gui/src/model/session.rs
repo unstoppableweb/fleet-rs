@@ -152,6 +152,7 @@ pub struct SessionRow {
     /// (`Session.pending_plan`): the session needs them though no turn is
     /// blocked.
     pub awaits_plan: bool,
+    pub unanswered_plan: Option<fleet_core::RequestId>,
     /// The session's last turn failed (`Session.last_turn`): it is idle, but
     /// not because it finished its work.
     pub last_turn_failed: bool,
@@ -203,6 +204,10 @@ impl From<Session> for SessionRow {
                 .map_or(0, crate::transcript::text::hash_of),
             has_history: s.last_turn.is_some(),
             awaits_plan: s.pending_plan.is_some(),
+            unanswered_plan: s
+                .pending_plan
+                .filter(|plan| plan.implementing.is_none() && plan.claim.is_none())
+                .map(|plan| plan.request),
             last_turn_failed: s
                 .last_turn
                 .is_some_and(|l| matches!(l.outcome, TurnOutcome::Failed { .. })),
@@ -299,6 +304,12 @@ impl SessionRow {
         fleet_core::model::plan_needs_answer(self.awaits_plan, &self.state)
     }
 
+    /// This session needs an answer, independent of its delegates.
+    #[must_use]
+    pub const fn needs_you(&self) -> bool {
+        matches!(self.kind(), StateKind::AwaitingApproval) || self.needs_plan_answer()
+    }
+
     /// Whether the session is failed, or idle after a turn that failed: what
     /// the sidebar's "Idle Agents" row flags so a failure folded into it is
     /// still seen.
@@ -389,7 +400,7 @@ impl Counts {
         let state = Self::of(&row.state);
         Self {
             background: u32::from(row.has_background()),
-            attention: state.attention | u32::from(row.needs_plan_answer()),
+            attention: u32::from(row.needs_you()),
             ..state
         }
     }

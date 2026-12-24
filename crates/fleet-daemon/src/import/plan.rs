@@ -39,6 +39,7 @@ pub(super) struct FleetView {
     pub(super) configured_staging: PathBuf,
     /// `item id -> wrapper plugin` from the staging ledgers.
     pub(super) ledgers: HashMap<String, String>,
+    pub(super) conflicts: HashMap<String, String>,
     /// Wrapper plugins whose directory or staging ledger was rejected.
     pub(super) rejected_ledgers: BTreeMap<String, WrapperRejection>,
     /// Set when the staging directory itself could not be opened safely.
@@ -130,9 +131,7 @@ fn insert_smallest(map: &mut HashMap<String, String>, key: &str, plugin: &str) {
 
 impl FleetView {
     pub(super) fn is_owned(&self, entry: &PluginEntry, name: &str) -> bool {
-        matches!(&entry.source, PluginSource::Path { path, .. }
-            if path == &self.staging.join(name).join("plugin")
-                || path == &self.configured_staging.join(name).join("plugin"))
+        super::wrapper::owns(entry, name, &self.staging, &self.configured_staging)
     }
 
     /// Returns a conflict message if a staging-directory error or rejected
@@ -227,25 +226,34 @@ pub(super) struct Probe {
 }
 
 #[cfg(windows)]
+fn read_origin_bytes(cfg: Option<&[u8]>) -> attach::OriginRead {
+    cfg.and_then(|b| std::str::from_utf8(b).ok())
+        .map_or(attach::OriginRead::NeedsGit, attach::origin_from_config)
+}
+
+#[cfg(windows)]
 async fn probe_windows_start(
     repo: &Path,
     override_drive: Option<fn(u8) -> bool>,
-    read_origin: impl FnOnce(&Path) -> attach::OriginRead + Send + 'static,
+    read_origin: impl FnOnce(&Path, Option<&[u8]>) -> attach::OriginRead + Send + 'static,
 ) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
     let owned = repo.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
-        let (canon, key) = crate::projects::resolve_local_checkout(&owned, override_drive)?;
-        let read = read_origin(&canon);
+        let (canon, key, cfg) =
+            crate::projects::resolve_local_checkout_with_config(&owned, override_drive)?;
+        let read = read_origin(&canon, cfg.as_deref());
         Ok::<_, std::io::Error>((canon, key, read))
     })
     .await;
     match res {
         Ok(Ok(ok)) => Ok(ok),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Some(
-            "The checkout path must stay on a non-removable local drive".to_owned(),
+        Ok(Err(e)) => Err(Some(
+            fleet_import::windows_checkout_refusal(&e).map_or_else(
+                || format!("Cannot inspect checkout path: {e}"),
+                str::to_owned,
+            ),
         )),
-        Ok(Err(e)) => Err(Some(format!("Cannot inspect checkout path: {e}"))),
         Err(_) => Err(Some("Cannot inspect checkout path".to_owned())),
     }
 }
@@ -254,7 +262,7 @@ async fn probe_windows_start(
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     #[cfg(windows)]
     let (canonical, checkout_key, read) =
-        match probe_windows_start(repo, None, attach::read_origin_url).await {
+        match probe_windows_start(repo, None, |_, c| read_origin_bytes(c)).await {
             Ok((c, k, r)) => (Some(c), Some(k), r),
             Err(unavailable) => {
                 return Probe {
@@ -748,6 +756,9 @@ fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent)
             wrapper_rejection_reason(&intent.plugin, rejection, &action, true),
         );
     }
+    if let Some(reason) = view.conflicts.get(&intent.plugin) {
+        return Judged::settled(item, ImportState::Conflict, reason.clone());
+    }
     if let Some(entry) = view.plugins.get(&intent.plugin) {
         let in_catalog = entry
             .inventory
@@ -1039,6 +1050,7 @@ mod tests {
                 .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
                 .collect(),
             rejected_ledgers: BTreeMap::new(),
+            conflicts: HashMap::new(),
             staging_ledger_error: None,
             home: PathBuf::from("/fleet"),
             seeding: false,
@@ -1253,7 +1265,7 @@ mod tests {
         ] {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, drive_fn, move |_| {
+            let unavailable = probe_windows_start(path, drive_fn, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
@@ -1278,6 +1290,108 @@ mod tests {
             assert_eq!(judged[0].state, ImportState::Unavailable);
             assert!(matches!(judged[0].action, Action::None));
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_probe_rejects_disallowed_gitdir_and_commondir_before_git() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let unc = r"\\192.0.2.1\share\repo\.git";
+
+        // Checkout with `.git` file pointing `gitdir:` to UNC.
+        let bad_gitdir = tmp.path().join("bad_gitdir");
+        std::fs::create_dir_all(&bad_gitdir).unwrap();
+        std::fs::write(bad_gitdir.join(".git"), format!("gitdir: {unc}\n")).unwrap();
+
+        // Checkout with `.git` file pointing to local admin dir whose `commondir` points to UNC.
+        let bad_common = tmp.path().join("bad_common");
+        let bad_admin = tmp.path().join("bad_admin");
+        std::fs::create_dir_all(&bad_common).unwrap();
+        std::fs::create_dir_all(&bad_admin).unwrap();
+        std::fs::write(bad_common.join(".git"), "gitdir: ../bad_admin\n").unwrap();
+        std::fs::write(bad_admin.join("commondir"), format!("{unc}\n")).unwrap();
+
+        // Checkout with `.git` file pointing `gitdir:` to a junction redirecting to UNC.
+        let junc_unc = tmp.path().join("junc_unc");
+        crate::win_fs::tests::create_raw_ntfs_junction(
+            &junc_unc,
+            r"\??\UNC\192.0.2.1\share\repo",
+            r"\\192.0.2.1\share\repo",
+        )
+        .unwrap();
+        let bad_junc_gitdir = tmp.path().join("bad_junc_gitdir");
+        std::fs::create_dir_all(&bad_junc_gitdir).unwrap();
+        std::fs::write(bad_junc_gitdir.join(".git"), "gitdir: ../junc_unc\n").unwrap();
+
+        let bad_cfg = tmp.path().join("bad_cfg");
+        std::fs::create_dir_all(bad_cfg.join(".git")).unwrap();
+        std::fs::write(bad_cfg.join(".git/config"), "[include]\n\tpath = other\n").unwrap();
+
+        let v = view(&[]);
+        for path in [&bad_gitdir, &bad_common, &bad_junc_gitdir, &bad_cfg] {
+            let hit = Arc::new(AtomicBool::new(false));
+            let h = Arc::clone(&hit);
+            let unavailable = probe_windows_start(path, None, move |_, _| {
+                h.store(true, Ordering::Release);
+                attach::OriginRead::NoOrigin
+            })
+            .await
+            .unwrap_err();
+            let expected = if path == &bad_cfg {
+                fleet_import::WINDOWS_GIT_CONFIG_ERROR
+            } else {
+                "The checkout path must stay on a non-removable local drive"
+            };
+            assert_eq!(unavailable.as_deref(), Some(expected));
+            assert!(!hit.load(Ordering::Acquire));
+            let res = Probe {
+                unavailable,
+                ..Probe::default()
+            };
+            let mut item = mcp_item("project:git", "git");
+            item.kind = fleet_core::import::ImportItemKind::Project;
+            item.intent = Intent::Project(ProjectIntent {
+                name: "git".to_owned(),
+                repo: Some(path.clone()),
+                managed_by_source: false,
+                remote_hint: None,
+                worktrees: Vec::new(),
+            });
+            let items = [item];
+            let judged = judge(&v, &items, &HashMap::from([(0, res)]));
+            assert_eq!(judged[0].state, ImportState::Unavailable);
+            assert!(matches!(judged[0].action, Action::None));
+        }
+
+        // Valid relative linked worktree (`gitdir` + `commondir`) passes probe precheck cleanly.
+        let ok_repo = tmp.path().join("ok_repo");
+        let ok_admin = ok_repo.join(".git").join("worktrees").join("wt1");
+        let ok_wt = tmp.path().join("ok_wt");
+        std::fs::create_dir_all(&ok_admin).unwrap();
+        std::fs::create_dir_all(&ok_wt).unwrap();
+        std::fs::write(
+            ok_wt.join(".git"),
+            "gitdir: ../ok_repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(ok_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            ok_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
+        )
+        .unwrap();
+        let (_, _, read) = probe_windows_start(&ok_wt, None, |_, c| read_origin_bytes(c))
+            .await
+            .unwrap();
+        assert_eq!(
+            read,
+            attach::OriginRead::Url("https://example.invalid/o/r.git".to_owned())
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, TurnOutcome, Usage, UsageScope,
 };
+use fleet_core::session_credential::{cut_end, push_capped};
 use serde_json::Value;
 
 use crate::wire::{
@@ -204,9 +205,9 @@ pub(crate) fn title_for(name: &str, input: &Value) -> String {
 /// First line of `s`, at most `max` characters, with an ellipsis when cut.
 pub(crate) fn one_line(s: &str, max: usize) -> String {
     let first = s.lines().next().unwrap_or("");
-    let cut = first.chars().count() > max || s.lines().nth(1).is_some();
-    let mut out: String = first.chars().take(max).collect();
-    if cut {
+    let cut = first.char_indices().nth(max).map(|(at, _)| at);
+    let mut out = first[..cut.map_or(first.len(), |at| cut_end(first, at))].to_owned();
+    if cut.is_some() || s.lines().nth(1).is_some() {
         out.push('\u{2026}');
     }
     out
@@ -456,10 +457,8 @@ impl Normalizer {
                     ("text_delta", SlotKind::Text) => delta.text.as_deref(),
                     ("thinking_delta", SlotKind::Thinking) => {
                         let t = delta.thinking.as_deref();
-                        if let Some(t) = t
-                            && slot.streamed.len() < MAX_REASONING_BYTES
-                        {
-                            slot.streamed.push_str(t);
+                        if let Some(t) = t {
+                            push_capped(&mut slot.streamed, t, MAX_REASONING_BYTES);
                         }
                         t
                     }
@@ -1136,12 +1135,18 @@ mod tests {
     fn unknown_tool_result_is_kept_and_subagent_free() {
         let mut n = Normalizer::default();
         let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_zz","content":"late","is_error":true}]}}"#;
-        let out = feed(&mut n, &[line.to_owned()], TurnId::new());
+        let foreign = fleet_core::SessionId::new();
+        let line = line.replace("late", &format!("late {foreign}.{}", "d".repeat(64)));
+        let out = feed(&mut n, &[line], TurnId::new());
         let its = items(&out);
         assert_eq!(its.len(), 1);
-        assert!(
-            matches!(&its[0].body, ItemBody::ToolCall(c) if c.status == ToolStatus::Failed && c.output.as_deref() == Some("late"))
-        );
+        let mut item = its[0].clone();
+        fleet_core::session_credential::item(&mut item);
+        let ItemBody::ToolCall(call) = item.body else {
+            panic!("expected tool")
+        };
+        assert_eq!(call.status, ToolStatus::Failed);
+        assert_eq!(call.output.unwrap(), format!("late {foreign}.[redacted]"));
     }
 
     #[test]

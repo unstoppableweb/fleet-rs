@@ -32,13 +32,14 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
                 return Err(error);
             }
             // Keep the daemon's refusal text unchanged.
-            let daemon = error
+            let daemon = match error
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<ClientError>())
-                .and_then(|error| match error {
-                    ClientError::Daemon(error) => Some(error),
-                    _ => None,
-                });
+            {
+                Some(ClientError::StartDisabled(_)) => return Err(error),
+                Some(ClientError::Daemon(error)) => Some(error),
+                _ => None,
+            };
             let message =
                 daemon.map_or_else(|| format!("{error:#}"), |error| error.message.clone());
             if ctx.json {

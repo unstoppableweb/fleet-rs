@@ -54,6 +54,46 @@ env:
 # `linux (headless crates)` that `needs` the shards.
 
 jobs:
+  extension-inputs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if git diff --quiet --no-renames "$BASE" HEAD -- crates/fleet-ext-host/ \
+            crates/fleet-protocol/ crates/fleet-core/ wit/fleet-extension.wit \
+            Cargo.toml Cargo.lock rust-toolchain.toml .cargo/ clippy.toml rustfmt.toml \
+            .github/workflows/ci.yml; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  fleet-ext-host:
+    needs: extension-inputs
+    if: needs.extension-inputs.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - run: cargo fmt -p fleet-ext-host --check
+      - run: cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings
+      - run: cargo test --locked -p fleet-ext-host
+
   # Format and lint on their own runner so they report in minutes and do not
   # add to the test job's critical path.
   # Budget, measured: ~2 min warm, ~9 min cold. Timeout 20.
@@ -91,19 +131,51 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
-      - run: cargo fmt --all --check
+      - name: Check extension worker isolation
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+          import tomllib
+
+          metadata = json.loads(subprocess.check_output([
+              'cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'
+          ]))
+          for package in metadata['packages']:
+              name = package['name']
+              if name == 'fleet-ext-host' and package['id'] in metadata['workspace_default_members']:
+                  raise SystemExit('fleet-ext-host must not be a default member')
+              for dependency in package['dependencies']:
+                  target = dependency['name']
+                  if target == 'fleet-ext-host' or (target == 'wasmtime' and name != 'fleet-ext-host'):
+                      raise SystemExit(f'{name} must not depend on {target}')
+          for package in tomllib.loads(Path('Cargo.lock').read_text())['package']:
+              name = package['name']
+              if name in ('fleet-ext-host', 'wasmtime', 'wasmtime-environ') or name.startswith('wasmtime-internal-'):
+                  continue
+              if any(dep.split()[0] == 'wasmtime' for dep in package.get('dependencies', [])):
+                  raise SystemExit(f'{name} must not depend on wasmtime in Cargo.lock')
+          if 'fleet-ext-host' in Path('scripts/build.sh').read_text():
+              raise SystemExit('scripts/build.sh must not package fleet-ext-host')
+          PY
+      - name: Check workspace formatting
+        shell: bash
+        run: |
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name != "fleet-ext-host") | "--package=" + .name' |
+            xargs cargo fmt --check
       # required-features keeps these ignored-only targets out of default test
       # builds. Lint them here so opt-in coverage still compiles on every PR.
       - run: >-
-          cargo clippy --workspace --exclude fleet-gui --all-targets --features
+          cargo clippy --workspace --exclude fleet-gui --exclude fleet-ext-host --all-targets --features
           fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live
 
   # Budget, measured: ~23 min with a warm cache (disk 1, build 7, tests 15) and
   # ~36 min cold (build 19): the first run after a Cargo.lock or env change
   # rebuilds the ~500 CPU-s of dependencies. Timeout 60 is 1.6x the cold case.
   # It was 43-59 min before.
-  linux:
-    name: linux (headless crates)
+  linux-workspace:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -127,13 +199,34 @@ jobs:
           cache-on-failure: true
       # Split so the step durations show where the time goes.
       - name: Build tests
-        run: cargo test --workspace --exclude fleet-gui --no-run
+        run: cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --no-run
       - name: Run tests
-        run: cargo test --workspace --exclude fleet-gui --no-fail-fast
+        run: cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --no-fail-fast
       # The headroom left for the cache save that follows.
       - name: Disk after the build
         if: always()
         run: df -h /
+
+  linux:
+    name: linux (headless crates)
+    needs: [linux-workspace, extension-inputs, fleet-ext-host]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require workspace and applicable worker checks
+        env:
+          WORKSPACE: ${{ needs.linux-workspace.result }}
+          FILTER: ${{ needs.extension-inputs.result }}
+          CHANGED: ${{ needs.extension-inputs.outputs.changed }}
+          WORKER: ${{ needs.fleet-ext-host.result }}
+        run: |
+          test "$WORKSPACE" = success
+          test "$FILTER" = success
+          case "$CHANGED:$WORKER" in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac
 
   # Budget: expected ~1-2 min, timeout 15.
   deny:

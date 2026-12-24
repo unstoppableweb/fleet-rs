@@ -50,6 +50,8 @@ struct Batch {
     project: Project,
     /// Common dir of the project's local repository, if it has one.
     local_common: Option<PathBuf>,
+    #[cfg(windows)]
+    local_common_err: Option<ServiceError>,
     /// `$FLEET_HOME` and the runtime dir.
     fleet_dirs: Vec<PathBuf>,
 }
@@ -91,6 +93,16 @@ impl AttachItem {
         }
     }
 }
+#[cfg(windows)]
+async fn resolve_windows_checkout(path: &Path) -> std::io::Result<PathBuf> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::projects::resolve_local_checkout(&owned, None).map(|(canon, _)| canon)
+    })
+    .await
+    .map_err(|_| std::io::Error::other("cannot inspect checkout path"))?
+}
+
 impl Inner {
     /// Candidates of `project`: the worktrees of its local repository.
     pub(super) async fn discover(
@@ -104,6 +116,10 @@ impl Inner {
                 project.slug
             ))
         })?;
+        #[cfg(windows)]
+        let repo = resolve_windows_checkout(&repo)
+            .await
+            .map_err(|e| crate::projects::checkout_io_error(&repo, &e))?;
         let entries = attach::list(&self.deps.git, &repo, Priority::Interactive)
             .await
             .map_err(map_git)?;
@@ -180,12 +196,15 @@ impl Inner {
                 retry_after_ms: e.retry_after_ms,
                 holder: e.holder,
                 actual_state: e.actual_state,
-                unsupported_feature: e.unsupported_feature,
+                unsupported_feature: e.unsupported_feature.map(Into::into),
+                local_work: e.local_work,
                 not_sent: false,
                 unsent_cause: None,
                 harness_open: false,
+                resume_reply: None,
                 acp_admission_deferred: false,
                 stale_settings: false,
+                for_person: None,
             }),
             None => Err(ServiceError::internal("attach produced no result")),
         }
@@ -210,8 +229,17 @@ impl Inner {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        #[cfg(windows)]
+        let (local_common, local_common_err) = self
+            .local_common_checked(&project)
+            .await
+            .map_or_else(|e| (None, Some(e)), |c| (c, None));
+        #[cfg(not(windows))]
+        let local_common = self.local_common(&project).await;
         let batch = Batch {
-            local_common: self.local_common(&project).await,
+            local_common,
+            #[cfg(windows)]
+            local_common_err,
             fleet_dirs: self.fleet_dirs().await,
             project,
         };
@@ -227,13 +255,44 @@ impl Inner {
             .collect()
             .await;
 
-        // What other tools call the new checkouts, read before the lock is
-        // taken (a read of a few small files at most, and kept for a while).
-        let hints = if checked.iter().any(|c| matches!(c, Ok(Checked::New(_)))) {
-            Some(self.label_hints.labels().await)
-        } else {
-            None
-        };
+        // What other tools call the new checkouts, resolved before the lock is
+        // taken and off the async worker thread (a read of a few small files at
+        // most, kept for a while).
+        let mut checked = checked;
+        let needs_hint = items
+            .iter()
+            .zip(&checked)
+            .any(|(item, c)| item.label.is_none() && matches!(c, Ok(Checked::New(_))));
+        if needs_hint {
+            let hints = self.label_hints.labels().await;
+            if !hints.is_empty() {
+                let paths: Vec<(usize, PathBuf)> = items
+                    .iter()
+                    .zip(&checked)
+                    .enumerate()
+                    .filter_map(|(i, (item, c))| match c {
+                        Ok(Checked::New(new)) if item.label.is_none() => {
+                            Some((i, new.canonical.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if let Ok(resolved) = tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .filter_map(|(i, path)| hints.get(&path).cloned().map(|label| (i, label)))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                {
+                    for (i, label) in resolved {
+                        if let Ok(Checked::New(new)) = &mut checked[i] {
+                            new.label = Some(label);
+                        }
+                    }
+                }
+            }
+        }
 
         let _guard = self.attach_lock.lock().await;
         let mut outcomes: Vec<Option<AttachOutcome>> = vec![None; items.len()];
@@ -248,11 +307,9 @@ impl Inner {
                     continue;
                 }
                 Ok(Checked::New(mut new)) => {
-                    new.label = item.label.clone().or_else(|| {
-                        hints
-                            .as_ref()
-                            .and_then(|hints| hints.get(&new.canonical).cloned())
-                    });
+                    if let Some(label) = item.label.clone() {
+                        new.label = Some(label);
+                    }
                     new
                 }
                 Ok(Checked::Tracked(canonical)) => {
@@ -355,6 +412,11 @@ impl Inner {
     /// Validates one path of an attach request, without touching any state.
     async fn check_path(&self, batch: &Batch, path: &Path) -> ServiceResult<Checked> {
         crate::projects::require_absolute(path, "worktree path")?;
+        #[cfg(windows)]
+        let canonical = resolve_windows_checkout(path)
+            .await
+            .map_err(|e| crate::projects::checkout_io_error(path, &e))?;
+        #[cfg(not(windows))]
         let canonical = tokio::fs::canonicalize(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
@@ -370,13 +432,11 @@ impl Inner {
         let probe = attach::probe(&self.deps.git, &canonical, Priority::Interactive)
             .await
             .map_err(map_git)?;
-        self.check_belongs(
-            &batch.project,
-            batch.local_common.as_deref(),
-            &canonical,
-            &probe,
-        )
-        .await?;
+        let (proj, lc) = (&batch.project, batch.local_common.as_deref());
+        let belongs = self.check_belongs(proj, lc, &canonical, &probe).await;
+        #[cfg(windows)]
+        let belongs = belongs.map_err(|err| batch.local_common_err.clone().unwrap_or(err));
+        belongs?;
         let branch = self.current_branch(&canonical).await;
         Ok(Checked::New(NewCheckout {
             canonical,
@@ -386,13 +446,36 @@ impl Inner {
         }))
     }
 
+    #[cfg(windows)]
+    async fn local_common_checked(&self, project: &Project) -> ServiceResult<Option<PathBuf>> {
+        let Some(repo) = project.local_repo.as_deref() else {
+            return Ok(None);
+        };
+        let v = match resolve_windows_checkout(repo).await {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(crate::projects::checkout_io_error(repo, &e)),
+        };
+        let git = &self.deps.git;
+        Ok(attach::common_dir(git, &v, Priority::Interactive)
+            .await
+            .ok())
+    }
+
     /// The common dir of the project's local repository, if it has one that
     /// git can still resolve.
     pub(super) async fn local_common(&self, project: &Project) -> Option<PathBuf> {
-        let repo = project.local_repo.as_ref()?;
-        attach::common_dir(&self.deps.git, repo, Priority::Interactive)
-            .await
-            .ok()
+        #[cfg(windows)]
+        {
+            self.local_common_checked(project).await.ok().flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            let repo = project.local_repo.as_ref()?;
+            attach::common_dir(&self.deps.git, repo, Priority::Interactive)
+                .await
+                .ok()
+        }
     }
 
     fn attached_entry(&self, path: &Path) -> Option<WorktreeEntry> {
@@ -819,6 +902,29 @@ mod tests {
             "{}",
             create_err.message
         );
+
+        let msg = fleet_import::WINDOWS_GIT_CONFIG_ERROR;
+        let r = repo_root.path();
+        let att = |p| kernel.worktrees.attach(&ctx, project_id, p, None);
+        let (junc, cfg, oth) = (r.join("j"), r.join("c"), r.join("o"));
+        std::fs::create_dir_all(&junc)?;
+        let (nt, unc) = (r"\??\UNC\192.0.2.1\s\r\.git", r"\\192.0.2.1\s\r\.git");
+        crate::win_fs::tests::create_raw_ntfs_junction(&junc.join(".git"), nt, unc)?;
+        let de = att(junc).await.unwrap_err();
+        assert!(de.code == ErrorCode::InvalidRequest && de.message.contains("local drive"));
+        std::fs::create_dir_all(cfg.join(".git"))?;
+        std::fs::write(cfg.join(".git/config"), "[core]\nworktree = ../wt\n")?;
+        let ce = att(cfg).await.unwrap_err();
+        assert!(ce.code == ErrorCode::InvalidRequest && ce.message == msg);
+        std::fs::create_dir_all(&oth)?;
+        run_git(&oth, &["init", "-q", "-b", "main"])?;
+        let wc = main_checkout.join(".git/config.worktree");
+        std::fs::write(wc, "[include]\npath = x\n")?;
+        let ae = att(oth.clone()).await.unwrap_err();
+        let upd = |p| kernel.projects.update(project_id, Some(p));
+        let pe = upd(oth).await.unwrap_err();
+        assert!(ae.code == ErrorCode::InvalidRequest && ae.message == msg);
+        assert!(pe.code == ErrorCode::InvalidRequest && pe.message == msg);
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));

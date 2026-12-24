@@ -65,6 +65,8 @@ tokio-util = { version = "0.7.20", features = ["codec", "compat", "rt"] }
 futures = "0.3.34"
 async-trait = "0.1"
 bytes = "1.12"
+wasmtime = { version = "=52.0.1", default-features = false, features = ["component-model", "cranelift", "runtime"] }
+wat = "=1.264.0"
 
 # Serialization.
 semver = "1"
@@ -106,6 +108,7 @@ data-encoding = "2"
 # Storage, git, fs.
 rusqlite = { version = "0.41", features = ["bundled"] }
 notify = "8"
+same-file = "1"
 directories = "6"
 tempfile = "3.27"
 

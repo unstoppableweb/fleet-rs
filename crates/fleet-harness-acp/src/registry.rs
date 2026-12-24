@@ -74,7 +74,7 @@ pub struct RegistryAgent {
 }
 
 /// A distribution mechanism fleet can launch from a provisioned install.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Distribution {
     /// An npm package pinned to an exact version.
     Npx {
@@ -95,7 +95,7 @@ pub enum Distribution {
 }
 
 /// One platform's binary distribution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BinaryTarget {
     /// Archive URL (informational: downloading is out of scope here).
     pub archive: String,
@@ -107,6 +107,28 @@ pub struct BinaryTarget {
     pub env: BTreeMap<String, String>,
     /// Archive checksum, if the registry provides one.
     pub sha256: Option<String>,
+}
+
+impl std::fmt::Debug for Distribution {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Npx { package, env, .. } => fmt
+                .debug_struct("Npx")
+                .field("package", package)
+                .field("env", &env.keys())
+                .finish_non_exhaustive(),
+            Self::Binary { targets } => fmt.debug_tuple("Binary").field(targets).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for BinaryTarget {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("BinaryTarget")
+            .field("cmd", &self.cmd)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where provisioned agents live; configuration, never hard-coded.
@@ -333,24 +355,51 @@ fn valid_npm_name(name: &str) -> bool {
         }
 }
 
+/// Returns whether a single relative path segment is a plain component.
+fn valid_rel_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains(['\\', ':', '\0'])
+    {
+        return false;
+    }
+    let mut components = Path::new(segment).components();
+    matches!(components.next(), Some(Component::Normal(name)) if name == segment)
+        && components.next().is_none()
+}
+
+fn valid_posix_rel(rest: &str) -> bool {
+    !rest.is_empty() && rest.split('/').all(valid_rel_segment)
+}
+
 /// A `bin` path from an installed `package.json`: relative, inside the
-/// package (only normal components after an optional `./`).
+/// package (only plain segments after an optional `./`).
 fn valid_package_bin(bin: &str) -> bool {
-    let rest = bin.strip_prefix("./").unwrap_or(bin);
-    !rest.is_empty()
-        && !rest.contains('\\')
-        && Path::new(rest)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+    valid_posix_rel(bin.strip_prefix("./").unwrap_or(bin))
 }
 
 fn valid_binary_cmd(cmd: &str) -> bool {
-    cmd.strip_prefix("./").is_some_and(|rest| {
-        !rest.is_empty()
-            && Path::new(rest)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-    })
+    cmd.strip_prefix("./").is_some_and(valid_posix_rel)
+}
+
+fn push_posix_rel(base: &Path, rel: &str) -> Option<PathBuf> {
+    let rest = rel.strip_prefix("./").unwrap_or(rel);
+    if rest.is_empty() {
+        return None;
+    }
+    let mut path = base.to_path_buf();
+    for part in rest.split('/') {
+        if !valid_rel_segment(part) {
+            return None;
+        }
+        #[cfg(windows)]
+        if fleet_core::win_fs::is_reserved_device_name(part) {
+            return None;
+        }
+        path.push(part);
+    }
+    Some(path)
 }
 
 impl RegistryAgent {
@@ -367,18 +416,29 @@ impl RegistryAgent {
             Distribution::Npx {
                 package, args, env, ..
             } => {
-                let root = layout.npm_prefix.join("node_modules").join(package);
-                let bin = read_package_bin(&root, package).map_err(unresolvable)?;
-                if !valid_package_bin(&bin) {
+                if !valid_npm_name(package) {
                     return Err(unresolvable(format!(
-                        "package.json `bin` path `{bin}` is not a relative path inside the package"
+                        "npm package `{package}` is not a valid package name"
                     )));
                 }
+                let root = push_posix_rel(&layout.npm_prefix.join("node_modules"), package)
+                    .ok_or_else(|| {
+                        unresolvable(format!("npm package `{package}` is not a relative path"))
+                    })?;
+                let bin = read_package_bin(&root, package).map_err(unresolvable)?;
+                let bin_path = valid_package_bin(&bin)
+                    .then(|| push_posix_rel(&root, &bin))
+                    .flatten()
+                    .ok_or_else(|| {
+                        unresolvable(format!(
+                            "package.json `bin` path `{bin}` is not a relative path inside the package"
+                        ))
+                    })?;
                 let mut cfg = AcpAgentConfig::new(self.id.as_str(), &layout.node)
                     .inherit_env(preset_inherit(&self.id).iter().copied())
                     .display_name(&self.name)
                     .version(&self.version)
-                    .args([root.join(bin).to_string_lossy().into_owned()])
+                    .args([bin_path.to_string_lossy().into_owned()])
                     .args(args.iter().cloned());
                 for (k, v) in env {
                     cfg = cfg.env(k, v);
@@ -389,12 +449,19 @@ impl RegistryAgent {
                 let target = targets.get(&layout.platform).ok_or_else(|| {
                     unresolvable(format!("no binary for platform `{}`", layout.platform))
                 })?;
-                let rel = target.cmd.trim_start_matches("./");
-                let command = layout
-                    .binary_root
-                    .join(&self.id)
-                    .join(&self.version)
-                    .join(rel);
+                let command = valid_binary_cmd(&target.cmd)
+                    .then(|| {
+                        push_posix_rel(&layout.binary_root, &self.id)
+                            .and_then(|dir| push_posix_rel(&dir, &self.version))
+                            .and_then(|dir| push_posix_rel(&dir, &target.cmd))
+                    })
+                    .flatten()
+                    .ok_or_else(|| {
+                        unresolvable(format!(
+                            "binary cmd `{}` is not a relative path inside the archive",
+                            target.cmd
+                        ))
+                    })?;
                 let mut cfg = AcpAgentConfig::new(self.id.as_str(), command)
                     .display_name(&self.name)
                     .version(&self.version)
@@ -435,6 +502,20 @@ mod tests {
     const SAMPLE: &str = include_str!("../tests/fixtures/registry-sample.json");
 
     #[test]
+    fn debug_lists_only_environment_names() {
+        let mut registry = parse_registry(SAMPLE).unwrap();
+        for agent in &mut registry.agents {
+            let env = match &mut agent.distribution {
+                Distribution::Npx { env, .. } => env,
+                Distribution::Binary { targets } => &mut targets.values_mut().next().unwrap().env,
+            };
+            env.insert("COLOR".into(), "fake-lavender".into());
+            let text = format!("{agent:?}");
+            assert!(text.contains("COLOR") && !text.contains("fake-lavender"));
+        }
+    }
+
+    #[test]
     fn parses_good_entries_and_reports_bad_ones() {
         let reg = parse_registry(SAMPLE).unwrap();
         let ids: Vec<_> = reg.agents.iter().map(|a| a.id.as_str()).collect();
@@ -468,7 +549,7 @@ mod tests {
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.args.len(), 1);
-        assert!(cfg.args[0].ends_with("claude-agent-acp/dist/index.js"));
+        assert!(Path::new(&cfg.args[0]).ends_with("claude-agent-acp/dist/index.js"));
 
         // Not installed: a clear error, never an npm invocation.
         let codex = reg.agents.iter().find(|a| a.id == "codex-acp").unwrap();
@@ -509,6 +590,7 @@ mod tests {
         assert_eq!(split_package("pkg@^1.0.0"), None);
         assert_eq!(split_package("@scope/name"), None);
         assert!(valid_binary_cmd("./bin/agent"));
+        assert!(!valid_binary_cmd("./bin\\agent"));
         assert!(!valid_binary_cmd("../agent"));
         assert!(!valid_binary_cmd("./a/../../b"));
         assert!(!valid_binary_cmd("/abs"));
@@ -617,6 +699,179 @@ mod tests {
             claude.to_config(&layout).unwrap().env_inherit,
             ["ANTHROPIC_*", "CLAUDE_*"]
         );
+    }
+
+    #[test]
+    fn rejects_drive_and_colon_interior_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir
+            .path()
+            .join("node_modules/@agentclientprotocol/claude-agent-acp");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let layout = InstallLayout {
+            node: "node".into(),
+            npm_prefix: dir.path().to_owned(),
+            binary_root: dir.path().join("bin"),
+            platform: "windows-x86_64".into(),
+        };
+        let reg = parse_registry(SAMPLE).unwrap();
+        let claude = reg.agents.iter().find(|a| a.id == "claude-acp").unwrap();
+        let base = dir.path().join("root");
+
+        for bad in [
+            "bin/C:tool.exe",
+            "bin/C:\\tool.exe",
+            "bin/foo:bar",
+            "C:tool.exe",
+            "bin/./tool.exe",
+            "bin//tool.exe",
+            "bin/tool.exe/",
+        ] {
+            assert!(!valid_package_bin(bad), "bin {bad:?}");
+            let with_dot = format!("./{bad}");
+            assert!(!valid_package_bin(&with_dot), "dot bin {with_dot:?}");
+            assert!(!valid_binary_cmd(&with_dot), "cmd {with_dot:?}");
+            assert_eq!(push_posix_rel(&base, bad), None, "join {bad:?}");
+            assert_eq!(push_posix_rel(&base, &with_dot), None, "join {with_dot:?}");
+
+            let manifest = serde_json::json!({ "bin": bad });
+            std::fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
+            assert!(
+                matches!(
+                    claude.to_config(&layout),
+                    Err(RegistryError::Unresolvable { .. })
+                ),
+                "npx to_config {bad:?}"
+            );
+
+            let agent = RegistryAgent {
+                id: "tool".into(),
+                name: "Tool".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                distribution: Distribution::Binary {
+                    targets: BTreeMap::from([(
+                        "windows-x86_64".into(),
+                        BinaryTarget {
+                            archive: "https://example.invalid/tool.zip".into(),
+                            cmd: with_dot.clone(),
+                            args: Vec::new(),
+                            env: BTreeMap::new(),
+                            sha256: None,
+                        },
+                    )]),
+                },
+            };
+            assert!(
+                matches!(
+                    agent.to_config(&layout),
+                    Err(RegistryError::Unresolvable { .. })
+                ),
+                "binary to_config {with_dot:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_reserved_device_names_and_trailing_dots_or_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("root");
+
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "NUL.exe",
+            "COM1",
+            "LPT9.txt",
+            "bin.",
+            "bin ",
+            "bin/NUL.exe",
+            "bin./tool.exe",
+            "bin /tool.exe",
+        ] {
+            let with_dot = format!("./{bad}");
+            assert!(valid_package_bin(bad), "parser bin {bad:?}");
+            assert!(valid_binary_cmd(&with_dot), "parser cmd {with_dot:?}");
+            assert_eq!(push_posix_rel(&base, bad), None, "join {bad:?}");
+            assert_eq!(push_posix_rel(&base, &with_dot), None, "join {with_dot:?}");
+        }
+
+        for ok in ["bin/tool.exe", "dist/index.js", "bin/console.exe"] {
+            assert!(valid_package_bin(ok), "bin {ok:?}");
+            let with_dot = format!("./{ok}");
+            assert!(valid_binary_cmd(&with_dot), "cmd {with_dot:?}");
+            assert!(push_posix_rel(&base, ok).is_some(), "join {ok:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_target_resolves_when_unix_target_uses_windows_only_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = InstallLayout {
+            node: "node.exe".into(),
+            npm_prefix: dir.path().to_owned(),
+            binary_root: dir.path().join("bin"),
+            platform: current_platform_key(),
+        };
+        let doc = serde_json::json!({
+            "version": "1.0.0",
+            "agents": [{
+                "id": "cross-tool",
+                "name": "Cross Tool",
+                "version": "1.0.0",
+                "distribution": {
+                    "binary": {
+                        "linux-x86_64": { "archive": "https://example.invalid/l.tgz", "cmd": "./bin/tool." },
+                        "linux-aarch64": { "archive": "https://example.invalid/la.tgz", "cmd": "./CON" },
+                        "windows-x86_64": { "archive": "https://example.invalid/wx.zip", "cmd": "./bin/tool.exe" },
+                        "windows-aarch64": { "archive": "https://example.invalid/wa.zip", "cmd": "./bin/tool.exe" }
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let reg = parse_registry(&doc).unwrap();
+        assert!(reg.skipped.is_empty(), "skipped: {:?}", reg.skipped);
+        assert_eq!(reg.agents.len(), 1);
+        let cfg = reg.agents[0].to_config(&layout).unwrap();
+        assert_eq!(
+            cfg.command,
+            dir.path().join("bin/cross-tool/1.0.0/bin/tool.exe")
+        );
+
+        for bad_cmd in ["./bin/tool.", "./bin/tool ", "./CON", "./bin/NUL.exe"] {
+            let bad_doc = serde_json::json!({
+                "version": "1.0.0",
+                "agents": [{
+                    "id": "bad-win",
+                    "name": "Bad Win",
+                    "version": "1.0.0",
+                    "distribution": {
+                        "binary": {
+                            layout.platform.clone(): {
+                                "archive": "https://example.invalid/w.zip",
+                                "cmd": bad_cmd
+                            }
+                        }
+                    }
+                }]
+            })
+            .to_string();
+            let bad_reg = parse_registry(&bad_doc).unwrap();
+            assert_eq!(bad_reg.agents.len(), 1, "parse {bad_cmd}");
+            assert!(
+                matches!(
+                    bad_reg.agents[0].to_config(&layout),
+                    Err(RegistryError::Unresolvable { .. })
+                ),
+                "resolve {bad_cmd}"
+            );
+        }
     }
 
     #[test]
