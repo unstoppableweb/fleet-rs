@@ -528,6 +528,15 @@ async fn startup_failure_surfaces_stderr_in_the_launch_error() {
 }
 
 #[tokio::test]
+async fn a_login_word_at_the_cut_is_a_login_error() {
+    let body = format!("printf '%15s %s' login {} >&2\nexit 1\n", "y".repeat(1994));
+    let (fx, driver) = Fixture::new(&body);
+    let (sink, _stream) = channel(8);
+    let err = driver.open(fx.spec(), sink).await.unwrap_err();
+    assert!(matches!(err, HarnessError::Auth(_)), "{err:?}");
+}
+
+#[tokio::test]
 async fn a_session_with_an_append_discards_stderr() {
     const MARKER: &str = "fleet-stderr-marker";
     let body = format!(
