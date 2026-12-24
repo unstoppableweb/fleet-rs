@@ -912,28 +912,37 @@ impl InstanceLock {
         }
         before_unpin();
         self.pipe_name_file = None;
+        #[cfg(test)]
+        let pipe_closed = probe_pipe_if_hooked(self.instance_id.as_bytes(), &self.pipe);
         let _ = acl::unlock_range(
             &self.file,
             acl::INSTANCE_MARKER_OFFSET,
             acl::INSTANCE_MARKER_LEN,
         );
         #[cfg(test)]
-        fire_rollback_hook(self.instance_id.as_bytes());
+        fire_rollback_hook(self.instance_id.as_bytes(), pipe_closed);
     }
 }
 
 #[cfg(all(test, windows))]
 type RollbackHook = (
     [u8; 32],
-    tokio::sync::oneshot::Sender<std::thread::ThreadId>,
+    tokio::sync::oneshot::Sender<(std::thread::ThreadId, bool)>,
 );
 #[cfg(all(test, windows))]
 static ROLLBACK_HOOKS: parking_lot::Mutex<Vec<RollbackHook>> = parking_lot::Mutex::new(Vec::new());
 #[cfg(all(test, windows))]
-fn fire_rollback_hook(id: &[u8; 32]) {
+fn probe_pipe_if_hooked(id: &[u8; 32], pipe: &Path) -> bool {
+    let hooked = ROLLBACK_HOOKS.lock().iter().any(|(k, _)| k == id);
+    hooked
+        && matches!(std::fs::File::open(pipe), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+#[cfg(all(test, windows))]
+fn fire_rollback_hook(id: &[u8; 32], closed: bool) {
     let mut h = ROLLBACK_HOOKS.lock();
     if let Some(i) = h.iter().position(|(k, _)| k == id) {
-        let _ = h.swap_remove(i).1.send(std::thread::current().id());
+        let tx = h.swap_remove(i).1;
+        let _ = tx.send((std::thread::current().id(), closed));
     }
 }
 
@@ -1053,6 +1062,7 @@ impl Drop for RollbackOnDrop {
 struct PendingPipeRotation {
     rollback: Option<RollbackOnDrop>,
     new_pipe: PathBuf,
+    rt: Option<tokio::runtime::Handle>,
 }
 
 #[cfg(windows)]
@@ -1086,8 +1096,9 @@ impl Drop for PendingPipeRotation {
         let Some(mut guard) = self.rollback.take() else {
             return;
         };
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(move || guard.run());
+        let rt = self.rt.take();
+        if let Some(rt) = rt.or_else(|| tokio::runtime::Handle::try_current().ok()) {
+            drop(rt.spawn_blocking(move || guard.run()));
         } else {
             guard.run();
         }
@@ -1166,6 +1177,7 @@ fn rotate_pipe_name_blocking(
                     on_drop,
                 }),
                 new_pipe: pinned_pipe,
+                rt: tokio::runtime::Handle::try_current().ok(),
             };
             #[cfg(test)]
             if let Some(hook) = before_return {
@@ -1227,30 +1239,58 @@ fn rollback_rotated_pipe_blocking(
 }
 
 #[cfg(windows)]
-type FinalizedIpc = (Listener, FilesGuard, String, peer::Sessions);
+#[derive(Default)]
+struct WinStartResources {
+    listener: Option<Listener>,
+    files: Option<FilesGuard>,
+    lock: Option<InstanceLock>,
+}
 #[cfg(windows)]
-struct PendingFinalize(Option<FinalizedIpc>, std::thread::ThreadId);
+struct WinStartOwner {
+    res: Option<Box<WinStartResources>>,
+    rt: tokio::runtime::Handle,
+    blocking: Option<std::thread::ThreadId>,
+}
 #[cfg(windows)]
-impl PendingFinalize {
-    fn commit(mut self) -> Option<FinalizedIpc> {
-        let mut ipc = self.0.take()?;
-        ipc.1.lock.commit_startup();
-        Some(ipc)
+impl WinStartOwner {
+    fn new(lock: InstanceLock, rt: tokio::runtime::Handle) -> Self {
+        let mut inner = Box::<WinStartResources>::default();
+        inner.lock = Some(lock);
+        let (res, blocking) = (Some(inner), None);
+        Self { res, rt, blocking }
+    }
+    fn missing() -> ServerError {
+        let e = std::io::Error::other("missing");
+        ServerError::io("win start", Path::new("run"), e)
+    }
+    fn res_mut(&mut self) -> Result<&mut WinStartResources> {
+        self.res.as_deref_mut().ok_or_else(Self::missing)
+    }
+    fn take_lock(&mut self) -> Result<InstanceLock> {
+        self.res_mut()?.lock.take().ok_or_else(Self::missing)
+    }
+    fn commit(mut self) -> Option<(Listener, FilesGuard)> {
+        let mut res = self.res.take()?;
+        let (listener, mut files) = (res.listener.take()?, res.files.take()?);
+        files.lock.commit_startup();
+        Some((listener, files))
     }
 }
 #[cfg(windows)]
-impl Drop for PendingFinalize {
+impl Drop for WinStartOwner {
     fn drop(&mut self) {
-        let Some(ipc) = self.0.take() else { return };
-        if std::thread::current().id() != self.1
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            rt.spawn_blocking(move || drop(ipc));
+        let Some(res) = self.res.take() else { return };
+        if self.blocking == Some(std::thread::current().id()) {
+            drop(res);
         } else {
-            drop(ipc);
+            drop(self.rt.spawn_blocking(move || drop(res)));
         }
     }
 }
+#[cfg(unix)]
+type FinalizedIpc = (Listener, FilesGuard, String, peer::Sessions);
+#[cfg(windows)]
+type FinalizedIpc = (WinStartOwner, String, peer::Sessions);
 
 #[cfg(any(unix, windows))]
 impl Server {
@@ -1330,30 +1370,48 @@ impl Server {
         paths: &crate::config::Paths,
         info: &fleet_protocol::DaemonInfo,
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
-        mut lock: InstanceLock,
+        lock: InstanceLock,
         mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
         #[cfg(test)] before_rotate_return: Option<Box<dyn FnOnce() + Send>>,
         #[cfg(test)] on_rotate_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
         #[cfg(test)] on_sessions: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         let token = files::new_token();
-        let token_id = files::write_atomic_in_dir(
+        let rt = tokio::runtime::Handle::current();
+        let mut socket_buf = lock.pipe_path().to_path_buf();
+        let mut owner = WinStartOwner::new(lock, rt.clone());
+        let lock = owner
+            .res_mut()?
+            .lock
+            .as_mut()
+            .ok_or_else(WinStartOwner::missing)?;
+        let tok_res = files::write_atomic_in_dir(
             lock.run_dir(),
             &paths.token,
             "token".as_ref(),
             token.as_bytes(),
-        )?;
-        if let Some(slot) = lock.pending_token_mut() {
-            *slot = Some(token_id);
+        );
+        match tok_res {
+            Ok(token_id) => {
+                if let Some(slot) = lock.pending_token_mut() {
+                    *slot = Some(token_id);
+                }
+            }
+            Err(err) => {
+                if let Some(res) = owner.res.take() {
+                    let _ = rt.spawn_blocking(move || drop(res)).await;
+                }
+                return Err(err);
+            }
         }
 
-        let mut socket_buf = lock.pipe_path().to_path_buf();
-        let (listener, lock) = match bind_pipe(socket_buf.clone()) {
-            Ok(l) => (l, lock),
+        match bind_pipe(socket_buf.clone()) {
+            Ok(l) => owner.res_mut()?.listener = Some(l),
             Err(e) if e.is_first_instance_denied() => {
                 tracing::warn!(
                     "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
                 );
+                let lock = owner.take_lock()?;
                 let fresh = win_pipe::generate_pipe_path();
                 let (run_dir, pipe_name) = (paths.run_dir.clone(), paths.pipe_name.clone());
                 let pending = tokio::task::spawn_blocking(move || {
@@ -1386,7 +1444,8 @@ impl Server {
                                 std::io::Error::other("missing rotated instance lock"),
                             ));
                         };
-                        (l, rotated_lock)
+                        owner = WinStartOwner::new(rotated_lock, rt);
+                        owner.res_mut()?.listener = Some(l);
                     }
                     Err(e2) => {
                         if let Some(mut guard) = pending.take_rollback() {
@@ -1401,63 +1460,64 @@ impl Server {
                 }
             }
             Err(e) => {
-                let _ = tokio::task::spawn_blocking(move || drop(lock)).await;
+                if let Some(res) = owner.res.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(res)).await;
+                }
                 return Err(ServerError::io(
                     "bind named pipe from run/pipe-name",
                     Path::new("run/pipe-name"),
                     e.1,
                 ));
             }
-        };
+        }
         let (paths, info, mcp_http) = (paths.clone(), info.clone(), mcp_http.cloned());
         let fin_err =
             |e: std::io::Error| ServerError::io("finalize ipc", Path::new("run/daemon.json"), e);
-        let pending = tokio::task::spawn_blocking(move || {
+        let (pending, token, sessions) = tokio::task::spawn_blocking(move || {
+            owner.blocking = Some(std::thread::current().id());
             Self::finalize_ipc(
                 &paths,
                 &socket_buf,
                 &info,
                 mcp_http.as_ref(),
-                lock,
-                listener,
+                owner,
                 token,
                 #[cfg(test)]
                 on_sessions,
             )
-            .map(|ipc| PendingFinalize(Some(ipc), std::thread::current().id()))
         })
         .await
         .map_err(|e| fin_err(std::io::Error::other(e)))??;
-        pending
+        let (listener, files) = pending
             .commit()
-            .ok_or_else(|| fin_err(std::io::Error::other("missing finalized ipc")))
+            .ok_or_else(|| fin_err(std::io::Error::other("missing finalized ipc")))?;
+        Ok((listener, files, token, sessions))
     }
 
-    #[cfg_attr(
-        all(test, windows),
-        expect(clippy::too_many_arguments, reason = "Windows test hook")
-    )]
     fn finalize_ipc(
         paths: &crate::config::Paths,
         socket: &Path,
         info: &fleet_protocol::DaemonInfo,
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
-        lock: InstanceLock,
-        listener: Listener,
+        #[cfg(unix)] lock: InstanceLock,
+        #[cfg(unix)] listener: Listener,
+        #[cfg(windows)] mut owner: WinStartOwner,
         token: String,
         #[cfg(all(test, windows))] on_sessions: Option<
             Box<dyn FnOnce() -> std::io::Result<()> + Send>,
         >,
-    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+    ) -> Result<FinalizedIpc> {
         // From here on the guard removes the socket if anything below fails.
         #[cfg(windows)]
-        let mut files = FilesGuard {
+        let lock = owner.take_lock()?;
+        #[cfg(windows)]
+        let files = owner.res_mut()?.files.insert(FilesGuard {
             socket: socket.to_path_buf(),
             discovery: paths.discovery.clone(),
             mcp_token: paths.mcp_token.clone(),
             discovery_id: None,
             lock,
-        };
+        });
         #[cfg(unix)]
         let files = FilesGuard {
             socket: socket.to_path_buf(),
@@ -1528,7 +1588,11 @@ impl Server {
             source,
         })?;
         #[cfg(windows)]
-        files.lock.startup_complete();
+        {
+            files.lock.startup_complete();
+            Ok((owner, token, sessions))
+        }
+        #[cfg(unix)]
         Ok((listener, files, token, sessions))
     }
 
@@ -2598,7 +2662,8 @@ mod win_tests {
         let err =
             Server::publish_ipc_with_hooks(&p, &info, None, lock, rot(), None, None, Some(h)).await;
         assert!(matches!(err, Err(ServerError::Io { .. })));
-        assert_ne!(rb_rx.await.unwrap(), async_tid);
+        let rb = rb_rx.await.unwrap();
+        assert!(rb.0 != async_tid && rb.1);
         clean();
         let l2 = InstanceLock::acquire(&p).await.unwrap();
         let s2 = Server::publish_ipc(&p, &info, None, l2).await.unwrap();
@@ -2624,7 +2689,7 @@ mod win_tests {
         task.abort();
         let _ = task.await;
         rel_tx.send(()).unwrap();
-        assert_ne!(timeout(wait, rb2_rx).await.unwrap().unwrap(), async_tid);
+        assert_ne!(timeout(wait, rb2_rx).await.unwrap().unwrap().0, async_tid);
         clean();
         // Non-rotated bind failure offloads drop, removes token, truncates lock, keeps pipe-name.
         let rd_b = |f: &Path| std::fs::read(f).unwrap();
@@ -2633,10 +2698,11 @@ mod win_tests {
         let (kept, rb3_rx) = (rd_b(&p.pipe_name), watch(&lock4));
         let bad = |_| Err(BindError(BindStage::AnchorCreate, Error::other("bind")));
         let err = Server::publish_ipc_with(&p, &info, None, lock4, bad).await;
-        assert!(matches!(err, Err(ServerError::Io { .. })) && rb3_rx.await.unwrap() != async_tid);
+        assert!(matches!(err, Err(ServerError::Io { .. })) && rb3_rx.await.unwrap().0 != async_tid);
         assert!(!p.token.exists() && rd_b(&p.pipe_name) == kept && rd_b(&lp).is_empty());
         // Replaced token stays intact; holder lock timeout skips truncate and still cleans up.
         let (lock5, tok) = (InstanceLock::acquire(&p).await.unwrap(), p.token.clone());
+        let rb4 = watch(&lock5);
         let h5: Hook = Box::new(move || {
             files::write_atomic(&tok, b"other", 0o600).unwrap();
             Err(Error::other("sessions"))
@@ -2645,7 +2711,7 @@ mod win_tests {
         let b = WinPipeListener::bind;
         let e5 =
             Server::publish_ipc_with_hooks(&p, &info, None, lock5, b, None, None, Some(h5)).await;
-        assert!(e5.is_err() && !p.discovery.exists());
+        assert!(e5.is_err() && rb4.await.unwrap().1 && !p.discovery.exists());
         assert!(rd_b(&p.token) == b"other" && rd_b(&lp).is_empty());
         let lock6 = InstanceLock::acquire(&p).await.unwrap();
         let rd = acl::open_private_read(&lp).unwrap();
@@ -2654,9 +2720,56 @@ mod win_tests {
         assert!(e6.is_err() && !p.token.exists() && !rd_b(&lp).is_empty());
         acl::unlock_range(&rd, ho, hl).unwrap();
         drop(rd);
+        let l7 = InstanceLock::acquire(&p).await.unwrap();
+        let rb5 = watch(&l7);
+        std::fs::create_dir(&p.token).unwrap();
+        let e7 = Server::publish_ipc(&p, &info, None, l7).await;
+        assert!(e7.is_err() && rb5.await.unwrap().0 != async_tid);
+        std::fs::remove_dir(&p.token).unwrap();
         let l5 = InstanceLock::acquire(&p).await.unwrap();
         let s5 = Server::publish_ipc(&p, &info, None, l5).await.unwrap();
         assert!(p.discovery.exists() && p.pipe_name.exists() && p.token.exists());
         drop(s5);
+    }
+
+    #[test]
+    fn windows_start_shutdown_closes_pipe_before_lock() {
+        use std::sync::mpsc::sync_channel;
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let pa = crate::config::Paths::new(tmp.path());
+        let wait = Duration::from_secs(5);
+        let ts = fleet_core::Timestamp::now();
+        let inf =
+            serde_json::from_value(serde_json::json!({"pid":1,"version":"t","started_at":ts}))
+                .unwrap();
+        let mut bld = tokio::runtime::Builder::new_multi_thread();
+        bld.worker_threads(1).max_blocking_threads(1).enable_all();
+        let rt = bld.build().unwrap();
+        let lock = rt.block_on(InstanceLock::acquire(&pa)).unwrap();
+        let (tx, rb_rx) = tokio::sync::oneshot::channel();
+        ROLLBACK_HOOKS
+            .lock()
+            .push((*lock.instance_id.as_bytes(), tx));
+        let ((otx, orx), (rtx, rrx)) = (sync_channel(1), sync_channel(1));
+        let ((btx, brx), mut rrx) = (sync_channel(1), Some(rrx));
+        let (p1, h_rt) = (pa.clone(), rt.handle().clone());
+        rt.spawn(async move {
+            let _ = Server::publish_ipc_with(&p1, &inf, None, lock, move |pipe| {
+                let listener = win_pipe::WinPipeListener::bind(pipe)?;
+                if let Some(rx) = rrx.take() {
+                    let tx = otx.clone();
+                    drop(h_rt.spawn_blocking(move || (tx.send(()), rx.recv())));
+                    let _ = orx.recv_timeout(wait);
+                }
+                let _ = btx.send(());
+                Ok(listener)
+            })
+            .await;
+        });
+        brx.recv_timeout(wait).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        rt.shutdown_timeout(Duration::from_millis(50));
+        let _ = rtx.send(());
+        assert!(rb_rx.blocking_recv().unwrap().1 && !pa.discovery.exists());
     }
 }
