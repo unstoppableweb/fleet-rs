@@ -195,6 +195,17 @@ fn rejects_truncated_or_non_json_frames() {
 }
 
 #[test]
+fn preflight_rejects_unknown_sections_before_entering_children() {
+    use super::{Failure, preflight};
+
+    let mut bytes =
+        wat::parse_str(r#"(component (component (import "child" (component))))"#).unwrap();
+    assert!(matches!(preflight::check(&bytes), Err(Failure::Import)));
+    bytes.splice(8..8, [0x7f, 0]);
+    assert!(matches!(preflight::check(&bytes), Err(Failure::Compile)));
+}
+
+#[test]
 fn counts_nested_components_before_compilation() {
     let pair = "(component $pair (component $leaf) (instance (instantiate $leaf)))";
     let sixteen = "(instance (instantiate $pair))".repeat(8);
