@@ -9861,8 +9861,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
-  Fleet retries a delegate open when the permission check moves, but only
-  before a launch, a native request or a durable ACP reservation. A
+  Fleet repeats a guarded open when the permission check moves, but only before
+  a native request or a durable ACP reservation (Codex: before the thread request;
+  its shared process and `config/read` do not count), and never with managed
+  stdio servers. The first turn uses what the open left of the budget. A
   permission lowering after ACP initialization, or after a reservation,
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check

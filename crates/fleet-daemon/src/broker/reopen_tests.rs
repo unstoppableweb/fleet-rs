@@ -15229,6 +15229,52 @@ async fn a_delegate_rechecks_authority_only_before_launch_or_reservation() {
 }
 
 #[tokio::test]
+async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
+    use {fleet_core::event::Provenance::Agent, fleet_protocol::ErrorCode};
+
+    for (moves, refusal) in [
+        ("once", None),
+        ("for the sender", Some("sender narrowed")),
+        ("each time", Some("of a Fleet session changed")),
+    ] {
+        let rig = Box::pin(Rig::new()).await;
+        let (from, target, sessions) = (rig.root().await, rig.root().await, &rig.kernel.sessions);
+        sessions.park(target).await.unwrap();
+        let (probe, credentials) = (rig.probe.clone(), rig.kernel.deps.credentials.clone());
+        let change = move || Some((credentials.clone(), false));
+        *rig.probe.open_floor_change.lock() = change();
+        let guard: crate::reach::SendGuard = Arc::new(move || {
+            let mut next = probe.open_floor_change.lock();
+            let moved = next.is_none();
+            if moved && moves == "each time" {
+                *next = change();
+            }
+            let refused = moved && moves == "for the sender";
+            let error = crate::ServiceError::new(ErrorCode::Unauthorized, "sender narrowed");
+            Box::pin(async move { if refused { Err(error) } else { Ok(()) } })
+        });
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("once only"));
+        let from = Agent { from };
+        let sent = sessions
+            .send_turn_with_dispatch_fence(&ctx, target, input, from, Some(guard), None, true)
+            .await;
+        if let Some(text) = refusal {
+            let error = sent.unwrap_err();
+            assert!(error.message.contains(text), "{moves}: {error:?}");
+            assert!(error.not_sent && error.unsent_cause.is_none(), "{error:?}");
+        } else {
+            sent.unwrap();
+            let ended = async || sessions.get(target).await.unwrap().last_turn;
+            wait_for("turn end", ended).await;
+        }
+        let texts = rig.user_texts(target).await;
+        let arrived = texts.concat().matches("once only").count();
+        assert_eq!(arrived, usize::from(refusal.is_none()), "{moves}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_refused_delegate_open_reports_its_reason() {
     let (rig, parent) = delegate_open_fixture(Some(PermissionMode::FullAccess)).await;
     let (reached, release) = rig.kernel.sessions.starting_gate().arm_any();

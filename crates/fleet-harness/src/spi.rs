@@ -289,6 +289,15 @@ impl SessionSpec {
         check_admission(self.check_open.as_ref())
     }
 
+    /// [`Self::launch_check`] for a step the open may repeat: it marks nothing.
+    pub fn repeatable_check(&self) -> Option<OpenCheck> {
+        let mut spec = self.clone();
+        if let Some((_, committed)) = &mut spec.open_authority {
+            *committed = Arc::default();
+        }
+        spec.launch_check()
+    }
+
     /// The check for a spawn or native open that may wait for admission.
     pub fn launch_check(&self) -> Option<OpenCheck> {
         let build = self.check_open.clone();
