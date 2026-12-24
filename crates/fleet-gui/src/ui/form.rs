@@ -181,6 +181,8 @@ impl Checkbox {
 impl RenderOnce for Checkbox {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = *cx.global::<Theme>();
+        #[cfg(test)]
+        let selector = self.id.clone();
         let row = div()
             .id(self.id)
             .w_full()
@@ -207,6 +209,8 @@ impl RenderOnce for Checkbox {
                             .map(|d| div().text_color(t.fg_tertiary).child(d)),
                     ),
             );
+        #[cfg(test)]
+        let row = row.debug_selector(move || selector.to_string());
         match self.on_click {
             Some(handler) => row.on_click(handler),
             None => row,

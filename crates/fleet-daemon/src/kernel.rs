@@ -540,7 +540,8 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 }
 
 #[derive(Debug)]
-pub(crate) struct McpListGuard {
+pub(crate) struct LocalReadGuard {
+    github: bool,
     call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
@@ -551,7 +552,18 @@ pub(crate) struct McpListGuard {
     epochs: Option<(u64, u64)>,
 }
 
-impl McpListGuard {
+impl LocalReadGuard {
+    pub(crate) fn github_admitted(&self) -> bool {
+        self.github && self.epochs.is_some()
+    }
+
+    fn github_refused() -> ServiceError {
+        ServiceError::new(
+            fleet_protocol::ErrorCode::Unauthorized,
+            "GitHub reads require a local person or verified full-access session",
+        )
+    }
+
     fn call_refused() -> ServiceError {
         ServiceError::new(
             fleet_protocol::ErrorCode::Unauthorized,
@@ -560,7 +572,9 @@ impl McpListGuard {
     }
 
     fn request_error(&self, error: ServiceError) -> ServiceError {
-        if self.call.is_some() && error.code == fleet_protocol::ErrorCode::Unauthorized {
+        if self.github && error.code == fleet_protocol::ErrorCode::Unauthorized {
+            Self::github_refused()
+        } else if self.call.is_some() && error.code == fleet_protocol::ErrorCode::Unauthorized {
             Self::call_refused()
         } else {
             error
@@ -580,6 +594,21 @@ impl McpListGuard {
 
     fn check_time_with(&self, now: impl FnOnce() -> tokio::time::Instant) -> ServiceResult<()> {
         let expired = now() >= self.deadline;
+        if self.github {
+            if self.shutdown.is_cancelled()
+                || self.server_stop.is_cancelled()
+                || self.cancel.is_cancelled()
+            {
+                return Err(ServiceError::unavailable("GitHub read cancelled"));
+            }
+            if expired {
+                return Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Timeout,
+                    "GitHub read timed out",
+                ));
+            }
+            return Ok(());
+        }
         if self.call.is_some() {
             return crate::mcp_servers::stdio::check_call(
                 &self.shutdown,
@@ -650,7 +679,7 @@ impl McpListGuard {
         let current = tokio::select! {
             biased;
             error = self.stopped() => return Err(error),
-            current = Kernel::mcp_authority(reach, caller) => current,
+            current = Kernel::full_access_authority(reach, caller) => current,
         };
         self.check_time()?;
         self.epochs.as_mut().ok_or_else(Self::refused)?.0 = current?;
@@ -739,6 +768,9 @@ impl McpListGuard {
         write: impl FnOnce(&mut Context<'_>) -> T,
     ) -> Poll<ServiceResult<T>> {
         self.check_time()?;
+        if self.github && matches!(caller, Caller::Person) {
+            return Poll::Ready(Ok(write(cx)));
+        }
         let (authority, selection) = self.epochs.ok_or_else(Self::refused)?;
         self.poll_caller(cx, retry, |retry, cx| {
             #[cfg(unix)]
@@ -747,30 +779,41 @@ impl McpListGuard {
             };
             #[cfg(not(unix))]
             let recheck = || true;
-            sessions.with_mcp_caller(retry, caller, generation, authority, |current, _| {
-                self.check_release(recheck(), selection == current)?;
-                Ok(write(cx))
-            })
+            sessions.with_full_access_caller(
+                retry,
+                caller,
+                generation,
+                authority,
+                !self.github,
+                |current, _| {
+                    self.check_release(recheck(), selection == current)?;
+                    Ok(write(cx))
+                },
+            )
         })
         .map(Result::flatten)
     }
 }
 
 impl Kernel {
-    pub(crate) fn mcp_list_guard(
+    pub(crate) fn local_read_guard(
         &self,
         ctx: &RequestCtx,
         body: &RequestBody,
         server_stop: &CancellationToken,
-    ) -> Option<McpListGuard> {
+    ) -> Option<LocalReadGuard> {
         let max_ms = match body {
             RequestBody::ListSessionMcpServers => 5000,
-            RequestBody::CallSessionMcpTool(_) => 60_000,
+            RequestBody::CallSessionMcpTool(_) | RequestBody::GithubPrView { .. } => 60_000,
             _ => return None,
         };
-        Some(McpListGuard {
-            call: matches!(body, RequestBody::CallSessionMcpTool(_))
-                .then(|| Arc::clone(&self.reach)),
+        Some(LocalReadGuard {
+            github: matches!(body, RequestBody::GithubPrView { .. }),
+            call: matches!(
+                body,
+                RequestBody::CallSessionMcpTool(_) | RequestBody::GithubPrView { .. }
+            )
+            .then(|| Arc::clone(&self.reach)),
             #[cfg(unix)]
             peer: ctx.list_peer,
             deadline: tokio::time::Instant::now()
@@ -782,15 +825,18 @@ impl Kernel {
         })
     }
 
-    async fn mcp_authority(reach: &crate::reach::Reach, caller: &Caller) -> ServiceResult<u64> {
-        let id = *caller.session().ok_or_else(McpListGuard::refused)?;
+    async fn full_access_authority(
+        reach: &crate::reach::Reach,
+        caller: &Caller,
+    ) -> ServiceResult<u64> {
+        let id = *caller.session().ok_or_else(LocalReadGuard::refused)?;
         reach
             .settled_check(|| async {
                 let authority = reach.authority(caller).await;
                 if authority.tree != [id]
                     || authority.floor != Some(fleet_core::model::PermissionMode::FullAccess)
                 {
-                    return Err(McpListGuard::refused());
+                    return Err(LocalReadGuard::refused());
                 }
                 Ok(())
             })
@@ -800,14 +846,14 @@ impl Kernel {
     async fn admit_session_mcp(
         &self,
         ctx: &RequestCtx,
-        guard: &mut McpListGuard,
+        guard: &mut LocalReadGuard,
     ) -> ServiceResult<(SessionId, Vec<(compact_str::CompactString, u64)>)> {
         guard.check_time()?;
         let caller = &ctx.caller;
-        let id = *caller.session().ok_or_else(McpListGuard::refused)?;
+        let id = *caller.session().ok_or_else(LocalReadGuard::refused)?;
         let generation = ctx.tool_credential_generation;
         let read = async {
-            let epoch = Self::mcp_authority(&self.reach, caller).await?;
+            let epoch = Self::full_access_authority(&self.reach, caller).await?;
             let lock = self.deps.plugins.selection_lock();
             let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
@@ -851,10 +897,65 @@ impl Kernel {
         Ok((id, opened))
     }
 
-    async fn recheck_session_mcp(
+    async fn github_pr_view(
         &self,
         ctx: &RequestCtx,
-        guard: &mut McpListGuard,
+        guard: &mut LocalReadGuard,
+        repo: &str,
+        number: i32,
+        fields: &[String],
+    ) -> ServiceResult<ResponseBody> {
+        use fleet_core::pull_request::PR_VIEW_FIELDS;
+
+        if number <= 0
+            || fields.is_empty()
+            || fields.len() > PR_VIEW_FIELDS.len()
+            || fields
+                .iter()
+                .any(|name| !PR_VIEW_FIELDS.contains(&name.as_str()))
+        {
+            return Err(ServiceError::invalid(
+                "invalid GitHub pull request number or fields",
+            ));
+        }
+        let (owner, name) = fleet_core::pull_request::github_repo_parts(repo)
+            .ok_or_else(|| ServiceError::invalid("expected OWNER/REPO"))?;
+        let repo = fleet_github::RepoId::new(owner, name);
+        if !matches!(ctx.caller, Caller::Person) {
+            if cfg!(windows) {
+                return Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "Windows sessions are refused",
+                ));
+            }
+            let epoch = tokio::select! {
+                biased;
+                error = guard.stopped() => return Err(error),
+                epoch = Self::full_access_authority(&self.reach, &ctx.caller) => epoch.map_err(|_| LocalReadGuard::github_refused())?,
+            };
+            let id = *ctx.caller.session().ok_or_else(LocalReadGuard::refused)?;
+            let session = tokio::select! {
+                error = guard.stopped() => return Err(error),
+                row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
+            };
+            if self.remote_control().is_slack_session(session.root) {
+                return Err(LocalReadGuard::github_refused());
+            }
+            guard.epochs = Some((epoch, 0));
+        }
+        self.recheck_local_read(ctx, guard).await?;
+        let result = tokio::select! {
+            biased;
+            error = guard.stopped() => return Err(error),
+            result = self.deps.github.pr_view(&repo, number, fields) => result?,
+        };
+        Ok(ResponseBody::GithubRead(result))
+    }
+
+    async fn recheck_local_read(
+        &self,
+        ctx: &RequestCtx,
+        guard: &mut LocalReadGuard,
     ) -> ServiceResult<()> {
         guard
             .guarded(
@@ -869,7 +970,7 @@ impl Kernel {
     async fn list_session_mcp_servers(
         &self,
         ctx: &RequestCtx,
-        guard: &mut McpListGuard,
+        guard: &mut LocalReadGuard,
     ) -> ServiceResult<ResponseBody> {
         let (id, opened) = self.admit_session_mcp(ctx, guard).await?;
         let servers = tokio::select! {
@@ -877,7 +978,7 @@ impl Kernel {
             error = guard.stopped() => return Err(error),
             result = self.deps.mcp_servers.permitted_metadata(id, opened, Arc::clone(&self.deps.config)) => result?,
         };
-        self.recheck_session_mcp(ctx, guard).await?;
+        self.recheck_local_read(ctx, guard).await?;
         Ok(ResponseBody::SessionMcpServers(
             fleet_protocol::SessionMcpServers { servers },
         ))
@@ -886,7 +987,7 @@ impl Kernel {
     async fn call_session_mcp_tool(
         &self,
         ctx: &RequestCtx,
-        guard: &mut McpListGuard,
+        guard: &mut LocalReadGuard,
         mut call: fleet_protocol::CallSessionMcpTool,
     ) -> ServiceResult<ResponseBody> {
         use crate::mcp_servers::stdio::{Dispatch, StdioCall, call_line, call_stdio};
@@ -925,7 +1026,7 @@ impl Kernel {
         .await?;
         let result = serde_json::from_value(result)
             .map_err(|_| ServiceError::unavailable("invalid managed MCP result"))?;
-        self.recheck_session_mcp(ctx, guard).await?;
+        self.recheck_local_read(ctx, guard).await?;
         Ok(ResponseBody::SessionMcpToolResult(result))
     }
 
@@ -1934,7 +2035,7 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        let mut list = self.mcp_list_guard(ctx, &body, &self.deps.shutdown);
+        let mut list = self.local_read_guard(ctx, &body, &self.deps.shutdown);
         Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
     }
 
@@ -1944,7 +2045,7 @@ impl Kernel {
         body: RequestBody,
         create_id: Option<SessionId>,
         lifecycle_caller: Option<&Caller>,
-        list: Option<&mut McpListGuard>,
+        list: Option<&mut LocalReadGuard>,
     ) -> ServiceResult<ResponseBody> {
         use RequestBody as R;
         use ResponseBody as S;
@@ -2142,10 +2243,12 @@ impl Kernel {
                 self.worktrees.hints(project).await.map(S::WorktreeHints)
             }
             R::RemoveWorktree { id, force } => {
-                self.remove_worktree(id, force).await?;
+                let warning = self.remove_worktree(id, force).await?;
                 // Its sessions' attachments go with it.
                 sweep_attachments(&self.attachments, &self.deps.store);
-                Ok(S::Ok)
+                Ok(warning
+                    .filter(|_| ctx.meta.include_removal_warning)
+                    .map_or(S::Ok, S::RemovalWarning))
             }
             R::ListWorktreeGroups { project } => self
                 .worktrees
@@ -2230,14 +2333,28 @@ impl Kernel {
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)
             }
+            R::GithubPrView {
+                repo,
+                number,
+                fields,
+            } => {
+                Box::pin(self.github_pr_view(
+                    ctx,
+                    list.ok_or_else(LocalReadGuard::github_refused)?,
+                    &repo,
+                    number,
+                    &fields,
+                ))
+                .await
+            }
             R::ListSessionMcpServers => {
-                self.list_session_mcp_servers(ctx, list.ok_or_else(McpListGuard::refused)?)
+                self.list_session_mcp_servers(ctx, list.ok_or_else(LocalReadGuard::refused)?)
                     .await
             }
             R::CallSessionMcpTool(call) => {
                 Box::pin(self.call_session_mcp_tool(
                     ctx,
-                    list.ok_or_else(McpListGuard::call_refused)?,
+                    list.ok_or_else(LocalReadGuard::call_refused)?,
                     call,
                 ))
                 .await
@@ -2303,7 +2420,7 @@ impl Kernel {
                 if_busy,
                 source_label,
             } => {
-                let hold_if_busy = ctx.can_hold_input(&input, &options, if_busy);
+                let hold_policy = ctx.hold_policy(&input, &options, if_busy)?;
                 if let Some(source) = ctx.sent_source(source_label.as_deref()) {
                     input.meta.set_source(source);
                 }
@@ -2317,6 +2434,19 @@ impl Kernel {
                 )
                 .await?;
                 let response = match continuation {
+                    Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
+                        if ctx.replayed_turn_replies {
+                            let state = self.sessions.turn_replay(session, turn).await?;
+                            return Ok(S::TurnReplayed { turn, state });
+                        }
+                        return Ok(S::TurnStarted { turn });
+                    }
+                    Some(crate::broker::PersonSendResponse::QueueReplay(turn, queue_position)) => {
+                        return Ok(S::TurnQueued {
+                            turn,
+                            queue_position,
+                        });
+                    }
                     Some(crate::broker::PersonSendResponse::Started(turn)) => {
                         S::TurnStarted { turn }
                     }
@@ -2334,7 +2464,7 @@ impl Kernel {
                             input,
                             options,
                             guard,
-                            hold_if_busy,
+                            hold_policy,
                         ))
                         .await?;
                         if held {
@@ -2424,7 +2554,7 @@ impl Kernel {
             }
             R::BackgroundJob { session, action } => self
                 .sessions
-                .background_job(&self.reach, &ctx.caller, session, action)
+                .background_job(&self.reach, ctx, session, action)
                 .await
                 .map(S::BackgroundJob),
             R::ParkSession { id } => self
@@ -3252,7 +3382,7 @@ impl Kernel {
     ///   admission or opening — wait until the leases are gone, then remove.
     ///   If anything fails the draining mark is cleared, so the worktree is
     ///   usable again.
-    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<Option<String>> {
         // Checked before anything is drained or stopped: an attached
         // worktree is the user's, so a forced removal must not even stop its
         // sessions.
@@ -3286,7 +3416,7 @@ impl Kernel {
         if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
             tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
         }
-        Ok(())
+        result
     }
 
     /// Stops tracking an attached worktree (the checkout is never touched).
@@ -3578,7 +3708,8 @@ async fn mcp_list_guard_stop_order() {
         (true, false, false, false, shutting_down),
         (true, false, true, true, shutting_down),
     ] {
-        let guard = McpListGuard {
+        let guard = LocalReadGuard {
+            github: false,
             call: None,
             #[cfg(unix)]
             peer: None,

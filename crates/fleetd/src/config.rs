@@ -55,8 +55,10 @@
 //! enabled = false               # default; set true to use ferric for agent builds
 //! # ferric_home = "..."         # absolute path; defaults to FERRIC_HOME or $HOME/.ferric
 //! incremental = false           # CARGO_INCREMENTAL=0 for agents (true: add no override)
+//! # prune_sweep = false         # FERRIC_PRUNE_SWEEP=0 (true: 1; omit to inherit); restart fleetd
 //!
 //! [claude]
+//! disable_native_subagents = false # true denies Agent, Task and Workflow at launch
 //! enabled = true                # default
 //! account_proxy = "cpa"         # route Claude sessions through the connection (or: endpoint = "<profile>")
 //! quota_account_proxy = "cpa"   # read the account quota of Claude sessions routed through
@@ -114,6 +116,7 @@
 //!                               # credential for the account agy signs in with
 //!
 //! [codex]
+//! disable_native_subagents = true
 //! enabled = true                # default
 //! account_proxy = "cpa"         # or: endpoint = "<profile>"
 //! quota_account_proxy = "cpa"   # as [claude] quota_account_proxy, for Codex
@@ -306,6 +309,7 @@ where
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ClaudeSection {
     pub(crate) enabled: bool,
+    pub(crate) disable_native_subagents: Option<bool>,
     pub(crate) binary: Option<PathBuf>,
     pub(crate) extra_args: Vec<String>,
     /// `None` when the key is absent, so the daemon can say the sources come
@@ -326,6 +330,7 @@ impl Default for ClaudeSection {
             enabled: true,
             binary: None,
             extra_args: Vec::new(),
+            disable_native_subagents: None,
             setting_sources: None,
             endpoint: None,
             account_proxy: None,
@@ -519,6 +524,7 @@ impl CustomAgent {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CodexSection {
     pub(crate) enabled: bool,
+    pub(crate) disable_native_subagents: Option<bool>,
     /// Keep a configured bare name for PATH lookup at launch.
     pub(crate) binary: Option<PathBuf>,
     /// Default `[[endpoints]]` profile for Codex sessions.
@@ -533,6 +539,7 @@ impl Default for CodexSection {
     fn default() -> Self {
         Self {
             enabled: true,
+            disable_native_subagents: None,
             binary: None,
             endpoint: None,
             account_proxy: None,
@@ -689,6 +696,9 @@ fn codex_config(
     fallback_dirs: [&str; 2],
 ) -> CodexConfig {
     let mut codex = CodexConfig::default();
+    if let Some(disable) = section.disable_native_subagents {
+        codex.disable_native_subagents = disable;
+    }
     if let Some(binary) = &section.binary {
         let path = std::env::var_os("PATH");
         let dirs = fallback_dirs.map(PathBuf::from);
@@ -755,6 +765,9 @@ pub(crate) fn build_drivers(
 
     if cfg.claude.enabled {
         let mut claude = ClaudeConfig::default();
+        if let Some(disable) = cfg.claude.disable_native_subagents {
+            claude.disable_native_subagents = disable;
+        }
         if let Some(binary) = &cfg.claude.binary {
             claude.binary.clone_from(binary);
         } else {
@@ -871,6 +884,11 @@ fn build_acp(
     }
     if let Some(binary) = ri.as_ref().filter(|_| !custom_ids.contains("ri")) {
         let mut agent = AcpAgentConfig::ri(binary, home);
+        #[cfg(windows)]
+        {
+            agent.unavailable_reason = Some("ri does not run on Windows yet".into());
+        }
+        #[cfg(not(windows))]
         if agent.unavailable_reason.is_none() && binary.is_absolute() && !is_executable(binary) {
             agent.unavailable_reason = Some("Set [ri].binary to an executable file".into());
         }
@@ -1424,6 +1442,39 @@ for line in sys.stdin:
         assert!(names(&text).iter().any(|name| name == "acp(ri)"));
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ri_is_unavailable_on_windows_before_spawn() {
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{HarnessError, SessionSpec, sink::channel};
+
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let expected = "ri does not run on Windows yet";
+        for binary in [
+            std::env::current_exe().unwrap(),
+            home.path().join("missing-ri"),
+        ] {
+            let mut cfg = parse("[antigravity]\nenabled = false").unwrap();
+            cfg.ri.binary = Some(binary);
+            let driver = build_acp(&cfg, home.path(), &supervisor).unwrap().unwrap();
+            assert_eq!(
+                driver.agents()[0].unavailable_reason.as_deref(),
+                Some(expected)
+            );
+            let mut spec = SessionSpec::new(
+                fleet_core::SessionId::new(),
+                HarnessKind::Acp,
+                home.path().into(),
+            );
+            spec.harness.agent = Some("ri".into());
+            let (sink, _stream) = channel(1);
+            let result = driver.open(spec, sink).await;
+            assert!(matches!(result, Err(HarnessError::Unavailable(reason)) if reason == expected));
+            assert_eq!(supervisor.spawned_total(), 0);
+        }
+    }
+
     #[test]
     fn the_codex_initialize_bound_is_the_default_unless_overridden_with_whole_seconds() {
         let default = Duration::from_secs(30);
@@ -1815,6 +1866,7 @@ esac
             git_budget = 3
             [claude]
             binary = "/opt/claude"
+            disable_native_subagents = true
             extra_args = ["--effort", "low"]
             setting_sources = ["project", "local"]
             [acp]
@@ -1828,11 +1880,14 @@ esac
             env = { A = "1" }
             [codex]
             enabled = false
+            disable_native_subagents = false
             "#,
         )
         .unwrap();
         assert_eq!(cfg.daemon.git_budget, 3);
         assert_eq!(cfg.claude.binary.as_deref(), Some(Path::new("/opt/claude")));
+        assert_eq!(cfg.claude.disable_native_subagents, Some(true));
+        assert_eq!(cfg.codex.disable_native_subagents, Some(false));
         assert_eq!(
             cfg.claude.setting_sources(),
             Some("project,local".parse().unwrap())

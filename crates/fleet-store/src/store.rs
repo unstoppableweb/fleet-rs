@@ -278,9 +278,14 @@ fn verify_database_file_owner(file: &std::fs::File, path: &Path) -> io::Result<(
         fleet_core::win_ipc_acl::verify_handle_owner_current_user(file)
     };
     res.map_err(|err| {
+        let remedy = if err.kind() == io::ErrorKind::PermissionDenied {
+            "; stop fleet processes and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
+        } else {
+            ""
+        };
         io::Error::new(
             err.kind(),
-            format!("refusing database path {}: {err}", path.display()),
+            format!("refusing database path {}: {err}{remedy}", path.display()),
         )
     })
 }
@@ -466,6 +471,9 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.set_prepared_statement_cache_capacity(128);
         migrate::run(&mut conn, path, steps)?;
+        if steps.len() >= migrate::PERSON_WAKE_VERSION {
+            crate::broker_delivery::prune_person_wakes(&conn, None)?;
+        }
         presize_wal(&mut conn, path, config.wal_presize_bytes);
 
         // Its busy handler is installed by `Checkpointer::spawn`.
@@ -1483,7 +1491,12 @@ mod win_tests {
                     "expected PermissionDenied for {}: {err:?}",
                     target.display()
                 );
-                assert!(err.to_string().contains(&target.display().to_string()));
+                let text = err.to_string();
+                assert!(text.contains(&target.display().to_string()));
+                assert!(
+                    text.contains("take ownership") && text.contains("user-owned directory"),
+                    "missing owner remedy in: {text}"
+                );
             }
         }
     }

@@ -287,13 +287,24 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
     let mut gate = options.read(true).write(true).open(path).unwrap();
     let ctx = RequestCtx::internal();
     let sessions = &kernel.sessions;
-    for end in ["sandbox", "stop", "revoke", "finish"] {
-        let mut req = create_req(cwd.path(), None, None);
+    for end in ["sandbox", "missing", "stop", "revoke", "finish"] {
+        let missing = (end == "missing").then(|| TempDir::new().unwrap());
+        let mut req = create_req(missing.as_ref().unwrap_or(&cwd).path(), None, None);
         req.permission_mode = Some(if end == "sandbox" { Ask } else { FullAccess });
         let session = sessions.create(&ctx, req).await.unwrap().id;
         let call = |action| kernel.handle(&ctx, RequestBody::BackgroundJob { session, action });
         let argv = ["head", "-n", "1", "gate"].map(String::from).into();
         let start = BackgroundAction::Start { argv };
+        if let Some(dir) = missing {
+            drop(dir);
+            let (reached, _release) = sessions.close_pauses().job_start.arm(session);
+            tokio::select! {
+                result = call(start) => assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable),
+                _ = reached => panic!("missing directory reached the start guard"),
+            }
+            sessions.stop(session).await.unwrap();
+            continue;
+        }
         if end == "sandbox" {
             assert_eq!(call(start).await.unwrap_err().code, ErrorCode::Unauthorized);
             sessions.stop(session).await.unwrap();
@@ -312,7 +323,46 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
             panic!()
         };
         assert_eq!(job.status, JobStatus::Running);
-        assert_eq!(sessions.run_idle_park().await, 1);
+        if end == "finish" {
+            use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let _binding = kernel
+                .deps
+                .credentials
+                .bind_process(pid, start_time, session, FullAccess);
+            let mut agent = RequestCtx::internal();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(session),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let (queued, release) = sessions.close_pauses().job_inspection.arm(session);
+            let read = kernel.handle(
+                &agent,
+                RequestBody::BackgroundJob {
+                    session,
+                    action: BackgroundAction::Get { id: job.id.clone() },
+                },
+            );
+            let park = async {
+                queued.await.unwrap();
+                assert_eq!(sessions.run_idle_park().await, 1);
+                release.send(()).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(read, park) })
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+            assert!(
+                call(BackgroundAction::Get { id: job.id.clone() })
+                    .await
+                    .is_ok()
+            );
+        } else {
+            assert_eq!(sessions.run_idle_park().await, 1);
+        }
         let state = sessions.get(session).await.unwrap().state;
         assert_eq!(state, SessionState::Parked);
         assert_eq!(supervisor.live_count(), 1);
@@ -850,8 +900,10 @@ async fn focus_mode_hides_its_note_and_the_tool_writes_a_focused_response() {
     };
     assert!(row.focus);
     let mut sub = rig.subscribe();
-    let own = format!("mine {NOTE}");
-    for text in ["hello", own.as_str()] {
+    let foreign = SessionId::new();
+    let input = format!("mine {foreign}.{} {NOTE}", "b".repeat(64));
+    let own = format!("mine {foreign}.[redacted] {NOTE}");
+    for text in ["hello", input.as_str()] {
         let turn = rig.send(s.id, text).await.expect("send");
         wait::turn_ended(&rig.kernel, s.id, turn).await;
     }
@@ -902,7 +954,7 @@ async fn focus_mode_hides_its_note_and_the_tool_writes_a_focused_response() {
             serde_json::from_str::<serde_json::Value>(&out.text).expect("json")
         }
     };
-    let out = call(serde_json::json!({"text": "  The build is green.  "})).await;
+    let out = call(serde_json::json!({"text": format!("  {input}  ")})).await;
     assert_eq!(out["ok"], true, "{out}");
     let id: fleet_core::ItemId = serde_json::from_value(out["item"].clone()).expect("an item id");
     let written = rig
@@ -911,12 +963,7 @@ async fn focus_mode_hides_its_note_and_the_tool_writes_a_focused_response() {
         .into_iter()
         .find(|item| item.id == id)
         .expect("the focused response is stored");
-    assert_eq!(
-        written.body,
-        ItemBody::FocusedResponse {
-            text: "The build is green.".into()
-        }
-    );
+    assert_eq!(written.body, ItemBody::FocusedResponse { text: own });
     let empty = call(serde_json::json!({"text": "   "})).await;
     assert_eq!(empty["error"]["code"], "invalid_request", "{empty}");
 }
@@ -5359,7 +5406,7 @@ async fn mcp_person_send_is_unchanged() {
     let stdio = McpOptions::stdio(paths);
     for options in [&stdio, &options] {
         assert!(
-            !options
+            options
                 .connect
                 .features
                 .iter()
@@ -5425,11 +5472,9 @@ async fn mcp_person_send_is_unchanged() {
             oracle.message.trim_end_matches('.')
         )
     );
-    let mut consenting = stdio.connect.clone();
-    consenting.features.push(HELD_TURN_REPLIES.into());
     let socket =
         fleet_daemon::server::held_input_test_socket(Arc::clone(&rig.kernel), &proof_key).unwrap();
-    let client = fleet_client::Client::handshake_over(socket, &proof_key, &consenting)
+    let client = fleet_client::Client::handshake_over(socket, &proof_key, &stdio.connect)
         .await
         .unwrap();
     let reply = client
@@ -5451,7 +5496,24 @@ async fn mcp_person_send_is_unchanged() {
         .await;
     rig.probe_turn(&probe, session).await;
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
-    hold_turn(&rig, session, TurnInput::text("go")).await;
+    let response = post(
+        &url,
+        bearer,
+        Some(mcp_session),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "fleet_session_send", "arguments": {
+            "session": session, "text": "go", "next_turn": true, "wait": true
+        }}}),
+        Some(3),
+    )
+    .await;
+    let result = &messages(&response.body)[0]["result"];
+    let receipt: serde_json::Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["status"], "held");
+    assert_eq!(receipt["session"], json!(session));
+    assert!(serde_json::from_value::<TurnId>(receipt["turn"].clone()).is_ok());
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     shutdown.cancel();
     tokio::time::timeout(WAIT, running)
         .await
@@ -5754,6 +5816,339 @@ async fn compaction_refuses_waiting_input() {
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
 }
 
+async fn next_turn_rig(
+    kind: HarnessKind,
+) -> (
+    Rig,
+    Arc<Probe>,
+    SessionId,
+    TurnId,
+    tokio::sync::mpsc::UnboundedReceiver<(TurnId, TurnInput)>,
+) {
+    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let probe = Arc::new(Probe {
+        start_observer: Some(observer),
+        steer_supported: true.into(),
+        ..Probe::default()
+    });
+    let drivers = DriverRegistry::new().with(Arc::new(ProbeDriver {
+        probe: Arc::clone(&probe),
+        resume: true,
+        kind,
+    }));
+    let rig = rig_with(limits(4, 4), drivers).await;
+    let mut request = rig.req((kind == HarnessKind::Acp).then_some("synthetic-acp"), None);
+    request.harness.kind = kind;
+    request.permission_mode = Some(PermissionMode::Plan);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&hold_person(), request)
+        .await
+        .unwrap()
+        .id;
+    let mut events = rig.subscribe();
+    let mut sender = hold_person();
+    sender.client.kind = fleet_protocol::ClientKind::Cli;
+    sender.meta.next_turn = true;
+    let request = hold_request(session, TurnInput::text("active"));
+    let ResponseBody::TurnStarted { turn: active } =
+        rig.kernel.handle(&sender, request).await.unwrap()
+    else {
+        panic!("idle send must start immediately");
+    };
+    assert_eq!(starts.try_recv().unwrap().0, active);
+    hold_start_event(&probe, session, active).await;
+    assert!(matches!(
+        held_dispatch_event(&mut events, active).await,
+        EventKind::TurnStarted { .. }
+    ));
+    (rig, probe, session, active, starts)
+}
+
+#[tokio::test]
+async fn next_turn_preserves_sender_and_fifo_across_harnesses() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    for kind in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Acp] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(kind).await;
+        let mut events = rig.subscribe();
+        let send = |text| hold_request(session, TurnInput::text(text));
+        let plain = hold_send(&rig, hold_person(), send("plain"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(plain.0.code, ErrorCode::Conflict);
+        let from = SessionId::new();
+        let mut sender = hold_person();
+        sender.client.kind = fleet_protocol::ClientKind::Cli;
+        sender.meta.next_turn = true;
+        sender.caller = Caller::Session(SessionCaller {
+            session: Some(from),
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        let mut expected = Vec::new();
+        for text in ["first", "second"] {
+            let ResponseBody::TurnHeld { turn, .. } =
+                rig.kernel.handle(&sender, send(text)).await.unwrap()
+            else {
+                panic!("busy {kind:?} must hold");
+            };
+            expected.push((turn, text));
+        }
+        sender.cancel.cancel();
+        assert!(starts.try_recv().is_err());
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        for (turn, text) in expected {
+            let (actual, input) = tokio::time::timeout(WAIT, starts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(actual, turn);
+            assert_eq!(input.content, TurnInput::text(text).content);
+            assert_eq!(input.meta.source(), sender.sent_source(None).as_ref());
+            hold_start_event(&probe, session, turn).await;
+            assert!(matches!(held_dispatch_event(&mut events, turn).await,
+                EventKind::TurnStarted { provenance: Provenance::Agent { from: id }, .. } if id == from));
+            assert!(starts.try_recv().is_err());
+            hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+        }
+        assert!(probe.steers.lock().unwrap().is_empty());
+    }
+}
+
+async fn held_verdicts(
+    events: &mut Subscription,
+    through: TurnId,
+) -> Vec<(Option<TurnId>, String)> {
+    let mut verdicts = Vec::new();
+    loop {
+        let EventBody::Session { event, .. } = next_body(events).await else {
+            continue;
+        };
+        let (turn, notice) = match event.kind {
+            EventKind::Notice { notice } => (None, notice),
+            EventKind::ItemUpserted { item } => match item.body {
+                ItemBody::Notice(notice) => (item.turn, notice),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if matches!(
+            notice.code.as_str(),
+            "delivery_unknown" | "held_turn_not_sent"
+        ) {
+            verdicts.push((turn, notice.code.to_string()));
+            if turn == Some(through) {
+                return verdicts;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn next_turn_timeout_is_unknown_and_drops_the_tail() {
+    let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Codex).await;
+    let mut events = rig.subscribe();
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let mut held = Vec::new();
+    for text in ["unknown", "tail"] {
+        let request = hold_request(session, TurnInput::text(text));
+        let ResponseBody::TurnHeld { turn, .. } =
+            rig.kernel.handle(&sender, request).await.unwrap()
+        else {
+            panic!("expected a held send");
+        };
+        held.push(turn);
+    }
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    assert_eq!(
+        held_verdicts(&mut events, held[1]).await,
+        [
+            (Some(held[0]), "delivery_unknown".to_owned()),
+            (Some(held[1]), "held_turn_not_sent".to_owned())
+        ]
+    );
+    assert_eq!(starts.try_recv().unwrap().0, held[0]);
+    assert!(starts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn next_turn_precedes_a_racing_schedule() {
+    let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let mut request = hold_request(session, TurnInput::text("held"));
+    if let RequestBody::SendTurn { if_busy, .. } = &mut request {
+        *if_busy = fleet_protocol::request::SendTurnIfBusy::Reject;
+    }
+    let ResponseBody::TurnHeld { turn, .. } = rig.kernel.handle(&sender, request).await.unwrap()
+    else {
+        panic!("slot policy must not prevent a next-turn hold");
+    };
+    let sessions = &rig.kernel.sessions;
+    let (idle, release) = sessions.turn_idle_pause().arm(session);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    tokio::time::timeout(WAIT, idle).await.unwrap().unwrap();
+    let scheduled = TurnId::new();
+    let ctx = RequestCtx::internal();
+    let options = SendOptions::default();
+    let mut delivery = std::pin::pin!(sessions.send_turn_scheduled(
+        &ctx,
+        session,
+        TurnInput::text("due"),
+        &options,
+        Provenance::Human,
+        scheduled,
+        None,
+    ));
+    assert!(futures::poll!(&mut delivery).is_pending());
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, starts.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        turn
+    );
+    hold_start_event(&probe, session, turn).await;
+    hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+    assert_eq!(
+        tokio::time::timeout(WAIT, delivery).await.unwrap().unwrap(),
+        scheduled
+    );
+    assert_eq!(starts.try_recv().unwrap().0, scheduled);
+    hold_start_event(&probe, session, scheduled).await;
+    hold_end(&probe, session, scheduled, TurnOutcome::Completed).await;
+}
+
+#[tokio::test]
+async fn next_turn_capacity_is_shared_across_sessions_and_released() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    let (rig, probe, first, _, _starts) = next_turn_rig(HarnessKind::Claude).await;
+    let mut request = rig.req(None, None);
+    request.harness.kind = HarnessKind::Claude;
+    request.permission_mode = Some(PermissionMode::Plan);
+    let second = rig
+        .kernel
+        .sessions
+        .create(&hold_person(), request)
+        .await
+        .unwrap()
+        .id;
+    let mut events = rig.subscribe();
+    let active = rig.send(second, "active").await.unwrap();
+    hold_start_event(&probe, second, active).await;
+    assert!(matches!(
+        held_dispatch_event(&mut events, active).await,
+        EventKind::TurnStarted { .. }
+    ));
+    let mut person = hold_person();
+    person.meta.next_turn = true;
+    let mut sender = person.clone();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(SessionId::new()),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let send = async |caller: &RequestCtx, session, text: &str| {
+        rig.kernel
+            .handle(caller, hold_request(session, TurnInput::text(text)))
+            .await
+    };
+    for _ in 0..32 {
+        assert!(matches!(
+            send(&sender, first, "waiting").await.unwrap(),
+            ResponseBody::TurnHeld { .. }
+        ));
+    }
+    let full = send(&sender, second, "more").await.unwrap_err();
+    assert!(full.not_sent && full.code == ErrorCode::Conflict);
+    assert!(matches!(
+        send(&person, second, "continue").await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+    rig.kernel.sessions.interrupt(first).await.unwrap();
+    let empty = TurnInput::text("").with_source(sender.sent_source(None).unwrap());
+    let overhead = serde_json::to_vec(&empty).unwrap().len();
+    let large = "x".repeat(512 * 1024 - overhead);
+    assert!(matches!(
+        send(&sender, second, &large).await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+    let full = send(&sender, first, "more").await.unwrap_err();
+    assert!(full.not_sent && full.code == ErrorCode::Conflict);
+    assert!(matches!(
+        send(&person, first, "continue").await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+    rig.kernel.sessions.interrupt(second).await.unwrap();
+    assert!(matches!(
+        send(&sender, first, &large).await.unwrap(),
+        ResponseBody::TurnHeld { .. }
+    ));
+}
+
+#[tokio::test]
+async fn next_turn_shares_capacity_and_cancels_on_interrupt() {
+    let (rig, probe, session) = hold_session(
+        true,
+        Probe {
+            guarded_settings: true,
+            ..Probe::default()
+        },
+    )
+    .await;
+    let mut events = rig.subscribe();
+    let active = rig.send(session, "active").await.unwrap();
+    hold_start_event(&probe, session, active).await;
+    assert!(matches!(
+        held_dispatch_event(&mut events, active).await,
+        EventKind::TurnStarted { .. }
+    ));
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let send = || hold_request(session, TurnInput::text("queued"));
+    let mut steer = send();
+    if let RequestBody::SendTurn { options, .. } = &mut steer {
+        options.steer = true;
+    }
+    let error = rig.kernel.handle(&sender, steer).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    let plain = |last: &str| {
+        let blocks = ["", last].map(|text| ContentBlock::Text { text: text.into() });
+        TurnInput::blocks(blocks.into())
+    };
+    let empty = hold_request(session, plain(""));
+    let error = rig.kernel.handle(&sender, empty.clone()).await.unwrap_err();
+    assert!(error.not_sent && error.code == ErrorCode::InvalidRequest);
+    assert!(error.message.contains("nonempty"));
+    assert_hold_preserves_send(&rig, &hold_person(), empty).await;
+    let first = hold_turn(&rig, session, plain(" ")).await;
+    for _ in 1..64 {
+        assert!(matches!(
+            rig.kernel.handle(&sender, send()).await.unwrap(),
+            ResponseBody::TurnHeld { .. }
+        ));
+    }
+    let error = rig.kernel.handle(&sender, send()).await.unwrap_err();
+    assert!(error.not_sent);
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(rig.kernel.sessions.park(session).await.is_err());
+    rig.kernel.sessions.interrupt(session).await.unwrap();
+    assert!(
+        hold_notice(&mut events, first)
+            .await
+            .message
+            .contains("canceled")
+    );
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn held_queue_advances_without_reports() {
     let (rig, probe, session, predecessor) = hold_rig().await;
@@ -6047,19 +6442,10 @@ async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    let not_sent = tokio::time::timeout(WAIT, async {
-        loop {
-            if let EventBody::Session { event, .. } = next_body(&mut events).await {
-                match event.kind {
-                    EventKind::Notice { notice } if notice.code == "delivery_unknown" => break false,
-                    EventKind::ItemUpserted { item } if item.turn == Some(first)
-                        && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent") => break true,
-                    _ => {}
-                }
-            }
-        }
-    }).await.unwrap();
-    assert!(!not_sent);
+    assert_eq!(
+        held_verdicts(&mut events, first).await,
+        [(Some(first), "delivery_unknown".to_owned())]
+    );
     assert_eq!(
         hold_notice(&mut events, second).await.message,
         "The next turn did not start. Fleet did not send the message."
@@ -6081,12 +6467,12 @@ async fn held_acp_unknown_delivery_is_in_the_transcript() {
     let held = hold_turn(&rig, session, TurnInput::text("go")).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+    assert_eq!(held_verdicts(&mut events, held).await.len(), 1);
 
     let page = rig
         .kernel
         .sessions
-        .transcript(session, PageRequest::default())
+        .open_snapshot(session, 50, false)
         .await
         .unwrap();
     let notices: Vec<_> = page
@@ -6117,7 +6503,6 @@ async fn held_acp_timeout_before_staging_allows_a_new_send() {
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
     hold_notice(&mut events, second).await;
     assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
@@ -6266,7 +6651,39 @@ async fn custom_antigravity_agent_cannot_hold_input() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn held_acp_prompt_refusal() {
+    let refusal = HeldModeChange::Prompt("refuse", Some("held_turn_not_sent"));
+    Box::pin(held_mode_edit(refusal)).await;
+    let interrupted = HeldModeChange::Prompt("auth", Some("held_turn_not_sent"));
+    Box::pin(held_mode_edit(interrupted)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_acp_error_after_output_is_taken() {
+    Box::pin(held_mode_edit(HeldModeChange::Prompt("worked", None))).await;
+    Box::pin(held_mode_edit(HeldModeChange::Prompt("question", None))).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_acp_transport_loss() {
+    let loss = HeldModeChange::Prompt("lose", Some("delivery_unknown"));
+    Box::pin(held_mode_edit(loss)).await;
+    let interrupted = HeldModeChange::Prompt("abort", Some("delivery_unknown"));
+    Box::pin(held_mode_edit(interrupted)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn held_acp_cancelled_prompt_is_taken() {
+    Box::pin(held_mode_edit(HeldModeChange::Prompt("cancel", None))).await;
+}
+
+#[cfg(unix)]
 enum HeldModeChange {
+    Prompt(&'static str, Option<&'static str>),
     Queued,
     Applied,
     Provider,
@@ -6328,6 +6745,22 @@ async fn held_mode_edit(change: HeldModeChange) {
                         [ "$tries" -lt 3000 ] || exit 0
                         respond "$id" '{"stopReason":"end_turn"}'
                     ) & ;;
+                *'"session/prompt"'*'"abort"'*) auth= ;;
+                *'"session/prompt"'*'"auth"'*) auth=$id ;;
+                *'"session/cancel"'*)
+                    wait_file "$1/release"
+                    [ -n "$auth" ] || exit 1
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$auth" ;;
+                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*)
+                    case "$line" in
+                        *'"question"'*)
+                            printf '%s\n' '{"jsonrpc":"2.0","id":42,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"Question","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}'
+                            wait_file "$1/release" ;;
+                        *'"worked"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}' ;;
+                    esac
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"refused"}}\n' "$id" ;;
+                *'"session/prompt"'*'"lose"'*) exit 1 ;;
+                *'"session/prompt"'*'"cancel"'*) respond "$id" '{"stopReason":"cancelled"}' ;;
                 *'"session/prompt"'*)
                     printf '%s' "$mode" > "$1/second"
                     respond "$id" '{"stopReason":"end_turn"}' ;;
@@ -6362,6 +6795,7 @@ async fn held_mode_edit(change: HeldModeChange) {
         .mode_override(PermissionMode::FullAccess, "full-access")
         .mode_override(PermissionMode::AcceptEdits, "accept-edits")
         .mode_override(PermissionMode::Plan, "plan");
+    config.elicitation_form = true;
     if !custom_agent {
         config.require_model = true;
         config =
@@ -6434,6 +6868,34 @@ async fn held_mode_edit(change: HeldModeChange) {
         files.path().join("first").exists().then_some(())
     })
     .await;
+    if let HeldModeChange::Prompt(text, expected) = change {
+        let mut events = rig.subscribe();
+        let head = hold_turn(&rig, session, TurnInput::text(text)).await;
+        let tail = hold_turn(&rig, session, TurnInput::text("tail")).await;
+        std::fs::write(files.path().join("finish"), []).unwrap();
+        if text == "question" {
+            collect_until(&mut events, |label| label == "upsert:awaitingapproval").await;
+            std::fs::write(files.path().join("release"), []).unwrap();
+        }
+        if matches!(text, "abort" | "auth") {
+            held_dispatch_event(&mut events, head).await;
+            rig.kernel.sessions.interrupt(session).await.unwrap();
+            hold_notice(&mut events, tail).await;
+            std::fs::write(files.path().join("release"), []).unwrap();
+            let verdict = (Some(head), expected.unwrap().to_owned());
+            assert_eq!(held_verdicts(&mut events, head).await, [verdict]);
+            rig.kernel.shutdown().await;
+            return;
+        }
+        let mut verdicts = Vec::new();
+        if let Some(code) = expected {
+            verdicts.push((Some(head), code.to_owned()));
+        }
+        verdicts.push((Some(tail), "held_turn_not_sent".to_owned()));
+        assert_eq!(held_verdicts(&mut events, tail).await, verdicts);
+        rig.kernel.shutdown().await;
+        return;
+    }
     if custom_agent {
         let request = hold_request(session, TurnInput::text("second"));
         let busy = hold_send(&rig, hold_person(), request.clone(), false).await;
@@ -6683,11 +7145,21 @@ async fn accepted_shutdown_interrupt_cancels_waiting_input() {
     .await;
     let mut events = rig.subscribe();
     let turn = hold_turn(&rig, session, TurnInput::text("go")).await;
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let request = hold_request(session, TurnInput::text("explicit"));
+    let ResponseBody::TurnHeld { turn: next, .. } =
+        rig.kernel.handle(&sender, request).await.unwrap()
+    else {
+        panic!("expected a held send");
+    };
     rig.kernel.shutdown().await;
-    assert_eq!(
-        hold_notice(&mut events, turn).await.message,
-        "Fleet canceled the message before the next turn started."
-    );
+    for canceled in [turn, next] {
+        assert_eq!(
+            hold_notice(&mut events, canceled).await.message,
+            "Fleet canceled the message before the next turn started."
+        );
+    }
     assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
 }
@@ -9297,6 +9769,10 @@ async fn model_guard_gate_fork_refuses_until_turn_end_is_durable() {
     let (rig, probe, source, route) = fork_with_route_gate().await;
     let sessions = &rig.kernel.sessions;
     let ctx = RequestCtx::internal();
+    probe.definite_start_refusal.store(true, Ordering::Release);
+    rig.send(source, "refused start").await.unwrap_err();
+    probe.definite_start_refusal.store(false, Ordering::Release);
+    assert_eq!(checkpoint_turn(&rig.kernel, source).await, None);
     let turn = start_fork_source_turn(&rig, &probe, source).await;
     let started = rig
         .kernel
@@ -15617,6 +16093,20 @@ mod leases {
         canopy_origin: Origin,
         supervisor: Supervisor,
     ) -> WtRig {
+        let config = DaemonConfig {
+            canopy_origin,
+            limits: limits.into(),
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        };
+        Box::pin(wt_rig_configured(config, drivers, supervisor)).await
+    }
+
+    async fn wt_rig_configured(
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+    ) -> WtRig {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("src");
@@ -15626,12 +16116,6 @@ mod leases {
         git(&source, &["add", "."]);
         git(&source, &["commit", "-q", "-m", "initial"]);
 
-        let config = DaemonConfig {
-            canopy_origin,
-            limits: limits.into(),
-            fetch_interval: Duration::from_hours(24),
-            ..DaemonConfig::default()
-        };
         let kernel = fleet_daemon::test_support::open(
             Paths::new(root.join("fleet")),
             config,
@@ -15698,6 +16182,332 @@ mod leases {
 
         fn worktree_exists(&self) -> bool {
             self.path.exists()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod background_command {
+        use super::*;
+        use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+        use fleet_daemon::sessions::BackgroundCommand;
+        use fleet_proc::{OrphanRegistry, SupervisorConfig};
+        use fleet_protocol::response::JobStatus;
+
+        enum Race {
+            DelayedReap,
+            CloseRead,
+            ReplaceRead,
+            LowerStop,
+            CloseStart,
+            ShareTree,
+        }
+
+        #[tokio::test]
+        async fn checkout_waits_for_exit_confirmation() {
+            Box::pin(exercise(Race::DelayedReap)).await;
+        }
+
+        #[tokio::test]
+        async fn close_before_read() {
+            Box::pin(exercise(Race::CloseRead)).await;
+        }
+
+        #[tokio::test]
+        async fn replace_before_read() {
+            Box::pin(exercise(Race::ReplaceRead)).await;
+        }
+
+        #[tokio::test]
+        async fn lower_before_stop() {
+            Box::pin(exercise(Race::LowerStop)).await;
+        }
+
+        #[tokio::test]
+        async fn close_before_spawn() {
+            Box::pin(exercise(Race::CloseStart)).await;
+        }
+
+        #[tokio::test]
+        async fn second_tree_owner_before_read() {
+            Box::pin(exercise(Race::ShareTree)).await;
+        }
+
+        #[tokio::test]
+        async fn attached_jobs_apply_gateway_policy_and_stop_on_mode_change() {
+            use fleet_core::Change::Keep;
+            use fleet_core::endpoint::{
+                EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
+            };
+            use std::collections::BTreeMap;
+
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let config = DaemonConfig {
+                agent_env: vec![
+                    ("JOB_SOURCE".into(), Some("synthetic".into())),
+                    ("JOB_OWNER".into(), Some("kept".into())),
+                ],
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            };
+            let drivers = fake(FakeConfig::default());
+            let rig = Box::pin(wt_rig_configured(config, drivers, supervisor.clone())).await;
+            let kernel = &rig.kernel;
+            let person = RequestCtx::internal();
+            let attached = kernel
+                .worktrees
+                .attach(&person, rig.project, rig.tmp.path().join("src"), None)
+                .await
+                .unwrap()
+                .worktree;
+            let mut req = rig.create_in_worktree(None);
+            req.worktree = Some(attached.id);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let owner = kernel.sessions.create(&person, req).await.unwrap().id;
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let _binding = kernel.deps.credentials.bind_process(
+                pid,
+                start_time,
+                owner,
+                PermissionMode::FullAccess,
+            );
+            let mut agent = person.clone();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let run = |command| kernel.run_background_command(&agent, command);
+            let start = |cwd, argv| BackgroundCommand::Start {
+                cwd,
+                argv,
+                path: None,
+                timeout: None,
+            };
+            let probe = || {
+                start(
+                    attached.path.clone(),
+                    vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        r#"test "$JOB_OWNER" = kept && printf '%s' "${JOB_SOURCE+set}""#.into(),
+                    ],
+                )
+            };
+            let read = async |id: String| {
+                loop {
+                    let job = run(BackgroundCommand::Get(id.clone())).await.unwrap();
+                    if job.status != JobStatus::Running {
+                        assert_eq!(job.status, JobStatus::Exited(0));
+                        break job.stdout;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            let before = run(probe()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(WAIT, read(before.id)).await.unwrap(),
+                "set"
+            );
+            kernel
+                .deps
+                .endpoints
+                .put(EndpointProfile {
+                    id: fleet_core::EndpointId::new(),
+                    name: "job-source".into(),
+                    api: EndpointApi::Anthropic,
+                    base_url: "https://example.invalid".into(),
+                    auth: EndpointAuth::Bearer {
+                        secret: SecretRef("env:JOB_SOURCE".into()),
+                    },
+                    headers: BTreeMap::new(),
+                    model_map: BTreeMap::new(),
+                    compat: EndpointCompat::default(),
+                    via: EndpointVia::Gateway,
+                })
+                .await
+                .unwrap();
+            let after = run(probe()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(WAIT, read(after.id)).await.unwrap(),
+                ""
+            );
+            let dir = attached.path.join("nested");
+            std::fs::create_dir(&dir).unwrap();
+            assert!(
+                Command::new("/usr/bin/mkfifo")
+                    .arg(dir.join("gate"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let job = run(start(dir, vec!["/bin/cat".into(), "gate".into()]))
+                .await
+                .unwrap();
+            assert_eq!(job.status, JobStatus::Running);
+            assert_eq!(supervisor.live_count(), 1);
+            kernel
+                .sessions
+                .update_settings(owner, Keep, Keep, Some(PermissionMode::Ask), None)
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                while supervisor.live_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(run(BackgroundCommand::Get(job.id)).await.is_err());
+            kernel.shutdown().await;
+        }
+
+        async fn exercise(race: Race) {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let drivers = fake(FakeConfig::default());
+            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor.clone()).await;
+            let kernel = &rig.kernel;
+            let person = RequestCtx::internal();
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let first = kernel.sessions.create(&person, req.clone()).await.unwrap();
+            let owner = first.id;
+            let other = kernel.sessions.create(&person, req).await.unwrap().id;
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let root = ProcessIdentity { pid, start_time };
+            let credentials = &kernel.deps.credentials;
+            let mut agent = person.clone();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(root),
+                evidence: Evidence::Tree,
+            });
+            let cwd = rig.path.join("subdir");
+            std::fs::create_dir(&cwd).unwrap();
+            let short = matches!(race, Race::DelayedReap | Race::CloseRead | Race::CloseStart);
+            let input = if short { "/dev/null" } else { "gate" };
+            let start = |dir: &Path| BackgroundCommand::Start {
+                argv: vec!["/bin/cat".into(), input.into()],
+                cwd: dir.to_owned(),
+                path: None,
+                timeout: None,
+            };
+            let run = |command| kernel.run_background_command(&agent, command);
+            assert!(
+                kernel
+                    .run_background_command(&person, start(&cwd))
+                    .await
+                    .is_err()
+            );
+            assert!(run(start(&cwd)).await.is_err());
+            let _binding =
+                credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+            if matches!(race, Race::CloseStart) {
+                let sibling = kernel
+                    .worktrees
+                    .create(&person, rig.project, None, None, None)
+                    .await
+                    .unwrap()
+                    .worktree
+                    .path;
+                let escape = cwd.join("escape");
+                std::os::unix::fs::symlink(&sibling, &escape).unwrap();
+                for outside in [home.path(), &sibling, &escape] {
+                    let err = run(start(outside)).await.unwrap_err();
+                    assert!(err.to_string().contains("own checkout"));
+                }
+            }
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(cwd.join("gate")).status().unwrap().success());
+            let pauses = kernel.sessions.close_pauses();
+            let (request, pause) = if matches!(race, Race::CloseStart) {
+                (start(&cwd), pauses.job_start.as_ref())
+            } else {
+                let delay = matches!(race, Race::DelayedReap)
+                    .then(|| kernel.sessions.delay_next_job_reap());
+                let job = run(start(&cwd)).await.unwrap();
+                assert_eq!(job.status, JobStatus::Running);
+                let get = || run(BackgroundCommand::Get(job.id.clone()));
+                let started = Instant::now();
+                while short && get().await.unwrap().status == JobStatus::Running {
+                    assert!(started.elapsed() < WAIT);
+                }
+                if let Some(release) = delay {
+                    assert_eq!(get().await.unwrap().status, JobStatus::ReapUnconfirmed);
+                    kernel.sessions.park(other).await.unwrap();
+                    kernel.sessions.park(owner).await.unwrap();
+                    assert_eq!(rig.leases(), 1);
+                    let error = rig.remove(false).await.unwrap_err();
+                    assert!(error.message.contains("in use"));
+                    release.send(()).unwrap();
+                    rig.wait_leases(0).await;
+                    kernel.shutdown().await;
+                    return;
+                }
+                let request = match race {
+                    Race::LowerStop => BackgroundCommand::Stop(job.id),
+                    _ => BackgroundCommand::Get(job.id),
+                };
+                (request, &pauses.job_inspection)
+            };
+            let before = supervisor.spawned_total();
+            let (queued, release) = pause.arm(owner);
+            let act = run(request);
+            let gate = match race {
+                Race::CloseStart => &pauses.job_closing,
+                _ => kernel.sessions.slot_released_pause(),
+            };
+            let (closed, resume) = gate.arm(owner);
+            let act = futures::FutureExt::inspect(act, move |_| drop(resume));
+            let change = async {
+                queued.await.unwrap();
+                let mut extra = None;
+                let mut replacement = None;
+                match race {
+                    Race::CloseStart | Race::CloseRead => {
+                        let check = async {
+                            closed.await.unwrap();
+                            release.send(()).unwrap();
+                        };
+                        tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
+                        return (extra, replacement);
+                    }
+                    Race::DelayedReap => unreachable!(),
+                    Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
+                    Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
+                    Race::ShareTree => {
+                        extra = Some(credentials.bind_process(
+                            pid,
+                            start_time,
+                            other,
+                            PermissionMode::FullAccess,
+                        ));
+                    }
+                }
+                release.send(()).unwrap();
+                (extra, replacement)
+            };
+            let joined = async { tokio::join!(act, change) };
+            let (result, _extra) = Box::pin(tokio::time::timeout(WAIT, joined)).await.unwrap();
+            if matches!(race, Race::CloseRead) {
+                assert_eq!(result.as_ref().unwrap_err().message, "session closed");
+            }
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+            assert_eq!(supervisor.spawned_total(), before);
+            assert_eq!(
+                supervisor.live_count(),
+                usize::from(!matches!(race, Race::CloseStart | Race::CloseRead))
+            );
+            kernel.shutdown().await;
         }
     }
 
@@ -16167,6 +16977,18 @@ async fn blocking_questions_are_checked_answered_and_secrets_never_reach_events(
             .any(|t| t.contains("[answers -> planet: Mercury\ntoken: s3cr3t]")),
         "{replies:?}"
     );
+    let key = format!("{}.{}", SessionId::new(), "d".repeat(64));
+    let ask = ASK.replace('\n', "").replace("planet", &key);
+    rig.send(session.id, &format!("!ask {ask}")).await.unwrap();
+    let events = collect_until(&mut sub, |label| {
+        matches!(label, "approval_requested" | "approval_resolved")
+    })
+    .await;
+    assert_eq!(resolved_decision(&events), Decision::Cancelled);
+    assert!(rig.items(session.id).await.iter().any(|item| {
+        matches!(&item.body, ItemBody::Notice(notice)
+            if notice.message == "Fleet could not show a request in full, so it was cancelled")
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -20488,6 +21310,18 @@ async fn review_regression_withdrawn_request_does_not_fault_an_active_full_acces
         .await
         .unwrap();
     collect_until(&mut sub, |l| l == "approval_resolved").await;
+    probe.unknown_on_cancel.store(true, Ordering::Relaxed);
+    let key = format!("{}.{}", SessionId::new(), "d".repeat(64));
+    let subject = ApprovalSubject::Question {
+        prompt: "Which branch?".into(),
+    };
+    let option = offered(&key, DecisionEffect::AllowOnce);
+    let request = approval(turn, subject, vec![option]);
+    let sink = probe.sink(session.id);
+    sink.emit(EventKind::ApprovalRequested { request })
+        .await
+        .unwrap();
+    collect_until(&mut sub, |l| l == "notice:approval_not_displayable").await;
     let row = rig
         .kernel
         .sessions
@@ -20499,6 +21333,7 @@ async fn review_regression_withdrawn_request_does_not_fault_an_active_full_acces
         "a withdrawn request must not fail its active turn: {:?}",
         row.state
     );
+    assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
     probe
         .sink(session.id)
         .emit(EventKind::TurnEnded {

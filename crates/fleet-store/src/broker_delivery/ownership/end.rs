@@ -345,11 +345,34 @@ pub(in crate::broker_delivery) fn apply(
         return Err(refused("end_unconfirmed"));
     }
     if matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {
+        conn.prepare_cached(
+            "UPDATE broker_delivery_owner_operations
+             SET person_key = NULL, person_request = NULL, person_turn = NULL,
+                 person_verdict = NULL, person_ended_at = NULL
+             WHERE reservation_id = ?1 AND person_turn = ?2 AND session_id = ?3",
+        )?
+        .execute(params![
+            reservation,
+            end.turn.turn.as_uuid(),
+            end.session.as_uuid()
+        ])?;
         clear_unsent_handoff(conn, end)?;
         conn.prepare_cached(
             "DELETE FROM session_restart_turns WHERE session_id = ?1 AND turn_id = ?2",
         )?
         .execute(params![end.session.as_bytes(), end.turn.turn.as_bytes()])?;
+    } else if let Some(grant) = reservation {
+        conn.prepare_cached(
+            "UPDATE broker_delivery_owner_operations SET person_ended_at = ?4
+             WHERE reservation_id = ?1 AND person_turn = ?2 AND session_id = ?3
+               AND person_ended_at IS NULL",
+        )?
+        .execute(params![
+            grant,
+            end.turn.turn.as_uuid(),
+            end.session.as_uuid(),
+            fleet_core::Timestamp::now().0
+        ])?;
     }
     if let EndDisposition::Settle { record, report } = &end.disposition {
         if cold {

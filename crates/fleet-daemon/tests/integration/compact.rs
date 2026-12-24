@@ -29,6 +29,7 @@ use fleet_protocol::request::{CreateSession, RequestBody, SendOptions};
 use fleet_protocol::response::ResponseBody;
 use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
+#[cfg(unix)]
 use crate::steer_agent;
 
 const WAIT: Duration = Duration::from_secs(20);

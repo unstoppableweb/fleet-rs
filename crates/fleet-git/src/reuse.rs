@@ -298,10 +298,14 @@ fn first_nul_record(bytes: &[u8]) -> Option<&[u8]> {
 /// The path of the first gitlink (mode `160000`) in `ls-tree -r -z` or
 /// `ls-files -s -z` output: `<mode> <rest>\t<path>` records.
 fn first_gitlink(records: &[u8]) -> Option<&[u8]> {
+    gitlinks(records).next()
+}
+
+pub(crate) fn gitlinks(records: &[u8]) -> impl Iterator<Item = &[u8]> {
     records
         .split(|byte| *byte == 0)
         .filter(|record| record.starts_with(b"160000 "))
-        .find_map(|record| {
+        .filter_map(|record| {
             let tab = record.iter().position(|byte| *byte == b'\t')?;
             Some(&record[tab + 1..])
         })

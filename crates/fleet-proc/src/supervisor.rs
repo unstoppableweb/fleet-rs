@@ -355,6 +355,15 @@ impl Supervisor {
         self.spawn_inner(Cow::Borrowed(spec), None, &[], guard)
     }
 
+    pub fn spawn_guarded_with_env_removals(
+        &self,
+        spec: &SpawnSpec,
+        removals: Option<&RwLock<BTreeSet<String>>>,
+        guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
+    ) -> Result<Child> {
+        self.spawn_inner(spec, removals, &[], guard)
+    }
+
     fn spawn_inner(
         &self,
         spec: Cow<'_, SpawnSpec>,

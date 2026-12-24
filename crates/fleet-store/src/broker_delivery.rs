@@ -32,6 +32,8 @@ pub use ownership::legacy_recovery::{
     recovery_charges,
 };
 pub use ownership::start_owner;
+pub(crate) use ownership::wake::prune_person_wakes;
+pub use ownership::wake::{PersonVerdict, PersonWake, person_verdict};
 
 #[derive(Debug)]
 pub enum WaitExpiryState {
@@ -283,6 +285,7 @@ pub enum Write {
     ClaimWake {
         wake: WakeReservation,
         proof: SlotReservationProof,
+        person: Option<PersonWake>,
     },
     UndoWake {
         operation: Uuid,
@@ -1048,9 +1051,14 @@ impl Prepared {
                     delivery.reservations.push(grant);
                 }
             }
-            Write::ClaimWake { wake, proof } => {
+            Write::ClaimWake {
+                wake,
+                proof,
+                person,
+            } => {
                 require_active(conn)?;
-                if let Some(grant) = ownership::wake::claim(conn, *wake, proof, delivery.authority)?
+                if let Some(grant) =
+                    ownership::wake::claim(conn, *wake, proof, delivery.authority, *person)?
                 {
                     delivery.reservations.push(grant);
                 }
