@@ -2198,7 +2198,7 @@ impl Inner {
             Self::observe_settlement(&mut st, child)
         };
         if let Some(completion) = completion
-            && !self.settlement_confirmed(child, completion).await
+            && !self.settlement_confirmed(child, completion, None).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the queued delegation's settlement",
@@ -2207,19 +2207,28 @@ impl Inner {
         Ok(())
     }
 
-    async fn settlement_confirmed(&self, child: SessionId, rx: oneshot::Receiver<bool>) -> bool {
-        struct Prune<'a>(&'a Inner, SessionId);
+    /// `resume`: what `resume_after_stop` goes back to unless this confirms.
+    async fn settlement_confirmed(
+        &self,
+        child: SessionId,
+        rx: oneshot::Receiver<bool>,
+        resume: Option<bool>,
+    ) -> bool {
+        struct Prune<'a>(&'a Inner, SessionId, Option<bool>);
         impl Drop for Prune<'_> {
             fn drop(&mut self) {
                 if let Some(run) = self.0.state.lock().runs.get_mut(&self.1) {
                     run.settlement_waiters.retain(|sender| !sender.is_closed());
+                    run.resume_after_stop = self.2.unwrap_or(run.resume_after_stop);
                 }
             }
         }
-        let _prune = Prune(self, child);
+        let mut prune = Prune(self, child, resume);
         let wait = tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, rx);
         let verdict = self.deps.shutdown.run_until_cancelled(wait).await;
-        matches!(verdict, Some(Ok(Ok(true))))
+        let confirmed = matches!(verdict, Some(Ok(Ok(true))));
+        prune.2 = prune.2.filter(|_| !confirmed);
+        confirmed
     }
 
     fn observe_settlement(st: &mut State, child: SessionId) -> Option<oneshot::Receiver<bool>> {
@@ -2959,9 +2968,10 @@ impl Inner {
         if self.delivery.get().is_none() {
             return Ok(());
         }
-        let (ended_at, completion) = {
+        let (ended_at, completion, resume) = {
             let mut st = self.state.lock();
             let ended = st.ends.get(&child).cloned();
+            let resume = st.runs.get(&child).map(|run| run.resume_after_stop);
             if let Some(ended) = &ended
                 && let Some(run) = st.runs.get_mut(&child)
             {
@@ -2979,10 +2989,10 @@ impl Inner {
                 }
             }
             let completion = Self::observe_settlement(&mut st, child);
-            (ended.map(|ended| ended.at), completion)
+            (ended.map(|ended| ended.at), completion, resume)
         };
         if let Some(completion) = completion
-            && !self.settlement_confirmed(child, completion).await
+            && !self.settlement_confirmed(child, completion, resume).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the stopped delegation's settlement before reopen",

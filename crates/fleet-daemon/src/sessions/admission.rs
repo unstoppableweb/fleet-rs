@@ -263,21 +263,46 @@ impl Env {
         Ok(starting)
     }
 
+    /// Runs the waits of a reopen that holds the claim of `id`. A stop of the
+    /// session ends them ([`Env::cancel_queued_open`]) instead of finding the
+    /// session "starting", and wins over a wait that ends at the same time.
+    pub(super) async fn stoppable_reopen<T>(
+        &self,
+        id: SessionId,
+        waits: impl Future<Output = ServiceResult<T>>,
+    ) -> ServiceResult<T> {
+        let stop = CancellationToken::new();
+        self.queued_opens.lock().insert(id, stop.clone());
+        let waited = stop.run_until_cancelled(waits).await;
+        self.queued_opens.lock().remove(&id);
+        waited.filter(|_| !stop.is_cancelled()).unwrap_or_else(|| {
+            Err(ServiceError::conflict(format!(
+                "session {id} is being stopped; its start was abandoned"
+            )))
+        })
+    }
+
     /// [`Env::admit`] for the reopen of the existing session `id` (its index
-    /// slot is claimed). One that waits in the delegates' queue is
-    /// registered, so a stop of the session cancels the wait
-    /// ([`Env::cancel_queued_open`]) instead of finding the session
-    /// "starting" for as long as the queue is.
+    /// slot is claimed). For a `stopped` session it waits first until the
+    /// store has the end of the old run, so that wait holds no slot.
     pub(super) async fn admit_reopen(
         self: &Arc<Self>,
-        id: fleet_core::SessionId,
+        id: SessionId,
+        stopped: bool,
         wait: &Wait,
         hold: Hold,
         caller: &CancellationToken,
         limit: Option<tokio::time::Instant>,
     ) -> ServiceResult<Admitted> {
         let admit = async move |caller: &CancellationToken| {
-            let future = self.admit(wait, hold, caller);
+            let future = async {
+                // `admit` refuses a caller that went away during this wait.
+                let settled = self.settle_stopped_reopen(id);
+                if stopped && let Some(result) = caller.run_until_cancelled(settled).await {
+                    result?;
+                }
+                self.admit(wait, hold, caller).await
+            };
             if let Some(limit) = limit {
                 tokio::time::timeout_at(limit, future).await.map_err(|_| {
                     let error =
@@ -292,12 +317,7 @@ impl Env {
                 future.await
             }
         };
-        let Wait::Queued(_) = wait else {
-            return admit(caller).await;
-        };
-        let stop = caller.child_token();
-        self.queued_opens.lock().insert(id, stop.clone());
-        let admitted = admit(&stop).await;
+        let admitted = self.stoppable_reopen(id, admit(caller)).await;
         #[cfg(feature = "test-support")]
         if admitted
             .as_ref()
@@ -305,19 +325,11 @@ impl Env {
         {
             ACP_ADMISSION_EXPIRED.pause(id).await;
         }
-        self.queued_opens.lock().remove(&id);
-        match admitted {
-            Err(_) if stop.is_cancelled() && !caller.is_cancelled() => {
-                Err(ServiceError::conflict(format!(
-                    "session {id} is being stopped; its start waiting for a live session was abandoned"
-                )))
-            }
-            other => other,
-        }
+        admitted
     }
 
-    /// Cancels the queued reopen of `id`, if one waits (see
-    /// [`Env::admit_reopen`]). Whether there was one.
+    /// Cancels the reopen of `id`, if one waits (see
+    /// [`Env::stoppable_reopen`]). Whether there was one.
     pub(super) fn cancel_queued_open(&self, id: fleet_core::SessionId) -> bool {
         match self.queued_opens.lock().get(&id) {
             Some(stop) => {

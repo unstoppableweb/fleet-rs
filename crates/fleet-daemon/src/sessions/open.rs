@@ -343,12 +343,6 @@ async fn open_session_inner(
     let reopen_guard = launch_guard.as_ref().filter(|_| !is_new);
     let writer_reopen = if !is_new && let Some(hooks) = env.hooks() {
         env.check_reopen_guard(reopen_guard).await?;
-        if matches!(
-            &previous,
-            Some(SessionState::Stopped | SessionState::Failed { .. })
-        ) {
-            env.settle_stopped_reopen(session.id).await?;
-        }
         hooks.begin_writer_reopen(session.id).await?
     } else {
         None

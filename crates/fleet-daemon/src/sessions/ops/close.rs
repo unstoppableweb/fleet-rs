@@ -110,7 +110,7 @@ impl Env {
                     #[cfg(feature = "test-support")]
                     self.close_pauses.retrying.pause(id).await;
                 }
-                // A reopen waiting in the delegates' queue for room is
+                // A reopen waiting for the store or for room is
                 // abandoned (the stop wins, and the claim is released at
                 // once). Otherwise a tree stop waits for a descendant that is
                 // still opening (its harness is being started); a plain stop
