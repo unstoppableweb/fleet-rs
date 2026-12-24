@@ -19,8 +19,6 @@ mod canopy;
 // Shares helpers from the Unix-only plugins module.
 #[cfg(unix)]
 mod catalog_events;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod commands;
 #[path = "../common/mod.rs"]
 mod common;
