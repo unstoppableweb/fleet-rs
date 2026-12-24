@@ -1,6 +1,7 @@
 //! The [`Supervisor`]: spawns children into their own process groups and
 //! tracks them until reaped.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
@@ -15,12 +16,12 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::capture::{LineLogger, StderrBuf};
+use crate::capture::{STDERR_TARGET, StderrBuf};
 use crate::child::{Child, ChildShared, ExitResult, ShutdownLadder, ShutdownStage};
 use crate::error::{ProcError, Result};
 use crate::orphan::{OrphanRecord, OrphanRegistry};
 use crate::reaper::{self, Leader, ReaperKind};
-use crate::spec::{Priority, SpawnSpec};
+use crate::spec::{EnvPolicy, Priority, SpawnSpec};
 use crate::sys;
 
 /// Pauses before each retry of a spawn whose executable is busy, about 30 ms
@@ -340,7 +341,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
-        self.spawn_inner(&spec, removals, protected_env, |start| {
+        self.spawn_inner(Cow::Owned(spec), removals, protected_env, |start| {
             start();
             Ok(())
         })
@@ -351,7 +352,7 @@ impl Supervisor {
         spec: &SpawnSpec,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(spec, None, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), None, &[], guard)
     }
 
     pub fn spawn_guarded_with_env_removals(
@@ -360,12 +361,12 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(spec, removals, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), removals, &[], guard)
     }
 
     fn spawn_inner(
         &self,
-        spec: &SpawnSpec,
+        spec: Cow<'_, SpawnSpec>,
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
@@ -461,7 +462,7 @@ impl Supervisor {
             use std::os::windows::io::AsHandle;
             let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
             start_windows_with_retry(
-                spec,
+                &spec,
                 removals,
                 protected_env,
                 outer_job,
@@ -535,8 +536,9 @@ impl Supervisor {
                 orphans.record_tracked(record)
             })
         });
-        let lines = spec.log_stderr.then(|| LineLogger::new(label));
-        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, lines));
+        let log = spec.log_stderr.then_some(label);
+        let env = (stderr.is_some() && !buf.private).then(|| spec.into_owned().env);
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, log, env));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
@@ -658,8 +660,10 @@ async fn run_child(
     buf: Arc<StderrBuf>,
     tx: watch::Sender<Option<ExitResult>>,
     deregister: Deregister,
-    mut lines: Option<LineLogger>,
+    log: Option<Arc<str>>,
+    mut env: Option<EnvPolicy>,
 ) {
+    let diagnostic = env.is_some();
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -687,12 +691,7 @@ async fn run_child(
                         buf.mark_truncated();
                         stderr = None;
                     }
-                    Ok(n) => {
-                        buf.push(&chunk[..n]);
-                        if let Some(lines) = &mut lines {
-                            lines.feed(&chunk[..n]);
-                        }
-                    }
+                    Ok(n) => buf.push(&chunk[..n], env.take()),
                 }
             }
             () = async {
@@ -706,8 +705,11 @@ async fn run_child(
             }
         }
     }
-    if let Some(mut lines) = lines {
-        lines.finish();
+    if diagnostic && env.is_none() {
+        let tail = buf.finish();
+        if let Some(label) = log {
+            tracing::debug!(target: STDERR_TARGET, child = %label, stderr = ?tail);
+        }
     }
     // Deregister before publishing so that `wait()` returning implies the
     // supervisor no longer counts the child as live.

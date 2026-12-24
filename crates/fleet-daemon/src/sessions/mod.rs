@@ -425,6 +425,11 @@ impl SessionManager {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn acp_recovery_pause(&self) -> &env::TestPause {
+        &acp::ACP_RECOVERY_PAUSE
+    }
+
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn acp_close_waiters(&self, id: SessionId) -> Option<usize> {
         let live = self.env.index.live(id)?;
@@ -1812,6 +1817,26 @@ impl SessionManager {
                 (caller.is_person(), caller.open_origin()),
             )
             .await
+    }
+
+    pub(crate) async fn dismiss_plan(
+        &self,
+        id: SessionId,
+        request: RequestId,
+    ) -> ServiceResult<()> {
+        let claim = self
+            .env
+            .claim(id)
+            .map_err(|_| ServiceError::conflict("The session is live or changing state."))?;
+        let decision = Decision::Cancelled;
+        if !self
+            .env
+            .settle_kept(id, Some(request), decision, None, claim, Some(false))
+            .await?
+        {
+            return Err(ServiceError::conflict("This plan is no longer pending."));
+        }
+        Ok(())
     }
 
     /// Parks a session (releases its process; resumable). Only an idle,

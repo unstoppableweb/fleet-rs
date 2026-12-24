@@ -2561,6 +2561,11 @@ approval.
     opens it, and that open implements once. Keeping planning or a
     dismissal drops the record with the plan (plan mode back). A cold
     answer that read the row before the record was written is refused.
+  - The app offers Dismiss plan only if the daemon advertises
+    `dismiss_plan`. This person-only request takes the cold session slot
+    without waiting and withdraws only the named unanswered plan. A live
+    or opening session, a missing or different plan, or an approval record
+    or claim gives Conflict. There is no fallback to `respond_approval`.
   - A failed park or a failed claim write drops the record, so the plan
     waits for an answer again.
   - If the agent cannot restart (live delegates, background work), the
@@ -4871,9 +4876,12 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
 
 For new transcript items, Fleet replaces the secret in a printed Fleet session
 credential with `[redacted]` before storing or publishing the whole item.
-This applies to complete values from any session. The check does not cover
-text shortened before it reaches this step, the reason a session failed to
-start, or live streaming pieces. A live view can show the value briefly.
+This applies to complete values from any session, so an adapter that shortens
+text first cuts beside a value, never inside it (`cut_end`, `cut_start`). The
+same check covers harness errors (the reason a session failed to start), job
+output, titles, model faults, background task and command descriptions, and
+the log of `fleetd`. It does not cover live streaming pieces. A live view can
+show the value briefly.
 
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
@@ -5199,6 +5207,11 @@ updates instead:
 - **Worktree create** (two-phase, crash-safe): insert row `Creating{op}` →
   create the branch (`git branch <branch> <base>`) →
   `git --git-dir=<mirror> worktree add <path> <branch>` → `Ready`.
+  A restart or replay adopts a folder that Git linked to its registration
+  (Git writes that link before it fills the folder). It never deletes a
+  folder: without the link nothing proves that Fleet made it. The row becomes
+  `Failed` and its reason names the path; `fleet wt rm --force` clears both.
+  A lookup error fails the row, too.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
@@ -5218,12 +5231,17 @@ updates instead:
   registration untouched. Otherwise,
   a task retains the mirror lock through rollback even if its caller drops
   the reply. Before removing a checkout or
-  registration, rollback checks for a deliberate lock. Cancellation before
-  git starts keeps any older protected registration intact.
-  Failed/timed-out/cancelled checkouts remove their
-  partial directory with `remove_dir_all_repairing` (on every platform),
-  clear only its verified registration (including an initialization lock), and
-  compare-delete only the branch this call created at its recorded OID,
+  registration, rollback checks for a deliberate lock. If git never started,
+  rollback keeps the path and every registration, on every platform.
+  Failed/timed-out/cancelled checkouts remove their partial directory only if
+  Git linked it to a registration in the mirror and that registration points
+  back (it can have the initialization lock). Git refuses a registered path
+  and makes this link before it fills the directory, so the link proves that
+  this call made it. Without the proof the directory stays, and the error says
+  `rollback incomplete; check <path>`. Rollback clears only the registration
+  (never one with a relative link, and recovery neither)
+  of the removed or missing directory, and
+  compare-deletes only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment. If rollback cannot verify or clear the
   registration, it logs a warning and preserves the original add error.
@@ -5321,9 +5339,14 @@ updates instead:
   atomically with checking the lease count. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
+  When `HEAD` is detached, one more Git call asks for commits that no branch,
+  tag, stash or known remote branch reaches; a worktree's `HEAD` does not
+  count as a ref. Such commits, or a failed call, refuse the removal. The
+  reflog is not read. Recycle and reuse use the same check.
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
+  It repeats the submodule check directly before the final status.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
@@ -5338,8 +5361,12 @@ updates instead:
   Callers setting `meta.include_removal_warning` receive `RemovalWarning`
   instead of `Ok`, distinguishing a removed checkout from a row removed alone.
   Startup does not retry registration cleanup for deleted rows.
-  If deleting the row fails, the same daemon retries only the row cleanup.
-  Only a restart calls for a fresh decision on an interrupted removal.
+  If deleting the row fails, the same daemon retries only the row cleanup,
+  also when `remove_worktree` is called again, with or without force.
+  A restart finishes an interrupted removal only when the checkout is missing.
+  Otherwise the checkout stays, the row becomes `Failed` and its reason names
+  the path: the checkout can have come back after the move, so a new order is
+  necessary.
   A forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
@@ -5982,7 +6009,16 @@ Implementation notes:
   `DetachWorktree` deletes only the row; non-forced it is refused while a
   session holds a lease, forced it drains, stops the sessions and detaches.
   `RemoveProject` still requires every worktree, attached ones included, to be
-  detached first.
+  detached first. Before it stops or writes anything it runs
+  `fleet_git::mirror::local_work` and answers `Conflict` with
+  `ProtoError::local_work` when a local ref, a worktree `HEAD` or an index in the
+  mirror has work that no `refs/remotes/*` branch has, or `Conflict` when that
+  cannot be read: a Git error or time-out, a ready project whose mirror is not
+  there, or a registration without a readable `gitdir`. The removal holds the
+  project's prepare lock, then its update lock, from before the check until the
+  mirror is moved: no fetch runs in between. After 10 seconds without them it
+  answers `Conflict`. Only the person's `force` skips the check and the update
+  lock; clients send it only to a daemon with the feature `remove_project.force`.
 
 ## 7. Harness layer (`fleet-harness` + adapters)
 
@@ -8195,7 +8231,7 @@ The store owns the durable intent and outcome described above.
 |---|---|
 | ACP load-only restore | Use `session/list` to prove the saved ID exists before a journaled `session/load`. Keep the early `Starting` write for cold Continue. If existence cannot be confirmed, send no load and return the visible refusal through the normal failed-open path. Restore the prior state and keep the binding. The attempt may advance `last_active_at`. Pending broker reports stay in the ledger, and the failed open takes no delegate slot. |
 | Races and restart | Close during Opening revokes readiness and hands off any committed intent without a gap. Fork during Closing waits within its original bound and revalidates the source. Duplicate Park joins; a duplicate fork against the reserved source is refused. Unexpected actor exit uses the same owner-scoped teardown. No runtime claim survives restart: recover under the durable fence before admitting a cold row. |
-| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry; unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
+| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry (the next Restore clears one that is not a Close, without waiting for the startup recovery); unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
 | Fork and teardown (#217) | The history guard, separate from the lifecycle claim, requires a quiet ACP source and a copy point equal to the latest durable native point. Otherwise refuse with a retryable conflict. Teardown never waits for a fork open: it invalidates a fork that has not claimed commit. A fork that claimed commit first may reconcile its child from the commit receipt without blocking source teardown, but may publish only while the exact source fork intent is still pending. |
 | Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the guard limit (20 s for `session/new`, the route stall timeout for `session/fork`) and remaining open time; each wait for room in a session inbox during the handoff ends at the route stall timeout. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
 | Fresh ACP open on an existing row | Reserve the attempt against the exact saved row generation before `session/new`. Keep the old row and binding visible. The first actor write consumes the matching reservation and atomically publishes the checked binding, row and any handoff item. Before that write, failure preserves the old row and binding and releases only this reservation. A stale reopen or handoff loses the generation check without replacing the row or binding. |
@@ -11554,6 +11590,11 @@ content**: nothing refers to the other tool's files afterwards.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
+* Explicit removal of a catalog-owned Canopy wrapper preserves the folder
+  at `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Import ignores these
+  folders; the user may delete them by hand. A failed catalog removal
+  restores the original name without replacing another folder. If that
+  fails, the error identifies the preserved folder.
 * Import adds to the catalog only. Only the owner can change project defaults
   (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
   when the user, task or brief requests a per-session override.
@@ -13182,8 +13223,17 @@ controller code over the stub relay.
 
 - `tracing` everywhere, structured fields, spans per session/turn; no secrets
   in fields.
+- When stderr logging is enabled, `fleet-proc` logs the agent's cleaned stderr
+  tail (16 KiB by default) once at debug level after exit. A hung agent shows
+  no stderr in the log while it runs. Run it alone in a terminal for live output.
+  Fleet matches literal environment values with at least eight non-whitespace
+  characters. If the buffer cuts through a value, up to seven trailing
+  characters can remain visible.
+  Fleet matches password-bearing URLs and their passwords as written.
 - Counters: live processes, git spawns, events/s, store batch sizes, queue
   depths, dropped/coalesced deltas, RSS. Exposed via `fleet status --metrics`.
+- An OS thread of the store warns when the read pool is full for more than 2 s,
+  and when that ends. The line names each holder's code place and times.
 - D5 delivery gauges in `daemon_status.counters`: `canopy.signals_sent`
   (accepted POSTs), `canopy.signals_dropped` (bounded queues or invalidated
   generations), `canopy.signals_failed` (terminal failures), and

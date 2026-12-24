@@ -413,8 +413,8 @@ impl Directory {
                 self.open_verified_entry(name)
                     .is_ok_and(|f| file_ino(&f).ok() == Some(expected.id))
             };
-            let flushed = crate::win_fs::flush_dir_if_supported(&self.fd).is_ok()
-                && crate::win_fs::flush_dir_if_supported(&claim.private.fd).is_ok();
+            let flushed = crate::win_fs::require_dir_flush(&self.fd).is_ok()
+                && crate::win_fs::require_dir_flush(&claim.private.fd).is_ok();
             if src_ok && flushed {
                 claim.clear_pending_record();
                 return Err(err);
@@ -1111,8 +1111,8 @@ impl Claim {
             to,
             name,
         )?;
-        crate::win_fs::flush_dir_if_supported(&to.fd)?;
-        crate::win_fs::flush_dir_if_supported(&self.private.fd)?;
+        crate::win_fs::require_dir_flush(&to.fd)?;
+        crate::win_fs::require_dir_flush(&self.private.fd)?;
         Ok(())
     }
 
@@ -1142,8 +1142,8 @@ impl Claim {
                         return Err(err);
                     }
                     let intact = self.open_file().is_ok()
-                        && crate::win_fs::flush_dir_if_supported(&self.private.fd).is_ok()
-                        && crate::win_fs::flush_dir_if_supported(&to.fd).is_ok();
+                        && crate::win_fs::require_dir_flush(&self.private.fd).is_ok()
+                        && crate::win_fs::require_dir_flush(&to.fd).is_ok();
                     return Err(if !intact && err.kind() == io::ErrorKind::AlreadyExists {
                         io::Error::other(err)
                     } else {
@@ -1196,8 +1196,8 @@ impl Claim {
                             return Err(err);
                         }
                         let intact = self.open_file().is_ok()
-                            && crate::win_fs::flush_dir_if_supported(&self.private.fd).is_ok()
-                            && crate::win_fs::flush_dir_if_supported(&to.fd).is_ok();
+                            && crate::win_fs::require_dir_flush(&self.private.fd).is_ok()
+                            && crate::win_fs::require_dir_flush(&to.fd).is_ok();
                         if intact {
                             rec_b_file.remove_best_effort();
                             return Err(err);
@@ -1229,7 +1229,7 @@ impl Claim {
                 self.is_dir,
                 self.expected_id,
             )?;
-            crate::win_fs::flush_dir_if_supported(&self.private.fd)?;
+            crate::win_fs::require_dir_flush(&self.private.fd)?;
             self.clear_pending_record();
             Ok(())
         }

@@ -142,6 +142,13 @@ pub struct AddedProject {
     pub result: Result<ProjectId, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanDismissal {
+    pub session: SessionId,
+    pub request: fleet_core::RequestId,
+    pub listed: bool,
+}
+
 /// A floating surface a view asked for. The workspace builds it and clears the
 /// request, so views never need a window to open one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,6 +239,7 @@ pub enum OverlayRequest {
     /// The confirmation before a harness handoff that stops background work
     /// (the target is staged in [`AppState::handoff_confirm`]).
     ConfirmHandoff,
+    ConfirmDismissPlan(PlanDismissal),
     /// The confirmation that removes a session (stops it and its delegates,
     /// then hides it).
     ConfirmRemoveSession {
@@ -1715,6 +1723,41 @@ impl AppState {
             }
         }
         self.session = None;
+    }
+
+    pub(crate) fn plan_dismissal(&self, session: SessionId) -> Option<PlanDismissal> {
+        let row = self.model.session(session)?;
+        let request = row.unanswered_plan?;
+        let slot = self.session.as_ref()?;
+        if !matches!(&self.conn, ConnState::Connected(daemon) if daemon.dismiss_plan)
+            || row.kind() != crate::model::StateKind::Stopped
+            || self.session_page() != Some(session)
+            || slot.id() != session
+            || *slot.phase() != Phase::Ready
+            || slot.answering().is_some()
+        {
+            return None;
+        }
+        let offer = slot.approvals().iter().find(|offer| offer.id == request);
+        if offer.is_some_and(|offer| offer.subject.plan().is_none()) {
+            return None;
+        }
+        Some(PlanDismissal {
+            session,
+            request,
+            listed: offer.is_some(),
+        })
+    }
+
+    pub(crate) fn request_plan_dismissal(
+        &mut self,
+        plan: PlanDismissal,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.plan_dismissal(plan.session) == Some(plan) {
+            self.overlay = Some(OverlayRequest::ConfirmDismissPlan(plan));
+            cx.notify();
+        }
     }
 
     pub fn sync_session(&mut self, cx: &mut Context<'_, Self>) -> bool {

@@ -507,10 +507,15 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_branch: Option<CompactString>,
     },
-    /// Answered with `Ok`.
+    /// Answered with `Ok`. `Conflict` with `ProtoError::local_work` when the
+    /// project's mirror has work that no known remote branch has.
     RemoveProject {
         /// Project to remove.
         id: ProjectId,
+        /// Remove it with that work. Only the person's is honoured. Requires
+        /// the manifest feature `remove_project.force`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Updates a project's source or local checkout. Without `source`, sets
     /// (`Some`) or clears (`None`) the local repository. With `source`, an
@@ -784,6 +789,13 @@ pub enum RequestBody {
         request: RequestId,
         /// The decision.
         decision: Decision,
+    },
+    /// Withdraws an unanswered plan without opening a session. Person only.
+    DismissPlan {
+        /// The session keeping the plan.
+        session: SessionId,
+        /// The exact proposal to withdraw.
+        request: RequestId,
     },
     /// Releases the harness process, keeping the session resumable. `Ok`.
     ParkSession {
@@ -2036,6 +2048,7 @@ impl RequestBody {
         "background_job",
         "call_session_mcp_tool",
         "github_pr_view",
+        "dismiss_plan",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2083,6 +2096,7 @@ impl RequestBody {
             Self::Steer { .. } => "steer",
             Self::Interrupt { .. } => "interrupt",
             Self::RespondApproval { .. } => "respond_approval",
+            Self::DismissPlan { .. } => "dismiss_plan",
             Self::ParkSession { .. } => "park_session",
             Self::StopSession { .. } => "stop_session",
             Self::GetTranscript { .. } => "get_transcript",

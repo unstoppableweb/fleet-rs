@@ -337,11 +337,14 @@ pub(crate) async fn attach(
     }
     let mut changes = Vec::new();
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
+    // One listener for the whole loop: it also keeps a Ctrl-C that arrives
+    // while an event is printed.
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         changes.clear();
         let item = tokio::select! {
             item = opened.next_item(&mut changes) => item,
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut interrupt => {
                 if until_settled {
                     bail!("attach wait canceled");
                 }
