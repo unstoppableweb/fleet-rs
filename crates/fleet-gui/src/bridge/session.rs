@@ -300,13 +300,19 @@ async fn turn_input(
 
 /// Removes a session: awaits `stop` (its tree's), and only once it succeeded
 /// awaits `hide`. Futures do nothing until awaited, so a failed stop never
-/// sends the hide.
-async fn stop_then_hide<T>(
+/// sends the hide. `discard` (its unsent uploads) runs last: a session that
+/// stays shown keeps them. Its failure is only logged; they expire in a day.
+async fn stop_then_hide<T, U>(
     stop: impl Future<Output = Result<(), ClientError>>,
     hide: impl Future<Output = Result<T, ClientError>>,
+    discard: impl Future<Output = Result<U, ClientError>>,
 ) -> Result<(), ClientError> {
     stop.await?;
-    hide.await.map(drop)
+    hide.await?;
+    if let Err(error) = discard.await {
+        tracing::warn!(%error, "could not remove a removed session's unsent uploads");
+    }
+    Ok(())
 }
 
 impl NewSession {
@@ -413,6 +419,7 @@ async fn run(
             stop_then_hide(
                 client.stop_session_scoped(session, StopScope::Tree),
                 client.update_session(session, None, Some(true), None),
+                client.request(fleet_protocol::RequestBody::DiscardStagedUploads { session }),
             )
             .await?;
         }
@@ -967,16 +974,19 @@ mod tests {
     #[tokio::test]
     async fn remove_hides_only_after_the_tree_stopped() {
         let log = RefCell::new(Vec::new());
-        stop_then_hide(step(&log, "stop", true), step(&log, "hide", true))
+        let discard = step(&log, "discard", false);
+        stop_then_hide(step(&log, "stop", true), step(&log, "hide", true), discard)
             .await
-            .expect("both steps succeed");
-        assert_eq!(*log.borrow(), ["stop", "hide"]);
+            .expect("a failed discard does not fail the removal");
+        assert_eq!(*log.borrow(), ["stop", "hide", "discard"]);
     }
 
     #[tokio::test]
     async fn a_failed_stop_does_not_hide() {
         let log = RefCell::new(Vec::new());
-        let result = stop_then_hide(step(&log, "stop", false), step(&log, "hide", true)).await;
+        let discard = step(&log, "discard", true);
+        let result =
+            stop_then_hide(step(&log, "stop", false), step(&log, "hide", true), discard).await;
         assert!(result.is_err(), "the stop's failure is the action's");
         assert_eq!(*log.borrow(), ["stop"], "the hide was never sent");
     }

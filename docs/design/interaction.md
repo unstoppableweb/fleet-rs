@@ -253,7 +253,8 @@ happens.
 - History is kept. The dialog gives the command that brings it back,
   `fleet session reopen <id>`.
 - The app sends one action that waits for the stop before it hides; a failed
-  stop leaves the session in place and reports on its page.
+  stop leaves the session in place and reports on its page. Last, it removes the
+  session's unsent uploads; a failure of this step is only logged.
 - If the selection was on the session or inside its tree it moves: to the next
   (else previous) tab, else the worktree; to the parent for a delegate; to the
   nearest sibling, else the containing row, under `Other Sessions`.

@@ -942,6 +942,8 @@ async fn cleanup_keeps_other_names() {
         for path in &kept {
             std::fs::write(path, [2]).unwrap();
         }
+        // A stored name that cannot be opened as a file.
+        std::fs::create_dir(file.with_file_name("blocked")).unwrap();
         let sent = dir.join("note");
         std::fs::write(&sent, [3]).unwrap();
         for path in [&file, &numbered, &kept[0]] {

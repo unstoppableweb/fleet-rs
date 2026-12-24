@@ -176,9 +176,11 @@ impl Folder {
                 let inner = (|| -> io::Result<()> {
                     #[cfg(windows)]
                     claimed.remove_staged_lock()?;
+                    // An upload that stays must not keep the sent files.
+                    let mut staged = Ok(());
                     if let Some(staged_expected) = &staged_expected {
-                        clear_staged_expected(&claimed, &root.dir, staged_expected, bound)
-                            .or_else(keep_nonempty)?;
+                        staged = clear_staged_expected(&claimed, &root.dir, staged_expected, bound)
+                            .or_else(keep_nonempty);
                     }
                     if let Some(operations) = optional_directory(&claimed, ".operations")? {
                         claimed.verify_child(".operations".as_ref(), &operations)?;
@@ -196,8 +198,8 @@ impl Folder {
                             )
                             .or_else(keep_nonempty)?;
                     }
-                    clean_files(&claimed, &root.dir, |_| Ok(true), bound)?;
-                    Ok(())
+                    let sent = clean_files(&claimed, &root.dir, |_| Ok(true), bound);
+                    staged.and(sent)
                 })();
                 drop(claimed);
                 inner?;
