@@ -49,6 +49,7 @@ fn connect_without_pins(app: &mut HeadlessApp) {
             reorder: true,
             pins: false,
             fork: false,
+            dismiss_plan: false,
             created_by: true,
             created_by_session: true,
             focus: false,

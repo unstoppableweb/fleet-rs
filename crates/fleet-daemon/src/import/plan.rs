@@ -39,6 +39,7 @@ pub(super) struct FleetView {
     pub(super) configured_staging: PathBuf,
     /// `item id -> wrapper plugin` from the staging ledgers.
     pub(super) ledgers: HashMap<String, String>,
+    pub(super) conflicts: HashMap<String, String>,
     /// Wrapper plugins whose directory or staging ledger was rejected.
     pub(super) rejected_ledgers: BTreeMap<String, WrapperRejection>,
     /// Set when the staging directory itself could not be opened safely.
@@ -130,9 +131,7 @@ fn insert_smallest(map: &mut HashMap<String, String>, key: &str, plugin: &str) {
 
 impl FleetView {
     pub(super) fn is_owned(&self, entry: &PluginEntry, name: &str) -> bool {
-        matches!(&entry.source, PluginSource::Path { path, .. }
-            if path == &self.staging.join(name).join("plugin")
-                || path == &self.configured_staging.join(name).join("plugin"))
+        super::wrapper::owns(entry, name, &self.staging, &self.configured_staging)
     }
 
     /// Returns a conflict message if a staging-directory error or rejected
@@ -748,6 +747,9 @@ fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent)
             wrapper_rejection_reason(&intent.plugin, rejection, &action, true),
         );
     }
+    if let Some(reason) = view.conflicts.get(&intent.plugin) {
+        return Judged::settled(item, ImportState::Conflict, reason.clone());
+    }
     if let Some(entry) = view.plugins.get(&intent.plugin) {
         let in_catalog = entry
             .inventory
@@ -1039,6 +1041,7 @@ mod tests {
                 .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
                 .collect(),
             rejected_ledgers: BTreeMap::new(),
+            conflicts: HashMap::new(),
             staging_ledger_error: None,
             home: PathBuf::from("/fleet"),
             seeding: false,
