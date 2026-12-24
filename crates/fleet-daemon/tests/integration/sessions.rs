@@ -15540,6 +15540,7 @@ mod leases {
         assert!(remote.slack_slots_match(1).await);
         let kernel = if restart {
             let reopened = reopen_slack(kernel, slack_read_drivers()).await;
+            reopened.release_startup_wakes().await;
             reopened
                 .sessions
                 .resume(&ctx, child.id, StopScope::Session)
