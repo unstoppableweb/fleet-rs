@@ -497,6 +497,16 @@ impl HarnessError {
     pub fn not_dispatched(self) -> Self {
         Self::NotDispatched(Box::new(self))
     }
+
+    /// Whether the agent itself said that it does not have the conversation to
+    /// resume. ACP is not listed: Fleet never drops a saved ACP conversation.
+    #[must_use]
+    pub fn conversation_gone(&self) -> bool {
+        // Claude Code, then Codex. `Auth`: an ID in the text can contain "401".
+        matches!(self, Self::Launch { message, .. } | Self::Protocol(message) | Self::Auth(message)
+            if message.contains("No conversation found with session ID")
+                || message.contains("no rollout found for thread id"))
+    }
 }
 
 /// Orders a broker stop with publication of a delegate's first prompt.

@@ -61,6 +61,8 @@ pub struct ServiceError {
     /// opposed to the setup before it (sign-in, endpoint, admission): only
     /// then did a resume of an earlier conversation fail. Never on the wire.
     pub harness_open: bool,
+    /// The agent said that the conversation to resume does not exist.
+    pub(crate) conversation_gone: bool,
     /// A fixed text. The second reference keeps this type small.
     pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
@@ -91,6 +93,7 @@ impl ServiceError {
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
+            conversation_gone: false,
             resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,

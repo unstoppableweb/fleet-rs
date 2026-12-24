@@ -1079,6 +1079,7 @@ async fn open_session_inner(
                 cause,
                 HarnessError::LaunchCancelled | HarnessError::AuthorityChanged
             );
+            let gone = cause.conversation_gone();
             let mut error = refusal.lock().take().unwrap_or_else(|| match e {
                 _ if ended && caller.is_cancelled() => HarnessError::LaunchCancelled.into(),
                 e => e.into(),
@@ -1090,6 +1091,7 @@ async fn open_session_inner(
                 error = error.not_sent();
             }
             error.harness_open = !ended;
+            error.conversation_gone = gone;
             record_failed_open_model_choice(
                 &env,
                 &mut session,

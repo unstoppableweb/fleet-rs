@@ -3804,6 +3804,22 @@ async fn inherited_shell_path_respects_native_policy_with_ambient_mcp_enabled() 
     }
 }
 
+#[test]
+fn only_a_missing_thread_counts_as_a_gone_conversation() {
+    // The "401" in this ID looks like a sign-in error.
+    let gone = "no rollout found for thread id 019f8b17-4013-7671";
+    for message in [gone, "thread x is closing"] {
+        let error = crate::protocol::envelope::RpcError {
+            code: -32600,
+            message: message.into(),
+            data: None,
+        };
+        let method = "thread/resume";
+        let error = HarnessError::from(CodexError::Rpc { method, error });
+        assert_eq!(error.conversation_gone(), message == gone, "{error:?}");
+    }
+}
+
 #[tokio::test]
 async fn open_failure_releases_the_lease() {
     let mut rig = rig(test_config());
