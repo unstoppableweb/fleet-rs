@@ -1635,7 +1635,7 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     assert!(both["tool"] == "read" && both["toolInRequest"] == "write");
     assert_eq!(call(&Value::Null, meta)["arguments"]["path"], "other");
     let display = json!({"codex_mcp_tool_call_id":"mc", "tool_params_display":["arg"]});
-    assert!(call(&item, display.clone())["argumentsInRequest"][0] == "arg");
+    assert_eq!(call(&item, display.clone())["argumentsInRequest"][0], "arg");
     assert_eq!(call(&Value::Null, display)["arguments"], json!(["arg"]));
     let missing = call(&Value::Null, json!({}));
     assert_eq!(missing["arguments"], "Codex did not send the arguments");
