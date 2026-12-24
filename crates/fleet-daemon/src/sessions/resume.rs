@@ -189,7 +189,7 @@ impl Env {
                         &RowPatch {
                             interruption: Some(InterruptionEdit::ResumeError {
                                 at: record.at,
-                                error: error.message.clone(),
+                                error: error.clone().for_resume().message,
                             }),
                             ..RowPatch::default()
                         },

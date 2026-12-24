@@ -5285,6 +5285,28 @@ async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     assert!(reply == fixed, "unexpected mode RPC reply");
 }
 
+#[tokio::test]
+async fn agent_text_stays_out_of_routed_notices_and_of_mode_errors() {
+    let agent = routed_mock("mock").env("MOCK_MODES", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_MODE_IDS", "default,agent-text")]);
+    let mut seen = Vec::new();
+    for request in [routed_spec("mock"), spec("mock")] {
+        let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+        for event in run_turn(&session, &mut stream, "notices").await {
+            if let EventKind::Notice { notice } = event {
+                seen.push(notice.message);
+            }
+        }
+        let refused = session.set_permission_mode(PermissionMode::Plan).await;
+        seen.push(refused.unwrap_err().to_string());
+    }
+    let error = "The agent reported an error. Fleet does not show its text for this session.";
+    let info = "The agent sent a notice. Fleet does not show its text for this session.";
+    let mode = "protocol error: ACP agent has no mode for the permission mode Plan. Choose another permission mode.";
+    let plain = "agent-text: more";
+    assert_eq!(seen, [error, info, mode, plain, plain, mode]);
+}
+
 fn routed_mock(id: &str) -> AcpAgentConfig {
     mock(id).endpoint_mapping(EndpointEnvMapping::Vars {
         base_url: None,

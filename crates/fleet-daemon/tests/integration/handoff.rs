@@ -1943,7 +1943,7 @@ async fn acp_new_mode_refusal_settles_the_published_row() {
     .unwrap();
     for shown in [&error.message, reason, &event_reason] {
         assert!(!shown.contains("synthetic-open-marker"), "{shown}");
-        assert!(shown.contains("-32602"), "{shown}");
+        assert!(shown.contains("permission mode Plan"), "{shown}");
     }
     assert_eq!(
         saved.native.id.as_deref(),
@@ -2149,10 +2149,17 @@ async fn acp_resume_shows_only_the_reasons_that_fleet_wrote() {
     let unknown =
         "Fleet could not open this session; the cause is unknown. Resume again or start a new one.";
     let own = "plugins_failed: synthetic";
+    let mut row = rig.get(id).await;
+    let stop = serde_json::json!({"at": 1, "cause": "crash"});
+    row.interrupted = serde_json::from_value(stop).unwrap();
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
     for (text, shown) in [(own, own), ("synthetic", unknown)] {
         *rig.log.open_error.lock() = Some(HarnessError::Protocol(text.into()));
         let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
         assert!(result.unwrap_err().message.ends_with(shown), "{text}");
+        let stored = rig.get(id).await.interrupted.unwrap().resume_error;
+        assert!(stored.unwrap().ends_with(shown), "{text}");
     }
     rig.kernel.shutdown().await;
 }
