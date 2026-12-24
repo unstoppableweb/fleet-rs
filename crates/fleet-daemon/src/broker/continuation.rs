@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use fleet_core::SessionId;
 use fleet_store::broker_delivery::{
-    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, ReopenOwner, ReopenUpdate, WaitingTurn,
-    WakeReservation, Write, owner_snapshot,
+    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, PersonWake, ReopenOwner, ReopenUpdate,
+    WaitingTurn, WakeReservation, Write, owner_snapshot,
 };
 use fleet_store::{Store, StoreError, WriteCmd};
 use tokio::sync::{mpsc, oneshot};
@@ -273,6 +273,15 @@ impl Inner {
         attempt: ResumeAttempt,
         source: Option<Continuation<'_>>,
     ) -> ServiceResult<Option<WakeReservation>> {
+        self.claim_wake(attempt, source, None).await
+    }
+
+    pub(super) async fn claim_wake(
+        &self,
+        attempt: ResumeAttempt,
+        source: Option<Continuation<'_>>,
+        person: Option<PersonWake>,
+    ) -> ServiceResult<Option<WakeReservation>> {
         let child = attempt.key.child;
         let (proof, end) = {
             let state = self.state.lock();
@@ -300,9 +309,13 @@ impl Inner {
             },
             reservation: attempt.reservation,
         };
-        self.write_continuation(Write::ClaimWake { wake, proof })
-            .await
-            .map_err(continuation_error)?;
+        self.write_continuation(Write::ClaimWake {
+            wake,
+            proof,
+            person,
+        })
+        .await
+        .map_err(continuation_error)?;
         Ok(Some(wake))
     }
 

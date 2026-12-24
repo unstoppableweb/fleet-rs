@@ -61,15 +61,22 @@ fn completed_command_output_is_truncated_to_the_preview_limit() {
         &mut out,
     );
     out.clear();
-    let huge = "y".repeat(200_000);
+    let foreign = fleet_core::SessionId::new();
+    let huge = format!("{foreign}.{} {}", "e".repeat(64), "y".repeat(200_000));
     n.item_completed(
         None,
         &command("c", ItemStatus::Completed, Some(huge), Some(0)),
         &mut out,
     );
+    let EventKind::ItemUpserted { item } = &mut out[0] else {
+        panic!("expected tool")
+    };
+    fleet_core::session_credential::item(item);
     let call = tool_of(&out[0]);
     assert_eq!(call.status, ToolStatus::Completed);
-    assert!(call.output.as_ref().unwrap().len() <= OUTPUT_PREVIEW_BYTES);
+    let output = call.output.as_ref().unwrap();
+    assert!(output.len() <= OUTPUT_PREVIEW_BYTES);
+    assert!(output.starts_with(&format!("{foreign}.[redacted] ")));
 }
 
 #[test]

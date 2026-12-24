@@ -340,6 +340,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             attach,
             if_state,
             steer,
+            next_turn,
             idempotency_key,
             if_busy,
             wait,
@@ -360,6 +361,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             };
             let mut meta =
                 idempotency_key.map_or_else(RequestMeta::default, RequestMeta::idempotent);
+            meta.next_turn = next_turn;
             let if_busy = if_busy.into();
             if wait {
                 return follow::run_turn(
@@ -374,22 +376,31 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 )
                 .await;
             }
-            meta.hold_if_busy = meta.idempotency_key.is_none();
+            meta.hold_if_busy = !next_turn && meta.idempotency_key.is_none();
             let submission = client
                 .submit_turn(id, input, options, if_busy, meta, source_label)
                 .await
                 .context("send turn")?;
             let turn = match submission {
                 TurnSubmission::Started(turn) => turn,
-                TurnSubmission::Held(turn) => {
-                    let message = fleet_protocol::response::HELD_TURN_MESSAGE;
+                TurnSubmission::Replayed(turn, state) => {
+                    use fleet_protocol::response::TurnReplay;
+                    let status = match state {
+                        TurnReplay::Running => "already running".into(),
+                        TurnReplay::Ended { outcome } => {
+                            format!("already ended: {}", outcome.describe())
+                        }
+                        TurnReplay::EndUnknown => "end not known".into(),
+                    };
                     if ctx.json {
-                        json(
-                            &serde_json::json!({"session": id, "turn": turn, "status": "held", "message": message}),
-                        )?;
+                        json(&serde_json::json!({"session": id, "turn": turn, "status": status}))?;
                     } else {
-                        line(message)?;
+                        line(&render::terminal_safe(&format!("turn {turn} {status}")))?;
                     }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                TurnSubmission::Held(turn) => {
+                    follow::held(id, turn, ctx.json)?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 TurnSubmission::Queued {
@@ -1065,7 +1076,11 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         (!args.mcp_server.is_empty()).then(|| args.mcp_server.iter().map(Into::into).collect());
     let mut request = CreateSession {
         harness,
-        select: args.select,
+        select: fleet_core::capabilities::HarnessSelection::from_parts(
+            args.select.map(|choice| *choice),
+            args.disable_native_subagents,
+        )
+        .map_err(anyhow::Error::msg)?,
         labels: fleet_core::session_labels::SessionLabels::default(),
         worktree,
         cwd,

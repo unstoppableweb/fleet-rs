@@ -10,6 +10,7 @@ mod quota;
 mod remote;
 mod rest;
 mod timestamp;
+mod view;
 
 use compact_str::CompactString;
 use fleet_core::{

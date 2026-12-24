@@ -281,7 +281,7 @@ fn project_state_label(state: &fleet_core::model::ProjectState) -> String {
         fleet_core::model::ProjectState::Preparing { step, .. } => {
             format!("Preparing({step:?})")
         }
-        fleet_core::model::ProjectState::Failed { .. } => "Failed".to_owned(),
+        fleet_core::model::ProjectState::Failed { reason } => format!("Failed({reason})"),
         fleet_core::model::ProjectState::Unknown => "Unknown".to_owned(),
     }
 }
@@ -1542,22 +1542,25 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 async fn removal_rechecks_status_before_moving_the_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
-    for broken in [false, true] {
+    for expected in ["late.txt", "status", "submodule data"] {
         let wt = env.create_wt(project.id).await?.worktree;
         let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
+        let admin = git(&wt.path, &["rev-parse", "--absolute-git-dir"])?;
         let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
         let kernel = Arc::clone(&env.kernel);
         let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
         eventually("checkout checked", || async { waits() }).await?;
-        let saved = wt.path.join("late.txt");
+        let mut saved = wt.path.join("late.txt");
+        if expected == "submodule data" {
+            saved = Path::new(&admin).join("modules");
+        }
         std::fs::write(&saved, "keep")?;
-        if broken {
+        if expected == "status" {
             std::fs::write(wt.path.join(index), "bad index")?;
         }
         drop(order);
         let err = removal.await?.expect_err("checkout must stay in place");
         assert_eq!(err.code, ErrorCode::Conflict);
-        let expected = if broken { "status" } else { "late.txt" };
         assert!(err.message.contains(expected), "{err:?}");
         assert_eq!(std::fs::read_to_string(saved)?, "keep");
         assert_eq!(env.kernel.worktrees.get(wt.id).await?.state, wt.state);
@@ -1818,7 +1821,7 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    assert_eq!(commands, ["status", "ls-files", "status"]);
+    assert_eq!(commands, ["status", "ls-files", "ls-files", "status"]);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;

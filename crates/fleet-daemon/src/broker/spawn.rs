@@ -12,6 +12,7 @@ use fleet_core::model::{
     CreatedVia, CreationKind, Delegation, DelegationPhase, DelegationStatus, DelegationWait,
     HarnessKind, HarnessRef, PermissionMode, Session, SessionState, WorktreeCreation,
 };
+use fleet_core::session_credential::display_text;
 use fleet_core::{ReservationId, SessionId, Timestamp, WorktreeId};
 use fleet_harness::{LaunchCancellation, ToolCallCtx};
 use fleet_protocol::error::ErrorCode;
@@ -161,7 +162,7 @@ fn first_line(text: &str, max: usize) -> CompactString {
     text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(max).collect::<CompactString>())
+        .map(|line| display_text(line).chars().take(max).collect())
         .unwrap_or_default()
 }
 
