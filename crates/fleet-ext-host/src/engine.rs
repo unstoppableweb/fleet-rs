@@ -192,3 +192,47 @@ impl Runtime {
         self.guests.remove(&scope).map(|_| ()).ok_or(Failure::Scope)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Guest, Runtime};
+
+    fn guest() -> Guest {
+        let runtime = Runtime::compile(include_bytes!("../fixtures/guest.wasm"))
+            .ok()
+            .unwrap();
+        Guest::new(&runtime.pre).unwrap()
+    }
+
+    #[test]
+    fn epoch_interrupts_with_fuel_remaining() {
+        let mut guest = guest();
+        guest
+            .bindings
+            .call_on_event(&mut guest.store, "main", 1)
+            .unwrap();
+        for _ in 0..200 {
+            guest.store.engine().increment_epoch();
+        }
+        let error = guest
+            .bindings
+            .call_on_event(&mut guest.store, "main", 1)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::Interrupt)
+        );
+        assert!(guest.store.get_fuel().unwrap() > 0);
+    }
+
+    #[test]
+    fn store_caps_core_instances_independently_of_preflight() {
+        let mut guest = guest();
+        let bytes = wat::parse_str("(module)").unwrap();
+        let module = wasmtime::Module::from_binary(guest.store.engine(), &bytes).unwrap();
+        for _ in 1..16 {
+            wasmtime::Instance::new(&mut guest.store, &module, &[]).unwrap();
+        }
+        assert!(wasmtime::Instance::new(&mut guest.store, &module, &[]).is_err());
+    }
+}

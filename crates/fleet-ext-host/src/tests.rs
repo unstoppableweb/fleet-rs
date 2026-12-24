@@ -195,10 +195,86 @@ fn rejects_truncated_or_non_json_frames() {
 }
 
 #[test]
-fn caps_lifted_strings_and_escaped_replies() {
-    for (length, error) in [(200_000_u32, "output"), (300_000, "trap")] {
-        let mut requests = upload(GUEST);
-        requests.extend([open(1, 1), event(length), call(1, 1)]);
-        assert_eq!(exchange(&requests)[5], json!({"error":error}));
+fn counts_nested_components_before_compilation() {
+    let pair = "(component $pair (component $leaf) (instance (instantiate $leaf)))";
+    let sixteen = "(instance (instantiate $pair))".repeat(8);
+    check_expansion(
+        &format!("{pair}{sixteen}"),
+        "(component $one) (instance (instantiate $one))",
+    );
+}
+
+#[test]
+fn counts_repeated_core_instantiations_before_compilation() {
+    let modules = "(core instance (instantiate $empty))".repeat(5);
+    let group = format!("(component $group (core module $empty) {modules})");
+    let fifteen = "(instance (instantiate $group))".repeat(3);
+    check_expansion(
+        &format!("{group}{fifteen}"),
+        "(core module $more) (core instance (instantiate $more))",
+    );
+}
+
+fn check_expansion(at_limit: &str, extra: &str) {
+    let compile = |suffix: &str| {
+        let source = SOURCE.replacen("(component", &format!("(component {at_limit}{suffix}"), 1);
+        exchange(&upload(&wat::parse_str(source).unwrap()))[2].clone()
+    };
+    assert_eq!(compile(""), json!({"ok":true}));
+    assert_eq!(compile(extra), json!({"error":"capacity"}));
+}
+
+fn check_tables(at_limit: &str, over_limit: &str) {
+    for (tables, expected) in [
+        (at_limit, json!({"ok":true})),
+        (over_limit, json!({"error":"instantiate"})),
+    ] {
+        let source = SOURCE.replace("(global $next", &format!("{tables} (global $next"));
+        let mut requests = upload(&wat::parse_str(source).unwrap());
+        requests.push(open(1, 1));
+        assert_eq!(exchange(&requests)[3], expected);
+    }
+}
+
+#[test]
+fn caps_table_count() {
+    let table = "(table 1 funcref)";
+    check_tables(&table.repeat(4), &table.repeat(5));
+}
+
+#[test]
+fn caps_table_elements() {
+    check_tables("(table 10000 funcref)", "(table 10001 funcref)");
+}
+
+fn check_oversized_reply(length: u32, error: &str, invalidated: bool) {
+    let notify = if invalidated { "call $invalidate" } else { "" };
+    let source = SOURCE.replace("i32.const 0)", &format!("{notify} i32.const 0)"));
+    let mut requests = upload(&wat::parse_str(source).unwrap());
+    requests.extend([open(1, 1), event(length), call(1, 1), open(1, 1)]);
+    let replies = exchange(&requests);
+    assert_eq!(
+        replies[5],
+        json!({"error":error,"message":"the call may have run","invalidated":invalidated})
+    );
+    let reopen = if error == "trap" {
+        json!({"ok":true})
+    } else {
+        json!({"error":"scope"})
+    };
+    assert_eq!(replies[6], reopen);
+}
+
+#[test]
+fn reports_escaped_reply_overflow() {
+    for invalidated in [false, true] {
+        check_oversized_reply(200_000, "output", invalidated);
+    }
+}
+
+#[test]
+fn reports_lift_overflow() {
+    for invalidated in [false, true] {
+        check_oversized_reply(300_000, "trap", invalidated);
     }
 }
