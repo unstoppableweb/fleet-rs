@@ -24955,7 +24955,7 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
             source_label: None,
         },
     );
-    tokio::pin!(request);
+    let mut request = Box::pin(request);
     tokio::select! {
         claimed = tokio::time::timeout(WAIT, claimed) => claimed.unwrap().unwrap(),
         result = &mut request => panic!("send finished before its wake claim: {result:?}"),
