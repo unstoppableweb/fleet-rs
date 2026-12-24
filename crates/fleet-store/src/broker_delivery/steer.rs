@@ -78,8 +78,6 @@ pub enum Verdict {
     NativeWaitNotSubmitted,
     /// The adapter established that this exact command never reached transport.
     CodexTransportNotReached,
-    /// The provider completed the busy Codex turn without an echo. Delivery is possible.
-    CodexEndedWithoutEcho,
     /// No acceptance or non-delivery record was established by the deadline.
     Unresolved,
 }
@@ -382,9 +380,7 @@ fn resolve(conn: &Connection, id: Identity, verdict: Verdict) -> Result<()> {
         Verdict::NativeWaitNotSubmitted if id.method == Method::NativeWait => {
             ("submitted", "released")
         }
-        Verdict::CodexTransportNotReached | Verdict::CodexEndedWithoutEcho
-            if id.method == Method::CodexTransport =>
-        {
+        Verdict::CodexTransportNotReached if id.method == Method::CodexTransport => {
             ("submitted", "released")
         }
         Verdict::Unresolved => ("submitted", "unresolved"),

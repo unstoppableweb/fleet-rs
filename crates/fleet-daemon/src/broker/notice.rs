@@ -862,6 +862,12 @@ impl Inner {
             let entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.has_news() => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet);
+                    if steer.is_some() {
+                        // A repeat waits for a normal turn.
+                        let (repeats, fresh) = entries.into_iter().partition(|e| e.retried);
+                        n.restore(repeats);
+                        entries = fresh;
+                    }
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
@@ -1046,6 +1052,35 @@ impl Inner {
         }
     }
 
+    /// Tells the parent's transcript that no more automatic copies come.
+    fn note_repeats(&self, parent: SessionId, turn: TurnId, repeats: &[NoticeEntry]) {
+        if repeats.is_empty() {
+            return;
+        }
+        tracing::info!(%parent, %turn, reports = ?report_ids(parent, repeats), "accepted the one marked repeat");
+        let mut message = format!(
+            "Fleet sent {} unconfirmed report(s) again and sends no more copies. \
+             Read them with fleet_delegate_output:",
+            repeats.len()
+        );
+        for entry in repeats.iter().take(MAX_NOTICE_LINES) {
+            let _ = write!(message, " {} run {};", entry.child, entry.generation);
+        }
+        let notice = Notice {
+            severity: Severity::Info,
+            code: crate::scheduled::REPORT_REPEAT_CODE.into(),
+            message,
+            limit: None,
+            compaction: None,
+        };
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            if let Err(error) = sessions.post_notice(parent, notice).await {
+                tracing::warn!(session = %parent, %error, "could not record the report repeat");
+            }
+        });
+    }
+
     async fn hold_launch_refusal(
         &self,
         parent: SessionId,
@@ -1158,7 +1193,7 @@ impl Inner {
                     Delivery::Retry
                 }
             }
-            ReportSteerOutcome::ReleasedWithoutEcho => {
+            ReportSteerOutcome::EndedWithoutEcho => {
                 let mut st = self.state.lock();
                 if let Some(batch) = st.notices_in(parent, life) {
                     batch.retry_unconfirmed(entries);
@@ -2135,7 +2170,7 @@ impl TurnClaim for Claim {
         if self.life.is_none() || self.inner.delivery.get().is_none() {
             return Box::pin(std::future::ready(Ok(false)));
         }
-        let Some((owner, conditions)) = owner else {
+        let Some((owner, mut conditions)) = owner else {
             return Box::pin(std::future::ready(Err(ServiceError::conflict(
                 "turn_owner_required",
             )
@@ -2148,6 +2183,9 @@ impl TurnClaim for Claim {
             input: input.clone(),
             reports: report_ids(parent, &self.entries),
         };
+        let mut repeats = self.entries.clone();
+        repeats.retain(|entry| entry.retried);
+        conditions.repeat_reports = report_ids(parent, &repeats);
         let cancel = cancel.clone();
         Box::pin(async move {
             let inner = Arc::clone(&self.inner);
@@ -2189,6 +2227,7 @@ impl TurnClaim for Claim {
                         .await;
                     self.release(ClaimDisposition::Committed);
                     self.accepting = false;
+                    self.inner.note_repeats(parent, turn, &repeats);
                     Ok(true)
                 }
                 cutover::InputCommit::Rejected => {

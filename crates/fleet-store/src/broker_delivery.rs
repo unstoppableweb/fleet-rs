@@ -222,6 +222,7 @@ struct OwnedAcceptanceData<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub struct InputConditions {
+    pub repeat_reports: Vec<GenerationId>,
     pub compaction: bool,
     pub waiting: Option<WaitingTurn>,
     pub superseding: Option<TurnStamp>,

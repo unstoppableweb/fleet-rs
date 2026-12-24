@@ -69,6 +69,17 @@ fn input_fingerprint(
     conditions: &InputConditions,
     acceptance: &Acceptance,
 ) -> Result<[u8; 32]> {
+    if !conditions.repeat_reports.is_empty() {
+        return fingerprint((
+            owner,
+            conditions.waiting,
+            acceptance,
+            conditions.handoff,
+            conditions.superseding,
+            conditions.followups.as_ref(),
+            &conditions.repeat_reports,
+        ));
+    }
     if !conditions.followups.is_empty() {
         return fingerprint((
             owner,
@@ -201,6 +212,27 @@ pub(super) fn accept(
         }
     }
     followup::admit(conn, acceptance.parent, &conditions.followups)?;
+    for id in &conditions.repeat_reports {
+        if !acceptance.reports.contains(id)
+            || conn
+                .prepare_cached(
+                    "DELETE FROM broker_delivery_steer_reports
+                     WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
+                       AND EXISTS (SELECT 1 FROM broker_delivery_steers AS steer
+                           WHERE steer.operation = broker_delivery_steer_reports.operation
+                             AND steer.phase = 'unresolved' AND steer.turn_id <> ?4)",
+                )?
+                .execute(params![
+                    id.parent.as_bytes(),
+                    id.child.as_bytes(),
+                    id.generation,
+                    acceptance.target.turn.as_bytes()
+                ])?
+                != 1
+        {
+            return Err(refused("missing unresolved report on repeat"));
+        }
+    }
     super::accept(conn, operation, acceptance, data, false)?;
     conn.prepare_cached(
         "INSERT INTO broker_delivery_owner_operations

@@ -106,11 +106,12 @@ pub(crate) const RETRY_EXHAUSTED_CODE: &str = "retry_exhausted";
 pub(crate) const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
 pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
+pub(crate) const REPORT_REPEAT_CODE: &str = "report_repeat";
 
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
         notice.code.as_str(),
-        RETRY_EXHAUSTED_CODE | CAPACITY_RETRY_CODE
+        RETRY_EXHAUSTED_CODE | CAPACITY_RETRY_CODE | REPORT_REPEAT_CODE
     )
 }
 

@@ -433,7 +433,7 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
-    ReleasedWithoutEcho,
+    EndedWithoutEcho,
     Resolved(steer::Resolution),
 }
 
@@ -4702,6 +4702,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
+                repeat_reports: Vec::new(),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -6265,13 +6266,8 @@ impl Actor {
 
     async fn finish_report_steer(&mut self, completed: bool) {
         if let Some(pending) = self.report_steer.take() {
-            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
-            let verdict = if retry {
-                steer::Verdict::CodexEndedWithoutEcho
-            } else {
-                steer::Verdict::Unresolved
-            };
-            if retry {
+            let verdict = steer::Verdict::Unresolved;
+            if completed {
                 let store = self.env.deps.store.clone();
                 let shutdown = self.env.deps.shutdown.clone();
                 let identity = pending.identity;
@@ -6282,21 +6278,24 @@ impl Actor {
                         let result = tokio::select! {
                             result = &mut write => result,
                             () = tokio::time::sleep(STEER_WRITE_BUDGET) => {
-                                tracing::warn!(parent = %identity.parent, "Codex report release still pending");
+                                tracing::warn!(parent = %identity.parent, "report verdict still pending");
                                 write.await
                             }
                         };
                         if result.is_err() {
                             let read = store.read(move |conn| steer::resolution(conn, identity));
-                            let resolution = read.await.ok().flatten();
-                            return resolution.unwrap_or(steer::Resolution::Unresolved);
+                            return read.await.ok().flatten();
                         }
-                        steer::Resolution::Released
+                        Some(steer::Resolution::Unresolved)
                     };
                     if let Some(result) = shutdown.run_until_cancelled(release).await {
                         let outcome = match result {
-                            steer::Resolution::Released => ReportSteerOutcome::ReleasedWithoutEcho,
-                            other => ReportSteerOutcome::Resolved(other),
+                            Some(steer::Resolution::Unresolved) => {
+                                ReportSteerOutcome::EndedWithoutEcho
+                            }
+                            other => ReportSteerOutcome::Resolved(
+                                other.unwrap_or(steer::Resolution::Unresolved),
+                            ),
                         };
                         let _ = pending.reply.send(Ok(outcome));
                     }
