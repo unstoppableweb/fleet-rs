@@ -943,7 +943,15 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            if self.remote_control().is_slack_session(session.root) {
+            let remote = self.remote_control();
+            let marked = tokio::select! {
+                error = guard.stopped() => return Err(error),
+                marked = remote.is_external_root(session.root) => marked,
+            };
+            if marked.is_err() {
+                tracing::warn!("Could not verify session origin");
+            }
+            if marked.unwrap_or(true) {
                 return Err(LocalReadGuard::github_refused());
             }
             guard.epochs = Some((epoch, 0));

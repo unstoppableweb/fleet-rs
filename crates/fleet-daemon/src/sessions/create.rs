@@ -104,7 +104,7 @@ pub(crate) struct ChildLaunch {
 
 pub(super) enum ChoiceSource {
     Requested,
-    Stored,
+    Stored(SessionId, Instant),
 }
 
 #[derive(Default)]
@@ -212,7 +212,7 @@ impl Env {
         ctx: &RequestCtx,
         req: (CreateSession, ChoiceSource),
     ) -> ServiceResult<Session> {
-        Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
+        Box::pin(self.create_session_inner(ctx, req, None, ctx.create_id, "create_session"))
             .await
             .map(|receipt| receipt.session)
     }
@@ -619,7 +619,7 @@ impl Env {
     pub(super) async fn create_fork(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         (source, source_native_id): (SessionId, Option<String>),
         guard: Option<SendGuard>,
@@ -631,7 +631,7 @@ impl Env {
         let mut task = tokio::spawn(async move {
             env.create_inner(
                 &ctx,
-                (req, ChoiceSource::Stored),
+                req,
                 driver,
                 SessionId::new(),
                 None,
@@ -668,6 +668,22 @@ impl Env {
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
+        if let ChoiceSource::Stored(root, deadline) = choice_source {
+            let remote = self.deps.canopy.remote_control();
+            let mark = async {
+                if remote.is_external_root(root).await? {
+                    remote.mark_external_root(id).await?;
+                }
+                Ok::<_, ServiceError>(())
+            };
+            // An unused mark is harmless if the fork stops before saving a session.
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable("fork request cancelled")),
+                () = tokio::time::sleep_until(deadline) => return Err(ServiceError::unavailable("fork admission timed out")),
+                result = mark => result?,
+            }
+        }
         let CreateOptions {
             fork: fork_request,
             guard,

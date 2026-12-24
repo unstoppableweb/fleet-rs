@@ -695,6 +695,7 @@ impl Conn {
             list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
             local_repair: self.local_repair.clone(),
+            create_id: None,
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
@@ -1436,6 +1437,41 @@ async fn queued_reply(
         ));
     }
     Ok(reply)
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+pub async fn github_session_read_fixture(
+    kernel: &Kernel,
+    id: fleet_core::SessionId,
+) -> ServiceResult<ResponseBody> {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+
+    let [identity] = kernel.sessions.harness_identities(id).identities[..] else {
+        panic!("expected one harness process");
+    };
+    let Some((parent, _)) = fleet_proc::identity::parent_and_start_time(identity.pid) else {
+        panic!("expected the harness process parent");
+    };
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(identity),
+            evidence: Evidence::Both,
+        }),
+        list_peer: Some(crate::server::ListPeer(identity, parent)),
+        tool_credential_generation: kernel.sessions.run_tool_generation(id),
+        ..RequestCtx::internal()
+    };
+    kernel
+        .handle(
+            &ctx,
+            RequestBody::GithubPrView {
+                repo: "acme/widgets".into(),
+                number: 1,
+                fields: vec!["title".into()],
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -2689,11 +2725,18 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         ctx = rig.ctx.clone();
         ctx.list_peer = None;
         assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
-        rig.kernel.remote_control().map_slack_session(rig.id);
+        let remote = rig.kernel.remote_control();
+        remote.mark_external_root(rig.id).await.unwrap();
         assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
+        let key = format!("remote.external-root/{}", rig.id);
         rig.kernel
-            .remote_control()
-            .map_slack_session(SessionId::new());
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeleteKv(key))
+            .await
+            .unwrap();
+        remote.mark_external_root(SessionId::new()).await.unwrap();
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unavailable);
         rig.kernel
             .deps
             .credentials
