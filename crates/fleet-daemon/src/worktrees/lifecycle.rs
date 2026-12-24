@@ -402,11 +402,17 @@ impl Inner {
         base_branch: Option<CompactString>,
     ) -> ServiceResult<Worktree> {
         let parent = self.deps.paths.worktrees.join(project.slug.as_str());
-        if let Some(s) = &slug {
-            fleet_git::git_path_arg(&parent.join(s.as_str())).map_err(map_git)?;
+        let root = tokio::fs::canonicalize(&self.deps.paths.worktrees).await;
+        let check = root
+            .as_deref()
+            .unwrap_or(&self.deps.paths.worktrees)
+            .join(project.slug.as_str());
+        let mut first = if let Some(s) = &slug {
+            fleet_git::git_path_arg(&check.join(s.as_str())).map_err(map_git)?;
+            None
         } else {
-            fleet_git::git_path_arg(&parent).map_err(map_git)?;
-        }
+            Some(pick_auto_slug(&check)?)
+        };
         tokio::fs::create_dir_all(&parent)
             .await
             .map_err(|e| ServiceError::internal(format!("create {}: {e}", parent.display())))?;
@@ -416,7 +422,8 @@ impl Inner {
             .map_err(|e| ServiceError::internal(format!("resolve {}: {e}", parent.display())))?;
         let explicit = slug.is_some();
         for _ in 0..MAX_SLUG_ATTEMPTS {
-            let slug = slug.clone().unwrap_or_else(Slug::generate);
+            let next = first.take().or_else(|| slug.clone());
+            let slug = next.map_or_else(|| pick_auto_slug(&parent), Ok)?;
             let path = parent.join(slug.as_str());
             fleet_git::git_path_arg(&path).map_err(map_git)?;
             if tokio::fs::symlink_metadata(&path).await.is_ok() {
@@ -1165,6 +1172,22 @@ impl Inner {
     }
 }
 
+#[cfg(windows)]
+fn pick_auto_slug(parent: &std::path::Path) -> ServiceResult<Slug> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let p = fleet_git::git_path_arg(parent).map_err(map_git)?;
+    let cap =
+        fleet_git::MAX_WIN_GIT_PATH_UNITS.saturating_sub(p.as_os_str().encode_wide().count() + 1);
+    Slug::generate_max_len(cap)
+        .ok_or_else(|| ServiceError::invalid("worktree path exceeds Windows 200-character limit"))
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps, reason = "fallible on Windows")]
+fn pick_auto_slug(_: &std::path::Path) -> ServiceResult<Slug> {
+    Ok(Slug::generate())
+}
+
 #[cfg(all(test, windows))]
 mod win_path_tests {
     use super::*;
@@ -1183,7 +1206,7 @@ mod win_path_tests {
             .path()
             .join("w".repeat(55))
             .join("w".repeat(55))
-            .join("w".repeat(55));
+            .join("w".repeat(194 - home.path().as_os_str().len() - 118));
         let k = crate::Kernel::open(
             paths,
             crate::DaemonConfig::default(),
@@ -1239,7 +1262,7 @@ mod win_path_tests {
         ctx.meta.idempotency_key = Some(key.into());
         let err = k
             .worktrees
-            .create(&ctx, pid, Some(Slug::parse("wt1").unwrap()), None, None)
+            .create(&ctx, pid, None, None, None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
@@ -1262,5 +1285,7 @@ mod win_path_tests {
                 .unwrap()
                 .is_none()
         );
+        let p191 = std::path::PathBuf::from(format!(r"C:\{}", "a".repeat(188)));
+        assert_eq!(pick_auto_slug(&p191).unwrap().as_str().len(), 8);
     }
 }

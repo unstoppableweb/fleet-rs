@@ -193,37 +193,6 @@ pub(crate) mod win_path {
         PathBuf::from(OsString::from_wide(&normalize_key_wide(path)))
     }
 
-    fn is_dos_device_name(seg: &[u16]) -> bool {
-        let stem = seg
-            .iter()
-            .position(|&u| u == u16::from(b'.'))
-            .map_or(seg, |dot| &seg[..dot]);
-        let end = stem
-            .iter()
-            .rposition(|&u| u != u16::from(b' '))
-            .map_or(0, |i| i + 1);
-        let stem = &stem[..end];
-        if !(3..=4).contains(&stem.len()) {
-            return false;
-        }
-        let mut a = [0u8; 4];
-        for (dst, &u) in a.iter_mut().zip(stem) {
-            let Ok(b) = u8::try_from(u) else {
-                return false;
-            };
-            *dst = b.to_ascii_uppercase();
-        }
-        matches!(
-            &a[..stem.len()],
-            b"CON"
-                | b"PRN"
-                | b"AUX"
-                | b"NUL"
-                | [b'C', b'O', b'M', b'1'..=b'9']
-                | [b'L', b'P', b'T', b'1'..=b'9']
-        )
-    }
-
     pub(crate) fn git_path_arg(path: &Path) -> Result<PathBuf, crate::GitError> {
         let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
         let err = |why: &str| {
@@ -239,9 +208,10 @@ pub(crate) mod win_path {
             u16::from(b' '),
             u16::from(b':'),
         );
+        let is_verbatim = raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\");
         let plain: &[u16] = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
             return err("Windows network path is unsupported for git");
-        } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        } else if is_verbatim {
             match &raw[4..] {
                 r if r.len() >= 3 && is_drive_prefix(r) && r[2] == bs && !raw.contains(&sl) => r,
                 _ => return err("Windows verbatim path is unsupported for git"),
@@ -259,10 +229,12 @@ pub(crate) mod win_path {
             .filter(|s| !s.is_empty())
         {
             if (std::mem::take(&mut first) && seg.len() == 2 && is_drive_prefix(seg))
-                || seg == [dot]
-                || seg == [dot, dot]
+                || (!is_verbatim && (seg == [dot] || seg == [dot, dot]))
             {
                 continue;
+            }
+            if seg == [dot] || seg == [dot, dot] {
+                return err("Windows verbatim path contains relative segment");
             }
             if seg.contains(&col) {
                 return err("Windows path component contains a colon");
@@ -270,7 +242,7 @@ pub(crate) mod win_path {
             if matches!(seg.last().copied(), Some(u) if u == dot || u == sp) {
                 return err("Windows path component ends with a dot or space");
             }
-            if is_dos_device_name(seg) {
+            if fleet_core::win_fs::is_reserved_device_name(&String::from_utf16_lossy(seg)) {
                 return err("Windows path contains a reserved device name");
             }
         }
@@ -285,12 +257,15 @@ pub(crate) mod win_path {
     }
 
     pub(crate) fn git_clone_source_arg(source: &str) -> Result<OsString, crate::GitError> {
-        let is_scp = !source.starts_with(r"\\")
-            && !source.starts_with("//")
+        let b = source.as_bytes();
+        let win_local = (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+            || source.starts_with(r"\\")
+            || source.starts_with("//");
+        let is_scp = !win_local
             && source
                 .find(':')
                 .is_some_and(|i| i >= 2 && !source[..i].contains(['\\', '/']));
-        if source.contains("://") || is_scp {
+        if !win_local && (source.contains("://") || is_scp) {
             return Ok(OsString::from(source));
         }
         git_path_arg(Path::new(source)).map(PathBuf::into_os_string)
@@ -677,6 +652,10 @@ mod win_path_tests {
             r"C:\work\aux .txt",
             r"C:\work\con:$DATA",
             r"C:\work\a:b",
+            "C:\\work\\COM\u{00b2}",
+            "C:\\work\\LPT\u{00b9}.txt",
+            r"\\?\C:\work\.\repo",
+            r"\\?\C:\work\..\repo",
         ] {
             let e = git_path_arg(Path::new(bad)).unwrap_err().to_string();
             assert!(e.contains(bad), "missing path in error for {bad}: {e}");
@@ -706,6 +685,7 @@ mod win_path_tests {
             r"\\?\UNC\server\share\src",
             r"\\server\share\src",
             r"//server/share/src",
+            "C://work/con",
         ] {
             assert!(git_clone_source_arg(bad_src).is_err(), "{bad_src}");
         }
