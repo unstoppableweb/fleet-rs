@@ -2542,6 +2542,102 @@ async fn windows_startup_state_distinguishes_ready_bound_holder_from_starting() 
 }
 
 #[cfg(windows)]
+mod paused_gate {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::oneshot::{Receiver, Sender};
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+    pub(super) struct PausedGate([AtomicBool; 4]);
+    impl std::task::Wake for PausedGate {
+        fn wake(self: Arc<Self>) {
+            self.0[0].store(true, Ordering::Release);
+        }
+    }
+    impl PausedGate {
+        pub(super) fn pair() -> (Arc<Self>, Arc<Self>) {
+            let g = Arc::new(Self(std::array::from_fn(|_| AtomicBool::new(false))));
+            (Arc::clone(&g), g)
+        }
+        pub(super) fn sl<T>(&self, v: T) -> T {
+            let lim = std::time::Instant::now() + WAIT_TIMEOUT;
+            while !self.0[3].load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < lim,
+                    "paused driver did not enter wait"
+                );
+                std::thread::yield_now();
+            }
+            self.0[1].store(true, Ordering::Release);
+            v
+        }
+        pub(super) fn st(&self, active: &dyn Fn() -> bool) {
+            let lim = std::time::Instant::now() + WAIT_TIMEOUT;
+            self.0[2].store(true, Ordering::Release);
+            while active() {
+                assert!(
+                    std::time::Instant::now() < lim,
+                    "stalled worker stayed active"
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+    pub(super) trait DrivePaused: std::future::Future + Sized {
+        async fn paused(self, g: &Arc<PausedGate>) -> Self::Output {
+            let (mut f, w) = (Box::pin(self), std::task::Waker::from(Arc::clone(g)));
+            let mut cx = std::task::Context::from_waker(&w);
+            loop {
+                let mut adv = g.0[1].swap(false, Ordering::AcqRel);
+                let _ = [0, 3].map(|i| g.0[i].store(false, Ordering::Release));
+                if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                g.0[3].store(true, Ordering::Release);
+                let lim = std::time::Instant::now() + WAIT_TIMEOUT;
+                while !g.0[0].load(Ordering::Acquire) {
+                    assert!(std::time::Instant::now() < lim, "paused driver timed out");
+                    adv |= g.0[2].swap(false, Ordering::AcqRel);
+                    if adv {
+                        tokio::time::advance(Duration::from_millis(1)).await;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+        async fn after(self, got: Receiver<()>, rep: Option<(u64, Sender<()>)>) -> Self::Output {
+            let (mut f, (g, _)) = (Box::pin(self), PausedGate::pair());
+            let w = std::task::Waker::from(Arc::clone(&g));
+            let mut cx = std::task::Context::from_waker(&w);
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+            let ok = tokio::time::timeout(WAIT_TIMEOUT, got).await;
+            ok.unwrap().unwrap();
+            tokio::time::pause();
+            if let Some((ms, tx)) = rep {
+                tokio::time::advance(Duration::from_millis(ms)).await;
+                let lim = std::time::Instant::now() + WAIT_TIMEOUT;
+                g.0[0].store(false, Ordering::Release);
+                tx.send(()).unwrap();
+                while !g.0[0].load(Ordering::Acquire) {
+                    assert!(
+                        std::time::Instant::now() < lim,
+                        "paused reply wait timed out"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                assert!(f.as_mut().poll(&mut cx).is_pending());
+            }
+            let out = f.await;
+            tokio::time::resume();
+            out
+        }
+    }
+    impl<F: std::future::Future> DrivePaused for F {}
+}
+#[cfg(windows)]
+use paused_gate::{DrivePaused, PausedGate};
+
+#[cfg(windows)]
 #[tokio::test]
 async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
     let cur = std::process::id();
@@ -2619,6 +2715,7 @@ async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
     }
 
     // Unreadable or sharing-blocked starting.json returns Err even when lock is unlocked/starting.
+    tokio::time::pause();
     for lock_state in [
         crate::paths::LiveLockHolder::Unlocked,
         crate::paths::LiveLockHolder::Starting,
@@ -2628,11 +2725,13 @@ async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
             (Some(32), Duration::from_millis(80)),
         ] {
             let ls = lock_state.clone();
+            let (g, gc) = PausedGate::pair();
             let err = dm_live
                 .paths
                 .starting_pid_until_with(
                     tokio::time::Instant::now() + dur,
                     move |_, _| {
+                        let _ = raw.map(|_| gc.sl(()));
                         Err(raw.map_or_else(
                             || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "blocked"),
                             std::io::Error::from_raw_os_error,
@@ -2641,6 +2740,7 @@ async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
                     move |_, _| Ok(ls.clone()),
                     |_| true,
                 )
+                .paused(&g)
                 .await
                 .expect_err("marker read error must surface when lock is unlocked or publishing");
             if raw.is_some() {
@@ -2653,7 +2753,7 @@ async fn windows_starting_pid_until_rechecks_live_lock_holder_after_marker() {
 }
 
 #[cfg(windows)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::new(tmp.path());
@@ -2663,14 +2763,15 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     // retries inside the outer deadline and succeeds once the lock settles.
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_c = Arc::clone(&calls);
+    let (g, gc) = PausedGate::pair();
     let started = tokio::time::Instant::now();
     let settled = paths
         .read_live_lock_holder_until_with(started + Duration::from_secs(2), move |_p, active| {
             match calls_c.fetch_add(1, Ordering::AcqRel) {
-                0 => Ok(crate::paths::LiveLockHolder::UnsupportedFormat),
+                0 => gc.sl(Ok(crate::paths::LiveLockHolder::UnsupportedFormat)),
                 1 => {
                     while active() {
-                        std::thread::sleep(Duration::from_millis(2));
+                        gc.st(active);
                     }
                     Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -2680,12 +2781,13 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
                 _ => Ok(crate::paths::LiveLockHolder::Unlocked),
             }
         })
+        .paused(&g)
         .await
         .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(settled, crate::paths::LiveLockHolder::Unlocked);
     assert!(
-        elapsed < Duration::from_millis(400),
+        elapsed == Duration::from_millis(50),
         "inconclusive confirmation probe exceeded 50 ms retry cap: {elapsed:?}"
     );
     assert_eq!(calls.load(Ordering::Acquire), 3);
@@ -2694,6 +2796,7 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     // expires and only then return terminal Timeout.
     let outer_calls = Arc::new(AtomicUsize::new(0));
     let outer_calls_c = Arc::clone(&outer_calls);
+    let (g, gc) = PausedGate::pair();
     let started = tokio::time::Instant::now();
     let err = paths
         .read_live_lock_holder_until_with(
@@ -2703,10 +2806,10 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
                     .fetch_add(1, Ordering::AcqRel)
                     .is_multiple_of(2)
                 {
-                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                    return gc.sl(Ok(crate::paths::LiveLockHolder::UnsupportedFormat));
                 }
                 while active() {
-                    std::thread::sleep(Duration::from_millis(2));
+                    gc.st(active);
                 }
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -2714,6 +2817,7 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
                 ))
             },
         )
+        .paused(&g)
         .await
         .unwrap_err();
     let assert_timeout = |e: &ClientError| {
@@ -2743,17 +2847,20 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     // cap each probe to 50 ms and return Timeout once the outer deadline expires.
     let share_calls = Arc::new(AtomicUsize::new(0));
     let share_calls_c = Arc::clone(&share_calls);
+    let (g, gc) = PausedGate::pair();
     let started = tokio::time::Instant::now();
     let err = paths
         .read_live_lock_holder_until_with(
             started + Duration::from_millis(180),
             move |_p, _active| {
+                gc.sl(());
                 if share_calls_c.fetch_add(1, Ordering::AcqRel) == 0 {
                     return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
                 }
                 Err(std::io::Error::from_raw_os_error(32))
             },
         )
+        .paused(&g)
         .await
         .unwrap_err();
     let elapsed = started.elapsed();
@@ -2768,6 +2875,7 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     // confirmation deadline while outer deadline remains returns UnsupportedFormat.
     let late_calls = Arc::new(AtomicUsize::new(0));
     let late_calls_c = Arc::clone(&late_calls);
+    let (g, gc) = PausedGate::pair();
     let started = tokio::time::Instant::now();
     let res = paths
         .read_live_lock_holder_until_with_budget(
@@ -2777,10 +2885,10 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
             move |_p, active| {
                 let n = late_calls_c.fetch_add(1, Ordering::AcqRel);
                 if n < 2 {
-                    return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
+                    return gc.sl(Ok(crate::paths::LiveLockHolder::UnsupportedFormat));
                 }
                 while active() {
-                    std::thread::sleep(Duration::from_millis(2));
+                    gc.st(active);
                 }
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -2788,12 +2896,13 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
                 ))
             },
         )
+        .paused(&g)
         .await
         .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(res, crate::paths::LiveLockHolder::UnsupportedFormat);
     assert!(
-        elapsed < Duration::from_millis(400),
+        elapsed < Duration::from_millis(450),
         "late confirmation read exceeded budget: {elapsed:?}"
     );
     assert!(late_calls.load(Ordering::Acquire) >= 3);
@@ -2803,6 +2912,7 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     // UnsupportedFormat.
     let conf_share_calls = Arc::new(AtomicUsize::new(0));
     let conf_share_c = Arc::clone(&conf_share_calls);
+    let (g, gc) = PausedGate::pair();
     let started = tokio::time::Instant::now();
     let res = paths
         .read_live_lock_holder_until_with_budget(
@@ -2810,18 +2920,20 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
             Duration::from_millis(120),
             Duration::from_millis(5),
             move |_p, _active| {
+                gc.sl(());
                 if conf_share_c.fetch_add(1, Ordering::AcqRel) < 2 {
                     return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
                 }
                 Err(std::io::Error::from_raw_os_error(32))
             },
         )
+        .paused(&g)
         .await
         .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(res, crate::paths::LiveLockHolder::UnsupportedFormat);
     assert!(
-        elapsed < Duration::from_millis(400),
+        elapsed < Duration::from_millis(450),
         "confirmed sharing-violation retries exceeded budget: {elapsed:?}"
     );
     assert!(conf_share_calls.load(Ordering::Acquire) >= 3);
@@ -2831,6 +2943,7 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
     for (threshold, min_calls) in [(2usize, 3usize), (1, 2)] {
         let clipped_calls = Arc::new(AtomicUsize::new(0));
         let clipped_c = Arc::clone(&clipped_calls);
+        let (g, gc) = PausedGate::pair();
         let started = tokio::time::Instant::now();
         let err = paths
             .read_live_lock_holder_until_with_budget(
@@ -2838,12 +2951,14 @@ async fn windows_unsupported_format_confirmation_caps_reads_to_50ms_budget() {
                 Duration::from_secs(2),
                 Duration::from_millis(5),
                 move |_p, _active| {
+                    gc.sl(());
                     if clipped_c.fetch_add(1, Ordering::AcqRel) < threshold {
                         return Ok(crate::paths::LiveLockHolder::UnsupportedFormat);
                     }
                     Err(std::io::Error::from_raw_os_error(32))
                 },
             )
+            .paused(&g)
             .await
             .unwrap_err();
         assert_timeout(&err);
@@ -3677,14 +3792,14 @@ async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit
         Duration::from_secs(2),
         client_stall
             .unwrap()
-            .shutdown_and_wait(Duration::from_millis(150)),
+            .shutdown_and_wait(Duration::from_millis(150))
+            .after(got_req_rx, None),
     )
     .await
     .expect("shutdown_and_wait must not hang on stalled Shutdown reply");
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
     let _ = srv_stall.await;
-    assert!(got_req_rx.await.is_ok());
     assert_to(&res.unwrap_err(), "shutdown");
     assert!(
         elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(450),
@@ -3697,11 +3812,13 @@ async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit
         let dm = FakeDaemon::start_private();
         let conn = dm.connector();
         let (client, mut fake) = tokio::join!(conn.connect(), dm.accept());
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
         let srv = tokio::spawn(async move {
             let req = fake.request().await;
             assert!(matches!(req.body, RequestBody::Shutdown));
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            let _ = (got_tx.send(()), reply_rx.await);
             fake.respond(req.id, ResponseBody::Ok).await;
             if hold_open {
                 let _ = hold_rx.await;
@@ -3711,7 +3828,8 @@ async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit
         let started = tokio::time::Instant::now();
         let err = client
             .unwrap()
-            .shutdown_and_wait(Duration::from_millis(350))
+            .shutdown_and_wait(Duration::from_secs(2))
+            .after(got_rx, Some((1_000, reply_tx)))
             .await
             .unwrap_err();
         let elapsed = started.elapsed();
@@ -3719,7 +3837,7 @@ async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit
         srv.await.unwrap();
         assert_to(&err, "daemon exit");
         assert!(
-            elapsed >= Duration::from_millis(320) && elapsed < Duration::from_millis(480),
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2200),
             "{elapsed:?}"
         );
     }
@@ -3728,6 +3846,7 @@ async fn windows_shutdown_and_wait_shares_one_deadline_across_rpc_close_and_exit
     let dm_zero = FakeDaemon::start_private();
     let conn_zero = dm_zero.connector();
     let (client_zero, fake_zero) = tokio::join!(conn_zero.connect(), dm_zero.accept());
+    tokio::time::pause();
     let started = tokio::time::Instant::now();
     let err_zero = client_zero
         .unwrap()

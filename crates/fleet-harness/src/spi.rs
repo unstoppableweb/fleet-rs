@@ -113,6 +113,25 @@ pub enum StartupEffortCheck {
     FirstPrompt(TurnId),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSubagents {
+    #[default]
+    Disabled,
+    HarnessDefault,
+    Unrestricted,
+}
+
+impl NativeSubagents {
+    #[must_use]
+    pub fn disabled(self, harness_default: bool) -> bool {
+        match self {
+            Self::Disabled => true,
+            Self::HarnessDefault => harness_default,
+            Self::Unrestricted => false,
+        }
+    }
+}
+
 /// Everything a driver needs to open (or resume) a session.
 ///
 /// `Debug` redacts environment values (they may carry credentials).
@@ -191,6 +210,7 @@ pub struct SessionSpec {
     /// `None` = the driver's configured default. Read only by the Claude
     /// driver: Codex and ACP agents have no such choice.
     pub setting_sources: Option<SettingSources>,
+    pub native_subagents: NativeSubagents,
     /// The session's model fault, from its row: a harness that confirms the
     /// model and effort before every prompt keeps refusing prompts. If
     /// `chosen` is set, this open owns one confirmation attempt for the
@@ -257,6 +277,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("mcp_servers", &self.mcp_servers)
             .field("setting_sources", &self.setting_sources)
+            .field("native_subagents", &self.native_subagents)
             .finish_non_exhaustive()
     }
 }
@@ -313,6 +334,7 @@ impl SessionSpec {
             managed_mcp: None,
             managed_mcp_env_names: Some(Vec::new()),
             setting_sources: None,
+            native_subagents: NativeSubagents::Disabled,
             model_hold: None,
             acp_journal: None,
         }
@@ -410,6 +432,9 @@ pub enum HarnessError {
     /// The harness spoke something we could not understand, or broke protocol.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// History could not be loaded before opening. Only Fleet-authored, public text.
+    #[error("{0}")]
+    HistoryUnavailable(String),
     /// The adapter refused the input before submitting it to the harness.
     #[error(transparent)]
     NotDispatched(Box<Self>),
@@ -882,6 +907,13 @@ pub trait HarnessDriver: Send + Sync + 'static {
     async fn shutdown(&self) {}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartVerdict {
+    Taken,
+    Refused,
+    Unknown,
+}
+
 /// A live session handle.
 ///
 /// # Contract
@@ -945,6 +977,18 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     /// Whether the adapter definitely refused to start the reported turn.
     fn start_was_refused(&self, _turn: TurnId) -> bool {
         false
+    }
+
+    /// At turn end or exit, after a successful start call. Claude and the fake
+    /// driver commit on success; Codex supplies refusal and native start proof.
+    fn start_verdict(&self, turn: TurnId) -> StartVerdict {
+        if self.start_was_refused(turn) {
+            StartVerdict::Refused
+        } else if self.history_turn_started(turn) {
+            StartVerdict::Taken
+        } else {
+            StartVerdict::Unknown
+        }
     }
 
     /// Provider-specific boundary recorded with a native turn end.
@@ -1428,6 +1472,8 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     fn ready_for_reuse(&self) -> bool {
         true
     }
+
+    fn begin_tree_stop(&self, _started: tokio::time::Instant) {}
 
     /// Closes the session. `Park` keeps it resumable via the returned ref.
     ///

@@ -1608,6 +1608,24 @@ impl SessionView {
                 }),
             );
         }
+        if let Some(plan) = self
+            .state
+            .read(cx)
+            .plan_dismissal(session)
+            .filter(|p| p.listed && p.request == id)
+        {
+            card = card.choice(
+                ApprovalChoice {
+                    id: "dismiss-plan".into(),
+                    label: "Dismiss plan".into(),
+                    variant: ButtonVariant::Ghost,
+                },
+                cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.request_plan_dismissal(plan, cx));
+                }),
+            );
+        }
         Self::approval_column(card)
     }
 

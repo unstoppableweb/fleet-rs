@@ -116,6 +116,7 @@ pub struct DaemonSummary {
     pub reorder: bool,
     /// Whether the daemon serves `fork_session` (`feature::SESSION_FORK`).
     pub fork: bool,
+    pub dismiss_plan: bool,
     /// Whether the daemon keeps pins on sessions and worktrees
     /// (`feature::PINS`). An older one ignores the field and keeps none.
     pub pins: bool,
@@ -457,6 +458,7 @@ pub enum Update {
     /// An action failed; shown as a notice on the page showing when it
     /// arrived.
     ActionFailed(String),
+    RemovalWarning(String),
     /// Interrupted sessions whose continuation will be sent later.
     InterruptedQueued(usize),
     /// Failure of an action on a particular worktree, wherever the answer arrives.
@@ -758,6 +760,7 @@ pub enum Action {
         /// Where the session lands relative to `anchor`.
         place: Place,
     },
+    DismissPlan(SessionId, RequestId),
     /// Answer an approval with one of its options.
     RespondApproval {
         /// The session that asked.
@@ -1297,7 +1300,8 @@ impl FailureTarget {
             Action::RemoveProject(project) => Self::ProjectRemoval(*project),
             Action::RespondApproval {
                 session, request, ..
-            } => Self::Approval {
+            }
+            | Action::DismissPlan(session, request) => Self::Approval {
                 session: *session,
                 request: *request,
             },
@@ -1606,7 +1610,8 @@ mod tests {
             let stale = send(start(old), active);
             assert!(stale.is_none(), "sent on a replacement connection");
             let fresh = send(start(active), active);
-            assert_eq!(fresh, Some(Some(Box::new(choice.clone()))));
+            let expected = fleet_core::capabilities::HarnessSelection::Acp(choice.clone());
+            assert_eq!(fresh, Some(Some(Box::new(expected))));
         }
     }
 

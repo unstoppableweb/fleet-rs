@@ -964,8 +964,12 @@ pub struct Session {
     /// `high`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select: Option<Box<crate::capabilities::SelectChoice>>,
+    /// Stored ACP select choice or native subagent override; absent inherits the harness default.
+    #[serde(
+        flatten,
+        deserialize_with = "crate::capabilities::HarnessSelection::deserialize_flat"
+    )]
+    pub select: Option<Box<crate::capabilities::HarnessSelection>>,
     /// Requested inference speed; absent in older rows means normal.
     #[serde(default)]
     pub speed: crate::SessionSpeed,
