@@ -5236,17 +5236,16 @@ updates instead:
   registration, rollback checks for a deliberate lock. If git never started,
   rollback keeps the path and every registration, on every platform.
   Failed/timed-out/cancelled checkouts remove their partial directory only if
-  Git linked it to a registration in the mirror and that registration points
-  back (it can have the initialization lock). Git refuses a registered path
+  it and a registration in the mirror name each other with absolute links, and
+  the registration has Git's own lock and no index. Git refuses a registered path
   and makes this link before it fills the directory, so the link proves that
   this call made it. Without the proof the directory stays, and the error says
   `rollback incomplete; check <path>`. Rollback clears only the registration
-  (never one with a relative link, and recovery neither)
-  of the removed or missing directory, and
+  of the removed directory, or of a missing one with the same proof, and
   compare-deletes only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment. If rollback cannot verify or clear the
-  registration, it logs a warning and preserves the original add error.
+  registration, it logs a warning and adds the path to the add error.
   A keyed create retry first settles the recorded worktree. It returns the
   ready worktree or reports a conflict with the recorded failure or pending
   operation. It can reserve again after deletion. For a `Failed` row, a new
@@ -5256,9 +5255,15 @@ updates instead:
   returns the original error. It does not inspect or clean the reserved path.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
-  Interrupted create cleanup and missing checkout recovery clear only a
-  uniquely matched registration. They recheck its identity, backlink, lock
+  A start deletes no registration. Missing checkout recovery clears only a
+  uniquely matched registration. It rechecks its identity, backlink, lock
   and checkout absence under the mirror lock before deleting it.
+  It clears one with an absolute link if the add never ended (Git's own lock and
+  no index), or if all of these are true: no lock; the parent directory can be
+  read and is on the disk of the project's worktrees; the index equals `HEAD`; a
+  branch or a remote reaches `HEAD`; no open Git operation, submodule data or own
+  refs. An unknown file is logged. Otherwise the create is refused with the path
+  and the reason. Only a direct person gets the Git command; others are told to ask.
   Recovery is triggered by a git collision, so fresh adds do not scan all
   worktrees. Existing directories and deliberately locked missing worktrees
   are refused with an explanation. Retrying with an existing branch requires

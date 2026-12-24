@@ -49,7 +49,7 @@ pub struct ServiceError {
     /// State observed by a conditional send that did not match.
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
-    pub unsupported_feature: Option<String>,
+    pub unsupported_feature: Option<Box<str>>,
     /// What only a project's mirror has, when that refused its removal.
     pub local_work: Vec<fleet_core::model::LocalWork>,
     /// Nothing was handed to a session or harness before this error, so a
@@ -65,6 +65,8 @@ pub struct ServiceError {
     pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
+    /// This error for the person, when `message` is only for others.
+    pub(crate) for_person: Option<Box<Self>>,
 }
 
 impl ServiceError {
@@ -92,6 +94,7 @@ impl ServiceError {
             resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,
+            for_person: None,
         }
     }
 
@@ -144,7 +147,7 @@ impl ServiceError {
     /// Identifies the unavailable option or capability on an unsupported error.
     #[must_use]
     pub fn with_unsupported_feature(mut self, feature: impl Into<String>) -> Self {
-        self.unsupported_feature = Some(feature.into());
+        self.unsupported_feature = Some(feature.into().into());
         self
     }
 
@@ -185,7 +188,7 @@ impl From<ServiceError> for ProtoError {
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,
-            unsupported_feature: e.unsupported_feature,
+            unsupported_feature: e.unsupported_feature.map(Into::into),
             local_work: e.local_work,
         }
     }

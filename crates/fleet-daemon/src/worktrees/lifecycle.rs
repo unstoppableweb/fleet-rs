@@ -263,7 +263,6 @@ impl Inner {
         }
 
         let project = self.ready_project(project_id).await?;
-        let explicit_slug = slug.is_some();
         self.ensure_watcher(&project).await;
         if let Some(b) = &branch {
             self.check_branch(b).await?;
@@ -284,13 +283,9 @@ impl Inner {
         } else {
             self.resolve_base(&project, base_ref).await?
         };
-        let reuses_name = explicit_slug || branch.is_some();
         let row = self
             .reserve(&project, &op, slug, branch, base, base_branch)
             .await?;
-        if reuses_name {
-            self.pruner.flush(project.id).await;
-        }
         let added = if reattach {
             worktree::add_existing_branch(
                 &self.deps.git,
@@ -674,6 +669,7 @@ impl Inner {
                 | GitError::BranchInUse(_)
                 | GitError::BadRef(_)
                 | GitError::InvalidInput(_)
+                | GitError::MissingCheckout { .. }
                 | GitError::PathExists(_)
         );
         if request_error {
@@ -1241,6 +1237,8 @@ impl Inner {
                 self.recover_reuse(project, row, admin.ok().flatten()).await;
             }
             WorktreeState::Creating { .. } => {
+                let registered =
+                    matches!(admin, Ok(Some(_))).then(|| row.path.display().to_string());
                 let checkout = match tokio::fs::symlink_metadata(row.path.join(".git")).await {
                     Ok(_) => admin,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
@@ -1279,13 +1277,14 @@ impl Inner {
                         .bus
                         .publish(EventBody::WorktreeUpserted(published));
                 } else {
-                    self.release_registration(project, &row).await;
                     // Git links its folder to the mirror before it fills it.
                     // Without that link nothing proves who made this folder.
                     let reason = match tokio::fs::symlink_metadata(&row.path).await {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            "interrupted".to_owned()
-                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => registered
+                            .map_or_else(
+                                || "interrupted".to_owned(),
+                                |kept| format!("create interrupted; registration kept for {kept}"),
+                            ),
                         _ => format!("create interrupted; files kept at {}", row.path.display()),
                     };
                     self.mark_failed_with_group_leave(&row, reason, true).await;
@@ -1401,17 +1400,5 @@ impl Inner {
             Box::new(row),
             removal_path_done,
         )
-    }
-
-    /// Releases the registration of an interrupted create whose folder is
-    /// missing. Never touches a folder.
-    async fn release_registration(&self, project: &Project, row: &Worktree) {
-        if !row.origin.is_attached() && self.owns_dir(project, row).await {
-            let mirror = &project.mirror_path;
-            let _guard = self.deps.git.lock_repo(mirror).await;
-            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
-                self.pruner.request(project.id, mirror.clone(), admin);
-            }
-        }
     }
 }
