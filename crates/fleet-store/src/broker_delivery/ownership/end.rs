@@ -416,6 +416,15 @@ pub(in crate::broker_delivery) fn apply(
             return Err(refused("operation_mismatch"));
         }
         delivery.new_settlements.push(end.operation);
+        // Nobody hears of this end, so recovery does not continue the turn that
+        // a stop cut. A person still can.
+        if !*report && record.reason.as_deref() == Some("daemon_restarted") {
+            conn.prepare_cached(
+                "UPDATE sessions SET data = json_set(data, '$.interrupted.continued', json('true'))
+                 WHERE id = ?1 AND json_extract(data, '$.interrupted.mid_turn') = 1",
+            )?
+            .execute([end.session.as_bytes().as_slice()])?;
+        }
     }
     if matches!(end.disposition, EndDisposition::Quarantine) {
         let (Some(parent), Some(generation)) = (owner.parent, owner.generation) else {
