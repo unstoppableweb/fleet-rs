@@ -1428,7 +1428,7 @@ async fn approvals(kernel: &Kernel, person: &RequestCtx) -> fleet_core::plugins:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approval_switch_on() {
-    use fleet_core::plugins::{ApprovalAction, ApprovalPage};
+    use fleet_core::plugins::ApprovalAction;
     use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::RequestBody as Request;
     let rig = rig().await;
@@ -1449,7 +1449,7 @@ async fn approval_switch_on() {
     let patch = notes_patch(&digest, "declared");
     let enable = Request::UpdateSessionPlugins { session, patch };
     kernel.handle(&person, enable).await.unwrap();
-    assert_eq!(approvals(kernel, &person).await, ApprovalPage::default());
+    assert_eq!(approvals(kernel, &person).await.rows.len(), 1);
     let toggle = |enabled_plugins| Request::SetSessionPlugins {
         session,
         enabled_plugins,
@@ -1477,7 +1477,7 @@ async fn approval_switch_on() {
     let seen = approvals(kernel, &person).await;
     assert_eq!((seen.unseen, seen.rows.len()), (0, 1));
     kernel.handle(&agent, toggle(vec![])).await.unwrap();
-    assert_eq!(approvals(kernel, &person).await, ApprovalPage::default());
+    assert!(!approvals(kernel, &person).await.rows[0].enabled);
     kernel.handle(&agent, on).await.unwrap();
     for action in [ApprovalAction::Seen, ApprovalAction::Disable] {
         assert_eq!(
@@ -1505,7 +1505,8 @@ async fn approval_switch_on() {
     .unwrap();
     assert_eq!(approvals(&reopened, &person).await, saved);
     check_approval_pages(&reopened, &person, session).await;
-    assert!(row.to_string().contains(&format!("Notes editor {session}")));
+    let title = format!("\"Notes editor\" {session}");
+    assert_eq!(row.to_string().matches(&title).count(), 2);
 }
 
 async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: SessionId) {
@@ -1547,6 +1548,7 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_scope() {
     use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::RequestBody as Request;
     use serde_json::json;
 
@@ -1722,12 +1724,34 @@ async fn consent_scope() {
         let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {
             panic!()
         };
-        assert!(
-            message.contains("2 session") && message.contains("Disable"),
-            "{message}"
-        );
-        assert_eq!(approvals(kernel, &person).await.rows.len(), 2);
+        assert!(message.contains("2 on, 2 off"), "{message}");
+        let rows = approvals(kernel, &person).await.rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().filter(|row| row.enabled).count(), 2);
     }
+    let session = inherited.id;
+    let rows = approvals(kernel, &person).await.rows;
+    let copy = rows
+        .into_iter()
+        .find(|row| row.key.scope == ApprovalScope::Session(session))
+        .unwrap();
+    assert!(!copy.enabled);
+    let disable = Request::EditExtensionApproval {
+        key: copy.key,
+        action: ApprovalAction::Disable,
+    };
+    kernel.handle(&person, disable).await.unwrap();
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(session),
+        harness: None,
+        evidence: Evidence::Tree,
+    });
+    let patch = serde_json::from_value(json!({"enable":["notes"]})).unwrap();
+    let on = Request::UpdateSessionPlugins { session, patch };
+    kernel.handle(&agent, on).await.unwrap();
+    let selection = rig.info(session).await.selection;
+    assert!(selection.is_enabled("notes") && selection.consent("notes").is_none());
     kernel.handle(&person, set(stored.selection)).await.unwrap();
     assert!(mode(service.project_selection(project).await.unwrap().selection).is_null());
 }

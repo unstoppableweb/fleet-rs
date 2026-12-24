@@ -6463,9 +6463,9 @@ fn consent_json() {
     let current = &enabled["selection"]["extensions"][0];
     let legacy: LegacyApproval = serde_json::from_value(current.clone()).unwrap();
     assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
-    fleet.json(&["session", "rename", id, "Notes\n\u{202e}editor\u{1b}"]);
+    fleet.json(&["session", "rename", id, "Notes\n\u{202e}\"editor\"\u{1b}"]);
     let line = fleet.ok(&["plugin", "approvals"]);
-    assert!(line.contains(&format!("Notes editor {id}")));
+    assert!(line.contains(&format!(r#""Notes \"editor\"" {id}"#)));
     assert!(!line.trim_end().contains(char::is_control));
     let listed = fleet.json(&["plugin", "approvals"]);
     assert_eq!(listed[0]["approval"], *current);
@@ -6534,6 +6534,14 @@ fn consent_json() {
     ]);
     assert_eq!(defaults["extensions"][0]["digest"], digest);
     assert_eq!(defaults["enabled"], serde_json::json!([]));
+    fleet.ok(&["wt", "new", "demo", "--slug", "w1"]);
+    let wt = "demo/w1";
+    fleet.ok(&["session", "new", "--harness", "fake", "--worktree", wt]);
+    let answer = fleet.ok(&["project", "plugins", "demo", "--disable-extension", "notes"]);
+    assert!(answer.contains("0 on, 1 off"), "{answer}");
+    assert!(answer.contains("fleet plugin approvals"));
+    assert!(answer.contains("fleet session plugins <session> --disable-extension notes"));
+    assert!(fleet.ok(&["plugin", "approvals"]).contains("0 on, 1 off"));
 }
 
 #[test]
