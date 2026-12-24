@@ -89,9 +89,10 @@ fn visit_approvals(
         } = json_col(row, 2)?;
         for approval in std::mem::take(&mut selection.extensions) {
             let enabled = selection.is_enabled(&approval.id);
-            if catalog
-                .get(&approval.id)
-                .is_some_and(|entry| approval.matches(entry))
+            if (matches!(scope, ApprovalScope::Project(_)) || enabled)
+                && catalog
+                    .get(&approval.id)
+                    .is_some_and(|entry| approval.matches(entry))
             {
                 let key = ApprovalKey {
                     scope,

@@ -1449,8 +1449,6 @@ async fn approval_switch_on() {
     let patch = notes_patch(&digest, "declared");
     let enable = Request::UpdateSessionPlugins { session, patch };
     kernel.handle(&person, enable).await.unwrap();
-    let ApprovalPage { rows, .. } = approvals(kernel, &person).await;
-    assert_eq!(rows.len(), 1);
     let toggle = |enabled_plugins| Request::SetSessionPlugins {
         session,
         enabled_plugins,
@@ -1478,11 +1476,15 @@ async fn approval_switch_on() {
     let seen = approvals(kernel, &person).await;
     assert_eq!((seen.unseen, seen.rows.len()), (0, 1));
     kernel.handle(&agent, toggle(vec![])).await.unwrap();
-    assert!(!approvals(kernel, &person).await.rows[0].enabled);
+    let ApprovalPage { mut rows, .. } = approvals(kernel, &person).await;
+    let off = rows.pop().expect("the off approval must still be listed");
+    assert!(!off.enabled);
     kernel.handle(&agent, on).await.unwrap();
     for action in [ApprovalAction::Seen, ApprovalAction::Disable] {
+        let key = off.key.clone();
+        let request = Request::EditExtensionApproval { key, action };
         assert_eq!(
-            kernel.handle(&person, edit(action)).await.unwrap_err().code,
+            kernel.handle(&person, request).await.unwrap_err().code,
             ErrorCode::Conflict
         );
     }
