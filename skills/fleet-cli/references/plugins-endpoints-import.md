@@ -119,6 +119,8 @@ does not prove who made it. A project change does not revoke session copies.
 `fleet project plugins <project> --disable-extension ID` reports copies with the
 plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
 Totals come from the last page. If the rows do not match, run the list again.
+Text counts stale approvals separately. A Fleet update or a change to the
+extension can require another review. JSON lists only current approvals.
 An older daemon shows available rows and a notice instead of totals. Only the owner restarts Fleet.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.

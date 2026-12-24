@@ -58,7 +58,8 @@ type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
 fn visit_approvals(
     conn: &Connection,
     mut visit: impl FnMut(ApprovalRow, Option<ProjectId>),
-) -> Result<()> {
+) -> Result<usize> {
+    let mut stale_count = 0;
     let catalog: std::collections::HashMap<_, _> = list(conn)?
         .into_iter()
         .map(|entry| (entry.name.clone(), entry))
@@ -88,6 +89,10 @@ fn visit_approvals(
             generation,
         } = json_col(row, 2)?;
         for approval in std::mem::take(&mut selection.extensions) {
+            if approval.stale {
+                stale_count += 1;
+                continue;
+            }
             let enabled = selection.is_enabled(&approval.id);
             let entry = catalog.get(&approval.id);
             if entry.is_some_and(|entry| approval.matches(entry)) {
@@ -118,7 +123,7 @@ fn visit_approvals(
             }
         }
     }
-    Ok(())
+    Ok(stale_count)
 }
 
 fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
@@ -135,7 +140,7 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
     let mut totals = (0, 0);
     let mut rows = std::collections::BTreeMap::new();
     let mut counts = Counts::new();
-    visit_approvals(&snapshot, |row, owner| {
+    let stale_count = visit_approvals(&snapshot, |row, owner| {
         count(&mut counts, &row, owner);
         if matches!(row.key.scope, ApprovalScope::Session(_)) {
             totals.0 += usize::from(row.enabled);
@@ -152,6 +157,7 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
         }
     })?;
     page.session_totals = Some(totals);
+    page.stale_count = Some(stale_count);
     let mut bytes = 0;
     let mut last = None;
     for (key, mut row) in rows.into_iter().rev() {
