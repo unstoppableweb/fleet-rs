@@ -26335,9 +26335,10 @@ async fn restart_ends_open_waits(crash: bool) {
     let root = rig.root().await;
     let other = rig.root().await;
     let mut waits = Vec::new();
-    for _ in 0..3 {
+    // Continued after the restart, the first helper soon finishes.
+    for agent in ["fake:chunks=9000,interval_ms=10", LONG, LONG] {
         let delegate = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
-        let helper = rig.long_delegate(delegate).await;
+        let helper = rig.delegate(delegate, agent, &"x".repeat(6000)).await;
         rig.end_person_send_wait(delegate).await;
         waits.push((delegate, helper));
     }
@@ -26361,6 +26362,12 @@ async fn restart_ends_open_waits(crash: bool) {
         })
         .await;
     }
+    let (delegate, helper) = waits[0];
+    wait_for("one helper finishes", || async {
+        let status = record(&rig, delegate, helper).await.status;
+        (status == DelegationStatus::Completed).then_some(())
+    })
+    .await;
 
     Box::pin(next_daemon(&mut rig, None)).await;
     wait_for("both tabs are back", || async {
@@ -26372,15 +26379,23 @@ async fn restart_ends_open_waits(crash: bool) {
     assert_eq!(rig.user_texts(root).await, texts);
     assert_eq!(rig.user_texts(other).await, Vec::<String>::new());
 
-    let (delegate, helper) = waits[0];
-    let message = json!({"delegate": delegate, "message": "go on"});
-    rig.tool(root, "fleet_delegate_message", message).await;
-    let text = wait_for("the delegate goes on", || async {
-        let mut texts = rig.user_texts(delegate).await.into_iter();
-        texts.find(|text| text.ends_with("go on"))
-    })
-    .await;
-    assert!(text.starts_with("[delegate update]\n"), "{text}");
-    assert!(text.contains(&format!("({helper})")), "{text}");
+    // Each message opens the parked delegate. Only the first carries the result.
+    let result = format!("({helper}) finished: completed, run 2;");
+    for (message, reports) in [("go on", 1), ("once more", 0)] {
+        let args = json!({"delegate": delegate, "message": message});
+        rig.tool(root, "fleet_delegate_message", args).await;
+        let text = wait_for("the delegate goes on", || async {
+            let mut texts = rig.user_texts(delegate).await.into_iter();
+            texts.find(|text| text.ends_with(message))
+        })
+        .await;
+        assert_eq!(text.matches(&result).count(), reports, "{text}");
+        assert_eq!(text.starts_with("[delegate update]\n"), reports == 1);
+        wait_for("its run ends", || async {
+            rig.delegation_settled(root, delegate).await.then_some(())
+        })
+        .await;
+        rig.kernel.sessions.park(delegate).await.unwrap();
+    }
     rig.kernel.shutdown().await;
 }
