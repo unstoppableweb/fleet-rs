@@ -62,7 +62,7 @@ const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Rollouts bigger than this are refused without reading.
 const MAX_ROLLOUT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum number of directory entries to check in each history root.
-pub(crate) const MAX_SCANNED_ENTRIES: usize = 50_000;
+pub(crate) const MAX_SCANNED_ENTRIES: usize = 1_000_000;
 /// Start of a rollout file name, and the length of the timestamp after it.
 const ROLLOUT_PREFIX: &str = "rollout-";
 const ROLLOUT_STAMP_LEN: usize = "2026-11-02T10-00-00".len();
@@ -132,6 +132,10 @@ pub(crate) fn extra_with_dynamic_tools(extra: Value, names: &[CompactString]) ->
 /// Why a conversation could not be read for replay.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SeedError {
+    #[error("Cannot carry over history: the file name has an invalid date or time.")]
+    InvalidTime,
+    #[error("Cannot carry over history: the first record does not identify this thread.")]
+    InvalidHeader,
     /// The rollout could not be read.
     #[error("reading the thread's history: {0}")]
     Io(#[from] io::Error),
@@ -300,9 +304,14 @@ fn seed_from_reader_limited<R: BufRead>(mut reader: R, max_bytes: u64) -> Result
 
 /// Reads a bounded raw stream into a [`Seed`], refusing inputs larger than
 /// `max_file_bytes` even if the file grows while being read.
-fn seed_from_bounded_reader<R: Read>(reader: R, max_file_bytes: u64) -> Result<Seed, SeedError> {
+fn seed_from_bounded_reader<R: Read>(
+    reader: R,
+    max_file_bytes: u64,
+    thread_id: &str,
+) -> Result<Seed, SeedError> {
     let cap = max_file_bytes.saturating_add(1);
     let mut buffered = BufReader::with_capacity(256 * 1024, reader.take(cap));
+    check_header(&mut buffered, thread_id)?;
     let seed = seed_from_reader(&mut buffered)?;
     let read_bytes = cap - buffered.get_ref().limit();
     if read_bytes > max_file_bytes {
@@ -312,6 +321,17 @@ fn seed_from_bounded_reader<R: Read>(reader: R, max_file_bytes: u64) -> Result<S
         });
     }
     Ok(seed)
+}
+
+fn check_header(reader: &mut impl BufRead, thread_id: &str) -> Result<(), SeedError> {
+    // Codex 0.80 writes the child's metadata first; a fork may include its parent's later.
+    let mut first = Vec::new();
+    read_line(reader, &mut first)?;
+    let header: Value = serde_json::from_slice(&first).map_err(|_| SeedError::InvalidHeader)?;
+    if header["type"] != "session_meta" || header["payload"]["id"] != thread_id {
+        return Err(SeedError::InvalidHeader);
+    }
+    Ok(())
 }
 
 fn validated_relative_components(relative: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
@@ -366,7 +386,20 @@ fn read_seed_limited(home: &Path, path: &Path, max_file_bytes: u64) -> Result<Se
             limit: max_file_bytes,
         });
     }
-    seed_from_bounded_reader(file, max_file_bytes)
+    let (stamp, suffix) = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(ROLLOUT_PREFIX))
+        .and_then(|name| name.split_at_checked(ROLLOUT_STAMP_LEN))
+        .ok_or(SeedError::InvalidTime)?;
+    let format = "%Y-%m-%dT%H-%M-%S";
+    let time =
+        jiff::civil::DateTime::strptime(format, stamp).map_err(|_| SeedError::InvalidTime)?;
+    if time.strftime(format).to_string() != stamp {
+        return Err(SeedError::InvalidTime);
+    }
+    let thread_id = suffix.strip_prefix('-').ok_or(SeedError::InvalidHeader)?;
+    seed_from_bounded_reader(file, max_file_bytes, thread_id)
 }
 
 #[cfg(unix)]
@@ -517,6 +550,33 @@ pub(crate) enum RolloutLookup {
     InvalidId,
 }
 
+fn rollout_time(id: Uuid) -> Option<jiff::Zoned> {
+    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let (seconds, _) = id.get_timestamp()?.to_unix();
+    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
+    Some(timestamp.to_zoned(jiff::tz::TimeZone::system()))
+}
+
+fn rollout_day(home: &Path, id: Uuid) -> Option<PathBuf> {
+    rollout_time(id).map(|local| home.join(local.strftime("sessions/%Y/%m/%d").to_string()))
+}
+
+fn sort_rollout_dirs<T: AsRef<Path> + Ord>(dirs: &mut [T], dir: &Path, day: Option<&Path>) {
+    // The date branch pops first, followed by the newest remaining siblings.
+    dirs.sort();
+    if let Some(name) = day
+        .and_then(|day| day.strip_prefix(dir).ok())
+        .and_then(|tail| tail.iter().next())
+        && let Some(index) = dirs
+            .iter()
+            .position(|child| child.as_ref().file_name() == Some(name))
+    {
+        dirs[index..].rotate_left(1);
+    }
+}
+
 #[cfg(not(windows))]
 fn exact_rollout(
     home: &Path,
@@ -524,12 +584,7 @@ fn exact_rollout(
     suffix: &str,
     mut metadata: impl FnMut(&Path) -> io::Result<std::fs::Metadata>,
 ) -> Option<PathBuf> {
-    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
-        return None;
-    }
-    let (seconds, _) = id.get_timestamp()?.to_unix();
-    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
-    let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let local = rollout_time(id)?;
     let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
     let name = format!("{ROLLOUT_PREFIX}{stamp}{suffix}");
     let day = Path::new("sessions").join(local.strftime("%Y/%m/%d").to_string());
@@ -564,12 +619,7 @@ fn exact_rollout_win(
         open_child_no_follow,
     };
 
-    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
-        return None;
-    }
-    let (seconds, _) = id.get_timestamp()?.to_unix();
-    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
-    let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let local = rollout_time(id)?;
     let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
     let name = format!("{ROLLOUT_PREFIX}{stamp}{suffix}");
     let year = local.strftime("%Y").to_string();
@@ -773,6 +823,7 @@ fn find_rollout_win(codex_home: &Path, thread_id: &str, budget: usize) -> Rollou
     if let Some(path) = exact_rollout_win(home_dir, codex_home, id, &suffix) {
         return RolloutLookup::Found(path);
     }
+    let day = rollout_day(codex_home, id);
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
     let mut limited = None;
     let mut unreadable = None;
@@ -840,8 +891,7 @@ fn find_rollout_win(codex_home: &Path, thread_id: &str, budget: usize) -> Rollou
                     stack.pop();
                     continue;
                 }
-                // Pushed so the lexically greatest (newest date) pops first.
-                subdirs.sort();
+                sort_rollout_dirs(&mut subdirs, dir_path, day.as_deref());
                 frame.children = Some(subdirs);
             }
             let Some(child_name) = frame.children.as_mut().and_then(Vec::pop) else {
@@ -890,6 +940,7 @@ fn find_rollout_with(
     if let Some(path) = exact_rollout(codex_home, id, &suffix, metadata) {
         return RolloutLookup::Found(path);
     }
+    let day = rollout_day(codex_home, id);
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
     let mut limited = None;
     let mut unreadable = None;
@@ -929,8 +980,7 @@ fn find_rollout_with(
                     EntryAction::DescendDir => subdirs.push(entry.path()),
                 }
             }
-            // Pushed so the lexically greatest (newest date) pops first.
-            subdirs.sort();
+            sort_rollout_dirs(&mut subdirs, &dir, day.as_deref());
             stack.extend(subdirs.into_iter().map(|d| (d, depth + 1)));
         }
     }

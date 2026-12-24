@@ -79,6 +79,7 @@ struct ChannelConnector {
     writer_queue: usize,
     stop_fails: Arc<AtomicBool>,
     home_reply: parking_lot::Mutex<HomeReply>,
+    user_agent: parking_lot::Mutex<&'static str>,
 }
 
 #[async_trait]
@@ -90,6 +91,7 @@ impl Connector for ChannelConnector {
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
         let mut server = Server::new(LineReader::new(sr, 1 << 20), sw);
+        server.user_agent = *self.user_agent.lock();
         server.auto_config();
         let cfg = ConnectionConfig {
             stall_timeout: Duration::from_millis(500),
@@ -164,6 +166,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         writer_queue,
         stop_fails: Arc::default(),
         home_reply: parking_lot::Mutex::new(HomeReply::default()),
+        user_agent: parking_lot::Mutex::new("fake/0.144.0"),
     });
     let driver = CodexDriver::with_connector(cfg, Arc::clone(&connector) as Arc<dyn Connector>);
     Rig {
@@ -465,6 +468,8 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
             "sandbox": "workspace-write",
             "developerInstructions": "Be terse.",
             "config": {
+                "features.multi_agent": false,
+                "features.multi_agent_v2": false,
                 "shell_environment_policy.set.FLEET_SESSION_CREDENTIAL": credential_value,
                 "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
             },
@@ -1164,6 +1169,8 @@ async fn failed_turn_start_ends_the_turn_failed_and_frees_the_session() {
         .await;
     // ... and the failure is an event: exactly one start and one failed end.
     let events = until_turn_end(&mut o.events).await;
+    assert!(o.session.start_was_refused(turn));
+    assert!(!o.session.history_turn_started(turn));
     assert!(matches!(&events[0], EventKind::TurnStarted { turn: t, .. } if *t == turn));
     assert!(
         matches!(events.last(),
@@ -2821,6 +2828,7 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
         extra_env: vec![("PATH".into(), None)],
         ..test_config()
     });
+    *rig.connector.user_agent.lock() = "fake/0.164.0 (test)";
     let mut server = None;
     let mut opened = Vec::new();
     let parent = SessionId::new();
@@ -2855,6 +2863,10 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
             .await;
         opened.push((open.await.unwrap().unwrap(), events));
         assert_eq!(request["params"]["config"][SHELL_KEY], expected, "{method}");
+        assert_eq!(request["params"]["config"]["agents.enabled"], false);
+        for key in ["features.multi_agent", "features.multi_agent_v2"] {
+            assert_eq!(request["params"]["config"][key], false, "{method}");
+        }
     }
     assert_eq!(rig.connector.connects.load(Ordering::SeqCst), 1);
     assert_eq!(rig.driver.pool().stats().leased, 3);
@@ -3662,6 +3674,8 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
@@ -3692,6 +3706,8 @@ async fn config_read_failure_does_not_fail_the_open() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
     );
@@ -4549,6 +4565,8 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl": {"command": "node", "args": [], "enabled": true},
             "mcp_servers.other.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
@@ -4897,27 +4915,34 @@ async fn a_failed_replay_drops_the_new_thread_and_leaves_the_old_one_alone() {
 #[tokio::test]
 async fn a_missing_history_file_is_an_error_before_anything_is_started() {
     let home = tempfile::tempdir().unwrap();
-    let mut cfg = home_config(home.path());
+    assert_history_refusal(home.path(), 4, "history file was not found").await;
+    write_rollout(&home.path().join("sessions"), TRANSITION_SOURCE_ID, &[]);
+    assert_history_refusal(home.path(), 0, "search limit of 0 entries in the sessions").await;
+    assert_history_refusal(home.path(), 4, "first record does not identify this thread").await;
+}
+
+async fn assert_history_refusal(home: &std::path::Path, budget: usize, expected: &str) {
+    let mut cfg = home_config(home);
     cfg.extra_env
         .push(("PATH".into(), Some("/fixture/bin".into())));
     let mut rig = rig(cfg);
+    rig.driver.rollout_entry_budget = budget;
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
     let mut open = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     // History validation precedes both config reads and thread requests.
     let outcome = tokio::select! {
-        result = &mut open => result.unwrap(),
+        biased;
         request = server.recv() => panic!("request before history validation: {}", request["method"]),
+        result = &mut open => result.unwrap(),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("open must fail promptly"),
     };
     let message = match outcome {
-        Err(HarnessError::Protocol(m)) => m,
-        other => panic!("expected a protocol error, got {other:?}"),
+        Err(HarnessError::HistoryUnavailable(m)) => m,
+        other => panic!("expected unavailable history, got {other:?}"),
     };
-    assert!(message.contains("history file was not found"), "{message}");
-    let quiet = tokio::time::timeout(Duration::from_millis(100), server.recv()).await;
-    assert!(quiet.is_err(), "no request expected, got {quiet:?}");
+    assert!(message.contains(expected), "{message}");
 }
 
 #[tokio::test]
@@ -5354,6 +5379,80 @@ async fn account_model_catalog_exposes_ultrafast_only_when_advertised() {
         )
         .await;
     assert!(!next.await.unwrap()[0].speed_levels.contains(&Ultrafast));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
+    for delay_ms in [20_000, 29_999, 30_000, 10_000] {
+        let mut rig = rig_with(CodexConfig::default(), 8, 1);
+        let mut server = None;
+        let mut target = rig.open(&mut server, spec(), "th-1").await;
+        let mut peer = rig.open(&mut server, spec(), "th-2").await;
+        let server = server.as_mut().unwrap();
+        start_turn(&target, server, "work").await;
+        let (turn, _) = start_turn(&peer, server, "other").await;
+        let handle = super::test_registry::handle_of(&target.session);
+        let start = tokio::time::Instant::now();
+        target.session.close(CloseMode::Stop).await.unwrap();
+        server.expect("turn/interrupt").await;
+        let archive = server.expect("thread/archive").await;
+        if delay_ms == 30_000 {
+            handle.conn.closed().await;
+            assert_eq!(start.elapsed().as_secs(), 30);
+            while next(&mut target.events).await != (HarnessEvent::Exited { error: None }) {}
+            assert!(start.elapsed() < Duration::from_secs(40));
+            continue;
+        }
+        let limit = start + Duration::from_millis(delay_ms);
+        let closed = tokio::time::timeout_at(limit, handle.conn.closed()).await;
+        assert!(closed.is_err(), "retired during peer turn");
+        let end = |id, status| turn_notice("turn/completed", id, status);
+        if delay_ms == 10_000 {
+            let held = handle.conn.reserve().await.unwrap();
+            let approval = json!({"id": 7, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": "th-1", "turnId": "turn-1", "itemId": "ask"}});
+            server.send(approval).await;
+            server.send(end("th-1", "interrupted")).await;
+            let events = &mut target.events;
+            while !matches!(next_any(events).await, HarnessEvent::LocalTurnEnd { .. }) {}
+            let followup = turn_notice_for("turn/started", "th-1", "second", "inProgress");
+            server.send(followup).await;
+            while handle.shared.lock().turn.is_none() {
+                next(events).await;
+            }
+            drop(held);
+            while next(events).await != (HarnessEvent::Exited { error: None }) {}
+            assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
+            let line = crate::connection::LAST_NOWAIT.take();
+            let request: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(request["method"], "turn/interrupt");
+            assert_eq!(request["params"]["turnId"], "second");
+            continue;
+        }
+        if delay_ms == 20_000 {
+            server.reply(&archive, json!({})).await;
+        } else {
+            server.send(end("th-1", "interrupted")).await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        while next(&mut target.events).await != (HarnessEvent::UnconfirmedExit { error: None }) {}
+        server.send(end("th-2", "completed")).await;
+        let outcome = turn_end_of(&mut peer.events, turn).await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+    }
+    let mut rig = rig(test_config());
+    let (mut resumed, server, _) = open_resumed(&mut rig, Value::Null, None).await;
+    let mut server = Some(server);
+    let _peer = rig.open(&mut server, spec(), "th-2").await;
+    let server = server.as_mut().unwrap();
+    let handle = super::test_registry::handle_of(&resumed.session);
+    resumed.session.close(CloseMode::Stop).await.unwrap();
+    server.expect("thread/archive").await;
+    let followup = turn_notice("turn/started", "th-old", "inProgress");
+    server.send(followup).await;
+    let exit = HarnessEvent::Exited { error: None };
+    while resumed.events.recv().await.unwrap() != exit {}
+    assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
 }
 
 #[tokio::test]
@@ -6245,8 +6344,10 @@ async fn assert_transition_rejects_home_reply(reply: HomeReply) {
         request = server.recv() => panic!("unexpected request before refusing transition: {}", request["method"]),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("transition did not fail promptly"),
     };
-    assert!(matches!(result, Err(HarnessError::Protocol(ref error))
-        if error.contains("Codex did not report CODEX_HOME")));
+    assert!(
+        matches!(result, Err(HarnessError::HistoryUnavailable(ref error))
+        if error.contains("Codex did not report CODEX_HOME"))
+    );
 }
 
 #[tokio::test]

@@ -205,7 +205,8 @@ impl HarnessDriver for Flaky {
         if spec.harness.agent.as_deref() == Some("fail-open") {
             return Err(HarnessError::Launch {
                 program: "fake".into(),
-                message: "refusing to start".into(),
+                // As stderr can quote it.
+                message: format!("refusing to start {}.{}", spec.session, "ab".repeat(32)),
             });
         }
         let id = spec.session;
@@ -1021,6 +1022,9 @@ fn chain_prompt(level: usize, levels: usize) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
     let rig = rig(limits()).await;
+    let foreign = SessionId::new();
+    let prompt = format!("say hi {foreign}.{}", "cf".repeat(32));
+    let answer = format!("echo: say hi {foreign}.[redacted]");
     let events = Events::start(&rig.kernel);
     let root = rig.root("fake:chunks=2").await;
     let tool_turn = rig
@@ -1028,7 +1032,7 @@ async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
             root.id,
             &directive(
                 "fleet_delegate",
-                &json!({"prompt": "say hi", "description": "greeter"}),
+                &json!({"prompt": prompt, "description": "greeter"}),
             ),
         )
         .await;
@@ -1052,7 +1056,7 @@ async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
     assert_eq!(done.project, Some(rig.project));
     assert_eq!(done.results.len(), 1);
     assert_eq!(done.results[0].status, DelegationStatus::Completed);
-    assert_eq!(done.results[0].excerpt, "echo: say hi");
+    assert_eq!(done.results[0].excerpt, answer);
     assert!(done.results[0].item.is_some());
 
     // The child session hangs under the root, inherits its place and agent.
@@ -1138,7 +1142,7 @@ async fn a_delegate_runs_reports_once_and_its_answer_is_pulled() {
     assert_eq!(out["ok"], true);
     assert_eq!(out["status"], "completed");
     assert_eq!(out["result_available"], true);
-    assert_eq!(out["answer"]["text"], "echo: say hi");
+    assert_eq!(out["answer"]["text"], answer);
     assert_eq!(out["answer"]["truncated"], false);
     // Reading changes nothing: still one notice, still notified.
     assert_eq!(events.notice_turns(root.id).len(), 1);
@@ -7090,13 +7094,9 @@ async fn a_parent_waiting_for_delegates_is_not_idle_parked_but_can_be_parked_on_
     })
     .await;
     let root = rig.root(FAST).await;
-    let (out, _) = rig
-        .host_call(
-            root.id,
-            "fleet_delegate",
-            json!({"prompt": "slow", "agent": VERY_SLOW}),
-        )
-        .await;
+    // Delegate in a turn: an idle root can park before a call from outside.
+    let args = json!({"prompt": "slow", "agent": "fake:chunks=8,interval_ms=500"});
+    let out = rig.call(root.id, "fleet_delegate", &args).await;
     let child = id_of(&out, "delegate");
     // Idle for much longer than the idle-park timeout, child still running.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -7759,12 +7759,11 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
         .await;
     assert!(failed);
     assert_eq!(out["error"]["code"], "launch_failed");
-    assert!(
-        out["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("refusing to start")
-    );
+    let clean = |what: &str, text: &str| {
+        let shown = text.contains("refusing to start") && text.contains(".[redacted]");
+        assert!(shown && !text.contains("abababab"), "{what}");
+    };
+    clean("reply", out["error"]["message"].as_str().unwrap());
     let d = wait_for("failed record", || async {
         let d = rig.delegations(root.id).await.pop()?;
         d.status.is_terminal().then_some(d)
@@ -7772,13 +7771,15 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     .await;
     assert_eq!(d.status, DelegationStatus::Failed);
     assert!(d.reason.as_deref().unwrap().starts_with("launch_failed"));
+    clean("delegation", d.reason.as_deref().unwrap());
     rig.reported(root.id, d.child).await;
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!((stats.running, stats.queued, stats.active), (0, 0, 0));
-    assert!(
-        rig.kernel.sessions.get(d.child).await.is_ok(),
-        "the failed session row is kept"
-    );
+    let row = rig.kernel.sessions.get(d.child).await;
+    let SessionState::Failed { reason } = row.expect("the failed session row is kept").state else {
+        panic!("expected a failed session");
+    };
+    clean("stored row", &reason);
 
     // The slot is free again: a good delegate runs.
     let (out, failed) = rig
@@ -7812,6 +7813,7 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     })
     .await;
     assert!(text.contains("finished: failed (launch_failed"), "{text}");
+    clean("notice", &text);
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!(stats.queued, 0);
 }
@@ -11179,12 +11181,14 @@ async fn a_delegate_whose_turn_fails_tells_its_parent_why() {
     let rig = rig(limits()).await;
     let events = Events::start(&rig.kernel);
     let root = rig.root(FAST).await;
-    let reason = "workspace routing discovery unauthorized (401)";
+    let foreign = SessionId::new();
+    let printed = format!("{foreign}.{}", "a".repeat(64));
+    let reason = format!("{foreign}.[redacted]");
     let (out, failed) = rig
         .host_call(
             root.id,
             "fleet_delegate",
-            json!({"prompt": format!("go\n!fail {reason}"), "agent": FAST,
+            json!({"prompt": format!("go\n!fail {printed}"), "agent": FAST,
                    "description": "doomed"}),
         )
         .await;
@@ -11192,7 +11196,7 @@ async fn a_delegate_whose_turn_fails_tells_its_parent_why() {
     let child = id_of(&out, "delegate");
     let d = rig.reported(root.id, child).await;
     assert_eq!(d.status, DelegationStatus::Failed);
-    assert_eq!(d.reason.as_deref(), Some(reason));
+    assert_eq!(d.reason.as_deref(), Some(reason.as_str()));
 
     let text = wait_for("the failure's notice turn", || async {
         if events.notice_turns(root.id).is_empty() {

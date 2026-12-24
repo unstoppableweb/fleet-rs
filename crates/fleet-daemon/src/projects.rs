@@ -45,7 +45,8 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::model::{
-    PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse, WorktreeState,
+    LocalWork, LocalWorkKind, PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse,
+    WorktreeState,
 };
 use fleet_core::{Change, OperationId, ProjectId, Slug, Timestamp};
 use fleet_git::mirror::CloneOutcome;
@@ -81,6 +82,8 @@ const FETCH_CONCURRENCY: usize = 2;
 /// `Preparing{Queued}`. A clone can hold a git slot for minutes, and the
 /// runner's slots are shared with every interactive git call.
 const PREPARE_CONCURRENCY: usize = 3;
+/// How long a removal waits for a fetch or a source change of its project.
+const REMOVE_WAIT: Duration = Duration::from_secs(10);
 /// Window over which overdue first fetches are spread after a restart.
 const OVERDUE_SPREAD: Duration = Duration::from_secs(60);
 /// Slug retries when a concurrent add took the same one.
@@ -241,6 +244,11 @@ struct PrepareRun {
 /// failed) against a removal or retry of the same project.
 fn prepare_lock_key(id: ProjectId) -> String {
     format!("project.prepare.{id}")
+}
+
+/// Held by a fetch, an update or a removal; taken after [`prepare_lock_key`].
+fn update_lock_key(id: ProjectId) -> String {
+    format!("project.update.{id}")
 }
 
 /// Registers projects and owns their mirrors.
@@ -473,17 +481,38 @@ impl ProjectService {
         .await
     }
 
-    /// Removes a project. Refused while it has worktrees. Sessions are not
+    /// Removes a project. Refused while it has worktrees, or work that no
+    /// known remote branch has. Sessions are not
     /// consulted here: whether live sessions block a project removal is the
     /// kernel's call (Gate 2a #17 tracks a `live_in_project` check there).
     pub async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
-        self.remove_as(id, &Caller::Internal).await
+        self.remove_as(id, false, &Caller::Internal).await
     }
 
-    pub(crate) async fn remove_as(&self, id: ProjectId, caller: &Caller) -> ServiceResult<()> {
+    /// Only the person's `force` counts: an agent gets the refusal.
+    pub(crate) async fn remove_as(
+        &self,
+        id: ProjectId,
+        force: bool,
+        caller: &Caller,
+    ) -> ServiceResult<()> {
         let inner = Arc::clone(&self.inner);
         let person = matches!(caller, Caller::Person);
-        ledger::detached(async move { inner.remove(id, person).await }).await
+        ledger::detached(async move { inner.remove(id, person, force && person).await }).await
+    }
+
+    /// Stops a removal between its check and the move. Also returns whether one waits there.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_order(&self) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
+        let guard = self.inner.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let waits = guard.contended();
+        (guard, waits)
+    }
+
+    /// Whether a fetch of the project could start now.
+    #[cfg(feature = "test-support")]
+    pub fn fetch_can_start(&self, id: ProjectId) -> bool {
+        self.inner.locks.try_lock(update_lock_key(id)).is_some()
     }
 }
 
@@ -808,6 +837,7 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
         let Some(path) = seed_from else {
             return Ok(Seeding::Off);
         };
@@ -839,6 +869,9 @@ impl Inner {
                     .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 Self::check_candidates(&git_path, true, dirs, canonicalize_candidate).await?;
                 Ok(Seeding::Use(canon))
+            }
+            Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => {
+                Err(checkout_io_error(path, &e))
             }
             Err(e) => Ok(Seeding::Missing(format!(
                 "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
@@ -1369,7 +1402,7 @@ impl Inner {
         // Serialize with removal/retry and with background fetches. The git
         // guard below also excludes worktree adds until the row is durable.
         let _serial = self.locks.lock(prepare_lock_key(id)).await;
-        let _guard = self.locks.lock(format!("project.update.{id}")).await;
+        let _guard = self.locks.lock(update_lock_key(id)).await;
         let mut project = self
             .find(id)
             .await?
@@ -1627,7 +1660,7 @@ impl Inner {
         Self::refuse_fleet_dirs(&canon, self.fleet_dirs()).await?;
         let git_path = git_path_for(&canon)
             .await
-            .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+            .map_err(|e| checkout_io_error(path, &e))?;
         let git = &self.deps.git;
         let not_repo =
             |_| ServiceError::invalid(format!("{} is not a git repository", git_path.display()));
@@ -1644,7 +1677,7 @@ impl Inner {
                         fleet_git::attach::common_dir(git, &s, Priority::Interactive).await
                     },
                 )
-                .await
+                .await?
             }
             ProjectSource::Remote { url } => {
                 fleet_git::attach::origin_url(git, &git_path, Priority::Interactive)
@@ -1676,37 +1709,51 @@ impl Inner {
         common: &Path,
         resolve_path: impl FnOnce(PathBuf) -> PFut,
         common_dir_fn: impl FnOnce(PathBuf) -> CFut,
-    ) -> bool
+    ) -> ServiceResult<bool>
     where
         PFut: std::future::Future<Output = std::io::Result<PathBuf>>,
         CFut: std::future::Future<Output = Result<PathBuf, GitError>>,
     {
-        let common_src = match resolve_path(source.to_path_buf()).await {
-            Ok(s) => common_dir_fn(s).await,
-            Err(e) => Err(fleet_git::GitError::InvalidInput(e.to_string())),
+        let resolved = match resolve_path(source.to_path_buf()).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(checkout_io_error(source, &e)),
         };
-        match common_src {
+        match common_dir_fn(resolved).await {
             Ok(c) => {
                 #[cfg(windows)]
                 {
-                    same_windows_dir(c, common.to_path_buf()).await
+                    Ok(same_windows_dir(c, common.to_path_buf()).await)
                 }
                 #[cfg(not(windows))]
                 {
-                    c.as_path() == common
+                    Ok(c.as_path() == common)
                 }
             }
-            Err(_) => false,
+            Err(_) => Ok(false),
         }
     }
 
     // ---- remove ---------------------------------------------------------
 
-    async fn remove(&self, id: ProjectId, person: bool) -> ServiceResult<()> {
-        // Its last step takes the same lock as the removal below, so one of
-        // them goes first.
-        let _serial = self.locks.lock(prepare_lock_key(id)).await;
-        let project_order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+    async fn remove(&self, id: ProjectId, person: bool, force: bool) -> ServiceResult<()> {
+        let locks = async {
+            // The last step of a clone takes this one: one of them goes first.
+            let clone = self.locks.lock(prepare_lock_key(id)).await;
+            if force {
+                return (clone, None);
+            }
+            // No fetch may change the mirror between the check and the move.
+            let fetch = self.locks.lock(update_lock_key(id)).await;
+            (clone, Some(fetch))
+        };
+        let locks = tokio::time::timeout(REMOVE_WAIT, locks).await;
+        let _locks = locks.map_err(|_| {
+            ServiceError::conflict(
+                "the project was not removed: Fleet is still reading from its source. Try again \
+                 later. Only a person can use --force, which does not wait for a fetch",
+            )
+        })?;
         let project = self
             .find(id)
             .await?
@@ -1749,6 +1796,11 @@ impl Inner {
                 project.slug
             )));
         }
+        if !force {
+            self.refuse_local_work(&project).await?;
+        }
+        // Not held for the git calls above: every project shares it.
+        let project_order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
         let mut cmds = Vec::new();
         if !person {
             cmds.push(WriteCmd::RequireNoProjectApprovals(id));
@@ -1789,6 +1841,39 @@ impl Inner {
         Ok(())
     }
 
+    /// Refuses when the mirror has work that no known remote branch has, or
+    /// when Fleet cannot find out. Reads only.
+    async fn refuse_local_work(&self, project: &Project) -> ServiceResult<()> {
+        let mirror = &project.mirror_path;
+        // A project that was never ready never had a worktree, and maybe no
+        // mirror. For a ready one, a missing mirror can be on an offline disk.
+        if matches!(
+            project.state,
+            ProjectState::Preparing { .. } | ProjectState::Failed { .. }
+        ) {
+            return Ok(());
+        }
+        let refuse = |why: String| {
+            let slug = &project.slug;
+            ServiceError::conflict(format!(
+                "project {slug} was not removed: {why}\nOnly a person can remove it anyway: \
+                 `fleet project rm {slug} --force`"
+            ))
+        };
+        let work = mirror::local_work(&self.deps.git, mirror).await;
+        let work = work.map_err(|e| {
+            refuse(format!(
+                "Fleet could not check its mirror for commits that no remote has: {e}"
+            ))
+        })?;
+        if work.is_empty() {
+            return Ok(());
+        }
+        let mut refused = refuse(describe_local_work(&work));
+        refused.local_work = work;
+        Err(refused)
+    }
+
     /// Moves the mirror into the trash (one rename) and queues it for
     /// background deletion. The row is already gone, so a failure here only
     /// leaks disk, never state.
@@ -1817,6 +1902,38 @@ impl Inner {
             }
         }
     }
+}
+
+/// The counts and the 10 newest entries, for a refusal.
+fn describe_local_work(work: &[LocalWork]) -> String {
+    let count = |kind| work.iter().filter(|w| w.kind == kind).count();
+    let (branches, tags) = (count(LocalWorkKind::Branch), count(LocalWorkKind::Tag));
+    let other = work.len() - branches - tags;
+    let mut lines = vec![format!(
+        "its mirror has work that no known remote branch has \
+         (branches: {branches}, tags: {tags}, other: {other}).",
+    )];
+    lines.extend(work.iter().take(10).map(|w| {
+        let kind = match w.kind {
+            LocalWorkKind::Branch => "branch",
+            LocalWorkKind::Tag => "tag",
+            LocalWorkKind::Stash => "newest stash",
+            LocalWorkKind::DetachedCommit => "detached commit",
+            LocalWorkKind::StagedFile | LocalWorkKind::Unknown => "staged file",
+        };
+        format!("  {kind} {} (commits: {})", w.name, w.commits)
+    }));
+    if work.len() > 10 {
+        lines.push(format!(
+            "  and {} more; `--json` lists all",
+            work.len() - 10
+        ));
+    }
+    lines.push("Some of them can be merged already; Fleet cannot tell.".to_owned());
+    if tags > 0 {
+        lines.push("A tag can also come from the remote.".to_owned());
+    }
+    lines.join("\n")
 }
 
 /// Prepares again every project a previous run left `Preparing` (the daemon
@@ -2521,10 +2638,20 @@ fn ordinary_git_path_with(
     Ok(ordinary)
 }
 
+pub(crate) fn checkout_io_error(path: &Path, e: &std::io::Error) -> ServiceError {
+    #[cfg(windows)]
+    if let Some(msg) = fleet_import::windows_checkout_refusal(e) {
+        return ServiceError::invalid(msg);
+    }
+    ServiceError::invalid(format!("{}: {e}", path.display()))
+}
+
 #[cfg(windows)]
 fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
     let mut cache = DriveCache::new(is_local_windows_drive);
-    ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)
+    let ordinary = ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)?;
+    fleet_import::verify_windows_git_entry_with(canon, false, &mut |d| cache.check(d))?;
+    Ok(ordinary)
 }
 
 #[cfg(windows)]
@@ -2558,7 +2685,15 @@ async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
         stored_git_path_with(
             path,
             fleet_core::win_fs::resolve_local_reparse_handle_with,
-            |file| fleet_core::win_fs::handle_final_path(&file),
+            |file| {
+                let c = fleet_core::win_fs::handle_final_path(&file)?;
+                fleet_import::verify_windows_git_entry_with(
+                    &c,
+                    false,
+                    &mut is_local_windows_drive,
+                )?;
+                Ok(c)
+            },
             is_local_windows_drive,
             path_stable_id,
         )
@@ -2728,92 +2863,14 @@ fn resolve_local_entry_with(
 }
 
 #[cfg(windows)]
-fn read_verified_git_pointer(
-    canon: &Path,
-    expected_id: &WindowsDirId,
-    prefix: &[u8],
-) -> std::io::Result<Option<PathBuf>> {
-    use std::io::Read as _;
-
-    let file = fleet_core::win_fs::open_file_walk_no_follow(
-        canon,
-        fleet_core::win_fs::FILE_GENERIC_READ | fleet_core::win_fs::SYNCHRONIZE,
-        fleet_core::win_fs::SHARE_ALL,
-    )?;
-    if &handle_dir_id(&file)? != expected_id {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "git pointer changed during check",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(POINTER_LIMIT).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == POINTER_LIMIT {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    let raw = std::str::from_utf8(rest)
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?
-        .trim();
-    if raw.is_empty() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    Ok(Some(PathBuf::from(raw)))
-}
-
-#[cfg(windows)]
-fn ordinary_base_path(canon: &Path) -> std::io::Result<PathBuf> {
-    let raw = canon.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
-    Ok(PathBuf::from(fleet_core::win_fs::strip_verbatim(raw)))
-}
-
-#[cfg(windows)]
-fn validate_local_checkout_git_dirs(
-    canon: &Path,
-    cache: &mut DriveCache<impl FnMut(u8) -> bool>,
-) -> std::io::Result<()> {
-    let dot_git = match resolve_local_entry_with(&canon.join(".git"), cache) {
-        Ok(entry) => entry,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let git_dir = if dot_git.2 {
-        let Some(target) = read_verified_git_pointer(&dot_git.0, &dot_git.1, b"gitdir:")? else {
-            return Ok(());
-        };
-        let joined = ordinary_base_path(canon)?.join(target);
-        match resolve_local_entry_with(&joined, cache) {
-            Ok((dir, _, _)) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    } else {
-        dot_git.0
-    };
-    let common_dir = match resolve_local_entry_with(&git_dir.join("commondir"), cache) {
-        Ok((common_file, common_id, true)) => {
-            let Some(rel) = read_verified_git_pointer(&common_file, &common_id, b"")? else {
-                return Ok(());
-            };
-            let joined = ordinary_base_path(&git_dir)?.join(rel);
-            match resolve_local_entry_with(&joined, cache) {
-                Ok((dir, _, _)) => dir,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(_) => git_dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
-        Err(e) => return Err(e),
-    };
-    match resolve_local_entry_with(&common_dir.join("config"), cache) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+pub(crate) fn resolve_local_checkout_with_config(
+    path: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+) -> std::io::Result<(PathBuf, CheckoutKey, Option<Vec<u8>>)> {
+    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
+    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
+    let cfg = fleet_import::verify_windows_git_entry_with(&canon, false, &mut |d| cache.check(d))?;
+    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id)), cfg))
 }
 
 #[cfg(windows)]
@@ -2821,10 +2878,8 @@ pub(crate) fn resolve_local_checkout(
     path: &Path,
     override_drive: Option<fn(u8) -> bool>,
 ) -> std::io::Result<(PathBuf, CheckoutKey)> {
-    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
-    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
-    validate_local_checkout_git_dirs(&canon, &mut cache)?;
-    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id))))
+    let (canon, key, _) = resolve_local_checkout_with_config(path, override_drive)?;
+    Ok((canon, key))
 }
 
 #[cfg(windows)]
@@ -3038,6 +3093,10 @@ where
             })?;
             Inner::refuse_fleet_dirs(&canon, dirs).await?;
             let git_path = git_path_for(&canon).await.map_err(|e| {
+                #[cfg(windows)]
+                if let Some(msg) = fleet_import::windows_checkout_refusal(&e) {
+                    return ServiceError::invalid(msg);
+                }
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             let clone_source = git_path
@@ -3307,7 +3366,7 @@ async fn load_freshness(inner: &Inner) -> Result<Vec<(ProjectId, Option<Timestam
 }
 
 async fn fetch_one(inner: &Inner, id: ProjectId) {
-    let _serial = inner.locks.lock(format!("project.update.{id}")).await;
+    let _serial = inner.locks.lock(update_lock_key(id)).await;
     let mirror_path = inner.deps.paths.mirror(id);
     let result = tokio::select! {
         () = inner.deps.shutdown.cancelled() => return,
@@ -3805,10 +3864,32 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(matches!(
-            Inner::resolve_seed_against(&remote, Some(&dot), dirs).await,
-            Ok(Seeding::Missing(note)) if note.contains("cloning from the network instead")
-        ));
+        let (bad, unc) = (root_canon.join("b"), root_canon.join("u"));
+        std::fs::create_dir_all(bad.join(".git")).unwrap();
+        std::fs::write(bad.join(".git/config"), "[core]\nworktree = x\n").unwrap();
+        std::fs::create_dir_all(&unc).unwrap();
+        std::fs::write(unc.join(".git"), "gitdir: \\\\s\\sh\\r\n").unwrap();
+        let r = |p| Inner::resolve_seed_against(&remote, Some(p), dirs);
+        for (s, w) in [
+            (&dot, "local drive"),
+            (&bad, fleet_import::WINDOWS_GIT_CONFIG_ERROR),
+            (&unc, "local drive"),
+        ] {
+            let e = r(s).await.unwrap_err();
+            assert!(e.code == ErrorCode::InvalidRequest && e.message.contains(w));
+        }
+        let no = root_canon.join("n");
+        let (u, m) = (r(&plain).await, r(&no).await);
+        assert!(matches!(u, Ok(Seeding::Use(_))) && matches!(m, Ok(Seeding::Missing(_))));
+        let f = Inner::try_seed_with(
+            "https://e.invalid/r.git",
+            &bad,
+            |d| async move { stored_git_path(&d).await },
+            |_| async { panic!() },
+            || async {},
+        )
+        .await;
+        assert!(matches!(f, SeedTry::Fallback(_)));
     }
 
     #[cfg(windows)]
@@ -4060,7 +4141,7 @@ mod tests {
             .await;
             assert!(
                 matches!(seed_res, SeedTry::Fallback(_))
-                    && !same
+                    && same.is_err()
                     && !called.load(std::sync::atomic::Ordering::Acquire),
                 "{label}"
             );

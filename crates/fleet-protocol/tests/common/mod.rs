@@ -615,7 +615,10 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             id: project_id(),
             default_branch: None,
         },
-        RequestBody::RemoveProject { id: project_id() },
+        RequestBody::RemoveProject {
+            id: project_id(),
+            force: false,
+        },
         RequestBody::UpdateProject {
             source: Some("https://example.com/demo.git".into()),
             allow_unrelated_history: false,
@@ -1142,6 +1145,15 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             tool: "search".into(),
             arguments: serde_json::Map::new(),
         }),
+        RequestBody::GithubPrView {
+            repo: "acme/widgets".into(),
+            number: 42,
+            fields: vec!["title".into()],
+        },
+        RequestBody::DismissPlan {
+            session: session_id(),
+            request: request_id(),
+        },
     ]
 }
 
@@ -1881,6 +1893,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             is_error: Some(false),
             structured_content: None,
         }),
+        ResponseBody::GithubRead(response::GithubRead::Quota { retry_at: T0 }),
     ]
 }
 

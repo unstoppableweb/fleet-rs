@@ -160,6 +160,8 @@ claude mcp add fleet -- fleet serve mcp           # Claude Code
 
 A non-default data root: `fleet --home DIR serve mcp` in the args, or `FLEET_HOME` in the
 server environment. `fleetd` is found next to `fleet`, on `PATH`, or at `$FLEETD_BIN`.
+Start the CLI server with `--no-start` or `FLEET_NO_START=1` to require an
+existing daemon on tool calls and reconnects.
 In stdio mode stdout carries only the protocol; diagnostics go to stderr.
 Tools that bind an account, change credentials or traffic routing, load code into the
 person's sessions (`fleet_import_apply`, dry runs included), or stop the daemon are the
@@ -356,6 +358,13 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
+  Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
+  block native subagents, or `false` to leave the harness's tools alone. Omit
+  it to inherit `disable_native_subagents` from Fleet's `config.toml`:
+  `[codex]` defaults to `true`; `[claude]` defaults to `false` for plugins
+  that need `Agent`, `Task` or `Workflow`. The override applies at launch and on reopen,
+  never to a running session.
+  `true` survives all handoffs. A harness without native subagents drops `false`.
   Use `worktree` for project membership. A session started with `cwd` has no project
   even inside a registered checkout. Its session tool `fleet_sessions` needs
   `scope: "tree"` or `scope: "children"` instead of the default `project`.
@@ -572,6 +581,11 @@ Destructive (confirm with the user first):
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+  A Git worktree lock stops ordinary removal. Check the reason before retrying.
+  Fleet checks Git status again before the move and reports up to five changed paths.
+  Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
+  branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
+  Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
@@ -802,6 +816,9 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
+If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
+Do not repeat the send, even with the same key: it can reach the current harness.
+Fix the cause and request the switch again with `fleet_session_set` before sending.
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
@@ -956,6 +973,8 @@ creates the server, rewrites every enabled project/session selection and removes
 the plugin. Live sessions settle at their next turn. Missing source config
 (auth unknown), embedded placeholders such as `Basic ${...}`, and argument
 placeholders are unavailable; existing plugins and selections stay intact.
+If a migration fails with `a project or session changed during the migration; nothing was changed, try again`,
+scan again and retry only that migration.
 Migrations are not pre-selected. Ask the user before importing items they did not pick.
 
 ## Output shapes, limits, paging
@@ -982,6 +1001,20 @@ Every result is bounded; nothing is unbounded text.
 
 ## Conditional sends
 
+`fleet_session_send {session, text, next_turn: true}` starts normally if idle.
+On a busy top-level Claude, Codex or ACP session it holds nonempty plain text for a
+new turn, without steering. A held send returns `status: "held"` and its
+reserved `turn` immediately, even with `wait: true`. Do not resend. This is
+not a delegate slot (`if_busy`), and does not change the sender's authority.
+Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
+`idle` to hold and is checked at delivery. Holds run in order after normal
+completion. Fleet skips a sender who loses permission and tries the next hold.
+An interrupt, failed start or turn, stop or shutdown cancels later holds; check the
+transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn.
+The shared limit is 64 messages and 1 MiB of encoded input. Within that total, non-person
+callers together may hold 32 messages and 512 KiB. For peer mail, use
+`fleet_send_message` with `next_turn: true` instead (see delegation).
+
 If the person sends to an idle delegate that is waiting and its tree has no
 free slot, `fleet_session_send` returns `status: "queued"`, `turn`, and
 `queue_position` immediately, even with `wait: true`. Do not send the prompt
@@ -992,6 +1025,17 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
+Once the broker assigns a slot to a waiting delegate's send, the same key
+works across restarts until seven days after the turn ends. After that it
+starts a new send. If submission is not confirmed, check the transcript
+before using a new key. Changing the input conflicts while the key is
+bound. If Codex refuses the start of the turn in time, the key is free
+immediately. A late refusal, or one from an ACP agent, does not free it
+immediately. Otherwise, if Fleet proves nothing was submitted, the key is
+reusable once the live receipt expires or the daemon restarts.
+"Started" does not mean that the agent accepted the turn: set `wait: true`
+or read how the turn ended.
+The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:
@@ -1013,7 +1057,7 @@ reserved person can retry without a notice. An agent cannot claim the reservatio
 For one-shot start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
-Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
+Without `steer` or `next_turn`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
 Claude and Codex support steering.
 For Antigravity ACP, a raw `/compact` prompt is refused with
@@ -1106,8 +1150,8 @@ moving on cancels it (`error.code` `superseded`). The owner turns it off with
 
 Messages name the failure class and the next step. Common ones: `NotFound` (list ids with
 `fleet_projects` / `fleet_worktrees` / `fleet_sessions`), `InvalidRequest` (fix arguments),
-`Conflict` (state does not allow it: a running session refuses a message, never queues it, and
-needs `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
+`Conflict` (state does not allow it: a running session refuses a plain send;
+use `next_turn: true`, `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
 `Unavailable` / `ResourceExhausted` (transient: retry shortly), `Timeout` (the operation
 may have been applied: check state first). If the daemon cannot be reached the message
 says to check `fleetd` and `FLEET_HOME`.
@@ -1116,6 +1160,8 @@ Mutating tools accept `idempotency_key` (a short unique string, 1 to 128 bytes).
 same key to retry after a timeout or lost connection: the daemon replays the first outcome
 instead of repeating the action (`fleet_project_add` twice with one key returns the same
 project). A different key means a new action, so do not generate fresh keys on retries.
+Ordinary `fleet_session_send` calls do not replay refusals by key. Check the
+current harness and pending switch before sending again.
 
 ## Patterns to avoid
 

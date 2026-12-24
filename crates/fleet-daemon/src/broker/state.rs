@@ -777,6 +777,7 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
 /// One finished delegate a parent has not yet been told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
+    pub(super) retried: bool,
     pub(crate) child: SessionId,
     pub(crate) generation: u32,
     pub(crate) status: DelegationStatus,
@@ -878,6 +879,7 @@ pub(crate) struct Notices {
     keys: HashSet<Key>,
     /// Owed report times, including reports taken out of `entries` for a send.
     reports: HashMap<Key, ReportTiming>,
+    outputs_read: HashSet<Key>,
     /// The receiving run that owns the live diagnostic watches.
     report_generation: Option<u32>,
     /// While a reopen loads this batch page by page: the reports delivered
@@ -916,6 +918,7 @@ impl Notices {
             entries: Vec::new(),
             keys: HashSet::new(),
             reports: HashMap::new(),
+            outputs_read: HashSet::new(),
             report_generation: None,
             loaded_away: None,
             life,
@@ -936,6 +939,26 @@ impl Notices {
     /// Whether nothing is queued or steered and unconfirmed.
     pub(crate) fn is_idle(&self) -> bool {
         self.entries.is_empty() && self.steered.is_empty()
+    }
+
+    pub(super) fn output_read(&mut self, key: Key) {
+        if self.reports.contains_key(&key) {
+            self.outputs_read.insert(key);
+        }
+    }
+
+    pub(super) fn retry_unconfirmed(&mut self, mut entries: Vec<NoticeEntry>) {
+        entries.retain_mut(|entry| {
+            if self.outputs_read.remove(&entry.key()) {
+                self.delivered(std::slice::from_ref(entry));
+                return false;
+            }
+            entry.retried = true;
+            entry.busy_steer_at = None;
+            true
+        });
+        self.restore(entries);
+        self.redo = true;
     }
 
     /// Records `entries` as steered into `turn` as `text`: the steer's
@@ -1217,6 +1240,7 @@ impl Notices {
             self.reports.entry(e.key()).or_insert(e.timing);
             if let Some(&i) = queued.get(&e.key()) {
                 let q = &mut self.entries[i];
+                q.retried |= e.retried;
                 if matches!(e.reason, Some((_, true))) {
                     q.reason = e.reason;
                 }
@@ -1244,6 +1268,7 @@ impl Notices {
     fn unwatch(&mut self, delivered: &[NoticeEntry]) {
         for entry in delivered {
             self.reports.remove(&entry.key());
+            self.outputs_read.remove(&entry.key());
         }
     }
 
@@ -2880,6 +2905,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "t".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
@@ -3050,6 +3076,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3079,6 +3106,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3111,6 +3139,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3145,6 +3174,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
@@ -3209,6 +3239,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::ForPerson,

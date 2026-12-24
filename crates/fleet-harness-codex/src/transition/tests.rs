@@ -34,7 +34,7 @@ fn seed(text: &str) -> Seed {
 /// then the conversation.
 fn prefix() -> Vec<String> {
     vec![
-        line("session_meta", json!({"id": "t"})),
+        line("session_meta", json!({"id": ROLLOUT_V7_ID})),
         line(
             "response_item",
             json!({"type": "additional_tools", "tools": []}),
@@ -268,6 +268,27 @@ fn newest_rollout_directories_are_searched_first() {
     assert_eq!(
         find_rollout(home.path(), ROLLOUT_V4_ID, 5),
         RolloutLookup::Found(new)
+    );
+
+    let local = jiff::Timestamp::from_second(1)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::system());
+    let day = home
+        .path()
+        .join(local.strftime("sessions/%Y/%m/%d").to_string());
+    std::fs::create_dir_all(&day).unwrap();
+    let target = day.join(format!(
+        "rollout-{}-{ROLLOUT_V7_ID}.jsonl",
+        local.strftime("%Y-%m-%dT%H-%M-%S")
+    ));
+    std::fs::write(&target, "").unwrap();
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::LimitReached("sessions")
+    );
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 5),
+        RolloutLookup::Found(target)
     );
 }
 
@@ -997,12 +1018,14 @@ fn bounded_rollout_reader_enforces_raw_byte_cap() {
     // Skipped records keep the replayed seed size at zero so only the raw
     // file-byte cap bounds the read.
     let skipped_line = line("event_msg", json!({"type": "heartbeat"}));
-    let text = rollout(&vec![skipped_line; 64]);
+    let mut lines = vec![skipped_line; 64];
+    lines[0] = line("session_meta", json!({"id": ROLLOUT_V7_ID}));
+    let text = rollout(&lines);
     let exact_len = text.len() as u64;
     assert!(exact_len > 512);
 
     assert_eq!(
-        seed_from_bounded_reader(text.as_bytes(), exact_len).unwrap(),
+        seed_from_bounded_reader(text.as_bytes(), exact_len, ROLLOUT_V7_ID).unwrap(),
         Seed::default()
     );
 
@@ -1012,7 +1035,7 @@ fn bounded_rollout_reader_enforces_raw_byte_cap() {
         pos: 0,
         pulled: 0,
     };
-    let err = seed_from_bounded_reader(&mut reader, cap).unwrap_err();
+    let err = seed_from_bounded_reader(&mut reader, cap, ROLLOUT_V7_ID).unwrap_err();
     assert!(
         matches!(
             err,
@@ -1037,6 +1060,41 @@ fn bounded_rollout_reader_enforces_raw_byte_cap() {
         read_seed_limited(home.path(), &exact, exact_len).unwrap(),
         Seed::default()
     );
+}
+
+#[test]
+fn only_the_first_record_identifies_a_fork() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = home.path().join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    let path = |stamp: &str, id: &str| archive.join(format!("rollout-{stamp}-{id}.jsonl"));
+    let stamp = "2026-11-02T10-00-00";
+    let child = path(stamp, ROLLOUT_V7_ID);
+    let item = msg("user", "from parent");
+    let records = [
+        line("session_meta", json!({"id": ROLLOUT_V7_ID})),
+        line("session_meta", json!({"id": ROLLOUT_V4_ID})),
+        line("turn_context", json!({})),
+        line("response_item", item.clone()),
+    ];
+    let fork = rollout(&records);
+    std::fs::write(&child, &fork).unwrap();
+    assert_eq!(read_seed(home.path(), &child).unwrap().items, vec![item]);
+    for wrong in [
+        path(stamp, ROLLOUT_V4_ID),
+        path("2026-11-02T25-00-00", ROLLOUT_V7_ID),
+    ] {
+        std::fs::write(&wrong, &fork).unwrap();
+        assert!(read_seed(home.path(), &wrong).is_err());
+    }
+    for bad in [
+        rollout(&records[2..]),
+        format!("{{\n{fork}"),
+        format!("{{}}\n{fork}"),
+    ] {
+        std::fs::write(&child, bad).unwrap();
+        assert!(read_seed(home.path(), &child).is_err());
+    }
 }
 
 #[test]

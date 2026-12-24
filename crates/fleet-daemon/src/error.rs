@@ -1,5 +1,6 @@
 //! Service-level errors, mapped onto wire [`ProtoError`]s at the dispatcher.
 
+use fleet_core::session_credential::display_text;
 use fleet_protocol::error::{ErrorCode, ProtoError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,11 +14,24 @@ pub(crate) enum UnsentCause {
     AntigravityLaunchDisabled,
     WakeOpenRefused,
     OpenFailed,
+    HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
+    /// A reopen found an earlier turn that is not settled.
+    EarlierTurn(EarlierTurn),
+}
+
+/// What Fleet does not know about the earlier turn that blocks a reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlierTurn {
+    Delivery,
+    End,
+    NotSubmitted,
+    Settling,
 }
 
 /// An error a service returns to a request.
@@ -36,6 +50,8 @@ pub struct ServiceError {
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
     pub unsupported_feature: Option<String>,
+    /// What only a project's mirror has, when that refused its removal.
+    pub local_work: Vec<fleet_core::model::LocalWork>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -45,6 +61,8 @@ pub struct ServiceError {
     /// opposed to the setup before it (sign-in, endpoint, admission): only
     /// then did a resume of an earlier conversation fail. Never on the wire.
     pub harness_open: bool,
+    /// A fixed text. The second reference keeps this type small.
+    pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
 }
@@ -67,9 +85,11 @@ impl ServiceError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            local_work: Vec::new(),
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
+            resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,
         }
@@ -150,15 +170,23 @@ impl ServiceError {
     }
 }
 
+/// The reply to a resume or a message when the agent lost the conversation.
+pub(crate) const SESSION_GONE: &str = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
+/// The reply to a resume when it is not known who wrote the error.
+pub(crate) const OPEN_UNKNOWN: &str =
+    "Fleet could not open this session; the cause is unknown. Resume again or start a new one.";
+
 impl From<ServiceError> for ProtoError {
     fn from(e: ServiceError) -> Self {
+        let gone = e.resume_reply.filter(|reply| **reply == SESSION_GONE);
         ProtoError {
             code: e.code,
-            message: e.message,
+            message: gone.map_or(e.message, |text| (*text).to_owned()),
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,
             unsupported_feature: e.unsupported_feature,
+            local_work: e.local_work,
         }
     }
 }
@@ -175,7 +203,9 @@ impl From<fleet_store::StoreError> for ServiceError {
                 5_000,
             ),
             fleet_store::StoreError::Closed => Self::unavailable(e.to_string()),
-            fleet_store::StoreError::Constraint(_) => Self::conflict(e.to_string()),
+            fleet_store::StoreError::Constraint(_) | fleet_store::StoreError::SelectionMissing => {
+                Self::conflict(e.to_string())
+            }
             other => Self::internal(other.to_string()),
         }
     }
@@ -187,22 +217,31 @@ impl From<fleet_git::GitError> for ServiceError {
     }
 }
 
+/// Harness texts reach rows, events and replies: no private path and no
+/// session credential.
+fn shown(text: &str) -> String {
+    fleet_core::private_paths::hide(&display_text(text))
+}
+
 impl From<fleet_harness::HarnessError> for ServiceError {
     fn from(e: fleet_harness::HarnessError) -> Self {
         use fleet_harness::HarnessError as H;
         match e {
             H::Unsupported(what) => Self::unsupported(what),
-            H::InvalidSetting(reason) => Self::invalid(fleet_core::private_paths::hide(&reason)),
+            H::InvalidSetting(reason) => Self::invalid(shown(&reason)),
             H::StartupEffortRefused(error) => {
                 Self::from(*error).unsent(UnsentCause::StartupEffortRefused)
             }
             H::RestoreRefused(source) => Self::from(*source).not_sent(),
+            H::HistoryUnavailable(message) => {
+                Self::unavailable(shown(&message)).unsent(UnsentCause::HistoryUnavailable)
+            }
             H::Busy => Self::conflict("session busy"),
             H::UnknownRequest(id) => Self::not_found(id),
             H::Closed => Self::unavailable("session closed"),
-            H::Auth(m) => Self::new(ErrorCode::Unauthorized, fleet_core::private_paths::hide(&m)),
+            H::Auth(m) => Self::new(ErrorCode::Unauthorized, shown(&m)),
             H::Timeout(what) => Self::new(ErrorCode::Timeout, what),
-            H::Unavailable(why) => Self::unavailable(why),
+            H::Unavailable(why) => Self::unavailable(display_text(&why)),
             H::LaunchCancelled => Self::conflict(e.to_string()).not_sent(),
             H::NotDispatched(error) => Self::from(*error).not_sent(),
             // Refused like a reach check: an autonomy floor was
@@ -213,8 +252,7 @@ impl From<fleet_harness::HarnessError> for ServiceError {
                  check, so it was not sent. Check whether it is still allowed, and send it again \
                  if it is.",
             ),
-            // Harness texts reach events and replies: no private path.
-            other => Self::internal(fleet_core::private_paths::hide(&other.to_string())),
+            other => Self::internal(shown(&other.to_string())),
         }
     }
 }
@@ -225,6 +263,30 @@ pub type ServiceResult<T> = Result<T, ServiceError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_errors_hide_session_credentials() {
+        use fleet_harness::HarnessError as H;
+        let id = fleet_core::SessionId::new();
+        let text = format!("quoted {id}.{}", "ab".repeat(32));
+        let launch = |message| H::Launch {
+            program: "agent".into(),
+            message,
+        };
+        for error in [
+            launch(text.clone()),
+            H::NotDispatched(Box::new(launch(text.clone()))),
+            H::Protocol(text.clone()),
+            H::Auth(text.clone()),
+            H::Auth(format!("agent: exit code 1; stderr: {text}")),
+            H::InvalidSetting(text.clone()),
+            H::Unavailable(text.clone()),
+            H::HistoryUnavailable(text),
+        ] {
+            let message = ServiceError::from(error).message;
+            assert!(message.ends_with(&format!("quoted {id}.[redacted]")));
+        }
+    }
 
     /// Gate re-check item 6: harness texts carry no private absolute path.
     #[test]

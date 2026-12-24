@@ -199,10 +199,13 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
     let (sink, mut stream) = channel(64);
     let session = driver.open(spec, sink).await.unwrap();
 
+    let native = session.native_ref();
+    session.close(CloseMode::Stop).await.unwrap();
+    until(&mut stream, is_exit).await;
     check_append(&fx);
     let args = fx.read("args.txt");
     let args: Vec<&str> = args.lines().collect();
-    let session_id = session.native_ref().id.unwrap();
+    let session_id = native.id.unwrap();
     assert_eq!(
         args,
         [
@@ -217,6 +220,7 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
             "--thinking-display=summarized",
             "--setting-sources=",
             "--strict-mcp-config",
+            "--disallowedTools=Agent,Task,Workflow",
             "--model=haiku",
             "--permission-mode=acceptEdits",
             &format!("--session-id={session_id}"),
@@ -237,8 +241,6 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
     // cwd is the spec's cwd (compare canonical forms: /tmp symlinks).
     let cwd = std::fs::canonicalize(fx.read("cwd.txt").trim()).unwrap();
     assert_eq!(cwd, std::fs::canonicalize(fx.dir.path()).unwrap());
-    session.close(CloseMode::Stop).await.unwrap();
-    until(&mut stream, is_exit).await;
 }
 
 #[tokio::test]
@@ -470,14 +472,18 @@ async fn a_turn_runs_end_to_end_and_close_reaps_the_process() {
 
 #[tokio::test]
 async fn a_crash_mid_turn_reports_exit_code_and_stderr_tail() {
-    let body = r#"
+    // The cut at 2000 bytes falls inside the secret.
+    let credential = SessionCredential::new(SessionId::new(), [0xab; 32]).to_env_value();
+    let long = format!("{credential} {}", "y".repeat(1930));
+    let body = &r#"
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*) reply_ok "$line" ;;
-    *'"type":"user"'*) echo "fatal: something broke" >&2; exit 3 ;;
+    *'"type":"user"'*) echo "LONG" >&2; echo "fatal: something broke" >&2; exit 3 ;;
   esac
 done
-"#;
+"#
+    .replace("LONG", &long);
     let (fx, driver) = Fixture::new(body);
     let (sink, mut stream) = channel(256);
     let session = driver.open(fx.spec(), sink).await.unwrap();
@@ -500,6 +506,7 @@ done
     assert!(*retryable);
     assert!(message.contains("exit code 3"), "{message}");
     assert!(message.contains("fatal: something broke"), "{message}");
+    assert!(message.contains("stderr: ...yyy"), "{message}");
     let Some(HarnessEvent::Exited { error: Some(e) }) = evs.last() else {
         panic!("exit with error expected");
     };
@@ -518,6 +525,27 @@ async fn startup_failure_surfaces_stderr_in_the_launch_error() {
     );
     assert_eq!(fx.supervisor.live_count(), 0);
     assert_eq!(driver.open_sessions(), 0);
+}
+
+#[tokio::test]
+async fn a_login_word_at_the_cut_is_a_login_error() {
+    let body = format!("printf '%15s %s' login {} >&2\nexit 1\n", "y".repeat(1994));
+    let (fx, driver) = Fixture::new(&body);
+    let (sink, _stream) = channel(8);
+    let err = driver.open(fx.spec(), sink).await.unwrap_err();
+    assert!(matches!(err, HarnessError::Auth(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_old_login_line_leaves_the_last_line_as_the_start_error() {
+    let line = "printf 'authentication succeeded%2000s\nstill broken\n' ''";
+    let (fx, driver) = Fixture::new(&format!("{line} >&2\nexit 1\n"));
+    let (sink, _stream) = channel(8);
+    let err = driver.open(fx.spec(), sink).await.unwrap_err();
+    let HarnessError::Launch { message, .. } = err else {
+        panic!("expected a launch error, got {err:?}");
+    };
+    assert!(message.contains("broken"), "{message}");
 }
 
 #[tokio::test]

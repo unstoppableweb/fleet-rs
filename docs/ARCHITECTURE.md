@@ -77,6 +77,13 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   and the marker PID until ready (including on Windows during a pipe rotation
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
+- **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
+  uses the existing connection attempt and skips launch admission. If the daemon
+  is down, commands that would start it return exit `3` with `daemon_not_running`
+  on stderr in JSON mode. `fleet run gh` never starts the daemon and returns `70` instead.
+  A held instance lock without a serving socket is a connection failure.
+  A CLI MCP server applies the same policy on tool calls and reconnects.
+  Pass the flag for fail-closed behavior with older clients, which ignore the variable.
 - Agents survive client disconnects by default.
 
 ## 2. Workspace layout (crates)
@@ -94,6 +101,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-harness-acp` | lib | ACP v1 client on the official `agent-client-protocol` crate; one active session per adapter process. |
 | `fleet-mcp` | lib | MCP servers (rmcp): fleet tool surface for external clients (stdio + streamable HTTP) and per-session injected tools. |
 | `fleet-plugins` | lib | Plugin projection (Claude layout ↔ Codex layout), content-addressed immutable plugin roots, per-harness injection plans. |
+| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. No product starts or packages it. |
 | `fleet-import` | lib | Readers for other tools' data (Canopy first): a tool's data roots, read into source-neutral import items with an intent each (register this repository, ingest this plugin, wrap these skills). Synchronous, read-only, runs no git, never depends on the daemon; credential values are discarded inside the reader; managed MCP imports carry unfilled slots. |
 | `fleet-gateway` | lib | Loopback HTTP broker for endpoint routing (base-URL swap, secret injection, attribution headers). |
 | `fleet-oauth` | lib | Headless OAuth building blocks shared with Canopy-cloud: PKCE, one-shot loopback callbacks, protected-resource and authorization-server discovery, registration, code exchange, refresh and revocation. No dependency on `fleet-daemon`. |
@@ -479,7 +487,8 @@ daemon restart without a persisted counter or deleted-child records.
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
-    does not count), still stops the process at once: then all
+    does not count), stops the process. For missing proof alone, shared sessions
+    outside shutdown wait up to 30 s from close (one cutoff per tree). Then all
     threads on it await the same process-stop barrier before publishing their
     exit, confirmed termination permits
     parking and resume, and unconfirmed termination keeps the failed-close
@@ -505,7 +514,7 @@ daemon restart without a persisted counter or deleted-child records.
     resume such as an ACP agent without `loadSession`) is `Stopped`, with a
     `stopped_at_shutdown` notice saying why. All sessions close in parallel
     (256 at a time, sessions with a turn running first) under one 20 s
-    budget; Codex's exit grace is 16 s (up to 6 s of teardown RPCs plus the
+    budget; Codex's normal 40 s exit grace is clipped here (no extra wait before the
     9 s process-stop ladder), other harnesses' is 10 s. The daemon logs the count,
     the parked/stopped/failed totals and the elapsed time. A close that finds
     its actor already gone counts as `ended_before_close`, not as a failure. Whatever is still open
@@ -1244,8 +1253,11 @@ daemon restart without a persisted counter or deleted-child records.
     refusal of that turn keeps `due`, and the next qualifying turn carries
     the context again; otherwise `due` (and a return's earlier entry) goes. A
     target that does not open refuses the turn, not sent, keeps the old
-    harness parked, drops the pending record (and a failed return's earlier
+    harness parked, drops the pending record (and a failed resume's earlier
     entry) and writes a failed transition with a fixed `HandoffFailure` code.
+    Codex history loading precedes resume: a load refusal keeps the earlier
+    entry. After fixing the history, request the switch again before sending.
+    The caller gets Fleet's history instructions, not a provider diagnostic.
     Background work refuses the request without `force`, and a turn that
     meets work started later is refused the same way; with `force` the work
     is listed in the transition and the context. Edits wait while a session
@@ -1658,9 +1670,34 @@ daemon restart without a persisted counter or deleted-child records.
     the stored observation per watched root. The limits of D5 and D8 are
     constants there (`WatchRowLimits`, `MAX_*`). Nothing in the daemon uses
     these types yet (phase 01 of the plan).
-  - *Held person sends.* A client that negotiates held replies can request
+  - *Next-turn sends.* `send_turn` with `meta.next_turn: true` starts normally
+    when idle. On a busy top-level Claude, Codex or ACP session, the live
+    actor reserves a turn ID and returns `TurnHeld` instead of steering.
+    This is explicit (`fleet session send --next-turn`, `fleet_session_send`
+    with `next_turn: true`), including for agents. Clients require the
+    daemon's `send_turn.next_turn` feature and negotiated `send_turn.held_reply`;
+    they never silently downgrade. Only nonempty plain text qualifies, without a
+    primary idempotency key, deadline, attachments or steering. A state
+    predicate must allow `idle` to hold and is checked again at delivery.
+    `if_busy` still controls only delegate slot admission on this path.
+    No delegate can acquire a turn outside its broker generation this way.
+
+    The session actor owns one volatile FIFO for both explicit and implicit
+    holds, not a timer or a waiting client. Each entry retains the authenticated
+    source, provenance, open origin, interactive-person status and send guard.
+    Normal dispatch rechecks reach and the authority epoch; an agent cannot
+    answer for the person or take their held reports. The head starts before
+    new mailbox commands (including racing scheduled sends); non-steering
+    schedules retain their own wait/retry policy. Normal broker preparation
+    can prepend unclaimed peer mail with its own guards, never duplicate an
+    in-flight mail claim. No global FIFO spans those owners.
+    A disconnect after acceptance does not cancel. A refused park leaves
+    the queue alone; accepted interruption, closure, shutdown or abnormal
+    predecessor end cancels the chain. No hold is replayed on reopen.
+
+    *Implicit Antigravity hold.* A client that negotiates held replies can request
     a hold for a plain-text send from a person to a busy top-level Antigravity
-    session. MCP sends do not qualify. The send must allow queueing.
+    session. MCP sends do not qualify implicitly. The send must allow queueing.
     A primary key, deadline, attachment, or steer request prevents a hold.
     A pending handoff or settings change also prevents a hold.
     The only eligible state condition is exactly `idle,parked` (either order),
@@ -1671,13 +1708,22 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
-    in a separate pool. After a matching normal turn end, Fleet checks the
+    Both policies share one pool of 1 MiB of encoded input and 64 messages
+    per daemon. Within that total, all callers other than the person together
+    may hold at most 32 messages and 512 KiB. The actor checks both limits
+    before enqueueing. Overflow refuses the send without changing the queue.
+    Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
-    If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
+    A sender guard refusal skips only that message. An attempted start that is
+    refused or unconfirmed cancels the tail. The actor asks the adapter for
+    one verdict per held start: taken, refused or unknown. Claude commits on
+    enqueue, Codex uses native start evidence and ACP uses work on the turn
+    or the first prompt's receipt, not a steer's. An error after work fails
+    the turn but does not undo delivery. Missing proof at end or exit means
+    `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn
@@ -2515,6 +2561,11 @@ approval.
     opens it, and that open implements once. Keeping planning or a
     dismissal drops the record with the plan (plan mode back). A cold
     answer that read the row before the record was written is refused.
+  - The app offers Dismiss plan only if the daemon advertises
+    `dismiss_plan`. This person-only request takes the cold session slot
+    without waiting and withdraws only the named unanswered plan. A live
+    or opening session, a missing or different plan, or an approval record
+    or claim gives Conflict. There is no fallback to `respond_approval`.
   - A failed park or a failed claim write drops the record, so the plan
     waits for an answer again.
   - If the agent cannot restart (live delegates, background work), the
@@ -2933,10 +2984,13 @@ pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness, and only a failed open of the earlier
 conversation itself (`driver.open`, marked `ServiceError::harness_open`)
-drops that conversation; a sign-in, endpoint or admission error keeps it.
+drops that conversation. Sign-in, endpoint, admission and Codex history
+loading errors keep it. A history refusal clears the switch, so the send
+returns a non-transient conflict with the cause and instructions to request
+the switch again. Direct resume still reports unavailable history.
 A kept endpoint is used only when it suits the target; one that suits but
 whose credential fails refuses the handoff (no other profile gets the
-history). A failed open answers with the fixed code's words; the harness's
+history). Other failed opens answer with the fixed code's words; the harness's
 own text goes to the log only. Every change of the pending record bumps
 `Handoff.rev`, so a client keeps the newest record and drops a row that
 arrives late. The refusal, the park's notice, every list of stopped work and
@@ -3683,7 +3737,7 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn { session, input, if_state?, steer? }` adds optional fields (absent =
   legacy send). `fleet-client` gates both options in its common request path,
   including raw/idempotent requests, because an older daemon would ignore them.
-  Except for the negotiated `idle,parked` hold above (checked at dispatch),
+  Except for the negotiated holds above (checked at dispatch),
   the live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
@@ -3697,7 +3751,7 @@ that harness is gone or at its usage limit and costs no model call.
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
   Unsupported delivery options/capabilities carry optional `unsupported_feature`
-  (`send_turn.options` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
+  (`send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
   not classify unrelated `Unsupported` errors such as an unresumable session.
   An ACP raw `/compact` preflight refusal has no `unsupported_feature`, so both
   `fleet session send --steer` and `fleet_session_steer` keep CLI exit 1; other
@@ -3860,6 +3914,23 @@ that harness is gone or at its usage limit and costs no model call.
   mid-flight): retry mutations with the idempotency key. Session admission
   waits for strictly less than `deadline_ms` and gives up when the client's
   connection is gone.
+- When the broker charges a slot for a keyed person send to a waiting
+  delegate, the claim also records the receiver, key hash, input and options
+  fingerprint, and turn. Both send routes check this receipt after restart.
+  A native start or exact native end confirms the original turn. Replays
+  leave automatic resumes unchanged. An unconfirmed submission
+  does not submit again. An exact undo or a definitive unsent End clears
+  the stored binding. A Codex start refusal that arrives in time clears both
+  stored and live receipts; a late one, or one from an ACP agent, does not.
+  Different input still conflicts while a live receipt
+  exists; once that receipt is gone, a freed key starts a new send.
+  Otherwise the binding lasts until seven days after the turn ends, when
+  the key can be reused. Without an end it does not expire. Removing the
+  receiver clears it. Ordinary originals and uncharged queue entries do
+  not create a binding.
+  Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
+  the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
+  With an older daemon, `--wait` still waits on a repeat of an already ended turn.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.
@@ -4465,6 +4536,21 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   **Deliberate same-UID tampering inside the private namespace is outside the
   contract.** Mode 0700 cannot exclude that actor, and checking a leaf followed
   by unlink is not an atomic inode-conditional deletion.
+  On Windows, the backup namespace verifies owner-only DACLs (`TokenUser`,
+  default `TokenOwner`, or `BUILTIN\Administrators`; a process running as
+  `SYSTEM` intentionally accepts its own files), uses handle-bound NTFS ADS
+  generation tokens (`.generation` fallback only when directory streams are
+  unsupported), and holds exclusive `namespace.lock`. Separately, store open
+  verifies ownership of `fleet.db`, `-wal`, and `-shm` and returns recovery
+  guidance on mismatch. Incomplete `.generation` recovery opens with
+  `SHARE_NO_DELETE`, checks the inspected file identity, unlinks the verified
+  handle, and publishes with `replace = false`; `registry.json` keeps atomic
+  NTFS `FileRenameInformationEx` (`replace = true`) under `namespace.lock`
+  because that API has no target-handle parameter. Sharing conflicts
+  (`32`/`33`) retry within a `250 ms` per-step wait budget and a `2 s` total
+  wait-between-tries cap for the migration start, excluding disk flushes.
+  Non-empty migrations refuse ReFS before recovery or creating
+  `<db>.fleet-backup-state/`; empty first starts succeed with one ReFS warning.
   SQLite opens the controlled stage with NOFOLLOW; identity checks before and
   after opening precede destination pragmas/copy, with further validation after
   copying. No custom SQLite VFS or unsafe registration is required by this trust
@@ -4768,6 +4854,15 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   version is a place in the migration list).
 
 ### Transcripts (modelled on T3 Code and Zed, not Canopy)
+
+For new transcript items, Fleet replaces the secret in a printed Fleet session
+credential with `[redacted]` before storing or publishing the whole item.
+This applies to complete values from any session, so an adapter that shortens
+text first cuts beside a value, never inside it (`cut_end`, `cut_start`). The
+same check covers harness errors (the reason a session failed to start), job
+output, titles, model faults, background task and command descriptions, and
+the log of `fleetd`. It does not cover live streaming pieces. A live view can
+show the value briefly.
 
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
@@ -5094,6 +5189,8 @@ updates instead:
 - **Worktree create** (two-phase, crash-safe): insert row `Creating{op}` →
   create the branch (`git branch <branch> <base>`) →
   `git --git-dir=<mirror> worktree add <path> <branch>` → `Ready`.
+  On restart or replay, only confirmed absence of `.git` or the registration
+  permits partial cleanup. A lookup error keeps the directory and fails the row.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
@@ -5116,13 +5213,24 @@ updates instead:
   registration, rollback checks for a deliberate lock. Cancellation before
   git starts keeps any older protected registration intact.
   Failed/timed-out/cancelled checkouts remove their
-  partial directory with `remove_dir_all_repairing` (on every platform), remove
-  that registration's initialization lock, prune with `--expire=now`, and
+  partial directory with `remove_dir_all_repairing` (on every platform),
+  clear only its verified registration (including an initialization lock), and
   compare-delete only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
-  survive failed reattachment; rollback failures are reported explicitly.
+  survive failed reattachment. If rollback cannot verify or clear the
+  registration, it logs a warning and preserves the original add error.
+  A keyed create retry first settles the recorded worktree. It returns the
+  ready worktree or reports a conflict with the recorded failure or pending
+  operation. It can reserve again after deletion. For a `Failed` row, a new
+  reservation requires both a `Running` or `Failed` create operation and a
+  confirmed missing checkout path. When the store refuses to roll back a
+  rejected add, the same daemon retries only the database transaction and
+  returns the original error. It does not inspect or clean the reserved path.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
+  Interrupted create cleanup and missing checkout recovery clear only a
+  uniquely matched registration. They recheck its identity, backlink, lock
+  and checkout absence under the mirror lock before deleting it.
   Recovery is triggered by a git collision, so fresh adds do not scan all
   worktrees. Existing directories and deliberately locked missing worktrees
   are refused with an explanation. Retrying with an existing branch requires
@@ -5155,8 +5263,8 @@ updates instead:
   fresh attribution.
 - **Worktree remove** (fast, resumable): journal `Removing{op}` → kill
   processes in sessions bound to it → atomic rename into
-  `$FLEET_HOME/trash/` → `git worktree prune` on the mirror (debounced per
-  mirror; `create` flushes a pending prune only when it reuses a chosen slug or
+  `$FLEET_HOME/trash/` → move only its verified, unlocked registration
+  (mirror-wide pruning could discard an offline checkout's index, even on another
   branch) → one shared background reaper per trash directory deletes with
   bounded concurrency (the same cleanup logic applies to failed
   seed cleanup in `seed.rs` and failed checkout cleanup in `worktree.rs` on
@@ -5202,8 +5310,34 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count, then does the dirty check. A
-  forced removal (kernel) drains first, then stops the sessions — cancelling
+  atomically with checking the lease count. Without force it checks fresh
+  Git status regardless of the row's state and verifies a clean checkout's
+  registration in the mirror. A failed registration check requires force.
+  When `HEAD` is detached, one more Git call asks for commits that no branch,
+  tag, stash or known remote branch reaches; a worktree's `HEAD` does not
+  count as a ref. Such commits, or a failed call, refuse the removal. The
+  reflog is not read. Recycle and reuse use the same check.
+  Non-forced removal checks the registration's `locked` file again immediately
+  before moving the checkout. A lock or an unreadable result stops the move.
+  Removal checks even ignored submodule changes and requires force for local submodule data.
+  It repeats the submodule check directly before the final status.
+  If Fleet cannot resolve the worktrees directory or read Git status, only
+  the row of a missing checkout can be removed without force. The decision
+  only reads and precedes the `Removing` record. An order to remove only the
+  row leaves the path and registration alone. Without force, Fleet checks Git
+  status again under the repository lock just before moving the checkout.
+  Changes or an unreadable status stop the move and restore the previous row
+  state. Only the running daemon knows that state. A write between the end of
+  the second check and the move, or through an open file after the move, can
+  still be lost.
+  On macOS and Linux a short interval remains between the last directory identity check and the move.
+  If registration cleanup is unconfirmed, `remove_worktree` still succeeds.
+  Callers setting `meta.include_removal_warning` receive `RemovalWarning`
+  instead of `Ok`, distinguishing a removed checkout from a row removed alone.
+  Startup does not retry registration cleanup for deleted rows.
+  If deleting the row fails, the same daemon retries only the row cleanup.
+  Only a restart calls for a fresh decision on an interrupted removal.
+  A forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails
   the draining mark is cleared. `RemoveProject` is refused while sessions are
@@ -5251,11 +5385,18 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged. On Windows, the sweep detects
-     active or unverifiable checkout holders (resolving local disk roots to
-     their validated `HarddiskVolume` target, inspecting each process's live
-     duplicated working-directory handle and 128-bit directory file identity,
-     and walking handle-relative components without following reparse points),
+     stop reuse and leave the old row unchanged. On Windows, the sweep checks
+     executable and live working-directory holders (matching Linux and macOS;
+     processes holding only open file handles or non-cwd directory handles are
+     outside the sweep scope and, when `git` hits a held file during reset,
+     reuse fails closed with the row marked `Failed` and the directory kept).
+     The Windows sweep resolves local disk roots to their validated
+     `HarddiskVolume` target, pins a read-attributes checkout root handle
+     across the scan and re-verifies its 128-bit directory file identity before
+     returning (dropping the handle before `git` runs), inspects each process's
+     live duplicated working-directory handle and 128-bit directory file
+     identity, walks handle-relative components without following reparse
+     points under a single overall sweep deadline and explicit loop bounds,
      reports each PID, executable image name, and static refusal reason for
      unverified processes, and returns conflict without terminating processes.
      Only processes proven to have exited, proven to belong to a different
@@ -5269,9 +5410,10 @@ updates instead:
      empty, drifted, or unverified live working-directory handle, denied
      handle-relative path traversal, or network or directory-mounted volume
      working directory) is classified as `Unknown` and refuses reuse. An
-     empty, truncated, or self-missing snapshot, an unconverged rescan, or an
-     incomplete ancestor walk (for example, a recycled launcher PID) also
-     refuses reuse.
+     empty, truncated, self-missing, duplicate-PID, or unrepresentable-PID
+     snapshot, a sweep timeout or cancellation, a changed checkout root
+     identity, an unconverged rescan, or an incomplete ancestor walk (for
+     example, a recycled launcher PID) also refuses reuse.
   5. The new branch is created alone (`git branch -- <b> <oid>`, which proves
      ownership; never `switch -C`).
   6. One store batch writes the durable intent (an operation:
@@ -5280,7 +5422,11 @@ updates instead:
      rank, a new id, branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
      `WorktreeUpserted(new)`.
-  7. The reset: quit any in-progress operation, disable a sparse checkout and
+  7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
+     run a locked pre-reset holder sweep, run the reset steps under the held
+     lock, and run a locked post-reset holder sweep before dropping the lock
+     and marking the row `Ready`. Quit any in-progress
+     operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch --discard-changes`,
      `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
@@ -5522,6 +5668,32 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   (github.com only); a `Local` project's checkout `remote.origin.url`, read
   with one `git config` per project and re-read on `ProjectUpserted`.
   Anything else is not tracked.
+- **Live reads**: `fleet run gh pr view` requires a running daemon. The
+  `github_pr_view` method accepts a repository, a positive number and a fixed
+  field list. It does not accept a query, endpoint or GitHub credential.
+  A local person may read any repository the daemon GitHub account can read.
+  Sessions must be local, with matching credential and dedicated process
+  evidence. Remote, internal and uncertain callers cannot use the method.
+  The CLI prints the GitHub login from `viewer.login` on stderr on success.
+  Standard output contains only the requested JSON fields and `headRefOid`.
+
+  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. This works only in Claude sessions now. Support for Codex and ACP sessions comes later. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
+  2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
+  3. One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
+  4. Windows sessions are refused. The local person keeps the path of today.
+  5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off.
+
+  Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
+  This includes every delegate in that tree. An independent session has a new
+  root. The rule does not cover that session or restrict shell commands.
+  Only the caller check repeats on a pending first write.
+  The shared broker uses its background lane to respect the quota reserve
+  and return a retry time instead of waiting through a rate stop. Each
+  GraphQL page checks the canonical repository, PR number and head OID.
+  Only `statusCheckRollup` needs commit and context data. Its last commit
+  must match the head on every page. A partial response, more than 10,000
+  checks, an oversized response or a timeout fails the read. No live read
+  uses the projection as a fallback or publishes a result to the event bus.
 - **Tracking**: a Ready worktree on a branch of a GitHub project is a
   `BranchKey{repo, branch}` (detached HEADs are not), fed from the worktree
   index once at start and then from bus events in O(1) each:
@@ -5807,7 +5979,16 @@ Implementation notes:
   `DetachWorktree` deletes only the row; non-forced it is refused while a
   session holds a lease, forced it drains, stops the sessions and detaches.
   `RemoveProject` still requires every worktree, attached ones included, to be
-  detached first.
+  detached first. Before it stops or writes anything it runs
+  `fleet_git::mirror::local_work` and answers `Conflict` with
+  `ProtoError::local_work` when a local ref, a worktree `HEAD` or an index in the
+  mirror has work that no `refs/remotes/*` branch has, or `Conflict` when that
+  cannot be read: a Git error or time-out, a ready project whose mirror is not
+  there, or a registration without a readable `gitdir`. The removal holds the
+  project's prepare lock, then its update lock, from before the check until the
+  mirror is moved: no fetch runs in between. After 10 seconds without them it
+  answers `Conflict`. Only the person's `force` skips the check and the update
+  lock; clients send it only to a daemon with the feature `remove_project.force`.
 
 ## 7. Harness layer (`fleet-harness` + adapters)
 
@@ -5929,6 +6110,33 @@ every later turn tries again, and a restart reads the row. Codex's plan-mode
 model, since the mode's settings stand in for the turn's own. `capabilities.reasoning_effort` false (or `model_select`) makes
 the request, and `create_session` with an effort, answer `Unsupported`; the
 GUI disables the control with that reason as its tooltip.
+
+**Native subagents.** Use `fleet_delegate` to start tracked delegates. The
+`disable_native_subagents` boolean in `config.toml` defaults to `true` under
+`[codex]` and `false` under `[claude]`. Some Claude plugins still require
+`Agent`. When disabled, Claude cannot use `Agent`, `Task` or `Workflow`.
+`fleet session new --disable-native-subagents true|false` and
+`fleet_session_create` set the optional `create_session.disable_native_subagents`
+override. Clients require `session.disable_native_subagents` for an explicit
+choice so older daemons cannot silently ignore it. Harnesses without native
+subagents refuse the override. `Capabilities.native_subagents` describes the
+harness mechanism, not whether this launch permits it.
+
+The session row stores the override, not the resolved default. In requests
+and rows, null or nil means absent for either `select` or
+`disable_native_subagents`. An absent override uses the driver's default on
+each launch. Native forks copy the source's choice after admission. An
+explicit `true` survives every handoff, including through ACP, where it
+sets no ACP option. A handoff to a harness without native subagents clears
+an explicit `false`.
+Delegates use their own harness setting, not a parent's explicit `true`.
+Fleet applies the policy only when opening a process or thread, never to a
+running session. `false` leaves native configuration alone. `true` removes
+the native delegation path independently of whether Fleet tools are granted.
+ACP `select` and `disable_native_subagents` are mutually exclusive wire keys.
+The daemon explicitly selects inheritance for an omitted override. A direct
+`SessionSpec::new` launch without that decision disables native subagents.
+Native transcript normalization and wait recovery still handle older sessions.
 
 **Session speed (Codex only).** `Session.speed` is `normal` (default, including
 old JSON rows), `fast`, or `ultrafast`; it survives park, restart and fork. The
@@ -6127,6 +6335,7 @@ started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
 --permission-prompt-tool stdio --thinking-display=summarized
+[--disallowedTools=Agent,Task,Workflow]
 [--resume <id> | --session-id <uuid>]
 [--model …] [--permission-mode …] [--plugin-dir <root>]… [--setting-sources …]
 [--mcp-config <json> --strict-mcp-config]`. `initialize` control_request
@@ -6320,6 +6529,67 @@ reports survivors but does not stop them. A descendant that leaves
 the group, for example via `setsid` during a double fork, can escape
 group cleanup.
 
+**Agent command launch (internal, Linux and macOS).** The kernel shares
+the daemon job pool, checkout hold, supervisor and owner limits. The caller
+cannot select a session. A live full-access tree must identify one session
+or agree with a credential for the current open. A credential alone does not
+authorize a job. Fleet resolves the working directory once and leases the
+session's own checkout. The child uses that resolved directory. Fleet refuses
+an absent checkout or a directory outside it. The checkout can be managed
+by Fleet or explicitly attached to the session.
+
+**Job boundary.** A background job is not a sandbox. It starts with the
+caller's operating system rights at launch. Fleet checks the session and
+checkout to exclude other sessions and ended sessions, and holds a lease
+on the checkout. Fleet resolves and checks the directory before taking the
+authority locks. Only the start of `/usr/bin/env` runs under those locks,
+not the command's execution. A program that can already write in the
+checkout can change what the job finds between the check and start. Fleet
+does not prevent this. Lowering a session's permission mode cancels that
+session's jobs and starts supervised shutdown. It does not change the
+rights of a running process in place or cancel another session's jobs.
+
+When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. An action that is in progress before the change is confirmed can still finish; after the confirmation nothing runs.
+
+| Event | Running job | Start still waiting for authority |
+| --- | --- | --- |
+| Stop | Fleet starts supervised shutdown. | Refused. |
+| Park (manual or automatic) | Continues. A new open can read retained results until they expire. | Refused for the old open. |
+| Close | Fleet starts supervised shutdown. | Refused. |
+| Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
+
+The detached waiter keeps the agent job's checkout lease with both slots.
+Removal reports the checkout in use until Fleet confirms exit.
+
+Fleet uses the base environment for session open, before harness settings,
+identity and routes. It keeps HOME, permitted owner variables and build edits.
+The only caller environment field is `path` (PATH, at most 16 KiB). Fleet
+drops empty and relative entries and refuses a supplied list with no absolute
+entry. An absent field keeps the session open PATH. No other values from a
+shell profile, hook or earlier export reach the job, even in the same shell
+call. The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
+`-- FOO=1 make test`. The child has no Fleet process binding or credential.
+Model calls that need Fleet credentials are unavailable.
+Fleet sets
+`FLEET_BACKGROUND_JOB=1` so a nested CLI explains the refusal before connecting.
+The marker is a diagnostic, not an authorization check.
+
+Each agent command has a separate stop token and a time limit (default
+30 minutes, maximum four hours). Stop, timeout and owner close use the
+existing supervised shutdown ladder. Only the supervisor checks and signals
+its own unreaped child's group. A session request carries evidence, not a
+permission grant. Both APIs guard the open generation, process ownership
+and full-access floor through the read, stop or each OS start attempt.
+The guard does not cover the running job. A local person can still read
+legacy jobs after park. Only legacy jobs use the existing completion event
+and system turn. Running jobs return status only. If Fleet cannot confirm
+exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
+output. After a confirmed exit, the owner can read up to 4 KiB per stream.
+Treat output as untrusted data.
+The runner does not clean output or write a log file. The agent-facing CLI
+requires shared output cleaning. This change adds no socket method or CLI
+command.
+
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
 per-row Stop and an output view.
@@ -6343,6 +6613,11 @@ JSON-RPC over stdio, LF-delimited, `jsonrpc` field omitted. `initialize` →
 `turn/completed` is the only authoritative turn end. Approvals arrive as
 server requests. Fleet tools via dynamic tools (preferred) or MCP HTTP; a
 resumed thread keeps (and is served) the dynamic tools it was started with (§9).
+With `disable_native_subagents`, Fleet sets `features.multi_agent=false` and
+`features.multi_agent_v2=false` in the dotted `config` map of `thread/start`,
+`thread/resume` and `thread/fork`. Both switches are independent. They belong
+to the thread, not the shared app-server process.
+On Codex 0.145.0 and later, Fleet also sets `agents.enabled=false` to override saved agent modes.
 Thread-scoped config (`model_provider`, `model_providers.<id>.*`) for
 endpoint routing. One builder applies the daemon's app-server environment
 policy to session and model discovery profiles. After any thread waits, pool
@@ -6441,7 +6716,7 @@ home reported by the running Codex connection at `initialize`, not the pool's
 selection profile. If the server reports no home or an empty home, carryover
 fails without starting a replacement thread.
 
-When a session closes, fleet caps `thread/archive` at 2 s.
+When a session closes, fleet caps the initial `thread/archive` wait at 2 s.
 This cap applies to park, stop, and daemon shutdown, independently of the normal
 RPC timeout. An archive error or timeout on an open connection quarantines
 the thread: the process drains and takes no new placements, its
@@ -7029,7 +7304,7 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   environment file setting if it refers to the old shim setup.
   When the build guard is enabled, a gateway credential cannot use a build
   environment variable as its source.
-  It lets harnesses inherit ferric's owner-level switches without changing
+  By default, harnesses inherit ferric's owner-level switches without changing
   their values. The daemon uses the same
   edits for all harness opens, including a resume after a graceful restart.
   Other processes, such as git and managed MCP servers, do not get these edits.
@@ -7070,14 +7345,17 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   `CARGO_INCREMENTAL=0` to reduce build disk use. Set
   `incremental = true` to omit that edit. This release accepts and ignores the
   old `jobs` and `slots` keys and logs a warning for each key it finds.
-- **Cutover.** Set `[agents.build] enabled = true` and start fleetd with
-  `FERRIC_PRUNE_SWEEP=0`. Confirm that `fleet status` shows no startup refusal.
+  With the guard enabled, `prune_sweep = false` sets `FERRIC_PRUNE_SWEEP=0`
+  and `true` sets `1`, so that ferric's own config decides. Both override
+  fleetd's environment. Omit the key to inherit. A change needs a restart.
+- **Cutover.** Set `enabled = true` and `prune_sweep = false` in `[agents.build]`.
+  Restart fleetd. Confirm that `fleet status` shows no startup refusal.
   In a new guarded session, verify `test "$FERRIC_PRUNE_SWEEP" = 0`. Check that
   `[prune] incremental_delete = false` in the active ferric configuration.
   Keep both settings in place for this step.
 - **Rollback.** Stop fleetd and its agents. Restore the matching previous
-  Fleet binaries and daemon configuration. The previous daemon rejects the
-  `ferric_home` key. Restore the previous session environment, including
+  Fleet binaries and daemon configuration. Older daemons reject keys they
+  predate (`prune_sweep`, `ferric_home`). Restore the session environment, including
   `PATH`, before starting fleetd and reopening agents. Check that a new
   session uses the previous build guard.
 
@@ -7923,7 +8201,7 @@ The store owns the durable intent and outcome described above.
 |---|---|
 | ACP load-only restore | Use `session/list` to prove the saved ID exists before a journaled `session/load`. Keep the early `Starting` write for cold Continue. If existence cannot be confirmed, send no load and return the visible refusal through the normal failed-open path. Restore the prior state and keep the binding. The attempt may advance `last_active_at`. Pending broker reports stay in the ledger, and the failed open takes no delegate slot. |
 | Races and restart | Close during Opening revokes readiness and hands off any committed intent without a gap. Fork during Closing waits within its original bound and revalidates the source. Duplicate Park joins; a duplicate fork against the reserved source is refused. Unexpected actor exit uses the same owner-scoped teardown. No runtime claim survives restart: recover under the durable fence before admitting a cold row. |
-| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry; unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
+| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry (the next Restore clears one that is not a Close, without waiting for the startup recovery); unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
 | Fork and teardown (#217) | The history guard, separate from the lifecycle claim, requires a quiet ACP source and a copy point equal to the latest durable native point. Otherwise refuse with a retryable conflict. Teardown never waits for a fork open: it invalidates a fork that has not claimed commit. A fork that claimed commit first may reconcile its child from the commit receipt without blocking source teardown, but may publish only while the exact source fork intent is still pending. |
 | Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the guard limit (20 s for `session/new`, the route stall timeout for `session/fork`) and remaining open time; each wait for room in a session inbox during the handoff ends at the route stall timeout. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
 | Fresh ACP open on an existing row | Reserve the attempt against the exact saved row generation before `session/new`. Keep the old row and binding visible. The first actor write consumes the matching reservation and atomically publishes the checked binding, row and any handoff item. Before that write, failure preserves the old row and binding and releases only this reservation. A stale reopen or handoff loses the generation check without replacing the row or binding. |
@@ -9706,7 +9984,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `full_access` parent). Fleet checks a new delegate child's sender authority
   at admission and dispatch. For a peer wake or a guarded reopen of an existing
   session, Fleet rechecks sender authority before opening the driver. Fleet also
-  checks sender authority at dispatch on those paths. A peer message wakes an
+  checks sender authority at dispatch on those paths. `fleet_send_message`
+  with `next_turn: true` skips steering a busy recipient (including an idle
+  send that races a turn start). It returns `queued` through the same bounded
+  peer mailbox, retaining sender, process floors and delivery guards. The
+  usual idle wake handles a turn that ended during admission. This is not a
+  reserved turn or a delegate slot. A peer message wakes an
   eligible parked top-level session by default. With `wake: false`, or when the
   recipient is a parked delegate, the tool holds the message for the
   recipient’s next turn. If a wake is in progress and the recipient still
@@ -10008,9 +10291,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - **Acceptance.** Per the durable-notice change, ordinary notices count at durable
       turn-input acceptance. A steer counts only on an echo matched by life,
       turn and a one-use steer ID; RPC success is not an echo. Apply
-      the durable-notice change's finite echo deadline and fence. A timeout is not a
-      refusal: fence that turn against resend and keep the reports
-      pending until acceptance or non-delivery is confirmed. A confirmed
+      the finite echo deadline only to a native wait. A timeout is not a
+      refusal. Keep a busy Codex submission fenced until its echo or turn
+      end. See **Busy Codex completion without echo** below. A confirmed
       refusal can get one bounded retry if no lifecycle wake is available.
       Acknowledge only exact report IDs, never
       through the child-only mark. Test: `late_steer_echo_after_turn_end_or_reopen`.
@@ -10140,8 +10423,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | Import held reports | Import **zero runnable legacy reports**. Cutover does not attest settlements or record proof; a legacy row never creates proof, including during late repair. Imported results and repaired legacy snapshots are inspection only. Keep the store's pending-proof, mismatch and orphan refusals. | Neither sender runs while importing. Do not replay a legacy send of unknown outcome afterward. |
     | Activate and serve | After the scan, `Activate` reconciles the final snapshot and commits the **one-way** marker in the writer transaction. Only then may the new broker own delivery. Commit `StartReserved` with the admitted job's grant before its first dispatch. A continuation of the same active generation claims its live reservation in the writer without replacing the recorded start. Publish a report and reconcile its wake only from the committed `Settle` receipt; `ProjectSettlement` updates the legacy view in a later transaction. The sole wake claims committed unread IDs. Actor acceptance marks those IDs durably. A native-wait steer counts only on a committed echo matched by life, turn and steer ID; neither RPC success nor timeout alone resolves the claim. | If the marker reply is lost, read the committed state. `Importing` resumes the scan; `Active` never reopens it. Complete new-path recovery before serving. |
     | Wake and repair | On first activation, page committed unread IDs and reconcile one wake per eligible parent life under the broker lock. Hidden or person-held reports remain held. Resume durable `repair_pending` entries by exact generation with a bounded recovery budget. After repair commits, reconcile from committed unread IDs without making the imported result runnable. Exclude accepted and fenced IDs from wake candidates. | Repeat the unread scan after restart, including after a repair commit that preceded wake registration. Resume only pending repairs; do not recreate accepted results. |
-    | Steer recovery | Before a native-wait or busy-Codex steer, commit a fence with operation, parent life, turn, one-use steer ID and exact report IDs. An acceptance receipt keeps them on the original turn. For native wait, non-delivery requires the actor or adapter to record durably that this exact steer never crossed submission. For busy Codex, require a durable record that the exact command never reached the transport. Once submitted, an absent echo is unresolved unless the adapter guarantees it was never enqueued. Timeout, turn end or daemon death alone is no such guarantee. Show the exact IDs to parent and owner in `fleet_delegates` or `fleet session delegates` as **delivery unresolved; not retried**. | Resolve the durable fence before seeding a wake. If the verdict is unresolved, keep those IDs fenced without blocking other reports. |
-    | Unresolved wait | Keep all unresolved report IDs for the generation. Do not accept or resend them. Allow unrelated reports. After the grace period, close only the matching turn. A resumable Codex session with a native thread ID parks on confirmed report-wait close or unconfirmed exit without an error. The broker releases the slot on confirmed close or confirmed app-server process exit. Codex exits with an error fail with that error. Other unresolved waits retain `resume_failed`. | Bind each steer to its generation. Restart recovery settles an interrupted wait as `resume_failed` with all unresolved IDs. It does not reopen the wait. |
+    | Steer recovery | Before a steer, commit a fence with operation, parent life, turn, one-use steer ID and exact report IDs. Only a matching committed echo accepts them on the original turn. Release requires proof of non-submission or the busy Codex completion below. A long command can delay an echo. Log once at 45 seconds. Keep the busy Codex steer pending until echo or turn end. Queue other reports behind it. Never close that turn for a missing echo. | Resolve the fence before seeding a wake. Exclude unresolved IDs from acceptance and retry. Show them in `fleet_delegates` and `fleet session delegates` as **delivery unresolved; not retried**. |
+    | Unresolved wait | Only NativeWait closes the matching turn after the grace period. Keep all unresolved IDs and allow unrelated reports. A resumable Codex session with a native thread ID parks on confirmed report-wait close or unconfirmed exit without an error. Release the slot only on confirmed close or confirmed process exit. Preserve exit errors and other native wait failures (`resume_failed`). | Bind each steer to its generation. Restart recovery settles an interrupted wait as `resume_failed` with all unresolved IDs. It does not reopen the wait. |
+    | Busy Codex completion without echo | Only provider-confirmed completion releases the submitted batch for normal delivery. Skip results the parent read for that child and generation. Warn that the parent may have seen the report. A duplicate is better than a lost result. Interrupts and failures stay unresolved. | Before release, recovery fences the submission. After release, recovery can send unread reports again. The read filter and warning are in memory only. |
     | Restart after activation | Settle interrupted new-schema active generations with bounded `daemon_restarted` recovery where needed. Repair an incomplete projection from its receipt. Use the durable verdict and wake rules above before serving. | Repeat recovery by generation and operation ID. In-memory claims, timers and reservations were volatile; durable submission fences survive. |
     | Rollback | Before the schema fence commits there is no persistent cutover to undo. After it commits, recover forward only: no downgrade, marker reset, or fallback to legacy delivery, even if delegation is disabled. | Retry with a compatible daemon from the persisted phase. |
     | Refusal | Bound fence, page, writer and verdict waits. An import or activation refusal stops startup before readiness. Report the phase, safe reason, and available import-class counts to the owner through the startup error and logs, without report text. Do not discard unknown rows or treat a failed read as empty. If a generation cannot settle, record `storage_error` separately from its settlement or quarantine. Expose the exact generation in delivery inspection, exclude it from active queries and waits, and let unrelated trees proceed. | Retry the same durable phase after the owner resolves a startup refusal. A committed storage outcome suppresses further automatic settlement of that generation. If storage refuses even the outcome, log the exact generation and continue the bounded per-generation scan. |
@@ -10424,7 +10708,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     **(a) Exact steer verdicts.** Reserved and submitted steers
     still count as unread. The exact echo accepts the IDs; durable proof
     that the steer never crossed submission removes its fence and returns
-    the IDs to ordinary unread debt. An unresolved verdict permits neither.
+    the IDs to ordinary unread debt. Busy Codex completion without an echo
+    also releases the IDs. An unresolved verdict permits neither.
     Check all blocking debt under the same writer snapshot: a mixture of
     unresolved steer IDs and ordinary unread IDs cannot settle as
     `report_delivery_unknown`. Neither a live submission still awaiting its
@@ -10478,8 +10763,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | Restart continuation retries | Claim the continuation's turn ID in the writer only if no earlier continuation owns the session's restart marker. Release the exact restart claim on every non-ambiguous failure, including a definite input-commit refusal, `handoff_debt_changed` or a busy response before commitment. Releasing a marker is not permission to mint a new retry turn ID. An exact definitely-unsent End clears only its own marker in the End transaction. | Only that committed End permits an automatic retry with a fresh turn ID. A lost or ambiguous verdict keeps the original claim; repeat recovery does not replace the ID or dispatch again. A caller-pinned turn ID is never replaced. |
     | Compaction starts, refuses, or ends (i22) | Top-level compaction claims an unreserved `T` with a `compact_input` journal entry, then claims its attempt with the same dispatch CAS as a turn. Refuse a delegated target or a busy receiver. Match an end to the compaction turn and its own hold. | No report acceptance, steer or broker slot. Keep pending questions and plans. The matching outcome ends compaction and clears only its hold; an adapter-local end is not proof that the receiver can take new work. |
     | Definitive writer refusal or lost acceptance verdict | A definitive refusal needs no positive receipt read. On `Unresolved`, keep the claim and retain the exact acceptance operation, expected owner, input and report IDs for reconciliation; do not treat the claim as consumed or acquire a replacement. Receipt errors keep that exact operation pending. | Restore the live batch on refusal, or keep reports durable if held or gone. On a late commit, reconcile the original committed turn through its normal dispatch claim, never a second acceptance. On proved rollback, restore only still-unread eligible IDs and arm one wake. Keep only the affected IDs and owner fenced while the verdict is unknown; unrelated work can proceed. |
-    | Native-wait or busy-Codex steer reservation and submission (ruling 18) | A provider-originated start proves the turn exists, not that Fleet may deliver into it. While the provider fence is live, the actor holds the batch before any steer reservation or transport call. For a local turn, reserve and submit compare the actor’s exact `K` and `T` with the writer’s current local turn and store that binding in the steer receipt with the operation, one-use steer ID and exact report IDs. Commit the fence and the submitting transition before the adapter or transport can enqueue. A stale owner or turn cannot submit on a successor. | A wrong End cannot release a provider-held batch. Its exact End makes the batch eligible once, with no steer retry charged. For a local turn, the exact steer owns these report IDs until an echo, durable non-submission proof, or an unresolved verdict. |
-    | Steer echo, refusal or expiry | Echo checks the exact steer fence and its retained `K` and `T`, then marks its exact reports accepted in the same write. The first echo refuses `turn_owner_mismatch` if the local owner moved. Exact committed echo replay needs no current owner. Evidence of non-submission or an unresolved verdict addresses the retained fence, not a successor. | A wrong or missing echo does not accept. The native-wait witness tests a present echo with the wrong identity, not just a missing echo. Proven non-submission permits one eligible wake. Otherwise show the exact IDs as unresolved. Apply the unresolved wait rules within the time limit. Do not acknowledge those IDs. |
+    | Native-wait or busy-Codex steer reservation and submission (ruling 18) | A provider-originated start proves the turn exists, not that Fleet may deliver into it. While the provider fence is live, the actor holds the batch before any steer reservation or transport call. For a local turn, reserve and submit compare the actor’s exact `K` and `T` with the writer’s current local turn and store that binding in the steer receipt with the operation, one-use steer ID and exact report IDs. Commit the fence and the submitting transition before the adapter or transport can enqueue. A stale owner or turn cannot submit on a successor. | A wrong End cannot release a provider-held batch. Its exact End makes the batch eligible once, with no steer retry charged. For a local turn, the exact steer owns these report IDs until an echo, durable release, or an unresolved verdict. |
+    | Steer echo, refusal or expiry | Echo checks the exact steer fence and its retained `K` and `T`, then marks its exact reports accepted in the same write. The first echo refuses `turn_owner_mismatch` if the local owner moved. Exact committed echo replay needs no current owner. A release or an unresolved verdict addresses the retained fence, not a successor. | A wrong or missing echo does not accept. The native-wait witness tests a present echo with the wrong identity, not just a missing echo. Proven non-submission or busy Codex completion without an echo permits normal delivery. Only a native wait can expire. Show unresolved IDs without acknowledging them. |
     | Confirmed turn end, proved-unsent end, or parent-wait reconciliation (i21) | Check `K`, retained `T`, the dispatch attempt when applicable and exact outcome evidence. Commit the confirmed durable End, cessation or non-submission proof with the resulting transition, or refer to its prior committed receipt. A matching confirmed End remains eligible after actor cleanup. For a failed End-to-wait write, retain the exact End operation and proof for retry; if the verdict is unknown, reconcile it before any new transition. Resolve only the matching settling latch on a definitive outcome, without blocking the retained retry after rollback. | Commit end and release only the exact charge. Do not publish the wait or return the charge before the matching commit. If the parent is waiting for reports, retain its settlement stamp until wait reconciliation can settle it; publish only from its committed settlement receipt. An unreserved end wakes admission without settling a delegation. |
     | `RunEnded`, session End, or stopped-row conflict result (i21) | Read the session row, `K`, actor life and `reopening` in one SQLite snapshot. Bind the hint to that snapshot. The decision and writer must match it, and the writer must also check exact durable proof independently of the row. Retry a changed revision only for the same reservation and generation. | A stopped or failed row can find proof, never substitute for it. Keep the charge while proof is absent. Ignore stale events once; no old hint or adapter-local end settles or releases the replacement. |
     | Background-wait expiry or wake-resume exhaustion (i22) | CAS the exact `wait_id`, `K` and retained `T`; bind any wake to that wait and batch life. The actor requests the expiry decision in order with input, provider events and Stop; a broker timer probe does not reserve settlement. An expiry only wins against a waiting owner with no provider fence or reopen. The writer advances `K` and records the released wait. Recovery uses this receipt without a close. Only old close requests require exit proof. `wait_expiring` blocks new input, wake, reopen and provider claims. For old requests, a confirmed close commits `wait_closed` for that exact owner. On restart, only the instance fence for its recorded in-process actor or its own proven-gone process identity can substitute for the close. On resume exhaustion, hold the same unread batch while the writer checks the retained, ended wait. | After exact proof, settle as `background_wait_timeout` or `resume_failed` and wake the parent once. A stale expiry does not close the current actor or suppress a continuation's End. A timeout, failed stop, unconfirmed exit, missing transport identity or exhausted resume budget is not cessation proof. Keep any charge, the named failure and exact unresolved or unread IDs before proof. A failed resume does not accept or drop its unread reports. |
@@ -10912,6 +11197,40 @@ harness projections. A valid member appears as `inventory.extension` with its ID
 and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
+**Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
+It does not start with Fleet. It accepts synthetic input only in this phase.
+No daemon, CLI, build script or installer depends on it. The worker has no
+WASI linker, guest logging or ambient file, network or process functions.
+The sole host function, `invalidate()`, sets a bit in the calling store.
+M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
+
+Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
+the tag, not the four-byte length. Both directions enforce it. A bad frame
+ends the stream. Each request has one reply in order. The worker takes no
+paths, precompiled code or plugin consent decisions. Its inputs are:
+
+1. `begin` with `size` (1 byte through 16 MiB) and lowercase hex `sha256`,
+   then one or more `chunk` frames with base64 `data`, then `compile`.
+   The worker checks the exact byte count and component digest before its
+   single compile attempt. This digest is not the plugin root used for consent.
+2. `open`, `invoke` and `close` with a `scope` of two unsigned 64-bit numbers,
+   `session` and `activation`. The process fixes the component identity.
+   An `invoke` carries an `operation` with an `op` of `call-tool`, `render`
+   or `on-event` and the WIT arguments (use `arguments_json` for the JSON string).
+3. The worker returns `ok: true`, an `output` with `invalidated`, or a fixed
+   `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
+   or the string `event`. A trap removes only the affected store. A closed
+   scope loses its state. End of input releases all stores and compiled code.
+
+One process has at most four stores. Each has one linear memory of at most
+64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
+The 256 MiB total bounds linear memory, not process RSS. Instantiation and
+each invocation get 10 million fuel units and a two-second epoch deadline.
+Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
+compilation. Production use needs independent process supervision, compile
+limits, admission checks and panel validation. To reproduce the components,
+run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
 that pass the copy projection, including a sole case-variant `SKILL.md`, but do not offer
@@ -11013,8 +11332,10 @@ and `disable` operations. Enable and mode changes require the exact reviewed
 values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 `panel_only` requires `ui.session_panel`. Disable needs only the ID. A mixed
 patch changes all choices together or none. Empty lists have no wire cost.
-Clients ignore new fields and treat unknown modes as inactive. Requests
-reject unknown modes and restrictions. A new restriction on an approval must
+Selection reads preserve unfamiliar approval fields and mode names. Such
+approvals stay inactive. Replacement helpers send only ordinary choices.
+An older daemon that writes to the same database can lose an unfamiliar approval.
+Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
 treating the approval as its wider mode. Only a person can remove a project
@@ -11239,6 +11560,11 @@ content**: nothing refers to the other tool's files afterwards.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
+* Explicit removal of a catalog-owned Canopy wrapper preserves the folder
+  at `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Import ignores these
+  folders; the user may delete them by hand. A failed catalog removal
+  restores the original name without replacing another folder. If that
+  fails, the error identifies the preserved folder.
 * Import adds to the catalog only. Only the owner can change project defaults
   (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
   when the user, task or brief requests a per-session override.
@@ -12035,6 +12361,10 @@ Removal epochs stop an in-flight approval from restoring a removed device.
 Remove ends the device's sessions with `session.ended{revoked}`.
 Disconnect ends one session with `session.ended{disconnected}` and keeps the pin.
 `pair.revoke` removes the controlling root and ends all of its sessions.
+If a hosted controller retries pairing after it loses the reply, the host asks for fresh approval.
+The original pin stays stored until removal or a new approval replaces it.
+The host can complete removal even if the controller never receives the revoke reply.
+Neither a timeout nor failed authentication confirms removal.
 
 **Hosted delegation.** A pinned hosted root can read the install ID without a delegation.
 Other hosted reads require a delegation signed by that root.
@@ -12952,10 +13282,15 @@ implements the Windows NTFS attachment directory workspace,
 `discard_staged_uploads`, local file references, and cleanup sweeps, while
 public upload staging, attachment delivery, and scheduled attachments remain
 unsupported on Windows until `fleet-core` Windows delivery preparation lands.
-In `fleet-core` bounded Windows probe lanes, every Windows path is normalized
-explicitly before the last deadline or stop check, and no later
-`OpenOptions::open`, `std::path::absolute`, or `canonicalize` call normalizes
-again.
+In `fleet-core` bounded Windows probe lanes, each native `GetFullPathNameW`
+normalization attempt and each path open checks the deadline and stop flag
+before running, path opens pass validated verbatim (`\\?\`) paths, and
+canonicalization opens first request zero desired access and retry with
+`SYNCHRONIZE` when access is denied. Each probe lane caps
+concurrency at eight workers and prunes expired queued jobs; a synchronous
+Win32 call already in flight holds its worker, handles, and lane slot until
+Windows returns (if all eight slots stay occupied until the caller's deadline,
+the lane returns `TimedOut`).
 `fleet-git` and `fleet-github` run on Windows: `GitRunner` spawns `git.exe`
 suspended
 (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`), assigns
@@ -12978,12 +13313,18 @@ Windows plugin-directory projection (sealed owner-only directory and file DACLs,
 handle-relative no-reparse checks, and home path masking), Windows `ri`
 executable identity (local `.exe` path validation, handle-relative no-reparse
 local-disk open, and 128-bit `StableFileId` verification between registration
-and launch) and workspace containment checks, owner-only catalog scratch homes
-(setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
+and launch) and workspace containment checks, handle-pinned owner-only catalog
+scratch homes (verifying the Fleet home without mutating its DACL, pinning the
+scratch directory chain across probe launch and handle-relative cleanup, and
+setting `HOME` and `USERPROFILE` while keeping `SYSTEMROOT` and `WINDIR`),
 per-segment relative path validation for registry binary commands and package
-binary paths, minimal inheritance of essential Windows variables (`SYSTEMROOT`,
+binary paths (rejecting Windows reserved device names and trailing dots or
+spaces when building Windows host paths), minimal inheritance of essential
+Windows variables (`SYSTEMROOT`,
 `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
-`TEMP`, `TMP`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
+`TEMP`, `TMP`, `SYSTEMDRIVE`, `HOMEDRIVE`, `HOMEPATH`, `PROGRAMFILES`,
+`PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `NUMBER_OF_PROCESSORS`,
+`PROCESSOR_ARCHITECTURE`), and Windows ordinal case-folding (`fleet_proc::WinEnvKey` and
 `CompareStringOrdinal`) shared across `PoolKey`, `CanonicalEnvEdits`, and child
 launch policies. Windows executable identity verification applies to `ri`;
 generic ACP commands and remaining Claude/Codex harness adapter porting, daemon

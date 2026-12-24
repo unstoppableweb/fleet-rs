@@ -21,6 +21,15 @@ use tokio::sync::mpsc;
 
 use crate::watch_source::{StartedWatch, SweepSchedule, WatchHandle, WatchSource};
 
+#[must_use]
+pub fn local_repair_ctx() -> crate::ctx::RequestCtx {
+    let mut ctx = crate::ctx::RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    ctx.client.kind = fleet_protocol::handshake::ClientKind::Cli;
+    ctx.local_repair = Some(Arc::new(crate::ctx::LocalRepair::new(71)));
+    ctx
+}
+
 /// How the fake behaves; change it between kernel starts.
 #[derive(Debug, Clone, Copy)]
 struct Config {
@@ -293,6 +302,35 @@ pub async fn open(
         FakeWatchSource::new(),
     )
     .await
+}
+
+pub async fn selection_project(
+    kernel: &crate::Kernel,
+) -> crate::ServiceResult<fleet_core::ProjectId> {
+    use fleet_core::model::{Project, ProjectSource, ProjectState};
+
+    let id = fleet_core::ProjectId::new();
+    let project = Project {
+        id,
+        slug: fleet_core::Slug::generate(),
+        name: id.to_string().into(),
+        source: ProjectSource::Remote {
+            url: format!("https://example.invalid/{id}.git"),
+        },
+        mirror_path: kernel.deps.paths.home.join(format!("{id}.git")),
+        default_branch: "main".into(),
+        local_repo: None,
+        state: ProjectState::Ready,
+        created_at: fleet_core::Timestamp::now(),
+        rank: None,
+        reuse: fleet_core::model::WorktreeReuse::default(),
+    };
+    kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertProject(project))
+        .await?;
+    Ok(id)
 }
 
 /// A clock a test moves by hand, for the scheduled-send timer

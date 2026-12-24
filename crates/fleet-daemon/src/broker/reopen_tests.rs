@@ -49,8 +49,8 @@ use crate::sessions::{Reopen, ReopenId, SessionEnd};
 use crate::test_support::ManualClock;
 use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
 
-/// A delegate that runs until it is interrupted (about 20 s otherwise).
-const LONG: &str = "fake:chunks=200,interval_ms=100";
+/// A delegate that runs until it is interrupted (about 15 minutes otherwise).
+const LONG: &str = "fake:chunks=9000,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
 
 async fn run_tool_refusal(case: &str) {
@@ -2208,6 +2208,208 @@ async fn mail_timer_rig() -> (
     (rig, root, attempts)
 }
 
+#[tokio::test]
+async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
+    for writer in [false, true] {
+        Box::pin(recheck_held_sender(writer)).await;
+    }
+}
+
+async fn recheck_held_sender(writer: bool) {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    use std::sync::atomic::AtomicBool;
+
+    let rig = Box::pin(Rig::new()).await;
+    if writer {
+        enable_cutover(&rig).await;
+    }
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1").await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(rig.root().await),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let allowed = Arc::new(AtomicBool::new(true));
+    let check = Arc::clone(&allowed);
+    let sessions = &rig.kernel.sessions;
+    let (active, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        let start = retry_dispatch(&mut attempts).await;
+        start.reply.send(Ok(())).unwrap();
+    });
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
+    })
+    .await;
+    let (turn, held) = sessions
+        .submit_send(
+            &sender,
+            root,
+            TurnInput::text("must not run"),
+            fleet_protocol::request::SendOptions::default(),
+            Some(Arc::new(move || {
+                let allowed = check.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(crate::ServiceError::new(
+                            fleet_protocol::ErrorCode::Unauthorized,
+                            "sender narrowed",
+                        ))
+                    }
+                })
+            })),
+            HoldPolicy::NextTurn,
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    let mut person = RequestCtx::internal();
+    person.caller = Caller::Person;
+    let (later, held) = sessions
+        .submit_send(
+            &person,
+            root,
+            TurnInput::text("continue"),
+            fleet_protocol::request::SendOptions::default(),
+            None,
+            HoldPolicy::NextTurn,
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    sessions
+        .steer(root, TurnInput::text("finish"))
+        .await
+        .unwrap();
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_eq!(attempt.turn, turn);
+    allowed.store(false, Ordering::Release);
+    let refused = Err(HarnessError::AuthorityChanged);
+    attempt.reply.send(refused).unwrap();
+    let next = retry_dispatch(&mut attempts).await;
+    assert_eq!(next.turn, later);
+    next.reply.send(Ok(())).unwrap();
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(&event.kind, EventKind::ItemUpserted { item }
+                if item.turn == Some(turn) && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent")))
+    }).await;
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. } if match &event.kind {
+            EventKind::TurnStarted { turn, .. } => *turn == later,
+            EventKind::ItemUpserted { item } if item.turn == Some(later) => {
+                assert!(!matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent"));
+                false
+            }
+            _ => false,
+        })
+    }).await;
+    assert!(!rig.user_texts(root).await.concat().contains("must not run"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn next_turn_peer_mail_skips_steering_and_dispatches_after_completion() {
+    for with_carrier in [false, true] {
+        Box::pin(check_next_turn_mail(with_carrier)).await;
+    }
+}
+
+async fn check_next_turn_mail(with_carrier: bool) {
+    use crate::ctx::{Caller, HoldPolicy};
+    use fleet_core::event::EventKind;
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let peer = rig.root().await;
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let (active, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        retry_dispatch(&mut attempts)
+            .await
+            .reply
+            .send(Ok(()))
+            .unwrap();
+    });
+    restart_event(&mut events, |body| {
+        matches!(body, EventBody::Session { event, .. }
+            if matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active))
+    })
+    .await;
+    let receipt = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({
+                "to": root, "message": "later", "next_turn": true
+            }),
+        )
+        .await;
+    assert_eq!(receipt["delivery"], "queued");
+    assert_eq!(mail_queue(&rig, root), ["later"]);
+    assert!(attempts.try_recv().is_err());
+    let carrier = if with_carrier {
+        rig.inner().gates.skip_mail_turn_end.arm(root);
+        let mut person = RequestCtx::internal();
+        person.caller = Caller::Person;
+        let (turn, held) = rig
+            .kernel
+            .sessions
+            .submit_send(
+                &person,
+                root,
+                TurnInput::text("carrier"),
+                fleet_protocol::request::SendOptions::default(),
+                None,
+                HoldPolicy::NextTurn,
+            )
+            .await
+            .unwrap();
+        assert!(held);
+        Some(turn)
+    } else {
+        None
+    };
+    let finish = rig
+        .tool(
+            peer,
+            "fleet_send_message",
+            json!({
+                "to": root, "message": "finish"
+            }),
+        )
+        .await;
+    assert_eq!(finish["delivery"], "steered");
+    let next = retry_dispatch(&mut attempts).await;
+    assert_ne!(next.turn, active);
+    let message = format!("[message from agent session {peer}]\nlater");
+    if let Some(turn) = carrier {
+        assert_eq!(next.turn, turn);
+        assert!(matches!(next.input.content.as_slice(),
+            [ContentBlock::Text { text }, ContentBlock::Text { text: own }]
+                if text.trim_end() == message && own == "carrier"));
+    } else {
+        assert_eq!(next.input, TurnInput::text(message));
+    }
+    next.reply.send(Ok(())).unwrap();
+    rig.kernel.shutdown().await;
+}
+
 async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let sessions = &rig.kernel.sessions;
@@ -2965,6 +3167,7 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
     use fleet_protocol::error::ErrorCode;
     use fleet_protocol::request::{RequestBody, SendOptions, SendTurnIfBusy};
     use fleet_protocol::response::ResponseBody;
+    use fleet_store::broker_delivery::{Acceptance, InputConditions, InputTarget, cutover};
     use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
     tokio::time::timeout(WAIT, Box::pin(async {
@@ -2984,6 +3187,25 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         }).await;
         let mut ctx = RequestCtx::internal();
         ctx.caller = crate::ctx::Caller::Person;
+        let resume = |id| rig.kernel.handle(&ctx, RequestBody::ResumeSession {
+            id, scope: StopScope::Session,
+        });
+        let fenced = resume(child).await.unwrap_err();
+        assert_eq!(fenced.code, ErrorCode::Conflict);
+        assert!(fenced.not_sent);
+        assert!(fenced.message.contains("whether the last message in this session was delivered"));
+        assert!(fenced.message.contains("Check the transcript before sending it again"));
+        assert!(fenced.message.contains("stop this session, then resume it"));
+        // A delivered turn without a confirmed end says nothing about a second send.
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let phase = "UPDATE broker_delivery_turn_owners SET phase = ?1 WHERE session_id = ?2";
+        assert_eq!(db.execute(phase, rusqlite::params!["running", child.as_uuid()]).unwrap(), 1);
+        let running = resume(child).await.unwrap_err();
+        assert_eq!(running.code, ErrorCode::Conflict);
+        assert!(running.message.contains("can't confirm that the previous turn"));
+        assert!(running.message.contains("stop this session, then resume it"));
+        assert!(!running.message.contains("sending it again"));
+        assert_eq!(db.execute(phase, rusqlite::params!["unresolved", child.as_uuid()]).unwrap(), 1);
         let send = || RequestBody::SendTurn {
             session: child,
             input: TurnInput::text("first input after clearing the stale turn"),
@@ -3014,6 +3236,25 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         assert!(matches!(result.unwrap(), ResponseBody::TurnStarted { turn } if turn == sent));
         rig.turn_ended(child, sent).await;
         assert!(sends.try_recv().is_err());
+
+        let parked = rig.root().await;
+        rig.kernel.sessions.park(parked).await.unwrap();
+        let input = Acceptance {
+            parent: parked,
+            target: InputTarget { turn: TurnId::new(), steer: None },
+            input: TurnInput::text("accepted but not submitted"),
+            reports: Vec::new(),
+        };
+        assert_eq!(cutover::commit_owned_input(
+            store, uuid::Uuid::now_v7(), input, retry_owner(&rig, parked).await.key,
+            InputConditions::default(), || true,
+        ).await, cutover::InputCommit::Committed);
+        let unsent = resume(parked).await.unwrap_err();
+        assert_eq!(unsent.code, ErrorCode::Conflict);
+        assert!(unsent.not_sent);
+        assert!(unsent.message.contains("Try resuming this session again shortly"));
+        assert!(unsent.message.contains("restart the Fleet daemon"));
+        assert!(!unsent.message.contains("stop this session"));
         rig.kernel.shutdown().await;
     })).await.unwrap();
 }
@@ -3755,11 +3996,13 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    refused_start: std::sync::OnceLock<Arc<Mutex<Option<TurnId>>>>,
     no_native: Mutex<bool>,
     driver: FakeDriver,
     next_pid: Mutex<Option<u32>>,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
+    opening: crate::test_gate::Gate,
     fail_open: Mutex<Option<SessionId>>,
     open_floor_change: Mutex<Option<(Arc<crate::credentials::Credentials>, bool)>>,
     refuse_open_launch: Mutex<Option<SessionId>>,
@@ -3811,6 +4054,7 @@ impl HarnessDriver for ControlledFake {
             credentials.floor_lowered();
             check()?;
         }
+        self.opening.pause(spec.session).await;
         if self
             .fail_open
             .lock()
@@ -3929,6 +4173,7 @@ impl HarnessDriver for ControlledFake {
             .then(|| Arc::clone(&self.fail_peer_steer));
         let handle = self.driver.open(spec, sink).await?;
         if dispatch.is_some()
+            || self.refused_start.get().is_some()
             || report_steer.is_some()
             || retry_failures != 0
             || close_without_exit.is_some()
@@ -3938,6 +4183,7 @@ impl HarnessDriver for ControlledFake {
             || open_model_report.is_some()
         {
             Ok(Arc::new(GatedHarness {
+                refused_start: self.refused_start.get().cloned(),
                 no_native: std::mem::take(&mut *self.no_native.lock()),
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
@@ -3984,6 +4230,7 @@ struct ReportSteerAttempt {
 
 #[derive(Debug)]
 struct GatedHarness {
+    refused_start: Option<Arc<Mutex<Option<TurnId>>>>,
     no_native: bool,
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
@@ -4006,6 +4253,16 @@ struct GatedHarness {
 
 #[async_trait]
 impl HarnessSession for GatedHarness {
+    fn start_was_refused(&self, turn: TurnId) -> bool {
+        self.refused_start
+            .as_ref()
+            .is_some_and(|id| *id.lock() == Some(turn))
+    }
+
+    fn history_turn_started(&self, turn: TurnId) -> bool {
+        !self.start_was_refused(turn)
+    }
+
     fn native_ref(&self) -> fleet_core::model::NativeRef {
         if self.no_native {
             return fleet_core::model::NativeRef::default();
@@ -10768,6 +11025,422 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 }
 
 #[tokio::test]
+async fn person_send_releases_a_refused_start() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let refused = rig.probe.refused_start.get_or_init(Arc::default);
+        let receiver = rig.idle_waiting_delegate(rig.root().await).await;
+        let (accepted, proceed) = rig.kernel.sessions.dispatch_pause().arm(receiver);
+        let send = retry_person_send_input(&rig, receiver, "!fail thread busy");
+        accepted.await.unwrap();
+        let turn = retry_owner(&rig, receiver).await.turn.unwrap().turn;
+        *refused.lock() = Some(turn);
+        proceed.send(()).unwrap();
+        assert!(matches!(send.await.unwrap().unwrap(), ResponseBody::TurnStarted { turn: id } if id == turn));
+        rig.turn_ended(receiver, turn).await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let record = fleet_store::turns::get(&db, receiver, turn).unwrap().unwrap();
+        assert!(matches!(record.outcome, Some(fleet_core::event::TurnOutcome::Failed { message, retryable: false }) if message.contains("thread busy")));
+        assert!(!db.prepare("SELECT 1 FROM broker_delivery_owner_operations WHERE person_turn = ?1").unwrap().exists([turn.as_uuid()]).unwrap());
+        wait_for("refused key released", || async {
+            rig.inner().state.lock().person_receipts.is_empty().then_some(())
+        }).await;
+        rig.kernel.shutdown().await;
+    })).await.unwrap();
+}
+
+#[tokio::test]
+async fn person_send_replays_after_a_missing_reply() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let (accepted, proceed) = rig.kernel.sessions.dispatch_pause().arm(receiver);
+        let send = retry_person_send(&rig, receiver);
+        accepted.await.unwrap();
+        let turn = retry_owner(&rig, receiver).await.turn.unwrap().turn;
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+        proceed.send(()).unwrap();
+        rig.finish_start_batch(receiver, turn).await;
+        rig.end_person_send_wait(receiver).await;
+        rig.kernel.sessions.stop(receiver).await.unwrap();
+        wait_for("the receiver can take ordinary sends", || async {
+            rig.delegation_settled(root, receiver).await.then_some(())
+        })
+        .await;
+        rig.restart().await;
+        rig.resume(receiver).await;
+        rig.actor_idle(receiver).await;
+        assert!(!rig.inner().state.lock().runs.contains_key(&receiver));
+        let inputs = delivery_input_count(rig.inner(), receiver).await;
+        let first = retry_person_send(&rig, receiver);
+        let second = retry_person_send(&rig, receiver);
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(delivery_input_count(rig.inner(), receiver).await, inputs);
+        for retry in [first, second] {
+            let result = retry.unwrap().unwrap();
+            assert!(matches!(result, ResponseBody::TurnStarted { turn: id } if id == turn));
+        }
+        let error = retry_person_send_input(&rig, receiver, "different")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message.contains("operation_mismatch"));
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_send_expires_seven_days_after_end() {
+    use crate::scheduled::Clock;
+    use fleet_protocol::response::TurnReplay;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        sessions.park(receiver).await.unwrap();
+        let (starting, start) = sessions.local_end_batch_gate().arm(receiver);
+        let ResponseBody::TurnStarted { turn } = retry_person_send(&rig, receiver)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected a turn");
+        };
+        let check = async |state| {
+            let reply = person_send_input(&rig, receiver, TurnInput::text("!wait"), true).await.unwrap().unwrap();
+            assert_eq!(reply, ResponseBody::TurnReplayed { turn, state });
+        };
+        starting.await.unwrap();
+        check(TurnReplay::Running).await;
+        start.send(()).unwrap();
+        rig.finish_start_batch(receiver, turn).await;
+        check(TurnReplay::Running).await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let ended = || {
+            db.query_row(
+                "SELECT person_ended_at FROM broker_delivery_owner_operations WHERE person_turn = ?1",
+                [turn.as_uuid()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ended(), None);
+        let running = sessions.get(receiver).await.unwrap();
+        let (published, resume) = sessions.turn_idle_pause().arm(receiver);
+        tokio::join!(rig.end_person_send_wait(receiver), async {
+            published.await.unwrap();
+            sessions.show_replay_row(receiver, Some(Box::new(running)));
+            check(TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed }).await;
+            sessions.show_replay_row(receiver, None);
+            resume.send(()).unwrap();
+        });
+        let end = ended().unwrap();
+        let session = receiver;
+        let hit = crate::sessions::UsageLimitHit {
+            session,
+            turn: TurnId::new(),
+            stop_at: Timestamp::now(),
+            resets_at: Some(Timestamp::now().0 / 1000 + 3600),
+            limit_kind: fleet_core::model::UsageLimitKind::Account,
+            endpoint: None,
+            short_retry_after: false,
+        };
+        rig.kernel.scheduled.mark_usage_limit(hit);
+        rig.kernel.scheduled.usage_limited(hit);
+        let snapshot = || {
+            (
+                fleet_store::sessions::get(&db, session).unwrap().unwrap(),
+                fleet_store::scheduled::open(&db).unwrap(),
+                fleet_store::broker_delivery::owner_snapshot(&db, session)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        wait_for("scheduled resume", || async {
+            (!snapshot().1.is_empty()).then_some(())
+        })
+        .await;
+        let before = snapshot();
+        for _ in 0..2 {
+            let reply = retry_person_send(&rig, session).await.unwrap().unwrap();
+            assert!(matches!(reply, ResponseBody::TurnStarted { turn: id } if id == turn));
+            check(TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed }).await;
+            assert_eq!(snapshot(), before);
+            rig.inner().state.lock().person_receipts.clear();
+        }
+        db.execute("UPDATE turns SET native_end = '\"Local\"' WHERE turn_id = ?1", [turn.as_uuid()]).unwrap();
+        check(TurnReplay::EndUnknown).await;
+        let clock = ManualClock::new(Timestamp(0));
+        for advance in [167, 1] {
+            clock.advance(Duration::from_hours(advance));
+            db.execute(
+                "UPDATE broker_delivery_owner_operations SET person_ended_at = ?1 WHERE person_turn = ?2",
+                rusqlite::params![end - clock.now().0, turn.as_uuid()],
+            )
+            .unwrap();
+            rig.inner().state.lock().person_receipts.clear();
+            let result = retry_person_send(&rig, receiver).await.unwrap().unwrap();
+            let ResponseBody::TurnStarted { turn: replay } = result else {
+                panic!("expected a turn");
+            };
+            assert_eq!(replay == turn, advance == 167);
+        }
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM broker_delivery_owner_operations WHERE person_key IS NOT NULL",
+            [], |row| row.get::<_, u32>(0),
+        ).unwrap(), 1);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_send_checks_crash_receipts_before_routing() {
+    use super::person_send::PersonSendResponse;
+    use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
+    use fleet_store::broker_delivery::cutover;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let (record, wait) = {
+            let state = rig.inner().state.lock();
+            let run = &state.runs[&receiver];
+            (run.rec.clone(), run.wait_completion.clone().unwrap())
+        };
+        let snapshot = || {
+            let copy = TempDir::new().unwrap();
+            let paths = Paths::new(copy.path());
+            rusqlite::Connection::open(Paths::new(&rig.home).db)
+                .unwrap()
+                .execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()])
+                .unwrap();
+            copy
+        };
+        let before = snapshot();
+        let (claimed, accept) = rig.inner().gates.person_wake_claimed.arm(receiver);
+        let (accepted, dispatch) = rig.kernel.sessions.dispatch_pause().arm(receiver);
+        let send = retry_person_send(&rig, receiver);
+        claimed.await.unwrap();
+        let reserved = snapshot();
+        accept.send(()).unwrap();
+        accepted.await.unwrap();
+        let committed = snapshot();
+        let unsent = snapshot();
+        let turn = retry_owner(&rig, receiver).await.turn.unwrap().turn;
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+        dispatch.send(()).unwrap();
+        rig.finish_start_batch(receiver, turn).await;
+        rig.kernel.deps.store.flush().await.unwrap();
+        let sent = snapshot();
+        rig.end_person_send_wait(receiver).await;
+        let ended = snapshot();
+        let missing = snapshot();
+        let local = snapshot();
+        for copy in [&missing, &local] {
+            let db = rusqlite::Connection::open(Paths::new(copy.path()).db).unwrap();
+            assert_eq!(db.execute("UPDATE broker_delivery_owner_operations SET person_verdict = NULL WHERE person_turn = ?1", [turn.as_uuid()]).unwrap(), 1);
+        }
+        rusqlite::Connection::open(Paths::new(local.path()).db).unwrap()
+            .execute("UPDATE turns SET native_end = '\"Local\"' WHERE turn_id = ?1", [turn.as_uuid()]).unwrap();
+        rig.kernel.shutdown().await;
+
+        let db = Paths::new(unsent.path()).db;
+        let store = fleet_store::Store::open(db, fleet_store::StoreConfig::default()).unwrap();
+        let import = cutover::activate_store(&store).await.unwrap();
+        let errors =
+            cutover::recover_generations_after_restart(&store, import, Timestamp::now(), [])
+                .await
+                .unwrap();
+        store.close().await.unwrap();
+        assert_eq!(errors.len(), 0);
+
+        let ctx = RequestCtx {
+            caller: crate::ctx::Caller::Person,
+            meta: RequestMeta::idempotent("stopped-send"),
+            ..RequestCtx::internal()
+        };
+        let mut input = TurnInput::text("!wait");
+        input.meta.set_source(ctx.sent_source(None).unwrap());
+        for (stage, copy) in [
+            ("sent", sent),
+            ("missing", missing),
+            ("local", local),
+            ("ended", ended),
+            ("claimed", reserved),
+            ("committed", committed),
+            ("unsent", unsent),
+            ("before", before),
+        ] {
+            let kernel = open_kernel_with_clock(copy.path(), quiet(), Arc::default(), None).await;
+            let inner = &kernel.broker.inner;
+            let inputs = delivery_input_count(inner, receiver).await;
+            let parked = kernel.sessions.get(receiver).await.unwrap().state == SessionState::Parked;
+            for waiting in [false, true] {
+                if waiting {
+                    let mut run = super::state::Run::new(record.clone());
+                    run.wait_completion = Some(wait.clone());
+                    run.reserve_slot(inner.reservation_issuer.read().as_ref().unwrap());
+                    inner.state.lock().insert_run(run);
+                } else {
+                    inner.state.lock().remove_run(receiver);
+                }
+                let result = kernel
+                    .broker
+                    .send_waiting_continuation(
+                        &ctx,
+                        receiver,
+                        &input,
+                        &SendOptions::default(),
+                        SendTurnIfBusy::Reject,
+                    )
+                    .await;
+                match stage {
+                    "before" | "claimed" | "unsent" if waiting && parked => {
+                        assert!(matches!(result,
+                        Err(error) if error.message.starts_with("receiver_busy:")));
+                    }
+                    "before" | "claimed" | "unsent" => assert!(matches!(result, Ok(None))),
+                    "committed" | "local" => assert!(matches!(result,
+                        Err(error) if !error.not_sent && error.message.contains("not confirmed"))),
+                    _ => assert!(
+                        matches!(result, Ok(Some(PersonSendResponse::Replayed(id))) if id == turn)
+                    ),
+                }
+            }
+            inner.state.lock().remove_run(receiver);
+            assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+            kernel.shutdown().await;
+        }
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_send_reclaims_only_an_undone_key() {
+    use fleet_store::broker_delivery::{WakeReservation, Write};
+    use fleet_store::{StoreError, WriteCmd};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let inputs = delivery_input_count(inner, receiver).await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let open_claim = || {
+            let (json, key, request, turn): (String, Vec<u8>, Vec<u8>, uuid::Uuid) = db
+                .query_row(
+                    "SELECT outcome, person_key, person_request, person_turn
+                     FROM broker_delivery_owner_operations WHERE session_id = ?1
+                       AND kind = 'claim_wake' AND json_valid(outcome)",
+                    [receiver.as_uuid()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            (
+                serde_json::from_str::<WakeReservation>(&json).unwrap(),
+                key,
+                request,
+                turn,
+            )
+        };
+        let (claimed, late) = inner.gates.person_wake_claimed.arm(receiver);
+        let original = retry_person_send(&rig, receiver);
+        claimed.await.unwrap();
+        let first = open_claim();
+        let wake = first.0;
+        let owner = retry_owner(&rig, receiver).await;
+        let mut stale = owner.key;
+        stale.revision -= 1;
+        let refused = inner
+            .deps
+            .store
+            .write(WriteCmd::BrokerDelivery(Box::new(Write::UndoWake {
+                operation: uuid::Uuid::now_v7(),
+                wake,
+                owner: stale,
+            })))
+            .await;
+        assert!(matches!(refused, Err(StoreError::Refused(_))));
+        assert_eq!(open_claim(), first);
+        assert_eq!(retry_owner(&rig, receiver).await, owner);
+
+        inner.restore_continuation(&wake, None).await.unwrap();
+        let jobs = inner.undo_wake_locked(&mut inner.state.lock(), receiver, wake.reservation);
+        assert!(jobs.is_empty());
+        assert!(
+            db.query_row(
+                "SELECT outcome = 'unused' AND person_key IS NULL AND person_request IS NULL
+                    AND person_turn IS NULL AND person_verdict IS NULL AND person_ended_at IS NULL
+             FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                [wake.operation],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
+        inner.state.lock().person_receipts.clear();
+        let (reclaimed, submit) = inner.gates.person_wake_claimed.arm(receiver);
+        let left = retry_person_send(&rig, receiver);
+        let right = retry_person_send(&rig, receiver);
+        reclaimed.await.unwrap();
+        wait_for("both callers joined the new claim", || async {
+            let state = inner.state.lock();
+            let receipt = state.person_receipts.values().next()?;
+            (Arc::strong_count(receipt) >= 4).then_some(())
+        })
+        .await;
+        let second = open_claim();
+        assert_ne!(second.0.reservation, wake.reservation);
+        assert_eq!(second.1, first.1);
+        assert_eq!(second.2, first.2);
+        assert_ne!(second.3, first.3);
+        let replacement = retry_owner(&rig, receiver).await;
+        late.send(()).unwrap();
+        assert!(original.await.unwrap().is_err());
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs);
+        assert_eq!(retry_owner(&rig, receiver).await, replacement);
+        assert_eq!(open_claim(), second);
+        submit.send(()).unwrap();
+        for send in [left, right] {
+            let result = send.await.unwrap().unwrap();
+            assert!(
+                matches!(result, ResponseBody::TurnStarted { turn } if turn.as_uuid() == second.3)
+            );
+        }
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs + 1);
+        let claims: u32 = db
+            .query_row(
+                "SELECT count(*) FROM broker_delivery_owner_operations
+             WHERE session_id = ?1 AND kind = 'claim_wake' AND sequence >
+                   (SELECT sequence FROM broker_delivery_owner_operations WHERE operation_id = ?2)",
+                rusqlite::params![receiver.as_uuid(), wake.operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claims, 1);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_person_send_restores_wait_on_mailbox_close() {
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
@@ -10806,6 +11479,20 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
         assert_eq!(restored.key.reservation, before.key.reservation);
         assert!(!restored.slot_held);
         assert!(inner.state.lock().runs[&receiver].reservation.is_none());
+        let replay = retry_person_send_input(&rig, receiver, "message across park")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(replay.unsent_cause, error.unsent_cause);
+        let conflict = retry_person_send(&rig, receiver)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(conflict.message.contains("operation_mismatch"));
+        inner.state.lock().person_receipts.clear();
+        let next = retry_person_send(&rig, receiver).await.unwrap().unwrap();
+        assert!(matches!(next, ResponseBody::TurnStarted { .. }));
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs + 1);
         rig.kernel.shutdown().await;
     }))
     .await
@@ -10833,6 +11520,142 @@ async fn delivery_input_count(inner: &Inner, receiver: SessionId) -> u32 {
         })
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_open_failure() {
+    cold_person_open_error(false, false).await;
+}
+
+#[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_open_timeout() {
+    cold_person_open_error(true, false).await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn cutover_cold_person_send_restores_wait_on_attachment_rollback_error() {
+    cold_person_open_error(false, true).await;
+}
+
+async fn cold_person_open_error(timeout: bool, rollback: bool) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let receiver = rig.idle_waiting_delegate(root).await;
+    rig.kernel.sessions.park(receiver).await.unwrap();
+    let inner = rig.inner();
+    let before = retry_owner(&rig, receiver).await;
+    let (opening, proceed) = rig.probe.opening.arm(receiver);
+    let mut input = TurnInput::text("after parking");
+    let staged = if rollback {
+        let store = rig.kernel.sessions.attachment_store();
+        let file = store
+            .stage(receiver, "note.txt".into(), vec![1])
+            .await
+            .unwrap();
+        input
+            .attachments
+            .push(fleet_core::attachment::AttachmentRequest::new(&file.path));
+        Some(file.path)
+    } else {
+        None
+    };
+    let send = retry_person_turn(&rig, receiver, input);
+    tokio::time::timeout(WAIT, opening).await.unwrap().unwrap();
+    if let Some(path) = staged {
+        std::fs::File::create_new(path).unwrap();
+        *rig.probe.refuse_open_launch.lock() = Some(receiver);
+    } else if !timeout {
+        *rig.probe.fail_open.lock() = Some(receiver);
+    }
+    if timeout {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::time::resume();
+    } else {
+        proceed.send(()).unwrap();
+    }
+    let error = tokio::time::timeout(WAIT, send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(!error.not_sent, "{error:?}");
+    if timeout {
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+    } else if rollback {
+        assert!(error.message.contains("attachment rollback"), "{error:?}");
+    } else {
+        assert!(error.message.contains("open failed in test"));
+    }
+    wait_for_wake_restore(inner, receiver).await;
+    let restored = retry_owner(&rig, receiver).await;
+    assert_eq!(restored.turn, before.turn);
+    assert_eq!(restored.wait, before.wait);
+    assert_eq!(restored.key.reservation, before.key.reservation);
+    assert!(!restored.slot_held);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_cold_person_send_keeps_slot_after_lost_dispatch_reply() {
+    lost_dispatch_reply(false).await;
+}
+
+#[tokio::test]
+async fn cutover_stop_during_lost_dispatch_reply_undo() {
+    lost_dispatch_reply(true).await;
+}
+
+async fn lost_dispatch_reply(stop_during_undo: bool) {
+    use fleet_store::broker_delivery::OwnerPhase;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig
+            .delegate(root, "fake:chunks=1,steer=1,dispatch_gate=1", "!wait")
+            .await;
+        rig.long_delegate(receiver).await;
+        rig.end_person_send_wait(receiver).await;
+        rig.kernel.sessions.park(receiver).await.unwrap();
+        let inner = rig.inner();
+        let inputs = delivery_input_count(inner, receiver).await;
+        let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let (probing, proceed) = inner.gates.wake_probing.arm(receiver);
+        let send = retry_person_send_input(&rig, receiver, "first input after parking");
+        let attempt = attempts.recv().await.unwrap();
+        let accepted = retry_owner(&rig, receiver).await;
+        assert_eq!(accepted.phase, OwnerPhase::Submitting);
+        assert_eq!(accepted.turn.unwrap().turn, attempt.turn);
+        assert_eq!(delivery_input_count(inner, receiver).await, inputs + 1);
+        drop(attempt.reply);
+        let error = send.await.unwrap().unwrap_err();
+        assert!(!error.not_sent, "{error:?}");
+        assert_eq!(error.message, "session closed");
+        probing.await.unwrap();
+        let mut proceed = Some(proceed);
+        if !stop_during_undo {
+            proceed.take().unwrap().send(()).unwrap();
+            wait_for_undo_exit(inner, receiver).await;
+        }
+        let current = retry_owner(&rig, receiver).await;
+        assert_eq!(current.phase, OwnerPhase::Unresolved);
+        assert_eq!(current.turn, accepted.turn);
+        assert_eq!(current.key, accepted.key);
+        assert!(current.slot_held);
+        assert!(inner.state.lock().runs[&receiver].matches_owner(current.key));
+        rig.kernel.sessions.stop(receiver).await.unwrap();
+        wait_for_retry_settlement(&rig, root, receiver).await;
+        drop(proceed);
+        assert!(!retry_owner(&rig, receiver).await.slot_held);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -11617,7 +12440,22 @@ async fn cutover_person_restore_outlives_the_caller() {
             ) => panic!("send returned before restore"),
             reached = undoing => reached.unwrap(),
         }
+        let native = native_start(&rig, receiver).await;
+        let (waiting, _) = inner.gates.wake_waiting.arm(receiver);
+        let output = rig.home.join("wake-retry");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&output).unwrap())
+            .with_ansi(false)
+            .finish();
+        let capture = tracing::subscriber::set_default(subscriber);
         proceed.send(()).unwrap();
+        waiting.await.unwrap();
+        drop(capture);
+        let warnings = std::fs::read_to_string(output).unwrap();
+        assert!(warnings.lines().any(|line| line.contains("receiver_busy")
+            && line.contains("failures=1")
+            && line.contains(&receiver.to_string())));
+        native_end(&rig, receiver, native).await;
         wait_for("the reservation is released", || async {
             inner.state.lock().runs[&receiver]
                 .reservation
@@ -11638,15 +12476,28 @@ async fn cutover_person_restore_outlives_the_caller() {
 
 #[tokio::test]
 async fn cutover_ordinary_wait_restores_person_wake_after_native_end() {
-    person_wake_after_native_end(false).await;
+    person_wake_after_native_end(false, false).await;
 }
 
 #[tokio::test]
 async fn cutover_refused_close_restores_person_wake_after_native_end() {
-    person_wake_after_native_end(true).await;
+    person_wake_after_native_end(true, false).await;
 }
 
-async fn person_wake_after_native_end(refuse_close: bool) {
+#[tokio::test]
+async fn cutover_shutdown_drops_queued_wake_probe() {
+    person_wake_after_native_end(false, true).await;
+}
+
+async fn wait_for_undo_exit(inner: &Inner, receiver: SessionId) {
+    wait_for("wake undo unregistered", || async {
+        let state = inner.state.lock();
+        state.runs[&receiver].wake_undo.is_none().then_some(())
+    })
+    .await;
+}
+
+async fn person_wake_after_native_end(refuse_close: bool, shutdown: bool) {
     use fleet_protocol::request::{SendOptions, SendTurnIfBusy, SessionStateKind};
 
     Box::pin(tokio::time::timeout(WAIT, async {
@@ -11659,6 +12510,7 @@ async fn person_wake_after_native_end(refuse_close: bool) {
         let before = retry_owner(&rig, receiver).await;
         assert!(inner.state.lock().runs[&receiver].background_wait.is_none());
         let (claimed, proceed) = inner.gates.person_wake_claimed.arm(receiver);
+        let (waiting, _) = inner.gates.wake_waiting.arm(receiver);
         let ctx = RequestCtx::internal();
         let send = rig.kernel.handle(
             &ctx,
@@ -11682,9 +12534,48 @@ async fn person_wake_after_native_end(refuse_close: bool) {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::StateMismatch);
         assert!(error.not_sent);
+        waiting.await.unwrap();
         let reserved = retry_owner(&rig, receiver).await;
         assert!(reserved.slot_held);
         assert_eq!(reserved.provider_fence, Some(native.as_uuid()));
+        if shutdown {
+            use tokio::sync::oneshot;
+
+            let (probing, proceed) = inner.gates.wake_probing.arm(receiver);
+            let mut readers = Vec::new();
+            for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+                let (leased, ready) = oneshot::channel();
+                let (release, hold) = oneshot::channel::<()>();
+                let store = inner.deps.store.clone();
+                let reader = tokio::spawn(async move {
+                    store
+                        .read(move |_| {
+                            let _ = leased.send(());
+                            let _ = hold.blocking_recv();
+                            Ok(())
+                        })
+                        .await
+                });
+                readers.push((release, reader));
+                ready.await.unwrap();
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tokio::time::resume();
+            probing.await.unwrap();
+            let (reading, _) = inner.gates.wake_reading.arm(receiver);
+            proceed.send(()).unwrap();
+            reading.await.unwrap();
+            inner.deps.shutdown.cancel();
+            wait_for_undo_exit(inner, receiver).await;
+            for (release, reader) in readers {
+                release.send(()).unwrap();
+                reader.await.unwrap().unwrap();
+            }
+            assert!(retry_owner(&rig, receiver).await.slot_held);
+            rig.kernel.shutdown().await;
+            return;
+        }
         if refuse_close {
             let (closing, refuse) = rig.probe.close_without_exit.arm(receiver);
             *refusal.lock() = Some(receiver);
@@ -16229,6 +17120,345 @@ async fn busy_codex_notice_while_fleet_tool_call_is_in_flight() {
 }
 
 #[tokio::test]
+async fn busy_codex_keeps_the_command_and_accepts_a_late_report_once() {
+    busy_codex_command("echo").await;
+}
+
+#[tokio::test]
+async fn busy_codex_requeues_only_unread_reports_after_completion() {
+    busy_codex_command("unread").await;
+    busy_codex_command("read").await;
+}
+
+#[tokio::test]
+async fn busy_codex_delivers_once_after_a_slow_release_commit() {
+    busy_codex_command("slow").await;
+}
+
+#[tokio::test]
+async fn busy_codex_keeps_an_interrupted_report_fenced() {
+    busy_codex_command("interrupt").await;
+}
+
+#[tokio::test]
+async fn busy_codex_accepts_an_echo_immediately_before_completion() {
+    busy_codex_command("race").await;
+}
+
+async fn busy_codex_command(case: &str) {
+    use fleet_core::event::{EventKind, Provenance, ToolStatus, TurnOutcome};
+    use fleet_store::broker_delivery::{GenerationId, steer};
+
+    tokio::time::timeout(
+        WAIT + Duration::from_mins(6),
+        Box::pin(async {
+            let rig = Rig::new().await;
+            let root = rig
+                .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
+                .await;
+            enable_cutover(&rig).await;
+            rig.set_notice_quiet(0).await;
+            let inner = rig.inner();
+            let store = &inner.deps.store;
+            let mut steers = rig.probe.gate_report_steers();
+            let (transport, mut sends) = tokio::sync::mpsc::unbounded_channel();
+            *rig.probe.dispatch.lock() = Some(transport);
+            let agent = "fake:steer=1,dispatch_gate=1,local_ack=1,report_steer_gate=1";
+            let (parent, turn) = tokio::join!(rig.delegate(root, agent, "run a command"), async {
+                let start = retry_dispatch(&mut sends).await;
+                start.reply.send(Ok(())).unwrap();
+                rig.probe
+                    .sink(start.session)
+                    .emit(EventKind::TurnStarted {
+                        turn: start.turn,
+                        provenance: Provenance::Human,
+                    })
+                    .await
+                    .unwrap();
+                start.turn
+            });
+            let sink = rig.probe.sink(parent);
+            let mut command = projected_tool(ToolStatus::Running);
+            command.turn = Some(turn);
+            if let ItemBody::ToolCall(tool) = &mut command.body {
+                tool.kind = fleet_core::event::ToolKind::Execute;
+            }
+            sink.emit(EventKind::ItemUpserted {
+                item: command.clone(),
+            })
+            .await
+            .unwrap();
+            let finish_child = async || {
+                let child = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
+                let SessionState::Running { turn: active } = rig.state(child).await else {
+                    panic!("child must have a running turn")
+                };
+                rig.end_person_send_turn(child, active).await;
+                wait_for("child report queued", || async {
+                    rig.queued(parent).contains(&child).then_some(())
+                })
+                .await;
+                child
+            };
+            let child = finish_child().await;
+            let report = GenerationId {
+                parent,
+                child,
+                generation: 1,
+            };
+            advance_retry_time(Duration::from_secs(31)).await;
+            let first = steers.recv().await.unwrap();
+            assert_eq!(first.turn, turn);
+            first.reply.send(Ok(())).unwrap();
+            rig.finish_start_batch(parent, turn).await;
+            if matches!(case, "read" | "unread") {
+                let reader = if case == "read" { parent } else { root };
+                let output = rig
+                    .tool(reader, "fleet_delegate_output", json!({"delegate": child}))
+                    .await;
+                assert_eq!(output["result_generation"], 1);
+            }
+            let later = if matches!(case, "echo" | "unread") {
+                Some(finish_child().await)
+            } else {
+                None
+            };
+            advance_retry_time(Duration::from_secs(46)).await;
+            rig.finish_start_batch(parent, turn).await;
+            advance_retry_time(Duration::from_secs(254)).await;
+            if inner
+                .state
+                .lock()
+                .runs
+                .get(&parent)
+                .is_some_and(|run| run.delivery_teardown.is_some())
+            {
+                rig.wait_state(parent, &SessionState::Parked).await;
+            }
+            assert_eq!(rig.state(parent).await, SessionState::Running { turn });
+            assert!(steers.try_recv().is_err());
+            assert!(accepted_test_report(store, report).await.is_none());
+            let pending = store
+                .read(|conn| steer::pending(conn, None, 10))
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0.steer, first.steer.as_uuid());
+            assert_eq!(pending[0].1, steer::Pending::Submitted);
+            if let ItemBody::ToolCall(tool) = &mut command.body {
+                tool.status = ToolStatus::Completed;
+            }
+            sink.emit(EventKind::ItemUpserted { item: command })
+                .await
+                .unwrap();
+            if let Some(second) = later.filter(|_| case == "echo") {
+                for _ in 0..2 {
+                    sink.send(HarnessEvent::SteerEcho {
+                        turn,
+                        steer: first.steer,
+                    })
+                    .await
+                    .unwrap();
+                }
+                let next = steers.recv().await.unwrap();
+                assert_eq!(next.turn, turn);
+                assert_ne!(next.steer, first.steer);
+                next.reply.send(Ok(())).unwrap();
+                sink.send(HarnessEvent::SteerEcho {
+                    turn,
+                    steer: next.steer,
+                })
+                .await
+                .unwrap();
+                for (id, steer) in [
+                    (report, first.steer),
+                    (
+                        GenerationId {
+                            child: second,
+                            ..report
+                        },
+                        next.steer,
+                    ),
+                ] {
+                    let receipt =
+                        wait_for("one exact acceptance", || accepted_test_report(store, id)).await;
+                    assert_eq!(receipt.reports, [id]);
+                    assert_eq!(receipt.target.steer, Some(steer.as_uuid()));
+                }
+            }
+            let end = |turn| {
+                sink.emit(EventKind::TurnEnded {
+                    turn,
+                    outcome: if case == "interrupt" {
+                        TurnOutcome::Interrupted
+                    } else {
+                        TurnOutcome::Completed
+                    },
+                    usage: None,
+                })
+            };
+            let mut answer = projected_tool(ToolStatus::Completed);
+            answer.turn = Some(turn);
+            answer.body = ItemBody::Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "answer".into(),
+                }],
+            };
+            let mut item = answer.id;
+            sink.emit(EventKind::ItemUpserted {
+                item: answer.clone(),
+            })
+            .await
+            .unwrap();
+            if case == "race" {
+                sink.send(HarnessEvent::SteerEcho {
+                    turn,
+                    steer: first.steer,
+                })
+                .await
+                .unwrap();
+            }
+            if case == "slow" {
+                use fleet_store::WriteCmd;
+
+                let sessions = &rig.kernel.sessions;
+                let (ending, proceed) = sessions.turn_settlement_gate().arm(parent);
+                let (past_release, finish) = sessions.turn_end_pause().arm(parent);
+                end(turn).await.unwrap();
+                ending.await.unwrap();
+                store.write(WriteCmd::Batch(Vec::new())).await.unwrap();
+                let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                proceed.send(()).unwrap();
+                // The release started before this pause; its write cannot
+                // commit while the transaction above is open.
+                past_release.await.unwrap();
+                tokio::task::yield_now().await;
+                advance_retry_time(Duration::from_secs(6)).await;
+                let identity = pending[0].0;
+                let resolution = store
+                    .read(move |conn| steer::resolution(conn, identity))
+                    .await
+                    .unwrap();
+                assert_eq!(resolution, None);
+                assert!(inner.state.lock().notices[&parent].delivering);
+                assert!(sends.try_recv().is_err());
+                db.execute_batch("COMMIT").unwrap();
+                finish.send(()).unwrap();
+            } else {
+                end(turn).await.unwrap();
+            }
+            if matches!(case, "unread" | "slow") {
+                let wake = retry_dispatch(&mut sends).await;
+                assert_eq!(wake.session, parent);
+                let [ContentBlock::Text { text }] = wake.input.content.as_slice() else {
+                    panic!("expected the normal report text")
+                };
+                assert_eq!(
+                    text.lines().next(),
+                    Some("This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.")
+                );
+                for id in [Some(child), later].into_iter().flatten() {
+                    assert_eq!(text.matches(&format!("({id}) finished:")).count(), 1);
+                }
+                wake.reply.send(Ok(())).unwrap();
+                sink.emit(EventKind::TurnStarted {
+                    turn: wake.turn,
+                    provenance: Provenance::DelegateNotice { child },
+                })
+                .await
+                .unwrap();
+                rig.finish_start_batch(parent, wake.turn).await;
+                for id in [Some(child), later].into_iter().flatten() {
+                    let receipt = accepted_test_report(
+                        store,
+                        GenerationId {
+                            child: id,
+                            ..report
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(receipt.target.turn, wake.turn);
+                    assert_eq!(receipt.target.steer, None);
+                }
+                let third = finish_child().await;
+                let mut wait = projected_tool(ToolStatus::Running);
+                wait.turn = Some(wake.turn);
+                if let ItemBody::ToolCall(tool) = &mut wait.body {
+                    tool.name = fleet_core::event::NATIVE_WAIT_TOOL.into();
+                }
+                sink.emit(EventKind::ItemUpserted { item: wait })
+                    .await
+                    .unwrap();
+                let next = steers.recv().await.unwrap();
+                assert_eq!(next.turn, wake.turn);
+                next.reply.send(Ok(())).unwrap();
+                sink.send(HarnessEvent::SteerEcho {
+                    turn: wake.turn,
+                    steer: next.steer,
+                })
+                .await
+                .unwrap();
+                let id = GenerationId {
+                    child: third,
+                    ..report
+                };
+                let receipt = wait_for("native wait acceptance", || {
+                    accepted_test_report(store, id)
+                })
+                .await;
+                assert_eq!(receipt.reports, [id]);
+                answer.id = fleet_core::ItemId::new();
+                item = answer.id;
+                answer.turn = Some(wake.turn);
+                sink.emit(EventKind::ItemUpserted { item: answer })
+                    .await
+                    .unwrap();
+                end(wake.turn).await.unwrap();
+            }
+            tokio::select! {
+                Some(_) = sends.recv() => panic!("unexpected second input"),
+                () = wait_for_retry_settlement(&rig, root, parent) => {}
+            }
+            let record = retry_generation(&rig, root, parent).await.record;
+            if case == "interrupt" {
+                assert_eq!(record.status, DelegationStatus::Stopped);
+            } else {
+                assert_eq!(record.status, DelegationStatus::Completed);
+                assert_eq!(record.latest_result().unwrap().item, Some(item));
+            }
+            assert!(sends.try_recv().is_err() && steers.try_recv().is_err());
+            if case == "race" {
+                assert_eq!(
+                    accepted_test_report(store, report)
+                        .await
+                        .unwrap()
+                        .target
+                        .steer,
+                    Some(first.steer.as_uuid())
+                );
+            }
+            if matches!(case, "read" | "interrupt") {
+                assert!(accepted_test_report(store, report).await.is_none());
+            }
+            let unresolved = store
+                .read(move |conn| steer::unresolved(conn, parent, None, 10))
+                .await
+                .unwrap();
+            assert_eq!(
+                unresolved,
+                Vec::from_iter((case == "interrupt").then_some(report))
+            );
+            rig.kernel.shutdown().await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_busy_codex_fences_exact_reports_before_transport() {
     use fleet_store::broker_delivery::steer;
 
@@ -17333,7 +18563,21 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         .unwrap();
     let mut item = projected_tool(ToolStatus::AwaitingApproval);
     let mut final_item = projected_tool(ToolStatus::Running);
-    let other = projected_tool(ToolStatus::Denied);
+    let mut other = projected_tool(ToolStatus::Denied);
+    let foreign = SessionId::new();
+    let printed = format!("{foreign}.{}", "a1".repeat(32));
+    let clean = format!("{foreign}.[redacted]");
+    for raw in [&mut item, &mut final_item, &mut other] {
+        let ItemBody::ToolCall(call) = &mut raw.body else {
+            unreachable!()
+        };
+        call.output = Some(printed.clone());
+        call.input = json!({"args": [printed]});
+    }
+    let check = |call: &fleet_core::event::ToolCall| {
+        assert_eq!(call.output.as_deref(), Some(clean.as_str()));
+        assert_eq!(call.input, json!({"args": [clean]}));
+    };
     let [id, final_id, other_id] = [item.id, final_item.id, other.id];
     for raw in [&item, &final_item] {
         sink.emit(EventKind::ItemUpserted { item: raw.clone() })
@@ -17344,7 +18588,7 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         matches!(event,
         EventBody::Session { event, .. } if event.session == session && matches!(&event.kind,
             EventKind::ItemUpserted { item } if item.id == id && matches!(&item.body,
-                ItemBody::ToolCall(call) if call.status == status)))
+                ItemBody::ToolCall(call) if { check(call); call.status == status })))
     };
     restart_event(&mut sub, |event| {
         is_status(event, final_id, ToolStatus::Running)
@@ -17373,6 +18617,15 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         .unwrap()
         .unwrap();
     let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    for tool in [id, final_id, other_id] {
+        let row = fleet_store::items::get(&db, session, tool)
+            .unwrap()
+            .unwrap();
+        let ItemBody::ToolCall(call) = &row.item.body else {
+            panic!("expected tool row")
+        };
+        check(call);
+    }
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     store.try_write_nowait(WriteCmd::Batch(Vec::new())).unwrap();
     wait_for("the writer to take the blocked command", || async {
@@ -17465,6 +18718,7 @@ async fn approval_projection_full_store_keeps_raw_transcript_and_automatic_allow
         let ItemBody::ToolCall(call) = &row.body else {
             panic!("expected stored tool")
         };
+        check(call);
         call.status
     });
     assert_eq!(
@@ -17768,6 +19022,7 @@ impl Rig {
                 status: fleet_core::model::DelegationStatus::Completed,
                 title: "late".into(),
                 reason: None,
+                retried: false,
                 timing: ReportTiming::Queued(self.inner().deps.clock.now()),
                 busy_steer_at: super::state::NoticeEntry::busy_deadline(
                     at,
@@ -18789,14 +20044,31 @@ fn retry_person_send_input(
     child: SessionId,
     text: &str,
 ) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
+    retry_person_turn(rig, child, TurnInput::text(text))
+}
+
+fn retry_person_turn(
+    rig: &Rig,
+    child: SessionId,
+    input: TurnInput,
+) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
+    person_send_input(rig, child, input, false)
+}
+
+fn person_send_input(
+    rig: &Rig,
+    child: SessionId,
+    input: TurnInput,
+    replayed_turn_replies: bool,
+) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
     use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
 
     let kernel = Arc::clone(&rig.kernel);
-    let input = TurnInput::text(text);
     tokio::spawn(async move {
         kernel
             .handle(
                 &RequestCtx {
+                    replayed_turn_replies,
                     caller: crate::ctx::Caller::Person,
                     meta: RequestMeta::idempotent("stopped-send"),
                     ..RequestCtx::internal()
