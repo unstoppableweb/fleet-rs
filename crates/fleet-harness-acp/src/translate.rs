@@ -1741,7 +1741,8 @@ mod tests {
         let ItemBody::ToolCall(call) = &item.body else {
             panic!("expected tool call");
         };
-        assert!(call.output == Some(pad + TRUNCATION_MARK));
+        let whole = call.output == Some(pad + TRUNCATION_MARK);
+        assert!(whole);
 
         // The chunk with the rest does not fit; a later short one would.
         let pad = " ".repeat(MAX_ITEM_TEXT - 50);
@@ -1751,7 +1752,8 @@ mod tests {
             n.update(SessionUpdate::AgentMessageChunk(text_chunk(text)), &mut out);
         }
         n.flush_text(&mut out);
-        assert!(upserted_text(&out).last() == Some(&pad));
+        let whole = upserted_text(&out).last() == Some(&pad);
+        assert!(whole);
     }
 
     #[test]
