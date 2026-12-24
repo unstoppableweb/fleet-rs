@@ -16875,11 +16875,12 @@ mod leases {
             .await
             .unwrap();
         assert!(w.kernel.sessions.live_in_project(w.project));
+        let (id, force) = (w.project, false);
         let err = w
             .kernel
             .handle(
                 &RequestCtx::internal(),
-                RequestBody::RemoveProject { id: w.project },
+                RequestBody::RemoveProject { id, force },
             )
             .await
             .unwrap_err();
@@ -16895,7 +16896,7 @@ mod leases {
             .kernel
             .handle(
                 &RequestCtx::internal(),
-                RequestBody::RemoveProject { id: w.project },
+                RequestBody::RemoveProject { id, force },
             )
             .await
             .unwrap_err();
@@ -19594,6 +19595,34 @@ async fn a_parked_plan_is_kept_planning_without_starting_the_agent() {
     let row = rig.kernel.sessions.get(session.id).await.unwrap();
     assert_eq!(row.permission_mode, PermissionMode::Plan);
     assert_eq!(row.pending_plan, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dismissed_stopped_plan_stays_in_history_after_restart() {
+    let mut rig = rig(limits(8, 4), FakeConfig::default()).await;
+    let (session, request) = planned(&rig).await;
+    let id = session.id;
+    rig.kernel.sessions.stop(id).await.unwrap();
+    rig.wait_live(0).await;
+    let body = RequestBody::DismissPlan {
+        session: id,
+        request: request.id,
+    };
+    let ctx = RequestCtx::internal();
+    rig.kernel.handle(&ctx, body.clone()).await.unwrap();
+    let error = rig.kernel.handle(&ctx, body).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    rig.kernel.shutdown().await;
+    rig.kernel = open_kernel(rig.home.path(), limits(8, 4), fake(FakeConfig::default())).await;
+    let detail = rig.kernel.sessions.detail(id).await.unwrap();
+    assert_eq!(detail.session.state, SessionState::Stopped);
+    assert!(detail.session.pending_plan.is_none());
+    assert_eq!(detail.pending_approvals, [] as [ApprovalRequest; 0]);
+    assert!(rig.items(id).await.iter().any(|item| {
+        Some(item.id) == request.item
+            && matches!(&item.body, ItemBody::Plan { markdown, .. }
+            if markdown.as_deref() == request.subject.plan())
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

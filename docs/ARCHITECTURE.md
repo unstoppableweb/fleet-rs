@@ -2561,6 +2561,11 @@ approval.
     opens it, and that open implements once. Keeping planning or a
     dismissal drops the record with the plan (plan mode back). A cold
     answer that read the row before the record was written is refused.
+  - The app offers Dismiss plan only if the daemon advertises
+    `dismiss_plan`. This person-only request takes the cold session slot
+    without waiting and withdraws only the named unanswered plan. A live
+    or opening session, a missing or different plan, or an approval record
+    or claim gives Conflict. There is no fallback to `respond_approval`.
   - A failed park or a failed claim write drops the record, so the plan
     waits for an answer again.
   - If the agent cannot restart (live delegates, background work), the
@@ -4852,9 +4857,10 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
 
 For new transcript items, Fleet replaces the secret in a printed Fleet session
 credential with `[redacted]` before storing or publishing the whole item.
-This applies to complete values from any session. The check does not cover
-text shortened before it reaches this step, the reason a session failed to
-start, or live streaming pieces. A live view can show the value briefly.
+This applies to complete values from any session, so an adapter that shortens
+text first cuts beside a value, never inside it (`cut_end`, `cut_start`). The
+check does not cover the reason a session failed to start or live streaming
+pieces. A live view can show the value briefly.
 
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
@@ -5302,9 +5308,14 @@ updates instead:
   atomically with checking the lease count. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
+  When `HEAD` is detached, one more Git call asks for commits that no branch,
+  tag, stash or known remote branch reaches; a worktree's `HEAD` does not
+  count as a ref. Such commits, or a failed call, refuse the removal. The
+  reflog is not read. Recycle and reuse use the same check.
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
+  It repeats the submodule check directly before the final status.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
@@ -5963,7 +5974,16 @@ Implementation notes:
   `DetachWorktree` deletes only the row; non-forced it is refused while a
   session holds a lease, forced it drains, stops the sessions and detaches.
   `RemoveProject` still requires every worktree, attached ones included, to be
-  detached first.
+  detached first. Before it stops or writes anything it runs
+  `fleet_git::mirror::local_work` and answers `Conflict` with
+  `ProtoError::local_work` when a local ref, a worktree `HEAD` or an index in the
+  mirror has work that no `refs/remotes/*` branch has, or `Conflict` when that
+  cannot be read: a Git error or time-out, a ready project whose mirror is not
+  there, or a registration without a readable `gitdir`. The removal holds the
+  project's prepare lock, then its update lock, from before the check until the
+  mirror is moved: no fetch runs in between. After 10 seconds without them it
+  answers `Conflict`. Only the person's `force` skips the check and the update
+  lock; clients send it only to a daemon with the feature `remove_project.force`.
 
 ## 7. Harness layer (`fleet-harness` + adapters)
 
@@ -11535,6 +11555,11 @@ content**: nothing refers to the other tool's files afterwards.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
+* Explicit removal of a catalog-owned Canopy wrapper preserves the folder
+  at `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Import ignores these
+  folders; the user may delete them by hand. A failed catalog removal
+  restores the original name without replacing another folder. If that
+  fails, the error identifies the preserved folder.
 * Import adds to the catalog only. Only the owner can change project defaults
   (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
   when the user, task or brief requests a per-session override.

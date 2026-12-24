@@ -49,6 +49,8 @@ pub struct ServiceError {
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
     pub unsupported_feature: Option<String>,
+    /// What only a project's mirror has, when that refused its removal.
+    pub local_work: Vec<fleet_core::model::LocalWork>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -80,6 +82,7 @@ impl ServiceError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            local_work: Vec::new(),
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
@@ -172,6 +175,7 @@ impl From<ServiceError> for ProtoError {
             holder: e.holder,
             actual_state: e.actual_state,
             unsupported_feature: e.unsupported_feature,
+            local_work: e.local_work,
         }
     }
 }

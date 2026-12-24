@@ -862,8 +862,12 @@ impl Inner {
     /// Fresh `git status` (the cache may be stale): uncommitted work is
     /// never discarded without `force`.
     pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
-        match fleet_git::status(&self.deps.git, &row.path, Priority::Interactive).await {
-            Ok(st) => refuse_dirty(row, &st),
+        match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
+            Ok((st, _)) => refuse_dirty(row, &st),
+            Err(GitError::RemovalRefused(why)) => Err(ServiceError::conflict(format!(
+                "worktree {} was not recycled: {why}. Use --force to recycle it anyway",
+                row.slug
+            ))),
             // A checkout that is already gone has nothing to lose.
             Err(_) if !tokio::fs::try_exists(&row.path).await.unwrap_or(true) => Ok(()),
             Err(e) => Err(map_git(e)),
@@ -921,6 +925,7 @@ impl Inner {
                             "it is not the checkout that fleet made for this worktree",
                         ));
                     }
+                    Err(GitError::RemovalRefused(why)) => why,
                     Err(e) => format!("could not read git status: {e}"),
                 }
             }

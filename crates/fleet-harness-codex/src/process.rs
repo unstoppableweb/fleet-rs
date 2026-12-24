@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::cut_tail;
 use fleet_harness::EnvInherit;
 use fleet_harness::endpoint::GatewayEnvNames;
 #[cfg(any(not(windows), test))]
@@ -622,16 +623,12 @@ impl ExitProbe for ChildProbe {
             Err(_) => "still running".to_owned(),
         };
         let tail = self.0.stderr_tail();
-        let tail = tail.trim();
-        if tail.is_empty() {
+        let (tail, cut) = cut_tail(&tail, 1024, self.0.stderr_dropped_bytes() > 0);
+        if tail.is_empty() && !cut {
             return status;
         }
         // Keep the last ~1 KiB, on a char boundary.
-        let mut cut = tail.len().saturating_sub(1024);
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        format!("{status}; stderr: …{}", &tail[cut..])
+        format!("{status}; stderr: …{tail}")
     }
 }
 
@@ -938,7 +935,10 @@ mod tests {
         #[tokio::test]
         async fn child_exit_is_reported_with_status_and_stderr_tail() {
             let dir = tempfile::tempdir().unwrap();
-            let binary = fake_codex(dir.path(), "echo 'fatal: sqlite is locked' >&2; exit 3");
+            // The full buffer starts inside the credential and ends with space.
+            let value = format!("{}.{}", fleet_core::SessionId::new(), "ab".repeat(32));
+            let script = format!("printf '{value} fatal: sqlite is locked%16326s' '' >&2; exit 3");
+            let binary = fake_codex(dir.path(), &script);
             let process = connector()
                 .connect(&profile(&binary, dir.path()))
                 .await
@@ -948,7 +948,7 @@ mod tests {
                 .expect("connection never noticed the exit");
             let reason = process.connection.closed_reason().unwrap();
             assert!(reason.contains("exit"), "{reason}");
-            assert!(reason.contains("fatal: sqlite is locked"), "{reason}");
+            assert!(reason.contains("stderr: …fatal: sqlite is locked"));
             assert!(!process.connection.closed_by_shutdown());
         }
 

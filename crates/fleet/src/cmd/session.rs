@@ -19,6 +19,7 @@ use fleet_core::model::{
 };
 use fleet_core::order::Place;
 use fleet_core::question::{self, Answer, Question, Reply, Unanswered};
+use fleet_core::session_credential::display_text;
 use fleet_core::{Change, ProjectId, RequestId, SessionId, WorktreeId};
 use fleet_protocol::request::RequestBody;
 use fleet_protocol::response::{DispatchRepairOutcome, DispatchRepairResult};
@@ -1133,7 +1134,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(TITLE_CHARS).collect());
+            .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     }
     let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
         client.create_session(request).await
