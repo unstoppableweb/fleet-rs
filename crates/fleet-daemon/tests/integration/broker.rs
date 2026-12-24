@@ -205,7 +205,8 @@ impl HarnessDriver for Flaky {
         if spec.harness.agent.as_deref() == Some("fail-open") {
             return Err(HarnessError::Launch {
                 program: "fake".into(),
-                message: "refusing to start".into(),
+                // As stderr can quote it.
+                message: format!("refusing to start {}.{}", spec.session, "ab".repeat(32)),
             });
         }
         let id = spec.session;
@@ -7758,12 +7759,11 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
         .await;
     assert!(failed);
     assert_eq!(out["error"]["code"], "launch_failed");
-    assert!(
-        out["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("refusing to start")
-    );
+    let clean = |what: &str, text: &str| {
+        let shown = text.contains("refusing to start") && text.contains(".[redacted]");
+        assert!(shown && !text.contains("abababab"), "{what}");
+    };
+    clean("reply", out["error"]["message"].as_str().unwrap());
     let d = wait_for("failed record", || async {
         let d = rig.delegations(root.id).await.pop()?;
         d.status.is_terminal().then_some(d)
@@ -7771,13 +7771,15 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     .await;
     assert_eq!(d.status, DelegationStatus::Failed);
     assert!(d.reason.as_deref().unwrap().starts_with("launch_failed"));
+    clean("delegation", d.reason.as_deref().unwrap());
     rig.reported(root.id, d.child).await;
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!((stats.running, stats.queued, stats.active), (0, 0, 0));
-    assert!(
-        rig.kernel.sessions.get(d.child).await.is_ok(),
-        "the failed session row is kept"
-    );
+    let row = rig.kernel.sessions.get(d.child).await;
+    let SessionState::Failed { reason } = row.expect("the failed session row is kept").state else {
+        panic!("expected a failed session");
+    };
+    clean("stored row", &reason);
 
     // The slot is free again: a good delegate runs.
     let (out, failed) = rig
@@ -7811,6 +7813,7 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     })
     .await;
     assert!(text.contains("finished: failed (launch_failed"), "{text}");
+    clean("notice", &text);
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!(stats.queued, 0);
 }

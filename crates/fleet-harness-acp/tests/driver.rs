@@ -425,7 +425,7 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
     let (_, bare) = value.split_once('.').unwrap();
-    let wrapped = format!("{}\n{}", &bare[..23], &bare[23..]);
+    let wrapped = format!("{}\n{}{:2000}", &bare[..23], &bare[23..], "");
     let agent = mock("mock")
         .max_sessions_per_process(1)
         .env("MOCK_ROUTE_VALUE", format!("crash {value} / {wrapped}"));
@@ -3082,7 +3082,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
     assert!(message.contains("key (API key)"), "{message}");
     driver.shutdown().await;
 
-    for (listed, methods) in [(true, "key (API key)"), (false, "none listed")] {
+    for listed in [true, false] {
         let mut agent = routed_mock("mock").env("MOCK_AUTH_MESSAGE", "auth-marker");
         if listed {
             agent = agent.env("MOCK_AUTH", "1");
@@ -3094,10 +3094,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
         let HarnessError::Auth(message) = error else {
             panic!("expected Auth");
         };
-        assert!(
-            message.contains(&format!("available methods: {methods}")),
-            "missing auth methods"
-        );
+        assert!(!message.contains("available methods"));
         assert!(message.contains("run mock login"));
         assert!(message.contains("session/new") && message.contains("-32000"));
         assert!(!message.contains("auth-marker"));
@@ -3279,6 +3276,8 @@ async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warn
         (notice.code.as_str(), notice.severity),
         ("model_select_failed", Severity::Warning)
     );
+    assert!(notice.message.contains("-32603"));
+    assert!(notice.message.contains("synthetic-settings-private-marker"));
     let events = run_turn(&session, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     driver.shutdown().await;
@@ -5234,10 +5233,16 @@ async fn routed_process_exit_reports_status() {
 
 #[tokio::test]
 async fn routed_rpc_errors_report_the_failed_operation() {
+    let mut gone = mock("gone");
+    gone.command = "/bin/sh".into();
+    gone.args = vec!["-c".into(), "read line".into()];
     let (driver, _) = driver(vec![
+        gone,
         routed_mock("init").env("MOCK_INIT_ERROR", "1"),
         routed_mock("prompt"),
     ]);
+    let gone = open_spec(&driver, spec("gone")).await.err().unwrap();
+    assert!(gone.to_string().contains("ACP connection closed before"));
     let init = open_spec(&driver, routed_spec("init"))
         .await
         .err()

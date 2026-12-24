@@ -1439,6 +1439,8 @@ impl Kernel {
             })?;
             if summary.disposed > 0
                 || summary.recovered > 0
+                || summary.unconfirmed_record_unlinks > 0
+                || summary.retained_records > 0
                 || summary.kept_leftovers > 0
                 || summary.skipped_sessions > 0
                 || summary.refused_subtrees > 0
@@ -1447,6 +1449,8 @@ impl Kernel {
                     disposed = summary.disposed,
                     recovered = summary.recovered,
                     records_cleared = summary.records_cleared,
+                    unconfirmed_record_unlinks = summary.unconfirmed_record_unlinks,
+                    retained_records = summary.retained_records,
                     kept_leftovers = summary.kept_leftovers,
                     skipped_sessions = summary.skipped_sessions,
                     refused_subtrees = summary.refused_subtrees,
@@ -2163,7 +2167,7 @@ impl Kernel {
                 )
                 .await
                 .map(S::Project),
-            R::RemoveProject { id } => {
+            R::RemoveProject { id, force } => {
                 // Sessions bound to a worktree of the project are normally
                 // caught by "the project still has worktrees"; this also
                 // covers ones that are only queued or opening.
@@ -2172,7 +2176,7 @@ impl Kernel {
                         "sessions are live in this project; stop them first",
                     ));
                 }
-                self.projects.remove_as(id, &ctx.caller).await?;
+                self.projects.remove_as(id, force, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)
@@ -2540,6 +2544,12 @@ impl Kernel {
                 .interrupt_from_request(session, scope, admission)
                 .await
                 .map(|()| S::Ok),
+            R::DismissPlan { session, request } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_approval(&auth, session).await?;
+                self.sessions.dismiss_plan(session, request).await?;
+                Ok(S::Ok)
+            }
             R::RespondApproval {
                 session,
                 request,

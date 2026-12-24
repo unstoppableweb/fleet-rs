@@ -163,10 +163,7 @@ pub fn clamp(plan: &str) -> String {
     if plan.len() <= MAX_PLAN_BYTES {
         return plan.to_owned();
     }
-    let mut end = MAX_PLAN_BYTES;
-    while !plan.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = crate::session_credential::cut_end(plan, MAX_PLAN_BYTES);
     format!("{}\n\n[plan cut at {MAX_PLAN_BYTES} bytes]", &plan[..end])
 }
 
