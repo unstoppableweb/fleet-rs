@@ -715,9 +715,7 @@ pub fn render_session_shots(dir: &Path) -> Result<Vec<PathBuf>> {
         },
     );
     app.type_in_composer("");
-    let folder = serde_json::json!({
-        "command": "make build", "cwd": "/work/other", "dangerouslyDisableSandbox": true
-    });
+    let folder = serde_json::json!({"command":"make build","cwd":"/work/other","dangerouslyDisableSandbox":true});
     let unknown = serde_json::json!({"command": "make build", "target": {"name": "staging"}});
     let long = serde_json::json!({"command": "echo item ".repeat(1000)});
     let file = serde_json::json!({"file_path": "src/main.rs", "content": "build();\n".repeat(900)});

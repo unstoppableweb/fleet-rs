@@ -116,7 +116,6 @@ struct ApprovalText {
     plan: Option<String>,
     options: Vec<ApprovalOption>,
     targets: String,
-    files: u32,
     limited: bool,
     main: String,
     warnings: String,
@@ -124,12 +123,11 @@ struct ApprovalText {
     hidden: Option<String>,
 }
 
-fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> ApprovalText {
+fn approval_text(request: &ApprovalRequest, cwd: &Path, open: bool, codex: bool) -> ApprovalText {
     use DecisionEffect::{AllowAlways, AllowOnce, DenyAlways, DenyOnce};
     use serde_json::Value;
     use std::fmt::Write as _;
     const FILE_LIST: usize = 0;
-    // Characters that stay as they are, by the kind of text.
     const LINE: &str = "\"'\\";
     const COMMAND: &str = "\"'\\\n\t";
     const PROSE: &str = "\"'\\\n\t\u{fe0f}";
@@ -178,6 +176,18 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
             let mut fields = Vec::new();
             // Keep even null, false and empty fields: only the tool knows if absence means the same.
             for (key, value) in map {
+                if codex && name == "request_permissions" {
+                    let raw = value.to_string();
+                    let field = escape(&format!("{key}: {raw}"), LINE);
+                    let warn = |label| (label, format!(": {field}"));
+                    match raw.as_str() {
+                        "null" | "false" | "\"\"" | "[]" | "{}" => fields.push(field),
+                        _ if key == "network" => warnings.push(warn("Network access")),
+                        _ if key == "fileSystem" => warnings.push(warn("File access")),
+                        _ => warnings.push(warn("Extra access")),
+                    }
+                    continue;
+                }
                 let raw = value.as_str().filter(|s| !s.is_empty());
                 let mut listed = false;
                 if let Some(items) = value.as_array()
@@ -215,7 +225,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
                     "grantRoot" if raw.is_some() => "Write access",
                     _ if key.ends_with("ermissions") && value.is_object() => "Extra access",
                     _ => {
-                        let fold = listed && !expanded;
+                        let fold = listed && !open;
                         let dest = if fold { &mut omitted } else { &mut fields };
                         dest.push(escape(&format!("{key}: {value}"), LINE));
                         continue;
@@ -231,7 +241,6 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         other => text.main = other.to_string(),
     }
     text.main = escape(&text.main, COMMAND);
-    text.files = u32::try_from(files.len()).unwrap_or(u32::MAX);
     let labels: usize = warnings.iter().map(|(name, _)| name.len() + 1).sum();
     let mut left = 65536usize.saturating_sub(labels);
     let newlines = omitted.len().saturating_sub(text.fields.is_empty().into());
@@ -250,7 +259,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
             let room = left.saturating_sub("4,294,967,295 files are not shown.\n".len());
             end = part.floor_char_boundary(room);
             end = part[..end].rfind('\n').unwrap_or(0);
-        } else if !expanded && preview != FILE_LIST {
+        } else if !open && preview != FILE_LIST {
             end = end.min(part.floor_char_boundary(preview));
         }
         text.limited |= limit;
@@ -277,15 +286,14 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
     if let Some(plan) = &mut text.plan {
         cut(usize::MAX, plan);
     }
-    if text.files > 0 {
-        files.insert(0, super::idle_agents::plural(text.files, "file"));
+    if !files.is_empty() {
+        let count = |no| super::idle_agents::plural(u32::try_from(no).unwrap_or(u32::MAX), "file");
+        files.insert(0, count(files.len()));
         let mut list = files.join("\n");
         if cut(FILE_LIST, &mut list) {
             let missing = files.len() - list.lines().count().max(1);
             let verb = if missing == 1 { "is" } else { "are" };
-            let missing = u32::try_from(missing).unwrap_or(u32::MAX);
-            let count = super::idle_agents::plural(missing, "file");
-            let _ = writeln!(text.warnings, "{count} {verb} not shown.");
+            let _ = writeln!(text.warnings, "{} {verb} not shown.", count(missing));
         }
         text.targets.push_str(&list);
     }
@@ -2266,11 +2274,27 @@ impl SessionView {
         let warning = cx.global::<Theme>().fg_warning;
         let mut body = div().flex_none().flex().flex_col().gap(px(space::TIGHT));
         let reason = div().flex_none().debug_selector(|| "reason".into());
+        body = body.child(reason.child(Field::new(field.clone())));
+        if expanded || text.hidden.is_some() {
+            let note = div().debug_selector(|| "approval-omission".into());
+            let label = text.hidden.map(|msg| note.text_color(warning).child(msg));
+            let word = if expanded { "Show less" } else { "Show all" };
+            let show = Button::new("approval-show-all", word)
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::Secondary)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
+            let line = div().flex().items_center().gap(px(space::INLINE));
+            body = body.child(line.flex_none().children(label).child(show));
+        }
         if !text.warnings.is_empty() {
             let extra = window.viewport_size().height - px(crate::window_state::MIN_HEIGHT);
             let room = px(36.) + extra.max(px(0.));
-            if px(18.) * text.warnings.lines().count() > room {
+            let allow = text.options.iter().any(|option| option.effect.allows());
+            if allow && px(18.) * text.warnings.lines().count() > room {
                 text.options.retain(|option| !option.effect.allows());
+                let note = "Some warnings do not fit here. Make the window larger to allow this.";
+                let line = div().type_xs().debug_selector(|| note.into());
+                body = body.child(line.text_color(warning).child(note));
             }
             let block = div().type_xs().flex_none().text_color(warning).max_h(room);
             let block = block.id(("warnings", hash_of(&id))).overflow_y_scroll();
@@ -2294,18 +2318,6 @@ impl SessionView {
                 .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
                 .children((!text.fields.is_empty()).then_some(text.fields));
             card.input = Some(input.into_any_element());
-        }
-        body = body.child(reason.child(Field::new(field.clone())));
-        if expanded || text.hidden.is_some() {
-            let note = div().debug_selector(|| "approval-omission".into());
-            let label = text.hidden.map(|msg| note.text_color(warning).child(msg));
-            let word = if expanded { "Show less" } else { "Show all" };
-            let show = Button::new("approval-show-all", word)
-                .size(ButtonSize::Compact)
-                .variant(ButtonVariant::Secondary)
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
-            let line = div().flex().items_center().gap(px(space::INLINE));
-            body = body.child(line.flex_none().children(label).child(show));
         }
         (card.field(body), text.options)
     }
@@ -2366,7 +2378,8 @@ impl SessionView {
         let id = request.id;
         let row = self.state.read(cx).model.session(snap.id);
         let cwd = row.map_or(Path::new(""), |row| row.cwd.as_path());
-        let text = approval_text(request, cwd, self.expanded_approval == Some(id));
+        let codex = row.is_some_and(|it| it.harness.kind == fleet_core::model::HarnessKind::Codex);
+        let text = approval_text(request, cwd, self.expanded_approval == Some(id), codex);
         if text.plan.is_some() {
             let mut detail = (!text.name.is_empty()).then(|| text.name.clone());
             if waiting > 1 {
@@ -4036,61 +4049,69 @@ mod tests {
         crate::transcript::sample::approval_for("cargo build")
     }
 
+    use sample::approval_with;
+    use serde_json::json;
     #[test]
     fn approval_marks_wider_access_after_the_command() {
         let cwd = Path::new("/work");
-        let request = sample::approval_with(serde_json::json!({
-            "command": "make", "dangerouslyDisableSandbox": true, "cwd": "/other",
-            "networkApprovalContext": {"host": "demo.test"}, "permissions": {"a": "/out"}
-        }));
-        let text = approval_text(&request, cwd, false);
+        let request = approval_with(json!({"command":"make","dangerouslyDisableSandbox":true,
+            "cwd":"/tmp","networkApprovalContext":{"host":"test"},"permissions":{"a":"/out"}}));
+        let show = |req: &ApprovalRequest, open| approval_text(req, cwd, open, false);
+        let text = show(&request, false);
         assert_eq!(text.main, "make");
-        let words = ["Different working folder", "/other", "/out", "demo.test"];
+        let words = ["folder: \"/tmp\"", "/out", "test", "Sandbox off\n"];
         assert!(words.into_iter().all(|word| text.warnings.contains(word)));
-        assert!(text.warnings.lines().any(|line| line == "Sandbox off"));
-        let same = approval_text(&request, Path::new("/other"), false);
-        assert!(!same.warnings.contains("/other") && same.fields.contains("/other"));
-        let changes = vec![serde_json::json!({"path": "src/main.rs"}); 5000];
-        let input = serde_json::json!({"changes": changes, "grantRoot": "/out"});
-        let text = approval_text(&sample::approval_with(input), cwd, false);
+        let same = approval_text(&request, Path::new("/tmp"), false, false);
+        assert!(!same.warnings.contains("/tmp") && same.fields.contains("/tmp"));
+        let input = json!({"changes":vec![json!({"path":"src/main.rs"});5000],"grantRoot":"/out"});
+        let text = show(&approval_with(input), false);
         assert!(text.limited && text.warnings.contains("Write access: \"/out\""));
         assert!(text.warnings.contains("1,151 files are not shown."));
         assert!(text.options.len() == 2 && text.options[0].effect == DecisionEffect::AllowOnce);
         let huge = "x".repeat(70_000);
-        let mut req = sample::approval_with(serde_json::json!({"grantRoot":huge}));
-        assert_eq!(approval_text(&req, cwd, true).name, "Bash");
+        let mut req = approval_with(json!({"grantRoot":huge}));
+        assert_eq!(show(&req, true).name, "Bash");
         req.options[1].effect = DecisionEffect::DenyAlways;
-        assert_eq!(approval_text(&req, cwd, false).options, req.options[2..]);
+        assert_eq!(show(&req, false).options, req.options[2..]);
         req.options.pop();
-        assert_eq!(approval_text(&req, cwd, true).options, req.options[1..]);
+        assert_eq!(show(&req, true).options, req.options[1..]);
         if let ApprovalSubject::Tool { name, .. } = &mut req.subject {
             *name = "界".repeat(201).into();
         }
-        assert_eq!(approval_text(&req, cwd, true).name, "界".repeat(200));
+        assert_eq!(show(&req, true).name, "界".repeat(200));
         req.subject = ApprovalSubject::Plan { plan: huge };
-        assert!(approval_text(&req, cwd, true).hidden.is_some());
+        assert!(show(&req, true).hidden.is_some());
+        req = approval_with(json!({"fileSystem":{"write":["/out"]},"network":true,
+            "future":true,"none":null,"empty":{},"paths":[],"blank":""}));
+        if let ApprovalSubject::Tool { name, .. } = &mut req.subject {
+            *name = "request_permissions".into();
+        }
+        assert_eq!(show(&req, false).warnings.lines().count(), 1);
+        let warnings = approval_text(&req, cwd, false, true).warnings;
+        assert_eq!(warnings.lines().count(), 3);
+        assert!(warnings.contains("/out") && warnings.contains("future: true"));
     }
 
     #[test]
     fn approval_keeps_unknown_fields_and_nested_values() {
-        let show = |input| approval_text(&sample::approval_with(input), Path::new(""), false);
-        let text = show(serde_json::json!({"path":"a","future":{"targets":[false,null,"",42]}}));
+        let show = |input| approval_text(&approval_with(input), Path::new(""), false, false);
+        let text = show(json!({"path":"a","future":{"targets":[false,null,"",42]}}));
         assert_eq!(text.fields, r#"future: {"targets":[false,null,"",42]}"#);
         assert_eq!(text.targets, "path: a\n");
         let text = show(sample::changes(30));
         assert!((0..30).all(|index| text.targets.contains(&format!("src/file{index}.rs"))));
-        assert_eq!(text.files, 30);
+        assert!(text.targets.starts_with("30 files\n"));
         let bad = "é試e\u{301}\u{26a0}\u{fe0f}\n\t\r\u{202e}\u{2028}\u{2029}\u{200b}";
-        let input = serde_json::json!({"command":bad,"file_path":bad,"cwd":bad,(bad):[bad],
+        let input = json!({"command":bad,"file_path":bad,"cwd":bad,(bad):[bad],
             "changes":[{"kind":bad,"path":bad,"movePath":bad}]});
-        let text = approval_text(&sample::approval_with(input), Path::new(""), true);
+        let text = approval_text(&approval_with(input), Path::new(""), true, false);
         let mut request = plan();
         request.subject = ApprovalSubject::Plan { plan: bad.into() };
-        let plan = approval_text(&request, Path::new(""), true).plan.unwrap();
+        let plan = approval_text(&request, Path::new(""), true, false).plan;
         assert!(text.targets.contains(" -> "));
         let prose = "é試e\u{301}\u{26a0}\u{fe0f}\n\t\\r\\u{202e}\\u{2028}\\u{2029}\\u{200b}";
         let multi = prose.replace('\u{fe0f}', r"\u{fe0f}");
-        assert!(text.main == multi && plan == prose);
+        assert!(text.main == multi && plan.as_deref() == Some(prose));
         let single = multi.replace('\n', r"\n").replace('\t', r"\t");
         for (part, count) in [(text.targets, 4), (text.fields, 5), (text.warnings, 1)] {
             assert_eq!(part.matches(&single).count(), count);
@@ -4100,7 +4121,7 @@ mod tests {
     #[test]
     fn approval_counts_and_restores_long_text() {
         let cwd = Path::new("/work");
-        let show = |cmd, open| approval_text(&sample::approval_for(cmd), cwd, open);
+        let show = |cmd, open| approval_text(&sample::approval_for(cmd), cwd, open, false);
         let command = "界".repeat(10_000);
         let closed = show(&command, false);
         assert_eq!(closed.options[0].effect, DecisionEffect::AllowOnce);
@@ -4113,33 +4134,39 @@ mod tests {
         assert!(text.main.len() + text.fields.len() + text.warnings.len() <= 65_536);
         let note = "Not shown: 328,193 characters. The complete text cannot be shown here.";
         assert_eq!(text.hidden.as_deref(), Some(note));
-        let files = sample::approval_with(serde_json::json!({"changes":[{"path":"界"}]}));
-        let short = approval_text(&files, cwd, false);
+        let files = approval_with(json!({"changes":[{"path":"界"}]}));
+        let short = approval_text(&files, cwd, false, false);
         assert_eq!(short.fields, "");
         assert_eq!(short.hidden.unwrap(), "Not shown: 23 characters");
         let raw = r#"changes: [{"path":"界"}]"#;
-        assert_eq!(approval_text(&files, cwd, true).fields, raw);
-        let mixed = sample::approval_with(serde_json::json!({"changes":[{"path":"a"},{}]}));
-        assert_ne!(approval_text(&mixed, cwd, false).fields, "");
+        assert_eq!(approval_text(&files, cwd, true, false).fields, raw);
+        let mixed = approval_with(json!({"changes":[{"path":"a"},{}]}));
+        assert_ne!(approval_text(&mixed, cwd, false, false).fields, "");
     }
 
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn approval_shows_the_count_until_show_all(cx: &mut TestAppContext) {
         use crate::views::{Workspace, session_menu_tests};
-        let mut input = serde_json::json!({"cwd":"a".repeat(5000),"network":true});
-        let mut plan = sample::approval_with(input.clone());
+        let mut input = json!({"cwd":"a".repeat(5000),"network":true,"command":"make"});
+        let mut plan = approval_with(input.clone());
         if let ApprovalSubject::Tool { name, input, .. } = &mut plan.subject {
             *name = CLAUDE_EXIT_PLAN.into();
             input["plan"] = "# Build\n\n- Check \u{202e}\n\n".repeat(100).into();
         }
-        input["command"] = "make build".into();
-        let command = sample::approval_with(input.clone());
-        input["changes"] = vec![serde_json::json!({"path":"src/main.rs"}); 200].into();
-        let files = sample::approval_with(input);
-        for (index, request) in [command, files, plan].into_iter().enumerate() {
+        let cmd = approval_with(input.clone());
+        input["changes"] = vec![json!({"path":"src/main.rs"}); 200].into();
+        let files = approval_with(input);
+        let mut five = json!({"cwd":"/other","network":true,"command":"make",
+            "permissions":{"read":true},"sandbox_permissions":"require_escalated","workPermissions":{"write":true}});
+        let many = approval_with(five.clone());
+        five["command"] = "x".repeat(70_000).into();
+        let cases = [cmd, files, plan, many.clone(), many, approval_with(five)];
+        for (index, request) in cases.into_iter().enumerate() {
+            let width = if index < 3 { 1000. } else { 800. };
+            let height = if index == 4 { 554. } else { 500. };
             let window = session_menu_tests::approval_window(cx);
-            cx.simulate_window_resize(window.into(), size(px(1000.), px(500.)));
+            cx.simulate_window_resize(window.into(), size(px(width), px(height)));
             let view = window.read_with(cx, Workspace::session_view).unwrap();
             let state = view.read_with(cx, |view, _| view.state.clone());
             let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -4155,27 +4182,35 @@ mod tests {
                 let parsed = crate::transcript::markdown::parse(&expected);
                 assert!(parsed.len() > 1 && blocks.iter().eq(&parsed));
             }
-            for closed in [true, false] {
-                assert_eq!(visual.debug_bounds("approval-omission").is_some(), closed);
+            for step in 0..=2 {
+                let note = "Some warnings do not fit here. Make the window larger to allow this.";
+                let allow = index < 3 || index == 4;
+                let omitted = index < 3 && step != 1 || index == 5;
                 let mut check = |id| visual.debug_bounds(id).unwrap();
                 let card = check("approval-card");
                 assert!(check("facts-untitled").bottom() <= card.top());
-                assert!(card.bottom() <= check("background-drawer").top().min(px(472.)));
-                let toggle = check("approval-show-all");
-                let labels = ["Different working folder", "Network access", "reason"];
-                let first = "approval-choice-0";
-                let choices = [first, "approval-choice-1", "approval-choice-2"];
-                let mut seen = vec![toggle];
-                for bounds in labels.into_iter().chain(choices).map(check) {
+                assert!(card.bottom() <= check("background-drawer").top().min(px(height - 28.)));
+                let labels = ["reason", "Different working folder", "Network access"];
+                let mut seen = labels.map(check).to_vec();
+                let choices = ["allow_once-0", "allow_always-1", "deny-2"].map(|id| (id, allow));
+                let notes = [(note, index == 3), ("approval-omission", omitted)];
+                for (id, visible) in choices.into_iter().chain(notes).chain([("deny-0", !allow)]) {
+                    let bounds = visual.debug_bounds(id);
+                    assert_eq!(bounds.is_some(), visible, "{id}");
+                    seen.extend(bounds);
+                }
+                let toggle = visual.debug_bounds("approval-show-all");
+                seen.extend(toggle);
+                while let Some(bounds) = seen.pop() {
                     assert!(bounds.is_contained_within(&card));
                     assert!(seen.iter().all(|other| !bounds.intersects(other)));
-                    seen.push(bounds);
                 }
-                assert!(toggle.is_contained_within(&card));
-                visual.simulate_click(toggle.center(), Modifiers::default());
+                if index >= 3 || step == 2 {
+                    break;
+                }
+                visual.simulate_click(toggle.unwrap().center(), Modifiers::default());
                 visual.update(|window, cx| window.draw(cx).clear(cx));
             }
-            assert!(visual.debug_bounds("approval-omission").is_some());
         }
     }
 

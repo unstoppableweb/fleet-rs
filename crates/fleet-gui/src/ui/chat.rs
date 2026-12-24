@@ -469,7 +469,7 @@ impl RenderOnce for ApprovalCard {
             .into_iter()
             .enumerate()
             .map(|(ix, (choice, on_click))| {
-                Button::new(("approval-choice", ix), choice.label)
+                Button::new((choice.id, ix), choice.label)
                     .variant(choice.variant)
                     .size(ButtonSize::Compact)
                     .on_click(on_click)
