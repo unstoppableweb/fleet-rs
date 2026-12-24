@@ -98,6 +98,8 @@ creation, independently of `--plugin`.
 
 **Extension consent (person only).** Agents cannot approve, change mode or disable
 an extension. Ask the person. Installation and `--enable` do not grant consent.
+The store upgrade for extension approvals makes earlier approvals stale once.
+Only the person can approve the current content again for each project or session.
 The person can use these repeatable flags on `fleet session plugins` and
 `fleet project plugins`. Do not combine them with `--none` or `--only`.
 
