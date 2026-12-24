@@ -264,7 +264,10 @@ impl TurnWatch {
             TurnReplay::Ended { outcome } => End::Turn(outcome),
             TurnReplay::EndUnknown => End::State {
                 name: "end_unknown",
-                reason: None,
+                reason: Some(
+                    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first."
+                        .into(),
+                ),
             },
         });
         true

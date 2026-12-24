@@ -1039,7 +1039,7 @@ reusable once the live receipt expires or the daemon restarts.
 "Started" does not mean that the agent accepted the turn: set `wait: true`
 or read how the turn ended.
 On a repeated start, `wait` follows only a running turn. A known end returns
-its outcome immediately; `end_unknown` means the start but not the end is known.
+its outcome immediately; `end_unknown` indicates handoff, not proof that the agent ran the turn.
 A reply is included only if it belongs to that turn.
 An older daemon can still time out on a repeat of an ended turn.
 
