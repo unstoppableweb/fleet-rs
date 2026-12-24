@@ -15589,9 +15589,12 @@ mod leases {
         let key = "remote.slack/fixture".to_owned();
         write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
         let kernel = reopen_slack(&rig.kernel, slack_read_drivers()).await;
+        let mut request = full_access_claude(&rig);
+        request.worktree = None;
+        request.cwd = Some(rig.tmp.path().to_owned());
         let session = kernel
             .sessions
-            .create(&RequestCtx::internal(), full_access_claude(&rig))
+            .create(&RequestCtx::internal(), request)
             .await
             .unwrap();
         assert_eq!(
