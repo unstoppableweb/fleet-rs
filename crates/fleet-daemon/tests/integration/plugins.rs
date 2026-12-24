@@ -1428,15 +1428,17 @@ async fn approvals(kernel: &Kernel, person: &RequestCtx) -> fleet_core::plugins:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approval_switch_on() {
-    use fleet_core::plugins::ApprovalAction;
+    use fleet_core::plugins::{ApprovalAction, ApprovalPage};
     use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::RequestBody as Request;
     let rig = rig().await;
     let kernel = &rig.kernel;
     let digest = install_notes(kernel, &rig.cwd.join("notes")).await;
-    let session = rig.create(Some(vec![]), &[]).await.id;
     let mut person = RequestCtx::internal();
     person.caller = Caller::Person;
+    let mut request = rig.req("fake", Some(vec![]), &[]);
+    request.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
+    let session = kernel.sessions.create(&person, request).await.unwrap().id;
     let mut agent = person.clone();
     agent.caller = Caller::Session(SessionCaller {
         session: Some(session),
@@ -1446,7 +1448,7 @@ async fn approval_switch_on() {
     let patch = notes_patch(&digest, "declared");
     let enable = Request::UpdateSessionPlugins { session, patch };
     kernel.handle(&person, enable).await.unwrap();
-    assert!(approvals(kernel, &person).await.rows.is_empty());
+    assert_eq!(approvals(kernel, &person).await, ApprovalPage::default());
     let toggle = |enabled_plugins| Request::SetSessionPlugins {
         session,
         enabled_plugins,
@@ -1472,7 +1474,7 @@ async fn approval_switch_on() {
     let seen = approvals(kernel, &person).await;
     assert_eq!((seen.unseen, seen.rows.len()), (0, 1));
     kernel.handle(&agent, toggle(vec![])).await.unwrap();
-    assert!(approvals(kernel, &person).await.rows.is_empty());
+    assert_eq!(approvals(kernel, &person).await, ApprovalPage::default());
     kernel.handle(&agent, on).await.unwrap();
     for action in [ApprovalAction::Seen, ApprovalAction::Disable] {
         assert_eq!(
