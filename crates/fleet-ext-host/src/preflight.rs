@@ -26,9 +26,12 @@ impl Level {
             .ok_or(Failure::Compile)
     }
 
-    fn add(&mut self, components: usize, cores: usize) -> Result<(), Failure> {
+    fn add(&mut self, components: usize, cores: usize) {
         self.total.components = self.total.components.saturating_add(components);
         self.total.cores = self.total.cores.saturating_add(cores);
+    }
+
+    fn check_limits(&self) -> Result<(), Failure> {
         if self.total.components > MAX_COMPONENT_INSTANCES || self.total.cores > MAX_CORE_INSTANCES
         {
             return Err(Failure::Capacity);
@@ -37,6 +40,7 @@ impl Level {
     }
 }
 
+// Preflight counts declared instantiations. The store also counts engine-generated adapters at open.
 pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
     let mut current = Level::default();
     let mut parents = Vec::new();
@@ -47,14 +51,11 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
             Payload::ModuleSection { .. } => in_module = true,
             Payload::End(_) if in_module => in_module = false,
             Payload::ComponentSection { .. } => {
-                if parents.len() >= MAX_COMPONENT_INSTANCES {
-                    return Err(Failure::Capacity);
-                }
                 parents.push(std::mem::take(&mut current));
             }
             Payload::End(_) => {
                 let Some(mut parent) = parents.pop() else {
-                    return Ok(());
+                    return current.check_limits();
                 };
                 parent.definitions.push(current.total);
                 current = parent;
@@ -62,7 +63,7 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
             Payload::InstanceSection(section) => {
                 for item in section {
                     if matches!(item.map_err(malformed)?, Instance::Instantiate { .. }) {
-                        current.add(0, 1)?;
+                        current.add(0, 1);
                     }
                 }
             }
@@ -73,7 +74,7 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
                     } = item.map_err(malformed)?
                     {
                         let nested = current.definition(component_index)?;
-                        current.add(nested.components + 1, nested.cores)?;
+                        current.add(nested.components.saturating_add(1), nested.cores);
                     }
                 }
             }
@@ -90,6 +91,7 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
                             let counts = outer.definition(index)?;
                             current.definitions.push(counts);
                         }
+                        // Reject component imports and instance-export aliases even if supplied locally.
                         Alias::InstanceExport {
                             kind: Component, ..
                         } => return Err(Failure::Import),
