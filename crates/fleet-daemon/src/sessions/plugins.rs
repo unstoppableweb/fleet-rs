@@ -104,6 +104,18 @@ impl super::SessionManager {
         epoch: u64,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Result<Option<T>, ToolBusy> {
+        self.with_full_access_caller(retry, caller, generation, epoch, true, use_caller)
+    }
+
+    pub(crate) fn with_full_access_caller<T>(
+        &self,
+        retry: &mut ToolRetry,
+        caller: &crate::ctx::Caller,
+        generation: Option<u64>,
+        epoch: u64,
+        managed_mcp: bool,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
+    ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
         use fleet_core::model::PermissionMode::FullAccess;
 
@@ -122,8 +134,7 @@ impl super::SessionManager {
         credentials.with_tool_probe(retry, caller, generation, |probed| {
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
-                    || !live.tool_grant
-                    || !live.fleet_tools
+                    || (managed_mcp && (!live.tool_grant || !live.fleet_tools))
                     || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
                     || live.try_autonomy()?.floor != FullAccess
@@ -131,10 +142,14 @@ impl super::SessionManager {
                 {
                     return Ok(None);
                 }
-                let selection = live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?;
+                let selection = if managed_mcp {
+                    Some(live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?)
+                } else {
+                    None
+                };
                 live.try_with_shown_row(|session| {
                     if !session.state.is_live()
-                        || session.harness.kind != HarnessKind::Claude
+                        || (managed_mcp && session.harness.kind != HarnessKind::Claude)
                         || session.permission_mode != FullAccess
                         || live.mode_edits_pending()
                     {
@@ -144,7 +159,10 @@ impl super::SessionManager {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }
-                        Some(use_caller(*selection, &live.plugins.managed_at_open))
+                        Some(match selection {
+                            Some(epoch) => use_caller(*epoch, &live.plugins.managed_at_open),
+                            None => use_caller(0, &[]),
+                        })
                     })
                 })
             })
@@ -1018,5 +1036,81 @@ mod tests {
             format!("at {home}/x"),
         );
         assert_eq!(n.message, "at ~/x");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_direct_claude_roots_add_live_and_restart_on_remove_or_change() {
+        use crate::{DaemonConfig, test_support::open, test_tempdir::tempdir};
+        use fleet_core::{Capabilities, model::HarnessKind, plugins::PluginSource};
+        use fleet_harness::{self as fh, HarnessDriver, fake::FakeDriver};
+        use serde_json::{from_value, json};
+        use std::sync::Arc;
+        struct ClaudeFake(FakeDriver);
+        #[async_trait::async_trait]
+        impl HarnessDriver for ClaudeFake {
+            fn kind(&self) -> HarnessKind {
+                HarnessKind::Claude
+            }
+            fn capabilities(&self, a: Option<&str>) -> Capabilities {
+                self.0.capabilities(a)
+            }
+            async fn open(
+                &self,
+                s: fh::SessionSpec,
+                k: fh::EventSink,
+            ) -> Result<Arc<dyn fh::HarnessSession>, fh::HarnessError> {
+                self.0.open(s, k).await
+            }
+        }
+        let (base, cwd) = (tempdir().unwrap(), tempdir().unwrap());
+        let drv = crate::DriverRegistry::new().with(Arc::new(ClaudeFake(FakeDriver::default())));
+        let home = crate::config::Paths::new(base.path().join("h"));
+        let sup = fleet_proc::Supervisor::new();
+        let kd = open(home, DaemonConfig::default(), drv, sup).await.unwrap();
+        let pl = &kd.deps.plugins;
+        let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["codeword/claude", "agent-plugins/claude-plugins/ud-perf"] {
+            let path = fx.join("../fleet-plugins/tests/fixtures").join(rel);
+            let src = PluginSource::Path { path, root: None };
+            pl.add(src).await.unwrap();
+        }
+        let tg = crate::plugins::Target::for_kind(HarnessKind::Claude);
+        assert!(!tg.links);
+        let req = from_value(json!({"harness":{"kind":"claude"},"cwd":cwd.path(),"no_endpoint":true,"plugins":["fleet-codeword"]})).unwrap();
+        let ctx = crate::ctx::RequestCtx::internal();
+        let sess = kd.sessions.create(&ctx, req).await.unwrap();
+        let live = kd.sessions.env.index.live(sess.id).unwrap();
+        let ln = &live.plugins.claude_launch_links;
+        assert!(ln.len() == 1 && ln[0].exists() && ln[0].iter().all(|c| c != "links"));
+        let caps: Capabilities = from_value(json!({"plugins": true})).unwrap();
+        let want = Some("Claude must restart to replace loaded plugin directories");
+        let sk = json!({"enable":["ud-perf"],"disable_skills":[{"plugin":"fleet-codeword","skill":"codeword-alpha"}]});
+        for (raw, er, en) in [
+            (json!({"disable":["fleet-codeword"]}), want, 0),
+            (json!({"enable":["fleet-codeword","ud-perf"]}), None, 2),
+            (json!({"disable":["ud-perf"]}), want, 1),
+            (sk, want, 2),
+        ] {
+            let ch = crate::plugins::SelectionChange::Patch(from_value(raw).unwrap());
+            pl.change_session_selection(sess.id, tg, ch).await.unwrap();
+            let super::Prepared::Switch {
+                generation,
+                change,
+                set,
+                restart,
+                ..
+            } = super::prepare(&kd.sessions.env, &live, &caps, None).await
+            else {
+                panic!("expected switch")
+            };
+            assert_eq!((restart, set.roots.len()), (er, en));
+            if er.is_none() {
+                change.unwrap().commit().await.unwrap();
+                super::mark_applied(&live, generation, Some(set.fingerprint));
+            }
+        }
+        kd.sessions.shutdown().await;
+        kd.deps.shutdown.cancel();
     }
 }

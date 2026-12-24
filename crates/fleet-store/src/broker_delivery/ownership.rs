@@ -179,7 +179,7 @@ pub(super) fn accept(
         return Err(refused(mismatch(conn, acceptance.parent, owner)?));
     }
     if waiting.is_some() {
-        wake::consume(conn, acceptance.parent, owner)?;
+        wake::consume(conn, acceptance.parent, owner, acceptance.target.turn)?;
     }
     if let Some(handoff) = conditions.handoff {
         if acceptance.input.meta.echo() != Some(handoff.echo) {

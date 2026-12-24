@@ -240,6 +240,7 @@ impl Env {
             .into_iter()
             .map(|mut item| {
                 originals.restore_gap(&mut item);
+                fleet_core::session_credential::item(&mut item);
                 WriteCmd::InsertItem { session: id, item }
             })
             .collect();
@@ -839,7 +840,10 @@ impl ReleaseWork {
         mut prompts: Vec<(TurnId, ItemId)>,
         tail: &ThreadCompactionRelease,
     ) -> Self {
-        items.extend_from_slice(&tail.items);
+        items.extend(tail.items.iter().cloned().map(|mut item| {
+            fleet_core::session_credential::item(&mut item);
+            item
+        }));
         // A proof in the tail: the reported item is its marked echo's prompt.
         let mut names = Vec::new();
         for (echo, item) in tail.settled.iter() {
@@ -1015,20 +1019,29 @@ mod tests {
     fn a_compaction_release_writes_a_marked_prompt_as_a_prompt() {
         let session = fleet_core::SessionId::new();
         let turn = fleet_core::TurnId::new();
-        let (prompt, other) = (user_item(turn), user_item(turn));
+        let (prompt, mut other) = (user_item(turn), user_item(turn));
+        let fleet_core::event::ItemBody::Message { content, .. } = &mut other.body else {
+            unreachable!()
+        };
+        let foreign = fleet_core::SessionId::new();
+        for text in [format!("{foreign}.abcd"), "1".repeat(60)] {
+            content.push(fleet_core::event::ContentBlock::Text { text });
+        }
         let work = super::ReleaseWork::closed(
             session,
             None,
             Vec::new(),
-            vec![prompt.clone(), other.clone()],
+            vec![prompt.clone()],
             vec![(turn, prompt.id)],
             &super::ThreadCompactionRelease {
-                items: std::sync::Arc::from([]),
+                items: std::sync::Arc::from([other.clone()]),
                 transcript_gap: false,
                 settled: std::sync::Arc::from([]),
             },
         );
         let stored = serde_json::to_string(&work).unwrap();
+        assert!(stored.contains(&format!("{foreign}.[redacted]")));
+        assert!(!stored.contains(&"1".repeat(60)));
         let work: super::ReleaseWork = serde_json::from_str(&stored).unwrap();
         let super::WriteCmd::Batch(cmds) = work.command(None, None) else {
             panic!("a release is one batch");

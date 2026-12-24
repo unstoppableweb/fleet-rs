@@ -1030,12 +1030,20 @@ async fn reorder_and_update_validate_their_input() {
     let a = rig.tab("fake:chunks=2").await;
     let b = rig.tab("fake:chunks=2").await;
     let child = rig.child(a.id, "fake:chunks=2").await;
+    #[cfg(unix)]
+    let outside = Path::new("/tmp");
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "temp root outside the worktree on non-Unix"
+    )]
+    let outside = rig._tmp.path();
     let elsewhere = rig
         .kernel
         .sessions
         .create(
             &RequestCtx::internal(),
-            request("fake:chunks=2", None, Some(Path::new("/tmp"))),
+            request("fake:chunks=2", None, Some(outside)),
         )
         .await
         .unwrap();
@@ -1603,6 +1611,19 @@ impl Rig {
         }
     }
 
+    /// Forks a source whose last turn is done. The daemon settles the history
+    /// just after the committed row reads idle; until then a fork is refused.
+    async fn fork_settled(&self, id: SessionId) -> Session {
+        wait::wait_for("fork of a settled history", || async {
+            match self.fork(id).await {
+                Ok(fork) => Some(fork),
+                Err(error) if error.message.contains("unsettled history") => None,
+                Err(error) => panic!("fork refused: {error}"),
+            }
+        })
+        .await
+    }
+
     /// A tab that has finished one turn.
     async fn tab_with_history(&self, agent: &str, prompt: &str) -> Session {
         let session = self.tab(agent).await;
@@ -1733,7 +1754,7 @@ async fn a_fork_inherits_labels_without_their_transcript_items() {
     );
     assert!(history.iter().any(|item| item.id == source_change.id));
 
-    let fork = rig.fork(source.id).await.unwrap();
+    let fork = rig.fork_settled(source.id).await;
     let fork_id = fork.id;
     let fork_row = rig
         .kernel
@@ -1786,7 +1807,7 @@ async fn a_fork_carries_the_history_into_a_new_tab_beside_its_source() {
     assert_ne!(history.len(), 0);
     let mut sub = subscribe(&rig.kernel);
 
-    let fork = rig.fork(source.id).await.unwrap();
+    let fork = rig.fork_settled(source.id).await;
 
     assert_ne!(fork.id, source.id);
     assert_eq!(fork.title, format!("{} (fork)", source.title));
@@ -1859,7 +1880,7 @@ async fn a_fork_carries_the_history_into_a_new_tab_beside_its_source() {
     assert!(forked.windows(2).all(|w| w[0].order < w[1].order));
     assert_eq!(texts(&rig.transcript(source.id).await), texts(&history));
     // A fork of a fork is not suffixed twice.
-    assert_eq!(rig.fork(fork.id).await.unwrap().title, fork.title);
+    assert_eq!(rig.fork_settled(fork.id).await.title, fork.title);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -351,6 +351,12 @@ pub(crate) struct Tree {
     pub(crate) spawning: HashMap<SessionId, Spawning>,
 }
 
+pub(super) struct WakeUndo {
+    pub(super) notify: tokio::sync::mpsc::Sender<()>,
+    pub(super) reopened: Option<Box<InputOwner>>,
+    pub(super) settlement: Option<Box<super::settle::Outcome>>,
+}
+
 /// An active delegation.
 pub(crate) struct Run {
     /// The authoritative record while the delegation is active.
@@ -359,6 +365,7 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
     pub(crate) settling: bool,
@@ -447,7 +454,6 @@ pub(crate) struct BackgroundWait {
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
-    pub(super) wake_undo: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -490,6 +496,7 @@ impl Run {
             rec,
             planned_mode: None,
             reservation: None,
+            wake_undo: None,
             report_park_pending: false,
             settling: false,
             settlement_pending: false,
@@ -652,6 +659,12 @@ impl Run {
         .then_some((proof, wait.epoch))
     }
 
+    pub(super) fn notify_wake_undo(&self) {
+        if let Some(undo) = &self.wake_undo {
+            let _ = undo.notify.try_send(());
+        }
+    }
+
     pub(super) fn matches_owner(&self, owner: fleet_store::broker_delivery::InputOwner) -> bool {
         owner.generation == Some(self.rec.generation)
             && owner.parent == Some(self.rec.parent)
@@ -764,6 +777,7 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
 /// One finished delegate a parent has not yet been told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
+    pub(super) retried: bool,
     pub(crate) child: SessionId,
     pub(crate) generation: u32,
     pub(crate) status: DelegationStatus,
@@ -865,6 +879,7 @@ pub(crate) struct Notices {
     keys: HashSet<Key>,
     /// Owed report times, including reports taken out of `entries` for a send.
     reports: HashMap<Key, ReportTiming>,
+    outputs_read: HashSet<Key>,
     /// The receiving run that owns the live diagnostic watches.
     report_generation: Option<u32>,
     /// While a reopen loads this batch page by page: the reports delivered
@@ -903,6 +918,7 @@ impl Notices {
             entries: Vec::new(),
             keys: HashSet::new(),
             reports: HashMap::new(),
+            outputs_read: HashSet::new(),
             report_generation: None,
             loaded_away: None,
             life,
@@ -923,6 +939,26 @@ impl Notices {
     /// Whether nothing is queued or steered and unconfirmed.
     pub(crate) fn is_idle(&self) -> bool {
         self.entries.is_empty() && self.steered.is_empty()
+    }
+
+    pub(super) fn output_read(&mut self, key: Key) {
+        if self.reports.contains_key(&key) {
+            self.outputs_read.insert(key);
+        }
+    }
+
+    pub(super) fn retry_unconfirmed(&mut self, mut entries: Vec<NoticeEntry>) {
+        entries.retain_mut(|entry| {
+            if self.outputs_read.remove(&entry.key()) {
+                self.delivered(std::slice::from_ref(entry));
+                return false;
+            }
+            entry.retried = true;
+            entry.busy_steer_at = None;
+            true
+        });
+        self.restore(entries);
+        self.redo = true;
     }
 
     /// Records `entries` as steered into `turn` as `text`: the steer's
@@ -1204,6 +1240,7 @@ impl Notices {
             self.reports.entry(e.key()).or_insert(e.timing);
             if let Some(&i) = queued.get(&e.key()) {
                 let q = &mut self.entries[i];
+                q.retried |= e.retried;
                 if matches!(e.reason, Some((_, true))) {
                     q.reason = e.reason;
                 }
@@ -1231,6 +1268,7 @@ impl Notices {
     fn unwatch(&mut self, delivered: &[NoticeEntry]) {
         for entry in delivered {
             self.reports.remove(&entry.key());
+            self.outputs_read.remove(&entry.key());
         }
     }
 
@@ -1855,6 +1893,7 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.wake_undo = None;
             if run.wait_completion.is_none() || run.retry_wait.is_some() {
                 run.retry_sender = None;
             }
@@ -2866,6 +2905,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "t".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
@@ -3036,6 +3076,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3065,6 +3106,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3097,6 +3139,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
@@ -3131,6 +3174,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
@@ -3195,6 +3239,7 @@ mod tests {
             status: DelegationStatus::Completed,
             title: "x".into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::ForPerson,

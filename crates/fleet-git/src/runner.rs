@@ -504,6 +504,11 @@ impl GitRunner {
         if !cfg.fsmonitor {
             cmd.arg("-c").arg("core.fsmonitor=false");
         }
+        if call.priority == Priority::Background {
+            // Git reads the index with up to 20 threads. A background scan of
+            // many worktrees must leave the processors to the user's work.
+            cmd.arg("-c").arg("core.preloadIndex=false");
+        }
         if cfg.disable_hooks {
             // Git for Windows recognizes lowercase `nul` (uppercase `NUL` fails
             // with EINVAL in config/hook path checks); Unix uses `/dev/null`.
@@ -633,7 +638,7 @@ impl GitRunner {
                 source,
             })?;
         #[cfg(windows)]
-        let spawned = self
+        let mut spawned = self
             .spawn_windows_child(
                 call,
                 mutating,
@@ -643,19 +648,15 @@ impl GitRunner {
                 cancelled.as_mut(),
             )
             .await?;
-        #[cfg(windows)]
-        let slot = spawned.slot;
-        #[cfg(windows)]
-        let mut child = spawned.child;
         #[cfg(not(windows))]
         c.spawned.fetch_add(1, Ordering::Relaxed);
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);
         // Declare the guard after the child so cancellation drops the process
-        // group or attached Job Object first.
-        #[cfg(windows)]
-        let mut group = spawned.group;
+        // group first on Unix. On Windows, `spawned` owns the Job Object, child
+        // handle, and reap permit together so dropping the future hands them to
+        // background reaping.
         #[cfg(not(windows))]
         let mut group = GroupGuard::new(&child);
         #[cfg(all(test, windows))]
@@ -666,12 +667,12 @@ impl GitRunner {
         if is_cancelled_now(cancelled.as_mut()).await {
             // Child is still suspended and cannot mutate repository state;
             // background reap retains the reap slot without blocking rollback.
-            group.kill_tree(child, slot, &mut false).await;
+            spawned.kill_tree(&mut false).await;
             return Err(cancellation_error());
         }
         #[cfg(windows)]
         if call_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            group.kill_tree(child, slot, &mut false).await;
+            spawned.kill_tree(&mut false).await;
             c.timed_out.fetch_add(1, Ordering::Relaxed);
             let argv = Self::argv(call);
             tracing::warn!(?timeout, "git call timed out; killed");
@@ -679,14 +680,14 @@ impl GitRunner {
             return Err(GitError::Timeout { argv, timeout });
         }
         #[cfg(windows)]
-        if let Err(source) = group.resume_child(&child, &mut cleanup.may_have_started) {
+        if let Err(source) = spawned.resume_child(&mut cleanup.may_have_started) {
             let mut setup_reap_pending = false;
             let reap_flag = if cleanup.may_have_started {
                 &mut cleanup.reap_pending
             } else {
                 &mut setup_reap_pending
             };
-            group.kill_tree(child, slot, reap_flag).await;
+            spawned.kill_tree(reap_flag).await;
             return Err(GitError::Spawn {
                 argv: Self::argv(call),
                 source,
@@ -697,26 +698,44 @@ impl GitRunner {
             .stdout_limit
             .unwrap_or(cfg.max_stdout)
             .min(cfg.max_stdout);
-        let driven = tokio::select! {
-            biased;
-            () = &mut cancelled => {
-                group.kill_tree(child, slot, &mut cleanup.reap_pending).await;
-                return Err(cancellation_error());
+        let driven = {
+            #[cfg(windows)]
+            let (child, group) = spawned.drive_parts_mut().ok_or_else(|| GitError::Spawn {
+                argv: Self::argv(call),
+                source: std::io::Error::other("windows git child missing after handoff"),
+            })?;
+            #[cfg(not(windows))]
+            let (child, group) = (&mut child, &group);
+            tokio::select! {
+                biased;
+                () = &mut cancelled => None,
+                driven = await_until_deadline(
+                    call_deadline,
+                    drive(
+                        child,
+                        group,
+                        stdout_limit,
+                        call.stdout_overflow,
+                        call.stdin.as_deref(),
+                    ),
+                ) => Some(driven),
             }
-            driven = await_until_deadline(
-                call_deadline,
-                drive(
-                    &mut child,
-                    &group,
-                    stdout_limit,
-                    call.stdout_overflow,
-                    call.stdin.as_deref(),
-                ),
-            ) => driven,
+        };
+        let Some(driven) = driven else {
+            #[cfg(windows)]
+            spawned.kill_tree(&mut cleanup.reap_pending).await;
+            #[cfg(not(windows))]
+            group
+                .kill_tree(child, slot, &mut cleanup.reap_pending)
+                .await;
+            return Err(cancellation_error());
         };
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
+                #[cfg(windows)]
+                spawned.kill_tree(&mut cleanup.reap_pending).await;
+                #[cfg(not(windows))]
                 group
                     .kill_tree(child, slot, &mut cleanup.reap_pending)
                     .await;
@@ -730,6 +749,9 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
+                #[cfg(windows)]
+                spawned.kill_tree(&mut cleanup.reap_pending).await;
+                #[cfg(not(windows))]
                 group
                     .kill_tree(child, slot, &mut cleanup.reap_pending)
                     .await;
@@ -740,6 +762,9 @@ impl GitRunner {
             }
         };
         let Some(status) = driven.status else {
+            #[cfg(windows)]
+            spawned.kill_tree(&mut cleanup.reap_pending).await;
+            #[cfg(not(windows))]
             group
                 .kill_tree(child, slot, &mut cleanup.reap_pending)
                 .await;
@@ -750,6 +775,9 @@ impl GitRunner {
                 stdout_capped: true,
             });
         };
+        #[cfg(windows)]
+        spawned.finish_reaped();
+        #[cfg(not(windows))]
         group.disarm();
         if driven.stdout_overflow && call.stdout_overflow == StdoutOverflow::Error {
             return Err(GitError::OutputTooLarge {
@@ -786,7 +814,7 @@ impl GitRunner {
         call_deadline: Option<tokio::time::Instant>,
         timeout: Duration,
         mut cancelled: std::pin::Pin<&mut impl Future<Output = ()>>,
-    ) -> Result<WinSpawnedParts, GitError> {
+    ) -> Result<WinSpawned, GitError> {
         let c = &self.inner.counters;
         let cancellation_error =
             || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
@@ -814,31 +842,17 @@ impl GitRunner {
                     let reap_deadline = tokio::time::Instant::now() + REAP_LIMIT;
                     match tokio::time::timeout_at(reap_deadline, &mut spawn_handle).await {
                         Ok(Ok(Ok(spawned))) => {
-                            if let Some(parts) = spawned.into_parts() {
-                                parts
-                                    .group
-                                    .kill_tree_until(
-                                        parts.child,
-                                        parts.slot,
-                                        reap_deadline,
-                                        &mut setup_reap_pending,
-                                    )
-                                    .await;
-                            }
+                            spawned
+                                .kill_tree_until(reap_deadline, &mut setup_reap_pending)
+                                .await;
                         }
                         Ok(Ok(Err(
                             WinSpawnError::PostSpawn { child, .. }
                             | WinSpawnError::CancelledPostSpawn { child },
                         ))) => {
-                            if let Some(parts) = child.into_parts() {
-                                reap_killed_child(
-                                    *parts.child,
-                                    parts.slot,
-                                    reap_deadline,
-                                    &mut setup_reap_pending,
-                                )
+                            child
+                                .reap_until(reap_deadline, &mut setup_reap_pending)
                                 .await;
-                            }
                         }
                         Ok(
                             Ok(Err(WinSpawnError::Spawn(_) | WinSpawnError::CancelledBeforeSpawn))
@@ -899,39 +913,20 @@ impl GitRunner {
                     )))),
                 };
                 match result {
-                    Ok(spawned) => spawned.into_parts().ok_or_else(|| GitError::Spawn {
-                        argv: Self::argv(call),
-                        source: std::io::Error::other("windows git child missing after handoff"),
-                    }),
+                    Ok(spawned) => Ok(spawned),
                     Err(WinSpawnError::Spawn(source)) => Err(GitError::Spawn {
                         argv: Self::argv(call),
                         source,
                     }),
                     Err(WinSpawnError::CancelledBeforeSpawn) => Err(cancellation_error()),
                     Err(WinSpawnError::CancelledPostSpawn { child }) => {
-                        if let Some(parts) = child.into_parts() {
-                            let deadline = tokio::time::Instant::now() + REAP_LIMIT;
-                            reap_killed_child(
-                                *parts.child,
-                                parts.slot,
-                                deadline,
-                                &mut setup_reap_pending,
-                            )
-                            .await;
-                        }
+                        let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+                        child.reap_until(deadline, &mut setup_reap_pending).await;
                         Err(cancellation_error())
                     }
                     Err(WinSpawnError::PostSpawn { child, source }) => {
-                        if let Some(parts) = child.into_parts() {
-                            let deadline = tokio::time::Instant::now() + REAP_LIMIT;
-                            reap_killed_child(
-                                *parts.child,
-                                parts.slot,
-                                deadline,
-                                &mut setup_reap_pending,
-                            )
-                            .await;
-                        }
+                        let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+                        child.reap_until(deadline, &mut setup_reap_pending).await;
                         Err(GitError::Spawn {
                             argv: Self::argv(call),
                             source,
@@ -1105,9 +1100,29 @@ enum SetupSelect {
 }
 
 #[cfg(windows)]
+fn spawn_background_reap(
+    mut child: Box<Child>,
+    slot: tokio::sync::SemaphorePermit<'static>,
+    rt: &tokio::runtime::Handle,
+    #[cfg(test)] bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
+) {
+    rt.spawn(async move {
+        #[cfg(test)]
+        if let Some(pause) = bg_reap_pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
+        let _ = child.wait().await;
+        drop(slot);
+    });
+}
+
+#[cfg(windows)]
 struct PendingReapParts {
     child: Box<Child>,
     slot: tokio::sync::SemaphorePermit<'static>,
+    #[cfg(test)]
+    bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
 }
 
 #[cfg(windows)]
@@ -1121,15 +1136,22 @@ impl PendingReapChild {
         child: Child,
         slot: tokio::sync::SemaphorePermit<'static>,
         rt: tokio::runtime::Handle,
+        #[cfg(test)] bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
     ) -> Self {
+        Self::from_parts(
+            PendingReapParts {
+                child: Box::new(child),
+                slot,
+                #[cfg(test)]
+                bg_reap_pause,
+            },
+            rt,
+        )
+    }
+
+    const fn from_parts(parts: PendingReapParts, rt: tokio::runtime::Handle) -> Self {
         Self {
-            inner: Some((
-                PendingReapParts {
-                    child: Box::new(child),
-                    slot,
-                },
-                rt,
-            )),
+            inner: Some((parts, rt)),
         }
     }
 
@@ -1149,6 +1171,10 @@ impl PendingReapChild {
         }
     }
 
+    fn disarm(mut self) {
+        let _ = self.inner.take();
+    }
+
     fn into_parts(mut self) -> Option<PendingReapParts> {
         self.inner.take().map(|(parts, _)| parts)
     }
@@ -1160,10 +1186,32 @@ impl PendingReapChild {
                     group,
                     child: *parts.child,
                     slot: parts.slot,
+                    #[cfg(test)]
+                    bg_reap_pause: parts.bg_reap_pause,
                 },
                 rt,
             )),
         })
+    }
+
+    async fn reap_until(mut self, deadline: tokio::time::Instant, reap_pending: &mut bool) {
+        let Some((parts, _)) = self.inner.as_mut() else {
+            return;
+        };
+        let reaped = matches!(
+            tokio::time::timeout_at(deadline, parts.child.wait()).await,
+            Ok(Ok(_))
+        );
+        if reaped {
+            self.disarm();
+        } else {
+            *reap_pending = true;
+            tracing::warn!(
+                pid = ?self.child_id(),
+                "git child not reaped, waiting in background"
+            );
+            // Dropping `self` hands the child and reap slot to background reap.
+        }
     }
 }
 
@@ -1172,12 +1220,13 @@ impl Drop for PendingReapChild {
     fn drop(&mut self) {
         if let Some((mut parts, rt)) = self.inner.take() {
             let _ = parts.child.start_kill();
-            let mut child = parts.child;
-            let slot = parts.slot;
-            rt.spawn(async move {
-                let _ = child.wait().await;
-                drop(slot);
-            });
+            spawn_background_reap(
+                parts.child,
+                parts.slot,
+                &rt,
+                #[cfg(test)]
+                parts.bg_reap_pause,
+            );
         }
     }
 }
@@ -1188,6 +1237,8 @@ struct WinSpawnedParts {
     group: GroupGuard,
     child: Child,
     slot: tokio::sync::SemaphorePermit<'static>,
+    #[cfg(test)]
+    bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
 }
 
 #[cfg(windows)]
@@ -1200,6 +1251,51 @@ impl WinSpawned {
     fn into_parts(mut self) -> Option<WinSpawnedParts> {
         self.inner.take().map(|(parts, _)| parts)
     }
+
+    fn drive_parts_mut(&mut self) -> Option<(&mut Child, &GroupGuard)> {
+        self.inner
+            .as_mut()
+            .map(|(parts, _)| (&mut parts.child, &parts.group))
+    }
+
+    fn resume_child(&self, resumed_any_thread: &mut bool) -> std::io::Result<()> {
+        let (parts, _) = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("windows git child missing before resume"))?;
+        parts.group.resume_child(&parts.child, resumed_any_thread)
+    }
+
+    /// Disarms background reaping after `Child::wait` has already completed.
+    /// Dropping `parts.group` still closes the `KILL_ON_JOB_CLOSE` Job Object
+    /// so surviving helper processes terminate on normal exit.
+    fn finish_reaped(mut self) {
+        let _ = self.inner.take();
+    }
+
+    async fn kill_tree(self, reap_pending: &mut bool) {
+        let deadline = tokio::time::Instant::now() + REAP_LIMIT;
+        self.kill_tree_until(deadline, reap_pending).await;
+    }
+
+    async fn kill_tree_until(mut self, deadline: tokio::time::Instant, reap_pending: &mut bool) {
+        let Some((mut parts, rt)) = self.inner.take() else {
+            return;
+        };
+        parts.group.terminate_group();
+        drop(parts.group);
+        let _ = parts.child.start_kill();
+        let pending = PendingReapChild::from_parts(
+            PendingReapParts {
+                child: Box::new(parts.child),
+                slot: parts.slot,
+                #[cfg(test)]
+                bg_reap_pause: parts.bg_reap_pause,
+            },
+            rt,
+        );
+        pending.reap_until(deadline, reap_pending).await;
+    }
 }
 
 #[cfg(windows)]
@@ -1209,12 +1305,13 @@ impl Drop for WinSpawned {
             parts.group.terminate_group();
             drop(parts.group);
             let _ = parts.child.start_kill();
-            let mut child = parts.child;
-            let slot = parts.slot;
-            rt.spawn(async move {
-                let _ = child.wait().await;
-                drop(slot);
-            });
+            spawn_background_reap(
+                Box::new(parts.child),
+                parts.slot,
+                &rt,
+                #[cfg(test)]
+                parts.bg_reap_pause,
+            );
         }
     }
 }
@@ -1261,6 +1358,8 @@ impl GroupGuard {
         let before_spawn = windows_tests::BEFORE_SPAWN_HOOK.try_with(Arc::clone).ok();
         #[cfg(test)]
         let after_attach = windows_tests::AFTER_ATTACH_HOOK.try_with(Arc::clone).ok();
+        #[cfg(test)]
+        let bg_reap_pause = windows_tests::BG_REAP_PAUSE.try_with(Arc::clone).ok();
         let rt = tokio::runtime::Handle::current();
         Self::spawn_and_attach_with(
             cmd,
@@ -1269,6 +1368,8 @@ impl GroupGuard {
             rt,
             #[cfg(test)]
             before_spawn,
+            #[cfg(test)]
+            bg_reap_pause,
             move |handle, pid| {
                 let job = crate::win_job::WinJob::attach(handle)?;
                 #[cfg(test)]
@@ -1289,6 +1390,7 @@ impl GroupGuard {
         inner: Option<Arc<Inner>>,
         rt: tokio::runtime::Handle,
         #[cfg(test)] before_spawn: Option<windows_tests::BeforeSpawnHook>,
+        #[cfg(test)] bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
         attach: impl FnOnce(
             *mut std::ffi::c_void,
             Option<u32>,
@@ -1314,7 +1416,13 @@ impl GroupGuard {
             if let Some(inner) = inner {
                 inner.counters.spawned.fetch_add(1, Ordering::Relaxed);
             }
-            let mut pending = PendingReapChild::new(child, slot, rt);
+            let mut pending = PendingReapChild::new(
+                child,
+                slot,
+                rt,
+                #[cfg(test)]
+                bg_reap_pause,
+            );
             let pid = pending.child_id();
             let setup = (|| -> std::io::Result<crate::win_job::WinJob> {
                 let handle = pending
@@ -1408,9 +1516,10 @@ impl GroupGuard {
         self.job.terminate();
     }
 
-    /// Terminates the process group or Job Object, then kills the child and
-    /// waits up to 500 ms to reap it. A background task finishes a delayed
-    /// reap with only the reap slot, not the call permit or repository lock.
+    /// Terminates the process group, then kills the child and waits up to
+    /// 500 ms to reap it. A background task finishes a delayed reap with only
+    /// the reap slot, not the call permit or repository lock.
+    #[cfg(not(windows))]
     async fn kill_tree(
         self,
         child: Child,
@@ -1422,6 +1531,7 @@ impl GroupGuard {
             .await;
     }
 
+    #[cfg(not(windows))]
     async fn kill_tree_until(
         mut self,
         mut child: Child,
@@ -1435,15 +1545,13 @@ impl GroupGuard {
         reap_killed_child(child, slot, deadline, reap_pending).await;
     }
 
-    /// On Unix, clears `pgid` on normal exit so `Drop` does not signal the
-    /// process group. On Windows, the per-invocation `KILL_ON_JOB_CLOSE` Job
-    /// Object closes with `GroupGuard` on normal exit too so leftover helper
-    /// processes cannot keep checkout handles open.
+    /// Clears `pgid` on normal exit so `Drop` does not signal the process group.
+    #[cfg(not(windows))]
     #[cfg_attr(
         not(unix),
         expect(
             clippy::unused_self,
-            reason = "Unix clears pgid on normal exit; Windows ends leftover helpers via KILL_ON_JOB_CLOSE"
+            reason = "Unix clears pgid on normal exit; other non-Windows targets have no pgid"
         )
     )]
     fn disarm(&mut self) {
@@ -1454,6 +1562,7 @@ impl GroupGuard {
     }
 }
 
+#[cfg(not(windows))]
 async fn reap_killed_child(
     mut child: Child,
     slot: tokio::sync::SemaphorePermit<'static>,
@@ -1638,10 +1747,14 @@ pub(crate) mod tests {
         })
     }
 
+    /// A call for [`shell`]. An interactive call gets no Git setting before its arguments.
+    fn script(text: &str) -> GitCall {
+        GitCall::new(["-c", text]).priority(Priority::Interactive)
+    }
+
     #[tokio::test]
     async fn capped_listing_keeps_records_with_one_reap_limit() {
-        let call = GitCall::new(["-c", "printf 'one\\0two\\0partial'; kill -STOP $$"])
-            .stdout_nul_records(10);
+        let call = script("printf 'one\\0two\\0partial'; kill -STOP $$").stdout_nul_records(10);
         STOP_TIME
             .scope(Cell::new(None), async {
                 let result = RECORD_SIGNAL
@@ -1664,7 +1777,7 @@ pub(crate) mod tests {
     async fn detached_reap_holds_capacity_until_completion() {
         static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let runner = shell();
-        let call = || GitCall::new(["-c", "exit 0"]);
+        let call = || script("exit 0");
         REAP_BUDGET
             .scope(&ONE, async {
                 tokio::time::pause();
@@ -1691,7 +1804,7 @@ pub(crate) mod tests {
         let repo = tmp.path();
         let runner = shell();
         let guard = runner.lock_repo(repo).await;
-        let call = GitCall::new(["-c", "trap '' TERM; : > ready; kill -STOP $$"]).cwd(repo);
+        let call = script("trap '' TERM; : > ready; kill -STOP $$").cwd(repo);
         let cancel = async {
             while !repo.join("ready").exists() {
                 tokio::task::yield_now().await;
@@ -1712,7 +1825,7 @@ pub(crate) mod tests {
         drop(guard);
         timeout(
             Duration::from_secs(5),
-            runner.run_mut(repo, GitCall::new(["-c", "exit 0"])),
+            runner.run_mut(repo, script("exit 0")),
         )
         .await
         .expect("the next call needs both the lock and the permit")
@@ -1753,7 +1866,7 @@ pub(crate) mod tests {
     async fn run_with_held_stdin(
         buffer_capacity: usize,
     ) -> Result<Result<GitOutput, GitError>, tokio::time::error::Elapsed> {
-        let call = GitCall::new(["-c", "read -r line"]).stdin(vec![1]);
+        let call = script("read -r line").stdin(vec![1]);
         timeout(
             Duration::from_secs(5),
             HOLD_STDIN.scope((Cell::new(None), buffer_capacity), shell().run(call)),
@@ -1767,7 +1880,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn read_error_does_not_wait_for_stderr() {
-        let call = GitCall::new(["-c", "kill -STOP $$"]);
+        let call = script("kill -STOP $$");
         let result = timeout(
             Duration::from_secs(5),
             FAIL_READ.scope((), shell().run(call)),
@@ -1818,12 +1931,18 @@ pub(crate) mod windows_tests {
     pub(super) type ResumeHook =
         Arc<dyn Fn(*mut std::ffi::c_void, &mut bool) -> std::io::Result<()> + Send + Sync>;
 
+    pub(super) struct BgReapPause {
+        pub(super) entered: tokio::sync::Notify,
+        pub(super) release: tokio::sync::Notify,
+    }
+
     tokio::task_local! {
         pub(crate) static BEFORE_SPAWN_HOOK: BeforeSpawnHook;
         pub(crate) static AFTER_ATTACH_HOOK: AfterAttachHook;
         pub(super) static BEFORE_RESUME_CHECK_HOOK: BeforeResumeCheckHook;
         pub(super) static RESUME_HOOK: ResumeHook;
         pub(crate) static REAP_BUDGET: &'static tokio::sync::Semaphore;
+        pub(super) static BG_REAP_PAUSE: Arc<BgReapPause>;
     }
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -1948,6 +2067,7 @@ pub(crate) mod windows_tests {
                 None,
                 tokio::runtime::Handle::current(),
                 None,
+                None,
                 move |_, _| {
                     assert_ne!(
                         std::thread::current().id(),
@@ -1970,7 +2090,9 @@ pub(crate) mod windows_tests {
             panic!("expected PostSpawn error on attach failure");
         };
         assert_eq!(source.kind(), ErrorKind::PermissionDenied);
-        let PendingReapParts { mut child, slot } = child.into_parts().expect("pending child parts");
+        let PendingReapParts {
+            mut child, slot, ..
+        } = child.into_parts().expect("pending child parts");
         let status = timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("killed child reap timed out")
@@ -2118,6 +2240,7 @@ pub(crate) mod windows_tests {
             group: unresumed_group,
             child: mut unresumed_child,
             slot: unresumed_slot,
+            ..
         } = unresumed
             .into_parts()
             .expect("spawn_and_attach_suspended parts");
@@ -2771,5 +2894,102 @@ pub(crate) mod windows_tests {
         let _ = release_tx.send(());
         assert_eq!(runner.stats().spawned_total, 1);
         assert_eq!(ONE_QUEUED_SLOT.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropped_windows_future_after_handoff_holds_child_and_reap_slot() {
+        static ONE_HANDOFF_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("handoff-drop.pid");
+        let runner = win_runner(2);
+        let pause = Arc::new(BgReapPause {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let child_handle: Arc<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
+            Arc::new(Mutex::new(None));
+        let attach_handle = Arc::clone(&child_handle);
+        let attach_hook: AfterAttachHook = Arc::new(move |pid| {
+            let handle = open_sync_handle(pid.expect("spawned git child pid"))
+                .expect("spawned git child must exist after attach");
+            *attach_handle.lock() = Some(handle);
+        });
+
+        let grandchild_handle = {
+            let call = git_alias_call("wait", &pid_file, None).unwrap();
+            let fut = REAP_BUDGET.scope(
+                &ONE_HANDOFF_SLOT,
+                BG_REAP_PAUSE.scope(
+                    Arc::clone(&pause),
+                    AFTER_ATTACH_HOOK.scope(attach_hook, runner.run(call)),
+                ),
+            );
+            tokio::pin!(fut);
+            let grandchild_pid = timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => panic!("post-handoff call finished before drop: {res:?}"),
+                        () = tokio::task::yield_now() => {
+                            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                                && let Ok(pid) = text.trim().parse::<u32>()
+                            {
+                                break pid;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for resumed helper after handoff");
+            let handle = open_sync_handle(grandchild_pid)
+                .expect("helper grandchild must be alive after handoff");
+            assert!(!wait_handle_dead(&handle, 0));
+            assert_eq!(ONE_HANDOFF_SLOT.available_permits(), 0);
+            handle
+        };
+
+        // Future dropped after handoff while running: drop guard must keep the
+        // reap slot occupied until background reap completes.
+        assert_eq!(
+            ONE_HANDOFF_SLOT.available_permits(),
+            0,
+            "dropping future after handoff must not release reap slot early"
+        );
+        timeout(Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("drop guard must hand child and reap slot to background reap");
+        assert_eq!(ONE_HANDOFF_SLOT.available_permits(), 0);
+        let denied = REAP_BUDGET
+            .scope(&ONE_HANDOFF_SLOT, runner.run(GitCall::new(["--version"])))
+            .await;
+        assert!(
+            matches!(denied, Err(GitError::Io { ref source, .. }) if source.kind() == ErrorKind::WouldBlock),
+            "expected WouldBlock while background reap holds permit, got {denied:?}"
+        );
+
+        pause.release.notify_one();
+        let permit = timeout(Duration::from_secs(5), ONE_HANDOFF_SLOT.acquire())
+            .await
+            .expect("background reap must release reap slot after child exit")
+            .unwrap();
+        let child_handle = child_handle
+            .lock()
+            .take()
+            .expect("attach hook must record git child handle");
+        assert!(
+            wait_handle_dead(&child_handle, 0),
+            "git child must already be dead when reap slot is released"
+        );
+        assert!(
+            wait_handle_dead(&grandchild_handle, 5_000),
+            "helper grandchild must terminate with Job Object on drop"
+        );
+        drop(permit);
+
+        REAP_BUDGET
+            .scope(&ONE_HANDOFF_SLOT, runner.run(GitCall::new(["--version"])))
+            .await
+            .expect("subsequent call must succeed after background reap completes");
     }
 }

@@ -844,7 +844,7 @@ impl Inner {
             };
             let source = Some(Continuation::Report);
             match self.claim_continuation(attempt, source).await {
-                Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
+                Ok(claim) => *continuation = claim,
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
                     tracing::warn!(session = %parent, %error, "report continuation charge is unresolved");
@@ -1125,15 +1125,17 @@ impl Inner {
             }),
             started: Arc::clone(&started),
         };
-        let result = match tokio::time::timeout(
-            REPORT_STEER_BUDGET,
-            self.sessions.steer_reports(parent, request),
-        )
-        .await
-        {
+        let mut submission = std::pin::pin!(self.sessions.steer_reports(parent, request));
+        let result = match tokio::time::timeout(REPORT_STEER_BUDGET, &mut submission).await {
             Ok(Ok(result)) => result,
             _ if !started.swap(true, Ordering::AcqRel) => {
                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
+            }
+            Err(_) if method == steer::Method::CodexTransport => {
+                tracing::warn!(%parent, %turn, "Codex report steer not confirmed yet");
+                submission
+                    .await
+                    .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
             }
             _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
@@ -1157,9 +1159,20 @@ impl Inner {
                     Delivery::Retry
                 }
             }
+            ReportSteerOutcome::ReleasedWithoutEcho => {
+                let mut st = self.state.lock();
+                if let Some(batch) = st.notices_in(parent, life) {
+                    batch.retry_unconfirmed(entries);
+                } else {
+                    st.drop_reports(parent, entries);
+                }
+                Delivery::Later
+            }
+            _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
-                if let Some(stamp) = owner
+                if method == steer::Method::NativeWait
+                    && let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
                     self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
@@ -1607,6 +1620,9 @@ impl Inner {
 
     fn report_batch(&self, entries: &[NoticeEntry], kids: u32) -> String {
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));
+        if entries.iter().any(|entry| entry.retried) {
+            text.insert_str(0, "This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.\n");
+        }
         if self.delivery.get().is_some() {
             text.push('\n');
             text.push_str(REPORT_INSPECTION);
@@ -2317,6 +2333,7 @@ mod tests {
             status,
             title: title.into(),
             reason: None,
+            retried: false,
             timing: ReportTiming::Queued(fleet_core::Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,

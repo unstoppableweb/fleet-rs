@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attachments::{InitialCopies, Resolved};
-use crate::ctx::{Caller, OpenOrigin};
+use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
@@ -137,6 +137,16 @@ const ATTEMPT_WAIT: Duration = Duration::from_secs(3);
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static IGNORE_IMPLEMENT_DEADLINE: ();
+}
+
+#[cfg(test)]
+impl super::SessionManager {
+    pub(crate) fn start_mailbox_gates(&self) -> (&crate::test_gate::Gate, &crate::test_gate::Gate) {
+        (
+            &self.env.before_actor_mailbox_close,
+            &self.env.scheduled_command_queued,
+        )
+    }
 }
 
 /// The answer for an attempt that ended.
@@ -355,7 +365,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) hold_if_busy: bool,
+    pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
@@ -477,8 +487,7 @@ impl Env {
                             super::check_wait_expiry(self.store(), id).await?;
                         }
                         let mut queued = false;
-                        let dequeued = plan
-                            .scheduled
+                        let dequeued = (plan.scheduled || continuation)
                             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
                         let sent = live
                             .call_then(
@@ -486,7 +495,7 @@ impl Env {
                                     Command::StartTurn(Box::new(StartTurnCmd {
                                         turn,
                                         input: input.clone(),
-                                        hold_if_busy: plan.hold_if_busy,
+                                        hold_policy: plan.hold_policy,
                                         provenance: provenance.clone(),
                                         origin: request.origin,
                                         options: options.cloned(),
@@ -510,7 +519,7 @@ impl Env {
                                 || {
                                     queued = true;
                                     #[cfg(test)]
-                                    if plan.scheduled {
+                                    if plan.scheduled || continuation {
                                         self.scheduled_command_queued.signal(id);
                                     }
                                 },
@@ -1386,6 +1395,7 @@ impl Env {
             gate,
         } = request;
         let saved_row = session.clone();
+        let current = super::replay::family(&session.harness);
         let id = session.id;
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
@@ -1776,6 +1786,16 @@ impl Env {
                         self.handoff_failed(id, pending, *resumed, code, &error, stopped, false),
                     )
                     .await;
+                    if error.unsent_cause == Some(UnsentCause::HistoryUnavailable) {
+                        return Err(ServiceError::conflict(format!(
+                            "{}. The message was not sent. The session stays with {current}. \
+                             Fleet kept the Codex conversation but cleared the switch. \
+                             Sending again, even with the same key, can reach {current}. \
+                             To go back to Codex, fix the cause, then ask for the switch again.",
+                            error.message.trim_end_matches('.')
+                        ))
+                        .unsent(UnsentCause::HistoryUnavailable));
+                    }
                 }
                 // The caller gets the fixed code's words, as the transcript
                 // does; log only the class, never a provider diagnostic.
@@ -2187,7 +2207,7 @@ impl Env {
             Some(request),
             decision,
             None,
-            "answer the plan again",
+            self.claim_cold(id, "answer the plan again").await?,
             Some(saw_record),
         )
         .await
@@ -2288,7 +2308,8 @@ impl Env {
         notice: Option<Notice>,
         retry: &str,
     ) -> ServiceResult<bool> {
-        self.settle_kept(id, request, decision, notice, retry, None)
+        let claim = self.claim_cold(id, retry).await?;
+        self.settle_kept(id, request, decision, notice, claim, None)
             .await
     }
 
@@ -2355,16 +2376,15 @@ impl Env {
         Ok(())
     }
 
-    async fn settle_kept(
+    pub(super) async fn settle_kept(
         self: &Arc<Self>,
         id: SessionId,
         request: Option<RequestId>,
         decision: Decision,
         notice: Option<Notice>,
-        retry: &str,
+        _claim: Claim,
         answer: Option<bool>,
     ) -> ServiceResult<bool> {
-        let _claim = self.claim_cold(id, retry).await?;
         let mut row = self.load(id).await?;
         let Some(pending) = row
             .pending_plan
@@ -2516,13 +2536,17 @@ impl Env {
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
-    pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_as_descendant(
+        self: &Arc<Self>,
+        id: SessionId,
+        stopping: Arc<tree::TreeStop>,
+    ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Stop,
             ClosePolicy::Stop,
             true,
-            None,
+            Some(stopping),
             None,
             None,
         )

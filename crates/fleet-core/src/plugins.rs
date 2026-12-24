@@ -192,32 +192,32 @@ pub struct PluginExtension {
     pub grants: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionMode {
     Declared,
     ToolsOnly,
     PanelOnly,
-    #[serde(other)]
-    Unknown,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl ExtensionMode {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Declared => "declared",
             Self::ToolsOnly => "tools_only",
             Self::PanelOnly => "panel_only",
-            Self::Unknown => "unknown",
+            Self::Unknown(_) => "unknown",
         }
     }
 
-    fn permits(self, grants: &[String]) -> bool {
+    fn permits(&self, grants: &[String]) -> bool {
         match self {
             Self::Declared => true,
             Self::ToolsOnly => grants.iter().any(|grant| grant == "tools"),
             Self::PanelOnly => grants.iter().any(|grant| grant == "ui.session_panel"),
-            Self::Unknown => false,
+            Self::Unknown(_) => false,
         }
     }
 }
@@ -231,12 +231,19 @@ pub struct ExtensionConsent {
     pub mode: ExtensionMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ExtensionConsent {
+    pub fn is_supported(&self) -> bool {
+        self.extra.is_empty() && !matches!(self.mode, ExtensionMode::Unknown(_))
+    }
+
     /// Both the root and grants must match. Only a new decision clears `stale`.
     pub fn matches(&self, entry: &PluginEntry) -> bool {
         !self.stale
+            && self.extra.is_empty()
             && self.id == entry.name
             && self.digest == entry.root
             && self.mode.permits(&self.grants)
@@ -249,19 +256,9 @@ impl ExtensionConsent {
 }
 
 fn strict_consent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ExtensionConsent, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(remote = "ExtensionConsent", deny_unknown_fields)]
-    struct Strict {
-        id: CompactString,
-        digest: String,
-        grants: Vec<String>,
-        mode: ExtensionMode,
-        #[serde(default)]
-        stale: bool,
-    }
-    let consent = Strict::deserialize(de)?;
-    if consent.mode == ExtensionMode::Unknown {
-        return Err(serde::de::Error::custom("unknown extension mode"));
+    let consent = ExtensionConsent::deserialize(de)?;
+    if !consent.is_supported() {
+        return Err(serde::de::Error::custom("unsupported extension approval"));
     }
     Ok(consent)
 }
@@ -668,7 +665,7 @@ impl PluginSelection {
                 }
                 ExtensionChange::SetMode(review) => {
                     if let Some(item) = self.extensions.iter_mut().find(|item| item.id == id) {
-                        item.mode = review.mode;
+                        item.mode.clone_from(&review.mode);
                     }
                 }
             }

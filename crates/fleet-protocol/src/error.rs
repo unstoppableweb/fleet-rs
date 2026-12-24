@@ -67,9 +67,12 @@ pub struct ProtoError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_state: Option<crate::request::SessionStateKind>,
     /// Unavailable option or capability, when that is the cause of `Unsupported`.
-    /// Delivery uses `send_turn.options` or `steer_mid_turn`; absent for other causes.
+    /// Delivery uses `send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_feature: Option<String>,
+    /// Why `remove_project` was refused: what only the mirror has, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_work: Vec<fleet_core::model::LocalWork>,
 }
 
 /// The holder of a retry reservation. This is not connection identity.
@@ -103,6 +106,7 @@ impl ProtoError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            local_work: Vec::new(),
         }
     }
 
