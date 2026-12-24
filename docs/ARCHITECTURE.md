@@ -5305,6 +5305,7 @@ updates instead:
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
+  It repeats the submodule check directly before the final status.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the

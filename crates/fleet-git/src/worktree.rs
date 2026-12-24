@@ -531,7 +531,8 @@ pub async fn trash_path_with_deletion(
     move_path(path, trash_dir, deleted, None).await
 }
 
-async fn last_removal_check(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
+async fn last_removal_check(runner: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+    let modules = crate::status::has_submodules(runner, path, admin).await;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
         .map_err(|_| GitError::RemovalRefused("could not read git status".into()))?;
@@ -539,6 +540,11 @@ async fn last_removal_check(runner: &GitRunner, path: &Path) -> Result<(), GitEr
         return Err(GitError::RemovalRefused(format!(
             "uncommitted changes: {names:?}"
         )));
+    }
+    if modules {
+        return Err(GitError::RemovalRefused(
+            "it has or may have local submodule data".into(),
+        ));
     }
     Ok(())
 }
@@ -560,7 +566,10 @@ async fn move_path(
         .map_err(|e| GitError::io(format!("create {}", trash_dir.display()), e))?;
     let dest = trash_dir.join(unique_trash_name(path));
     let pin = if let Some((runner, pin)) = check {
-        last_removal_check(runner, path).await?;
+        let admin = pin
+            .worktree_admin()
+            .ok_or_else(|| GitError::RemovalRefused("missing registration".into()))?;
+        last_removal_check(runner, path, admin).await?;
         Some(pin)
     } else {
         None
