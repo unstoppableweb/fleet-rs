@@ -4410,6 +4410,7 @@ mod tests {
         let mut wide = json!({"cwd":"/other","command":"make",
             "networkApprovalContext":{"host":"o".repeat(300)}});
         let mut wraps = approval_with(wide.clone());
+        wraps.options[1].label = "Always allow this folder ".repeat(5).into();
         let mut never = wraps.options[2].clone();
         (never.id, never.effect) = ("never".into(), DecisionEffect::DenyAlways);
         wraps.options.push(never);

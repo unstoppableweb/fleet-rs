@@ -472,11 +472,13 @@ impl RenderOnce for ApprovalCard {
             .into_iter()
             .enumerate()
             .map(|(ix, (choice, on_click))| {
-                Button::new((choice.id, ix), choice.label)
+                let mut button = Button::new((choice.id, ix), choice.label)
                     .variant(choice.variant)
                     .size(ButtonSize::Compact)
                     .disabled(self.measuring)
-                    .on_click(on_click)
+                    .on_click(on_click);
+                button.wraps = true;
+                button
             });
         let title = div().medium().truncate().text_color(t.fg_primary);
         div()
