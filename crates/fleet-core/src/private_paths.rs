@@ -237,7 +237,6 @@ fn windows_local_drive_letter(path: &Path) -> Option<u8> {
 enum SepMode {
     AnySingle,
     SlashOnly,
-    DoubleBackslashOnly,
 }
 
 #[cfg(windows)]
@@ -281,7 +280,7 @@ fn collect_windows_variants(inputs: &[String]) -> Vec<(String, SepMode)> {
         };
         for form in base_forms {
             variants.extend([
-                (form.replace('\\', r"\\"), SepMode::DoubleBackslashOnly),
+                (form.replace('\\', r"\\"), SepMode::AnySingle),
                 (form, SepMode::AnySingle),
             ]);
         }
@@ -363,10 +362,9 @@ fn scan_windows_spans(
             Some('/') => {
                 pos >= 8
                     && text.as_bytes()[pos - 8..pos].eq_ignore_ascii_case(b"file:///")
-                    && text[..pos - 8]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '+' | '-' | '.' | '_'))
+                    && text[..pos - 8].chars().next_back().is_none_or(|c| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.' | '_')
+                    })
             }
             Some(c) => !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\',
         };
@@ -680,6 +678,9 @@ mod tests {
                 r"a C:\Users\alice.,archive b C:\Users\alice.;x c (C:\Users\alice.)",
                 r"a C:\Users\alice.,archive b C:\Users\alice.;x c (~.)",
             ),
+            (r"in C:\/Users\/alice\/a", r"in ~\/a"),
+            ("in C://Users//alice//a", "in ~//a"),
+            ("\u{00e9}file:///C:/Users/alice/a", "\u{00e9}file:///~/a"),
         ] {
             assert_eq!(hw(inp, &fl, ua), exp, "{inp}");
         }
