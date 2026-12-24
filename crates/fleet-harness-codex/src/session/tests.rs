@@ -2831,7 +2831,8 @@ async fn a_finished_session_exits_while_the_quarantine_log_write_hangs() {
     assert_eq!((pool.stats().quarantined, pool.stats().processes), (2, 1));
     let end = turn_notice("turn/completed", "th-2", "completed");
     server.send(end).await;
-    assert!(turn_end_of(&mut peer.events, turn).await == TurnOutcome::Completed);
+    let end = turn_end_of(&mut peer.events, turn).await;
+    assert_eq!(end, TurnOutcome::Completed);
 }
 
 #[tokio::test]
