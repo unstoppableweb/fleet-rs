@@ -124,6 +124,13 @@ impl Leader {
             Self::Kqueue(waiter) => waiter.wait().await,
         }
     }
+
+    /// Releases the Windows Job Object retained during post-exit stderr drain.
+    #[cfg(windows)]
+    pub(crate) fn release_drain_job(&mut self) {
+        let Self::Windows(leader) = self;
+        leader.release_drain_job();
+    }
 }
 
 /// A leader on the portable path: fleet holds the `std` child and reaps it
