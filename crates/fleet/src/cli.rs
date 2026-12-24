@@ -520,6 +520,8 @@ pub(crate) enum PluginCommand {
     /// Re-read plugins from the source they were added from (a directory is
     /// read again, a git repository is cloned again).
     Update(PluginUpdateArgs),
+    /// List current project and session extension approvals without marking them seen.
+    Approvals,
     /// Show which projects and sessions select plugins.
     Usage {
         /// Plugin name; omit to list every plugin that is selected somewhere.
@@ -946,6 +948,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        stamp: fleet_core::plugins::ApprovalStamp::default(),
         extra: serde_json::Map::new(),
     })
 }
@@ -2275,7 +2278,7 @@ pub(crate) enum SessionCommand {
         /// the next turn instead of steering. A held receipt returns even with --wait.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
-        /// Reuse this key to retry the same queued send. A key prevents holding.
+        /// Retry a start or queued send, not a steer. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
         idempotency_key: Option<String>,

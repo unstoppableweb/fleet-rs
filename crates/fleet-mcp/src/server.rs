@@ -879,7 +879,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
+        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -896,7 +896,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_steer",
-        description = "Add guidance to a running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. For them, wait with fleet_session_wait or interrupt with fleet_session_interrupt, then use fleet_session_send. For an idle session, use fleet_session_send.",
+        description = "Add guidance to a running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. For them, wait with fleet_session_wait or interrupt with fleet_session_interrupt, then use fleet_session_send. For an idle session, use fleet_session_send. A steer stores no key. Each accepted call adds the message again.",
         annotations(
             title = "Steer running turn",
             read_only_hint = false,
@@ -1968,8 +1968,21 @@ impl FleetMcp {
             )
             .await?;
         let turn = match submission {
-            // The bridge does not ask for stored outcomes: a repeat is waited for.
-            TurnSubmission::Started(turn) | TurnSubmission::Replayed(turn, _) => turn,
+            TurnSubmission::Started(turn) => turn,
+            TurnSubmission::Replayed(turn, state) => {
+                let mut watch = TurnWatch::new(session, Some(turn));
+                let ended = matches!(state, fleet_protocol::response::TurnReplay::Ended { .. });
+                if watch.replay(state, wait) {
+                    if ended
+                        && wait
+                        && let Ok(Some(text)) = last_reply(&client, session, Some(turn)).await
+                    {
+                        watch.set_reply(text);
+                    }
+                    return to_text(&watch.view(self.limits()));
+                }
+                turn
+            }
             TurnSubmission::Held(turn) => {
                 return to_text(&serde_json::json!({
                     "session": session,
@@ -2074,7 +2087,8 @@ impl FleetMcp {
                 let watch = TurnWatch::new(id, None).ending_when_idle();
                 let mut view = await_turn(client, sub, watch, budget, limits).await?;
                 if view.status == "idle"
-                    && let Some(text) = retry_busy(deadline, || last_reply(client, id)).await?
+                    && let Some(text) =
+                        retry_busy(deadline, || last_reply(client, id, None)).await?
                 {
                     let (reply, truncated) = truncate(&text, limits.max_reply_chars);
                     view.reply = Some(reply);
@@ -2096,7 +2110,8 @@ impl FleetMcp {
                     .as_ref()
                     .and_then(|last| outcome_parts(&last.outcome).map(|parts| (last.turn, parts)));
                 if ended.is_none()
-                    && let Some(text) = retry_busy(deadline, || last_reply(client, id)).await?
+                    && let Some(text) =
+                        retry_busy(deadline, || last_reply(client, id, None)).await?
                 {
                     watch.set_reply(text);
                 }

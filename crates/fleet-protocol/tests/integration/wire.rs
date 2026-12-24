@@ -2250,7 +2250,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 16 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 18 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2282,6 +2282,10 @@ fn golden_json_requests() {
                 acp_binding_id + 11
             } else if matches!(&body, RequestBody::DismissPlan { .. }) {
                 acp_binding_id + 12
+            } else if matches!(&body, RequestBody::ListExtensionApprovals { .. }) {
+                acp_binding_id + 13
+            } else if matches!(&body, RequestBody::EditExtensionApproval { .. }) {
+                acp_binding_id + 14
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -4317,6 +4321,9 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
             "project":project_id(),"selection":{"extensions":[value]}}}))
     };
     assert!(replace(&row).is_err());
+    let mut stamped_mode = row.clone();
+    stamped_mode["mode"] = json!("stamped_declared");
+    assert!(replace(&stamped_mode).is_err());
     for op in ["enable", "set_mode"] {
         let mut change = row.clone();
         change["op"] = json!(op);
@@ -4339,6 +4346,15 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
     let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(selection.active_extension(&entry).is_some());
+    let stamp = &selection.extensions[0].stamp;
+    assert!(stamp.changed_at.is_none() && !stamp.seen);
+    for field in ["seen", "changed_by", "changed_at", "session", "origin"] {
+        let mut stamped = row.clone();
+        stamped[field] = json!(null);
+        assert!(replace(&stamped).is_err());
+        stamped["op"] = json!("enable");
+        assert!(from_value::<PluginPatch>(json!({"extensions":[stamped]})).is_err());
+    }
     row["restriction"] = json!({"limit": 1});
     let restricted: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();

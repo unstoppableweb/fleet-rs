@@ -3553,6 +3553,7 @@ async fn session_send_replayed_turn() {
     use futures::{SinkExt as _, StreamExt as _};
     use serde_json::json;
 
+    let hint = "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
     let session = fleet_core::SessionId::new().to_string();
     let turn = fleet_core::TurnId::new();
     for (status, wait, code) in [
@@ -3600,7 +3601,7 @@ async fn session_send_replayed_turn() {
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         if wait && status == "end_unknown" {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(error.contains("sent before; the end is not known"));
+            assert!(error.contains(hint));
         } else if status == "failed" {
             let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
             assert!(text.contains("bad?[2J?") && !text.contains('\u{1b}'));
@@ -3613,7 +3614,7 @@ async fn session_send_replayed_turn() {
                 let expected = match status {
                     "running" => "already running",
                     "completed" => "already ended: completed",
-                    _ => "end not known",
+                    _ => hint,
                 };
                 assert_eq!(result["status"], expected);
             }
@@ -6407,6 +6408,21 @@ fn revoke_consent_after_skill_removal() {
 
 #[test]
 fn consent_json() {
+    #[derive(serde::Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyMode {
+        Declared,
+        ToolsOnly,
+        PanelOnly,
+        #[serde(other)]
+        Unknown,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyApproval {
+        mode: LegacyMode,
+        #[serde(default)]
+        stale: bool,
+    }
     let fleet = Fleet::new_as_person();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -6429,18 +6445,32 @@ fn consent_json() {
     let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
     let id = session["id"].as_str().unwrap();
     let change = |flag, value: &str| fleet.json(&["session", "plugins", id, flag, value]);
-    let info = change("--enable-extension", &review);
+    let mut info = change("--enable-extension", &review);
     assert_eq!(info["session"], id);
+    let time = &info["selection"]["extensions"][0]["changed_at"];
+    assert!(time.is_number());
     assert_eq!(
         info["selection"]["extensions"],
         serde_json::json!([{
-            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared"
+            "id":"notes", "digest":root, "grants":["tools"], "mode":"stamped_declared",
+            "changed_at":time, "changed_by":"person", "origin":"cli"
         }])
     );
     assert_eq!(info["selection"]["enabled"], serde_json::json!([]));
     let text = fleet.ok(&["session", "plugins", id]);
     assert!(text.contains("inactive"), "{text}");
     let enabled = change("--enable", "notes");
+    let current = &enabled["selection"]["extensions"][0];
+    let legacy: LegacyApproval = serde_json::from_value(current.clone()).unwrap();
+    assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
+    fleet.json(&["session", "rename", id, "Notes\n\u{202e}editor\u{1b}"]);
+    let line = fleet.ok(&["plugin", "approvals"]);
+    assert!(line.contains(&format!("Notes editor {id}")));
+    assert!(!line.trim_end().contains(char::is_control));
+    let listed = fleet.json(&["plugin", "approvals"]);
+    assert_eq!(listed[0]["approval"], *current);
+    assert!(current["changed_at"].is_number());
+    info["selection"]["extensions"][0]["changed_at"].clone_from(&current["changed_at"]);
     let text = fleet.ok(&["session", "plugins", id]);
     assert!(
         text.contains("approved") && !text.contains("inactive"),
@@ -6456,7 +6486,7 @@ fn consent_json() {
     );
     assert_eq!(
         restricted["selection"]["extensions"][0]["mode"],
-        "tools_only"
+        "stamped_tools_only"
     );
     let bad = format!("notes:{root}:tools:panel_only");
     assert!(

@@ -1930,7 +1930,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     #[tokio::test]
     async fn call_rechecks_before_delivery() {
-        for change in ["caller", "other"] {
+        for change in ["caller", "other", "disable", "seen"] {
             check_call_change("call", change).await;
         }
     }
@@ -2119,6 +2119,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     async fn check_call_change(phase: &str, change: &str) {
+        use fleet_core::plugins::PluginSource;
         let rig = Fixture::for_calls().await;
         let dir = rig.dir.path();
         std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
@@ -2128,8 +2129,38 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let kernel = &rig.kernel;
         let supervisor = &kernel.deps.supervisor;
         let credentials = &kernel.deps.credentials;
+        if matches!(change, "seen" | "disable") {
+            let path = dir.join("notes");
+            let manifest = path.join(".claude-plugin");
+            std::fs::create_dir_all(&manifest).unwrap();
+            std::fs::write(manifest.join("plugin.json"), r#"{"name":"notes"}"#).unwrap();
+            std::fs::write(path.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+            std::fs::write(path.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+            let source = PluginSource::Path { path, root: None };
+            let digest = kernel.deps.plugins.add(source).await.unwrap().0.root;
+            let patch = serde_json::from_value(json!({"enable":["notes"], "extensions":[{
+                "op":"enable", "id":"notes", "digest":digest, "mode":"declared", "grants":[]
+            }]}))
+            .unwrap();
+            let enable = SelectionChange::Patch(patch);
+            let sessions = &kernel.sessions;
+            sessions.change_plugins(rig.id, enable).await.unwrap();
+        }
         let apply = || async {
             match change {
+                "seen" | "disable" => {
+                    let mut person = RequestCtx::internal();
+                    person.caller = Caller::Person;
+                    let list = RequestBody::ListExtensionApprovals { after: None };
+                    let reply = kernel.handle(&person, list).await?;
+                    let ResponseBody::ExtensionApprovals(mut page) = reply else {
+                        panic!()
+                    };
+                    let key = page.rows.remove(0).key;
+                    let action = serde_json::from_value(json!(change)).unwrap();
+                    let edit = RequestBody::EditExtensionApproval { key, action };
+                    kernel.handle(&person, edit).await?;
+                }
                 "selection" => rig.select(&[]).await?,
                 "caller" => credentials.lower_floor(rig.root, PermissionMode::Ask),
                 "other" => {
@@ -2174,7 +2205,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             dir.join("called").exists(),
             phase != "initialize" || change == "other"
         );
-        if change == "other" {
+        if matches!(change, "other" | "seen") {
             assert!(matches!(result, Ok(ResponseBody::SessionMcpToolResult(_))));
         } else {
             assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
@@ -2513,6 +2544,64 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         assert_eq!(authority.tree, [child.id]);
         assert_eq!(authority.floor, Some(mode));
         (ctx, process)
+    }
+
+    #[tokio::test]
+    async fn send_from_old_connection_after_pooled_reopen_and_exit() {
+        use fleet_protocol::request::{SendOptions, SendTurnIfBusy, StopScope, TurnInput};
+        use fleet_protocol::response::TurnReplay;
+
+        Box::pin(tokio::time::timeout(Duration::from_secs(30), async {
+            let mode = PermissionMode::FullAccess;
+            let rig = Fixture::open(HarnessKind::Claude, mode, false).await;
+            let (old, mut process) = github_delegate(&rig, mode).await;
+            let (other, mut peer) = github_delegate(&rig, mode).await;
+            let sessions = &rig.kernel.sessions;
+            let sender = *old.caller.session().unwrap();
+            let root = sessions.harness_identities(sender).identities[0];
+            let pool = rig.kernel.deps.credentials.bind_process(root.pid, root.start_time, rig.id, mode);
+            let send = async |caller: &RequestCtx, key: Option<&str>, text: &str| {
+                let ctx = RequestCtx { meta: key.map(RequestMeta::idempotent).unwrap_or_default(),
+                    replayed_turn_replies: true, ..caller.clone() };
+                let request = RequestBody::SendTurn { session: rig.id, input: TurnInput::text(text),
+                    options: SendOptions::default(), if_busy: SendTurnIfBusy::default(), source_label: None };
+                let result = Box::pin(rig.kernel.handle(&ctx, request)).await;
+                while sessions.activity(rig.id) != crate::sessions::Activity::Free {
+                    tokio::task::yield_now().await;
+                }
+                result
+            };
+            let own = Some("own");
+            let ResponseBody::TurnStarted { turn } = send(&old, own, "same").await.unwrap() else { panic!() };
+            for (gone, foreign) in [(false, Some("peer")), (true, Some("peer2"))] {
+                let witness = send(&other, foreign, "peer text").await.unwrap();
+                assert!(matches!(witness, ResponseBody::TurnStarted { .. }));
+                sessions.park(sender).await.unwrap();
+                if gone { process.wait().await.unwrap(); } else { *rig.driver.next_pid.lock() = Some(root.pid); }
+                sessions.resume(&RequestCtx::internal(), sender, StopScope::Session).await.unwrap();
+                assert_ne!(sessions.run_tool_generation(sender).unwrap(), old.tool_credential_generation.unwrap());
+                assert_eq!(sessions.harness_identities(sender).identities, [if gone { rig.root } else { root }]);
+                let plain = send(&old, None, "same").await;
+                let retry = send(&old, own, "same").await;
+                let changed = send(&old, own, "different").await;
+                let separate = send(&old, foreign, "my text").await;
+                if gone {
+                    let denied = plain.unwrap_err();
+                    assert_eq!(denied.code, ErrorCode::Unauthorized);
+                    for result in [retry, changed, separate] { assert_eq!(result.unwrap_err(), denied); }
+                } else {
+                    assert!(matches!(plain.unwrap(), ResponseBody::TurnStarted { turn: fresh } if fresh != turn));
+                    assert!(matches!(retry.unwrap(), ResponseBody::TurnReplayed { turn: first, state: TurnReplay::Ended { .. } } if first == turn));
+                    assert!(changed.unwrap_err().message.contains("operation_mismatch"));
+                    let answer = separate.unwrap();
+                    assert!(matches!(answer, ResponseBody::TurnStarted { .. }));
+                    assert_ne!(answer, witness);
+                }
+            }
+            drop(pool);
+            peer.wait().await.unwrap();
+            rig.kernel.shutdown().await;
+        })).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -288,6 +288,7 @@ fleet plugin add-marketplace <src> --preview # what a marketplace holds, adds no
 fleet plugin add-marketplace <src> --only ud-rust
 fleet plugin update ud-rust                  # re-read it from its source (or --all)
 fleet plugin usage ud-rust                   # which projects and sessions select it
+fleet plugin approvals                      # current extension approvals, newest first
 fleet plugin skills ud-rust                # what a plugin provides
 fleet project plugins my-app --enable ud-rust
 fleet session plugins <session> --disable-skill ud-rust:rust-docs
@@ -299,6 +300,13 @@ into the format the session's harness expects. Changes apply at the session's
 next turn and never interrupt a running one. `fleet session commands` lists
 the skills and commands a session offers (`$name` skills on Codex) with its
 plugins laid over the agent's own list, so a switch shows up at once.
+
+An earlier approval stays valid when an agent switches the plugin on again.
+Fleet refuses an approval from an agent that Fleet started.
+Another program running as your user can approve an extension. Use
+`fleet plugin approvals` to see current approvals. The notice reports a
+change but does not prove who made it.
+Removing a project approval does not remove copies in existing sessions.
 
 ### Import from Canopy
 

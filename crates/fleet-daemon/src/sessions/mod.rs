@@ -115,7 +115,7 @@ use fleet_core::{
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
-use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+use fleet_store::broker_delivery::{SendBinding, WaitExpiryState, wait_expiry_state};
 use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
@@ -144,6 +144,7 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
+pub(crate) type OwnedSend = (SendBinding, Arc<crate::worktrees::ledger::KeyGuard>);
 type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
 
@@ -152,6 +153,10 @@ struct FollowupSettings {
     pair: std::sync::OnceLock<ModelEffort>,
     broker_effort: Option<CompactString>,
 }
+
+#[cfg(test)]
+pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
@@ -1145,7 +1150,7 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.submit_send(ctx, id, input, options, guard, HoldPolicy::Never)
+        self.submit_send(ctx, id, input, options, guard, (HoldPolicy::Never, None))
             .await
             .map(|(turn, _)| turn)
     }
@@ -1157,8 +1162,10 @@ impl SessionManager {
         input: TurnInput,
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        hold_policy: HoldPolicy,
+        (hold_policy, send): (HoldPolicy, Option<OwnedSend>),
     ) -> ServiceResult<(TurnId, bool)> {
+        #[cfg(test)]
+        BEFORE_ORDINARY_SEND.pause(id).await;
         options
             .validate()
             .map_err(crate::error::ServiceError::invalid)?;
@@ -1175,6 +1182,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
+                    send,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1292,6 +1300,7 @@ impl SessionManager {
                     hand_off: false,
                     handoff_deferred: false,
                     hold_policy: HoldPolicy::Never,
+                    send: None,
                 },
             )
             .await
@@ -1833,7 +1842,7 @@ impl SessionManager {
     /// Parks a session (releases its process; resumable). Only an idle,
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {
-        self.env.park(id, None).await
+        self.env.park(id, actor::ClosePolicy::IdleOnly, None).await
     }
 
     pub(crate) async fn stop_if_unused(&self, id: SessionId) {

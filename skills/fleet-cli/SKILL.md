@@ -89,6 +89,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
+- If a background command blocks an agent's `fleet session park <ses>`,
+  Fleet returns the job ID and stop instructions. A person can park the
+  session without stopping the command. `fleet session stop <ses>` ends it.
 - **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Only the local person or that session's verified full-access agent can do this.
@@ -104,6 +107,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Limits: four running per owner, 64 total, 30 minutes; last 16 results for
   15 minutes, 4 KiB per stream. Stop, handoff, permission withdrawal and
   daemon shutdown cancel jobs and discard results.
+  After a fleetd crash, run `fleet status` to find possible survivors.
+  Check the warnings for the PID, start time and any unconfirmed records.
   When the harness of the session itself lowers the mode, jobs follow from the moment when Fleet applies it. An action that is in progress before the change is confirmed can still finish; after the confirmation nothing runs.
 - If Fleet says a background command has no session credential, run the
   Fleet CLI from the original agent session instead. Do not copy credentials
@@ -1292,10 +1297,14 @@ The CLI generates an idempotency key. To retry a queued send after a timeout or
 disconnect, specify `--idempotency-key KEY` on the first call and reuse it for
 the same input. Use a different key for a separate send, even with the same
 text. A disconnect does not cancel a queued send; stopping the session does.
-Once the broker assigns a slot to a waiting delegate's send, the same key
+For ordinary starts, reuse `--idempotency-key` with the same receiver, person
+or verified agent session, input and options. For a sender Fleet cannot verify,
+the key has no effect. Holds and steers do not bind keys. Each accepted steer
+adds the message again. The turn ID alone does not distinguish a start from a steer.
+Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
-before using a new key. Changing the input conflicts while the key is
+first. Do not send a duplicate. Changing the input conflicts while the key is
 bound. If Codex refuses the start of the turn in time, the key is free
 immediately. A late refusal, or one from an ACP agent, does not free it
 immediately. Otherwise, if Fleet proves nothing was submitted, the key is
@@ -1318,6 +1327,7 @@ File attachments and local references must not name a multiply linked regular fi
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
 Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
+Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 On a repeated key, `--wait` follows a running turn or returns its stored
 outcome and exit code. If the end is unknown it exits 1 without waiting.
 Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
