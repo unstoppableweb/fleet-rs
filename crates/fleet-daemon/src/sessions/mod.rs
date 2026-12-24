@@ -115,7 +115,7 @@ use fleet_core::{
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
-use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+use fleet_store::broker_delivery::{SendBinding, WaitExpiryState, wait_expiry_state};
 use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
@@ -1140,7 +1140,7 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.submit_send(ctx, id, input, options, guard, HoldPolicy::Never)
+        self.submit_send(ctx, id, input, options, guard, (HoldPolicy::Never, None))
             .await
             .map(|(turn, _)| turn)
     }
@@ -1152,7 +1152,7 @@ impl SessionManager {
         input: TurnInput,
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        hold_policy: HoldPolicy,
+        (hold_policy, send): (HoldPolicy, Option<SendBinding>),
     ) -> ServiceResult<(TurnId, bool)> {
         options
             .validate()
@@ -1170,6 +1170,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
+                    send,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1287,6 +1288,7 @@ impl SessionManager {
                     hand_off: false,
                     handoff_deferred: false,
                     hold_policy: HoldPolicy::Never,
+                    send: None,
                 },
             )
             .await

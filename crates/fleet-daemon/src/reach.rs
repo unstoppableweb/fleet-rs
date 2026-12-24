@@ -332,6 +332,13 @@ impl Reach {
         Self::check_target_mode(auth, target, ceiling)
     }
 
+    pub(crate) fn verified_sender(&self, caller: &Caller, auth: &CallerAuthority) -> bool {
+        use crate::ctx::{Evidence, SessionCaller};
+        matches!(caller, Caller::Session(SessionCaller { session: Some(id), harness: Some(process),
+            evidence: Evidence::Tree | Evidence::Both }) if auth.tree.contains(id)
+            && self.credentials.serves_now(*process, *id))
+    }
+
     pub(crate) fn check_target_mode(
         auth: &CallerAuthority,
         target: SessionId,

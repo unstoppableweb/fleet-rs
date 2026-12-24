@@ -179,6 +179,7 @@ pub(in crate::broker_delivery) fn apply(
     end: &EndOwner,
     data: &str,
     delivery: &mut DeliveryTransaction<'_>,
+    fence: Option<&crate::broker_delivery::cutover::RestartFence>,
 ) -> Result<u64> {
     let fingerprint = super::fingerprint(end)?;
     if matches!(
@@ -345,16 +346,25 @@ pub(in crate::broker_delivery) fn apply(
         return Err(refused("end_unconfirmed"));
     }
     if matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {
+        let freed = current.provider_fence.is_none()
+            && fence.is_some_and(|proof| {
+                attempt.is_none()
+                    || super::dispatch::submission_transport(conn, end.session, current)
+                        .is_ok_and(|transport| transport.is_some_and(|id| proof.ended(id)))
+            });
         conn.prepare_cached(
             "UPDATE broker_delivery_owner_operations
              SET person_key = NULL, person_request = NULL, person_turn = NULL,
                  person_verdict = NULL, person_ended_at = NULL
-             WHERE reservation_id = ?1 AND person_turn = ?2 AND session_id = ?3",
+             WHERE reservation_id IS ?1 AND person_turn = ?2 AND session_id = ?3
+               AND session_incarnation = ?4 AND (reservation_id IS NOT NULL OR (?5 AND person_verdict IS NULL))",
         )?
         .execute(params![
             reservation,
             end.turn.turn.as_uuid(),
-            end.session.as_uuid()
+            end.session.as_uuid(),
+            owner.incarnation,
+            freed
         ])?;
         clear_unsent_handoff(conn, end)?;
         conn.prepare_cached(

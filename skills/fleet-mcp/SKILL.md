@@ -1023,7 +1023,10 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
-Once the broker assigns a slot to a waiting delegate's send, the same key
+For ordinary starts, reuse `idempotency_key` with the same receiver, person
+or verified agent session, input and options. For a sender Fleet cannot verify,
+the key has no effect. Steers can repeat and holds are unkeyed.
+Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
 before using a new key. Changing the input conflicts while the key is

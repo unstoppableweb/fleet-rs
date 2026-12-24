@@ -3921,8 +3921,13 @@ that harness is gone or at its usage limit and costs no model call.
   exists; once that receipt is gone, a freed key starts a new send.
   Otherwise the binding lasts until seven days after the turn ends, when
   the key can be reused. Without an end it does not expire. Removing the
-  receiver clears it. The store can bind a key at ordinary input acceptance;
-  callers do not yet supply one. Uncharged queue entries create no binding.
+  receiver clears it. Ordinary starts bind at input acceptance per receiver
+  and sender (person or freshly verified agent session). For a sender Fleet
+  cannot verify at entry, the key has no effect. Later loss of verification
+  refuses the request. Check live receipts before disk and again after waits.
+  Apart from a timely Codex refusal, early release of an ordinary key needs
+  fenced recovery to prove non-submission and process exit in the same End
+  transaction. Uncharged queue entries create no binding.
   A steer joins a running turn rather than starting one, so it has no such
   receipt. If that turn continues after restart, a repeated steer can arrive twice.
   Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with

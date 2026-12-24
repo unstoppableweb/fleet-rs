@@ -2270,7 +2270,7 @@ async fn recheck_held_sender(writer: bool) {
                     }
                 })
             })),
-            HoldPolicy::NextTurn,
+            (HoldPolicy::NextTurn, None),
         )
         .await
         .unwrap();
@@ -2284,7 +2284,7 @@ async fn recheck_held_sender(writer: bool) {
             TurnInput::text("continue"),
             fleet_protocol::request::SendOptions::default(),
             None,
-            HoldPolicy::NextTurn,
+            (HoldPolicy::NextTurn, None),
         )
         .await
         .unwrap();
@@ -2376,7 +2376,7 @@ async fn check_next_turn_mail(with_carrier: bool) {
                 TurnInput::text("carrier"),
                 fleet_protocol::request::SendOptions::default(),
                 None,
-                HoldPolicy::NextTurn,
+                (HoldPolicy::NextTurn, None),
             )
             .await
             .unwrap();
@@ -11205,6 +11205,136 @@ async fn person_send_expires_seven_days_after_end() {
 }
 
 #[tokio::test]
+async fn keyed_send_preserves_the_first_refusal() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let send = retry_person_send(&rig, root);
+    let refusal = HarnessError::Unsupported("model unavailable").not_dispatched();
+    let attempt = retry_dispatch(&mut attempts).await;
+    attempt.reply.send(Err(refusal)).unwrap();
+    let error = send.await.unwrap().unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unsupported);
+    assert!(error.not_sent && error.message.contains("model unavailable"));
+    assert!(error.message.contains("new key"));
+    let retry = retry_person_send(&rig, root).await.unwrap().unwrap_err();
+    assert!(retry.message.contains("not confirmed") && retry.message.contains("new key"));
+    let unused = fleet_store::broker_delivery::SendBinding {
+        key: [9; 32],
+        request: [0; 32],
+    };
+    let busy = crate::error::ServiceError::conflict("receiver_busy").not_sent();
+    let stored = rig.kernel.broker.stored_send(root, unused, Some(&busy));
+    assert_eq!(stored.await.unwrap_err(), busy);
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn ordinary_send_retries_across_instance_restart() {
+    use fleet_protocol::response::TurnReplay;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let (mut rig, mut attempts) = retry_rig(1).await;
+        let root = rig.root_with("fake:steer=1,dispatch_gate=1").await;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let snapshot = || {
+            let copy = TempDir::new().unwrap();
+            let paths = Paths::new(copy.path());
+            db.execute("VACUUM INTO ?1", [paths.db.to_str().unwrap()]).unwrap();
+            copy
+        };
+        let (pending, commit) = rig.kernel.sessions.before_owned_input_commit().arm(root);
+        let (accepted, dispatch) = rig.kernel.sessions.dispatch_pause().arm(root);
+        let send = retry_person_send(&rig, root);
+        pending.await.unwrap();
+        let before = snapshot();
+        commit.send(()).unwrap();
+        accepted.await.unwrap();
+        let committed = snapshot();
+        dispatch.send(()).unwrap();
+        let attempt = retry_dispatch(&mut attempts).await;
+        let original = attempt.turn;
+        let submitting = snapshot();
+        let refused = snapshot();
+        let missing = rusqlite::Connection::open(Paths::new(refused.path()).db).unwrap();
+        assert_eq!(missing.execute(
+            "UPDATE broker_delivery_turn_owners SET phase = 'input_committed' WHERE phase = 'submitting'",
+            [],
+        ).unwrap(), 1);
+        drop(missing);
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+        attempt.reply.send(Ok(())).unwrap();
+        rig.finish_start_batch(root, original).await;
+        rig.kernel.deps.store.flush().await.unwrap();
+        let sent = snapshot();
+        rig.end_person_send_turn(root, original).await;
+        rig.actor_idle(root).await;
+        let ended = snapshot();
+        rig.kernel.shutdown().await;
+
+        for (stage, copy) in [
+            ("sent", sent), ("ended", ended), ("submitting", submitting),
+            ("no process proof", refused), ("committed", committed), ("before", before),
+        ] {
+            let paths = Paths::new(copy.path());
+            let instance = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+            rig.kernel = Kernel::open_after_sweep(
+                paths,
+                DaemonConfig {
+                    vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+                    limits: rig.limits.into(),
+                    ..DaemonConfig::default()
+                },
+                DriverRegistry::new().with(Arc::clone(&rig.probe) as Arc<dyn HarnessDriver>),
+                Supervisor::new(),
+                crate::endpoints::RoutingConfig::default(),
+                &fleet_proc::SweepReport::default(),
+                &instance,
+            )
+            .await
+            .unwrap();
+            rig.kernel.worktrees.wait_ready().await.unwrap();
+            let expected = if matches!(stage, "before" | "committed") {
+                let retry = retry_person_send(&rig, root);
+                let next = retry_dispatch(&mut attempts).await;
+                assert_ne!(next.turn, original);
+                next.reply.send(Ok(())).unwrap();
+                assert!(matches!(retry.await.unwrap().unwrap(), ResponseBody::TurnStarted { turn } if turn == next.turn));
+                rig.finish_start_batch(root, next.turn).await;
+                rig.kernel.deps.store.flush().await.unwrap();
+                next.turn
+            } else { original };
+            rig.probe.sinks.lock().clear();
+            let first = retry_person_send(&rig, root);
+            let second = person_send_input(&rig, root, TurnInput::text("!wait"), true);
+            for (typed, result) in [(false, first.await.unwrap()), (true, second.await.unwrap())] {
+                if matches!(stage, "submitting" | "no process proof") {
+                    let message = result.unwrap_err().message;
+                    assert!(message.contains("not confirmed") && message.contains("new key"));
+                } else if typed {
+                    let state = match stage {
+                        "sent" => TurnReplay::EndUnknown,
+                        "ended" => TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed },
+                        _ => TurnReplay::Running,
+                    };
+                    assert_eq!(result.unwrap(), ResponseBody::TurnReplayed { turn: expected, state });
+                } else {
+                    assert!(matches!(result, Ok(ResponseBody::TurnStarted { turn }) if turn == expected), "{stage}");
+                }
+            }
+            let changed = retry_person_send_input(&rig, root, "different").await.unwrap();
+            assert!(changed.unwrap_err().message.contains("different"));
+            assert!(rig.probe.sinks.lock().is_empty(), "unexpected reopen at {stage}");
+            assert!(attempts.try_recv().is_err());
+            rig.kernel.shutdown().await;
+        }
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn person_send_checks_crash_receipts_before_routing() {
     use super::person_send::PersonSendResponse;
     use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
@@ -11300,12 +11430,13 @@ async fn person_send_checks_crash_receipts_before_routing() {
                 }
                 let result = kernel
                     .broker
-                    .send_waiting_continuation(
+                    .route_send(
                         &ctx,
                         receiver,
                         &input,
                         &SendOptions::default(),
                         SendTurnIfBusy::Reject,
+                        &mut None,
                     )
                     .await;
                 match stage {
@@ -12434,9 +12565,10 @@ async fn cutover_person_restore_outlives_the_caller() {
             if_state: Some(vec![SessionStateKind::Parked]),
             ..SendOptions::default()
         };
+        let mut binding = None;
         tokio::select! {
-            _ = rig.kernel.broker.send_waiting_continuation(
-                &ctx, receiver, &input, &options, SendTurnIfBusy::Reject,
+            _ = rig.kernel.broker.route_send(
+                &ctx, receiver, &input, &options, SendTurnIfBusy::Reject, &mut binding,
             ) => panic!("send returned before restore"),
             reached = undoing => reached.unwrap(),
         }

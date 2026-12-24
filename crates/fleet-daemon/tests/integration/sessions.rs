@@ -7139,6 +7139,61 @@ async fn disconnect_never_replays_a_held_message() {
 }
 
 #[tokio::test]
+async fn keyed_send_requires_the_same_live_sender() {
+    use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+    use fleet_protocol::request::RequestMeta;
+
+    let probe = Arc::new(Probe::default());
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let session = guard_rig(&rig).await.0.id;
+    let mut person = hold_person();
+    person.meta = RequestMeta::idempotent("shared");
+    let owner = rig.create(None, None).await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let credentials = &rig.kernel.deps.credentials;
+    let binding = credentials.bind_process(pid, start_time, owner.id, PermissionMode::Ask);
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(owner.id),
+        harness: Some(ProcessIdentity { pid, start_time }),
+        evidence: Evidence::Tree,
+    });
+    let request = || hold_request(session, TurnInput::text("same"));
+    let start = async |caller: &RequestCtx| {
+        let reply = rig.kernel.handle(caller, request()).await.unwrap();
+        let ResponseBody::TurnStarted { turn } = reply else {
+            panic!()
+        };
+        hold_start_event(&probe, session, turn).await;
+        finish_fork_source_turn(&rig.kernel, &probe, session, turn).await;
+        turn
+    };
+    let mut turns = Vec::new();
+    for caller in [&person, &agent] {
+        let turn = start(caller).await;
+        turns.push(turn);
+        let replay = rig.kernel.handle(caller, request()).await.unwrap();
+        assert!(matches!(replay, ResponseBody::TurnStarted { turn: id } if id == turn));
+    }
+    assert_ne!(turns[0], turns[1]);
+    drop(binding);
+    let mut credential = agent.clone();
+    credential.meta = RequestMeta::idempotent("unused");
+    credential.caller = Caller::Session(SessionCaller {
+        session: Some(owner.id),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    for caller in [&agent, &agent, &credential, &credential] {
+        let turn = start(caller).await;
+        assert!(!turns.contains(&turn));
+        turns.push(turn);
+    }
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 6);
+}
+
+#[tokio::test]
 async fn send_without_hold_is_unchanged() {
     use fleet_core::Change;
     use fleet_core::attachment::AttachmentRequest;

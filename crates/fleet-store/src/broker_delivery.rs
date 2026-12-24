@@ -352,6 +352,7 @@ pub enum Write {
     },
     DispatchOwner(Box<DispatchOwner>),
     EndOwner(Box<EndOwner>),
+    RestartEnd(Box<EndOwner>, cutover::RestartFence),
     SettleUnused {
         operation: Uuid,
         record: Delegation,
@@ -836,6 +837,7 @@ impl Prepared {
                     | Write::AcceptOwned { .. }
                     | Write::DispatchOwner(_)
                     | Write::EndOwner(_)
+                    | Write::RestartEnd(..)
                     | Write::SettleUnused { .. }
                     | Write::RecordOwnedSettlementError { .. }
                     | Write::ReleaseLegacyOwner(_)
@@ -1203,7 +1205,11 @@ impl Prepared {
             }
             Write::EndOwner(end) => {
                 require_active(conn)?;
-                return ownership::end::apply(conn, end, data, delivery);
+                return ownership::end::apply(conn, end, data, delivery, None);
+            }
+            Write::RestartEnd(end, fence) => {
+                require_active(conn)?;
+                return ownership::end::apply(conn, end, data, delivery, Some(fence));
             }
             Write::SettleUnused {
                 operation,
