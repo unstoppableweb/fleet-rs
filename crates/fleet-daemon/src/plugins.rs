@@ -96,7 +96,7 @@ impl Target {
             },
             HarnessKind::Claude | HarnessKind::Fake => Self {
                 layout: Layout::Claude,
-                links: true,
+                links: !cfg!(windows),
             },
             HarnessKind::Acp => Self {
                 layout: Layout::Claude,
@@ -1867,7 +1867,8 @@ impl PluginService {
                 change.links.insert(name.to_string(), direct);
                 roots.push(link);
             } else {
-                roots.push(direct.clone());
+                change.links.insert(name.to_string(), direct.clone());
+                roots.push(direct);
             }
             for server in &effective.mcp_servers {
                 mcp_servers.push(mcp_spec(name, server, authored, &mut warnings));
@@ -2022,11 +2023,10 @@ impl LeaseChange {
         }
         let mut roots = Vec::with_capacity(self.links.len());
         for (name, target) in &self.links {
-            let link = state.farm.as_ref()?.path_of(name);
-            roots.push(if launch_links.contains(&link) {
-                link
-            } else {
-                target.clone()
+            let link = state.farm.as_ref().map(|farm| farm.path_of(name));
+            roots.push(match link {
+                Some(link) if launch_links.contains(&link) => link,
+                _ => target.clone(),
             });
         }
         Some(roots)
@@ -2046,7 +2046,9 @@ impl LeaseChange {
 
     fn publish(mut self) -> ServiceResult<()> {
         let mut state = self.lease.state.lock();
-        if let Err(error) = state.publish_links(&self.links) {
+        if state.farm.is_some()
+            && let Err(error) = state.publish_links(&self.links)
+        {
             state.retain_both_pins(&mut self.pins);
             return Err(error);
         }
@@ -2845,6 +2847,10 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const LINKED_CLAUDE: Target = Target {
+        layout: Layout::Claude,
+        links: true,
+    };
 
     #[tokio::test]
     async fn empty_open_does_not_wait_for_selection_writes() {
@@ -3829,7 +3835,7 @@ mod tests {
             selection: PluginSelection::of(["loaded"]),
             generation: 0,
         };
-        let target = Target::for_kind(HarnessKind::Claude);
+        let target = LINKED_CLAUDE;
         let codex_target = Target::for_kind(HarnessKind::Codex);
         service
             .put_session_selection_for_target(sid, None, target, initial.clone())
@@ -3974,7 +3980,7 @@ mod tests {
 
         let pair = PluginSelection::of(["aux", colliding.as_str()]);
         let codex = Target::for_kind(HarnessKind::Codex);
-        let claude = Target::for_kind(HarnessKind::Claude);
+        let claude = LINKED_CLAUDE;
 
         let codex_sid = SessionId::new();
         service
@@ -4096,7 +4102,7 @@ mod tests {
                 .unwrap();
         }
 
-        let claude = Target::for_kind(HarnessKind::Claude);
+        let claude = LINKED_CLAUDE;
         let mixed = PluginSelection::of(["aux", aux_hash.as_str()]);
         let sid = SessionId::new();
         service
