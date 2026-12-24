@@ -293,6 +293,80 @@ async fn rollback_preserves_a_branch_changed_to_a_symbolic_ref() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_a_folder_that_git_did_not_make() -> Result<()> {
+    let mut lost = Vec::new();
+    // The folder appears before `worktree add` starts, or while it runs.
+    for mode in ["lookup", "add"] {
+        let fx = fixture().await?;
+        let path = fx.path("wt/mine");
+        let bin = fake_git(
+            fx.tmp.path(),
+            r#"
+occupy() { git init -q "$CHECKOUT" && printf mine > "$CHECKOUT/personal.txt"; exit 1; }
+case "$MODE $*" in
+    "lookup "*" rev-parse --verify refs/heads/fleet/mine") occupy;;
+    "add "*" worktree add "*) occupy;;
+esac
+exec git "$@"
+"#,
+        )?;
+        let runner = test_runner_with(|c| {
+            c.git_bin = bin;
+            c.extra_env = vec![
+                ("CHECKOUT".into(), path.as_os_str().to_owned()),
+                ("MODE".into(), mode.into()),
+            ];
+        });
+        let added = worktree::add(&runner, &fx.mirror, &path, "fleet/mine", BASE, P).await;
+        let error = added.err().context("the add must fail")?.to_string();
+        let personal = std::fs::read_to_string(path.join("personal.txt"));
+        if personal.ok().as_deref() != Some("mine") {
+            lost.push(mode);
+            continue;
+        }
+        let named = format!("rollback incomplete; check {}", path.display());
+        assert_eq!(error.contains(&named), mode == "add", "{error}");
+        let branch = ["rev-parse", "--verify", "refs/heads/fleet/mine"];
+        assert!(git(&fx.mirror, &branch).is_err(), "unused branch: {mode}");
+    }
+    assert!(lost.is_empty(), "the folder must stay: {lost:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_a_checkout_that_comes_back() -> Result<()> {
+    let fx = fixture().await?;
+    let path = disconnect_checkout(&fx).await?;
+    // Git refuses the registered path, and then its checkout is there again.
+    let bin = fake_git(
+        fx.tmp.path(),
+        r#"
+case "$*" in *" worktree add "*)
+    git "$@"
+    code=$?
+    mv "$HELD" "$CHECKOUT"
+    exit "$code";;
+esac
+exec git "$@"
+"#,
+    )?;
+    let runner = test_runner_with(|c| {
+        c.git_bin = bin;
+        c.extra_env = vec![
+            ("CHECKOUT".into(), path.as_os_str().to_owned()),
+            ("HELD".into(), fx.path("held").into_os_string()),
+        ];
+    });
+    let added = worktree::add_existing_branch(&runner, &fx.mirror, &path, "fleet/offline", P).await;
+    let error = added.err().context("the path is registered")?;
+    assert!(error.to_string().contains("missing but"), "{error}");
+    let file = std::fs::read_to_string(path.join("README")).ok();
+    assert_eq!(file.as_deref(), Some("unstaged"), "the checkout must stay");
+    assert_eq!(git(&path, &["show", ":README"])?, "staged");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_moving_base_does_not_leave_a_new_branch() -> Result<()> {
     let fx = fixture().await?;
     let old = git(&fx.mirror, &["rev-parse", BASE])?;
