@@ -1513,6 +1513,8 @@ async fn approval_switch_on() {
 }
 
 async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: SessionId) {
+    use fleet_core::plugins::ApprovalScope;
+    use fleet_protocol::RequestBody::{ListExtensionApprovals as List, SetSessionPlugins};
     use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN, Response, ResponseBody, ServerMessage};
     use fleet_store::{SelectionScope, WriteCmd};
     let mut source = kernel.sessions.get(session).await.unwrap();
@@ -1520,10 +1522,18 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     let record = plugins.session_selection(session).await.unwrap().unwrap();
     let store = &kernel.deps.store;
     source.title = "x".repeat(140_000).into();
-    for _ in 0..31 {
+    let project = fleet_daemon::test_support::selection_project(kernel)
+        .await
+        .unwrap();
+    let mut switches = Vec::new();
+    for index in 0..31 {
         let mut copy = source.clone();
         copy.id = SessionId::new();
         copy.root = copy.id;
+        if index < 2 {
+            switches.push(SelectionScope::Session(copy.id));
+            copy.project_id = (index == 0).then_some(project);
+        }
         let scope = SelectionScope::Session(copy.id);
         store.write(WriteCmd::UpsertSession(copy)).await.unwrap();
         let record = record.clone();
@@ -1548,6 +1558,69 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         assert_eq!(more, title != "x");
         assert_eq!(count < 32, more);
     }
+    source.title = "Before".into();
+    store
+        .write(WriteCmd::UpsertSession(source.clone()))
+        .await
+        .unwrap();
+    let mut off = record.clone();
+    off.selection.enabled.clear();
+    let put = |scope, record| WriteCmd::PutPluginSelection { scope, record };
+    store.write(put(switches[1], off.clone())).await.unwrap();
+    store
+        .write(put(SelectionScope::Project(project), record.clone()))
+        .await
+        .unwrap();
+    let first = approvals(kernel, person).await;
+    assert_eq!(first.rows.len(), 32);
+    assert_eq!(first.session_totals, Some((31, 1)));
+    let mut other = person.clone();
+    other.conn = 1;
+    assert!(approvals(kernel, &other).await.next.is_some());
+    let ordinary = SetSessionPlugins {
+        session,
+        enabled_plugins: record.selection.enabled.clone(),
+        disabled_skills: vec![],
+        mcp_servers: None,
+    };
+    tokio::time::timeout(WAIT, kernel.handle(person, ordinary))
+        .await
+        .unwrap()
+        .unwrap();
+    store.write(put(switches[0], off)).await.unwrap();
+    store.write(put(switches[1], record)).await.unwrap();
+    source.title = "After".into();
+    store.write(WriteCmd::UpsertSession(source)).await.unwrap();
+    let legacy: (Option<fleet_core::Timestamp>, ApprovalScope, String) =
+        serde_json::from_value(serde_json::to_value(first.next).unwrap()).unwrap();
+    let after = serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+    let request = List { after };
+    let ResponseBody::ExtensionApprovals(last) =
+        kernel.handle(person, request.clone()).await.unwrap()
+    else {
+        panic!()
+    };
+    assert!(last.next.is_none());
+    assert_eq!(last.session_totals, first.session_totals);
+    assert_eq!(last.unseen, first.unseen);
+    assert_eq!(last.rows.len(), 1);
+    assert_eq!(last.rows[0].key.scope, ApprovalScope::Project(project));
+    assert_eq!(last.rows[0].session_copies.as_deref(), Some("1 on, 0 off"));
+    assert_eq!(last.rows[0].requester.as_deref(), Some("Before"));
+    assert_eq!(
+        kernel.handle(person, request).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let fresh = approvals(kernel, person).await;
+    let ResponseBody::ExtensionApprovals(last) = kernel
+        .handle(person, List { after: fresh.next })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(last.rows[0].session_copies.as_deref(), Some("0 on, 1 off"));
+    assert_eq!(last.rows[0].requester.as_deref(), Some("After"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
