@@ -865,10 +865,10 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
             &key,
             OperationChange::FinishOrphanClose {
                 attempt: previous,
-                outcome: Err(OperationFailure {
-                    reason: "synthetic confirmed predecessor".into(),
+                outcome: Err(failure(AcpFailure {
+                    reason: format!("synthetic {id}.{}", "ab".repeat(32)),
                     settled: true,
-                }),
+                })),
             },
         )
         .await
@@ -927,9 +927,10 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
         operation.attempt, previous,
         "NotDispatched preserves the previous retry"
     );
-    assert!(matches!(
-        operation.state,
-        OperationState::Failed { settled: true, .. }
-    ));
+    let reason = format!("synthetic {id}.[redacted]");
+    let fences = env.acp_fences(None).await.unwrap().entries;
+    assert_eq!(fences[0].reason, reason);
+    let settled = true;
+    assert_eq!(operation.state, OperationState::Failed { reason, settled });
     kernel.shutdown().await;
 }

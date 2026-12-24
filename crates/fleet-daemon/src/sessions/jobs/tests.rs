@@ -118,6 +118,29 @@ async fn private_tails_survive_reap_without_trace_output() {
 }
 
 #[tokio::test]
+async fn output_hides_session_credentials_also_at_the_cut() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let id = SessionId::new();
+    let value = format!("{id}.{}", "ab".repeat(32));
+    // The cut keeps the last 35 characters of the first value.
+    let pad = " ".repeat(TAIL - 35 - 1 - value.len());
+    let text = format!("{value} {value}{pad}");
+    let script = "printf %s \"$1\"; printf %s \"$1\" >&2";
+    let argv = ["sh", "-c", script, "sh", &text];
+    let key = rig.start(&mut jobs, &argv).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
+        panic!("missing output")
+    };
+    let shown = format!(" {id}.[redacted]{pad}");
+    assert!(output.stdout == shown && output.stderr == shown);
+    assert!(output.stdout_cut && output.stderr_cut);
+    rig.drained();
+}
+
+#[tokio::test]
 async fn child_gets_only_the_fixed_path() {
     let rig = Rig::new();
     let mut jobs = rig.open();
