@@ -144,7 +144,11 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
-pub(crate) type OwnedSend = (SendBinding, Arc<crate::worktrees::ledger::KeyGuard>);
+pub(crate) type OwnedSend = (
+    SendBinding,
+    Arc<crate::worktrees::ledger::KeyGuard>,
+    Option<crate::reach::CommitCheck>,
+);
 type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
 
@@ -1183,6 +1187,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
+                    commit_check: send.as_ref().and_then(|owned| owned.2.clone()),
                     send,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),

@@ -2448,15 +2448,20 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
+                let both = matches!(&ctx.caller, Caller::Session(s) if s.evidence == crate::ctx::Evidence::Both);
                 let keyed = ctx.meta.idempotency_key.is_some()
-                    && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed);
+                    && (ctx.caller.is_person()
+                        || both
+                        || self.reach.verified_sender(&ctx.caller, &auth));
+                let check = self.deps.credentials.local_send_gate(ctx, keyed)?;
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, check.clone());
                 let before = self.scheduled.usage_mark(session);
                 let mut send = None;
                 let continuation = if keyed || ctx.caller.is_person() {
+                    let route = (&mut send, check);
                     Box::pin(
                         self.broker
-                            .route_send(ctx, session, &input, &options, if_busy, &mut send),
+                            .route_send(ctx, session, &input, &options, if_busy, route),
                     )
                     .await
                 } else {
@@ -2509,7 +2514,7 @@ impl Kernel {
                             (hold_policy, send.clone()),
                         ))
                         .await;
-                        if let (Some((binding, _owner)), Err(error)) = (send, &result) {
+                        if let (Some((binding, _owner, _)), Err(error)) = (send, &result) {
                             let stored =
                                 self.broker.stored_send(session, binding, Some(error)).await;
                             let reply = match stored {
@@ -2550,7 +2555,7 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, false);
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, None);
                 let _staged = self
                     .attachments
                     .staged_uploads(session, Some(input.attachments.clone()))
@@ -2690,7 +2695,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id, false),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, None),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -3591,7 +3596,7 @@ fn request_send_guard(
     reach: &Arc<crate::reach::Reach>,
     caller: &Caller,
     target: SessionId,
-    keyed: bool,
+    check: Option<crate::reach::CommitCheck>,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3601,10 +3606,11 @@ fn request_send_guard(
     Some(Arc::new(move || {
         let reach = Arc::clone(&reach);
         let caller = caller.clone();
+        let check = check.clone();
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
             reach.check_reach(&auth, target).await?;
-            if keyed && !reach.verified_sender(&caller, &auth) {
+            if check.is_some_and(|check| !check(&mut || {})) {
                 return Err(ServiceError::conflict("sender no longer verified").not_sent());
             }
             Ok(())
@@ -3647,7 +3653,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id, false),
+                request_send_guard(&self.reach, &ctx.caller, id, None),
             )
             .await
             .map(ResponseBody::Session)

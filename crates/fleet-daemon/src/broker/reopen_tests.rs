@@ -125,6 +125,45 @@ async fn run_tool_refusal(case: &str) {
         assert_eq!(error.code, ErrorCode::Unauthorized);
     };
     match case {
+        "send_write" | "send_commit" => Box::pin(tokio::time::timeout(WAIT, async {
+            use fleet_protocol::request::RequestMeta;
+            enable_cutover(&rig).await;
+            let target = rig.root().await;
+            let send = async |key: &str| {
+                let mut ctx = both.clone();
+                ctx.meta = RequestMeta::idempotent(key);
+                let body = RequestBody::SendTurn {
+                    session: target,
+                    input: TurnInput::text(key),
+                    options: Default::default(),
+                    source_label: None,
+                    if_busy: Default::default(),
+                };
+                rig.kernel.handle(&ctx, body).await
+            };
+            let sessions = &rig.kernel.sessions;
+            let writer = case == "send_write";
+            let (paused, release) = if writer {
+                sessions.before_owned_input_commit().arm(target)
+            } else {
+                sessions.dispatch_pause().arm(target)
+            };
+            let revoke = async {
+                paused.await.unwrap();
+                drop(binding);
+                release.send(()).unwrap();
+            };
+            assert!(tokio::join!(send("probe"), revoke).0.is_err());
+            let count = delivery_input_count(rig.inner(), target).await;
+            assert_eq!(count, u32::from(!writer));
+            assert!(send("probe").await.is_err());
+            let _bound = credentials.register_process(identity, session, Ask);
+            let _issued = credentials.issue(session);
+            let stale = send("probe").await.unwrap_err();
+            assert_eq!(stale, send("unused").await.unwrap_err());
+        }))
+        .await
+        .unwrap(),
         "contention"
         | "mcp_contention"
         | "exit_on_retry"
@@ -360,6 +399,12 @@ async fn run_tool_refusal(case: &str) {
         _ => unreachable!(),
     }
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyed_send_checks_writer_adapter_and_revoked_connection() {
+    run_tool_refusal("send_write").await;
+    run_tool_refusal("send_commit").await;
 }
 
 #[tokio::test]
@@ -11565,7 +11610,7 @@ async fn person_send_checks_crash_receipts_before_routing() {
                         &input,
                         &SendOptions::default(),
                         SendTurnIfBusy::Reject,
-                        &mut None,
+                        (&mut None, None),
                     )
                     .await;
                 match stage {
@@ -12697,7 +12742,7 @@ async fn cutover_person_restore_outlives_the_caller() {
         let mut binding = None;
         tokio::select! {
             _ = rig.kernel.broker.route_send(
-                &ctx, receiver, &input, &options, SendTurnIfBusy::Reject, &mut binding,
+                &ctx, receiver, &input, &options, SendTurnIfBusy::Reject, (&mut binding, None),
             ) => panic!("send returned before restore"),
             reached = undoing => reached.unwrap(),
         }

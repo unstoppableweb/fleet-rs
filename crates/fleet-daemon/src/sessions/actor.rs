@@ -3526,8 +3526,7 @@ impl Actor {
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
             {
-                let binding = additions.send.as_ref().map(|owned| owned.0);
-                self.steer(input, &provenance, guard, binding)
+                self.steer(input, &provenance, guard, additions.send.as_ref())
                     .await
                     .inspect_err(|error| {
                         known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
@@ -4781,6 +4780,7 @@ impl Actor {
                             &input,
                             conditions,
                             &dispatch,
+                            send.as_ref().and_then(|owned| owned.2.clone()),
                             (
                                 dispatch_fence
                                     .as_ref()
@@ -6427,7 +6427,7 @@ impl Actor {
         mut input: TurnInput,
         provenance: &Provenance,
         guard: Option<crate::reach::SendGuard>,
-        binding: Option<broker_delivery::SendBinding>,
+        binding: Option<&super::OwnedSend>,
     ) -> Result<(), CallError> {
         self.check_steer_available()?;
         self.check_input_references(&mut input)
@@ -6474,7 +6474,11 @@ impl Actor {
                     .settled_check_within(|| guard(), &mut rechecks)
                     .await
                     .map_err(ServiceError::not_sent)?;
-                epoch = Some(self.env.deps.credentials.authority_epoch(generation));
+                let mut current = self.env.deps.credentials.authority_epoch(generation);
+                if let Some((_, _, Some(check))) = binding {
+                    current = current.with_check(check.clone());
+                }
+                epoch = Some(current);
             }
             let handle = Arc::clone(&self.live.handle);
             // As for a turn: recorded when the harness's user item for this
@@ -6483,13 +6487,16 @@ impl Actor {
             let mut input = input.clone();
             input.meta.set_echo(echo);
             if let Some(turn) = turn.filter(|id| self.has_turn(*id)) {
-                if let Some(send) = binding
+                if let Some((send, _, check)) = binding
                     && !bound
                 {
-                    let bind = broker_delivery::Write::BindSteer(self.id, turn, echo, send);
+                    let bind = broker_delivery::Write::BindSteer(self.id, turn, echo, *send);
+                    let check = check.clone();
                     self.env
                         .store()
-                        .write(WriteCmd::BrokerDelivery(Box::new(bind)))
+                        .write_if(WriteCmd::BrokerDelivery(Box::new(bind)), move || {
+                            check.as_ref().is_none_or(|gate| gate(&mut || {}))
+                        })
                         .await
                         .map_err(owned_dispatch::writer_error)
                         .map_err(ServiceError::not_sent)?;

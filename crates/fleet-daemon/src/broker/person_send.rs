@@ -83,6 +83,11 @@ impl PersonSend {
     }
 }
 
+type SendRoute<'a> = (
+    &'a mut Option<crate::sessions::OwnedSend>,
+    Option<crate::reach::CommitCheck>,
+);
+
 impl Broker {
     pub(crate) async fn route_send(
         &self,
@@ -91,7 +96,7 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        binding: &mut Option<crate::sessions::OwnedSend>,
+        binding: SendRoute<'_>,
     ) -> ServiceResult<Option<PersonSendResponse>> {
         if self.inner.delivery.get().is_none() {
             return Ok(None);
@@ -157,7 +162,7 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        (key, ordinary): (&CompactString, &mut Option<crate::sessions::OwnedSend>),
+        (key, (ordinary, check)): (&CompactString, SendRoute<'_>),
     ) -> ServiceResult<Option<PersonSendResponse>> {
         let inner = &self.inner;
         let mut hash = Sha256::new();
@@ -177,6 +182,9 @@ impl Broker {
             inner.gates.person_key_busy.pause(child).await;
             inner.send_keys.lock(scope).await
         };
+        if check.as_ref().is_some_and(|gate| !gate(&mut || {})) {
+            return Err(ServiceError::conflict("sender no longer verified").not_sent());
+        }
         let key = (child, key.clone());
         let encoded = serde_json::to_vec(&(input, options)).map_err(|_| {
             ServiceError::invalid("the send input cannot be compared with an earlier request")
@@ -233,7 +241,7 @@ impl Broker {
                 }
                 if !reachable? {
                     if ctx.meta.idempotency_key.is_some() {
-                        *ordinary = Some((binding, Arc::new(owner)));
+                        *ordinary = Some((binding, Arc::new(owner), check));
                     }
                     return Ok(None);
                 }

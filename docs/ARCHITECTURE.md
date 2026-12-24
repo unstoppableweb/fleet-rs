@@ -3925,6 +3925,8 @@ that harness is gone or at its usage limit and costs no model call.
   and sender (person or freshly verified agent session). For a sender Fleet
   cannot verify at entry, the key has no effect. Later loss of verification
   refuses the request. Check live receipts before disk and again after waits.
+  Local keyed sends pin the process binding through adapter commit. When
+  the handshake also proved a credential, a stale generation refuses any key.
   Apart from a timely Codex refusal, early release of an ordinary key needs
   fenced recovery to prove non-submission and process exit in the same End
   transaction. Uncharged queue entries create no binding.
