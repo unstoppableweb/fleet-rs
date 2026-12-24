@@ -1207,7 +1207,7 @@ impl Inner {
         self: &Arc<Self>,
         project: &Project,
         id: WorktreeId,
-        admin: Option<CompactString>,
+        admin: Result<Option<CompactString>, String>,
     ) -> bool {
         let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
             Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
@@ -1227,13 +1227,17 @@ impl Inner {
                     origin.kind == fleet_core::model::CreationKind::Reuse
                 }) =>
             {
-                self.recover_reuse(project, row, admin).await;
+                self.recover_reuse(project, row, admin.ok().flatten()).await;
             }
             WorktreeState::Creating { .. } => {
-                let checked_out = tokio::fs::symlink_metadata(row.path.join(".git"))
-                    .await
-                    .is_ok();
-                if let (Some(admin), true) = (admin, checked_out) {
+                let checkout = match tokio::fs::symlink_metadata(row.path.join(".git")).await {
+                    Ok(_) => admin,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
+                    Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
+                };
+                if let Err(reason) = checkout {
+                    self.mark_failed_with_group_leave(&row, reason, true).await;
+                } else if let Ok(Some(admin)) = checkout {
                     let mut ready = Worktree {
                         state: WorktreeState::Ready,
                         ..row
@@ -1332,12 +1336,9 @@ impl Inner {
             let admin = if matches!(row.state, WorktreeState::Creating { .. }) {
                 worktree::admin_for_path(&project.mirror_path, &row.path)
                     .await
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(worktree = %id, %error, "could not look up admin dir");
-                        None
-                    })
+                    .map_err(|e| format!("cannot look up worktree admin directory: {e}"))
             } else {
-                None
+                Ok(None)
             };
             if self.recover_row(&project, id, admin).await
                 || tokio::time::Instant::now() >= deadline

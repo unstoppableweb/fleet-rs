@@ -5186,6 +5186,8 @@ updates instead:
 - **Worktree create** (two-phase, crash-safe): insert row `Creating{op}` →
   create the branch (`git branch <branch> <base>`) →
   `git --git-dir=<mirror> worktree add <path> <branch>` → `Ready`.
+  On restart or replay, only confirmed absence of `.git` or the registration
+  permits partial cleanup. A lookup error keeps the directory and fails the row.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between

@@ -863,6 +863,14 @@ impl Inner {
                     "reuse intent does not match checkout",
                 ));
             }
+            // The reset needs the absolute registration that Fleet wrote.
+            let link = project.mirror_path.join("worktrees").join(&intent.admin);
+            let link = tokio::fs::read_to_string(link.join("gitdir")).await;
+            if !link.is_ok_and(|link| Path::new(&link).is_absolute()) {
+                return Err(ServiceError::conflict(
+                    "reuse registration is not absolute; checkout left untouched",
+                ));
+            }
             crate::projects::validate_reuse(&fleet_core::model::WorktreeReuse {
                 warm_pool: None,
                 keep: intent

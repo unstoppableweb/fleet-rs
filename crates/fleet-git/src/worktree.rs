@@ -807,8 +807,22 @@ pub async fn path_for_admin(mirror: &Path, name: &str) -> io::Result<Option<Path
     if !valid_admin_name(name) {
         return Ok(None);
     }
-    match tokio::fs::read(admin_dir(mirror, name).join("gitdir")).await {
-        Ok(bytes) => Ok(gitdir_to_checkout(&bytes)),
+    let admin = admin_dir(mirror, name);
+    match tokio::fs::read(admin.join("gitdir")).await {
+        Ok(bytes) => match gitdir_to_checkout(&bytes) {
+            Some(path) if path.is_relative() => {
+                let mut checkout = tokio::fs::canonicalize(admin).await?;
+                for part in path.components() {
+                    if part == std::path::Component::ParentDir {
+                        checkout.pop();
+                    } else {
+                        checkout.push(part);
+                    }
+                }
+                Ok(Some(checkout))
+            }
+            path => Ok(path),
+        },
         Err(e)
             if matches!(
                 e.kind(),
@@ -817,7 +831,10 @@ pub async fn path_for_admin(mirror: &Path, name: &str) -> io::Result<Option<Path
         {
             Ok(None)
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            let error = format!("registration {name}: {e}");
+            Err(io::Error::new(e.kind(), error))
+        }
     }
 }
 
@@ -1044,6 +1061,26 @@ pub(crate) async fn read_admin_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_registration_uses_real_admin_root_not_checkout_target() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias)?;
+        let mirror = alias.join("mirror");
+        let admin = admin_dir(&mirror, "wt");
+        std::fs::create_dir_all(&admin)?;
+        let checkout = root.join("wt");
+        std::os::unix::fs::symlink(root.join("elsewhere"), &checkout)?;
+        std::fs::write(admin.join("gitdir"), "../../../wt/.git\n")?;
+        let name = admin_for_path(&mirror, &checkout).await?;
+        assert_eq!(name.as_deref(), Some("wt"));
+        let expected = [(CompactString::from("wt"), checkout)];
+        assert_eq!(list_admin_dirs(&mirror).await?, expected);
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
