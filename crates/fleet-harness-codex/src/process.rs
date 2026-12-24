@@ -594,8 +594,23 @@ impl Connector for SpawnConnector {
         };
         let child = Arc::new(child);
         let probe: Arc<dyn ExitProbe> = Arc::new(ChildProbe(Arc::clone(&child)));
-        let connection =
-            Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)).await?;
+        // Beside the handshake: the child list names the server before it gets
+        // a thread, so a restart after a crash finds it.
+        let listed = async {
+            let limit = Duration::from_secs(2);
+            if let Some(children) = self.supervisor.orphan_registry()
+                && tokio::time::timeout(limit, children.flush()).await != Ok(true)
+            {
+                tracing::warn!(
+                    "The child list does not name a new Codex server yet. If Fleet crashes now, the next start does not know this Codex server."
+                );
+            }
+        };
+        let (connection, ()) = tokio::join!(
+            Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)),
+            listed
+        );
+        let connection = connection?;
         Ok(Process {
             connection,
             control: Box::new(ChildControl {
@@ -683,6 +698,34 @@ mod tests {
             expected.as_os_str(),
             "use the executable PATH entry"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_child_list_names_a_new_app_server_before_its_first_thread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let script = r#"#!/bin/sh
+read l
+echo '{"id":1,"result":{"userAgent":"x/1"}}'
+cat >/dev/null
+"#;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("children.json");
+        // The list does not write by itself for an hour.
+        let children = fleet_proc::OrphanRegistry::open_with(&path, Duration::from_hours(1));
+        let supervisor = Supervisor::with_config(fleet_proc::SupervisorConfig {
+            orphans: Some(children.unwrap()),
+            ..fleet_proc::SupervisorConfig::default()
+        });
+        let connector = SpawnConnector::new(supervisor, ConnectionConfig::default());
+        let profile = SpawnProfile::new(&binary, PermissionMode::Ask, [], []);
+        let process = connector.connect(&profile).await.unwrap();
+        let listed = fleet_proc::OrphanRegistry::open(&path).unwrap().inherited();
+        assert_eq!(listed[0].pid, process.connection.os_pid().unwrap());
     }
 
     #[test]

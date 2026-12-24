@@ -496,8 +496,11 @@ daemon restart without a persisted counter or deleted-child records.
     the conversation from Codex's rollout; an archive whose reply was lost is
     handled by unarchiving before resume. A log write that takes longer than the
     500 ms goes on without the session: memory refuses the thread in this run,
-    and the sweep's survivors do in the next. No write replaces the log after
-    the pool's shutdown began.
+    and the sweep's survivors do in the next. A later failure is only logged. A
+    write that did not reach its rename when the pool's shutdown began does not
+    replace the log. The child registry closes in the same way directly before
+    the instance lock is given up. A new app-server waits at most 2 s until
+    that registry names it, then it starts with a warning in the log.
   - *Stop* (`stop_session`, closing a tab, a tree stop, a forced worktree
     removal) is the **user's decision** to end the agent: a running turn is
     ended as `Interrupted` and the state is `Stopped`. The row still keeps

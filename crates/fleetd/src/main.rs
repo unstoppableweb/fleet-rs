@@ -140,7 +140,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     let file_config = FileConfig::load(&paths.home.join("config.toml"))?;
 
-    let lock = InstanceLock::acquire(&paths).await?;
+    let mut lock = InstanceLock::acquire(&paths).await?;
     if file_config.antigravity.account_proxy.is_some()
         || file_config.antigravity.quota_account_proxy.is_some()
     {
@@ -154,6 +154,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     let orphans = OrphanRegistry::in_run_dir(&paths.run_dir).context("open orphan registry")?;
+    lock.children = Some(orphans.clone());
     let sweeper = orphans.clone();
     let report = tokio::task::spawn_blocking(move || sweeper.sweep())
         .await
