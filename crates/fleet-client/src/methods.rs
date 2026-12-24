@@ -1743,6 +1743,12 @@ impl Client {
         .await
     }
 
+    /// Withdraw an unanswered plan without resuming its session.
+    pub async fn dismiss_plan(&self, session: SessionId, request: RequestId) -> Result<()> {
+        self.acknowledged(RequestBody::DismissPlan { session, request })
+            .await
+    }
+
     /// Start a daemon-owned job or read its private result.
     pub async fn background_job(
         &self,

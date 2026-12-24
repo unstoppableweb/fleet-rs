@@ -2540,6 +2540,12 @@ impl Kernel {
                 .interrupt_from_request(session, scope, admission)
                 .await
                 .map(|()| S::Ok),
+            R::DismissPlan { session, request } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_approval(&auth, session).await?;
+                self.sessions.dismiss_plan(session, request).await?;
+                Ok(S::Ok)
+            }
             R::RespondApproval {
                 session,
                 request,
