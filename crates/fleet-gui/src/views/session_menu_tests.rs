@@ -680,6 +680,8 @@ fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
         let mut row = state.model.session(id).unwrap().clone();
         row.state = SessionState::Stopped;
         row.awaits_plan = true;
+        row.has_history = true;
+        row.has_native = true;
         row.unanswered_plan = Some(plan.request);
         state.model.upsert_session(row);
         state.model.flush();
@@ -691,6 +693,26 @@ fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
     gui.open_menu(cx);
     assert_eq!(gui.probe(cx).rows[3].label, "Dismiss plan");
     gui.sent(cx);
+    // Dismissed elsewhere while its row is lit: Enter chooses no other row.
+    gui.keys(cx, "down down down down");
+    assert_eq!(gui.probe(cx).highlight, Some(3));
+    for offer in [None, Some(plan.request)] {
+        gui.state.update(cx, |state, cx| {
+            let mut row = state.model.session(id).unwrap().clone();
+            row.unanswered_plan = offer;
+            state.model.upsert_session(row);
+            state.model.flush();
+            cx.notify();
+        });
+        gui.settle(cx);
+        if offer.is_none() {
+            let probe = gui.probe(cx);
+            assert_eq!((probe.rows[3].label, probe.highlight), ("Fork", None));
+            gui.keys(cx, "enter");
+            assert!(gui.menu_open(cx));
+            assert_eq!(gui.sent(cx), [] as [Action; 0]);
+        }
+    }
     gui.click_row(cx, 3, 1);
     assert!(gui.overlay_open(cx));
     gui.set_state(cx, SessionState::Idle);

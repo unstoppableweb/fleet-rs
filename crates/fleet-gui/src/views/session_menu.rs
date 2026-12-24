@@ -345,8 +345,9 @@ pub(super) struct SessionMenu {
     /// The one lit row, for the pointer and the keyboard alike; the
     /// explanation card is always this row's. The pointer can light an
     /// unavailable row (its explanation shows, its fill does not); the
-    /// keyboard skips them.
-    highlight: Option<usize>,
+    /// keyboard skips them. Kept by action: when its row goes away, no other
+    /// row takes its place.
+    highlight: Option<MenuAction>,
     /// Where the keyboard goes when the menu closes.
     focus_after: FocusAfter,
     closed: bool,
@@ -442,8 +443,8 @@ impl SessionMenu {
     #[cfg(any(test, feature = "headless"))]
     pub(crate) fn probe(&self, cx: &gpui::App) -> MenuProbe {
         let rows = self.entries(cx);
-        let lit = self
-            .highlight
+        let highlight = self.lit(&rows);
+        let lit = highlight
             .and_then(|ix| rows.get(ix))
             .and_then(|e| Some((e.action.label(), e.explanation()?.1)));
         MenuProbe {
@@ -458,27 +459,34 @@ impl SessionMenu {
                     explained: e.action.explanation().is_some(),
                 })
                 .collect(),
-            highlight: self.highlight,
+            highlight,
         }
     }
 
+    /// The row of the lit action, if it is still there.
+    fn lit(&self, rows: &[Entry]) -> Option<usize> {
+        let lit = self.highlight?;
+        rows.iter().position(|row| row.action == lit)
+    }
+
     fn step(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
-        let enabled: SmallVec<[bool; 7]> = self.entries(cx).iter().map(|e| e.enabled).collect();
-        let next = menu_step(self.highlight, delta, &enabled);
+        let rows = self.entries(cx);
+        let enabled: SmallVec<[bool; 7]> = rows.iter().map(|e| e.enabled).collect();
+        let next = menu_step(self.lit(&rows), delta, &enabled).map(|ix| rows[ix].action);
         if next != self.highlight {
             self.highlight = next;
             cx.notify();
         }
     }
 
-    /// The pointer entered (`on`) or left row `ix`: it takes the one
+    /// The pointer entered (`on`) or left the row of `action`: it takes the one
     /// highlight, so pointer and keyboard never light two rows and the
     /// explanation is always the lit row's.
-    fn hover(&mut self, ix: usize, on: bool, cx: &mut Context<'_, Self>) {
+    fn hover(&mut self, action: MenuAction, on: bool, cx: &mut Context<'_, Self>) {
         let highlight = if on {
-            Some(ix)
+            Some(action)
         } else {
-            self.highlight.filter(|h| *h != ix)
+            self.highlight.filter(|lit| *lit != action)
         };
         if highlight != self.highlight {
             self.highlight = highlight;
@@ -487,11 +495,9 @@ impl SessionMenu {
     }
 
     fn choose_highlighted(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(ix) = self.highlight else {
-            return;
-        };
-        if let Some(entry) = self.entries(cx).get(ix).copied().filter(|e| e.enabled) {
-            self.choose(entry.action, cx);
+        let rows = self.entries(cx);
+        if let Some(ix) = self.lit(&rows).filter(|ix| rows[*ix].enabled) {
+            self.choose(rows[ix].action, cx);
         }
     }
 
@@ -570,16 +576,16 @@ impl Render for SessionMenu {
             let mut item = MenuItem::new(("session-menu", ix), action.label())
                 .icon(action.icon())
                 .disabled(!entry.enabled)
-                .highlighted(self.highlight == Some(ix))
+                .highlighted(self.highlight == Some(action))
                 .host_highlight()
                 .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    this.hover(ix, *on, cx);
+                    this.hover(action, *on, cx);
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(action, cx)));
             if action.destructive() {
                 item = item.destructive();
             }
-            if self.highlight == Some(ix)
+            if self.highlight == Some(action)
                 && let Some((title, body)) = entry.explanation()
             {
                 // Level with the row's top, so the title lines up with the
