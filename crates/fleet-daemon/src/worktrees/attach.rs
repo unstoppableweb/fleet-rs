@@ -186,6 +186,7 @@ impl Inner {
                 harness_open: false,
                 acp_admission_deferred: false,
                 stale_settings: false,
+                for_person: None,
             }),
             None => Err(ServiceError::internal("attach produced no result")),
         }
