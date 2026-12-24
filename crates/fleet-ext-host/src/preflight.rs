@@ -37,7 +37,7 @@ impl Level {
     }
 }
 
-pub fn check(bytes: &[u8]) -> Result<(), Failure> {
+pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
     let mut current = Level::default();
     let mut parents = Vec::new();
     let mut in_module = false;
