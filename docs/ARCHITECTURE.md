@@ -5435,16 +5435,18 @@ updates instead:
   6. One store batch writes the durable intent (an operation:
      `{old, new, path, branch, base_oid, keep}`), deletes the old row and
      inserts the new one. The new row has the same project, slug, path and
-     rank, a new id, branch, base and label, `Creating{op}`, and
+     rank, the id of the operation, a new branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
      `WorktreeUpserted(new)`.
   7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
      run a locked pre-reset holder sweep, run the reset steps under the held
      lock, and run a locked post-reset holder sweep before dropping the lock
-     and marking the row `Ready`. Quit any in-progress
+     and marking the row `Ready`. Without force, `check_reset` looks at files and
+     commits again first and refuses new work. Then quit any in-progress
      operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
-     (per-worktree state `switch` keeps), `switch --discard-changes`,
+     (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with
+     force, so that Git refuses to overwrite a later edit),
      `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
      show only the kept paths.
   8. `Ready`.
@@ -5464,7 +5466,11 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`.
+  `Failed`. A retry by name needs a recorded reuse that did not succeed; any
+  other `Failed` row needs force. Nobody can tell the rest of an interrupted
+  reset from new work, so recovery and retry refuse each changed, untracked or
+  ignored file outside the kept roots, and commits of a detached `HEAD` on no
+  ref. They do so before a process is stopped, and the reason names the path.
 
   **What survives the reset:** only `target/` by default, so a reused
   checkout equals a fresh one plus its build caches. Ignored scratch

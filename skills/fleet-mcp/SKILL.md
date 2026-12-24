@@ -1175,7 +1175,8 @@ current harness and pending switch before sending again.
 - Running several editing agents in the same worktree. Create one worktree per agent.
 - `fleet_worktree_remove {force: true}` or `fleet_session_stop {scope: tree}` without the
   user's say-so.
-- `force` on `fleet_worktree_reuse` or `fleet_worktree_recycle` without the user's say-so. It
+- `force` on `fleet_worktree_reuse` or `fleet_worktree_recycle` without the user's say-so, or without
+  a look into the folder. Never on a worktree of another person or agent without their word. It
   stops that worktree's sessions.
 - Treating `status: timeout` as failure. The turn is still going.
 - Passing relative paths: `path`, `cwd` and `paths` must be absolute, on the machine

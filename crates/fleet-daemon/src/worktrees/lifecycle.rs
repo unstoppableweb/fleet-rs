@@ -1234,7 +1234,7 @@ impl Inner {
                     origin.kind == fleet_core::model::CreationKind::Reuse
                 }) =>
             {
-                self.recover_reuse(project, row, admin.ok().flatten()).await;
+                self.recover_reuse(project, row, admin).await;
             }
             WorktreeState::Creating { .. } => {
                 let registered =
@@ -1298,7 +1298,11 @@ impl Inner {
                     self.plan_removal(project, &row).await
                 };
                 match plan {
-                    Err(e) => self.mark_failed(&row, e.message).await,
+                    Err(e) => {
+                        let (path, why) = (row.path.display(), e.message);
+                        let reason = format!("removal interrupted; checkout kept at {path}: {why}");
+                        self.mark_failed(&row, reason).await;
+                    }
                     // The previous run may have moved the checkout already,
                     // and this one came back later: ask for a new order.
                     Ok(Teardown::Checkout(_)) => {

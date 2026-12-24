@@ -9,6 +9,8 @@ use fleet_core::model::{
     CreationKind, Project, Worktree, WorktreeCreation, WorktreeOrigin, WorktreeState,
 };
 use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
+use fleet_git::reuse::Reset;
+use fleet_git::status::check_reset;
 use fleet_git::{GitCall, GitError, Priority};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::response::{
@@ -45,6 +47,20 @@ struct Intent {
     keep: Vec<CompactString>,
     // Retain the registered admin across a crash; discovery alone is not proof.
     admin: CompactString,
+    // Not stored: a recovery gets the default, which deletes the least.
+    #[serde(skip)]
+    reset: Reset,
+}
+
+fn reset_failed(path: &Path, error: GitError) -> ServiceError {
+    let mut error = match error {
+        GitError::RemovalRefused(why) => {
+            ServiceError::conflict(format!("{why}. Look into it first: force deletes them"))
+        }
+        error => map_git(error),
+    };
+    error.message = format!("checkout kept at {}: {}", path.display(), error.message);
+    error
 }
 
 struct Claim {
@@ -183,8 +199,9 @@ impl Inner {
     /// that is still clean. A named worktree that was never recycled is
     /// refused (its holders would be killed and its ignored files deleted on
     /// nobody's say-so), and so is a recycled one that has been edited since;
-    /// the automatic pick skips those and takes the next. A `Failed` reuse
-    /// row (a retry) and anything with `force` are taken as they are.
+    /// the automatic pick skips those and takes the next. A `Failed` row is
+    /// taken only if its own reuse did not succeed; [`Self::reuse`] checks its
+    /// files. Anything with `force` is taken as it is.
     async fn claim_clean(
         self: &Arc<Self>,
         req: &ReuseRequest,
@@ -198,7 +215,25 @@ impl Inner {
             else {
                 return Ok(None);
             };
-            if req.force || row.state != WorktreeState::Ready {
+            if req.force {
+                return Ok(Some((claim, row)));
+            }
+            if let WorktreeState::Failed { reason } = &row.state {
+                let id = OperationId::from_uuid(row.id.as_uuid());
+                let store = &self.deps.store;
+                let op = store.read(move |conn| fleet_store::operations::get(conn, id));
+                let retry = op.await?.is_some_and(|op| {
+                    op.kind == KIND
+                        && op.state != OperationState::Succeeded
+                        && ledger::recorded_id(&op, "new") == Some(row.id)
+                });
+                if !retry {
+                    let path = row.path.display();
+                    return Err(ServiceError::conflict(format!(
+                        "{path} did not fail in a reuse: {reason}. Look into it first: \
+                         force deletes the files in it"
+                    )));
+                }
                 return Ok(Some((claim, row)));
             }
             if row.recyclable_since.is_none() {
@@ -208,17 +243,14 @@ impl Inner {
                     row.slug
                 )));
             }
-            let checked = fleet_git::status::status_for_removal(&self.deps.git, &row.path).await;
+            let checked = check_reset(&self.deps.git, &row.path, &[], Reset::Recycled).await;
             let refused = match checked {
-                Ok((status, _)) if !status.is_dirty() => return Ok(Some((claim, row))),
-                Ok((status, _)) => format!(
-                    "worktree {} changed since it was recycled ({} staged, {} unstaged, \
-                     {} untracked, {} conflicted); pass force to reset it, deleting those changes",
-                    row.slug, status.staged, status.unstaged, status.untracked, status.conflicted
-                ),
+                Ok(()) => return Ok(Some((claim, row))),
                 Err(GitError::RemovalRefused(why)) => format!(
-                    "worktree {} was not reused: {why}. Pass force to reset it anyway",
-                    row.slug
+                    "worktree {} changed since it was recycled; checkout kept at {}: {why}. \
+                     Look into it first: force deletes them",
+                    row.slug,
+                    row.path.display()
                 ),
                 Err(e) => return Err(map_git(e)),
             };
@@ -443,6 +475,16 @@ impl Inner {
         )
         .await
         .map_err(map_git)?;
+        let reset = match old.state {
+            _ if req.force => Reset::Force,
+            WorktreeState::Ready => Reset::Recycled,
+            _ => Reset::Again,
+        };
+        if reset == Reset::Again {
+            // Before a process is stopped and the row is replaced.
+            let checked = check_reset(&self.deps.git, &old.path, &keep, reset).await;
+            checked.map_err(|e| reset_failed(&old.path, e))?;
+        }
         fleet_proc::holders::sweep(&old.path)
             .await
             .map_err(|e| ServiceError::conflict(format!("checkout holders: {e}")))?;
@@ -479,7 +521,8 @@ impl Inner {
         origin.reused_from = Some(old.id);
         origin.reused_branch = Some(old.branch.clone());
         let mut row = Worktree {
-            id: WorktreeId::new(),
+            // A retry finds the operation of a failed reuse by this id.
+            id: WorktreeId::from_uuid(op_id.as_uuid()),
             branch: branch.clone(),
             base_ref,
             base_branch,
@@ -501,6 +544,7 @@ impl Inner {
             base_oid,
             keep,
             admin: admin.clone(),
+            reset,
         };
         let data =
             serde_json::to_value(&intent).map_err(|e| ServiceError::internal(e.to_string()))?;
@@ -689,9 +733,10 @@ impl Inner {
                         &row.path,
                         &row.branch,
                         &intent.keep,
+                        intent.reset,
                     )
                     .await
-                    .map_err(map_git)
+                    .map_err(|e| reset_failed(&row.path, e))
                 }
                 .await;
                 self.finish_reset_reuse(project, row, op, result).await
@@ -722,9 +767,16 @@ impl Inner {
             self.prove_reuse_ownership(project, &row, &intent.admin)
                 .await?;
             pre_sweep(row.path.clone()).await.map_err(map_holders)?;
-            fleet_git::reuse::reset_locked(&guard, &row.path, &row.branch, &intent.keep)
-                .await
-                .map_err(map_git)?;
+            fleet_git::reuse::reset_locked(
+                &self.deps.git,
+                &guard,
+                &row.path,
+                &row.branch,
+                &intent.keep,
+                intent.reset,
+            )
+            .await
+            .map_err(|e| reset_failed(&row.path, e))?;
             post_sweep(row.path.clone()).await.map_err(map_holders)
         }
         .await;
@@ -830,7 +882,7 @@ impl Inner {
         self: &Arc<Self>,
         project: &Project,
         row: Worktree,
-        admin: Option<CompactString>,
+        admin: Result<Option<CompactString>, String>,
     ) {
         let WorktreeState::Creating { op: op_id } = row.state else {
             return;
@@ -852,6 +904,7 @@ impl Inner {
             }
         };
         let recovered = async {
+            let admin = admin.map_err(ServiceError::conflict)?;
             let intent: Intent = serde_json::from_value(op.data.clone())
                 .map_err(|_| ServiceError::conflict("reuse intent is invalid"))?;
             if intent.new != row.id
@@ -898,9 +951,10 @@ impl Inner {
                 .await
                 .map_err(map_git)?;
             if String::from_utf8_lossy(&oid.stdout).trim() != intent.base_oid {
-                return Err(ServiceError::conflict(
-                    "reuse branch moved since reservation",
-                ));
+                return Err(ServiceError::conflict(format!(
+                    "reuse branch moved since reservation; checkout kept at {}",
+                    row.path.display()
+                )));
             }
             fleet_git::reuse::preflight_keep(
                 &self.deps.git,
@@ -911,6 +965,9 @@ impl Inner {
             )
             .await
             .map_err(map_git)?;
+            // Before a process is stopped.
+            let checked = check_reset(&self.deps.git, &row.path, &intent.keep, intent.reset);
+            checked.await.map_err(|e| reset_failed(&row.path, e))?;
             #[cfg(not(windows))]
             fleet_proc::holders::sweep(&row.path)
                 .await
@@ -1220,6 +1277,7 @@ mod tests {
             base_oid: CompactString::from(v2),
             keep: vec![CompactString::from("target")],
             admin: admin.clone(),
+            reset: Reset::Recycled,
         };
         let op = ledger::operation(
             op_id,
