@@ -3016,7 +3016,7 @@ stored old row, marked, never the uncommitted target. A kept endpoint needs a po
 API match (an agent fleet has no table for keeps none). An earlier
 conversation is chosen only on a target that can resume; a failed resume of
 it (`driver.open`) drops it, also when it fails as unsupported or timed
-out; the proof spends only the conversation the open resumed. The way back
+out, unless Fleet ended the open itself; the proof spends only the conversation the open resumed. The way back
 cancels only the attempt `applying` names. An owed context that cannot be
 read (other than a lost return cutoff, which fails closed) refuses the turn
 and stays owed. A pending record is not replaced while its own apply is in flight

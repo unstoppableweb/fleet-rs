@@ -29,7 +29,7 @@ use fleet_core::model::{
 };
 use fleet_core::{Change, SessionId, TurnId};
 use fleet_daemon::bus::Delivery;
-use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
 use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
@@ -3092,6 +3092,32 @@ async fn a_return_resumes_the_earlier_conversation() {
     rig.queue(s.id, CLAUDE, None, false).await.unwrap();
     rig.turn(s.id, "on claude now").await.unwrap();
     rig.queue(s.id, FAKE, None, false).await.unwrap();
+    // A return that Fleet ends itself keeps the earlier conversation.
+    for leaves in [true, false] {
+        *rig.log.open_error.lock() = Some(HarnessError::AuthorityChanged);
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(SessionId::new()),
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        let (log, cancel) = (Arc::clone(&rig.log), ctx.cancel.clone());
+        let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+            let repeated = log.open_error.lock().is_none();
+            if repeated && leaves {
+                cancel.cancel();
+            }
+            let refused = (repeated && !leaves).then(|| ServiceError::conflict("no reach"));
+            Box::pin(async move { refused.map_or(Ok(()), Err) })
+        });
+        let options = fleet_core::model::SendOptions::default();
+        let (sessions, input) = (&rig.kernel.sessions, TurnInput::text("ended"));
+        let sent = sessions.send_turn_with_options(&ctx, s.id, input, options, Some(guard));
+        assert!(sent.await.unwrap_err().not_sent);
+        let kept = rig.get(s.id).await.handoff.unwrap().earlier;
+        assert_eq!(kept[0].native, on_fake, "leaves={leaves}");
+        rig.queue(s.id, FAKE, None, false).await.unwrap();
+    }
     rig.turn(s.id, "back on fake").await.unwrap();
     let row = rig.get(s.id).await;
     assert_eq!(

@@ -1027,11 +1027,7 @@ async fn open_session_inner(
             }
             handle
         }
-        Some(Err(mut e)) => {
-            if matches!(e, HarnessError::AuthorityChanged) && caller.is_cancelled() {
-                e = HarnessError::LaunchCancelled;
-            }
-            let refused = refusal.lock().take();
+        Some(Err(e)) => {
             let refused_restore = matches!(e, HarnessError::RestoreRefused(_));
             let known_refusal = matches!(
                 e,
@@ -1041,7 +1037,6 @@ async fn open_session_inner(
                     | HarnessError::HistoryUnavailable(_)
                     | HarnessError::LaunchCancelled
             ) || refused_restore
-                || refused.is_some()
                 || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
                 || matches!(
@@ -1079,21 +1074,29 @@ async fn open_session_inner(
                 ),
                 _ => None,
             };
-            let mut error = refused.unwrap_or_else(|| ServiceError::from(e));
+            // Fleet ended the open itself: only its own checks make these two errors.
+            let ended = matches!(
+                cause,
+                HarnessError::LaunchCancelled | HarnessError::AuthorityChanged
+            );
+            let mut error = refusal.lock().take().unwrap_or_else(|| match e {
+                _ if ended && caller.is_cancelled() => HarnessError::LaunchCancelled.into(),
+                e => e.into(),
+            });
             error.resume_reply = resume_reply;
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {
                 error = error.not_sent();
             }
-            error.harness_open = true;
+            error.harness_open = !ended;
             record_failed_open_model_choice(
                 &env,
                 &mut session,
                 &mut emitter,
                 &stream,
                 &mut error,
-                known_refusal,
+                known_refusal || ended,
             )
             .await;
             if reopen_checkpoint
