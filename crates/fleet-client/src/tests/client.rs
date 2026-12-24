@@ -1751,8 +1751,11 @@ async fn project_source_is_gated_even_when_an_old_daemon_serves_update_project()
     let mut script = Script::default();
     script.manifest.features.retain(|feature| {
         feature != fleet_protocol::handshake::feature::UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY
+            && feature != fleet_protocol::handshake::feature::REMOVE_PROJECT_FORCE
     });
     let (old, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let error = old.remove_project(project, true).await.unwrap_err();
+    assert!(error.to_string().contains("remove_project.force"));
     let error = old
         .set_project_source_with_options(project, url.into(), None, true)
         .await

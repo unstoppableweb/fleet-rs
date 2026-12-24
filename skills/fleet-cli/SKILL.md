@@ -598,7 +598,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - Most errors use one line on stderr, `fleet: <context>: <daemon message>`, even with
   `--json`. For a refused conditional send or steer (exit 4 or 5) under `--json`, stderr
   then carries a JSON error object with `code` `state_mismatch` or `unsupported_feature`,
-  and stdout stays empty. Other failures keep their usual text. Busy sends remain
+  and stdout stays empty. So does a `project rm` refused for local work. Others keep their text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
   With `--no-start` and no fleetd, `fleet run tool` and `fleet run mcp` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
@@ -883,7 +883,7 @@ fleet project list                                # STATE column: preparing / re
 fleet project retry app                           # re-run a mirror that ended in `failed`
 fleet project set-repo app ~/code/app             # point at your checkout (enables wt scan)
 fleet project set app --source https://github.com/me/app.git  # keep worktrees, sessions and settings
-fleet project rm app
+fleet project rm app                              # refused while only Fleet has some of its commits
 ```
 
 - `project add` resolves an existing path and sends it as a local source.
@@ -947,6 +947,13 @@ fleet project rm app
   source without the flag. Fleet records the caller on a successful change.
   If an old worktree has no merge base with the new base, its committed diff reports zero.
   Its uncommitted diff still measures changes against its own `HEAD`.
+- `project rm` deletes the project's mirror. It refuses when the mirror has work that no known
+  remote branch has: commits of a branch, a tag, the stash or a detached worktree `HEAD`, and
+  files staged in an offline worktree. It also refuses when it cannot read the mirror. The text
+  names the 10 newest; `--json` prints an error object on stderr (exit 1, `code` `conflict`) with
+  all in `local_work`: `kind`, `name`, `commits` (only the newest stash). Fleet does not fetch, so
+  squash-merged branches count too. Only a person can use `--force` to remove it anyway; for an
+  agent the flag has no effect. Push the branches, or ask the person.
 - `project set` also takes the reuse policy: `--warm-pool N|none`, `--reuse-keep PATH` (repeat
   to replace the list) and `--reuse-keep-clear`. Give `--source`, a policy flag, or both; a
   policy-only call keeps the source and every policy field you do not name. See "Reusing worktrees".

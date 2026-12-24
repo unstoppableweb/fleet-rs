@@ -198,6 +198,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "mcp_servers.oauth",
         "mcp_servers.selection",
         "pins",
+        "remove_project.force",
         "reorder",
         "retry_project.default_branch",
         "scheduled_sends",

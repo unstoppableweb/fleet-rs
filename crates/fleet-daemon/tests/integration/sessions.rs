@@ -16764,11 +16764,12 @@ mod leases {
             .await
             .unwrap();
         assert!(w.kernel.sessions.live_in_project(w.project));
+        let (id, force) = (w.project, false);
         let err = w
             .kernel
             .handle(
                 &RequestCtx::internal(),
-                RequestBody::RemoveProject { id: w.project },
+                RequestBody::RemoveProject { id, force },
             )
             .await
             .unwrap_err();
@@ -16784,7 +16785,7 @@ mod leases {
             .kernel
             .handle(
                 &RequestCtx::internal(),
-                RequestBody::RemoveProject { id: w.project },
+                RequestBody::RemoveProject { id, force },
             )
             .await
             .unwrap_err();

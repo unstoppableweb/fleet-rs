@@ -3,11 +3,11 @@
 //! All three work on `&[u8]` (git paths are bytes) and borrow from the input
 //! until a value has to be owned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use compact_str::CompactString;
-use fleet_core::model::WorktreeStatus;
+use fleet_core::model::{LocalWork, LocalWorkKind, WorktreeStatus};
 use thiserror::Error;
 
 /// Output that did not look like what the command promises.
@@ -378,6 +378,57 @@ pub fn parse_worktree_list(out: &[u8]) -> Result<Vec<WorktreeEntry>, ParseError>
     }
     entries.extend(cur);
     Ok(entries)
+}
+
+/// Parses `git log --decorate=full --format=%H%x00%P%x00%D` over the commits
+/// that no remote branch has. Each one is reachable from an entry of the
+/// result: a tip without a name is a worktree's detached `HEAD`.
+pub fn parse_local_commits(log: &str) -> Result<Vec<LocalWork>, ParseError> {
+    let mut parents = HashMap::new();
+    let mut rows = Vec::new();
+    for line in log.lines() {
+        let [oid, ups, refs] = line.split('\0').collect::<Vec<_>>()[..] else {
+            return Err(malformed("local commit", line.as_bytes()));
+        };
+        parents.insert(oid, ups);
+        rows.push((oid, refs));
+    }
+    let inner: HashSet<_> = parents.values().flat_map(|ups| ups.split(' ')).collect();
+    let mut work = Vec::new();
+    for (oid, refs) in rows {
+        let refs = refs.split(", ").map(|r| r.trim_start_matches("HEAD -> "));
+        let mut names: Vec<_> = refs
+            .filter_map(|name| {
+                if name == "refs/stash" {
+                    return Some((LocalWorkKind::Stash, name));
+                }
+                let branch = name.strip_prefix("refs/heads/");
+                let tag = name.strip_prefix("tag: refs/tags/");
+                let branch = branch.map(|name| (LocalWorkKind::Branch, name));
+                branch.or(tag.map(|name| (LocalWorkKind::Tag, name)))
+            })
+            .collect();
+        if names.is_empty() && !inner.contains(oid) {
+            names.push((LocalWorkKind::DetachedCommit, oid));
+        }
+        for (kind, name) in names {
+            let (mut seen, mut next) = (HashSet::new(), vec![oid]);
+            while let Some(commit) = next.pop() {
+                if let Some(ups) = parents.get(commit)
+                    && seen.insert(commit)
+                {
+                    next.extend(ups.split(' '));
+                }
+            }
+            let (name, commits) = (name.to_owned(), seen.len());
+            work.push(LocalWork {
+                kind,
+                name,
+                commits,
+            });
+        }
+    }
+    Ok(work)
 }
 
 #[cfg(test)]

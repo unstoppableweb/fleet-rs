@@ -509,7 +509,7 @@ async fn run(
         Action::RetryProject(project) => {
             client.retry_project(project).await?;
         }
-        Action::RemoveProject(project) => client.remove_project(project).await?,
+        Action::RemoveProject(project) => client.remove_project(project, false).await?,
         Action::SetSessionSettings {
             session,
             model,
