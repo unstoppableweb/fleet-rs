@@ -398,6 +398,8 @@ async fn status_snapshot(
     for arg in extra {
         call = call.arg(arg);
     }
+    // Before the status, which then sees what is saved during this look.
+    let unseen = refuse_unseen_changes(runner, worktree, extra).await;
     let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;
     let complete = out.stdout.starts_with(b"# branch.oid ") && out.stdout.ends_with(&[0]);
@@ -405,9 +407,17 @@ async fn status_snapshot(
         return Err(GitError::InvalidInput("incomplete git status".into()));
     }
     if !extra.is_empty() {
+        // A good status leaves out what Git cannot read: `<path>: <error>`.
+        let unread = |line: &&str| match line.split_once(": ") {
+            Some(("warning", why)) => why.starts_with("could not open directory"),
+            found => found.is_some_and(|(path, _)| path != "hint"),
+        };
+        if let Some(line) = String::from_utf8_lossy(&out.stderr).lines().find(unread) {
+            let why = format!("Git cannot read a folder or a file in it: {line}");
+            return Err(GitError::RemovalRefused(why));
+        }
         // The status was good: an error here never means a missing checkout.
-        let seen = refuse_unseen_changes(runner, worktree, &out.stderr).await;
-        seen.map_err(|e| match e {
+        unseen.map_err(|e| match e {
             GitError::RemovalRefused(_) => e,
             e => GitError::RemovalRefused(format!(
                 "could not check for changes that Git status does not show: {e}"
@@ -427,19 +437,17 @@ async fn status_snapshot(
     Ok((st, out.stdout))
 }
 
-/// Refuses what a status before a deletion does not name: a folder that Git
-/// cannot read, and a changed file that Git is told not to look at. Only reads. A
+/// Refuses what a status before a deletion does not name: a changed file
+/// that Git is told not to look at. Only reads and only looks with `extra`. A
 /// marked file that is not there is no change: a sparse checkout has many.
 async fn refuse_unseen_changes(
     git: &GitRunner,
     path: &Path,
-    warnings: &[u8],
+    extra: &[&str],
 ) -> Result<(), GitError> {
-    let warnings = String::from_utf8_lossy(warnings);
-    let unread = |line: &&str| line.starts_with("warning: could not open directory");
     let refuse = |why| Err(GitError::RemovalRefused(why));
-    if let Some(line) = warnings.lines().find(unread) {
-        return refuse(format!("Git cannot read a folder in it: {line}"));
+    if extra.is_empty() {
+        return Ok(());
     }
     let call = |args: &'static str| worktree_call(path, Priority::Interactive, args.split(' '));
     let index = git.run(call("ls-files -s -v -z")).await?.stdout;

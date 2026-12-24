@@ -317,8 +317,11 @@ async fn work_that_git_status_does_not_show_stays() -> TestResult {
     };
     sh("mkdir old; echo x > old/x; git add old")?;
     git(&wt.path, &["commit", "-qm", "folder"])?;
-    for case in ["new/", "old/", "skip-worktree", "assume-unchanged"] {
-        let (name, hide, show) = if case.ends_with('/') {
+    for case in ["new/", "old/", "old/x", "skip-worktree", "assume-unchanged"] {
+        let (name, hide, show) = if case == "old/x" {
+            let show = "chmod 700 old; grep mine old/x; git checkout old/x";
+            (case, "echo mine > old/x; chmod 400 old".into(), show.into())
+        } else if case.ends_with('/') {
             let hide = format!("mkdir -p {case}; echo mine > {case}a; chmod 0 {case}");
             let show = format!("chmod 700 {case}; grep mine {case}a; rm {case}a");
             (case, hide, show)

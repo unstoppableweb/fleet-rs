@@ -1990,21 +1990,28 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}case \"$PWD $*\" in '{path} '*\"$(cat '{last}')\"*)\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?;;\nesac\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*' status '*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
             last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
-    // Gone directly after the status, then after the last call of its check.
-    std::fs::write(&last, " status ")?;
+    // The last check looks, and a program saves a file.
+    std::fs::write(&last, "save")?;
+    let late = kernel.worktrees.remove(wt.id, false).await;
+    let late = late.expect_err("a new file").message;
+    assert!(late.contains("uncommitted changes"), "{late}");
+    assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
+    std::fs::remove_file(wt.path.join("late"))?;
+    // Gone directly after the status. First, the look before it also fails.
+    std::fs::write(&last, "look")?;
     let early = kernel.worktrees.remove(wt.id, false).await;
     let early = early.expect_err("the check did not end");
     assert_eq!(early.code, ErrorCode::Conflict);
     assert!(early.message.contains("could not check"), "{early}");
     std::fs::rename(&held, &wt.path)?;
-    std::fs::write(&last, " ls-files -s -v ")?;
+    std::fs::write(&last, "gone")?;
     let err = kernel
         .worktrees
         .remove(wt.id, false)
@@ -2099,7 +2106,7 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    let all = "status ls-files ls-files ls-files status ls-files";
+    let all = "ls-files status ls-files ls-files ls-files status";
     assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
