@@ -519,7 +519,7 @@ impl Store {
             readers.push(reader);
         }
 
-        let readers = ReadPool::new(readers).watch()?;
+        let readers = ReadPool::new(readers).watch();
         let gauge = Arc::new(LoadGauge::new());
         let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let (reservation_authority, issuer_lock) = reservations.unzip();
