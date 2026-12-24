@@ -1081,11 +1081,23 @@ mod tests {
         let ctx = crate::ctx::RequestCtx::internal();
         let sess = kd.sessions.create(&ctx, req).await.unwrap();
         let live = kd.sessions.env.index.live(sess.id).unwrap();
+        let roots_dir = kd.deps.paths.plugins.join("roots");
+        let is_store_root = |p: &std::path::Path| {
+            p.parent() == Some(roots_dir.as_path())
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
         let ln = &live.plugins.claude_launch_links;
-        assert!(ln.len() == 1 && ln[0].exists() && ln[0].iter().all(|c| c != "links"));
+        assert!(
+            ln.len() == 1
+                && is_store_root(&ln[0])
+                && ln[0].join(".claude-plugin/plugin.json").is_file()
+        );
         let caps: Capabilities = from_value(json!({"plugins": true})).unwrap();
         let want = Some("Claude must restart to replace loaded plugin directories");
         let sk = json!({"enable":["ud-perf"],"disable_skills":[{"plugin":"fleet-codeword","skill":"codeword-alpha"}]});
+        let mut added_root = None;
         for (raw, er, en) in [
             (json!({"disable":["fleet-codeword"]}), want, 0),
             (json!({"enable":["fleet-codeword","ud-perf"]}), None, 2),
@@ -1106,10 +1118,21 @@ mod tests {
             };
             assert_eq!((restart, set.roots.len()), (er, en));
             if er.is_none() {
+                added_root = set.roots.iter().find(|r| *r != &ln[0]).cloned();
                 change.unwrap().commit().await.unwrap();
                 super::mark_applied(&live, generation, Some(set.fingerprint));
             }
         }
+        let added = added_root.expect("live-added root");
+        assert!(is_store_root(&added) && added.join(".claude-plugin/plugin.json").is_file());
+        pl.remove("ud-perf").await.unwrap();
+        drop(super::prepare(&kd.sessions.env, &live, &caps, None).await);
+        let gc = pl.gc_older_than(std::time::Duration::ZERO).await.unwrap();
+        assert!(
+            added.is_dir()
+                && added.join(".claude-plugin/plugin.json").is_file()
+                && !gc.removed.iter().any(|id| added.ends_with(id.to_hex()))
+        );
         kd.sessions.shutdown().await;
         kd.deps.shutdown.cancel();
     }
