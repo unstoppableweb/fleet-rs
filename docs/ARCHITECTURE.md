@@ -6453,6 +6453,10 @@ command.
 The idle scan, eviction and agent park check the same live jobs. The actor
 checks again under the job claim that orders park against start. A running
 or unconfirmed job blocks park until 15 minutes after its time limit.
+A refused park does not cancel a fork that already captured the session.
+After a permission downgrade, Fleet closes the old command channel. If an
+exit is unconfirmed, the pool keeps the timer and tracks the waiter by
+its original epoch and job ID, separate from new requests.
 A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
 and PID once if exit is still unconfirmed. The waiter keeps the checkout
 lease and both permits. A person can still park or restart the harness.

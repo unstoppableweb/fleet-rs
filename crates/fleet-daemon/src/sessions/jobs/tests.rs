@@ -551,7 +551,11 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
         let mut replacement = rig.pool.owners.lock();
         let seat = replacement.get_mut(&owner).unwrap();
         seat.epoch += 1;
-        seat.jobs.insert("test".into(), (cutoff + LIFETIME, None));
+        let key = Key {
+            owner: (owner, seat.epoch),
+            id: "test".into(),
+        };
+        seat.jobs.insert(key, (cutoff + LIFETIME, None));
     }
     tokio::time::resume();
     tokio::fs::write(gate, []).await.unwrap();

@@ -16046,11 +16046,13 @@ mod leases {
                     assert!(kernel.sessions.park(owner).await.is_err());
                     let sessions = &kernel.sessions;
                     if matches!(race, Race::Fork) {
-                        let turn = sessions
+                        let (idle, proceed) = sessions.turn_idle_pause().arm(owner);
+                        sessions
                             .send_turn(&person, owner, TurnInput::text("history"))
                             .await
                             .unwrap();
-                        wait::turn_ended(kernel, owner, turn).await;
+                        tokio::time::timeout(WAIT, idle).await.unwrap().unwrap();
+                        proceed.send(()).unwrap();
                         let (captured, resume) = sessions.fork_copy_pause().arm(owner);
                         let (child, ()) =
                             tokio::join!(Box::pin(sessions.fork(&person, owner)), async {
@@ -16079,6 +16081,11 @@ mod leases {
                     assert!(error.message.contains("in use"));
                     release.send(()).unwrap();
                     rig.wait_leases(0).await;
+                    sessions
+                        .resume(&hold_person(), owner, StopScope::Session)
+                        .await
+                        .unwrap();
+                    sessions.park(owner).await.unwrap();
                     kernel.shutdown().await;
                     return;
                 }

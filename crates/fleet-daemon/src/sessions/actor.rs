@@ -7516,7 +7516,8 @@ impl Actor {
                 return;
             }
         }
-        let check_jobs = matches!(policy, ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout);
+        let check_jobs = mode == CloseMode::Park
+            && matches!(policy, ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout);
         let policy = match policy {
             ClosePolicy::KeepJobs => ClosePolicy::IdleOnly,
             other => other,
@@ -7605,7 +7606,11 @@ impl Actor {
         } else {
             None
         };
-        let history = self.env.source_uses.invalidate(self.id).await;
+        let history = self
+            .env
+            .source_uses
+            .reserve_close(self.id, check_jobs)
+            .await;
         let mut reclaimed = None;
         if self.reclaiming {
             let env = Arc::clone(&self.env);
@@ -7649,13 +7654,14 @@ impl Actor {
             if stale() {
                 return Err(crate::credentials::authority_unsettled());
             }
-            self.env
-                .index
-                .begin_close(&self.live, mode == CloseMode::Park && check_jobs)
+            self.env.index.begin_close(&self.live, check_jobs)
         });
         if let Err(error) = closing {
             let _ = reply.send(Err(error.into()));
             return;
+        }
+        if check_jobs {
+            history.abort_forks();
         }
         self.close_started = Some(started);
         self.closing = Some(Closing {

@@ -41,7 +41,7 @@ pub(super) const OPEN_LIMIT: usize = 4;
 
 pub(super) type Owner = (SessionId, u64);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Key {
     pub(super) owner: Owner,
     pub(super) id: String,
@@ -212,7 +212,7 @@ enum Command {
 }
 
 struct Seat {
-    jobs: HashMap<String, (Instant, Option<u32>)>,
+    jobs: HashMap<Key, (Instant, Option<u32>)>,
     epoch: u64,
     worktree: Option<WorktreeId>,
     stop: CancellationToken,
@@ -227,19 +227,19 @@ impl Pool {
             .get(&session)?
             .jobs
             .iter()
-            .find_map(|(id, (deadline, _))| (now < *deadline + REAP_GRACE).then(|| id.clone()))
+            .find_map(|(key, (deadline, _))| (now < *deadline + REAP_GRACE).then(|| key.id.clone()))
     }
 
     fn expire_one(&self, session: SessionId) -> Option<(String, u32)> {
         let mut owners = self.owners.lock();
         let jobs = &mut owners.get_mut(&session)?.jobs;
         let now = Instant::now();
-        let expired = jobs.iter().find_map(|(id, (deadline, pid))| {
+        let (key, pid) = jobs.iter().find_map(|(key, (deadline, pid))| {
             let pid = (*pid)?;
-            (now >= *deadline + REAP_GRACE).then(|| (id.clone(), pid))
+            (now >= *deadline + REAP_GRACE).then(|| (key.clone(), pid))
         })?;
-        jobs.remove(&expired.0);
-        Some(expired)
+        jobs.remove(&key);
+        Some((key.id, pid))
     }
 
     pub(super) fn revoke(&self, id: SessionId) {
@@ -606,7 +606,11 @@ impl Registry {
                 }
                 Some(()) = futures::future::OptionFuture::from(removal), if !self.closed() => self.cancel(),
                 event = self.next() => match event {
-                    Event::Closed => break,
+                    Event::Closed => {
+                        let Some(next) = self.renew_for_waiters() else { break };
+                        replies.clear();
+                        rx = next;
+                    }
                     Event::Expired | Event::Finished(_, _, true) => (),
                     Event::Started(key) => {
                         if let Some(reply) = replies.remove(&key.id) {
@@ -646,6 +650,25 @@ impl Registry {
             }
         }
         self.pool.owners.lock().remove(&session);
+    }
+
+    fn renew_for_waiters(&mut self) -> Option<mpsc::Receiver<Command>> {
+        if self.pool.shutdown.is_cancelled() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(OPEN_LIMIT);
+        let stop = self.pool.shutdown.child_token();
+        let mut owners = self.pool.owners.lock();
+        let seat = owners.get_mut(&self.owner.0)?;
+        if seat.jobs.is_empty() {
+            return None;
+        }
+        seat.epoch = seat.epoch.wrapping_add(1);
+        self.owner.1 = seat.epoch;
+        self.stop = stop.clone();
+        seat.stop = stop;
+        seat.tx = tx;
+        Some(rx)
     }
 
     fn closed(&self) -> bool {
@@ -1025,7 +1048,7 @@ impl Record {
     fn start(&self, limit: Duration) -> ServiceResult<Instant> {
         self.update(|seat| {
             seat.jobs
-                .entry(self.key.id.clone())
+                .entry(self.key.clone())
                 .or_insert_with(|| (Instant::now() + limit, None))
                 .0
         })
@@ -1034,14 +1057,16 @@ impl Record {
 
     fn started(&self, pid: u32) {
         self.update(|seat| {
-            if let Some(job) = seat.jobs.get_mut(&self.key.id) {
+            if let Some(job) = seat.jobs.get_mut(&self.key) {
                 job.1 = Some(pid);
             }
         });
     }
 
     fn end(&self) {
-        self.update(|seat| seat.jobs.remove(&self.key.id));
+        if let Some(seat) = self.pool.owners.lock().get_mut(&self.key.owner.0) {
+            seat.jobs.remove(&self.key);
+        }
         self.changed.notify_one();
     }
 }
