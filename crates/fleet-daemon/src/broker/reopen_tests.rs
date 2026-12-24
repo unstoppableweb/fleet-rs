@@ -18137,7 +18137,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
             advance_retry_time(echo_budget).await;
             clock.advance(echo_budget);
             assert_eq!(rig.state(parent).await, SessionState::Running { turn });
-            assert!(unresolved(store.clone()).await.is_empty());
+            assert_eq!(unresolved(store.clone()).await, [] as [GenerationId; 0]);
             assert!(!delivery.is_finished());
             let page = rig
                 .kernel
