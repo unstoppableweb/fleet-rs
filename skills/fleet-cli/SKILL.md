@@ -1276,8 +1276,8 @@ the same input. Use a different key for a separate send, even with the same
 text. A disconnect does not cancel a queued send; stopping the session does.
 For ordinary starts, reuse `--idempotency-key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
-the key has no effect. Keyed steers also bind before delivery; only a
-confirmed addition replays as added. Holds are unkeyed.
+the key has no effect. Holds and steers do not bind keys. Each accepted steer
+adds the message again. The turn ID alone does not distinguish a start from a steer.
 Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript

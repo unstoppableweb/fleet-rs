@@ -23,7 +23,7 @@ const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
-    Replayed(TurnId, bool),
+    Replayed(TurnId),
     QueueReplay(TurnId, u32),
     Queued { turn: TurnId, queue_position: u32 },
 }
@@ -83,11 +83,6 @@ impl PersonSend {
     }
 }
 
-type SendRoute<'a> = (
-    &'a mut Option<crate::sessions::OwnedSend>,
-    Option<crate::reach::CommitCheck>,
-);
-
 impl Broker {
     pub(crate) async fn route_send(
         &self,
@@ -96,7 +91,7 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        binding: SendRoute<'_>,
+        binding: &mut Option<crate::sessions::OwnedSend>,
     ) -> ServiceResult<Option<PersonSendResponse>> {
         if self.inner.delivery.get().is_none() {
             return Ok(None);
@@ -124,7 +119,7 @@ impl Broker {
         child: SessionId,
         binding: SendBinding,
         original: Option<&ServiceError>,
-    ) -> ServiceResult<Option<(TurnId, bool)>> {
+    ) -> ServiceResult<Option<TurnId>> {
         let store = &self.inner.deps.store;
         let stored = store
             .read(move |conn| person_verdict(conn, child, binding.key, binding.request))
@@ -146,10 +141,9 @@ impl Broker {
         }
     }
 
-    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<(TurnId, bool)> {
+    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<TurnId> {
         match verdict {
-            Some(PersonVerdict::Sent(turn)) => Ok((*turn, false)),
-            Some(PersonVerdict::Steered(turn)) => Ok((*turn, true)),
+            Some(PersonVerdict::Sent(turn)) => Ok(*turn),
             Some(PersonVerdict::Mismatch) => Err(mismatch()),
             None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(UNCONFIRMED)),
         }
@@ -162,7 +156,7 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        (key, (ordinary, check)): (&CompactString, SendRoute<'_>),
+        (key, ordinary): (&CompactString, &mut Option<crate::sessions::OwnedSend>),
     ) -> ServiceResult<Option<PersonSendResponse>> {
         let inner = &self.inner;
         let mut hash = Sha256::new();
@@ -182,9 +176,6 @@ impl Broker {
             inner.gates.person_key_busy.pause(child).await;
             inner.send_keys.lock(scope).await
         };
-        if check.as_ref().is_some_and(|gate| !gate(&mut || {})) {
-            return Err(ServiceError::conflict("sender no longer verified").not_sent());
-        }
         let key = (child, key.clone());
         let encoded = serde_json::to_vec(&(input, options)).map_err(|_| {
             ServiceError::invalid("the send input cannot be compared with an earlier request")
@@ -236,12 +227,12 @@ impl Broker {
             let mut state = inner.state.lock();
             live = live.or_else(|| probe(&mut state));
             if live.is_none() {
-                if let Some((turn, added)) = stored? {
-                    return Ok(Some(PersonSendResponse::Replayed(turn, added)));
+                if let Some(turn) = stored? {
+                    return Ok(Some(PersonSendResponse::Replayed(turn)));
                 }
                 if !reachable? {
                     if ctx.meta.idempotency_key.is_some() {
-                        *ordinary = Some((binding, Arc::new(owner), check));
+                        *ordinary = Some((binding, Arc::new(owner)));
                     }
                     return Ok(None);
                 }
@@ -372,9 +363,9 @@ impl Broker {
                 .await?
             && turn == receipt.wake.turn
         {
-            return Ok(Some(PersonSendResponse::Replayed(turn, false)));
+            return Ok(Some(PersonSendResponse::Replayed(turn)));
         }
-        result.map(|turn| Some(PersonSendResponse::Replayed(turn, false)))
+        result.map(|turn| Some(PersonSendResponse::Replayed(turn)))
     }
 
     async fn send_unkeyed_continuation(
@@ -582,7 +573,7 @@ impl Inner {
             let verdict = store
                 .read(move |conn| person_verdict(conn, child, wake.key, wake.request))
                 .await?;
-            return Broker::claimed_turn(verdict.as_ref()).map(|answer| answer.0);
+            return Broker::claimed_turn(verdict.as_ref());
         }
         sent
     }

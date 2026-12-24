@@ -1025,8 +1025,8 @@ sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
-the key has no effect. Keyed steers also bind before delivery; only a
-confirmed addition replays as added. Holds are unkeyed.
+the key has no effect. Holds and steers do not bind keys. Each accepted steer
+adds the message again. The turn ID alone does not distinguish a start from a steer.
 Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
@@ -1037,10 +1037,9 @@ immediately. Otherwise, if Fleet proves nothing was submitted, the key is
 reusable once the live receipt expires or the daemon restarts.
 "Started" does not mean that the agent accepted the turn: set `wait: true`
 or read how the turn ended.
-On a repeat, `wait` follows only a running turn. A known end returns its
-outcome immediately; `end_unknown` means the start but not the end is known.
-A reply is included only if it belongs to that turn. `added: true` confirms
-an addition; a keyed `fleet_session_steer` repeats with `status: added`.
+On a repeated start, `wait` follows only a running turn. A known end returns
+its outcome immediately; `end_unknown` means the start but not the end is known.
+A reply is included only if it belongs to that turn.
 An older daemon can still time out on a repeat of an ended turn.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts

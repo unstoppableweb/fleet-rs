@@ -592,40 +592,6 @@ impl Credentials {
         (inner, status)
     }
 
-    pub(crate) fn local_send_gate(
-        self: &Arc<Self>,
-        ctx: &crate::ctx::RequestCtx,
-        keyed: bool,
-    ) -> ServiceResult<Option<crate::reach::CommitCheck>> {
-        let (true, Caller::Session(sender)) = (keyed, &ctx.caller) else {
-            return Ok(None);
-        };
-        let stale = || ServiceError::conflict("sender no longer verified").not_sent();
-        let (id, root) = sender.session.zip(sender.harness).ok_or_else(stale)?;
-        let both = sender.evidence == Evidence::Both;
-        let generation = ctx.tool_credential_generation;
-        let registry = Arc::clone(self);
-        let bind = move |inner: &Inner| {
-            let list = inner.processes.get(&root)?;
-            list.iter().rfind(|entry| entry.0 == id).copied()
-        };
-        let binding = bind(&self.inner.lock());
-        let gate: crate::reach::CommitCheck = Arc::new(move |submit| {
-            let (inner, status) = registry.probed_process(root);
-            let issued = inner.issued.get(&id).map(|entry| entry.generation);
-            if status != Liveness::Current
-                || binding.is_none()
-                || bind(&inner) != binding
-                || both && (issued.is_none() || issued != generation)
-            {
-                return false;
-            }
-            submit();
-            true
-        });
-        gate(&mut || {}).then_some(Some(gate)).ok_or_else(stale)
-    }
-
     pub(crate) fn serves_now(&self, process: ProcessIdentity, session: SessionId) -> bool {
         let (inner, status) = self.probed_process(process);
         let bindings = inner.processes.get(&process);

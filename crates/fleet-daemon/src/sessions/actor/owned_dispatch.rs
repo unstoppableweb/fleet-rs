@@ -43,7 +43,7 @@ impl OwnedTurn {
     }
 }
 
-pub(super) fn writer_error(error: StoreError) -> ServiceError {
+fn writer_error(error: StoreError) -> ServiceError {
     match error {
         StoreError::Refused(reason) => ServiceError::conflict(reason),
         error => error.into(),
@@ -341,7 +341,6 @@ impl Actor {
         input: &TurnInput,
         conditions: InputConditions,
         dispatch: &Dispatch,
-        sender: Option<crate::reach::CommitCheck>,
         (retry_cancel, mail): (
             Option<tokio_util::sync::CancellationToken>,
             Option<&crate::broker::MailAttempt>,
@@ -372,8 +371,7 @@ impl Actor {
             owner.key,
             conditions,
             move |fence| {
-                sender.as_ref().is_none_or(|gate| gate(&mut || {}))
-                    && !shutdown.is_cancelled()
+                !shutdown.is_cancelled()
                     && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
                     && retry_cancel
                         .as_ref()

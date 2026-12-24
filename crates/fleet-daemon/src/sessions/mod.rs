@@ -144,11 +144,7 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
-pub(crate) type OwnedSend = (
-    SendBinding,
-    Arc<crate::worktrees::ledger::KeyGuard>,
-    Option<crate::reach::CommitCheck>,
-);
+pub(crate) type OwnedSend = (SendBinding, Arc<crate::worktrees::ledger::KeyGuard>);
 type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
 
@@ -157,12 +153,6 @@ struct FollowupSettings {
     pair: std::sync::OnceLock<ModelEffort>,
     broker_effort: Option<CompactString>,
 }
-
-#[cfg(test)]
-type SteerGate = crate::test_gate::Gate<Option<Arc<dyn fleet_harness::HarnessSession>>>;
-#[cfg(test)]
-pub(crate) static BEFORE_KEYED_STEER: std::sync::LazyLock<SteerGate> =
-    std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
 pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Gate> =
@@ -1187,7 +1177,6 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
-                    commit_check: send.as_ref().and_then(|owned| owned.2.clone()),
                     send,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),

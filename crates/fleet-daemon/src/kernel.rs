@@ -2448,20 +2448,15 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let both = matches!(&ctx.caller, Caller::Session(s) if s.evidence == crate::ctx::Evidence::Both);
                 let keyed = ctx.meta.idempotency_key.is_some()
-                    && (ctx.caller.is_person()
-                        || both
-                        || self.reach.verified_sender(&ctx.caller, &auth));
-                let check = self.deps.credentials.local_send_gate(ctx, keyed)?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, check.clone());
+                    && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed);
                 let before = self.scheduled.usage_mark(session);
                 let mut send = None;
                 let continuation = if keyed || ctx.caller.is_person() {
-                    let route = (&mut send, check);
                     Box::pin(
                         self.broker
-                            .route_send(ctx, session, &input, &options, if_busy, route),
+                            .route_send(ctx, session, &input, &options, if_busy, &mut send),
                     )
                     .await
                 } else {
@@ -2470,10 +2465,10 @@ impl Kernel {
                 if keyed && let Some(check) = &guard {
                     check().await.map_err(ServiceError::not_sent)?;
                 }
-                let replay = async |turn, added| {
+                let replay = async |turn| {
                     if ctx.replayed_turn_replies {
                         let state = self.sessions.turn_replay(session, turn).await?;
-                        return Ok(S::TurnReplayed { turn, state, added });
+                        return Ok(S::TurnReplayed { turn, state });
                     }
                     if explicit {
                         return Ok(S::Ok);
@@ -2481,8 +2476,8 @@ impl Kernel {
                     Ok(S::TurnStarted { turn })
                 };
                 let response = match continuation? {
-                    Some(crate::broker::PersonSendResponse::Replayed(turn, added)) => {
-                        let reply = replay(turn, added).await;
+                    Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
+                        let reply = replay(turn).await;
                         if let Some(check) = guard {
                             check().await.map_err(ServiceError::not_sent)?;
                         }
@@ -2514,11 +2509,11 @@ impl Kernel {
                             (hold_policy, send.clone()),
                         ))
                         .await;
-                        if let (Some((binding, _owner, _)), Err(error)) = (send, &result) {
+                        if let (Some((binding, _owner)), Err(error)) = (send, &result) {
                             let stored =
                                 self.broker.stored_send(session, binding, Some(error)).await;
                             let reply = match stored {
-                                Ok(Some((turn, added))) => replay(turn, added).await,
+                                Ok(Some(turn)) => replay(turn).await,
                                 Ok(None) => Err(error.clone()),
                                 Err(reason) => Err(reason),
                             };
@@ -2555,7 +2550,7 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, None);
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, false);
                 let _staged = self
                     .attachments
                     .staged_uploads(session, Some(input.attachments.clone()))
@@ -2695,7 +2690,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id, None),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, false),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -3596,7 +3591,7 @@ fn request_send_guard(
     reach: &Arc<crate::reach::Reach>,
     caller: &Caller,
     target: SessionId,
-    check: Option<crate::reach::CommitCheck>,
+    keyed: bool,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3606,11 +3601,10 @@ fn request_send_guard(
     Some(Arc::new(move || {
         let reach = Arc::clone(&reach);
         let caller = caller.clone();
-        let check = check.clone();
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
             reach.check_reach(&auth, target).await?;
-            if check.is_some_and(|check| !check(&mut || {})) {
+            if keyed && !reach.verified_sender(&caller, &auth) {
                 return Err(ServiceError::conflict("sender no longer verified").not_sent());
             }
             Ok(())
@@ -3653,7 +3647,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id, None),
+                request_send_guard(&self.reach, &ctx.caller, id, false),
             )
             .await
             .map(ResponseBody::Session)

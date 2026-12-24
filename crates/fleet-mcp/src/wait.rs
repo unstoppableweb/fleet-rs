@@ -313,7 +313,6 @@ impl TurnWatch {
             None => (None, false),
         };
         WaitView {
-            added: false,
             session: self.session.to_string(),
             turn: self.turn.map(|t| t.to_string()),
             status,
@@ -334,8 +333,6 @@ impl TurnWatch {
 /// What a waiting tool returns.
 #[derive(Debug, Serialize)]
 pub(crate) struct WaitView {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub added: bool,
     pub session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<String>,
