@@ -2776,13 +2776,10 @@ impl Actor {
         let reason = err.to_string();
         let lock_wait =
             QUARANTINE_LOCK_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        // It ends at `lock_wait`: a limit here would stop the server for time alone.
         let quarantine = self
-            .rpc_draining(
-                tokio::time::timeout_at(deadline, lease.quarantine(&thread, &reason, lock_wait)),
-                |_| None,
-            )
-            .await
-            .unwrap_or_else(|_| Err("the exit deadline expired".into()));
+            .rpc_draining(lease.quarantine(&thread, &reason, lock_wait), |_| None)
+            .await;
         let quarantine = match quarantine {
             Ok(quarantine) => quarantine,
             // When in doubt, retire: a quarantine that is not safe or not

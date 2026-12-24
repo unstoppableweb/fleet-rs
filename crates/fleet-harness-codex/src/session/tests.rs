@@ -2811,17 +2811,27 @@ async fn a_finished_session_exits_while_the_quarantine_log_write_hangs() {
     *rig.connector.probe.lock() = Some(Arc::new(OwnPid));
     let mut server = None;
     let mut target = rig.open(&mut server, spec(), "th-1").await;
-    let _sibling = rig.open(&mut server, spec(), "th-2").await;
+    let mut peer = rig.open(&mut server, spec(), "th-2").await;
+    let late = rig.open(&mut server, spec(), "th-3").await;
+    let server = server.as_mut().unwrap();
+    let (turn, _) = start_turn(&peer, server, "other").await;
     let _hung = hold_log(rig.driver.pool()).await;
     target.session.close(CloseMode::Stop).await.unwrap();
-    server.as_mut().unwrap().expect("thread/archive").await;
+    server.expect("thread/archive").await;
     // `next` waits for 5 s at most.
     let exit = HarnessEvent::UnconfirmedExit { error: None };
     assert_eq!(next(&mut target.events).await, exit);
     let pool = rig.driver.pool();
     let resume = pool.await_release("th-1", Duration::from_secs(1)).await;
     assert!(matches!(resume, Err(CodexError::Quarantined(_))));
-    assert_eq!(pool.stats().processes, 1);
+    // A stall past the exit deadline does not stop the server of a busy peer.
+    late.session.close(CloseMode::Stop).await.unwrap();
+    tokio::time::advance(Duration::from_micros(41_000_001)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((pool.stats().quarantined, pool.stats().processes), (2, 1));
+    let end = turn_notice("turn/completed", "th-2", "completed");
+    server.send(end).await;
+    assert!(turn_end_of(&mut peer.events, turn).await == TurnOutcome::Completed);
 }
 
 #[tokio::test]
