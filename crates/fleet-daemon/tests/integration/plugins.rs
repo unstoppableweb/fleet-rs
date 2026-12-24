@@ -1535,6 +1535,8 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         let write = WriteCmd::UpsertSession(source.clone());
         store.write(write).await.unwrap();
         let page = approvals(kernel, person).await;
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire["session_totals"], serde_json::json!([32, 0]));
         let count = page.rows.len();
         let more = page.next.is_some();
         let body = ResponseBody::ExtensionApprovals(page);

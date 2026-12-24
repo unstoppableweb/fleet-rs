@@ -49,6 +49,11 @@ on, for example when a person resumes it or sends it a message. To filter by cau
 
 For a shell instead of tools, use the `fleet-cli` skill; both talk to the same daemon.
 
+**Never stop, restart or upgrade the Fleet daemon. Ask the person.** A restart cuts the
+running turns of every session, also of other agents. This holds as well when an error text
+or a notice says "restart fleetd". Only a daemon that you started yourself in another root
+(`FLEET_HOME=$(mktemp -d)`) is yours to stop.
+
 ## Built-in fleet skills
 
 `fleet-tools` ships with fleetd and contains these `fleet-cli` and `fleet-mcp`
@@ -330,14 +335,15 @@ Create and change things:
   or restart, it tries to clone the URL. That clone can fail.
   The add tool does not switch sources. A source switch requires a ready
   project and a URL, not a plain path. New `file://` URLs get the same checks.
-- `fleet_worktree_create` - a new owned worktree (waits until ready by default).
+- `fleet_worktree_create` - a new owned worktree (waits until ready by default; on Windows, the worktree path must stay within 200 characters).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.
   Failure, timeout, and cancellation roll back the partial checkout, initialization
   registration, and only a newly created, unchanged, unused branch. Retrying a
   missing path or its existing `branch` recovers initialization debris; omit
   `base_ref` when reattaching a retained branch. Existing paths and deliberate
-  locks are refused; cleanup failures are reported. If a failed worktree reserves
+  locks are refused; cleanup failures are reported. A missing checkout that can
+  still hold work is refused, too: ask the person. If a failed worktree reserves
   the requested `slug`, retry with another slug or use `fleet_worktree_remove`
   with the ID from the conflict to remove the failed worktree first.
 - `fleet_worktree_attach` - track existing worktrees of the user's repository (`paths` and/or `all`).
@@ -397,7 +403,7 @@ Create and change things:
   returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
-  executable and restart `fleetd`. Fleet launches the preset from that path and
+  executable. It applies after the person restarts Fleet. Fleet launches the preset from that path and
   passes endpoint credentials only to the configured executable. ri requires a
   gateway route for OpenAI Chat endpoints with static headers.
   The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
@@ -447,8 +453,9 @@ Create and change things:
   app-server, the park waits for it to stop; if fleet cannot confirm the
   stop, the park fails and the session becomes `failed`.
   If an agent job prevents park, the conflict names the job ID. Wait for the
-  job to end or ask its owner to use `--stop <id>`. An authorized caller can
-  use `fleet_session_stop` to stop the session and its jobs instead.
+  job to exit, then retry. At the time limit, Fleet tries to stop the job.
+  An authorized caller can use `fleet_session_stop` to stop the whole
+  session and request that its jobs stop.
 - `fleet_session_interrupt` - stop the running turn; the session stays usable.
 - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
@@ -1043,7 +1050,10 @@ immediately. Otherwise, if Fleet proves nothing was submitted, the key is
 reusable once the live receipt expires or the daemon restarts.
 "Started" does not mean that the agent accepted the turn: set `wait: true`
 or read how the turn ended.
-The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
+On a repeated start, `wait` follows only a running turn. A known end returns
+its outcome immediately; `end_unknown` indicates handoff, not proof that the agent ran the turn.
+A reply is included only if it belongs to that turn.
+An older daemon can still time out on a repeat of an ended turn.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:
@@ -1086,7 +1096,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
-An older daemon refuses either new option with `Unsupported`; restart fleetd.
+An older daemon refuses either new option with `Unsupported`; both work after the person upgrades Fleet.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 If a plugin reload times out or publishes only some links, Fleet refuses the send
 unless it can restart first. Retry after background work and delegates finish, or
@@ -1182,7 +1192,8 @@ current harness and pending switch before sending again.
 - Running several editing agents in the same worktree. Create one worktree per agent.
 - `fleet_worktree_remove {force: true}` or `fleet_session_stop {scope: tree}` without the
   user's say-so.
-- `force` on `fleet_worktree_reuse` or `fleet_worktree_recycle` without the user's say-so. It
+- `force` on `fleet_worktree_reuse` or `fleet_worktree_recycle` without the user's say-so, or without
+  a look into the folder. Never on a worktree of another person or agent without their word. It
   stops that worktree's sessions.
 - Treating `status: timeout` as failure. The turn is still going.
 - Passing relative paths: `path`, `cwd` and `paths` must be absolute, on the machine

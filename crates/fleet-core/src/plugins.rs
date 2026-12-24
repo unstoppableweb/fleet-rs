@@ -317,6 +317,8 @@ pub struct ApprovalPage {
     pub rows: Vec<ApprovalRow>,
     pub next: Option<ApprovalCursor>,
     pub unseen: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_totals: Option<(usize, usize)>,
 }
 
 /// The member and full grant set the person reviewed, independent of plugin selection.

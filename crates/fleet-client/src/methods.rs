@@ -1407,18 +1407,17 @@ impl Client {
 
     // -- plugins ----------------------------------------------------------------
 
+    pub const APPROVAL_COPY_NOTICE: &str = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+
     pub fn approval_copy_notice(&self) -> Option<&'static str> {
         use fleet_protocol::handshake::feature::EXTENSION_COPIES;
-        (!self.manifest().has_feature(EXTENSION_COPIES)).then_some("The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.")
+        (!self.manifest().has_feature(EXTENSION_COPIES)).then_some(Self::APPROVAL_COPY_NOTICE)
     }
 
     pub async fn extension_approvals(
         &self,
         after: Option<fleet_core::plugins::ApprovalCursor>,
     ) -> Result<fleet_core::plugins::ApprovalPage> {
-        if let Some(notice) = self.approval_copy_notice() {
-            return Err(fleet_protocol::ProtoError::unsupported(notice).into());
-        }
         expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)
     }
 

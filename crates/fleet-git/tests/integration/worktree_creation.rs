@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use common::{add_wt, commit_file, fake_git, fixture, git, test_runner_with};
+use fleet_git::reuse::{Reset, reset};
 use fleet_git::{GitError, Priority, worktree};
 
 const P: Priority = Priority::Interactive;
@@ -68,6 +69,7 @@ case "$*" in *" worktree add "*)
     case "$MODE" in back*) mv "$HELD" "$CHECKOUT"; echo $$ > "$STARTED"; sleep 300;; esac
     git "$@" || exit $?
     git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
+    rm "$MIRROR/worktrees/interrupted/index" || exit $?
     case "$MODE" in cancel|timeout)
         sleep 300 & echo $! > "$HELPER"
         echo $$ > "$STARTED"
@@ -219,6 +221,8 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
     let fx = fixture().await?;
     let other = disconnect_checkout(&fx).await?;
     let path = add_wt(&fx, "debris").await?;
+    // Git writes the index last: an add that never ended has none.
+    std::fs::remove_file(fx.mirror.join("worktrees/debris/index"))?;
     git(
         &fx.mirror,
         &[
@@ -242,21 +246,75 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
 async fn branch_retry_recovers_a_missing_checkout_at_another_path() -> Result<()> {
     let fx = fixture().await?;
     let old = add_wt(&fx, "old-debris").await?;
-    git(
-        &fx.mirror,
-        &[
-            "worktree",
-            "lock",
-            "--reason",
-            "initializing",
-            old.to_str().context("UTF-8 path")?,
-        ],
-    )?;
+    // Git before 2.44 makes no `refs`, and rerere leaves an empty file.
+    let admin = fx.mirror.join("worktrees/old-debris");
+    let _ = std::fs::remove_dir(admin.join("refs"));
+    std::fs::write(admin.join("MERGE_RR"), "")?;
+    std::fs::write(admin.join("unknown"), "")?;
     std::fs::remove_dir_all(&old)?;
     let path = fx.path("wt/retry");
     worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old-debris", P).await?;
     assert!(path.join("README").exists());
     assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_retry_accepts_empty_folders_below_refs() -> Result<()> {
+    let fx = fixture().await?;
+    let old = add_wt(&fx, "old-bisect").await?;
+    // What a bisect and a rebase with merges leave behind.
+    let refs = fx.mirror.join("worktrees/old-bisect/refs");
+    std::fs::create_dir_all(refs.join("bisect"))?;
+    std::fs::create_dir_all(refs.join("rewritten/deep"))?;
+    std::fs::remove_dir_all(&old)?;
+    let path = fx.path("wt/retry");
+    worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old-bisect", P).await?;
+    assert!(path.join("README").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reattach_keeps_a_registration_that_still_holds_work() -> Result<()> {
+    let rows = [
+        ("staged", "wt/other", "staged files"),
+        ("staged", "disk/old", "staged files"),
+        ("disk", "wt/other", "disk may not be connected"),
+        ("commit", "disk/old", "on no branch"),
+        ("refs/worktree/a/b", "wt/other", "refs of its own"),
+    ];
+    let open = "MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge index.lock modules";
+    let open = open
+        .split(' ')
+        .map(|name| (name, "wt/other", "open Git operation"));
+    for (case, target, why) in rows.into_iter().chain(open) {
+        let fx = fixture().await?;
+        let (old, path) = (fx.path("disk/old"), fx.path(target));
+        std::fs::create_dir_all(fx.path("wt"))?;
+        worktree::add(&fx.runner, &fx.mirror, &old, "fleet/old", BASE, P).await?;
+        let admin = fx.mirror.join("worktrees/old");
+        std::fs::write(old.join("README"), "mine")?;
+        match case {
+            "staged" => drop(git(&old, &["add", "README"])?),
+            "commit" => {
+                git(&old, &["checkout", "-q", "--detach"])?;
+                git(&old, &["commit", "-qam", "mine"])?;
+            }
+            "disk" => {}
+            file => {
+                let file = admin.join(file);
+                std::fs::create_dir_all(file.parent().context("parent")?)?;
+                std::fs::write(file, "")?;
+            }
+        }
+        let gone = if case == "disk" { "disk" } else { "disk/old" };
+        std::fs::rename(fx.path(gone), fx.path("held"))?;
+        let added =
+            worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old", P).await;
+        assert!(admin.join("index").exists(), "{case} must stay");
+        let error = added.err().context(case)?.to_string();
+        assert!(error.contains(why) && error.contains("disk/old"), "{error}");
+    }
     Ok(())
 }
 
@@ -279,7 +337,7 @@ async fn recovery_preserves_deliberate_locks_and_existing_directories() -> Resul
         .await
         .err()
         .context("deliberate lock should refuse recovery")?;
-    assert!(error.to_string().contains("deliberately locked"), "{error}");
+    assert!(error.to_string().contains("it is locked"), "{error}");
     let entries = worktree::list(&fx.runner, &fx.mirror, P).await?;
     assert!(
         entries
@@ -400,6 +458,7 @@ case "$*" in *" branch "*) git --git-dir="$MIRROR" update-ref "$BASE_REF" "$NEXT
 case "$*" in *" worktree add "*)
     git "$@" || exit $?
     git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
+    rm "$MIRROR/worktrees/moving/index" || exit $?
     exit 1;;
 esac
 exec git "$@"
@@ -553,5 +612,24 @@ exec git "$@"
         .is_err(),
         "a tip lookup failure must not leave the new branch behind"
     );
+    Ok(())
+}
+
+/// A retry may reset the checkout, and what has the name of a kept root stays.
+#[tokio::test]
+async fn a_reset_keeps_a_file_a_link_and_an_empty_folder_with_a_kept_name() -> Result<()> {
+    let fx = fixture().await?;
+    for kind in ["file", "link", "folder"] {
+        let path = add_wt(&fx, kind).await?;
+        let kept = path.join("target");
+        match kind {
+            "file" => std::fs::write(&kept, "mine")?,
+            "link" => std::os::unix::fs::symlink("nowhere", &kept)?,
+            _ => std::fs::create_dir(&kept)?,
+        }
+        let (branch, keep) = (format!("fleet/{kind}"), ["target".into()]);
+        reset(&fx.runner, &fx.mirror, &path, &branch, &keep, Reset::Again).await?;
+        assert!(kept.symlink_metadata().is_ok(), "the {kind} must stay");
+    }
     Ok(())
 }

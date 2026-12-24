@@ -18,6 +18,11 @@ one daemon, so anything you start from the CLI shows up in the app and the other
 way round. If you are an agent that wants tools instead of a shell, use the
 `fleet-mcp` skill (`fleet serve mcp`).
 
+**Never stop, restart or upgrade the Fleet daemon. Ask the person.** A restart cuts the
+running turns of every session, also of other agents. This holds as well when an error text
+or a notice says "restart fleetd". Only a daemon that you started yourself in another root
+(`FLEET_HOME=$(mktemp -d)`) is yours to stop.
+
 ## Built-in fleet skills
 
 `fleet-tools` ships with fleetd and contains these `fleet-cli` and `fleet-mcp`
@@ -89,9 +94,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
-- If a background command blocks an agent's `fleet session park <ses>`,
-  Fleet returns the job ID and stop instructions. A person can park the
-  session without stopping the command. `fleet session stop <ses>` ends it.
+- If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID.
+  Wait for the job to exit, then retry. At the time limit, Fleet tries to
+  stop the job. A person can park the session without stopping the job.
+  To stop the whole session and request that its jobs stop, use
+  `fleet session stop <ses>`.
 - **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Only the local person or that session's verified full-access agent can do this.
@@ -148,7 +155,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   automatic preset by itself. Name it in `[acp].agents` to make it the default.
   A list with only the preset makes it the ACP default.
   If `agy` is missing or not executable, or the Antigravity home is unsafe, the daemon starts
-  and lists Antigravity as unavailable. Fix the problem and restart the daemon.
+  and lists Antigravity as unavailable. It is available
+  after the problem is fixed and the person restarts Fleet.
   An explicit `[acp].agents` list replaces the default list. Set `[antigravity] enabled = false`
   in `$FLEET_HOME/config.toml` to disable only the built-in Antigravity preset, even if the list
   names it. An `[[acp.custom]]` entry with `id = "antigravity"` still replaces the preset.
@@ -245,7 +253,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   If the agent supports only Full Access, omit `--mode` or use `--mode full-access`.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
-  executable and restart `fleetd`. Fleet launches the preset from that path and
+  executable. It applies after the person restarts Fleet. Fleet launches the preset from that path and
   passes endpoint credentials only to the configured executable. Select ri
   with `--harness acp --agent ri`. The preset defaults to Full Access. To set
   the mode explicitly, use `--mode full-access`. For routed sessions, select an
@@ -632,7 +640,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Goal | Command |
 |---|---|
 | Is the daemon up? | `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows with leftover `run/daemon.json` and no live daemon or verified startup marker), `fleet status` |
-| Daemon is an old build | `fleet status` warns on stderr; `fleet daemon restart` (on Windows with an unsupported lock format, stop it with its matching `fleet` binary or end the `fleetd` process before starting the new version) |
+| Daemon is an old build | `fleet status` warns on stderr; tell the person, who runs `fleet daemon restart` (on Windows with an unsupported lock format, stop it with its matching `fleet` binary or end the `fleetd` process before starting the new version) |
 | GitHub PR polling status | `fleet status` (daemon-wide auth, tracked branches and quota; without a token, run `gh auth login`) |
 | Agent limits (depth, concurrency, ...) | `fleet daemon limits`; `fleet daemon limits set --max-tree-concurrency 32` |
 | Interrupted-session policy | `fleet daemon settings`; `fleet daemon settings set --on-restart manual` |
@@ -762,7 +770,7 @@ If the turn already awaits approval, it prints the pending requests immediately
 and keeps following until the turn ends. With `--json`, those existing requests
 are a `type: "pending_approvals"` line containing `session`, `turn`, and
 `pending_approvals`; new requests still arrive as subscription events.
-An older daemon refuses either new option (exit 5); restart fleetd to upgrade.
+An older daemon refuses either new option (exit 5); both work after the person upgrades Fleet.
 All send options also work with `--attach` and `--json`.
 Claude and ACP sessions read the image bytes that Fleet checked.
 A Codex session gets an image by file path, so an image that is swapped after the check can be read.
@@ -788,7 +796,7 @@ on stdout:
 - `unsupported_feature` (exit 5): `details.feature` is `steer_mid_turn` (the harness
   cannot steer an active turn), `send_turn.options` (the daemon predates
   `--if-state`/`--steer`) or `send_turn.next_turn` (the daemon predates
-  `--next-turn`; restart fleetd to upgrade).
+  `--next-turn`; it works after the person upgrades Fleet).
 
 Without `--json` the same refusal is the usual one-line `fleet: ...` text with the same
 exit code. Branch on `code` and `details.feature`, never on the message text.
@@ -920,6 +928,7 @@ fleet project rm app                              # refused while only Fleet has
   read and becomes the project's local repository, and the first fetch from the URL
   catches up. Fleet refuses a new source or seed inside its home or run directory.
   If Fleet refuses a new seed, the add or import item fails without a URL clone.
+  On Windows, `--seed-from` paths must stay within 200 UTF-16 code units.
   If the seed is missing or Fleet cannot build the mirror from an accepted
   seed, Fleet tries the URL. Fleet also tries the URL if it refuses a stored
   seed on retry or restart. The URL clone can fail. Local sources cannot take a seed.
@@ -941,8 +950,8 @@ fleet project rm app                              # refused while only Fleet has
   Non-file URLs must name the host immediately after `://` (no extra slashes).
   Related URL-to-URL moves work. Fleet refuses unrelated history by default.
   A switch refuses plain paths, even absolute ones. A new `file://` URL gets
-  the same directory checks as an add, but no seed. An older daemon needs
-  the new build and `fleet daemon restart`. `project set-repo` still sets the checkout
+  the same directory checks as an add, but no seed. With an older
+  daemon it works after the person upgrades Fleet. `project set-repo` still sets the checkout
   used for `wt scan`; it does not change the mirror's source.
 - Add `--allow-unrelated-history` to switch to a URL with no shared history. The URL must
   still contain the project's configured default branch. Fleet fetches the new upstream
@@ -968,7 +977,7 @@ fleet project rm app                              # refused while only Fleet has
 
 `fleet wt new <project>` makes a fresh **owned** worktree under `$FLEET_HOME/worktrees`
 on a new branch (`fleet/<slug>` by default; `--slug` uses 1-64 chars of `[a-z0-9-]`
-without leading or trailing `-`, and on Windows rejects reserved DOS device names) and waits until the checkout is ready
+without leading or trailing `-`, and on Windows rejects reserved DOS device names and requires the worktree path to stay within 200 characters) and waits until the checkout is ready
 (`--no-wait` returns once registered). Checkout, clone, fetch, and local mirror
 seeding have a one-hour git budget; quick git calls keep their 60-second bound.
 A failed, timed-out, or cancelled checkout removes its partial directory and
@@ -982,7 +991,10 @@ To retry debris from an older failed add, run `fleet wt new <project> --slug <sl
 --branch <same-branch>` **without `--base`**: the retained branch is reattached,
 and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
-preserved and explained. If a `Failed` worktree still reserves the slug, retry
+preserved and explained. The create is also refused if the missing checkout can
+hold work: its disk is not connected, it has staged files, commits on no branch or
+an open Git operation. Then ask the person; never run Git in Fleet's own copy of
+the repository. If a `Failed` worktree still reserves the slug, retry
 with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
 to remove the failed worktree, with `--force` if files are left at the path. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.
@@ -1011,8 +1023,9 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
   Keep them with the `git branch <name> <commit>` command in the message, then try again.
   `--force` can discard uncommitted work. Confirm with the user first.
-  If a daemon stop interrupts a create or a removal, files at the path stay and the worktree is
-  `failed` with the path in its reason. Run `fleet wt rm <wt>` again.
+  After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
+  is missing. Every other case is `failed` with the path in its reason. Move files that you want to
+  keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
@@ -1161,7 +1174,9 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   one changed since it was recycled is skipped. A named `--reuse <wt>` must be recycled and
   clean, or needs `--force`: a worktree that was never recycled, or was edited after recycling,
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
-  changes. A named reuse never falls back to a new worktree. Give the project
+  changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
+  no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
+  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped
@@ -1780,7 +1795,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   endpoint or clear its native choice. Agents within reach can select `--no-endpoint`.
   Unsupported harnesses, incompatible APIs,
   missing profiles and unreadable credentials are refused without changing the selection.
-  Requires `fleetd` feature `session.endpoint`; upgrade and restart the daemon if missing.
+  Requires `fleetd` feature `session.endpoint`; if it is missing, ask the person to upgrade Fleet.
 - `fleet session set <ses> --harness claude|codex|acp [--agent NAME] [--model M]
   [--effort E] [--force --stop <token>…]` queues a **harness handoff**: the session keeps its id,
   worktree and transcript, and its **next message** (yours or an agent's; not a
@@ -2013,8 +2028,8 @@ fleet daemon limits set --notice-quiet reset           # forget the stored value
   changes; text that is not a number in the limit's unit is a usage error (exit 2).
   fleetd never writes `config.toml`, and brings a value there that is outside its range
   to the nearest bound at start (with a warning in its log).
-- Every limit applies at once except `--max-starting`, which applies when fleetd next
-  starts (`fleet daemon restart`). Lowering a limit never stops running work: a lower
+- Every limit applies at once except `--max-starting`, which applies when the person
+  next restarts Fleet. Lowering a limit never stops running work: a lower
   concurrency or live-session cap only holds back what starts next; a higher one starts
   queued delegates at once.
 - A delegation blocked by a limit waits **queued**, it does not fail: in its tree's queue
@@ -2078,8 +2093,8 @@ fleet --json session list | jq -r '.[] | select(.title | test("persistent"; "i")
 - Pinning a worktree that is being created or removed is refused with `Conflict`; retry
   when that is done.
 - A daemon without the `pins` feature refuses before anything is sent: "pinning is not
-  supported by this daemon", exit 1. Restart the daemon on the new build
-  (`fleet daemon restart`).
+  supported by this daemon", exit 1. It works after the person
+  upgrades Fleet.
 - An agent's pin and unpin are written to the daemon's audit log with the target and the
   value.
 
@@ -2501,8 +2516,8 @@ Always stop the daemon you started.
   ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
   `[agents.build] incremental = true`. Set `prune_sweep` there to override
-  `FERRIC_PRUNE_SWEEP` (false: `0`, true: `1`; omit to inherit). Restart
-  fleetd after edits. A compiling command can print a wait
+  `FERRIC_PRUNE_SWEEP` (false: `0`, true: `1`; omit to inherit). Edits
+  apply after the person restarts Fleet. A compiling command can print a wait
   line while all machine-wide slots are in use. Use `ferric slots` to see who
   holds the slots. Do not bypass the shim with another cargo or a `PATH` edit.
   Ferric exit codes include `70` (admission or internal error), `86` (shim loop
