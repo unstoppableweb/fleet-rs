@@ -69,6 +69,17 @@ fn input_fingerprint(
     conditions: &InputConditions,
     acceptance: &Acceptance,
 ) -> Result<[u8; 32]> {
+    if let Some(send) = conditions.send {
+        return fingerprint((
+            owner,
+            conditions.waiting,
+            acceptance,
+            conditions.handoff,
+            conditions.superseding,
+            conditions.followups.as_ref(),
+            send,
+        ));
+    }
     if !conditions.followups.is_empty() {
         return fingerprint((
             owner,
@@ -103,6 +114,7 @@ pub(super) fn accept(
     conditions: &InputConditions,
 ) -> Result<bool> {
     if acceptance.target.steer.is_some()
+        || (conditions.send.is_some() && (conditions.compaction || conditions.waiting.is_some()))
         || (conditions.compaction
             && (owner.parent.is_some()
                 || owner.reservation.is_some()
@@ -202,10 +214,16 @@ pub(super) fn accept(
     }
     followup::admit(conn, acceptance.parent, &conditions.followups)?;
     super::accept(conn, operation, acceptance, data, false)?;
-    conn.prepare_cached(
+    let send = conditions.send.as_ref();
+    if let Some(binding) = send {
+        wake::prune_person_wakes(conn, Some((acceptance.parent, &binding.key)))?;
+    }
+    let inserted = conn.prepare_cached(
         "INSERT INTO broker_delivery_owner_operations
-             (operation_id, session_id, session_incarnation, reservation_id, kind, request_fingerprint, outcome)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'input_committed')",
+             (operation_id, session_id, session_incarnation, reservation_id, kind, request_fingerprint,
+              outcome, person_key, person_request, person_turn)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'input_committed', ?7, ?8, ?9)
+         ON CONFLICT(session_id, person_key) WHERE person_key IS NOT NULL DO NOTHING",
     )?.execute(params![
         operation,
         acceptance.parent.as_uuid(),
@@ -213,7 +231,13 @@ pub(super) fn accept(
         owner.reservation.map(|reservation| reservation.as_uuid()),
         kind,
         fingerprint.as_slice(),
+        send.map(|binding| binding.key.as_slice()),
+        send.map(|binding| binding.request.as_slice()),
+        send.map(|_| acceptance.target.turn.as_uuid()),
     ])?;
+    if inserted != 1 {
+        return Err(refused("send_key_in_use"));
+    }
     Ok(true)
 }
 

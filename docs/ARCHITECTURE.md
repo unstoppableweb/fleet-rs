@@ -3917,7 +3917,7 @@ that harness is gone or at its usage limit and costs no model call.
 - When the broker charges a slot for a keyed person send to a waiting
   delegate, the claim also records the receiver, key hash, input and options
   fingerprint, and turn. Both send routes check this receipt after restart.
-  A native start or exact native end confirms the original turn. Replays
+  Send keys work when delegation is enabled. A local start proves only handoff. Replays
   leave automatic resumes unchanged. An unconfirmed submission
   does not submit again. An exact undo or a definitive unsent End clears
   the stored binding. A Codex start refusal that arrives in time clears both
@@ -3926,8 +3926,27 @@ that harness is gone or at its usage limit and costs no model call.
   exists; once that receipt is gone, a freed key starts a new send.
   Otherwise the binding lasts until seven days after the turn ends, when
   the key can be reused. Without an end it does not expire. Removing the
-  receiver clears it. Ordinary originals and uncharged queue entries do
-  not create a binding.
+  receiver clears it. Ordinary starts bind at input acceptance per receiver
+  and sender (person or freshly verified agent session). For a sender Fleet
+  cannot verify at entry, the key has no effect. Later loss of verification
+  refuses the request. Check live receipts before disk and again after waits.
+  Apart from a timely Codex refusal, early release of an ordinary key needs
+  fenced recovery to prove non-submission and process exit in the same End
+  transaction. Uncharged queue entries create no binding.
+  One owner per key serializes lookup through queue publication or delivery.
+  Check for an earlier start before routing. Holds and steers bind no key.
+  Each accepted steer adds the message again, even after a restart. After End,
+  a repeat can start a turn if allowed. Both paths return a turn ID on SendTurn.
+
+  | Key state | Repeat (no new delivery except unused) | After restart |
+  |---|---|---|
+  | Unused, freed or expired | Start, steer, queue or refuse as requested | Same |
+  | Waiting for a slot | Same position and turn, or join | Uncharged: unused; charged: consult receipt |
+  | Accepted without proof | Not confirmed; check chat, do not duplicate | Same unless proved unsent |
+  | Handed off | Original turn; wait only if running | Exact end or `EndUnknown` |
+  | Different input or options | Conflict | Conflict while bound |
+
+  `EndUnknown`: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
   Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
   the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
   With an older daemon, `--wait` still waits on a repeat of an already ended turn.

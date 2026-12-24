@@ -2101,6 +2101,28 @@ impl Kernel {
                 _ => false,
             })
             .map(|caller| (self.reach.as_ref(), caller));
+        let explicit = matches!(body, R::Steer { .. }) && ctx.meta.idempotency_key.is_some();
+        let body = match body {
+            R::Steer {
+                session,
+                input,
+                source_label,
+            } if explicit => {
+                use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
+                let options = fleet_protocol::request::SendOptions {
+                    steer: true,
+                    if_state: Some(vec![Running, AwaitingApproval]),
+                };
+                R::SendTurn {
+                    session,
+                    input,
+                    options,
+                    if_busy: fleet_protocol::request::SendTurnIfBusy::default(),
+                    source_label,
+                }
+            }
+            other => other,
+        };
         match body {
             body @ (R::GetRemoteControl
             | R::GetRemoteMessaging
@@ -2441,20 +2463,40 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let keyed = ctx.meta.idempotency_key.is_some()
+                    && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed);
                 let before = self.scheduled.usage_mark(session);
-                let continuation = Box::pin(
-                    self.broker
-                        .send_waiting_continuation(ctx, session, &input, &options, if_busy),
-                )
-                .await?;
-                let response = match continuation {
+                let mut send = None;
+                let continuation = if keyed || ctx.caller.is_person() {
+                    Box::pin(
+                        self.broker
+                            .route_send(ctx, session, &input, &options, if_busy, &mut send),
+                    )
+                    .await
+                } else {
+                    Ok(None)
+                };
+                if keyed && let Some(check) = &guard {
+                    check().await.map_err(ServiceError::not_sent)?;
+                }
+                let replay = async |turn| {
+                    if ctx.replayed_turn_replies {
+                        let state = self.sessions.turn_replay(session, turn).await?;
+                        return Ok(S::TurnReplayed { turn, state });
+                    }
+                    if explicit {
+                        return Ok(S::Ok);
+                    }
+                    Ok(S::TurnStarted { turn })
+                };
+                let response = match continuation? {
                     Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
-                        if ctx.replayed_turn_replies {
-                            let state = self.sessions.turn_replay(session, turn).await?;
-                            return Ok(S::TurnReplayed { turn, state });
+                        let reply = replay(turn).await;
+                        if let Some(check) = guard {
+                            check().await.map_err(ServiceError::not_sent)?;
                         }
-                        return Ok(S::TurnStarted { turn });
+                        return reply;
                     }
                     Some(crate::broker::PersonSendResponse::QueueReplay(turn, queue_position)) => {
                         return Ok(S::TurnQueued {
@@ -2473,15 +2515,34 @@ impl Kernel {
                         queue_position,
                     },
                     None => {
-                        let (turn, held) = Box::pin(self.sessions.submit_send(
+                        let result = Box::pin(self.sessions.submit_send(
                             ctx,
                             session,
                             input,
                             options,
-                            guard,
-                            hold_policy,
+                            guard.clone(),
+                            (hold_policy, send.clone()),
                         ))
-                        .await?;
+                        .await;
+                        if let (Some((binding, _owner)), Err(error)) = (send, &result) {
+                            let stored =
+                                self.broker.stored_send(session, binding, Some(error)).await;
+                            let reply = match stored {
+                                Ok(Some(turn)) => replay(turn).await,
+                                Ok(None) => Err(error.clone()),
+                                Err(reason) => Err(reason),
+                            };
+                            if let Some(check) = guard
+                                && check().await.is_err()
+                            {
+                                if error.message == "send_key_in_use" {
+                                    return Err(ServiceError::conflict("send refused").not_sent());
+                                }
+                                return Err(error.clone());
+                            }
+                            return reply;
+                        }
+                        let (turn, held) = result?;
                         if held {
                             return Ok(S::TurnHeld {
                                 turn,
@@ -2492,7 +2553,7 @@ impl Kernel {
                     }
                 };
                 self.scheduled.supersede_usage_resume(session, before).await;
-                Ok(response)
+                Ok(if explicit { S::Ok } else { response })
             }
             R::Steer {
                 session,
@@ -2504,7 +2565,7 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, false);
                 let _staged = self
                     .attachments
                     .staged_uploads(session, Some(input.attachments.clone()))
@@ -2650,7 +2711,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, false),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -3551,6 +3612,7 @@ fn request_send_guard(
     reach: &Arc<crate::reach::Reach>,
     caller: &Caller,
     target: SessionId,
+    keyed: bool,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3562,7 +3624,11 @@ fn request_send_guard(
         let caller = caller.clone();
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
-            reach.check_reach(&auth, target).await
+            reach.check_reach(&auth, target).await?;
+            if keyed && !reach.verified_sender(&caller, &auth) {
+                return Err(ServiceError::conflict("sender no longer verified").not_sent());
+            }
+            Ok(())
         })
     }))
 }
@@ -3602,7 +3668,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id),
+                request_send_guard(&self.reach, &ctx.caller, id, false),
             )
             .await
             .map(ResponseBody::Session)

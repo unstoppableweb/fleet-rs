@@ -3553,6 +3553,7 @@ async fn session_send_replayed_turn() {
     use futures::{SinkExt as _, StreamExt as _};
     use serde_json::json;
 
+    let hint = "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
     let session = fleet_core::SessionId::new().to_string();
     let turn = fleet_core::TurnId::new();
     for (status, wait, code) in [
@@ -3600,7 +3601,7 @@ async fn session_send_replayed_turn() {
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         if wait && status == "end_unknown" {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(error.contains("sent before; the end is not known"));
+            assert!(error.contains(hint));
         } else if status == "failed" {
             let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
             assert!(text.contains("bad?[2J?") && !text.contains('\u{1b}'));
@@ -3613,7 +3614,7 @@ async fn session_send_replayed_turn() {
                 let expected = match status {
                     "running" => "already running",
                     "completed" => "already ended: completed",
-                    _ => "end not known",
+                    _ => hint,
                 };
                 assert_eq!(result["status"], expected);
             }
