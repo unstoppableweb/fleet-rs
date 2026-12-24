@@ -11051,6 +11051,68 @@ async fn person_send_releases_a_refused_start() {
 }
 
 #[tokio::test]
+async fn keyed_send_returns_the_winner_of_either_route() {
+    Box::pin(mail_step("broker wins", race_person_send(true))).await;
+    Box::pin(mail_step("ordinary wins", race_person_send(false))).await;
+}
+
+async fn race_person_send(broker_first: bool) {
+    use fleet_protocol::response::TurnReplay;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1", "!wait").await;
+    let (paused, release) = if broker_first {
+        crate::sessions::BEFORE_ORDINARY_SEND.arm(child)
+    } else {
+        rig.inner().gates.person_key_read.arm(child)
+    };
+    let input = || TurnInput::text("!background clear\nkeyed input");
+    let send = || person_send_input(&rig, child, input(), true);
+    let loser = send();
+    paused.await.unwrap();
+    rig.finish(root, child).await;
+    rig.actor_idle(child).await;
+    let followup = async || {
+        let args = json!({"delegate": child, "message": "!background shell build"});
+        rig.tool(root, "fleet_delegate_message", args).await;
+        background_idle(&rig, root, child).await;
+        rig.actor_idle(child).await;
+    };
+    if broker_first {
+        followup().await;
+    }
+    let ResponseBody::TurnStarted { turn } = send().await.unwrap().unwrap() else {
+        panic!("the winning send must start a turn")
+    };
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    if broker_first {
+        settled_record(&rig, root, child).await;
+    } else {
+        followup().await;
+    }
+    let inputs = delivery_input_count(rig.inner(), child).await;
+    release.send(()).unwrap();
+    let answer = loser.await;
+    assert_eq!(rig.inner().state.lock().person_receipts.len(), 1);
+    for request in [answer, send().await] {
+        let state = TurnReplay::Ended {
+            outcome: fleet_core::event::TurnOutcome::Completed,
+        };
+        let reply = request.unwrap().unwrap();
+        assert_eq!(reply, ResponseBody::TurnReplayed { turn, state });
+    }
+    assert_eq!(delivery_input_count(rig.inner(), child).await, inputs);
+    let transcript = rig.user_texts(child).await.concat();
+    assert_eq!(transcript.matches("keyed input").count(), 1);
+    assert!(!retry_owner(&rig, child).await.slot_held);
+    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn person_send_replays_after_a_missing_reply() {
     Box::pin(tokio::time::timeout(WAIT, async {
         let mut rig = Rig::new().await;

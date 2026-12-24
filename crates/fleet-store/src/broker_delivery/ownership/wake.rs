@@ -177,6 +177,13 @@ pub(in crate::broker_delivery) fn claim(
     )?;
     if let Some(send) = person {
         prune_person_wakes(conn, Some((wake.receiver, &send.key)))?;
+        let mut bound = conn.prepare_cached(
+            "SELECT 1 FROM broker_delivery_owner_operations
+             WHERE session_id = ?1 AND person_key = ?2",
+        )?;
+        if bound.exists(params![wake.receiver.as_uuid(), send.key.as_slice()])? {
+            return Err(refused("send_key_in_use"));
+        }
         conn.prepare_cached(
             "UPDATE broker_delivery_owner_operations
              SET person_key = ?2, person_request = ?3, person_turn = ?4 WHERE operation_id = ?1",

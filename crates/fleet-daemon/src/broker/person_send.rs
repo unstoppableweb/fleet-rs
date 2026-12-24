@@ -139,7 +139,13 @@ impl Broker {
         }
         match stored? {
             None if original.is_none() => Ok(None),
-            Some(PersonVerdict::Sent(turn)) => Ok(Some(turn)),
+            verdict => Self::claimed_turn(verdict).map(Some),
+        }
+    }
+
+    fn claimed_turn(verdict: Option<PersonVerdict>) -> ServiceResult<TurnId> {
+        match verdict {
+            Some(PersonVerdict::Sent(turn)) => Ok(turn),
             Some(PersonVerdict::Mismatch) => Err(mismatch()),
             None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(
                 "submission of the earlier send is not confirmed; look at the transcript, then send again with a new key",
@@ -196,6 +202,8 @@ impl Broker {
         let mut live = probe(&mut inner.state.lock());
         if live.is_none() {
             let stored = self.stored_send(child, binding, None).await;
+            #[cfg(test)]
+            inner.gates.person_key_read.pause(child).await;
             live = probe(&mut inner.state.lock());
             let candidate = live.is_none()
                 && ctx.caller.is_person()
@@ -331,6 +339,7 @@ impl Broker {
             }));
         }
         let result = receipt.wait(ctx, inner).await;
+        let replay = replay || matches!(result, Ok(turn) if turn != receipt.wake.turn);
         if !replay {
             return result.map(|turn| Some(PersonSendResponse::Started(turn)));
         }
@@ -525,6 +534,9 @@ impl Inner {
         if claim.is_none() && !error.not_sent {
             return sent;
         }
+        let collision = person
+            .filter(|_| claim.is_none() && error.message == "send_key_in_use")
+            .map(|wake| (self.deps.store.clone(), wake));
         let (blocked, waiting) = tokio::sync::oneshot::channel();
         let restore = tokio::spawn(async move {
             if let Some(claim) = &claim
@@ -544,6 +556,12 @@ impl Inner {
                 Ok(()) = waiting => {}
                 () = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
+        }
+        if let Some((store, wake)) = collision {
+            let verdict = store
+                .read(move |conn| person_verdict(conn, child, wake.key, wake.request))
+                .await?;
+            return Broker::claimed_turn(verdict);
         }
         sent
     }

@@ -154,6 +154,10 @@ struct FollowupSettings {
 }
 
 #[cfg(test)]
+pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
@@ -1154,6 +1158,8 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         (hold_policy, send): (HoldPolicy, Option<SendBinding>),
     ) -> ServiceResult<(TurnId, bool)> {
+        #[cfg(test)]
+        BEFORE_ORDINARY_SEND.pause(id).await;
         options
             .validate()
             .map_err(crate::error::ServiceError::invalid)?;
