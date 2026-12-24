@@ -236,6 +236,13 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
     let mut left = 65536usize.saturating_sub(labels);
     let newlines = omitted.len().saturating_sub(text.fields.is_empty().into());
     let mut hidden = newlines + omitted.iter().map(|raw| raw.chars().count()).sum::<usize>();
+    let bytes = |part: &str, chars| part.chars().take(chars).map(char::len_utf8).sum();
+    if keep == LINE {
+        let end = bytes(&text.name, 200);
+        text.limited = end < text.name.len();
+        hidden += text.name[end..].chars().count();
+        text.name.truncate(end);
+    }
     let mut cut = |preview: usize, part: &mut String| {
         let limit = part.len() > left;
         let mut end = part.floor_char_boundary(left);
@@ -252,6 +259,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         part.truncate(end);
         limit
     };
+    cut(usize::MAX, &mut text.name);
     for option in &mut text.options {
         let mut label = escape(&option.label, LINE);
         if cut(usize::MAX, &mut label) {
@@ -260,15 +268,14 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, expanded: bool) -> Appro
         }
         option.label = label.into();
     }
-    let bytes = |part: &str, chars| part.chars().take(chars).map(char::len_utf8).sum();
     let mut deny = false;
     for (label, mut value) in warnings {
         deny |= cut(bytes(&value, 200), &mut value);
         let _ = writeln!(text.warnings, "{label}{value}");
     }
-    let fixed = [&mut text.name, &mut text.targets];
-    for part in fixed.into_iter().chain(&mut text.plan) {
-        cut(usize::MAX, part);
+    cut(usize::MAX, &mut text.targets);
+    if let Some(plan) = &mut text.plan {
+        cut(usize::MAX, plan);
     }
     if text.files > 0 {
         files.insert(0, super::idle_agents::plural(text.files, "file"));
@@ -2250,17 +2257,23 @@ impl SessionView {
         &self,
         mut card: ApprovalCard,
         id: RequestId,
-        text: ApprovalText,
+        mut text: ApprovalText,
         field: &Entity<TextInput>,
         window: &Window,
         cx: &Context<'_, Self>,
     ) -> (ApprovalCard, Vec<ApprovalOption>) {
         let expanded = self.expanded_approval == Some(id);
         let warning = cx.global::<Theme>().fg_warning;
-        let mut body = div().w_full().flex().flex_col().gap(px(space::TIGHT));
+        let mut body = div().flex_none().flex().flex_col().gap(px(space::TIGHT));
         let reason = div().flex_none().debug_selector(|| "reason".into());
         if !text.warnings.is_empty() {
-            let block = div().type_xs().flex_none().text_color(warning);
+            let extra = window.viewport_size().height - px(crate::window_state::MIN_HEIGHT);
+            let room = px(36.) + extra.max(px(0.));
+            if px(18.) * text.warnings.lines().count() > room {
+                text.options.retain(|option| !option.effect.allows());
+            }
+            let block = div().type_xs().flex_none().text_color(warning).max_h(room);
+            let block = block.id(("warnings", hash_of(&id))).overflow_y_scroll();
             let rows = text.warnings.lines().enumerate().map(|(index, line)| {
                 let (label, value) = line.split_once(": ").unwrap_or((line, ""));
                 let row = div().flex().debug_selector(|| label.to_string());
@@ -2280,7 +2293,7 @@ impl SessionView {
                 .children((!text.targets.is_empty()).then_some(text.targets))
                 .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
                 .children((!text.fields.is_empty()).then_some(text.fields));
-            body = body.min_h_0().child(input);
+            card.input = Some(input.into_any_element());
         }
         body = body.child(reason.child(Field::new(field.clone())));
         if expanded || text.hidden.is_some() {
@@ -3211,18 +3224,17 @@ impl Render for SessionView {
                     .children(notices)
             });
         let subagents = self.subagents(snap.id, cx);
-        let mut background = self.background(snap.id, cx);
+        let background = self.background(snap.id, cx);
         let transcript = self.transcript(&snap.phase, snap.rows, window, cx);
-        let mut composer = Self::column(
+        let composer = Self::column(
             div()
                 .w_full()
                 .pb(px(space::GROUP))
                 .child(self.composer.clone()),
         );
+        let mut tail = div().flex_none().flex().flex_col().gap(px(space::INLINE));
         if approval.is_some() {
-            let clip = || div().overflow_hidden().flex_shrink(3.);
-            background = background.map(|row| clip().child(row).into_any_element());
-            composer = clip().child(composer).into_any_element();
+            tail = tail.flex_1().overflow_hidden();
         }
 
         div()
@@ -3258,9 +3270,7 @@ impl Render for SessionView {
                     .pt(px(space::INLINE))
                     .children(banners)
                     .children(approval)
-                    .children(background)
-                    .children(question)
-                    .child(composer),
+                    .child(tail.children(background).children(question).child(composer)),
             )
             .into_any_element()
     }
@@ -4048,10 +4058,15 @@ mod tests {
         assert!(text.options.len() == 2 && text.options[0].effect == DecisionEffect::AllowOnce);
         let huge = "x".repeat(70_000);
         let mut req = sample::approval_with(serde_json::json!({"grantRoot":huge}));
+        assert_eq!(approval_text(&req, cwd, true).name, "Bash");
         req.options[1].effect = DecisionEffect::DenyAlways;
         assert_eq!(approval_text(&req, cwd, false).options, req.options[2..]);
         req.options.pop();
         assert_eq!(approval_text(&req, cwd, true).options, req.options[1..]);
+        if let ApprovalSubject::Tool { name, .. } = &mut req.subject {
+            *name = "界".repeat(201).into();
+        }
+        assert_eq!(approval_text(&req, cwd, true).name, "界".repeat(200));
         req.subject = ApprovalSubject::Plan { plan: huge };
         assert!(approval_text(&req, cwd, true).hidden.is_some());
     }
@@ -4111,62 +4126,54 @@ mod tests {
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn approval_shows_the_count_until_show_all(cx: &mut TestAppContext) {
-        let height = px(500. - crate::ui::TAB_BAR_HEIGHT - 28.);
-        let command = sample::approval_with(serde_json::json!({
-            "command":"echo test\n".repeat(1000),"cwd":"a".repeat(5000),"network":true}));
-        let paths = vec![serde_json::json!({"path": "src/main.rs"}); 200];
-        let files = sample::approval_with(serde_json::json!({"changes":paths,"grantRoot":"/out"}));
-        let mut plan = files.clone();
+        use crate::views::{Workspace, session_menu_tests};
+        let mut input = serde_json::json!({"cwd":"a".repeat(5000),"network":true});
+        let mut plan = sample::approval_with(input.clone());
         if let ApprovalSubject::Tool { name, input, .. } = &mut plan.subject {
             *name = CLAUDE_EXIT_PLAN.into();
             input["plan"] = "# Build\n\n- Check \u{202e}\n\n".repeat(100).into();
         }
+        input["command"] = "make build".into();
+        let command = sample::approval_with(input.clone());
+        input["changes"] = vec![serde_json::json!({"path":"src/main.rs"}); 200].into();
+        let files = sample::approval_with(input);
         for (index, request) in [command, files, plan].into_iter().enumerate() {
-            let window = message_window(cx, vec![]);
-            cx.simulate_window_resize(window.into(), size(px(1000.), height));
+            let window = session_menu_tests::approval_window(cx);
+            cx.simulate_window_resize(window.into(), size(px(1000.), px(500.)));
+            let view = window.read_with(cx, Workspace::session_view).unwrap();
+            let state = view.read_with(cx, |view, _| view.state.clone());
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
             let update = crate::transcript::TranscriptUpdate::Approvals(vec![request]);
-            let state = window.read_with(cx, |view, _| view.state.clone()).unwrap();
             state.update(cx, |state, cx| {
-                let slot = state.session.as_mut().unwrap();
-                let mut child = sample::session(SessionId::new());
-                child.parent = Some(slot.id());
-                let turn = TurnId::new();
-                child.state = SessionState::Running { turn };
-                state.model.upsert_session(child.into());
-                slot.apply(update);
+                state.session.as_mut().unwrap().apply(update);
                 cx.notify();
             });
-            draw_messages(window, cx);
+            visual.update(|window, cx| window.draw(cx).clear(cx));
             if index == 2 {
-                let read = |view: &SessionView, _: &App| view.plan_doc.as_ref().unwrap().1.blocks();
-                let blocks = window.read_with(cx, read).unwrap();
+                let blocks = view.read_with(cx, |ui, _| ui.plan_doc.as_ref().unwrap().1.blocks());
                 let expected = "# Build\n\n- Check \\u{202e}\n\n".repeat(100);
                 let parsed = crate::transcript::markdown::parse(&expected);
                 assert!(parsed.len() > 1 && blocks.iter().eq(&parsed));
             }
-            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
             for closed in [true, false] {
                 assert_eq!(visual.debug_bounds("approval-omission").is_some(), closed);
-                let mut check = |id| {
-                    let bounds = visual.debug_bounds(id).unwrap();
-                    assert!(bounds.top() >= px(0.) && bounds.bottom() <= height);
-                    bounds
-                };
-                let reason = check("reason");
+                let mut check = |id| visual.debug_bounds(id).unwrap();
+                let card = check("approval-card");
+                assert!(check("facts-untitled").bottom() <= card.top());
+                assert!(card.bottom() <= check("background-drawer").top().min(px(472.)));
                 let toggle = check("approval-show-all");
-                if index == 0 {
-                    let network = check("Network access");
-                    assert!(check("Different working folder").bottom() <= network.top());
-                    assert!(network.bottom() <= reason.top());
-                } else {
-                    assert!(check("Write access").bottom() <= reason.top());
+                let labels = ["Different working folder", "Network access", "reason"];
+                let first = "approval-choice-0";
+                let choices = [first, "approval-choice-1", "approval-choice-2"];
+                let mut seen = vec![toggle];
+                for bounds in labels.into_iter().chain(choices).map(check) {
+                    assert!(bounds.is_contained_within(&card));
+                    assert!(seen.iter().all(|other| !bounds.intersects(other)));
+                    seen.push(bounds);
                 }
-                assert!(reason.bottom() <= toggle.top());
-                assert!(toggle.bottom() <= check("approval-choice-0").top());
-                assert!(toggle.bottom() <= check("approval-choice-1").top());
-                assert!(toggle.bottom() <= check("approval-choice-2").top());
+                assert!(toggle.is_contained_within(&card));
                 visual.simulate_click(toggle.center(), Modifiers::default());
-                draw_messages(window, cx);
+                visual.update(|window, cx| window.draw(cx).clear(cx));
             }
             assert!(visual.debug_bounds("approval-omission").is_some());
         }

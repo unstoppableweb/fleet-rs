@@ -40,6 +40,14 @@ struct Gui {
     session: SessionId,
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn approval_window(cx: &mut TestAppContext) -> WindowHandle<Workspace> {
+    let mut gui = Gui::boot(cx);
+    let turn = fleet_core::TurnId::new();
+    gui.set_state(cx, SessionState::AwaitingApproval { turn });
+    gui.window
+}
+
 impl Gui {
     fn boot(cx: &mut TestAppContext) -> Self {
         cx.update(|cx| {
