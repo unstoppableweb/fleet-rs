@@ -16940,7 +16940,7 @@ mod leases {
             for (index, job) in [second, first].into_iter().enumerate() {
                 call(BackgroundCommand::Stop(job.id.clone())).await.unwrap();
                 assert_eq!(finished(job.id).await, JobStatus::Stopped);
-                assert_eq!(records().await.unwrap().len(), 1 - index);
+                assert_eq!(records().await.unwrap().len(), 2);
                 if index == 0 {
                     assert!(sessions.park(owner).await.is_err());
                 }
@@ -16960,10 +16960,32 @@ mod leases {
                     .status,
                 JobStatus::Exited(0)
             );
-            let rows = records().await.unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].0, format!("agent-job:{owner}:{}", quick.id));
-            assert_eq!(rows[0].1.len(), 8);
+            let rows = tokio::time::timeout(WAIT, async {
+                loop {
+                    let rows = records().await.unwrap();
+                    assert_eq!(rows.len(), 3);
+                    if rows.iter().all(|(_, data)| {
+                        serde_json::from_slice::<serde_json::Value>(data).unwrap()["state"]
+                            == "finished"
+                    }) {
+                        break rows;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for (name, data) in &rows {
+                let value: serde_json::Value = serde_json::from_slice(data).unwrap();
+                assert!(value["worktree"].is_string());
+                assert!(!value.to_string().contains("untrusted-output"));
+                if name.ends_with(&quick.id) {
+                    assert_eq!(value["exit"], serde_json::json!({"exited": 0}));
+                    assert_eq!(value["cause"], "exit");
+                } else {
+                    assert_eq!(value["cause"], "stopped");
+                }
+            }
             sessions.park(owner).await.unwrap();
             assert_eq!(records().await.unwrap(), rows);
             assert!(call(blocked()).await.is_err());

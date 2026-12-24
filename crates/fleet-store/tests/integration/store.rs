@@ -13,6 +13,53 @@ use fleet_store::{
     sessions, turns, worktrees,
 };
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn session_deletion_needs_proof_for_each_unfinished_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let current = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let other = uuid::Uuid::now_v7().to_string();
+    let mut kept = Vec::new();
+    for boot in [None, Some(current.trim()), Some(other.as_str())] {
+        let row = session();
+        let id = row.id;
+        let key = format!("agent-job:{id}:pending");
+        let value = match boot {
+            None => 5_i64.to_le_bytes().to_vec(),
+            Some(boot) => serde_json::to_vec(&serde_json::json!({
+                "version": 1, "state": "intent", "boot": boot, "since": 5, "worktree": "tree"
+            }))
+            .unwrap(),
+        };
+        store.write(WriteCmd::UpsertSession(row)).await.unwrap();
+        store.write(WriteCmd::PutKv { key, value }).await.unwrap();
+        let result = store.write(WriteCmd::DeleteSession(id)).await;
+        if boot == Some(other.as_str()) {
+            result.unwrap();
+        } else {
+            let text = result.unwrap_err().to_string();
+            assert!(text.contains("pending") && text.contains("1970"), "{text}");
+            let advice = boot.map_or("boot ID", |_| "restart of the computer");
+            assert!(text.contains(advice), "{text}");
+            kept.push(id);
+        }
+    }
+    let rows = store
+        .read(|conn| kv::entries_with_prefix(conn, "agent-job:"))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for id in kept {
+        assert!(rows.iter().any(|(key, _)| key.contains(&id.to_string())));
+        let session = store
+            .read(move |conn| sessions::get(conn, id))
+            .await
+            .unwrap();
+        assert!(session.is_some());
+    }
+}
+
 #[tokio::test]
 async fn turnless_exit_requires_both_pid_and_start_time() {
     let temp = tempfile::tempdir().unwrap();

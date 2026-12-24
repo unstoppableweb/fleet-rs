@@ -448,7 +448,8 @@ async fn exit_observation_outlives_the_worker() {
     for lost in [true, false] {
         let rig = Rig::new();
         let mut jobs = rig.open();
-        jobs.store = Some(recorded_pool(&rig));
+        let store = recorded_pool(&rig).await;
+        jobs.store = Some(store.clone());
         let (release, delay) = oneshot::channel();
         *rig.pool.reap_pause.lock() = Some(delay);
         make_fifo(&rig.home.path().join("gate")).await;
@@ -472,11 +473,32 @@ async fn exit_observation_outlives_the_worker() {
         assert_eq!(rig.pool.slots.available_permits(), 63);
         assert_eq!(jobs.slots.available_permits(), 3);
         assert!(rig.pool.blocking_job(rig.owner.0).is_some());
+        let delete = || store.write(fleet_store::WriteCmd::DeleteSession(rig.owner.0));
+        let refusal = delete().await.unwrap_err().to_string();
+        assert!(refusal.contains(&key.id), "{refusal}");
         release.send(()).unwrap();
         let all = jobs.slots.acquire_many(4);
         drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
         assert_eq!(rig.pool.slots.available_permits(), 64);
         assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+        let name = format!("agent-job:{}:{}", rig.owner.0, key.id);
+        let result = timeout(Duration::from_secs(5), async {
+            loop {
+                let row = name.clone();
+                let read = move |conn: &fleet_store::Connection| fleet_store::kv::get(conn, &row);
+                let data = store.read(read).await.unwrap().unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                if value["state"] == "finished" {
+                    break value;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["cause"], if lost { "error" } else { "stopped" });
+        delete().await.unwrap();
+        assert!(!recorded(&store).await);
         if !lost {
             assert_eq!(
                 jobs.agent_snapshot(&key, false).unwrap().status,
@@ -486,12 +508,17 @@ async fn exit_observation_outlives_the_worker() {
     }
 }
 
-fn recorded_pool(rig: &Rig) -> fleet_store::Store {
+async fn recorded_pool(rig: &Rig) -> fleet_store::Store {
     let store = fleet_store::Store::open(
         rig.home.path().join("jobs.db"),
         fleet_store::StoreConfig::default(),
     )
     .unwrap();
+    let mut row = crate::sessions::tabs::tests::row();
+    row.id = rig.owner.0;
+    row.root = row.id;
+    let insert = fleet_store::WriteCmd::UpsertSession(row);
+    store.write(insert).await.unwrap();
     let (tx, _rx) = mpsc::channel(1);
     rig.pool.owners.lock().insert(
         rig.owner.0,
@@ -507,7 +534,7 @@ fn recorded_pool(rig: &Rig) -> fleet_store::Store {
 }
 
 async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
-    let store = recorded_pool(rig);
+    let store = recorded_pool(rig).await;
     let record = Record {
         proof: OnceLock::new(),
         cause: OnceLock::new(),
@@ -574,7 +601,6 @@ async fn first_shutdown_cause_decides_the_record() {
             .supervisor
             .spawn(SpawnSpec::new("/bin/cat").arg(gate).stdin(StdioMode::Null))
             .unwrap();
-        let owner_first = expected == Ok(Status::Stopped);
         if expected.is_err() {
             rig.revoked.cancel();
         }
@@ -590,7 +616,7 @@ async fn first_shutdown_cause_decides_the_record() {
         rig.pool.close();
         job.finish(child, &result).await;
         assert_eq!(result, expected);
-        assert_eq!(recorded(&store).await, !owner_first);
+        assert!(recorded(&store).await);
         assert!(rig.pool.blocking_job(rig.owner.0).is_none());
         rig.drained();
     }
