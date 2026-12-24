@@ -2000,7 +2000,7 @@ async fn open_session_returns_the_tail_and_pages_back_to_the_start() {
     }
 
     // Live: a new turn shows up as new entries through the subscription.
-    client
+    let again = client
         .send_turn(session.id, TurnInput::text("again"))
         .await
         .unwrap();
@@ -2012,7 +2012,7 @@ async fn open_session_returns_the_tail_and_pages_back_to_the_start() {
             .unwrap()
             .expect("subscription alive");
         ended = matches!(item, fleet_client::SubscriptionItem::Event(e)
-            if matches!(&e.body, EventBody::Session { event, .. } if matches!(event.kind, EventKind::TurnEnded { .. })));
+            if matches!(&e.body, EventBody::Session { event, .. } if matches!(event.kind, EventKind::TurnEnded { turn, .. } if turn == again)));
     }
     assert!(
         changes
