@@ -5462,11 +5462,13 @@ updates instead:
   7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
      run a locked pre-reset holder sweep, run the reset steps under the held
      lock, and run a locked post-reset holder sweep before dropping the lock
-     and marking the row `Ready`. Quit any in-progress
+     and marking the row `Ready`. Without force, `check_reset` looks at files and
+     commits again first and refuses new work. Then quit any in-progress
      operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
-     (per-worktree state `switch` keeps), `switch --discard-changes`,
-     `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
+     (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with
+     force, so that Git refuses to overwrite a later edit),
+     `clean -ffdx -e /target [-e /<keep>…]`, then `status --ignored` must
      show only the kept paths.
   8. `Ready`.
 
@@ -5485,7 +5487,12 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`.
+  `Failed`. A retry by name needs the mark of a failed reuse
+  (`recyclable_since`); a failed or interrupted removal ends it. Any
+  other `Failed` row needs force. Nobody can tell the rest of an interrupted
+  reset from new work, so recovery and retry refuse each changed, untracked or
+  ignored file outside the kept roots, and commits of a detached `HEAD` on no
+  ref. They do so before a process is stopped, and the reason names the path.
 
   **What survives the reset:** only `target/` by default, so a reused
   checkout equals a fresh one plus its build caches. Ignored scratch
@@ -5493,6 +5500,7 @@ updates instead:
   state. A project can keep more top-level caches with `Project.reuse.keep`,
   e.g. `references/` or `node_modules/` (≤ 16 relative paths, no `..`,
   never `.git`).
+  A file or a link with a kept name stays, too, also with force. An ignored file that a program writes while Fleet stops it goes away.
 
   **Warm pool and pruning:** `Project.reuse.warm_pool = N` is a hint, never a
   deletion. Fleet removes nothing for it. `worktree_hints` (one read of the

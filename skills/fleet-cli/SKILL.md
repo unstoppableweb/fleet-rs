@@ -1016,8 +1016,9 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
   Keep them with the `git branch <name> <commit>` command in the message, then try again.
   `--force` can discard uncommitted work. Confirm with the user first.
-  If a daemon stop interrupts a create or a removal, files at the path stay and the worktree is
-  `failed` with the path in its reason. Run `fleet wt rm <wt>` again.
+  After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
+  is missing. Every other case is `failed` with the path in its reason. Move files that you want to
+  keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
@@ -1166,7 +1167,9 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   one changed since it was recycled is skipped. A named `--reuse <wt>` must be recycled and
   clean, or needs `--force`: a worktree that was never recycled, or was edited after recycling,
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
-  changes. A named reuse never falls back to a new worktree. Give the project
+  changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
+  no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
+  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped
