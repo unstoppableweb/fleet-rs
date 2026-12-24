@@ -567,14 +567,12 @@ impl WorktreeService {
                 .create(key, origin, project, slug, base_ref, branch, group)
                 .await
         });
-        created.await.map_err(|mut error| {
-            if let Some(message) = error.for_person.take()
-                && matches!(ctx.caller, Caller::Person)
-            {
-                error.message = message;
-            }
-            error
-        })
+        created
+            .await
+            .map_err(|mut error| match error.for_person.take() {
+                Some(person) if matches!(ctx.caller, Caller::Person) => *person,
+                _ => error,
+            })
     }
 
     /// Lists a project's groups in navigation order with their member counts.
@@ -1287,7 +1285,7 @@ fn missing_checkout(text: &str, mirror: &Path, path: &Path) -> ServiceError {
         person += &run;
     }
     let mut error = ServiceError::conflict(format!("{text}. Ask the person"));
-    error.for_person = Some(person);
+    error.for_person = Some(Box::new(ServiceError::conflict(person)));
     error
 }
 
@@ -1359,7 +1357,7 @@ mod tests {
     fn a_quote_in_a_path_leaves_the_command_out() {
         for (path, command) in [("/a b", true), ("/a'b", false)] {
             let error = missing_checkout("text", Path::new("/m"), Path::new(path));
-            let person = error.for_person.unwrap_or_default();
+            let person = error.for_person.unwrap().message;
             assert_eq!(person.contains("git --git-dir="), command, "{person}");
         }
     }

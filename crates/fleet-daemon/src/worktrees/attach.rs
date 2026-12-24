@@ -180,7 +180,7 @@ impl Inner {
                 retry_after_ms: e.retry_after_ms,
                 holder: e.holder,
                 actual_state: e.actual_state,
-                unsupported_feature: e.unsupported_feature,
+                unsupported_feature: e.unsupported_feature.map(Into::into),
                 not_sent: false,
                 unsent_cause: None,
                 harness_open: false,

@@ -48,7 +48,7 @@ pub struct ServiceError {
     /// State observed by a conditional send that did not match.
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
-    pub unsupported_feature: Option<String>,
+    pub unsupported_feature: Option<Box<str>>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -60,8 +60,8 @@ pub struct ServiceError {
     pub harness_open: bool,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
-    /// The message for the person, when it is not for an agent. Never on the wire.
-    pub(crate) for_person: Option<String>,
+    /// This error for the person, when `message` is only for others.
+    pub(crate) for_person: Option<Box<Self>>,
 }
 
 impl ServiceError {
@@ -140,7 +140,7 @@ impl ServiceError {
     /// Identifies the unavailable option or capability on an unsupported error.
     #[must_use]
     pub fn with_unsupported_feature(mut self, feature: impl Into<String>) -> Self {
-        self.unsupported_feature = Some(feature.into());
+        self.unsupported_feature = Some(feature.into().into());
         self
     }
 
@@ -174,7 +174,7 @@ impl From<ServiceError> for ProtoError {
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,
-            unsupported_feature: e.unsupported_feature,
+            unsupported_feature: e.unsupported_feature.map(Into::into),
         }
     }
 }
