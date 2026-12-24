@@ -445,10 +445,11 @@ impl Inner {
         #[cfg(windows)]
         let root = tokio::fs::canonicalize(&self.deps.paths.worktrees).await;
         #[cfg(windows)]
-        let check = root
-            .as_deref()
-            .unwrap_or(&self.deps.paths.worktrees)
-            .join(project.slug.as_str());
+        let check = tokio::fs::canonicalize(&parent).await.unwrap_or_else(|_| {
+            root.as_deref()
+                .unwrap_or(&self.deps.paths.worktrees)
+                .join(project.slug.as_str())
+        });
         #[cfg(windows)]
         let mut first = if let Some(s) = &slug {
             fleet_git::git_path_arg(&check.join(s.as_str())).map_err(map_git)?;

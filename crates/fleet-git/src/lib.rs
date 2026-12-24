@@ -738,14 +738,14 @@ mod win_path_tests {
         assert_ne!(tip.stdout_trimmed(), "");
         let mut dir210 = strip_verbatim_path(&root);
         let mut rem = 210usize
-            .checked_sub(dir210.to_string_lossy().len())
+            .checked_sub(dir210.as_os_str().encode_wide().count())
             .expect("tempdir path shorter than 210 chars");
         while rem > 40 {
             dir210.push("d".repeat(30));
             rem -= 31;
         }
         dir210.push("g".repeat(rem - 1));
-        assert_eq!(dir210.to_string_lossy().len(), 210);
+        assert_eq!(dir210.as_os_str().encode_wide().count(), 210);
         std::fs::create_dir_all(&dir210).unwrap();
         r.run(GitCall::new(["init", "--bare", "--quiet"]).arg(&dir210))
             .await
