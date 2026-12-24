@@ -2367,6 +2367,10 @@ The total scans only this session's turn ledger in the read pool, with constant
 memory. It does not scan the event journal or other sessions. Pages use the
 standard keyset cursor and 500-row maximum. A total counter is unknown if any
 recorded turn lacks it. Coverage counts distinguish recorded and reported turns.
+Each turn in a page has an optional `outcome`, read from the same stored row as
+`ended_at`. It is absent for a turn without a stored end, from an older daemon,
+and for a `completed` end that only Fleet observed (`NativeTurnEnd::Local`).
+The injected tool empties the failure `message` for any session but the caller.
 A model or effort is unknown in the total when reports disagree. Context
 metadata comes from the latest turn. The CLI's `session show` and MCP's
 `fleet_session` include the first page. `session usage` and

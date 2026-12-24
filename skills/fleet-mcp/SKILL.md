@@ -1222,6 +1222,13 @@ and `limit` (default 100, maximum 500). Pass `turns.next` as the next `cursor`.
 `fleet_session` also includes the first usage page on a supporting daemon.
 Use `limit: 1` for a small cost report. The total still covers all recorded turns.
 
+Each turn has an `outcome` when its end is known: `{"outcome": "completed"}`,
+`interrupted`, `limit_reached` (with `limit`) or `failed` (with `message` and
+`retryable`). The field is absent for a running turn, a `completed` end that
+only Fleet observed, and an older daemon. Do not read an absent `outcome` as
+completed. The injected tool leaves `message` empty for each session that is not
+the caller, also for its delegates.
+
 Reports include input, output, cache-read, cache-write and reasoning counts,
 plus model, effort, context consumption and context capacity. Unknown values
 stay `null`. Check `input_includes_cache` and `output_includes_reasoning`

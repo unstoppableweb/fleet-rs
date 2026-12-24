@@ -2546,6 +2546,13 @@ Forked transcript history does not count as new consumption.
 For a small cost report, use `fleet --json session usage <ses> --limit 1`.
 This returns the same total with at most one turn.
 
+Each turn in `turns.items` has an `outcome` when its end is known. It has the same
+shape as `last_turn.outcome`: `{"outcome": "completed"}`, `interrupted`,
+`limit_reached` (with `limit`) or `failed` (with `message` and `retryable`).
+Text shows `outcome=completed`, `interrupted`, `limit`, `failed` or `unknown`.
+The field is absent for a running turn, a `completed` end that only Fleet
+observed, and an older daemon. Do not read an absent `outcome` as completed.
+
 Each report includes `input_tokens`, `output_tokens`, `cache_read_tokens`,
 `cache_write_tokens`, `reasoning_tokens`, `model`, `effort`, `context_tokens`
 and `context_window`. Check `input_includes_cache` and

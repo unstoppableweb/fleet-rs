@@ -1610,6 +1610,11 @@ pub struct TurnUsage {
     pub started_at: fleet_core::Timestamp,
     /// Turn end time, absent while running or after a crash.
     pub ended_at: Option<fleet_core::Timestamp>,
+    /// How the turn ended, from its stored end; a failure message is clipped.
+    /// Absent without a stored end, from an older daemon, and when only Fleet
+    /// observed a `completed` end. Absent never means "completed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<fleet_core::event::TurnOutcome>,
     /// Native counts, model and effort for this turn.
     pub usage: Option<Box<fleet_core::usage::TokenUsage>>,
 }
