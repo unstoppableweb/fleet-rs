@@ -398,10 +398,10 @@ fn fence_store_error(
     }
 }
 
-pub(super) fn failure(report: AcpFailure) -> OperationFailure {
+pub(super) fn failure(AcpFailure { reason, settled }: AcpFailure) -> OperationFailure {
     OperationFailure {
-        reason: display_text(&report.reason).into(),
-        settled: report.settled,
+        reason: display_text(&reason).into(),
+        settled,
     }
 }
 
