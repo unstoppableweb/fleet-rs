@@ -61,6 +61,9 @@ use crate::worktrees::WorktreeService;
 
 #[cfg(any(windows, test))]
 const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A status that waits longer for the store reports the last project count: the
+/// connection that asked reads nothing else in this time.
+const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -286,6 +289,8 @@ pub struct Kernel {
     #[cfg(feature = "test-support")]
     steer_test_gate: SteerTestGate,
     restart_started: std::sync::atomic::AtomicBool,
+    /// The project count of the last status.
+    projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
     info: DaemonInfo,
 }
@@ -1689,6 +1694,7 @@ impl Kernel {
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
             restart_started: std::sync::atomic::AtomicBool::new(false),
+            projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
             info: DaemonInfo {
                 pid: std::process::id(),
@@ -1930,15 +1936,20 @@ impl Kernel {
         connections: u64,
         subscriptions: u64,
     ) -> ServiceResult<DaemonStatus> {
-        let projects = self
-            .deps
-            .store
-            .read(|conn| {
-                Ok(conn.query_row("SELECT COUNT(*) FROM projects", [], |row| {
-                    row.get::<_, i64>(0)
-                })?)
-            })
-            .await?;
+        let count = self.deps.store.read(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM projects", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        });
+        let seen = *self.projects_seen.lock();
+        let projects = match seen {
+            Some(seen) => match tokio::time::timeout(PROJECT_COUNT_WAIT, count).await {
+                Ok(count) => count?,
+                Err(_) => seen,
+            },
+            None => count.await?,
+        };
+        *self.projects_seen.lock() = Some(projects);
         let bus = self.deps.bus.stats();
         let stats = self.sessions.stats();
         let sessions = stats.counters;
