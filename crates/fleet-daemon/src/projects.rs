@@ -835,6 +835,8 @@ impl Inner {
         Self::refuse_fleet_dirs(&canon, dirs).await?;
         match git_path_for(&canon).await {
             Ok(git_path) => {
+                fleet_git::git_path_arg(&git_path)
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 Self::check_candidates(&git_path, true, dirs, canonicalize_candidate).await?;
                 Ok(Seeding::Use(canon))
             }
@@ -4596,5 +4598,39 @@ mod tests {
         .unwrap();
         let drive_tid = observed.lock().expect("drive check ran");
         assert_ne!(drive_tid, async_tid);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_add_refuses_seed_path_rejected_by_git_path_arg() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let (p, sup) = (
+            crate::Paths::new(tmp.path().join("h")),
+            fleet_proc::Supervisor::new(),
+        );
+        let k = crate::Kernel::open(
+            p,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            sup,
+        )
+        .await
+        .unwrap();
+        let seg = "s".repeat(55);
+        let seed = tmp.path().join(&seg).join(&seg).join(&seg);
+        std::fs::create_dir_all(&seed).unwrap();
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/org/repo.git".into(),
+        };
+        let ctx = crate::ctx::RequestCtx::internal();
+        let err = k
+            .projects
+            .add_with(&ctx, None, remote, None, true, Some(seed))
+            .await
+            .unwrap_err();
+        assert!(
+            err.code == ErrorCode::InvalidRequest && err.message.contains("200"),
+            "{err}"
+        );
     }
 }

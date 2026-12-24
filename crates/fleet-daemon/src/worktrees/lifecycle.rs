@@ -402,17 +402,22 @@ impl Inner {
         base_branch: Option<CompactString>,
     ) -> ServiceResult<Worktree> {
         let parent = self.deps.paths.worktrees.join(project.slug.as_str());
+        #[cfg(windows)]
         let root = tokio::fs::canonicalize(&self.deps.paths.worktrees).await;
+        #[cfg(windows)]
         let check = root
             .as_deref()
             .unwrap_or(&self.deps.paths.worktrees)
             .join(project.slug.as_str());
+        #[cfg(windows)]
         let mut first = if let Some(s) = &slug {
             fleet_git::git_path_arg(&check.join(s.as_str())).map_err(map_git)?;
             None
         } else {
             Some(pick_auto_slug(&check)?)
         };
+        #[cfg(not(windows))]
+        let mut first: Option<Slug> = None;
         tokio::fs::create_dir_all(&parent)
             .await
             .map_err(|e| ServiceError::internal(format!("create {}: {e}", parent.display())))?;
@@ -1200,13 +1205,18 @@ mod win_path_tests {
 
     #[tokio::test]
     async fn refused_worktree_path_writes_no_database_row() {
+        use std::os::windows::ffi::OsStrExt as _;
         let home = crate::test_tempdir::tempdir().unwrap();
+        let canon = std::fs::canonicalize(home.path()).unwrap();
+        let base_units = canon.as_os_str().encode_wide().count().saturating_sub(4);
+        let pad = 194usize.saturating_sub(base_units.saturating_add(118));
         let mut paths = crate::Paths::new(home.path());
         paths.worktrees = home
             .path()
             .join("w".repeat(55))
             .join("w".repeat(55))
-            .join("w".repeat(194 - home.path().as_os_str().len() - 118));
+            .join("w".repeat(pad));
+        assert!(base_units + 117 + pad + 9 > fleet_git::MAX_WIN_GIT_PATH_UNITS);
         let k = crate::Kernel::open(
             paths,
             crate::DaemonConfig::default(),

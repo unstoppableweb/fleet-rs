@@ -223,7 +223,7 @@ pub(crate) mod win_path {
             &raw
         };
 
-        let mut first = true;
+        let mut first = !matches!(plain.first().copied(), Some(u) if u == bs || u == sl);
         for seg in plain
             .split(|&u| u == bs || u == sl)
             .filter(|s| !s.is_empty())
@@ -264,7 +264,7 @@ pub(crate) mod win_path {
         let is_scp = !win_local
             && source
                 .find(':')
-                .is_some_and(|i| i >= 2 && !source[..i].contains(['\\', '/']));
+                .is_some_and(|i| i >= 1 && !source[..i].contains(['\\', '/']));
         if !win_local && (source.contains("://") || is_scp) {
             return Ok(OsString::from(source));
         }
@@ -656,6 +656,7 @@ mod win_path_tests {
             "C:\\work\\LPT\u{00b9}.txt",
             r"\\?\C:\work\.\repo",
             r"\\?\C:\work\..\repo",
+            "/C:/repo",
         ] {
             let e = git_path_arg(Path::new(bad)).unwrap_err().to_string();
             assert!(e.contains(bad), "missing path in error for {bad}: {e}");
@@ -674,6 +675,7 @@ mod win_path_tests {
             "ssh://git@github.com/org/con.git",
             "git@github.com:org/con.git",
             "file:///C:/work/repo",
+            "1:repo.git",
         ] {
             assert_eq!(git_clone_source_arg(remote).unwrap(), OsStr::new(remote));
         }
@@ -686,6 +688,7 @@ mod win_path_tests {
             r"\\server\share\src",
             r"//server/share/src",
             "C://work/con",
+            "C:repo",
         ] {
             assert!(git_clone_source_arg(bad_src).is_err(), "{bad_src}");
         }
