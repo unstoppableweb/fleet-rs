@@ -2250,7 +2250,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 15 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 16 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
