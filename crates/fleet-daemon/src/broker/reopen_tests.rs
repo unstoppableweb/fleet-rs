@@ -11051,6 +11051,54 @@ async fn person_send_releases_a_refused_start() {
 }
 
 #[tokio::test]
+async fn keyed_steer_replays_only_an_accepted_item() {
+    use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
+    use fleet_protocol::request::{RequestMeta, SendOptions};
+    Box::pin(tokio::time::timeout(WAIT, async {
+        for ended_before_handoff in [true, false] {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let session = rig.root_with("fake:steer=1").await;
+            let turn = rig.send_into_wait(session, "!wait").await;
+            let ctx = RequestCtx { replayed_turn_replies: true, caller: crate::ctx::Caller::Person,
+                meta: RequestMeta::idempotent("guidance"), ..RequestCtx::internal() };
+            let input = TurnInput::text("guide");
+            let body = RequestBody::Steer { session, input: input.clone(), source_label: None };
+            let (bound, release) = crate::sessions::BEFORE_KEYED_STEER.arm(session);
+            let first = rig.kernel.handle(&ctx, body.clone());
+            let handoff = async {
+                let handle = bound.await.unwrap().unwrap();
+                if ended_before_handoff {
+                    handle.interrupt().await.unwrap();
+                    wait_for("adapter turn ended", || async { handle.parkable().then_some(()) }).await;
+                }
+                release.send(()).unwrap();
+            };
+            assert_eq!(tokio::join!(first, handoff).0.is_err(), ended_before_handoff);
+            rig.turn_ended(session, turn).await;
+            rig.actor_idle(session).await;
+            let options = SendOptions { steer: true, if_state: Some(vec![Running, AwaitingApproval]) };
+            let repeat = RequestBody::SendTurn { session, input, options, source_label: None, if_busy: Default::default() };
+            for restart in [false, true] {
+                if restart { rig.restart().await; }
+                let changed = RequestBody::Steer { session, input: TurnInput::text("other"), source_label: None };
+                let error = rig.kernel.handle(&ctx, changed).await.unwrap_err();
+                assert!(error.message.contains("operation_mismatch"));
+                for request in [body.clone(), repeat.clone()] {
+                    let answer = rig.kernel.handle(&ctx, request).await;
+                    if ended_before_handoff {
+                        assert!(answer.unwrap_err().message.contains("Look at the chat first"));
+                    } else {
+                        assert!(matches!(answer, Ok(ResponseBody::TurnReplayed { turn: id, added: true, .. }) if id == turn));
+                    }
+                }
+            }
+            rig.kernel.shutdown().await;
+        }
+    })).await.unwrap();
+}
+
+#[tokio::test]
 async fn keyed_send_returns_the_winner_of_either_route() {
     Box::pin(mail_step("broker wins", race_person_send(true))).await;
     Box::pin(mail_step("ordinary wins", race_person_send(false))).await;
@@ -11059,18 +11107,22 @@ async fn keyed_send_returns_the_winner_of_either_route() {
 async fn race_person_send(broker_first: bool) {
     use fleet_protocol::response::TurnReplay;
 
-    let rig = Rig::new().await;
+    let rig = Rig::with(Limits {
+        max_tree_concurrency: 1,
+        ..quiet()
+    })
+    .await;
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let child = rig.delegate(root, "fake:chunks=1", "!wait").await;
     let (paused, release) = if broker_first {
-        crate::sessions::BEFORE_ORDINARY_SEND.arm(child)
-    } else {
         rig.inner().gates.person_key_read.arm(child)
+    } else {
+        crate::sessions::BEFORE_ORDINARY_SEND.arm(child)
     };
     let input = || TurnInput::text("!background clear\nkeyed input");
     let send = || person_send_input(&rig, child, input(), true);
-    let loser = send();
+    let winner = send();
     paused.await.unwrap();
     rig.finish(root, child).await;
     rig.actor_idle(child).await;
@@ -11083,7 +11135,14 @@ async fn race_person_send(broker_first: bool) {
     if broker_first {
         followup().await;
     }
-    let ResponseBody::TurnStarted { turn } = send().await.unwrap().unwrap() else {
+    let (blocked, retry) = rig.inner().gates.person_key_busy.arm(child);
+    let mut loser = send();
+    tokio::select! {
+        result = &mut loser => panic!("second owner: {result:?}"),
+        gate = blocked => gate.unwrap(),
+    }
+    release.send(()).unwrap();
+    let ResponseBody::TurnStarted { turn } = winner.await.unwrap().unwrap() else {
         panic!("the winning send must start a turn")
     };
     rig.turn_ended(child, turn).await;
@@ -11092,23 +11151,31 @@ async fn race_person_send(broker_first: bool) {
         settled_record(&rig, root, child).await;
     } else {
         followup().await;
+        rig.long_delegate(root).await;
     }
     let inputs = delivery_input_count(rig.inner(), child).await;
-    release.send(()).unwrap();
+    retry.send(()).unwrap();
     let answer = loser.await;
-    assert_eq!(rig.inner().state.lock().person_receipts.len(), 1);
+    let receipts = rig.inner().state.lock().person_receipts.len();
+    assert_eq!(receipts, usize::from(broker_first));
     for request in [answer, send().await] {
         let state = TurnReplay::Ended {
             outcome: fleet_core::event::TurnOutcome::Completed,
         };
         let reply = request.unwrap().unwrap();
-        assert_eq!(reply, ResponseBody::TurnReplayed { turn, state });
+        let expected = ResponseBody::TurnReplayed {
+            turn,
+            state,
+            added: false,
+        };
+        assert_eq!(reply, expected);
     }
     assert_eq!(delivery_input_count(rig.inner(), child).await, inputs);
     let transcript = rig.user_texts(child).await.concat();
     assert_eq!(transcript.matches("keyed input").count(), 1);
     assert!(!retry_owner(&rig, child).await.slot_held);
-    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
+    let running = rig.kernel.broker.tree_stats(root).running;
+    assert_eq!(running, u32::from(!broker_first));
     rig.kernel.shutdown().await;
 }
 
@@ -11179,7 +11246,7 @@ async fn person_send_expires_seven_days_after_end() {
         };
         let check = async |state| {
             let reply = person_send_input(&rig, receiver, TurnInput::text("!wait"), true).await.unwrap().unwrap();
-            assert_eq!(reply, ResponseBody::TurnReplayed { turn, state });
+            assert_eq!(reply, ResponseBody::TurnReplayed { turn, state, added: false });
         };
         starting.await.unwrap();
         check(TurnReplay::Running).await;
@@ -11277,9 +11344,9 @@ async fn keyed_send_preserves_the_first_refusal() {
     let error = send.await.unwrap().unwrap_err();
     assert_eq!(error.code, fleet_protocol::ErrorCode::Unsupported);
     assert!(error.not_sent && error.message.contains("model unavailable"));
-    assert!(error.message.contains("new key"));
+    assert!(!error.message.contains("new key"));
     let retry = retry_person_send(&rig, root).await.unwrap().unwrap_err();
-    assert!(retry.message.contains("not confirmed") && retry.message.contains("new key"));
+    assert!(retry.message.contains("Look at the chat first") && !retry.not_sent);
     let unused = fleet_store::broker_delivery::SendBinding {
         key: [9; 32],
         request: [0; 32],
@@ -11373,14 +11440,14 @@ async fn ordinary_send_retries_across_instance_restart() {
             for (typed, result) in [(false, first.await.unwrap()), (true, second.await.unwrap())] {
                 if matches!(stage, "submitting" | "no process proof") {
                     let message = result.unwrap_err().message;
-                    assert!(message.contains("not confirmed") && message.contains("new key"));
+                    assert!(message.contains("Look at the chat first") && !message.contains("new key"));
                 } else if typed {
                     let state = match stage {
                         "sent" => TurnReplay::EndUnknown,
                         "ended" => TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed },
                         _ => TurnReplay::Running,
                     };
-                    assert_eq!(result.unwrap(), ResponseBody::TurnReplayed { turn: expected, state });
+                    assert_eq!(result.unwrap(), ResponseBody::TurnReplayed { turn: expected, state, added: false });
                 } else {
                     assert!(matches!(result, Ok(ResponseBody::TurnStarted { turn }) if turn == expected), "{stage}");
                 }
@@ -11508,9 +11575,9 @@ async fn person_send_checks_crash_receipts_before_routing() {
                     }
                     "before" | "claimed" | "unsent" => assert!(matches!(result, Ok(None))),
                     "committed" | "local" => assert!(matches!(result,
-                        Err(error) if !error.not_sent && error.message.contains("not confirmed"))),
+                        Err(error) if !error.not_sent && error.message.contains("Look at the chat first"))),
                     _ => assert!(
-                        matches!(result, Ok(Some(PersonSendResponse::Replayed(id))) if id == turn)
+                        matches!(result, Ok(Some(PersonSendResponse::Replayed(id, false))) if id == turn)
                     ),
                 }
             }
@@ -20263,6 +20330,7 @@ fn person_send_input(
             .handle(
                 &RequestCtx {
                     replayed_turn_replies,
+                    queued_turn_replies: replayed_turn_replies,
                     caller: crate::ctx::Caller::Person,
                     meta: RequestMeta::idempotent("stopped-send"),
                     ..RequestCtx::internal()

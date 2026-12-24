@@ -2940,11 +2940,11 @@ impl Op {
             }
             Self::PersonStart(session, turn, confirmed) => conn.prepare_cached(if *confirmed {
                 "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
-                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL AND kind != 'keyed_steer'"
             } else {
                 "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
                  person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
-                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL AND kind != 'keyed_steer'"
             })?.execute(params![session, turn])?,
             Self::RecordAcceptedTurn(session, turn, accepted_at) => {
                 if crate::dispatch_repair::retired(conn, session, turn)? {

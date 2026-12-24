@@ -43,7 +43,7 @@ impl OwnedTurn {
     }
 }
 
-fn writer_error(error: StoreError) -> ServiceError {
+pub(super) fn writer_error(error: StoreError) -> ServiceError {
     match error {
         StoreError::Refused(reason) => ServiceError::conflict(reason),
         error => error.into(),

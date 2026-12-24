@@ -3928,8 +3928,18 @@ that harness is gone or at its usage limit and costs no model call.
   Apart from a timely Codex refusal, early release of an ordinary key needs
   fenced recovery to prove non-submission and process exit in the same End
   transaction. Uncharged queue entries create no binding.
-  A steer joins a running turn rather than starting one, so it has no such
-  receipt. If that turn continues after restart, a repeated steer can arrive twice.
+  One owner per key serializes lookup through queue publication or delivery.
+  A keyed steer binds before handoff. Only a settled echo on that turn proves
+  addition; the native start or end alone does not. Holds have no key.
+
+  | Key state | Repeat (no new delivery except unused) | After restart |
+  |---|---|---|
+  | Unused, freed or expired | Start, steer, queue or refuse as requested | Same |
+  | Waiting for a slot | Same position and turn, or join | Uncharged: unused; charged: consult receipt |
+  | Accepted without proof | Not confirmed; check chat, do not duplicate | Same unless proved unsent |
+  | Confirmed start or addition | Original turn, running or exact end; wait only if running | Exact end or end unknown |
+  | Different input or options | Conflict | Conflict while bound |
+
   Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
   the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
   With an older daemon, `--wait` still waits on a repeat of an already ended turn.

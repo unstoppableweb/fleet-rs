@@ -909,6 +909,8 @@ pub enum ResponseBody {
     TurnReplayed {
         turn: TurnId,
         state: TurnReplay,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        added: bool,
     },
     /// Answer to `send_turn` when it is queued for a delegation slot. Only
     /// sent to a client that lists `send_turn.queued_reply` in its hello.

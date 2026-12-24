@@ -383,7 +383,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 .context("send turn")?;
             let turn = match submission {
                 TurnSubmission::Started(turn) => turn,
-                TurnSubmission::Replayed(turn, state) => {
+                TurnSubmission::Replayed(turn, state, added) => {
                     use fleet_protocol::response::TurnReplay;
                     let status = match state {
                         TurnReplay::Running => "already running".into(),
@@ -391,6 +391,11 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                             format!("already ended: {}", outcome.describe())
                         }
                         TurnReplay::EndUnknown => "end not known".into(),
+                    };
+                    let status = if added {
+                        format!("added to turn {turn}; {status}")
+                    } else {
+                        status
                     };
                     if ctx.json {
                         json(&serde_json::json!({"session": id, "turn": turn, "status": status}))?;

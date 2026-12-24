@@ -157,7 +157,7 @@ pub enum CompactResult {
 pub enum TurnSubmission {
     /// The adapter accepted the turn or steer.
     Started(TurnId),
-    Replayed(TurnId, fleet_protocol::response::TurnReplay),
+    Replayed(TurnId, fleet_protocol::response::TurnReplay, bool),
     Held(TurnId),
     /// The request is in the tree's slot queue and has not started a turn.
     Queued {
@@ -1648,7 +1648,9 @@ impl Client {
         };
         match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(TurnSubmission::Started(turn)),
-            ResponseBody::TurnReplayed { turn, state } => Ok(TurnSubmission::Replayed(turn, state)),
+            ResponseBody::TurnReplayed { turn, state, added } => {
+                Ok(TurnSubmission::Replayed(turn, state, added))
+            }
             ResponseBody::TurnHeld { turn, .. } if hold => Ok(TurnSubmission::Held(turn)),
             ResponseBody::TurnQueued {
                 turn,

@@ -356,7 +356,7 @@ pub(in crate::broker_delivery) fn apply(
             "UPDATE broker_delivery_owner_operations
              SET person_key = NULL, person_request = NULL, person_turn = NULL,
                  person_verdict = NULL, person_ended_at = NULL
-             WHERE reservation_id IS ?1 AND person_turn = ?2 AND session_id = ?3
+             WHERE reservation_id IS ?1 AND person_turn = ?2 AND session_id = ?3 AND kind != 'keyed_steer'
                AND session_incarnation = ?4 AND (reservation_id IS NOT NULL OR (?5 AND person_verdict IS NULL))",
         )?
         .execute(params![

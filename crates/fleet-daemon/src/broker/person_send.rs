@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use fleet_core::{SessionId, TurnId};
+use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
 use fleet_store::broker_delivery::SendBinding;
 use fleet_store::broker_delivery::{GenerationId, PersonVerdict, PersonWake, person_verdict};
@@ -18,10 +19,11 @@ use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
-    Replayed(TurnId),
+    Replayed(TurnId, bool),
     QueueReplay(TurnId, u32),
     Queued { turn: TurnId, queue_position: u32 },
 }
@@ -89,7 +91,7 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        binding: &mut Option<SendBinding>,
+        binding: &mut Option<crate::sessions::OwnedSend>,
     ) -> ServiceResult<Option<PersonSendResponse>> {
         if self.inner.delivery.get().is_none() {
             return Ok(None);
@@ -117,23 +119,19 @@ impl Broker {
         child: SessionId,
         binding: SendBinding,
         original: Option<&ServiceError>,
-    ) -> ServiceResult<Option<TurnId>> {
+    ) -> ServiceResult<Option<(TurnId, bool)>> {
         let store = &self.inner.deps.store;
         let stored = store
             .read(move |conn| person_verdict(conn, child, binding.key, binding.request))
             .await;
         if let Some(error) = original
             && error.message != "send_key_in_use"
-            && !matches!(
-                stored,
-                Ok(Some(PersonVerdict::Sent(_) | PersonVerdict::Mismatch))
-            )
+            && matches!(stored, Err(_) | Ok(None | Some(PersonVerdict::Unknown)))
         {
             let mut error = error.clone();
-            if matches!(stored, Ok(Some(PersonVerdict::Unknown))) {
-                error.message.push_str(
-                    "\nThe key stays in use; look at the transcript, then send again with a new key.",
-                );
+            if !error.not_sent && matches!(stored, Ok(Some(PersonVerdict::Unknown))) {
+                error.message.push('\n');
+                error.message.push_str(UNCONFIRMED);
             }
             return Err(error);
         }
@@ -143,13 +141,12 @@ impl Broker {
         }
     }
 
-    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<TurnId> {
+    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<(TurnId, bool)> {
         match verdict {
-            Some(PersonVerdict::Sent(turn)) => Ok(*turn),
+            Some(PersonVerdict::Sent(turn)) => Ok((*turn, false)),
+            Some(PersonVerdict::Steered(turn)) => Ok((*turn, true)),
             Some(PersonVerdict::Mismatch) => Err(mismatch()),
-            None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(
-                "submission of the earlier send is not confirmed; look at the transcript, then send again with a new key",
-            )),
+            None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(UNCONFIRMED)),
         }
     }
 
@@ -160,7 +157,7 @@ impl Broker {
         input: &TurnInput,
         options: &SendOptions,
         if_busy: SendTurnIfBusy,
-        (key, ordinary): (&CompactString, &mut Option<SendBinding>),
+        (key, ordinary): (&CompactString, &mut Option<crate::sessions::OwnedSend>),
     ) -> ServiceResult<Option<PersonSendResponse>> {
         let inner = &self.inner;
         let mut hash = Sha256::new();
@@ -172,6 +169,14 @@ impl Broker {
             hash.update(sender.as_bytes());
         }
         let digest = hash.chain_update(key.as_bytes()).finalize().into();
+        let scope = format!("{child}:{digest:?}");
+        let owner = if let Some(guard) = inner.send_keys.try_lock(scope.clone()) {
+            guard
+        } else {
+            #[cfg(test)]
+            inner.gates.person_key_busy.pause(child).await;
+            inner.send_keys.lock(scope).await
+        };
         let key = (child, key.clone());
         let encoded = serde_json::to_vec(&(input, options)).map_err(|_| {
             ServiceError::invalid("the send input cannot be compared with an earlier request")
@@ -208,6 +213,11 @@ impl Broker {
             let candidate = live.is_none()
                 && ctx.caller.is_person()
                 && matches!(stored, Ok(None))
+                && options.if_state.as_ref().is_none_or(|states| {
+                    states
+                        .iter()
+                        .any(|state| !matches!(state, Running | AwaitingApproval))
+                })
                 && inner.sessions.activity(child) == Activity::Free
                 && waiting(&inner.state.lock(), child).is_some();
             let reachable = if candidate {
@@ -218,11 +228,13 @@ impl Broker {
             let mut state = inner.state.lock();
             live = live.or_else(|| probe(&mut state));
             if live.is_none() {
-                if let Some(turn) = stored? {
-                    return Ok(Some(PersonSendResponse::Replayed(turn)));
+                if let Some((turn, added)) = stored? {
+                    return Ok(Some(PersonSendResponse::Replayed(turn, added)));
                 }
                 if !reachable? {
-                    *ordinary = ctx.meta.idempotency_key.as_ref().map(|_| binding);
+                    if ctx.meta.idempotency_key.is_some() {
+                        *ordinary = Some((binding, Arc::new(owner)));
+                    }
                     return Ok(None);
                 }
             }
@@ -323,6 +335,7 @@ impl Broker {
             inner.launch(launched);
             (receipt, position)
         };
+        drop(owner);
         if receipt.wake.request != fingerprint {
             return Err(mismatch());
         }
@@ -351,9 +364,9 @@ impl Broker {
                 .await?
             && turn == receipt.wake.turn
         {
-            return Ok(Some(PersonSendResponse::Replayed(turn)));
+            return Ok(Some(PersonSendResponse::Replayed(turn, false)));
         }
-        result.map(|turn| Some(PersonSendResponse::Replayed(turn)))
+        result.map(|turn| Some(PersonSendResponse::Replayed(turn, false)))
     }
 
     async fn send_unkeyed_continuation(
@@ -561,7 +574,7 @@ impl Inner {
             let verdict = store
                 .read(move |conn| person_verdict(conn, child, wake.key, wake.request))
                 .await?;
-            return Broker::claimed_turn(verdict.as_ref());
+            return Broker::claimed_turn(verdict.as_ref()).map(|answer| answer.0);
         }
         sent
     }

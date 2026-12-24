@@ -1025,11 +1025,12 @@ sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
-the key has no effect. Steers can repeat and holds are unkeyed.
+the key has no effect. Keyed steers also bind before delivery; only a
+confirmed addition replays as added. Holds are unkeyed.
 Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
-before using a new key. Changing the input conflicts while the key is
+first. Do not send a duplicate. Changing the input conflicts while the key is
 bound. If Codex refuses the start of the turn in time, the key is free
 immediately. A late refusal, or one from an ACP agent, does not free it
 immediately. Otherwise, if Fleet proves nothing was submitted, the key is

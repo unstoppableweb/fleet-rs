@@ -168,19 +168,22 @@ async fn follow_submission(
         tokio::select! {
             sent = &mut send, if turn.is_none() => {
                 let submission = sent?;
-                if !matches!(submission, TurnSubmission::Started(_) | TurnSubmission::Replayed(_, TurnReplay::Running)) {
+                if !as_json && let TurnSubmission::Replayed(id, _, true) = &submission {
+                    note(&format!("added to turn {id}"));
+                }
+                if !matches!(submission, TurnSubmission::Started(_) | TurnSubmission::Replayed(_, TurnReplay::Running, _)) {
                     view.finish(as_json)?;
                 }
                 let accepted = match submission {
-                    TurnSubmission::Started(turn) | TurnSubmission::Replayed(turn, TurnReplay::Running) => turn,
-                    TurnSubmission::Replayed(id, TurnReplay::Ended { outcome }) => {
+                    TurnSubmission::Started(turn) | TurnSubmission::Replayed(turn, TurnReplay::Running, _) => turn,
+                    TurnSubmission::Replayed(id, TurnReplay::Ended { outcome }, _) => {
                         if !as_json && matches!(outcome, TurnOutcome::Completed) {
                             note(&format!("turn {id} completed"));
                         }
                         turn = Some(id);
                         break outcome;
                     }
-                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown) => bail!("sent before; the end is not known"),
+                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown, _) => bail!("sent before; the end is not known"),
                     TurnSubmission::Held(turn) => return held(session, turn, as_json).map(|()| ExitCode::SUCCESS),
                     TurnSubmission::Queued { turn, queue_position } => {
                         return queued(session, turn, queue_position, as_json).map(|()| ExitCode::SUCCESS);

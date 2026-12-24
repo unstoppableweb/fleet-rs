@@ -240,6 +240,8 @@ pub struct InputConditions {
 /// Writes performed by the store's group-committing writer.
 #[derive(Debug, Clone)]
 pub enum Write {
+    BindSteer(SessionId, TurnId, ItemId, SendBinding),
+    ProveSteer(SessionId, ItemId, ItemId),
     BeginImport(Uuid),
     /// Record an independently observed settlement after the legacy sender
     /// is fenced. The caller owns the fence and must never infer this from a
@@ -835,6 +837,7 @@ impl Prepared {
                     | Write::StartOwned { .. }
                     | Write::ReplaceUnusedReservation { .. }
                     | Write::AcceptOwned { .. }
+                    | Write::BindSteer(..)
                     | Write::DispatchOwner(_)
                     | Write::EndOwner(_)
                     | Write::RestartEnd(..)
@@ -916,6 +919,32 @@ impl Prepared {
             }
         };
         match command {
+            Write::BindSteer(session, turn, echo, send) => {
+                prune_person_wakes(conn, Some((*session, &send.key)))?;
+                let bound = conn.prepare_cached(
+                    "INSERT INTO broker_delivery_owner_operations
+                     (operation_id, session_id, session_incarnation, reservation_id, kind,
+                      person_turn, person_key, person_request)
+                     SELECT ?1, session_id, session_incarnation, reservation_id, 'keyed_steer', turn_id, ?4, ?5
+                     FROM broker_delivery_turn_owners WHERE session_id = ?2 AND turn_id = ?3
+                     ON CONFLICT(session_id, person_key) WHERE person_key IS NOT NULL DO NOTHING",
+                )?.execute(params![echo.as_uuid(), session.as_uuid(), turn.as_uuid(),
+                    send.key.as_slice(), send.request.as_slice()])?;
+                if bound != 1 {
+                    return Err(refused("send_key_in_use"));
+                }
+            }
+            Write::ProveSteer(session, echo, item) => {
+                conn.prepare_cached(
+                    "UPDATE broker_delivery_owner_operations SET steer_item = ?3
+                     WHERE operation_id = ?1 AND session_id = ?2 AND kind = 'keyed_steer'",
+                )?
+                .execute(params![
+                    echo.as_uuid(),
+                    session.as_uuid(),
+                    item.as_uuid()
+                ])?;
+            }
             Write::BeginImport(import) => {
                 conn.prepare_cached(
                     "INSERT INTO broker_delivery_activation (singleton, import_id, activated)

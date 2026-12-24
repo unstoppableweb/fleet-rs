@@ -2086,6 +2086,28 @@ impl Kernel {
                 _ => false,
             })
             .map(|caller| (self.reach.as_ref(), caller));
+        let explicit = matches!(body, R::Steer { .. }) && ctx.meta.idempotency_key.is_some();
+        let body = match body {
+            R::Steer {
+                session,
+                input,
+                source_label,
+            } if explicit => {
+                use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
+                let options = fleet_protocol::request::SendOptions {
+                    steer: true,
+                    if_state: Some(vec![Running, AwaitingApproval]),
+                };
+                R::SendTurn {
+                    session,
+                    input,
+                    options,
+                    if_busy: Default::default(),
+                    source_label,
+                }
+            }
+            other => other,
+        };
         match body {
             body @ (R::GetRemoteControl
             | R::GetRemoteMessaging
@@ -2443,16 +2465,19 @@ impl Kernel {
                 if keyed && let Some(check) = &guard {
                     check().await.map_err(ServiceError::not_sent)?;
                 }
-                let replay = async |turn| {
+                let replay = async |turn, added| {
                     if ctx.replayed_turn_replies {
                         let state = self.sessions.turn_replay(session, turn).await?;
-                        return Ok(S::TurnReplayed { turn, state });
+                        return Ok(S::TurnReplayed { turn, state, added });
+                    }
+                    if explicit {
+                        return Ok(S::Ok);
                     }
                     Ok(S::TurnStarted { turn })
                 };
                 let response = match continuation? {
-                    Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
-                        let reply = replay(turn).await;
+                    Some(crate::broker::PersonSendResponse::Replayed(turn, added)) => {
+                        let reply = replay(turn, added).await;
                         if let Some(check) = guard {
                             check().await.map_err(ServiceError::not_sent)?;
                         }
@@ -2481,14 +2506,14 @@ impl Kernel {
                             input,
                             options,
                             guard.clone(),
-                            (hold_policy, send),
+                            (hold_policy, send.clone()),
                         ))
                         .await;
-                        if let (Some(binding), Err(error)) = (send, &result) {
+                        if let (Some((binding, _owner)), Err(error)) = (send, &result) {
                             let stored =
                                 self.broker.stored_send(session, binding, Some(error)).await;
                             let reply = match stored {
-                                Ok(Some(turn)) => replay(turn).await,
+                                Ok(Some((turn, added))) => replay(turn, added).await,
                                 Ok(None) => Err(error.clone()),
                                 Err(reason) => Err(reason),
                             };
@@ -2513,7 +2538,7 @@ impl Kernel {
                     }
                 };
                 self.scheduled.supersede_usage_resume(session, before).await;
-                Ok(response)
+                Ok(if explicit { S::Ok } else { response })
             }
             R::Steer {
                 session,
