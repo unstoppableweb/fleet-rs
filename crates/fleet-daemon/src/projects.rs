@@ -816,6 +816,7 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
         let Some(path) = seed_from else {
             return Ok(Seeding::Off);
         };
@@ -845,6 +846,9 @@ impl Inner {
             Ok(git_path) => {
                 Self::check_candidates(&git_path, true, dirs, canonicalize_candidate).await?;
                 Ok(Seeding::Use(canon))
+            }
+            Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => {
+                Err(checkout_io_error(path, &e))
             }
             Err(e) => Ok(Seeding::Missing(format!(
                 "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
@@ -1633,7 +1637,7 @@ impl Inner {
         Self::refuse_fleet_dirs(&canon, self.fleet_dirs()).await?;
         let git_path = git_path_for(&canon)
             .await
-            .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+            .map_err(|e| checkout_io_error(path, &e))?;
         let git = &self.deps.git;
         let not_repo =
             |_| ServiceError::invalid(format!("{} is not a git repository", git_path.display()));
@@ -1650,7 +1654,7 @@ impl Inner {
                         fleet_git::attach::common_dir(git, &s, Priority::Interactive).await
                     },
                 )
-                .await
+                .await?
             }
             ProjectSource::Remote { url } => {
                 fleet_git::attach::origin_url(git, &git_path, Priority::Interactive)
@@ -1682,27 +1686,28 @@ impl Inner {
         common: &Path,
         resolve_path: impl FnOnce(PathBuf) -> PFut,
         common_dir_fn: impl FnOnce(PathBuf) -> CFut,
-    ) -> bool
+    ) -> ServiceResult<bool>
     where
         PFut: std::future::Future<Output = std::io::Result<PathBuf>>,
         CFut: std::future::Future<Output = Result<PathBuf, GitError>>,
     {
-        let common_src = match resolve_path(source.to_path_buf()).await {
-            Ok(s) => common_dir_fn(s).await,
-            Err(e) => Err(fleet_git::GitError::InvalidInput(e.to_string())),
+        let resolved = match resolve_path(source.to_path_buf()).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(checkout_io_error(source, &e)),
         };
-        match common_src {
+        match common_dir_fn(resolved).await {
             Ok(c) => {
                 #[cfg(windows)]
                 {
-                    same_windows_dir(c, common.to_path_buf()).await
+                    Ok(same_windows_dir(c, common.to_path_buf()).await)
                 }
                 #[cfg(not(windows))]
                 {
-                    c.as_path() == common
+                    Ok(c.as_path() == common)
                 }
             }
-            Err(_) => false,
+            Err(_) => Ok(false),
         }
     }
 
@@ -2599,10 +2604,20 @@ fn ordinary_git_path_with(
     Ok(ordinary)
 }
 
+pub(crate) fn checkout_io_error(path: &Path, e: &std::io::Error) -> ServiceError {
+    #[cfg(windows)]
+    if let Some(msg) = fleet_import::windows_checkout_refusal(e) {
+        return ServiceError::invalid(msg);
+    }
+    ServiceError::invalid(format!("{}: {e}", path.display()))
+}
+
 #[cfg(windows)]
 fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
     let mut cache = DriveCache::new(is_local_windows_drive);
-    ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)
+    let ordinary = ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)?;
+    fleet_import::verify_windows_git_entry_with(canon, false, &mut |d| cache.check(d))?;
+    Ok(ordinary)
 }
 
 #[cfg(windows)]
@@ -2636,7 +2651,15 @@ async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
         stored_git_path_with(
             path,
             fleet_core::win_fs::resolve_local_reparse_handle_with,
-            |file| fleet_core::win_fs::handle_final_path(&file),
+            |file| {
+                let c = fleet_core::win_fs::handle_final_path(&file)?;
+                fleet_import::verify_windows_git_entry_with(
+                    &c,
+                    false,
+                    &mut is_local_windows_drive,
+                )?;
+                Ok(c)
+            },
             is_local_windows_drive,
             path_stable_id,
         )
@@ -2806,92 +2829,14 @@ fn resolve_local_entry_with(
 }
 
 #[cfg(windows)]
-fn read_verified_git_pointer(
-    canon: &Path,
-    expected_id: &WindowsDirId,
-    prefix: &[u8],
-) -> std::io::Result<Option<PathBuf>> {
-    use std::io::Read as _;
-
-    let file = fleet_core::win_fs::open_file_walk_no_follow(
-        canon,
-        fleet_core::win_fs::FILE_GENERIC_READ | fleet_core::win_fs::SYNCHRONIZE,
-        fleet_core::win_fs::SHARE_ALL,
-    )?;
-    if &handle_dir_id(&file)? != expected_id {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "git pointer changed during check",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(POINTER_LIMIT).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 == POINTER_LIMIT {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    let raw = std::str::from_utf8(rest)
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?
-        .trim();
-    if raw.is_empty() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    Ok(Some(PathBuf::from(raw)))
-}
-
-#[cfg(windows)]
-fn ordinary_base_path(canon: &Path) -> std::io::Result<PathBuf> {
-    let raw = canon.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
-    Ok(PathBuf::from(fleet_core::win_fs::strip_verbatim(raw)))
-}
-
-#[cfg(windows)]
-fn validate_local_checkout_git_dirs(
-    canon: &Path,
-    cache: &mut DriveCache<impl FnMut(u8) -> bool>,
-) -> std::io::Result<()> {
-    let dot_git = match resolve_local_entry_with(&canon.join(".git"), cache) {
-        Ok(entry) => entry,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let git_dir = if dot_git.2 {
-        let Some(target) = read_verified_git_pointer(&dot_git.0, &dot_git.1, b"gitdir:")? else {
-            return Ok(());
-        };
-        let joined = ordinary_base_path(canon)?.join(target);
-        match resolve_local_entry_with(&joined, cache) {
-            Ok((dir, _, _)) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    } else {
-        dot_git.0
-    };
-    let common_dir = match resolve_local_entry_with(&git_dir.join("commondir"), cache) {
-        Ok((common_file, common_id, true)) => {
-            let Some(rel) = read_verified_git_pointer(&common_file, &common_id, b"")? else {
-                return Ok(());
-            };
-            let joined = ordinary_base_path(&git_dir)?.join(rel);
-            match resolve_local_entry_with(&joined, cache) {
-                Ok((dir, _, _)) => dir,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(_) => git_dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
-        Err(e) => return Err(e),
-    };
-    match resolve_local_entry_with(&common_dir.join("config"), cache) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+pub(crate) fn resolve_local_checkout_with_config(
+    path: &Path,
+    override_drive: Option<fn(u8) -> bool>,
+) -> std::io::Result<(PathBuf, CheckoutKey, Option<Vec<u8>>)> {
+    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
+    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
+    let cfg = fleet_import::verify_windows_git_entry_with(&canon, false, &mut |d| cache.check(d))?;
+    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id)), cfg))
 }
 
 #[cfg(windows)]
@@ -2899,10 +2844,8 @@ pub(crate) fn resolve_local_checkout(
     path: &Path,
     override_drive: Option<fn(u8) -> bool>,
 ) -> std::io::Result<(PathBuf, CheckoutKey)> {
-    let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
-    let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
-    validate_local_checkout_git_dirs(&canon, &mut cache)?;
-    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id))))
+    let (canon, key, _) = resolve_local_checkout_with_config(path, override_drive)?;
+    Ok((canon, key))
 }
 
 #[cfg(windows)]
@@ -3116,6 +3059,10 @@ where
             })?;
             Inner::refuse_fleet_dirs(&canon, dirs).await?;
             let git_path = git_path_for(&canon).await.map_err(|e| {
+                #[cfg(windows)]
+                if let Some(msg) = fleet_import::windows_checkout_refusal(&e) {
+                    return ServiceError::invalid(msg);
+                }
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             let clone_source = git_path
@@ -3883,10 +3830,32 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(matches!(
-            Inner::resolve_seed_against(&remote, Some(&dot), dirs).await,
-            Ok(Seeding::Missing(note)) if note.contains("cloning from the network instead")
-        ));
+        let (bad, unc) = (root_canon.join("b"), root_canon.join("u"));
+        std::fs::create_dir_all(bad.join(".git")).unwrap();
+        std::fs::write(bad.join(".git/config"), "[core]\nworktree = x\n").unwrap();
+        std::fs::create_dir_all(&unc).unwrap();
+        std::fs::write(unc.join(".git"), "gitdir: \\\\s\\sh\\r\n").unwrap();
+        let r = |p| Inner::resolve_seed_against(&remote, Some(p), dirs);
+        for (s, w) in [
+            (&dot, "local drive"),
+            (&bad, fleet_import::WINDOWS_GIT_CONFIG_ERROR),
+            (&unc, "local drive"),
+        ] {
+            let e = r(s).await.unwrap_err();
+            assert!(e.code == ErrorCode::InvalidRequest && e.message.contains(w));
+        }
+        let no = root_canon.join("n");
+        let (u, m) = (r(&plain).await, r(&no).await);
+        assert!(matches!(u, Ok(Seeding::Use(_))) && matches!(m, Ok(Seeding::Missing(_))));
+        let f = Inner::try_seed_with(
+            "https://e.invalid/r.git",
+            &bad,
+            |d| async move { stored_git_path(&d).await },
+            |_| async { panic!() },
+            || async {},
+        )
+        .await;
+        assert!(matches!(f, SeedTry::Fallback(_)));
     }
 
     #[cfg(windows)]
@@ -4138,7 +4107,7 @@ mod tests {
             .await;
             assert!(
                 matches!(seed_res, SeedTry::Fallback(_))
-                    && !same
+                    && same.is_err()
                     && !called.load(std::sync::atomic::Ordering::Acquire),
                 "{label}"
             );

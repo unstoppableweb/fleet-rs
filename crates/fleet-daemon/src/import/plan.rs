@@ -226,25 +226,34 @@ pub(super) struct Probe {
 }
 
 #[cfg(windows)]
+fn read_origin_bytes(cfg: Option<&[u8]>) -> attach::OriginRead {
+    cfg.and_then(|b| std::str::from_utf8(b).ok())
+        .map_or(attach::OriginRead::NeedsGit, attach::origin_from_config)
+}
+
+#[cfg(windows)]
 async fn probe_windows_start(
     repo: &Path,
     override_drive: Option<fn(u8) -> bool>,
-    read_origin: impl FnOnce(&Path) -> attach::OriginRead + Send + 'static,
+    read_origin: impl FnOnce(&Path, Option<&[u8]>) -> attach::OriginRead + Send + 'static,
 ) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
     let owned = repo.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
-        let (canon, key) = crate::projects::resolve_local_checkout(&owned, override_drive)?;
-        let read = read_origin(&canon);
+        let (canon, key, cfg) =
+            crate::projects::resolve_local_checkout_with_config(&owned, override_drive)?;
+        let read = read_origin(&canon, cfg.as_deref());
         Ok::<_, std::io::Error>((canon, key, read))
     })
     .await;
     match res {
         Ok(Ok(ok)) => Ok(ok),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(None),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidInput => Err(Some(
-            "The checkout path must stay on a non-removable local drive".to_owned(),
+        Ok(Err(e)) => Err(Some(
+            fleet_import::windows_checkout_refusal(&e).map_or_else(
+                || format!("Cannot inspect checkout path: {e}"),
+                str::to_owned,
+            ),
         )),
-        Ok(Err(e)) => Err(Some(format!("Cannot inspect checkout path: {e}"))),
         Err(_) => Err(Some("Cannot inspect checkout path".to_owned())),
     }
 }
@@ -253,7 +262,7 @@ async fn probe_windows_start(
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     #[cfg(windows)]
     let (canonical, checkout_key, read) =
-        match probe_windows_start(repo, None, attach::read_origin_url).await {
+        match probe_windows_start(repo, None, |_, c| read_origin_bytes(c)).await {
             Ok((c, k, r)) => (Some(c), Some(k), r),
             Err(unavailable) => {
                 return Probe {
@@ -1256,7 +1265,7 @@ mod tests {
         ] {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, drive_fn, move |_| {
+            let unavailable = probe_windows_start(path, drive_fn, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
@@ -1319,17 +1328,27 @@ mod tests {
         std::fs::create_dir_all(&bad_junc_gitdir).unwrap();
         std::fs::write(bad_junc_gitdir.join(".git"), "gitdir: ../junc_unc\n").unwrap();
 
+        let bad_cfg = tmp.path().join("bad_cfg");
+        std::fs::create_dir_all(bad_cfg.join(".git")).unwrap();
+        std::fs::write(bad_cfg.join(".git/config"), "[include]\n\tpath = other\n").unwrap();
+
         let v = view(&[]);
-        for path in [&bad_gitdir, &bad_common, &bad_junc_gitdir] {
+        for path in [&bad_gitdir, &bad_common, &bad_junc_gitdir, &bad_cfg] {
             let hit = Arc::new(AtomicBool::new(false));
             let h = Arc::clone(&hit);
-            let unavailable = probe_windows_start(path, None, move |_| {
+            let unavailable = probe_windows_start(path, None, move |_, _| {
                 h.store(true, Ordering::Release);
                 attach::OriginRead::NoOrigin
             })
             .await
             .unwrap_err();
-            assert!(unavailable.is_some() && !hit.load(Ordering::Acquire));
+            let expected = if path == &bad_cfg {
+                fleet_import::WINDOWS_GIT_CONFIG_ERROR
+            } else {
+                "The checkout path must stay on a non-removable local drive"
+            };
+            assert_eq!(unavailable.as_deref(), Some(expected));
+            assert!(!hit.load(Ordering::Acquire));
             let res = Probe {
                 unavailable,
                 ..Probe::default()
@@ -1366,7 +1385,7 @@ mod tests {
             "[remote \"origin\"]\n\turl = https://example.invalid/o/r.git\n",
         )
         .unwrap();
-        let (_, _, read) = probe_windows_start(&ok_wt, None, attach::read_origin_url)
+        let (_, _, read) = probe_windows_start(&ok_wt, None, |_, c| read_origin_bytes(c))
             .await
             .unwrap();
         assert_eq!(
