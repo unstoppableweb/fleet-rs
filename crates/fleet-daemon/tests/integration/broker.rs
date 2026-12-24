@@ -8717,7 +8717,13 @@ async fn child_consent() {
         (root.id, "declared"),
     ] {
         let info = rig.kernel.sessions.plugins(session).await.unwrap();
-        assert_eq!(json!(info.selection)["extensions"][0]["mode"], mode);
+        let approval = &info.selection.extensions[0];
+        assert_eq!(approval.mode.as_str(), mode);
+        if session != root.id {
+            assert_eq!(approval.stamp.session, Some(root.id));
+            assert_eq!(approval.stamp.changed_by.as_deref(), Some("session"));
+            assert_eq!(approval.stamp.origin.as_deref(), Some("inheritance"));
+        }
     }
 }
 

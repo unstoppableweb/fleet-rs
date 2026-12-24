@@ -993,6 +993,8 @@ pub enum ResponseBody {
     SessionRoute(Option<SessionRoute>),
     /// Answer to `list_plugins` and `add_marketplace`.
     Plugins(Vec<PluginEntry>),
+    ExtensionApprovals(fleet_core::plugins::ApprovalPage),
+    ExtensionApprovalEdited(String),
     /// Answer to `add_plugin`.
     Plugin(PluginEntry),
     /// Answer to `preview_marketplace`.

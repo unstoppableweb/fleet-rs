@@ -1339,6 +1339,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("clear_mcp_server_secret", Routing),
         // 3. Code that loads into the person's sessions.
         ("add_plugin", Code),
+        ("list_extension_approvals", Code),
+        ("edit_extension_approval", Code),
         ("remove_plugin", Code),
         ("update_plugin", Code),
         ("add_marketplace", Code),

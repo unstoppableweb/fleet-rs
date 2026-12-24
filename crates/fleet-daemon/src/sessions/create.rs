@@ -1271,9 +1271,11 @@ impl Env {
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                 }
             });
-            self.deps
-                .plugins
-                .put_session_selection_for_target(
+            crate::plugins::attributed(
+                ctx,
+                session.parent,
+                "inheritance",
+                Box::pin(self.deps.plugins.put_session_selection_for_target(
                     id,
                     project_id,
                     crate::plugins::Target::for_harness(&session.harness),
@@ -1281,8 +1283,9 @@ impl Env {
                         selection,
                         generation: 0,
                     },
-                )
-                .await?;
+                )),
+            )
+            .await?;
             let row = if let Some(admission) = lineage.and_then(|lineage| lineage.admission.clone())
             {
                 WriteCmd::BrokerDelivery(Box::new(
