@@ -930,7 +930,10 @@ pub async fn path_for_admin(mirror: &Path, name: &str) -> io::Result<Option<Path
         {
             Ok(None)
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            let error = format!("registration {name}: {e}");
+            Err(io::Error::new(e.kind(), error))
+        }
     }
 }
 
