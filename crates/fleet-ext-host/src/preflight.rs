@@ -48,6 +48,7 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), Failure> {
     let malformed = |_| Failure::Compile;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(malformed)? {
+            Payload::UnknownSection { .. } => return Err(Failure::Compile),
             Payload::ModuleSection { .. } => in_module = true,
             Payload::End(_) if in_module => in_module = false,
             Payload::ComponentSection { .. } => {
