@@ -2036,17 +2036,18 @@ impl Kernel {
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
         let mut list = self.local_read_guard(ctx, &body, &self.deps.shutdown);
-        Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
+        self.handle_with_create_id(ctx, body, None, None, list.as_mut())
+            .await
     }
 
-    pub(crate) async fn handle_with_create_id(
+    pub(crate) fn handle_with_create_id(
         &self,
         ctx: &RequestCtx,
         body: RequestBody,
         create_id: Option<SessionId>,
         lifecycle_caller: Option<&Caller>,
         list: Option<&mut LocalReadGuard>,
-    ) -> ServiceResult<ResponseBody> {
+    ) -> impl Future<Output = ServiceResult<ResponseBody>> {
         use RequestBody as R;
         use fleet_protocol::handshake::ClientKind;
         let origin = match &body {
@@ -2059,12 +2060,8 @@ impl Kernel {
                 _ => "other",
             },
         };
-        crate::plugins::attributed(
-            ctx,
-            origin,
-            self.dispatch(ctx, body, create_id, lifecycle_caller, list),
-        )
-        .await
+        let work = Box::pin(self.dispatch(ctx, body, create_id, lifecycle_caller, list));
+        crate::plugins::attributed(ctx, origin, work)
     }
 
     async fn dispatch(

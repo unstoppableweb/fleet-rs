@@ -70,17 +70,13 @@ tokio::task_local! {
     static SOURCE: (&'static str, Option<SessionId>, &'static str);
 }
 
-pub(crate) async fn attributed<F: Future>(
+pub(crate) fn attributed<F: Future>(
     ctx: &crate::ctx::RequestCtx,
     origin: &'static str,
     work: F,
-) -> F::Output {
-    SOURCE
-        .scope(
-            (ctx.caller.kind(), ctx.caller.session().copied(), origin),
-            work,
-        )
-        .await
+) -> impl Future<Output = F::Output> {
+    let source = (ctx.caller.kind(), ctx.caller.session().copied(), origin);
+    SOURCE.scope(source, work)
 }
 
 fn stamp(approval: &mut ExtensionConsent, previous: Option<&ExtensionConsent>, activated: bool) {
@@ -1520,7 +1516,7 @@ impl PluginService {
         drop(guard);
         match scope {
             SelectionScope::Project(project) => {
-                self.catalogs.announce(Catalog::ProjectPlugins { project })
+                self.catalogs.announce(Catalog::ProjectPlugins { project });
             }
             SelectionScope::Session(session) => {
                 if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
@@ -3083,13 +3079,10 @@ mod tests {
             manifest(&dir, "api='0.1'\ngrants=['tools']");
             service.update("checklist").await.unwrap();
             let stale = service.project_selection(project).await.unwrap();
-            assert!(
-                !stale.selection.extensions[0].matches(&service.get("checklist").await.unwrap())
-            );
-            assert_eq!(
-                stale.selection.extensions[0].stamp.origin.as_deref(),
-                Some("catalog")
-            );
+            let restored = service.get("checklist").await.unwrap();
+            let previous = &stale.selection.extensions[0];
+            assert!(!previous.matches(&restored));
+            assert_eq!(previous.stamp.origin.as_deref(), Some("catalog"));
             assert_eq!(
                 to_value(stale.selection).unwrap()["extensions"][0]["stale"],
                 true
@@ -3099,10 +3092,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert!(
-                valid().await.unwrap().selection.extensions[0]
-                    .matches(&service.get("checklist").await.unwrap())
-            );
+            assert!(valid().await.unwrap().selection.extensions[0].matches(&restored));
             let mut extended = to_value(&approved).unwrap();
             extended["selection"]["extensions"][0]["restriction"] = json!(true);
             service
@@ -3118,10 +3108,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert!(
-                valid().await.unwrap().selection.extensions[0]
-                    .matches(&service.get("checklist").await.unwrap())
-            );
+            assert!(valid().await.unwrap().selection.extensions[0].matches(&restored));
             kernel.shutdown().await;
         }
 

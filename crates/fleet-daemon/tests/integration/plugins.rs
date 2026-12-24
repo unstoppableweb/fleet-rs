@@ -1485,6 +1485,7 @@ async fn approval_switch_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_scope() {
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
     use fleet_protocol::RequestBody as Request;
     use serde_json::{json, to_value};
 
@@ -1620,7 +1621,6 @@ async fn consent_scope() {
         mode(service.project_selection(project).await.unwrap().selection),
         "panel_only"
     );
-    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
     let rows = approvals(kernel, &person).await.rows;
     let project_row =
         |row: &fleet_core::plugins::ApprovalRow| row.key.scope == ApprovalScope::Project(project);

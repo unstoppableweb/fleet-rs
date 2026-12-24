@@ -1947,8 +1947,6 @@ impl RequestBody {
         "test_endpoint",
         "get_session_route",
         "list_plugins",
-        "list_extension_approvals",
-        "edit_extension_approval",
         "add_plugin",
         "remove_plugin",
         "add_marketplace",
@@ -2045,6 +2043,8 @@ impl RequestBody {
         "background_job",
         "call_session_mcp_tool",
         "github_pr_view",
+        "list_extension_approvals",
+        "edit_extension_approval",
     ];
 
     /// Whether `method` names a request this build knows.

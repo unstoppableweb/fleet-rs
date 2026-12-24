@@ -6405,18 +6405,26 @@ fn consent_json() {
     let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
     let id = session["id"].as_str().unwrap();
     let change = |flag, value: &str| fleet.json(&["session", "plugins", id, flag, value]);
-    let info = change("--enable-extension", &review);
+    let mut info = change("--enable-extension", &review);
     assert_eq!(info["session"], id);
+    let time = &info["selection"]["extensions"][0]["changed_at"];
+    assert!(time.is_number());
     assert_eq!(
         info["selection"]["extensions"],
         serde_json::json!([{
-            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared"
+            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared",
+            "changed_at":time, "changed_by":"person", "origin":"cli"
         }])
     );
     assert_eq!(info["selection"]["enabled"], serde_json::json!([]));
     let text = fleet.ok(&["session", "plugins", id]);
     assert!(text.contains("inactive"), "{text}");
     let enabled = change("--enable", "notes");
+    let current = &enabled["selection"]["extensions"][0];
+    let listed = fleet.json(&["plugin", "approvals"]);
+    assert_eq!(listed[0]["approval"], *current);
+    assert!(current["changed_at"].is_number());
+    info["selection"]["extensions"][0]["changed_at"].clone_from(&current["changed_at"]);
     let text = fleet.ok(&["session", "plugins", id]);
     assert!(
         text.contains("approved") && !text.contains("inactive"),
