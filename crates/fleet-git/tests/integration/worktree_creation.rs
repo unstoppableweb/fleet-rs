@@ -37,12 +37,19 @@ async fn disconnect_checkout(fx: &common::Fixture) -> Result<std::path::PathBuf>
 
 async fn interrupted_add(mode: &str, existing: bool) -> Result<()> {
     let fx = fixture().await?;
-    let offline = if mode == "fail" && !existing {
+    let back = mode.starts_with("back");
+    let offline = if back || (mode == "fail" && !existing) {
         Some(disconnect_checkout(&fx).await?)
     } else {
         None
     };
-    let path = fx.path("wt/interrupted");
+    let path = fx.path(if back { "wt/offline" } else { "wt/interrupted" });
+    if mode == "back-relative" {
+        // With Git's own lock, only the relative link keeps the checkout.
+        let admin = fx.mirror.join("worktrees/offline");
+        std::fs::write(admin.join("gitdir"), "../../../../wt/offline/.git\n")?;
+        std::fs::write(admin.join("locked"), "initializing")?;
+    }
     let original_tip = git(&fx.mirror, &["rev-parse", BASE])?;
     if existing {
         git(&fx.mirror, &["branch", "fleet/interrupted", BASE])?;
@@ -58,6 +65,7 @@ async fn interrupted_add(mode: &str, existing: bool) -> Result<()> {
     // Make real git metadata and a checkout, then model a crash during checkout.
     let body = r#"
 case "$*" in *" worktree add "*)
+    case "$MODE" in back*) mv "$HELD" "$CHECKOUT"; echo $$ > "$STARTED"; sleep 300;; esac
     git "$@" || exit $?
     git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
     case "$MODE" in cancel|timeout)
@@ -94,6 +102,7 @@ exec git "$@"
             ("MODE".into(), mode.into()),
             ("KEEP_OID".into(), keep_oid.clone().into()),
             ("HELPER".into(), fx.path("helper").into_os_string()),
+            ("HELD".into(), fx.path("held").into_os_string()),
         ];
     });
     let task = tokio::spawn({
@@ -121,7 +130,7 @@ exec git "$@"
     })
     .await?;
     assert!(started.exists(), "wrapper must reach checkout");
-    if mode == "cancel" {
+    if back || mode == "cancel" {
         task.abort();
         let Err(error) = task.await else {
             bail!("checkout was not cancelled")
@@ -138,6 +147,11 @@ exec git "$@"
     // The background creator holds the repo lock through rollback. Acquiring
     // it is the completion signal, without repeatedly starting Git during cleanup.
     let _rollback_done = tokio::time::timeout(SIGNAL_WAIT, runner.lock_repo(&fx.mirror)).await?;
+    if back {
+        let staged = git(&path, &["show", ":README"]).ok();
+        assert_eq!(staged.as_deref(), Some("staged"), "{mode}: all must stay");
+        return Ok(());
+    }
     let entries = worktree::list(&runner, &fx.mirror, P).await?;
     let branch_exists = git(
         &fx.mirror,
@@ -190,6 +204,10 @@ async fn timed_out_creation_rolls_back() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_creation_rolls_back() -> Result<()> {
     interrupted_add("cancel", false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_creation_keeps_a_returned_relative_checkout() -> Result<()> {
+    interrupted_add("back-relative", true).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reattach_keeps_existing_branch() -> Result<()> {
