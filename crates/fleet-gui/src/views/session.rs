@@ -2481,7 +2481,7 @@ impl SessionView {
             // A soft lower edge while text continues below it.
             let soft = cx.global::<Theme>().bg_primary.opacity(0.7);
             let more = canvas(
-                |_, _, window| window.content_mask().bounds,
+                |_, window, _| window.content_mask().bounds,
                 move |end, mut edge, window, _| {
                     let below = end.bottom() - edge.bottom();
                     edge.origin.y = edge.bottom() - below.clamp(px(0.), px(12.));
