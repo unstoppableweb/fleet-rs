@@ -1004,6 +1004,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
   Keep them with the `git branch <name> <commit>` command in the message, then try again.
   `--force` can discard uncommitted work. Confirm with the user first.
+  If a daemon stop interrupts a create or a removal, files at the path stay and the worktree is
+  `failed` with the path in its reason. Run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").

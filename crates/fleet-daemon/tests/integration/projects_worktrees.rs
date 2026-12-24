@@ -1864,6 +1864,75 @@ async fn removal_retry_only_deletes_the_row_when_the_checkout_returns() -> TestR
     Ok(())
 }
 
+/// A removal whose row could not be deleted, and whose checkout then came
+/// back with an ignored file in it. Returns the row and that file.
+async fn returned_after_removal(env: &Env) -> TestResult<(Worktree, PathBuf)> {
+    let source = env.source("repo", 2)?;
+    std::fs::write(source.join(".gitignore"), ".env\n")?;
+    git(&source, &["add", ".gitignore"])?;
+    git(&source, &["commit", "-qm", "ignore .env"])?;
+    let project = env.add_project(&source).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let held = wt.path.with_extension("held");
+    std::fs::rename(&wt.path, &held)?;
+    let db = rusqlite::Connection::open(&env.paths.db)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+         BEGIN SELECT RAISE(ABORT, 'test refused delete'); END;",
+    )?;
+    let refused = env.kernel.worktrees.remove(wt.id, false).await;
+    let error = refused.err().ok_or("DELETE must fail")?;
+    assert!(error.message.contains("test refused delete"), "{error:?}");
+    db.execute_batch("DROP TRIGGER refuse_delete")?;
+    std::fs::rename(held, &wt.path)?;
+    let secret = wt.path.join(".env");
+    std::fs::write(&secret, "mine")?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
+    Ok((wt, secret))
+}
+
+/// Waits until recovery has settled a row that was left in flight.
+async fn settled(kernel: &Kernel, id: WorktreeId) -> TestResult {
+    eventually("the row is settled", || async {
+        !matches!(
+            kernel.worktrees.get(id).await.map(|row| row.state),
+            Ok(WorktreeState::Creating { .. } | WorktreeState::Removing { .. })
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restart_keeps_a_checkout_that_returned_after_its_removal() -> TestResult {
+    let env = Env::new().await?;
+    let (wt, secret) = returned_after_removal(&env).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    assert_eq!(
+        std::fs::read_to_string(&secret).ok().as_deref(),
+        Some("mine"),
+        "the returned checkout must stay after a restart"
+    );
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    let kept = format!("checkout kept at {}", wt.path.display());
+    assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&kept)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_removal_finishes_the_row_cleanup() -> TestResult {
+    for force in [false, true] {
+        let env = Env::new().await?;
+        let (wt, secret) = returned_after_removal(&env).await?;
+        let svc = &env.kernel.worktrees;
+        let second = svc.remove(wt.id, force).await;
+        assert!(second.is_ok(), "the second removal is stuck: {second:?}");
+        assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
+        assert_eq!(std::fs::read_to_string(secret)?, "mine");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn removal_of_missing_checkout_stays_row_only() -> TestResult {
     let env = Env::new().await?;
@@ -2379,23 +2448,24 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
         matches!(state_of(ghost.id).await, Ok(WorktreeState::Failed { reason }) if reason == "interrupted")
     })
     .await?;
-    // Creating with a partial dir -> Failed, partial dir deleted.
+    // Creating with a dir that Git did not link -> Failed, the dir stays.
+    let kept = |path: &Path| format!("files kept at {}", path.display());
     eventually("partial failed", || async {
-        matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { .. }))
+        matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { reason }) if reason.contains(&kept(&partial.path)))
     })
     .await?;
-    assert!(!partial.path.exists(), "partial checkout cleaned up");
+    assert!(partial.path.join("sub/half.txt").exists());
     // Creating but the checkout is complete and registered -> Ready.
     eventually("complete ready", || async {
         matches!(state_of(complete.id).await, Ok(WorktreeState::Ready))
     })
     .await?;
-    // Removing -> removal finished: row gone, checkout gone.
-    eventually("removal finished", || async {
-        matches!(state_of(finishing.id).await, Err(e) if e.code == ErrorCode::NotFound)
+    // Removing, checkout still there -> Failed, the checkout stays.
+    eventually("removal failed", || async {
+        matches!(state_of(finishing.id).await, Ok(WorktreeState::Failed { reason }) if reason.contains("removal interrupted"))
     })
     .await?;
-    assert!(!finishing.path.exists());
+    assert!(finishing.path.join("README").exists());
     // Untouched Ready worktree stays Ready; trash reaped.
     assert_eq!(state_of(keep.id).await?, WorktreeState::Ready);
     eventually("trash reaped", || async {
@@ -2404,13 +2474,14 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
     .await?;
     assert_eq!(
         kernel.worktrees.count(),
-        4,
-        "keep + complete + failed ghost and partial"
+        5,
+        "keep + complete + failed ghost, partial and finishing"
     );
     // Failed rows can be cleaned up like any other.
-    for id in [ghost.id, partial.id] {
-        kernel.worktrees.remove(id, false).await?;
+    for (id, force) in [(ghost.id, false), (partial.id, true), (finishing.id, false)] {
+        kernel.worktrees.remove(id, force).await?;
     }
+    assert!(!partial.path.exists() && !finishing.path.exists());
     assert_eq!(kernel.worktrees.count(), 2, "keep + complete");
     Ok(())
 }
@@ -2946,6 +3017,69 @@ async fn retried_create_after_refused_rollback_leaves_the_path_alone() -> TestRe
     assert_eq!(std::fs::read_to_string(marker)?, "mine");
     assert_eq!(retry.expect_err("original refusal"), error);
     assert_eq!(svc.count(), 0);
+    Ok(())
+}
+
+/// A create is refused because a person's folder is at its path, and the store
+/// refuses to delete the row. The next start keeps that folder.
+#[tokio::test]
+async fn restart_keeps_files_at_the_path_of_an_interrupted_create() -> TestResult {
+    let mut lost = Vec::new();
+    for kind in ["plain folder", "own repository"] {
+        let env = Env::new().await?;
+        let project = env.add_project(&env.source("repo", 2)?).await?;
+        let db = rusqlite::Connection::open(&env.paths.db)?;
+        db.execute_batch(
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'test refused rollback'); END;",
+        )?;
+        let mut sub = env.subscribe()?;
+        let lock = env.kernel.deps.git.lock_repo(&project.mirror_path).await;
+        let occupy = async {
+            let event = expect(&mut sub, "reserved row", |event| {
+                matches!(event, EventBody::WorktreeUpserted(_))
+            })
+            .await?;
+            let EventBody::WorktreeUpserted(row) = &*event else {
+                return Err("not a worktree event".into());
+            };
+            std::fs::create_dir(&row.path)?;
+            if kind == "own repository" {
+                git(&row.path, &["init", "-q"])?;
+            }
+            std::fs::write(row.path.join("personal.txt"), "mine")?;
+            drop(lock);
+            Ok::<_, Box<dyn std::error::Error>>(row.clone())
+        };
+        let ctx = Env::ctx(None);
+        let slug = Slug::parse("reserved");
+        let create = env
+            .kernel
+            .worktrees
+            .create(&ctx, project.id, slug, None, None);
+        let (refused, row) = tokio::join!(create, occupy);
+        let row = row?;
+        let error = refused.expect_err("occupied path");
+        assert!(error.message.contains("path already exists"), "{error:?}");
+        db.execute_batch("DROP TRIGGER refuse_delete")?;
+        drop(db);
+        let personal = row.path.join("personal.txt");
+        assert_eq!(std::fs::read_to_string(&personal)?, "mine");
+
+        let (kernel, _paths, _tmp) = restart(env).await?;
+        settled(&kernel, row.id).await?;
+        if std::fs::read_to_string(&personal).ok().as_deref() != Some("mine") {
+            lost.push(kind);
+            continue;
+        }
+        let state = kernel.worktrees.get(row.id).await?.state;
+        let kept = format!("files kept at {}", row.path.display());
+        assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&kept)));
+    }
+    assert!(
+        lost.is_empty(),
+        "files at the path must stay after a restart: {lost:?}"
+    );
     Ok(())
 }
 

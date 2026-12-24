@@ -919,7 +919,7 @@ impl Inner {
         }
         .await;
         if let Err(error) = recovered {
-            // Never discard_partial: the directory contains the warm build cache.
+            // The directory stays: it contains the warm build cache.
             if !self
                 .state
                 .read()
