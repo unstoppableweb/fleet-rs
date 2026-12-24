@@ -775,6 +775,102 @@ async fn remove_project_refused_while_worktrees_exist() -> TestResult {
     Ok(())
 }
 
+/// The mirror holds the only copy of what a removed worktree leaves behind.
+#[tokio::test]
+async fn project_removal_keeps_work_that_only_the_mirror_holds() -> TestResult {
+    use fleet_core::model::LocalWorkKind as Kind;
+    for (kind, commits) in [
+        (Kind::Branch, 1),
+        (Kind::Tag, 1),
+        (Kind::Stash, 2),
+        (Kind::DetachedCommit, 1),
+        (Kind::StagedFile, 0),
+    ] {
+        let env = Env::new().await?;
+        let project = env.add_project(&env.source("repo", 2)?).await?;
+        let wt = env.create_wt(project.id).await?.worktree;
+        std::fs::write(wt.path.join("README"), "mine")?;
+        let steps: &[&[&str]] = match kind {
+            Kind::Branch => &[&["commit", "-qam", "mine"]],
+            Kind::Tag => &[
+                &["checkout", "-q", "--detach"],
+                &["commit", "-qam", "mine"],
+                &["tag", "v9"],
+            ],
+            Kind::Stash => &[&["stash", "-q"]],
+            Kind::DetachedCommit => &[&["checkout", "-q", "--detach"], &["commit", "-qam", "mine"]],
+            _ => &[&["add", "README"]],
+        };
+        for step in steps {
+            git(&wt.path, step)?;
+        }
+        // These two are only in the registration of a checkout that is offline.
+        let offline = wt.path.with_extension("offline");
+        let (dir, version) = match kind {
+            Kind::Branch => (&project.mirror_path, format!("{}:README", wt.branch)),
+            Kind::Tag => (&project.mirror_path, "v9:README".to_owned()),
+            Kind::Stash => (&project.mirror_path, "refs/stash:README".to_owned()),
+            Kind::DetachedCommit => (&offline, "HEAD:README".to_owned()),
+            _ => (&offline, ":README".to_owned()),
+        };
+        if *dir == offline {
+            std::fs::rename(&wt.path, &offline)?;
+        }
+        env.kernel.worktrees.remove(wt.id, false).await?;
+
+        let id = project.id;
+        let person = client_ctx(ClientKind::Cli, "fleet", "0");
+        let mut agent = client_ctx(ClientKind::Cli, "fleet", "0");
+        agent.caller = Caller::Session(SessionCaller {
+            session: None,
+            harness: None,
+            evidence: Evidence::Tree,
+        });
+        for (ctx, force) in [(&person, false), (&agent, false), (&agent, true)] {
+            let request = RequestBody::RemoveProject { id, force };
+            let refused = env.kernel.handle(ctx, request).await.unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+            let [work] = &refused.local_work[..] else {
+                panic!("{kind:?}: {refused:?}");
+            };
+            assert_eq!((work.kind, work.commits), (kind, commits));
+            assert!(refused.message.contains(&work.name), "{refused:?}");
+            assert_eq!(git(dir, &["show", &version])?, "mine", "{kind:?}");
+            assert!(env.kernel.projects.get(id).await.is_ok());
+        }
+        let request = RequestBody::RemoveProject { id, force: true };
+        env.kernel.handle(&person, request).await?;
+        assert!(!project.mirror_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_removal_takes_pushed_work_but_not_an_unreadable_mirror() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    std::fs::write(wt.path.join("README"), "mine")?;
+    git(&wt.path, &["commit", "-qam", "mine"])?;
+    git(
+        &wt.path,
+        &["push", "-q", "origin", "HEAD:refs/heads/pushed"],
+    )?;
+    env.kernel.worktrees.remove(wt.id, false).await?;
+
+    let broken = project.mirror_path.join("refs/heads/broken");
+    std::fs::write(&broken, "not a commit\n")?;
+    let refused = env.kernel.projects.remove(project.id).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(refused.message.contains("could not check"), "{refused:?}");
+    assert!(env.kernel.projects.get(project.id).await.is_ok());
+
+    std::fs::remove_file(&broken)?;
+    env.kernel.projects.remove(project.id).await?;
+    assert!(!project.mirror_path.exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn periodic_fetch_picks_up_new_upstream_commits() -> TestResult {
     let env = Env::with_config(DaemonConfig {
@@ -1542,22 +1638,25 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 async fn removal_rechecks_status_before_moving_the_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
-    for broken in [false, true] {
+    for expected in ["late.txt", "status", "submodule data"] {
         let wt = env.create_wt(project.id).await?.worktree;
         let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
+        let admin = git(&wt.path, &["rev-parse", "--absolute-git-dir"])?;
         let (order, waits) = env.kernel.worktrees.hold_order(project.id).await;
         let kernel = Arc::clone(&env.kernel);
         let removal = tokio::spawn(async move { kernel.worktrees.remove(wt.id, false).await });
         eventually("checkout checked", || async { waits() }).await?;
-        let saved = wt.path.join("late.txt");
+        let mut saved = wt.path.join("late.txt");
+        if expected == "submodule data" {
+            saved = Path::new(&admin).join("modules");
+        }
         std::fs::write(&saved, "keep")?;
-        if broken {
+        if expected == "status" {
             std::fs::write(wt.path.join(index), "bad index")?;
         }
         drop(order);
         let err = removal.await?.expect_err("checkout must stay in place");
         assert_eq!(err.code, ErrorCode::Conflict);
-        let expected = if broken { "status" } else { "late.txt" };
         assert!(err.message.contains(expected), "{err:?}");
         assert_eq!(std::fs::read_to_string(saved)?, "keep");
         assert_eq!(env.kernel.worktrees.get(wt.id).await?.state, wt.state);
@@ -1818,7 +1917,7 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    assert_eq!(commands, ["status", "ls-files", "status"]);
+    assert_eq!(commands, ["status", "ls-files", "ls-files", "status"]);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;

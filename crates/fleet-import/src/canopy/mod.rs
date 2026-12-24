@@ -29,6 +29,10 @@ use self::files::{Loaded, Notes, read_versioned};
 use self::model::{McpIndex, WorkspaceIndex, WorkspaceKind};
 use crate::source::{DetectEnv, ImportSource, ScanError, SourceItem, SourceScan, WorktreeLabels};
 
+#[cfg(windows)]
+pub use self::projects::{
+    WINDOWS_GIT_CONFIG_ERROR, verify_windows_git_entry_with, windows_checkout_refusal,
+};
 pub use mcp::MAX_WRAPPER_LEDGER_BYTES;
 
 /// Reads importer-owned `canopy-mcp-*` wrappers from fleet's staging area and
@@ -697,7 +701,7 @@ mod win_tests {
         )
     }
 
-    fn create_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+    pub(super) fn create_junction(link: &Path, target: &Path) -> std::io::Result<()> {
         let link = link.to_string_lossy().replace('/', r"\");
         let target = target.to_string_lossy().replace('/', r"\");
         let status = Command::new("cmd.exe")

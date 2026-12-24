@@ -358,6 +358,8 @@ pub mod feature {
     /// `config.toml` says, fixed for the daemon's life.
     pub const CLAUDE_SETTING_SOURCES: &str = "claude.setting_sources";
 
+    /// `remove_project` refuses to delete local work, and honours `force`.
+    pub const REMOVE_PROJECT_FORCE: &str = "remove_project.force";
     /// `update_project` honours `source` (a git URL of the same repository).
     pub const UPDATE_PROJECT_SOURCE: &str = "update_project.source";
     /// `update_project` accepts an explicit opt-in for unrelated source history.
@@ -560,6 +562,7 @@ pub mod feature {
     /// Every feature this build serves.
     pub const ALL: &[&str] = &[
         ADD_PROJECT_SEED_FROM,
+        REMOVE_PROJECT_FORCE,
         UPDATE_PROJECT_SOURCE,
         UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY,
         RETRY_PROJECT_DEFAULT_BRANCH,
