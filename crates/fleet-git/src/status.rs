@@ -444,7 +444,7 @@ pub(crate) const OPEN_OPERATIONS: [(&str, &str); 9] = [
 /// The open Git operation in a checkout, and the commands that end it.
 fn open_operation(checkout: &Path) -> Option<String> {
     let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(checkout) else {
-        return Some("Fleet cannot find its Git registration".into());
+        return Some("could not check for an open Git operation: no Git registration".into());
     };
     let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let there = |name: &str| !dir.join(name).symlink_metadata().is_err_and(missing);

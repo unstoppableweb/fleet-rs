@@ -5505,6 +5505,7 @@ updates instead:
   e.g. `references/` or `node_modules/` (≤ 16 relative paths, no `..`,
   never `.git`).
   A file or a link with a kept name stays, too, also with force. In a recycled checkout, a new file that a program writes between the last check and `clean` goes away.
+  Without force, a retry and a recovery run no `clean`, so empty folders stay.
 
   **Warm pool and pruning:** `Project.reuse.warm_pool = N` is a hint, never a
   deletion. Fleet removes nothing for it. `worktree_hints` (one read of the
