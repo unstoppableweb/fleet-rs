@@ -404,6 +404,9 @@ async fn status_snapshot(
     if !extra.is_empty() && !complete {
         return Err(GitError::InvalidInput("incomplete git status".into()));
     }
+    if !extra.is_empty() {
+        refuse_unseen_changes(runner, worktree, &out.stderr).await?;
+    }
     st.observed_at = Some(started);
     if st.branch.is_none() {
         // Detached: say which branch a rebase in progress returns to. A few
@@ -415,6 +418,56 @@ async fn status_snapshot(
             .flatten();
     }
     Ok((st, out.stdout))
+}
+
+/// Refuses what a status before a deletion does not name: a folder that Git
+/// cannot read, and a changed file that Git is told not to look at. Only reads. A
+/// marked file that is not there is no change: a sparse checkout has many.
+async fn refuse_unseen_changes(
+    git: &GitRunner,
+    path: &Path,
+    warnings: &[u8],
+) -> Result<(), GitError> {
+    let warnings = String::from_utf8_lossy(warnings);
+    let unread = |line: &&str| line.starts_with("warning: could not open directory");
+    let refuse = |why| Err(GitError::RemovalRefused(why));
+    if let Some(line) = warnings.lines().find(unread) {
+        return refuse(format!("Git cannot read a folder in it: {line}"));
+    }
+    let call = |args: &'static str| worktree_call(path, Priority::Interactive, args.split(' '));
+    let index = git.run(call("ls-files -s -v -z")).await?.stdout;
+    let root = path.to_owned();
+    // `<tag> <mode> <object> <stage>\t<name>`: `S` is skip-worktree, a small letter
+    // is assume-unchanged. A name that is not UTF-8 fails in `hash-object`.
+    let marked = move |record: &str| {
+        let (head, name) = record.split_once('\t')?;
+        let mark = head.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase());
+        let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let found = || root.join(name).symlink_metadata();
+        let there = || name.contains('\u{fffd}') || !found().is_err_and(missing);
+        let object = head.split(' ').nth(2)?;
+        (mark && there()).then(|| (object.to_owned(), name.to_owned()))
+    };
+    let marked = tokio::task::spawn_blocking(move || {
+        let index = String::from_utf8_lossy(&index);
+        index.split('\0').filter_map(marked).collect::<Vec<_>>()
+    });
+    let marked = marked.await;
+    let marked = marked.map_err(|e| GitError::io("marked files", std::io::Error::other(e)))?;
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let (objects, names): (Vec<_>, Vec<_>) = marked.into_iter().unzip();
+    let hashes = call("hash-object --stdin-paths").stdin(names.join("\n").into_bytes());
+    let hashes = git.run(hashes).await?.stdout;
+    let mut hashes = hashes.split(|byte| *byte == b'\n');
+    let changed = |(_, object): &(&String, String)| hashes.next() != Some(object.as_bytes());
+    let changed = names.iter().zip(objects).filter(changed);
+    let names: Vec<_> = changed.map(|(name, _)| name).take(5).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    refuse(format!("Git is told not to look at changes in: {names:?}"))
 }
 
 async fn committed_delta(

@@ -1013,7 +1013,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
-  It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
+  It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch,
+  when Git cannot read a folder, or when a file marked `skip-worktree` or `assume-unchanged` changed.
   Keep them with the `git branch <name> <commit>` command in the message, then try again.
   `--force` can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
