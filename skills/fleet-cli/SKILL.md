@@ -2267,7 +2267,7 @@ Sign in with the same account to use the raise again. A new raise replaces it. S
 `ask` is the default. A Slack message can read files. Edits and untrusted commands need approval.
 `accept_edits` permits edits and commands in the workspace without approval.
 With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.
-Everyone who can start a turn from your Slack channel gets this level.
+Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
 With `--json`, a successful change to `accept_edits` or `full_access` prints this warning on stderr only.
 Stdout contains one settings object.
 Fleet checks the hosted Slack client, not the Slack author.

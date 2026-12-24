@@ -11998,6 +11998,7 @@ It sends a device update when the name changes.
   Slack, Telegram and Discord settings (off, no worktree or model by default).
   A missing or unknown Slack `permission_mode` means `ask`. The daemon keeps other channels' values unchanged.
   A raise to `accept_edits` or `full_access` requires sign-in. The record binds one raise to that Canopy account.
+  A permission change takes effect at its account check. A sign-out during its write acts like a sign-out after it: the raise is stored for that account and is not active.
   Other accounts and signed-out users get `ask`. The original account keeps the raise until the person replaces or clears it.
   Messaging responses show the effective Slack mode, not the account ID.
   A channel needs the master switch, its own switch and a worktree.
@@ -12444,7 +12445,7 @@ controller code over the stub relay.
   `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
   `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access` changes only the Slack mode.
   With `full_access`, a Slack message that reaches this computer can run any command with the user's account without approval.
-  Everyone who can start a turn from your Slack channel gets this level.
+  Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.

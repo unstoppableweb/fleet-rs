@@ -96,7 +96,6 @@ fn setting<T>(value: Option<T>, clear: bool) -> Change<T> {
 
 async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Result<()> {
     use MessagingChannel::{Discord, Slack, Telegram};
-    use fleet_core::remote::MessagingMode;
 
     let mut raise = false;
     let change = match command {
@@ -112,7 +111,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
             if channel != Slack {
                 bail!("Only Slack accepts --permission-mode.");
             }
-            raise = permission_mode != MessagingMode::Ask;
+            raise = permission_mode != fleet_core::remote::MessagingMode::Ask;
             Some(MessagingChange::PermissionMode {
                 channel: PermissionChannel::Slack,
                 permission_mode,
@@ -139,7 +138,8 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
     };
     if ctx.json {
         if raise {
-            note("Everyone who can start a turn from your Slack channel gets this level.");
+            let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
+            note(warning);
         }
         return json(&settings).map_err(Into::into);
     }

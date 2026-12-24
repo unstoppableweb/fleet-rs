@@ -584,7 +584,7 @@ pub(crate) const MESSAGING_NOTE: &str = "\
 Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.\n\
 Turning it ON again resumes channels whose own switch is ON and that have a worktree.\n\
 Only Slack can deliver messages. The permission mode applies to new chats and limits each send.\n\
-Everyone who can start a turn from your Slack channel gets this level.";
+Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
 
 /// `fleet remote`.
 #[derive(Debug, Subcommand)]
@@ -652,10 +652,10 @@ pub(crate) enum MessagingCommand {
         /// ask: A Slack message can read files. Edits and untrusted commands need approval.
         ///
         /// accept_edits: A Slack message can edit files and run commands in the workspace without approval.
-        /// Everyone who can start a turn from your Slack channel gets this level.
+        /// Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
         ///
         /// full_access: A Slack message that reaches this computer can run any command with your account without approval.
-        /// Everyone who can start a turn from your Slack channel gets this level.
+        /// Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
         #[arg(long, value_parser = messaging_mode, value_name = "ask|accept_edits|full_access",
             conflicts_with_all = ["enabled", "worktree", "clear_worktree", "model", "clear_model"])]
         permission_mode: Option<MessagingMode>,

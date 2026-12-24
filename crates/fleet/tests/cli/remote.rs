@@ -99,7 +99,7 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
 fn messaging_raise_names_who_gets_the_level() {
     let (fleet, _stub) = signed_in_person();
     let slack = ["remote", "messaging", "channel", "slack"];
-    let warning = "Everyone who can start a turn from your Slack channel gets this level.";
+    let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
     let mut expected = fleet.json(&["remote", "messaging"]);
     let line = format!("{warning}\n");
     for mode in ["accept_edits", "full_access", "ask"] {

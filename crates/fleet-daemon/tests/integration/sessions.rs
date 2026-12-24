@@ -14991,6 +14991,12 @@ mod leases {
         };
         let row = kernel.sessions.get(first).await.unwrap();
         assert_eq!(row.permission_mode, PermissionMode::Ask);
+        let sessions = &kernel.sessions;
+        let mut req = rig.create_in_worktree(None);
+        req.harness = HarnessRef::new(HarnessKind::Codex);
+        let local = sessions.create(&RequestCtx::internal(), req).await.unwrap();
+        let limits = sessions.autonomy(local.id, local.permission_mode);
+        let thread = local.id.to_string();
         set_slack_mode(kernel, "full_access").await;
         let reply = send("existing", "thread").await.unwrap();
         assert_eq!(reply["entityId"], first.to_string());
@@ -14998,12 +15004,17 @@ mod leases {
         let existing = kernel.sessions.get(first).await.unwrap();
         assert_eq!(existing.permission_mode, PermissionMode::Ask);
         for (mode, level, lower) in [
-            ("full_access", PermissionMode::FullAccess, "accept_edits"),
+            (thread.as_str(), PermissionMode::FullAccess, "accept_edits"),
             ("accept_edits", PermissionMode::AcceptEdits, "ask"),
         ] {
             let reply = send(mode, mode).await.unwrap();
             let id = reply["entityId"].as_str().unwrap().parse().unwrap();
+            assert_ne!(id, local.id, "Slack target outside the thread map");
             let turn = slack_idle(kernel, &reply, None).await;
+            let outside = sessions.get(local.id).await.unwrap();
+            assert_eq!(outside.permission_mode, local.permission_mode);
+            assert_eq!(sessions.autonomy(local.id, outside.permission_mode), limits);
+            assert_eq!(outside.last_turn, local.last_turn);
             let row = kernel.sessions.get(id).await.unwrap();
             assert_eq!(row.permission_mode, level);
             assert_eq!(row.model.as_deref(), Some("small"));
