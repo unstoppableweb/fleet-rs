@@ -1692,6 +1692,7 @@ impl Inner {
                             .run_until_cancelled(store.read(move |db| owner_snapshot(db, child)))
                             .await
                         && owner.phase == OwnerPhase::WaitExpiring
+                        && inner.released_wait(child).await
                         && owner.turn == Some(end.turn)
                         && owner.wait.map(EndEvidence::Waiting) == Some(end.evidence)
                     {
@@ -1844,6 +1845,14 @@ impl Inner {
         }
     }
 
+    async fn released_wait(&self, child: SessionId) -> bool {
+        use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+
+        let read = self.deps.store.read(move |db| wait_expiry_state(db, child));
+        let state = self.deps.shutdown.run_until_cancelled(read).await;
+        matches!(state, Some(Ok(WaitExpiryState::Marked)))
+    }
+
     async fn retry_wait_settlement(
         self: &Arc<Self>,
         record: &Delegation,
@@ -1877,9 +1886,11 @@ impl Inner {
                 continue;
             };
             let owner = snapshot?;
+            let awaiting_close =
+                owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
             let claim = {
-                let state = self.state.lock();
-                let run = state.runs.get(&child).filter(|run| same_run(run))?;
+                let mut state = self.state.lock();
+                let run = state.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let mut end = run.owned_wait?;
                 if self.closing()
                     || end.turn != original.turn
@@ -1899,7 +1910,19 @@ impl Inner {
                     continue;
                 }
                 match owner.phase {
-                    OwnerPhase::Waiting | OwnerPhase::WaitExpiring | OwnerPhase::WaitClosed => {
+                    OwnerPhase::WaitExpiring | OwnerPhase::WaitClosed => {
+                        end.key.revision = owner.key.revision;
+                        if awaiting_close || end.key != owner.key {
+                            continue;
+                        }
+                        run.pending_expiry = Some(end);
+                        run.settlement_pending = false;
+                        let reason = Some("background_wait_timeout".into());
+                        let outcome = Outcome::new(DelegationStatus::Failed, reason);
+                        self.begin_durable_settlement_with(&mut state, child, outcome, Some(end));
+                        return None;
+                    }
+                    OwnerPhase::Waiting => {
                         if owner.key.revision < end.key.revision {
                             continue;
                         }
@@ -1921,7 +1944,10 @@ impl Inner {
                     _ => return None,
                 }
             };
-            let _ = self.restore_continuation(&claim, None).await;
+            if self.restore_continuation(&claim, None).await.is_ok() {
+                let jobs = self.undo_wake_locked(&mut self.state.lock(), child, claim.reservation);
+                self.launch(jobs);
+            }
         }
         None
     }

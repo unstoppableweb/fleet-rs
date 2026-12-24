@@ -11944,6 +11944,15 @@ fn stop_wait(inner: &Arc<Inner>, parent: SessionId, child: SessionId) {
 }
 
 async fn fenced_settlement(status: DelegationStatus) {
+    fenced_settlement_with_expiry(status, false).await;
+}
+
+#[tokio::test]
+async fn cutover_expiry_supersedes_refused_completion() {
+    fenced_settlement_with_expiry(DelegationStatus::Completed, true).await;
+}
+
+async fn fenced_settlement_with_expiry(status: DelegationStatus, expire: bool) {
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
         enable_cutover(&rig).await;
@@ -11981,10 +11990,22 @@ async fn fenced_settlement(status: DelegationStatus) {
         let (trigger, release) = inner.gates.settlement_trigger.arm(parent);
         resume.send(()).unwrap();
         assert!(trigger.await.unwrap());
+        if expire {
+            let proof = inner.state.lock().runs[&parent].owned_wait;
+            inner
+                .sessions
+                .expire_wait(parent, proof, uuid::Uuid::now_v7(), false, || {})
+                .await
+                .unwrap();
+        }
         release.send(()).unwrap();
         published.await.unwrap();
         let result = retry_generation(&rig, root, parent).await;
-        assert_eq!(result.record.status, status);
+        if expire {
+            check_timeout(&rig, root, parent).await;
+        } else {
+            assert_eq!(result.record.status, status);
+        }
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
         assert!(!retry_owner(&rig, parent).await.slot_held);
         if status == DelegationStatus::Completed {
@@ -12020,7 +12041,9 @@ async fn cutover_stop_recovers_unattended_followup_claim() {
 
 async fn stop_before_undo(person: Option<bool>) {
     Box::pin(tokio::time::timeout(WAIT, async {
-        let rig = Rig::new().await;
+        let mut limits = quiet();
+        limits.max_tree_concurrency = 2;
+        let rig = Rig::with(limits).await;
         enable_cutover(&rig).await;
         let root = rig.root().await;
         let inner = rig.inner();
@@ -12074,7 +12097,23 @@ async fn stop_before_undo(person: Option<bool>) {
             };
             rig.kernel.handle(&ctx, stop).await.unwrap();
         }
-        release.send(()).unwrap();
+        if person.is_none() {
+            let args = json!({"agent": "fake:chunks=1", "prompt": "!wait"});
+            let queued = rig.tool(root, "fleet_delegate", args).await;
+            assert_eq!(queued["status"], "queued");
+            let next = queued["delegate"].as_str().unwrap().parse().unwrap();
+            let (started, _) = inner.gates.launched.arm(root);
+            let (ending, commit) = inner.persist.before_settle.arm(parent);
+            release.send(()).unwrap();
+            ending.await.unwrap();
+            assert!(!retry_owner(&rig, parent).await.slot_held);
+            assert!(inner.state.lock().runs[&parent].reservation.is_none());
+            started.await.unwrap();
+            assert!(rig.kernel.sessions.is_live(next));
+            commit.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+        }
         published.await.unwrap();
         let result = retry_generation(&rig, root, parent).await;
         assert_eq!(result.record.status, DelegationStatus::Stopped);
