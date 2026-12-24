@@ -57,6 +57,7 @@ use crate::identity::StartTime;
 use crate::reaper::{Leader, Spawned};
 use crate::spec::{EnvBase, EnvOp, EnvPolicy, SpawnSpec, StdioMode};
 
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 /// Owned handle to a Windows Job Object.
 #[derive(Debug)]
 pub(crate) struct JobHandle(OwnedHandle);
@@ -83,35 +84,32 @@ impl JobHandle {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad job name"));
         }
         let (_own, sid) = hl::user_sid()?;
-        // SAFETY: `sid` is a valid Win32 SID owned by `own`; builds a protected owner-only DACL.
+        // SAFETY: `sid` is a valid Win32 SID owned by `own`; builds a protected owner-only ACL.
         let slen = usize::try_from(unsafe { ws::GetLengthSid(sid) }).unwrap_or(0);
         let bytes = size_of::<ws::ACL>() + size_of::<ws::ACCESS_ALLOWED_ACE>() - 4 + slen;
         let mut buf = vec![0u32; bytes.div_ceil(4)];
         let alen = u32::try_from(buf.len() * 4).unwrap_or(0);
         let mut sd = MaybeUninit::<ws::SECURITY_DESCRIPTOR>::zeroed();
-        let (acl, sdp) = (buf.as_mut_ptr().cast::<ws::ACL>(), sd.as_mut_ptr().cast());
-        let prot = ws::SE_DACL_PROTECTED;
-        // SAFETY: `acl` points to `alen` bytes in `buf`, `sdp` to `sd`, and `sid` is valid.
-        let ok = unsafe {
-            ws::InitializeAcl(acl, alen, 2) != 0
-                && ws::AddAccessAllowedAce(acl, 2, wf::GENERIC_ALL, sid) != 0
-                && ws::InitializeSecurityDescriptor(sdp, 1) != 0
-                && ws::SetSecurityDescriptorDacl(sdp, 1, acl, 0) != 0
-                && ws::SetSecurityDescriptorControl(sdp, prot, prot) != 0
-        };
-        if !ok {
-            return Err(io::Error::last_os_error());
-        }
-        let sa = ws::SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<ws::SECURITY_ATTRIBUTES>()).unwrap_or(0),
-            lpSecurityDescriptor: sdp,
-            bInheritHandle: 0,
-        };
-        let wide: Vec<u16> = OsStr::new(name).encode_wide().chain([0]).collect();
-        // SAFETY: `sa` points to live `sd`/`buf`, `wide` is NUL-terminated, and non-null raw handle is owned.
+        let (acl, sdp) = (buf.as_mut_ptr().cast(), sd.as_mut_ptr().cast());
+        let p = ws::SE_DACL_PROTECTED;
+        let w: Vec<u16> = OsStr::new(name).encode_wide().chain([0]).collect();
+        // SAFETY: `acl`/`sdp`/`sid` are valid live pointers; `w` is NUL-terminated.
         let (job, err) = unsafe {
+            if ws::InitializeAcl(acl, alen, 2) == 0
+                || ws::AddAccessAllowedAce(acl, 2, JOB_OBJECT_QUERY, sid) == 0
+                || ws::InitializeSecurityDescriptor(sdp, 1) == 0
+                || ws::SetSecurityDescriptorDacl(sdp, 1, acl, 0) == 0
+                || ws::SetSecurityDescriptorControl(sdp, p, p) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let sa = ws::SECURITY_ATTRIBUTES {
+                nLength: u32::try_from(size_of::<ws::SECURITY_ATTRIBUTES>()).unwrap_or(0),
+                lpSecurityDescriptor: sdp,
+                bInheritHandle: 0,
+            };
             wf::SetLastError(0);
-            let raw = CreateJobObjectW(&raw const sa, wide.as_ptr());
+            let raw = CreateJobObjectW(&raw const sa, w.as_ptr());
             let err = wf::GetLastError();
             if raw.is_null() {
                 return Err(io::Error::from_raw_os_error(err.cast_signed()));
@@ -127,15 +125,17 @@ impl JobHandle {
     fn configure(handle: OwnedHandle) -> io::Result<Self> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+        let limits_len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
             .map_err(|_| io::Error::other("job limit struct size overflow"))?;
-        // SAFETY: `handle` is valid and `limits` is initialized for `len` bytes.
+        // SAFETY: `handle` is a valid job handle and `limits` points to a
+        // properly initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of length
+        // `limits_len` bytes.
         let ok = unsafe {
             SetInformationJobObject(
                 handle.as_raw_handle().cast(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
-                len,
+                limits_len,
             )
         };
         if ok == 0 {
@@ -182,7 +182,7 @@ fn assign_handle_to_job(job: BorrowedHandle<'_>, process: BorrowedHandle<'_>) ->
     Ok(())
 }
 
-/// Outcome of checking whether a process belongs to any live `fleetd.exe` agents Job Object.
+/// Outcome of checking whether a process belongs to any live daemon agents Job Object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentsJobCheck {
     InJob,
@@ -192,16 +192,13 @@ pub enum AgentsJobCheck {
         reason: &'static str,
     },
 }
-fn unclear(fleetd_pid: Option<u32>, reason: &'static str) -> AgentsJobCheck {
-    AgentsJobCheck::Unclear { fleetd_pid, reason }
-}
 fn open_agents_job(pid: u32, st: StartTime) -> Result<OwnedHandle, u32> {
-    let s = format!(r"Local\fleet-agents-v1-{pid}-{st}");
-    let w: Vec<u16> = OsStr::new(&s).encode_wide().chain([0]).collect();
+    let s = format!("Local\\fleet-agents-v1-{pid}-{st}\0");
+    let w: Vec<u16> = s.encode_utf16().collect();
     // SAFETY: `w` is NUL-terminated; non-null `OpenJobObjectW` result is a fresh owned handle.
     unsafe {
         wf::SetLastError(0);
-        let raw = wj::OpenJobObjectW(4, 0, w.as_ptr());
+        let raw = wj::OpenJobObjectW(JOB_OBJECT_QUERY, 0, w.as_ptr());
         (!raw.is_null())
             .then(|| OwnedHandle::from_raw_handle(raw.cast()))
             .ok_or_else(|| wf::GetLastError())
@@ -212,90 +209,101 @@ fn open_agents_job(pid: u32, st: StartTime) -> Result<OwnedHandle, u32> {
 pub fn agents_job_exists(pid: u32, start_time: StartTime) -> bool {
     open_agents_job(pid, start_time).is_ok()
 }
-fn inspect_fleetd(pid: u32, tgt: HANDLE, own: &hl::TokenIdentity) -> Option<AgentsJobCheck> {
-    let (mut sync, access) = (true, wt::PROCESS_QUERY_LIMITED_INFORMATION);
-    // SAFETY: `OpenProcess` returns null or an owned handle for `pid`.
-    let proc_h = unsafe {
-        let mut raw = wt::OpenProcess(access | SYNCHRONIZE, 0, pid);
-        if raw.is_null() && wf::GetLastError() == wf::ERROR_ACCESS_DENIED {
-            sync = false;
-            raw = wt::OpenProcess(access, 0, pid);
-        }
-        if raw.is_null() {
-            let e = wf::GetLastError();
-            return (e != wf::ERROR_INVALID_PARAMETER)
-                .then(|| unclear(Some(pid), "unreadable fleetd"));
-        }
-        OwnedHandle::from_raw_handle(raw.cast())
-    };
-    let bh = proc_h.as_handle();
-    let alive = || {
-        let (h, mut c) = (bh.as_raw_handle().cast(), 0u32);
-        // SAFETY: `bh` is a valid process handle (`SYNCHRONIZE` if `sync`, query always).
-        unsafe {
-            if sync {
-                wt::WaitForSingleObject(h, 0) != wf::WAIT_OBJECT_0
-            } else {
-                !(GetExitCodeProcess(h, &raw mut c) != 0 && c != 259)
-            }
-        }
-    };
-    let probe = || -> Result<bool, &'static str> {
-        let img = hl::query_process_image_path(bh).ok_or("unreadable fleetd image")?;
-        let fd = img
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("fleetd.exe"));
-        if !alive() || !fd || !hl::same_sid(own, bh).ok_or("unreadable fleetd token")? {
-            return Ok(false);
-        }
-        let st = process_creation_time(bh).map_err(|_| "unreadable fleetd start time")?;
-        let jh = open_agents_job(pid, st).map_err(|e| match e {
-            wf::ERROR_FILE_NOT_FOUND => "older or other-session fleetd",
-            _ => "unreadable fleetd job",
-        })?;
-        let mut in_j = 0i32;
-        // SAFETY: `tgt` and `jh` are valid handles.
-        let ok = unsafe { wj::IsProcessInJob(tgt, jh.as_raw_handle().cast(), &raw mut in_j) };
-        (ok != 0).then_some(in_j != 0).ok_or("job query failed")
-    };
-    match probe() {
-        Ok(true) => Some(AgentsJobCheck::InJob),
-        Err(r) if r == "job query failed" || alive() => Some(unclear(Some(pid), r)),
-        Ok(false) | Err(_) => None,
-    }
-}
-/// Checks whether `target` (or current process if `None`) is in any live `fleetd.exe` agents job.
+/// Checks whether `target` (or current process if `None`) belongs to any same-user live daemon
+/// agents Job Object.
+///
+/// A daemon running under another executable name that the current user cannot open is skipped.
 #[must_use]
 pub fn check_process_in_any_agents_job(
     target: Option<BorrowedHandle<'_>>,
     exclude_pid: Option<u32>,
 ) -> AgentsJobCheck {
+    let unc = |fleetd_pid, reason| AgentsJobCheck::Unclear { fleetd_pid, reason };
     let run = || -> Result<AgentsJobCheck, &'static str> {
         // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
-        let cur = || unsafe { wt::GetCurrentProcess() };
-        let tgt = target.map_or_else(cur, |h| h.as_raw_handle().cast());
+        let cur = unsafe { wt::GetCurrentProcess() };
+        let tgt = target.map_or(cur, |h| h.as_raw_handle().cast());
         let own = hl::user_sid().map_err(|_| "current token unavailable")?.0;
         let sz = u32::try_from(size_of::<wth::PROCESSENTRY32W>()).unwrap_or(0);
         // SAFETY: Snapshot returns a valid handle or invalid sentinel; `ent` is plain data.
         let (snap, mut ent, mut ok) = unsafe {
-            let raw = CreateToolhelp32Snapshot(wth::TH32CS_SNAPPROCESS, 0);
-            let snap = (!raw.is_null() && raw != INVALID_HANDLE_VALUE)
-                .then(|| OwnedHandle::from_raw_handle(raw.cast()))
-                .ok_or("process snapshot failed")?;
+            let r = CreateToolhelp32Snapshot(wth::TH32CS_SNAPPROCESS, 0);
+            if r.is_null() || r == INVALID_HANDLE_VALUE {
+                return Err("process snapshot failed");
+            }
+            let s = OwnedHandle::from_raw_handle(r.cast());
             let mut ent: wth::PROCESSENTRY32W = MaybeUninit::zeroed().assume_init();
             ent.dwSize = sz;
-            let ok = wth::Process32FirstW(snap.as_raw_handle().cast(), &raw mut ent);
-            (snap, ent, ok)
+            let ok = wth::Process32FirstW(s.as_raw_handle().cast(), &raw mut ent);
+            (s, ent, ok)
         };
-        let (mut first, err) = (None, "process snapshot failed");
+        let inspect = |pid: u32, fd: bool| -> Option<AgentsJobCheck> {
+            let (mut sync, acc) = (true, wt::PROCESS_QUERY_LIMITED_INFORMATION);
+            // SAFETY: `OpenProcess` returns null or an owned handle for `pid`.
+            let proc_h = unsafe {
+                let mut raw = wt::OpenProcess(acc | SYNCHRONIZE, 0, pid);
+                if raw.is_null() && wf::GetLastError() == wf::ERROR_ACCESS_DENIED {
+                    (sync, raw) = (false, wt::OpenProcess(acc, 0, pid));
+                }
+                if raw.is_null() {
+                    let fail = fd && wf::GetLastError() != wf::ERROR_INVALID_PARAMETER;
+                    return fail.then(|| unc(Some(pid), "unreadable fleetd"));
+                }
+                OwnedHandle::from_raw_handle(raw.cast())
+            };
+            let (bh, mut c) = (proc_h.as_handle(), 0u32);
+            let h = bh.as_raw_handle().cast();
+            // SAFETY: `bh` is a valid process handle (`SYNCHRONIZE` if `sync`, query always).
+            let mut alive = || unsafe {
+                if sync {
+                    wt::WaitForSingleObject(h, 0) != wf::WAIT_OBJECT_0
+                } else {
+                    !(GetExitCodeProcess(h, &raw mut c) != 0 && c != 259)
+                }
+            };
+            let mut fd_unc = |r| (fd && alive()).then(|| unc(Some(pid), r));
+            match hl::same_sid(&own, bh) {
+                Some(false) => return None,
+                None => return fd_unc("unreadable fleetd token"),
+                Some(true) => {}
+            }
+            let Ok(st) = process_creation_time(bh) else {
+                return fd_unc("unreadable fleetd start time");
+            };
+            match open_agents_job(pid, st) {
+                Ok(jh) => {
+                    let mut in_j = 0i32;
+                    // SAFETY: `tgt` and `jh` are valid handles; `jh` drops right after query.
+                    let q = unsafe {
+                        wj::IsProcessInJob(tgt, jh.as_raw_handle().cast(), &raw mut in_j)
+                    };
+                    drop(jh);
+                    match (q != 0, in_j != 0) {
+                        (false, _) => Some(unc(Some(pid), "job query failed")),
+                        (true, true) => Some(AgentsJobCheck::InJob),
+                        (true, false) => None,
+                    }
+                }
+                Err(wf::ERROR_FILE_NOT_FOUND) => match hl::query_process_image_path(bh) {
+                    Some(p) => (p
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("fleetd.exe"))
+                        && alive())
+                    .then(|| unc(Some(pid), "older or other-session fleetd")),
+                    None => fd_unc("unreadable fleetd image"),
+                },
+                Err(_) => Some(unc(Some(pid), "unreadable fleetd job")),
+            }
+        };
+        let mut first = None;
         let eq = |(&c, &b): (&u16, &u8)| u8::try_from(c).is_ok_and(|x| x.eq_ignore_ascii_case(&b));
         while ok != 0 {
             let (pid, exe) = (ent.th32ProcessID, &ent.szExeFile);
-            let is_fd = exe[10] == 0 && exe[..10].iter().zip(b"fleetd.exe").all(eq);
-            if pid != 0 && Some(pid) != exclude_pid && is_fd {
-                match inspect_fleetd(pid, tgt, &own) {
+            let fd = exe[10] == 0 && exe[..10].iter().zip(b"fleetd.exe").all(eq);
+            if pid != 0 && Some(pid) != exclude_pid {
+                match inspect(pid, fd) {
                     Some(AgentsJobCheck::InJob) => return Ok(AgentsJobCheck::InJob),
-                    Some(unc) => first = first.or(Some(unc)),
+                    Some(u) => first = first.or(Some(u)),
                     None => {}
                 }
             }
@@ -306,9 +314,9 @@ pub fn check_process_in_any_agents_job(
         // SAFETY: Reads thread-local error set by `Process32FirstW`/`Process32NextW`.
         (unsafe { wf::GetLastError() } == wf::ERROR_NO_MORE_FILES)
             .then_some(first.unwrap_or(AgentsJobCheck::Clear))
-            .ok_or(err)
+            .ok_or("process snapshot failed")
     };
-    run().unwrap_or_else(|r| unclear(None, r))
+    run().unwrap_or_else(|r| unc(None, r))
 }
 
 #[cfg(test)]

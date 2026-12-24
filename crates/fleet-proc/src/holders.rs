@@ -1102,7 +1102,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub(crate) use platform::{TokenIdentity, query_process_image_path, same_sid, user_sid};
+pub(crate) use platform::{query_process_image_path, same_sid, user_sid};
 
 #[cfg(windows)]
 mod platform {

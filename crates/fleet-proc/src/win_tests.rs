@@ -900,13 +900,32 @@ async fn suspended_registration_failure_terminates_child_before_execution() {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "verifies Win32 job access mask")]
 fn named_agents_job_fails_closed_when_name_exists() {
-    let kind = |r: std::io::Result<_>| r.err().map(|e| e.kind());
-    let dup = Some(std::io::ErrorKind::AlreadyExists);
-    let n = format!(r"Local\fleet-agents-test-{}", std::process::id());
-    let j1 = crate::create_named_agents_job(&n).expect("first");
-    assert_eq!(kind(crate::create_named_agents_job(&n)), dup);
-    drop(j1);
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::{Foundation as wf, System::JobObjects as wj};
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let name = format!(r"Local\fleet-agents-test-{}", std::process::id());
+    let j1 = crate::create_named_agents_job(&name).expect("first");
+    assert_eq!(
+        crate::create_named_agents_job(&name).unwrap_err().kind(),
+        denied
+    );
+    let wide: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+    let mut child = spawn_sleeper_grandchild(false);
+    let (jh, ch) = (j1.as_raw_handle().cast(), child.as_raw_handle().cast());
+    // SAFETY: `wide` is NUL-terminated; `jh` and `ch` are valid handles.
+    unsafe {
+        let qry = wj::OpenJobObjectW(0x0004, 0, wide.as_ptr());
+        assert!(!qry.is_null());
+        drop(OwnedHandle::from_raw_handle(qry.cast()));
+        wf::SetLastError(0);
+        let term = wj::OpenJobObjectW(0x0008, 0, wide.as_ptr());
+        assert!(term.is_null() && wf::GetLastError() == wf::ERROR_ACCESS_DENIED);
+        assert_ne!(wj::AssignProcessToJobObject(jh, ch), 0);
+        assert_ne!(wj::TerminateJobObject(jh, 1), 0);
+    }
+    let _ = (child.wait(), j1);
     let _j2 = crate::create_agents_job().expect("own");
-    assert_eq!(kind(crate::create_agents_job()), dup);
+    assert_eq!(crate::create_agents_job().unwrap_err().kind(), denied);
 }
