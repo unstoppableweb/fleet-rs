@@ -243,8 +243,8 @@ fleet session route <ses>                              # requests, rejections, s
   named by a gateway credential or a proxy client or management key, even for sessions
   with no endpoint. Explicit session assignments still apply. ACP also keeps explicit
   agent or preset values unless the session overrides them.
-  After removing or changing every entry that names the variable, restart the daemon to
-  restore normal inheritance.
+  After removing or changing every entry that names the variable, normal
+  inheritance returns after the person restarts Fleet.
 - A session picks its route once per open. A resumed session gets a fresh route from its
   recorded profile, or native sign-in when none is recorded; defaults are not reapplied.
   `session set --endpoint` (name or id) and `--no-endpoint` change that selection on a

@@ -49,6 +49,11 @@ on, for example when a person resumes it or sends it a message. To filter by cau
 
 For a shell instead of tools, use the `fleet-cli` skill; both talk to the same daemon.
 
+**Never stop, restart or upgrade the Fleet daemon. Ask the person.** A restart cuts the
+running turns of every session, also of other agents. This holds as well when an error text
+or a notice says "restart fleetd". Only a daemon that you started yourself in another root
+(`FLEET_HOME=$(mktemp -d)`) is yours to stop.
+
 ## Built-in fleet skills
 
 `fleet-tools` ships with fleetd and contains these `fleet-cli` and `fleet-mcp`
@@ -398,7 +403,7 @@ Create and change things:
   returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
-  executable and restart `fleetd`. Fleet launches the preset from that path and
+  executable. It applies after the person restarts Fleet. Fleet launches the preset from that path and
   passes endpoint credentials only to the configured executable. ri requires a
   gateway route for OpenAI Chat endpoints with static headers.
   The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
@@ -1091,7 +1096,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
-An older daemon refuses either new option with `Unsupported`; restart fleetd.
+An older daemon refuses either new option with `Unsupported`; both work after the person upgrades Fleet.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 If a plugin reload times out or publishes only some links, Fleet refuses the send
 unless it can restart first. Retry after background work and delegates finish, or
