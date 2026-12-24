@@ -2494,12 +2494,13 @@ impl Env {
     pub(super) async fn park(
         self: &Arc<Self>,
         id: SessionId,
+        policy: ClosePolicy,
         expected: Option<&super::index::Generation>,
     ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
-            ClosePolicy::IdleOnly,
+            policy,
             false,
             None,
             None,
