@@ -1556,7 +1556,16 @@ impl PluginService {
                 record.generation = record.generation.checked_add(1).ok_or_else(conflict)?;
             }
         }
-        self.save_selection(scope, record, true).await?;
+        if action == ApprovalAction::Seen {
+            let write = WriteCmd::UpdatePluginSelection {
+                scope,
+                record,
+                required: true,
+            };
+            self.db.write(write).await?;
+        } else {
+            self.save_selection(scope, record, true).await?;
+        }
         let message = match (action, scope) {
             (ApprovalAction::Seen, _) => "Marked as seen".to_owned(),
             (_, SelectionScope::Session(_)) => "Session approval disabled".to_owned(),

@@ -294,10 +294,10 @@ impl fmt::Display for ApprovalRow {
             .changed_at
             .map_or_else(|| "unknown time".to_owned(), Timestamp::utc);
         let actor = stamp.changed_by.as_deref().unwrap_or("unknown");
-        let session = self
-            .requester
-            .as_ref()
-            .map(|name| format!(" {name}"))
+        let name = self.requester.as_deref().unwrap_or("untitled");
+        let session = stamp
+            .session
+            .map(|id| format!(" {name} {id}"))
             .unwrap_or_default();
         let origin = stamp.origin.as_deref().unwrap_or("unknown");
         let new = if stamp.seen { "" } else { "new: " };

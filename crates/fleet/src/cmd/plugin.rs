@@ -57,7 +57,7 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
                 line("No current extension approvals")?;
             } else {
                 for row in rows {
-                    line(&row.to_string())?;
+                    line(&crate::render::terminal_safe(&row.to_string()))?;
                 }
             }
         }

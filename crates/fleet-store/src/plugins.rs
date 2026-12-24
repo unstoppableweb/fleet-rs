@@ -1,5 +1,6 @@
 //! Read helpers for the `plugins` catalog and `plugin_selections` tables.
 
+use fleet_core::event::clip_chars;
 use fleet_core::plugins::{
     ApprovalCursor, ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry,
     SelectionRecord,
@@ -63,7 +64,7 @@ fn visit_approvals(
     let mut stmt = conn.prepare_cached(
         "SELECT p.scope, p.scope_id, p.data, s.project_id,
          CASE WHEN p.scope='project' THEN 'project ' || pr.slug ELSE
-         'session ' || (s.data->>'title') || coalesce(' in project ' || pr.slug, '') END
+         coalesce('project ' || pr.slug || ' · ', '') || 'session ' || (s.data->>'title') END
          FROM plugin_selections p
          LEFT JOIN sessions s ON p.scope='session' AND s.id=p.scope_id
          LEFT JOIN projects pr ON pr.id=CASE WHEN p.scope='project' THEN p.scope_id ELSE s.project_id END
@@ -96,7 +97,11 @@ fn visit_approvals(
                     id: approval.id.clone(),
                     generation,
                 };
-                let scope_label = row.get(4)?;
+                let label = clip_chars(&row.get::<_, String>(4)?, 512);
+                let scope_label = match scope {
+                    ApprovalScope::Session(id) => format!("{label} {id}"),
+                    ApprovalScope::Project(_) => label,
+                };
                 let requester = None;
                 visit(
                     ApprovalRow {
@@ -127,22 +132,30 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
         );
         if after.is_none_or(|cursor| &key < cursor) {
             rows.insert(key, row);
-            if rows.len() > 32 {
+            if rows.len() > 33 {
                 rows.pop_first();
-                page.next = rows.first_key_value().map(|(key, _)| key.clone());
             }
         }
     })?;
-    page.rows = rows.into_values().rev().collect();
-    for row in &mut page.rows {
+    let mut bytes = 0;
+    let mut last = None;
+    for (key, mut row) in rows.into_iter().rev() {
         if let Some(session) = row.approval.stamp.session {
             row.requester = query_opt(
                 &snapshot,
                 "SELECT data->>'title' FROM sessions WHERE id=?1",
                 vec![blob(session.as_bytes())],
-                |row| Ok(row.get(0)?),
+                |row| Ok(clip_chars(&row.get::<_, String>(0)?, 512)),
             )?;
         }
+        let json = serde_json::to_vec(&row)?.len();
+        bytes += json.max(rmp_serde::to_vec_named(&row)?.len()) + 1;
+        if page.rows.len() == 32 || (bytes > 64 * 1024 && !page.rows.is_empty()) {
+            page.next = last;
+            break;
+        }
+        page.rows.push(row);
+        last = Some(key);
     }
     Ok(page)
 }

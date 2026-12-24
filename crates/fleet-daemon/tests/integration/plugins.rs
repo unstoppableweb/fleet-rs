@@ -1464,7 +1464,6 @@ async fn approval_switch_on() {
     let row = &page.rows[0];
     assert!(row.enabled && row.scope_label.contains("Notes editor"));
     assert_eq!(row.requester.as_deref(), Some("Notes editor"));
-    assert!(!row.to_string().contains(&session.to_string()));
     let stamp = &row.approval.stamp;
     assert!(stamp.changed_at.unwrap() >= start);
     assert_eq!(stamp.changed_by.as_deref(), Some("session"));
@@ -1505,6 +1504,44 @@ async fn approval_switch_on() {
     .await
     .unwrap();
     assert_eq!(approvals(&reopened, &person).await, saved);
+    check_approval_pages(&reopened, &person, session).await;
+    assert!(row.to_string().contains(&format!("Notes editor {session}")));
+}
+
+async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: SessionId) {
+    use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN, Response, ResponseBody, ServerMessage};
+    use fleet_store::{SelectionScope, WriteCmd};
+    let mut source = kernel.sessions.get(session).await.unwrap();
+    let plugins = &kernel.deps.plugins;
+    let record = plugins.session_selection(session).await.unwrap().unwrap();
+    let store = &kernel.deps.store;
+    source.title = "x".repeat(140_000).into();
+    for _ in 0..31 {
+        let mut copy = source.clone();
+        copy.id = SessionId::new();
+        copy.root = copy.id;
+        let scope = SelectionScope::Session(copy.id);
+        store.write(WriteCmd::UpsertSession(copy)).await.unwrap();
+        let record = record.clone();
+        let write = WriteCmd::PutPluginSelection { scope, record };
+        store.write(write).await.unwrap();
+    }
+    for title in ["x", "\u{1}"] {
+        source.title = title.repeat(140_000).into();
+        let write = WriteCmd::UpsertSession(source.clone());
+        store.write(write).await.unwrap();
+        let page = approvals(kernel, person).await;
+        let count = page.rows.len();
+        let more = page.next.is_some();
+        let body = ResponseBody::ExtensionApprovals(page);
+        let reply = ServerMessage::Response(Response::ok(u64::MAX, body));
+        for codec in [Codec::MessagePack, Codec::Json] {
+            assert!(Frame::encode_message(codec, &reply).unwrap().payload.len() < MAX_FRAME_LEN);
+        }
+        assert!(count > 0);
+        assert_eq!(more, title != "x");
+        assert_eq!(count < 32, more);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1637,7 +1674,10 @@ async fn consent_scope() {
     assert!(fork.is_enabled("notes"));
     assert_eq!(mode(fork), "panel_only");
     kernel.sessions.park(session).await.unwrap();
+    let (settled, release) = kernel.sessions.turn_idle_pause().arm(session);
     rig.turn(session).await;
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
     assert_eq!(mode(rig.info(session).await.selection), "tools_only");
     assert_eq!(mode(rig.info(inherited.id).await.selection), "declared");
     let stale_review = Request::UpdateProjectPlugins {
@@ -1667,15 +1707,16 @@ async fn consent_scope() {
         let action = ApprovalAction::Disable;
         let request = Request::EditExtensionApproval { key, action };
         let (held, resume) = pause.arm(session);
-        let revoke = async {
-            tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
-            let result = kernel.handle(&person, request).await.unwrap();
-            resume.send(()).unwrap();
-            result
-        };
-        let pending = Box::pin(kernel.sessions.fork(&person, session));
-        let (child, result) = tokio::join!(pending, revoke);
-        let child = rig.info(child.unwrap().id).await.selection;
+        let mut pending = Box::pin(kernel.sessions.fork(&person, session));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("fork ended before pause: {:?}", result.map(|child| child.id)),
+            reached = tokio::time::timeout(WAIT, held) =>
+                reached.expect("fork pause timed out: fork still pending").unwrap(),
+        }
+        let result = kernel.handle(&person, request).await.unwrap();
+        resume.send(()).unwrap();
+        let child = rig.info(pending.await.unwrap().id).await.selection;
         assert!(child.is_enabled("notes"));
         assert!(child.consent("notes").is_none());
         let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {

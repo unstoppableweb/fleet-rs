@@ -1930,7 +1930,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     #[tokio::test]
     async fn call_rechecks_before_delivery() {
-        for change in ["caller", "other"] {
+        for change in ["caller", "other", "disable", "seen"] {
             check_call_change("call", change).await;
         }
     }
@@ -2119,6 +2119,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     async fn check_call_change(phase: &str, change: &str) {
+        use fleet_core::plugins::PluginSource;
         let rig = Fixture::for_calls().await;
         let dir = rig.dir.path();
         std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
@@ -2128,8 +2129,38 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let kernel = &rig.kernel;
         let supervisor = &kernel.deps.supervisor;
         let credentials = &kernel.deps.credentials;
+        if matches!(change, "seen" | "disable") {
+            let path = dir.join("notes");
+            let manifest = path.join(".claude-plugin");
+            std::fs::create_dir_all(&manifest).unwrap();
+            std::fs::write(manifest.join("plugin.json"), r#"{"name":"notes"}"#).unwrap();
+            std::fs::write(path.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+            std::fs::write(path.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+            let source = PluginSource::Path { path, root: None };
+            let digest = kernel.deps.plugins.add(source).await.unwrap().0.root;
+            let patch = serde_json::from_value(json!({"enable":["notes"], "extensions":[{
+                "op":"enable", "id":"notes", "digest":digest, "mode":"declared", "grants":[]
+            }]}))
+            .unwrap();
+            let enable = SelectionChange::Patch(patch);
+            let sessions = &kernel.sessions;
+            sessions.change_plugins(rig.id, enable).await.unwrap();
+        }
         let apply = || async {
             match change {
+                "seen" | "disable" => {
+                    let mut person = RequestCtx::internal();
+                    person.caller = Caller::Person;
+                    let list = RequestBody::ListExtensionApprovals { after: None };
+                    let reply = kernel.handle(&person, list).await?;
+                    let ResponseBody::ExtensionApprovals(mut page) = reply else {
+                        panic!()
+                    };
+                    let key = page.rows.remove(0).key;
+                    let action = serde_json::from_value(json!(change)).unwrap();
+                    let edit = RequestBody::EditExtensionApproval { key, action };
+                    kernel.handle(&person, edit).await?;
+                }
                 "selection" => rig.select(&[]).await?,
                 "caller" => credentials.lower_floor(rig.root, PermissionMode::Ask),
                 "other" => {
@@ -2174,7 +2205,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             dir.join("called").exists(),
             phase != "initialize" || change == "other"
         );
-        if change == "other" {
+        if matches!(change, "other" | "seen") {
             assert!(matches!(result, Ok(ResponseBody::SessionMcpToolResult(_))));
         } else {
             assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);

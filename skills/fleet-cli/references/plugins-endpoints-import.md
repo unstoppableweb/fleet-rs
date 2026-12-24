@@ -113,7 +113,8 @@ The person can use these repeatable flags on `fleet session plugins` and
 
 For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
 `fleet plugin approvals` reads all pages without marking rows seen. It shows the
-time, caller class, known session ID and source. The notice reports a change but
+time, caller class and source. Text shows session IDs beside titles. JSON puts
+the known requesting session ID in `approval.session`. The notice reports a change but
 does not prove who made it. A project change does not revoke session copies.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
