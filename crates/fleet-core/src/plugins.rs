@@ -304,7 +304,7 @@ impl fmt::Display for ApprovalRow {
         write!(
             formatter,
             "{new}{} ({}, {state}) · {scope} · {time} · {actor}{session} · {origin}",
-            self.key.id,
+            crate::source::clean_label_with_limit(&self.key.id, MAX_NAME_LEN),
             self.approval.mode.as_str()
         )
     }

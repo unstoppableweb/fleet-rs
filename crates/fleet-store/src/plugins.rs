@@ -1,10 +1,10 @@
 //! Read helpers for the `plugins` catalog and `plugin_selections` tables.
 
-use fleet_core::event::clip_chars;
 use fleet_core::plugins::{
     ApprovalCursor, ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry,
     SelectionRecord,
 };
+use fleet_core::source::clean_label_with_limit;
 use fleet_core::{ProjectId, SessionId};
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -97,19 +97,18 @@ fn visit_approvals(
                     id: approval.id.clone(),
                     generation,
                 };
-                let label = clip_chars(&row.get::<_, String>(4)?, 512);
+                let label = clean_label_with_limit(&row.get::<_, String>(4)?, 512);
                 let scope_label = match scope {
                     ApprovalScope::Session(id) => format!("{label} {id}"),
-                    ApprovalScope::Project(_) => label,
+                    ApprovalScope::Project(_) => label.into(),
                 };
-                let requester = None;
                 visit(
                     ApprovalRow {
                         key,
                         approval,
                         enabled,
                         scope_label,
-                        requester,
+                        requester: None,
                     },
                     project,
                 );
@@ -125,11 +124,8 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
     let mut rows = std::collections::BTreeMap::new();
     visit_approvals(&snapshot, |row, _| {
         page.unseen += usize::from(!row.approval.stamp.seen);
-        let key = (
-            row.approval.stamp.changed_at,
-            row.key.scope,
-            row.key.id.clone(),
-        );
+        let id = row.key.id.clone();
+        let key = (row.approval.stamp.changed_at, row.key.scope, id);
         if after.is_none_or(|cursor| &key < cursor) {
             rows.insert(key, row);
             if rows.len() > 33 {
@@ -145,7 +141,7 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
                 &snapshot,
                 "SELECT data->>'title' FROM sessions WHERE id=?1",
                 vec![blob(session.as_bytes())],
-                |row| Ok(clip_chars(&row.get::<_, String>(0)?, 512)),
+                |row| Ok(clean_label_with_limit(&row.get::<_, String>(0)?, 512).into()),
             )?;
         }
         let json = serde_json::to_vec(&row)?.len();

@@ -6462,9 +6462,9 @@ fn consent_json() {
     let current = &enabled["selection"]["extensions"][0];
     let legacy: LegacyApproval = serde_json::from_value(current.clone()).unwrap();
     assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
-    fleet.json(&["session", "rename", id, "Notes\neditor\u{1b}"]);
+    fleet.json(&["session", "rename", id, "Notes\n\u{202e}editor\u{1b}"]);
     let line = fleet.ok(&["plugin", "approvals"]);
-    assert!(line.contains(&format!("Notes?editor? {id}")));
+    assert!(line.contains(&format!("Notes editor {id}")));
     assert!(!line.trim_end().contains(char::is_control));
     let listed = fleet.json(&["plugin", "approvals"]);
     assert_eq!(listed[0]["approval"], *current);

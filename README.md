@@ -302,6 +302,7 @@ the skills and commands a session offers (`$name` skills on Codex) with its
 plugins laid over the agent's own list, so a switch shows up at once.
 
 An earlier approval stays valid when an agent switches the plugin on again.
+Fleet refuses an approval from an agent that Fleet started.
 Another program running as your user can approve an extension. Use
 `fleet plugin approvals` to see current approvals. The notice reports a
 change but does not prove who made it.

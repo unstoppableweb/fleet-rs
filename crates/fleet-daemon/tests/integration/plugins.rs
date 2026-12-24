@@ -1437,7 +1437,7 @@ async fn approval_switch_on() {
     let mut person = RequestCtx::internal();
     person.caller = Caller::Person;
     let mut request = rig.req("fake", Some(vec![]), &[]);
-    request.title = Some("Notes editor".into());
+    request.title = Some("Notes \u{202e}editor".into());
     request.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
     let session = kernel.sessions.create(&person, request).await.unwrap().id;
     let mut agent = person.clone();
@@ -1526,7 +1526,7 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         let write = WriteCmd::PutPluginSelection { scope, record };
         store.write(write).await.unwrap();
     }
-    for title in ["x", "\u{1}"] {
+    for title in ["x", "\u{1f332}"] {
         source.title = title.repeat(140_000).into();
         let write = WriteCmd::UpsertSession(source.clone());
         store.write(write).await.unwrap();
