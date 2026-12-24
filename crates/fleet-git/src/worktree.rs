@@ -699,6 +699,10 @@ impl Registration {
         }
         let pin = DirectoryPin::read(&dir).ok()?;
         let backlink = crate::attach::read_small_file(&reverse)?;
+        // Rollback and recovery (`initializing`) keep all behind a relative link.
+        if initializing && path_from_bytes(&backlink).is_relative() {
+            return None;
+        }
         Some(Self {
             initializing,
             dir,

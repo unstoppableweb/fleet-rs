@@ -5212,6 +5212,7 @@ updates instead:
   and makes this link before it fills the directory, so the link proves that
   this call made it. Without the proof the directory stays, and the error says
   `rollback incomplete; check <path>`. Rollback clears only the registration
+  (never one with a relative link, and recovery neither)
   of the removed or missing directory, and
   compare-deletes only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
