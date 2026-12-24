@@ -1049,16 +1049,16 @@ async fn open_session_inner(
                 (HarnessKind::Acp, HarnessError::Protocol(why))
                     if why.starts_with(fleet_harness::acp::SESSION_UNLISTED) =>
                 {
-                    Some(crate::error::SESSION_GONE)
+                    Some(&crate::error::SESSION_GONE)
                 }
                 (HarnessKind::Acp, HarnessError::Protocol(why)) if !is_fleet_reason(why) => {
-                    Some(crate::error::OPEN_UNKNOWN)
+                    Some(&crate::error::OPEN_UNKNOWN)
                 }
                 (HarnessKind::Acp, HarnessError::AgentRefused(_)) => Some(
-                    "The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
+                    &"The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
                 ),
                 (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
-                    "The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
+                    &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
                 ),
                 _ => None,
             };

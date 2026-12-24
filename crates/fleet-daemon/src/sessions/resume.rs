@@ -199,9 +199,9 @@ impl Env {
                 if let Some(message) = error.resume_reply.take() {
                     let code = if error.code == fleet_protocol::ErrorCode::Unauthorized {
                         "sign_in"
-                    } else if message == crate::error::SESSION_GONE {
+                    } else if *message == crate::error::SESSION_GONE {
                         "missing"
-                    } else if message == crate::error::OPEN_UNKNOWN {
+                    } else if *message == crate::error::OPEN_UNKNOWN {
                         "unknown"
                     } else {
                         error
@@ -214,7 +214,7 @@ impl Env {
                             })
                     };
                     tracing::warn!(session = %id, %code, "ACP Resume failed");
-                    error.message = message.into();
+                    error.message = (*message).into();
                 }
                 return Err(error);
             }

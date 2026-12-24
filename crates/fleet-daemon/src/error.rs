@@ -60,7 +60,8 @@ pub struct ServiceError {
     /// opposed to the setup before it (sign-in, endpoint, admission): only
     /// then did a resume of an earlier conversation fail. Never on the wire.
     pub harness_open: bool,
-    pub(crate) resume_reply: Option<&'static str>,
+    /// A fixed text. The second reference keeps this type small.
+    pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
 }
@@ -176,10 +177,10 @@ pub(crate) const OPEN_UNKNOWN: &str =
 
 impl From<ServiceError> for ProtoError {
     fn from(e: ServiceError) -> Self {
-        let gone = e.resume_reply.filter(|reply| *reply == SESSION_GONE);
+        let gone = e.resume_reply.filter(|reply| **reply == SESSION_GONE);
         ProtoError {
             code: e.code,
-            message: gone.map_or(e.message, Into::into),
+            message: gone.map_or(e.message, |text| (*text).to_owned()),
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,
