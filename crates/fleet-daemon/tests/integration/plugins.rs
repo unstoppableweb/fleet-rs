@@ -1428,7 +1428,7 @@ async fn approvals(kernel: &Kernel, person: &RequestCtx) -> fleet_core::plugins:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approval_switch_on() {
-    use fleet_core::plugins::ApprovalAction;
+    use fleet_core::plugins::{ApprovalAction, ApprovalPage};
     use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::RequestBody as Request;
     let rig = rig().await;
@@ -1449,7 +1449,8 @@ async fn approval_switch_on() {
     let patch = notes_patch(&digest, "declared");
     let enable = Request::UpdateSessionPlugins { session, patch };
     kernel.handle(&person, enable).await.unwrap();
-    assert_eq!(approvals(kernel, &person).await.rows.len(), 1);
+    let ApprovalPage { rows, .. } = approvals(kernel, &person).await;
+    assert_eq!(rows.len(), 1);
     let toggle = |enabled_plugins| Request::SetSessionPlugins {
         session,
         enabled_plugins,
@@ -1639,6 +1640,7 @@ async fn consent_scope() {
     };
     assert!(kernel.handle(&person, mixed).await.is_err());
     assert!(rig.info(session).await.selection.is_enabled("notes"));
+    req.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
     let inherited = kernel.sessions.create(&person, req.clone()).await.unwrap();
     let initial = rig.info(inherited.id).await;
     assert_eq!(initial.generation, 0);

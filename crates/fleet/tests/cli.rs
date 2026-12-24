@@ -6465,6 +6465,7 @@ fn consent_json() {
     assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
     fleet.json(&["session", "rename", id, "Notes\n\u{202e}\"editor\"\u{1b}"]);
     let line = fleet.ok(&["plugin", "approvals"]);
+    let (line, _) = line.split_once("\nSession approvals: 1 on, 0 off").unwrap();
     assert!(line.contains(&format!(r#""Notes \"editor\"" {id}"#)));
     assert!(!line.trim_end().contains(char::is_control));
     let listed = fleet.json(&["plugin", "approvals"]);
@@ -6538,8 +6539,7 @@ fn consent_json() {
     let wt = "demo/w1";
     fleet.ok(&["session", "new", "--harness", "fake", "--worktree", wt]);
     let answer = fleet.ok(&["project", "plugins", "demo", "--disable-extension", "notes"]);
-    assert!(answer.contains("0 on, 1 off"), "{answer}");
-    assert!(answer.contains("fleet plugin approvals"));
+    assert!(answer.contains("0 on, 1 off. List: fleet plugin approvals"));
     assert!(answer.contains("fleet session plugins <session> --disable-extension notes"));
     assert!(fleet.ok(&["plugin", "approvals"]).contains("0 on, 1 off"));
 }
