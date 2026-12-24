@@ -1329,7 +1329,6 @@ impl Inner {
                     let started = Instant::now();
                     let written = pool.persist();
                     let (wait, write) = (started - asked, started.elapsed());
-                    // While fleetd stops, a write can leave the log as it is.
                     let stopping = pool.state.lock().closing;
                     tracing::info!(?wait, ?write, stopping, "codex quarantine log write");
                     written

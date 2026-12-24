@@ -58,8 +58,6 @@ use crate::sys;
 const FILE_VERSION: u32 = 1;
 /// Default write-coalescing window.
 pub const DEFAULT_COALESCE: Duration = Duration::from_millis(50);
-/// Longest pause before a failed write is repeated.
-const MAX_RETRY: Duration = Duration::from_secs(30);
 
 /// One recorded child.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +208,7 @@ struct Inner {
     dirty: AtomicBool,
     flusher_running: AtomicBool,
     closed: AtomicBool,
+    changed: tokio::sync::Notify,
     write_lock: Mutex<()>,
 }
 
@@ -288,13 +287,23 @@ impl OrphanRegistry {
                 dirty: AtomicBool::new(false),
                 flusher_running: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                changed: tokio::sync::Notify::new(),
                 write_lock: Mutex::new(()),
             }),
         })
     }
 
     /// Open `<run_dir>/children.json`.
+    /// Only for its next owner: it removes temporary files of earlier runs.
     pub fn in_run_dir(run_dir: impl AsRef<Path>) -> Result<Self> {
+        // Before the read: a late rename of an earlier run is in it, or fails.
+        for old in std::fs::read_dir(&run_dir).into_iter().flatten().flatten() {
+            let name = old.file_name();
+            let pid = name.to_str().and_then(|n| n.strip_prefix("children.tmp."));
+            if pid.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
         Self::open(run_dir.as_ref().join("children.json"))
     }
 
@@ -384,6 +393,7 @@ impl OrphanRegistry {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            inner.changed.notify_one();
             return; // a flusher is already scheduled; it will see `dirty`.
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -440,17 +450,6 @@ impl OrphanRegistry {
     /// than the leader and is not a zombie. A zombie runs nothing and holds
     /// nothing, so a zombie-only record is stale.
     pub fn sweep(&self) -> SweepReport {
-        // Temporary files of earlier runs: a late rename there then fails.
-        let path = &self.inner.path;
-        let dir = path.parent().into_iter().flat_map(std::fs::read_dir);
-        for old in dir.flatten().flatten().map(|old| old.path()) {
-            let pid = old.extension().and_then(|pid| pid.to_str());
-            if pid.is_some_and(|pid| pid.parse::<u32>().is_ok())
-                && old.with_extension("") == path.with_extension("tmp")
-            {
-                let _ = std::fs::remove_file(old);
-            }
-        }
         self.check(true)
     }
 
@@ -715,18 +714,18 @@ fn liveness(os: &impl Reads, pid: u32) -> Option<bool> {
 }
 
 async fn flush_loop(inner: Arc<Inner>) {
-    let mut pause = inner.coalesce;
+    let mut pause = Duration::ZERO;
     loop {
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep(inner.coalesce).await;
         if inner.dirty.swap(false, Ordering::AcqRel) {
             let job = Arc::clone(&inner);
             let written = tokio::task::spawn_blocking(move || job.write_snapshot()).await;
             if !written.unwrap_or(false) {
                 inner.dirty.store(true, Ordering::Release);
-                pause = (pause * 2).clamp(DEFAULT_COALESCE, MAX_RETRY);
+                pause = (pause * 2).clamp(DEFAULT_COALESCE, Duration::from_secs(30));
+                let _ = tokio::time::timeout(pause, inner.changed.notified()).await;
                 continue;
             }
-            pause = inner.coalesce;
         }
         // Go idle, then re-check to close the race with a concurrent `record`.
         inner.flusher_running.store(false, Ordering::Release);
@@ -1102,7 +1101,7 @@ mod tests {
         other.wait().unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_write_is_repeated_and_a_closed_registry_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("children.json");
@@ -1110,22 +1109,32 @@ mod tests {
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         std::fs::create_dir(&tmp).unwrap();
         reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
-        assert!(!reg.flush().await);
         tokio::time::sleep(Duration::from_millis(20)).await;
         std::fs::remove_dir(&tmp).unwrap();
         // No further change: the registry repeats the write by itself.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(path.exists());
+        // After a minute of failures, a new child does not wait for the pause.
+        std::fs::create_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_000, 0, "x"));
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        std::fs::remove_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_001, 0, "x"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let last = std::fs::read(&path).unwrap();
         reg.close();
         reg.remove(std::process::id());
         reg.flush().await;
         assert_eq!(std::fs::read(&path).unwrap(), last);
-        // A start removes temporary files of the exact form, and no others.
+        // Only a start removes such files, before it reads the list (a link to one here).
+        std::fs::remove_file(&path).unwrap();
         for name in ["children.tmp.1", "children.tmp.backup"] {
-            std::fs::write(dir.path().join(name), "x").unwrap();
+            std::fs::write(dir.path().join(name), &last).unwrap();
         }
-        OrphanRegistry::open(&path).unwrap().sweep();
-        assert!(!dir.path().join("children.tmp.1").exists());
+        std::os::unix::fs::symlink("children.tmp.1", &path).unwrap();
+        assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 3);
+        let started = OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        assert!(started.inherited().is_empty());
         assert!(dir.path().join("children.tmp.backup").exists());
     }
 

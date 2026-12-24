@@ -597,20 +597,22 @@ impl Connector for SpawnConnector {
         // Beside the handshake: the child list names the server before it gets
         // a thread, so a restart after a crash finds it.
         let listed = async {
-            let limit = Duration::from_secs(2);
-            if let Some(children) = self.supervisor.orphan_registry()
-                && tokio::time::timeout(limit, children.flush()).await != Ok(true)
-            {
-                tracing::warn!(
-                    "The child list does not name a new Codex server yet. If Fleet crashes now, the next start does not know this Codex server."
-                );
+            if let Some(children) = self.supervisor.orphan_registry() {
+                while !children.flush().await {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
             }
         };
-        let (connection, ()) = tokio::join!(
+        let (connection, listed) = tokio::join!(
             Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)),
-            listed
+            tokio::time::timeout(Duration::from_secs(2), listed)
         );
         let connection = connection?;
+        if listed.is_err() {
+            tracing::warn!(
+                "The child list does not name a new Codex server yet. If Fleet crashes now, the next start does not know this Codex server."
+            );
+        }
         Ok(Process {
             connection,
             control: Box::new(ChildControl {
@@ -715,7 +717,9 @@ cat >/dev/null
         std::fs::write(&binary, script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = dir.path().join("children.json");
-        // The list does not write by itself for an hour.
+        // The first write fails, and the list does not repeat it for an hour.
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
         let children = fleet_proc::OrphanRegistry::open_with(&path, Duration::from_hours(1));
         let supervisor = Supervisor::with_config(fleet_proc::SupervisorConfig {
             orphans: Some(children.unwrap()),
@@ -723,9 +727,12 @@ cat >/dev/null
         });
         let connector = SpawnConnector::new(supervisor, ConnectionConfig::default());
         let profile = SpawnProfile::new(&binary, PermissionMode::Ask, [], []);
-        let process = connector.connect(&profile).await.unwrap();
+        let (process, ()) = tokio::join!(connector.connect(&profile), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::remove_dir(&tmp).unwrap();
+        });
         let listed = fleet_proc::OrphanRegistry::open(&path).unwrap().inherited();
-        assert_eq!(listed[0].pid, process.connection.os_pid().unwrap());
+        assert_eq!(listed[0].pid, process.unwrap().connection.os_pid().unwrap());
     }
 
     #[test]
