@@ -13204,6 +13204,13 @@ controller code over the stub relay.
 
 - `tracing` everywhere, structured fields, spans per session/turn; no secrets
   in fields.
+- When stderr logging is enabled, `fleet-proc` logs the agent's cleaned stderr
+  tail (16 KiB by default) once at debug level after exit. A hung agent shows
+  no stderr in the log while it runs. Run it alone in a terminal for live output.
+  Fleet matches literal environment values with at least eight non-whitespace
+  characters. If the buffer cuts through a value, up to seven trailing
+  characters can remain visible.
+  Fleet matches password-bearing URLs and their passwords as written.
 - Counters: live processes, git spawns, events/s, store batch sizes, queue
   depths, dropped/coalesced deltas, RSS. Exposed via `fleet status --metrics`.
 - D5 delivery gauges in `daemon_status.counters`: `canopy.signals_sent`

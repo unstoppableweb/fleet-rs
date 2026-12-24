@@ -3603,6 +3603,117 @@ fn scripted(script: Script, resume: bool) -> DriverRegistry {
     DriverRegistry::new().with(Arc::new(ScriptedDriver { script, resume }))
 }
 
+#[tokio::test]
+async fn acp_stderr() {
+    agent_stderr(HarnessKind::Acp, "acp").await;
+}
+
+#[tokio::test]
+async fn claude_stderr() {
+    agent_stderr(HarnessKind::Claude, "claude").await;
+}
+
+#[tokio::test]
+async fn codex_stderr() {
+    agent_stderr(HarnessKind::Codex, "codex").await;
+}
+
+fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("off,fleet_proc::stderr=debug")
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(log).unwrap())
+            .finish(),
+    )
+}
+
+#[tokio::test]
+async fn killed_child_logs_stderr_once_at_exit() {
+    let root = TempDir::new().unwrap();
+    let log = root.path().join("debug");
+    let _trace = trace_stderr(&log);
+    let spec = fleet_proc::SpawnSpec::new("/bin/sh")
+        .args(["-c", "echo lavender >&2; read gate"])
+        .set_env("DYE", "lavender")
+        .label("gated");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    wait_for("stderr drained", || async {
+        child.stderr_tail().ends_with('\n').then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read(&log).unwrap(), [] as [u8; 0]);
+    child.kill_tree().unwrap();
+    child.wait().await.unwrap();
+    let text = std::fs::read_to_string(log).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("child=gated") && text.contains("[value of DYE]"));
+    assert!(!text.contains("lavender"));
+}
+
+async fn agent_stderr(kind: HarnessKind, name: &str) {
+    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
+    use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+    use fleet_harness_codex::{CodexConfig, CodexDriver};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary = cwd.path().join(name);
+    crate::steer_agent::install_steering_fixture(&binary);
+    std::fs::write(cwd.path().join("crash"), []).unwrap();
+    let log = cwd.path().join("debug");
+    let _trace = trace_stderr(&log);
+    let supervisor = Supervisor::new();
+    let driver: Arc<dyn HarnessDriver> = match kind {
+        HarnessKind::Acp => {
+            let agent = AcpAgentConfig::new("mock", binary).with_test_request_window(16, 64 * 1024);
+            Arc::new(AcpDriver::new(AcpDriverConfig::new().agent(agent)))
+        }
+        HarnessKind::Claude => Arc::new(ClaudeDriver::new(
+            ClaudeConfig::with_binary(binary),
+            supervisor.clone(),
+        )),
+        HarnessKind::Codex => Arc::new(CodexDriver::with_supervisor(
+            CodexConfig {
+                binary,
+                ..Default::default()
+            },
+            supervisor.clone(),
+        )),
+        HarnessKind::Fake => unreachable!(),
+    };
+    let color = "violet\nindigo\npink";
+    let config = DaemonConfig {
+        agent_env: vec![("FIXTURE_COLOR".into(), Some(color.into()))],
+        ..Default::default()
+    };
+    let drivers = DriverRegistry::new().with(driver);
+    let kernel =
+        fleet_daemon::test_support::open(Paths::new(home.path()), config, drivers, supervisor)
+            .await
+            .unwrap();
+    let rig = Rig { kernel, home, cwd };
+    let mut request = rig.req((kind == HarnessKind::Acp).then_some("mock"), None);
+    request.harness.kind = kind;
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    let mut sub = rig.subscribe();
+    rig.send(session.id, "go").await.unwrap();
+    let events = collect_until(&mut sub, |label| label.starts_with("turn_ended:failed")).await;
+    let items = rig.items(session.id).await;
+    rig.kernel.shutdown().await;
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    for text in [format!("{:?}", events.last()), format!("{items:?}"), log] {
+        assert!(text.contains("fatal [value of FIXTURE_COLOR]"), "{name}");
+        assert!(!color.lines().any(|part| text.contains(part)));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn harness_crash_mid_turn_fails_the_turn_and_parks_if_resumable() {
     let rig = rig_with(limits(8, 4), scripted(Script::CrashInTurn, true)).await;
