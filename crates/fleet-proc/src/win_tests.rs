@@ -898,3 +898,15 @@ async fn suspended_registration_failure_terminates_child_before_execution() {
         assert_eq!(sup.live_count(), 0, "stage {stage:?}: live count not zero");
     }
 }
+
+#[test]
+fn named_agents_job_fails_closed_when_name_exists() {
+    let kind = |r: std::io::Result<_>| r.err().map(|e| e.kind());
+    let dup = Some(std::io::ErrorKind::AlreadyExists);
+    let n = format!(r"Local\fleet-agents-test-{}", std::process::id());
+    let j1 = crate::create_named_agents_job(&n).expect("first");
+    assert_eq!(kind(crate::create_named_agents_job(&n)), dup);
+    drop(j1);
+    let _j2 = crate::create_agents_job().expect("own");
+    assert_eq!(kind(crate::create_agents_job()), dup);
+}
