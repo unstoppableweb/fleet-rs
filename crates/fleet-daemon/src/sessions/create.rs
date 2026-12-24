@@ -104,7 +104,7 @@ pub(crate) struct ChildLaunch {
 
 pub(super) enum ChoiceSource {
     Requested,
-    Stored(SessionId),
+    Stored(SessionId, Instant),
 }
 
 #[derive(Default)]
@@ -659,15 +659,6 @@ impl Env {
         .map_err(|error| ServiceError::internal(format!("fork task failed: {error}")))?
     }
 
-    async fn copy_root_mark(&self, choice: &ChoiceSource, id: SessionId) -> ServiceResult<()> {
-        let remote = self.deps.canopy.remote_control();
-        match *choice {
-            ChoiceSource::Stored(root) if remote.is_external_root(root).await? => {
-                Ok(remote.mark_external_root(id).await?)
-            }
-            _ => Ok(()),
-        }
-    }
     async fn create_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
@@ -677,7 +668,22 @@ impl Env {
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
-        self.copy_root_mark(&choice_source, id).await?;
+        if let ChoiceSource::Stored(root, deadline) = choice_source {
+            let remote = self.deps.canopy.remote_control();
+            let mark = async {
+                if remote.is_external_root(root).await? {
+                    remote.mark_external_root(id).await?;
+                }
+                Ok::<_, ServiceError>(())
+            };
+            // An unused mark is harmless if the fork stops before saving a session.
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable("fork request cancelled")),
+                () = tokio::time::sleep_until(deadline) => return Err(ServiceError::unavailable("fork admission timed out")),
+                result = mark => result?,
+            }
+        }
         let CreateOptions {
             fork: fork_request,
             guard,

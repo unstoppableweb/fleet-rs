@@ -15801,6 +15801,83 @@ mod leases {
         rig.kernel.shutdown().await;
     }
 
+    async fn check_fork_mark_stop(cancel: bool) {
+        use fleet_store::{WriteCmd, kv};
+
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
+        let source = fork_source(&rig).await;
+        let store = &rig.kernel.deps.store;
+        let sqlite = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        sqlite.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .write_nowait(WriteCmd::PutKv {
+                key: "fixture.fork-writer".into(),
+                value: Vec::new(),
+            })
+            .await
+            .unwrap();
+        wait_for("fork fixture writer", || async {
+            (store.stats().queue_depth == 0).then_some(())
+        })
+        .await;
+
+        let mut ctx = RequestCtx::internal();
+        ctx.meta.deadline_ms = (!cancel).then_some(3000);
+        let (fork, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                rig.kernel.sessions.fork(&ctx, source)
+            ),
+            async {
+                wait_for("queued fork mark", || async {
+                    (store.stats().queue_depth > 0).then_some(())
+                })
+                .await;
+                if cancel {
+                    ctx.cancel.cancel();
+                }
+            },
+        );
+        sqlite.execute_batch("ROLLBACK").unwrap();
+        let error = fork
+            .expect("fork must stop while the writer is blocked")
+            .unwrap_err();
+        let expected = if cancel {
+            "fork request cancelled"
+        } else {
+            "fork admission timed out"
+        };
+        assert_eq!(error.message, expected);
+
+        // The queued mark can still commit. Its ID has no saved session.
+        store.flush().await.unwrap();
+        let marks = store
+            .read(|db| kv::entries_with_prefix(db, "remote.external-root/"))
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 2);
+        let rows = rig
+            .kernel
+            .sessions
+            .list(SessionFilter::default(), PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.items.len(), 1);
+        assert_eq!(rows.items[0].id, source);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_obeys_fork_deadline() {
+        check_fork_mark_stop(false).await;
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_obeys_fork_cancel() {
+        check_fork_mark_stop(true).await;
+    }
+
     #[tokio::test]
     async fn slack_status_tracks_thread_changes() {
         let (rig, _provider) = slack_rig().await;

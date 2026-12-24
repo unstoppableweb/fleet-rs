@@ -2639,7 +2639,15 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let remote = rig.kernel.remote_control();
         remote.mark_external_root(rig.id).await.unwrap();
         assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
+        let key = format!("remote.external-root/{}", rig.id);
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeleteKv(key))
+            .await
+            .unwrap();
         remote.mark_external_root(SessionId::new()).await.unwrap();
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unavailable);
         rig.kernel
             .deps
             .credentials
