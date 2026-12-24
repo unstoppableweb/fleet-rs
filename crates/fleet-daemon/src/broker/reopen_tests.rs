@@ -26343,8 +26343,16 @@ async fn restart_ends_open_waits(crash: bool) {
         waits.push((delegate, helper));
     }
 
+    // One slow session keeps the stop open after it cut the helpers.
+    let (closing, release) = rig.kernel.sessions.close_started_gate().arm(other);
+    let slow = tokio::spawn(async move {
+        closing.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        release.send(()).unwrap();
+    });
     let copy = crash.then(|| TempDir::new().unwrap());
     Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
+    slow.await.unwrap();
     wait_for("the idle tab's turn ends", || async {
         let row = rig.kernel.sessions.get(root).await.unwrap();
         (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())

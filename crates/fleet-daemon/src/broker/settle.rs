@@ -913,7 +913,9 @@ impl Inner {
         st: &mut State,
         parent: SessionId,
     ) {
+        // A shutdown cuts the last delegate, too. The next start ends such a wait.
         if self.delivery.get().is_none()
+            || self.closing()
             || st.kids_of(parent) != 0
             || Self::report_work(st, parent)
             || st.intents.contains_key(&parent)
