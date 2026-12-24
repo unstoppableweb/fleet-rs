@@ -1582,15 +1582,15 @@ fn session_choices_name_the_command_network_or_permission_grant() {
     let method = "item/commandExecution/requestApproval";
     let check = |params, label| card(method, params, &Value::Null, label);
     let mut command = json!({"command":"ls", "cwd":"/work", "environmentId":"remote"});
-    let label = Some("Allow this command in /work for this session");
+    let label = Some("For this session: allow this command in /work");
     assert_eq!(check(command.clone(), label)["environmentId"], "remote");
     command["additionalPermissions"] = json!({"network":{"enabled":true}});
-    let wider = "Allow this command in /work with network access for this session";
+    let wider = "For this session: allow this command in /work with network access";
     check(command, Some(wider));
     let mut net = json!({"command":"ls","cwd":"/w","networkApprovalContext":{}});
     check(net.clone(), None);
     net["networkApprovalContext"]["host"] = json!("a.test");
-    check(net, Some("Allow a.test for any command in this session"));
+    check(net, Some("For this session: allow a.test for any command"));
     check(json!({"command":"ls","cwd":"/w","kind":"writeStdin"}), None);
     let plain = check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
     assert!(plain.get("environmentId").is_none() && plain.get("additionalPermissions").is_none());
@@ -1605,7 +1605,7 @@ fn session_choices_name_the_command_network_or_permission_grant() {
     let denied = check(params, None);
     assert!(denied["! Not shown"].as_str().unwrap().contains("Deny"));
     let params = json!({"cwd":"/work", "permissions":{"network":{"enabled":true}}});
-    let label = Some("Allow these permissions for this session");
+    let label = Some("For this session: allow these permissions");
     let method = "item/permissions/requestApproval";
     let input = card(method, params, &Value::Null, label);
     assert_eq!(input["permissions"]["network"]["enabled"], true);
@@ -1621,8 +1621,13 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     };
     let item = json!({"type":"mcpToolCall", "id":"mc", "server":"demo", "tool":"read",
         "arguments":{"path":"file"}, "status":"inProgress"});
-    let meta = json!({"codex_mcp_tool_call_id":"mc", "tool_params":{"path":"other"}});
-    assert_eq!(call(&item, meta.clone())["arguments"]["path"], "file");
+    let mut meta = json!({"codex_mcp_tool_call_id":"mc", "tool_params":{"path":"file"}});
+    assert!(!call(&item, meta.clone()).to_string().contains("InRequest"));
+    (meta["tool_params"]["path"], meta["tool_name"]) = (json!("other"), json!("write"));
+    let both = call(&item, meta.clone());
+    assert_eq!(both["arguments"]["path"], "file");
+    assert_eq!(both["argumentsInRequest"]["path"], "other");
+    assert!(both["tool"] == "read" && both["toolInRequest"] == "write");
     assert_eq!(call(&Value::Null, meta)["arguments"]["path"], "other");
     let display = json!({"tool_params":null, "tool_params_display":["arg"]});
     assert_eq!(call(&Value::Null, display)["arguments"], json!(["arg"]));
@@ -1637,6 +1642,7 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     let input = call(&Value::Null, json!({"tool_params":args}));
     let hidden = args.to_string().len() - input["arguments"].as_str().unwrap().len();
     assert_eq!(input["! Not shown"]["bytesNotShown"], hidden);
+    assert_eq!(input["! Not shown"]["textsCut"][0], "arguments");
 }
 
 #[test]
@@ -1653,7 +1659,7 @@ fn legacy_approvals_missing_changes_and_shortened_diffs() {
     assert_eq!(unknown["changes"], "Codex did not send the changes");
     let mut item = json!({"type":"fileChange", "id":"f", "status":"inProgress", "changes":[{
         "path":"a", "kind":{"type":"add"}, "diff":"new"}]});
-    let label = Some("Allow any later edit of these files for this session");
+    let label = Some("For this session: allow any later edit of these files");
     card(method, json!({"itemId":"f"}), &item, label);
     card(method, json!({"itemId":"f","grantRoot":"/w"}), &item, None);
     item["changes"][0]["diff"] = json!("X\n".repeat(10000));
@@ -1664,8 +1670,11 @@ fn legacy_approvals_missing_changes_and_shortened_diffs() {
     let file = |path| json!({"path":format!("{path:0128}"), "kind":{}, "diff":"X\n".repeat(1024)});
     item["changes"] = json!((0..2000).map(file).collect::<Vec<_>>());
     let root = "/root".repeat(10_000);
-    let params = json!({"itemId":"f", "grantRoot":root});
+    let reason = "Rename the module in all crates";
+    let params = json!({"itemId":"f", "grantRoot":root, "reason":reason});
     let input = card(method, params, &item, None);
+    assert_eq!(input["reason"], reason);
+    assert_eq!(input["! Not shown"]["textsCut"], json!([]));
     assert_eq!(input["grantRoot"], root);
     assert_eq!(input["! Not shown"]["linesNotShown"], 2000 * 1024);
     let files = input["changes"].as_array().unwrap();
@@ -1673,6 +1682,33 @@ fn legacy_approvals_missing_changes_and_shortened_diffs() {
     assert_eq!(input["! Not shown"]["filesNotShown"], 2000 - files.len());
     for (index, file) in files.iter().enumerate() {
         assert_eq!(file["path"], format!("{index:0128}"));
+    }
+    item["changes"] = json!([file(1)]);
+    let params = json!({"itemId":"f", "reason":root.repeat(10)});
+    let input = card(method, params, &item, None);
+    assert!(input["changes"][0]["path"].is_string());
+}
+
+#[test]
+fn each_text_of_a_request_is_whole_or_named() {
+    let (line, lines) = ("x".repeat(300_000), "y\n".repeat(1000));
+    let command = "For this session: allow this command in /w";
+    let rights = "For this session: allow these permissions";
+    for (kind, sent, label) in [
+        ("commandExecution", "command", Some(command)),
+        ("commandExecution", "reason", None),
+        ("fileChange", "reason", None),
+        ("permissions", "reason", Some(rights)),
+    ] {
+        for text in ["", " \n", &line, &lines] {
+            let whole = text.len() < line.len();
+            let label = label.filter(|_| whole && (sent == "reason" || !text.trim().is_empty()));
+            let params = json!({"cwd":"/w", (sent):text});
+            let method = format!("item/{kind}/requestApproval");
+            let input = card(&method, params, &Value::Null, label);
+            let named = input["! Not shown"]["textsCut"] == json!([sent]);
+            assert!(if whole { input[sent] == text } else { named }, "{kind}");
+        }
     }
 }
 

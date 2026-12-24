@@ -2058,7 +2058,8 @@ impl Engine {
                         .reason
                         .clone()
                         .unwrap_or_else(|| "additional permissions".to_owned()),
-                    input: json!({"permissions":p.permissions, "cwd":p.cwd, "environmentId":p.environment_id}),
+                    input: json!({"permissions":p.permissions, "cwd":p.cwd,
+                        "environmentId":p.environment_id, "reason":p.reason}),
                 };
                 let kind = ApprovalKind::Permissions {
                     requested: p.permissions,
@@ -2111,11 +2112,19 @@ impl Engine {
                 };
                 let sources = [args, &meta["tool_params"], &meta["tool_params_display"]];
                 let arguments = sources.into_iter().find(|arg| !arg.is_null());
+                let mut input = json!({"messageFromAgent":e.message, "server":e.server_name,
+                    "tool":tool,
+                    "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))});
+                // The linked call and the request can disagree: show both.
+                for (key, sent) in [("tool", "tool_name"), ("arguments", "tool_params")] {
+                    if !meta[sent].is_null() && meta[sent] != input[key] {
+                        input[format!("{key}InRequest")] = meta[sent].clone();
+                    }
+                }
                 let subject = ApprovalSubject::Tool {
                     name: format!("mcp__{}", e.server_name).into(),
                     tool_kind: ToolKind::Other,
-                    input: json!({"messageFromAgent":e.message,"server":e.server_name, "tool":tool,
-                        "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))}),
+                    input,
                     title: "MCP tool call".to_owned(),
                 };
                 self.approval(
@@ -2324,10 +2333,11 @@ fn session_grant(kind: &ApprovalKind, input: &mut Value, opt: &mut ApprovalOptio
     let scope = match kind {
         ApprovalKind::Command if !network.is_null() => {
             let host = network["host"].as_str().filter(present)?;
-            opt.label = format!("Allow {host} for any command in this session").into();
+            opt.label = format!("For this session: allow {host} for any command").into();
             "Codex does not ask again for this host, for any command."
         }
         ApprovalKind::Command if input["kind"] == "command" => {
+            input["command"].as_str().filter(present)?;
             let cwd = input["cwd"].as_str().filter(present)?;
             let rights = &input["additionalPermissions"];
             let net = rights["network"]["enabled"] == true;
@@ -2337,7 +2347,7 @@ fn session_grant(kind: &ApprovalKind, input: &mut Value, opt: &mut ApprovalOptio
                 (false, true) => " with extra file access",
                 _ => "",
             };
-            opt.label = format!("Allow this command in {cwd}{extra} for this session").into();
+            opt.label = format!("For this session: allow this command in {cwd}{extra}").into();
             "Codex does not ask again for this command in this folder with the same rights. Codex decides what counts as the same command."
         }
         ApprovalKind::FileChange if input["grantRoot"].is_null() => {
@@ -2346,11 +2356,11 @@ fn session_grant(kind: &ApprovalKind, input: &mut Value, opt: &mut ApprovalOptio
             for file in files {
                 file["path"].as_str().filter(present)?;
             }
-            opt.label = "Allow any later edit of these files for this session".into();
+            opt.label = "For this session: allow any later edit of these files".into();
             "Codex does not ask again for any later edit of these files."
         }
         ApprovalKind::Permissions { .. } => {
-            opt.label = "Allow these permissions for this session".into();
+            opt.label = "For this session: allow these permissions".into();
             "Keep these permissions until the session ends"
         }
         _ => return None,

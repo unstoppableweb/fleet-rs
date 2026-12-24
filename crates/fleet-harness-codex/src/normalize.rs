@@ -1258,14 +1258,15 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
     let fields = input.as_object_mut()?;
     let optional = ["environmentId", "additionalPermissions"];
     fields.retain(|key, value| !value.is_null() || !optional.contains(&key.as_str()));
-    let order = [
+    let mut order = [
+        "changes",
         "arguments",
+        "argumentsInRequest",
         "reason",
         "messageFromAgent",
-        "changes",
         "command",
     ];
-    let (mut parts, mut sizes) = (HashMap::new(), Vec::new());
+    let (mut parts, mut sizes, mut texts) = (HashMap::new(), Vec::new(), Vec::new());
     for (key, value) in fields.iter() {
         size += key.len() + 4;
         if let Some(changes) = value.as_array().filter(|_| key == "changes") {
@@ -1293,6 +1294,10 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
             lines += file["linesNotShown"].as_u64().unwrap_or(0);
         }
     }
+    // Files go before texts, but not for a text that is too long without them.
+    if size.saturating_sub(sizes.iter().sum()) > limit {
+        order[..5].rotate_left(1);
+    }
     for key in order {
         if size <= limit {
             break;
@@ -1312,6 +1317,7 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
             let room = limit.saturating_sub(size - encoded.len() + 2);
             let end = text.floor_char_boundary(room / if raw.is_some() { 6 } else { 2 });
             bytes += text.len() - end;
+            texts.push(key);
             *value = json!(&text[..end]);
             size = size - encoded.len() + value.to_string().len();
         }
@@ -1324,7 +1330,8 @@ pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
     let cut = files + lines > 0 || bytes > 0;
     if cut {
         let mut notice = json!({"filesNotShown":files, "linesNotShown":lines,
-            "bytesNotShown":bytes, "see":"Check the agent's files or tool call."});
+            "bytesNotShown":bytes, "textsCut":texts,
+            "see":"Check the agent's files or tool call."});
         let rest = std::mem::take(fields);
         if rest.get("command").and_then(Value::as_str).map(str::len) != command {
             notice["commandBytes"] = json!(command);
