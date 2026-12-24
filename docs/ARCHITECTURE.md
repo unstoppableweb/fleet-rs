@@ -223,8 +223,9 @@ daemon restart without a persisted counter or deleted-child records.
     interrupted-create recovery clear the failed row's membership. A failed
     removal keeps membership because the checkout still exists. A worktree
     that leaves does not rejoin later. `Archived` is a legacy state that the
-    daemon no longer writes; project removal deletes old archived rows and
-    their project's groups. Turning `retain` off on an empty group deletes it.
+    daemon no longer writes; project removal deletes old archived rows, once
+    nothing is at their paths, and their project's groups. Turning `retain`
+    off on an empty group deletes it.
     An empty group made by
     `update_worktree_group` lives until a member leaves it or `retain` is
     turned off. Removing a non-empty group is refused unless its worktrees
