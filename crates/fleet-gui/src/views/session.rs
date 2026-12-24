@@ -2294,15 +2294,15 @@ impl SessionView {
         let reason = div().flex_none().debug_selector(|| "reason".into());
         body = body.child(reason.child(Field::new(field.clone())));
         if expanded || text.hidden.is_some() {
-            let note = div().debug_selector(|| "approval-omission".into());
+            let note = div().min_w_0().debug_selector(|| "omission".into());
             let label = text.hidden.map(|msg| note.text_color(warning).child(msg));
             let word = if expanded { "Show less" } else { "Show all" };
             let show = Button::new("approval-show-all", word)
                 .size(ButtonSize::Compact)
                 .variant(ButtonVariant::Secondary)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
-            let line = div().flex().items_center().gap(px(space::INLINE));
-            body = body.child(line.flex_none().children(label).child(show));
+            let line = div().flex().flex_none().flex_wrap().items_center();
+            body = body.child(line.gap(px(space::INLINE)).children(label).child(show));
         }
         if !text.warnings.is_empty() {
             let extra = window.viewport_size().height - px(crate::window_state::MIN_HEIGHT);
@@ -4211,7 +4211,7 @@ mod tests {
                 let labels = ["reason", "Different working folder", "Network access"];
                 let mut seen = labels.map(check).to_vec();
                 let choices = ["allow_once-0", "allow_always-1", "deny-2"].map(|id| (id, allow));
-                let notes = [(note, index == 3), ("approval-omission", omitted)];
+                let notes = [(note, index == 3), ("omission", omitted)];
                 for (id, visible) in choices.into_iter().chain(notes).chain([("deny-0", !allow)]) {
                     let bounds = visual.debug_bounds(id);
                     assert_eq!(bounds.is_some(), visible, "{id}");
