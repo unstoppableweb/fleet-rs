@@ -105,6 +105,11 @@ pub(crate) async fn hold_log(pool: &Pool) -> tokio::sync::OwnedMutexGuard<()> {
     turn.lock_owned().await
 }
 
+thread_local! {
+    /// Runs once, when a quarantine has given `state` free.
+    pub(super) static STATE_IS_FREE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 fn profile(tag: &str) -> SpawnProfile {
     mode_profile(tag, PermissionMode::Ask)
 }
@@ -845,14 +850,27 @@ async fn a_quarantine_waits_for_an_open_of_its_thread_and_retires_after_the_limi
         .lock_thread("th-1", Duration::from_secs(1))
         .await
         .unwrap();
+    // That open ends when `state` is free, and the next one does not load.
+    let (seen, result) = std::sync::mpsc::channel();
+    let next = pool.clone();
+    STATE_IS_FREE.set(Some(Box::new(move || {
+        drop(open);
+        let check = async {
+            let _lock = next.lock_thread("th-1", Duration::ZERO).await?;
+            next.await_release("th-1", Duration::ZERO).await
+        };
+        let loads = matches!(check.now_or_never(), Some(Ok(())));
+        seen.send((next.stats().draining, loads)).unwrap();
+    })));
+    let lease = pool.acquire(&profile("b")).await.unwrap();
     assert!(
         lease
             .quarantine("th-1", "archive timed out", Duration::from_millis(50))
             .await
             .is_err()
     );
+    assert_eq!(result.try_recv(), Ok((2, false)));
     assert_eq!(pool.stats().quarantined, 1);
-    drop(open);
 }
 
 #[tokio::test]
@@ -943,6 +961,33 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
         .unwrap();
     let logged = std::fs::read_to_string(&path).unwrap();
     assert!(logged.contains("th-1"), "{logged}");
+    // Changes during a write share the next one, and it has all of them.
+    let late = async |thread| lease.quarantine(thread, "", Duration::ZERO).await.unwrap();
+    let hung = hold_log(&first).await;
+    let shared = first.inner.persist_soon(Instant::now()).unwrap();
+    late("th-2").await.clear();
+    let _third = late("th-3").await;
+    assert!(shared.ptr_eq(&first.inner.persist_soon(Instant::now()).unwrap()));
+    drop(hung);
+    let hung = hold_log(&first).await;
+    let logged = std::fs::read_to_string(&path).unwrap();
+    assert!(logged.contains("th-3") && !logged.contains("th-2"));
+    // A write fails: one session still waits for it, and one has left.
+    let mut waits = Box::pin(lease.quarantine("th-4", "", Duration::from_mins(1)));
+    assert!(futures::poll!(&mut waits).is_pending());
+    let _fifth = late("th-5").await;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    drop(hung);
+    assert!(waits.await.is_err());
+    assert_eq!(connector.shutdowns.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir(tmp).unwrap();
+    // A write after the shutdown began does not replace the file.
+    first.shutdown().await;
+    first.inner.state.lock().quarantined.clear();
+    let write = first.inner.persist_soon(Instant::now()).unwrap();
+    write.await.unwrap();
+    std::fs::write(path.with_extension("tmp.1"), "left").unwrap();
     // A new pool (a restarted daemon) reads it: the recorded process (this
     // test process) still exists, so the thread stays refused.
     let second = Pool::with_quarantine_log(
@@ -956,38 +1001,8 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
             .await,
         Err(CodexError::Quarantined(_))
     ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     drop(lease);
-}
-
-#[tokio::test]
-async fn a_late_log_write_has_the_newest_content_and_its_failure_stops_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("codex-quarantine.json");
-    let connector = Arc::new(FakeConnector {
-        own_pid: true,
-        ..FakeConnector::default()
-    });
-    let pool = Pool::with_quarantine_log(
-        Arc::clone(&connector) as Arc<dyn Connector>,
-        PoolConfig::default(),
-        path.clone(),
-    );
-    let lease = pool.acquire(&profile("a")).await.unwrap();
-    let late = async |thread| lease.quarantine(thread, "", Duration::ZERO).await.unwrap();
-    let hung = hold_log(&pool).await;
-    late("th-1").await.clear();
-    let _second = late("th-2").await;
-    drop(hung);
-    let hung = hold_log(&pool).await;
-    let logged = std::fs::read_to_string(&path).unwrap();
-    assert!(logged.contains("th-2") && !logged.contains("th-1"));
-    // The next write fails after its session has left.
-    let _third = late("th-3").await;
-    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
-    drop(hung);
-    drop(hold_log(&pool).await);
-    assert_eq!(pool.stats().quarantined, 2);
-    assert_eq!(connector.shutdowns.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

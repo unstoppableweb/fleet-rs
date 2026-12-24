@@ -2134,17 +2134,15 @@ esac
         assert!(!config(&claude).swept_unknown);
         let clear = fleet_proc::SweepReport::default();
         assert!(!config(&clear).swept_unknown);
-        let survivor = fleet_proc::SweepReport {
-            running: vec![fleet_proc::RunningProcess {
-                pid: 500,
-                start_time: 1,
-                pgid: 500,
-                sid: None,
-                label: fleet_harness_codex::APP_SERVER_LABEL.into(),
-                program: "codex".into(),
-            }],
-            ..fleet_proc::SweepReport::default()
-        };
+        let mut survivor = fleet_proc::SweepReport::default();
+        survivor.running.push(fleet_proc::RunningProcess {
+            pid: 500,
+            start_time: 1,
+            pgid: 500,
+            sid: None,
+            label: fleet_harness_codex::APP_SERVER_LABEL.into(),
+            program: "codex".into(),
+        });
         assert_eq!(config(&survivor).swept_app_servers.len(), 1);
     }
 

@@ -81,7 +81,7 @@ struct ChannelConnector {
     stop_fails: Arc<AtomicBool>,
     home_reply: parking_lot::Mutex<HomeReply>,
     user_agent: parking_lot::Mutex<&'static str>,
-    own_pid: AtomicBool,
+    probe: parking_lot::Mutex<Option<Arc<dyn ExitProbe>>>,
 }
 
 #[async_trait]
@@ -112,8 +112,7 @@ impl Connector for ChannelConnector {
             HomeReply::Missing => None,
             HomeReply::Explicit(home) => Some(home.as_str()),
         };
-        let own_pid = self.own_pid.load(Ordering::SeqCst);
-        let probe = own_pid.then(|| Arc::new(OwnPid) as Arc<dyn ExitProbe>);
+        let probe = self.probe.lock().clone();
         let (connection, ()) = tokio::join!(
             async { Connection::connect(cr, cw, cfg, probe).await },
             server.handshake_with_home(reported_home)
@@ -171,7 +170,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         stop_fails: Arc::default(),
         home_reply: parking_lot::Mutex::new(HomeReply::default()),
         user_agent: parking_lot::Mutex::new("fake/0.144.0"),
-        own_pid: AtomicBool::new(false),
+        probe: parking_lot::Mutex::new(None),
     });
     let driver = CodexDriver::with_connector(cfg, Arc::clone(&connector) as Arc<dyn Connector>);
     Rig {
@@ -2809,7 +2808,7 @@ async fn a_finished_session_exits_while_the_quarantine_log_write_hangs() {
         quarantine_log: Some(dir.path().join("log.json")),
         ..test_config()
     });
-    rig.connector.own_pid.store(true, Ordering::SeqCst);
+    *rig.connector.probe.lock() = Some(Arc::new(OwnPid));
     let mut server = None;
     let mut target = rig.open(&mut server, spec(), "th-1").await;
     let _sibling = rig.open(&mut server, spec(), "th-2").await;

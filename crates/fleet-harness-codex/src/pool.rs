@@ -47,9 +47,9 @@ use fleet_core::model::PermissionMode;
 use fleet_harness::HarnessError;
 use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
 use fleet_harness::spi::{OpenCheck, check_admission};
+use futures::future::{BoxFuture, FutureExt as _, Shared};
 use parking_lot::Mutex;
 use tokio::sync::{OnceCell, watch};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -99,6 +99,7 @@ const INHERITED_POLL: Duration = Duration::from_millis(500);
 type StartCell = OnceCell<Result<Arc<PooledProcess>, CodexError>>;
 type StopResult = Result<(), CodexError>;
 type StopReceiver = watch::Receiver<Option<StopResult>>;
+type LogWrite = Shared<BoxFuture<'static, Result<(), String>>>;
 
 async fn wait_for_stop(mut done: StopReceiver) -> StopResult {
     match done.wait_for(Option::is_some).await {
@@ -241,6 +242,8 @@ struct QuarantineLog {
     write: parking_lot::Mutex<()>,
     /// The queue for `write`: a write that hangs holds one thread, not many.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// The next write, until it starts: every caller shares it.
+    waiting: Mutex<Option<LogWrite>>,
 }
 
 /// A thread whose unload is not confirmed (see [`Lease::quarantine`]).
@@ -433,11 +436,10 @@ impl Lease {
             Some(_) if self.process.identity.is_none() => {
                 Err("the app-server's process identity could not be read".to_owned())
             }
-            Some(write) => match tokio::time::timeout_at(asked + lock_wait, write).await {
-                Ok(Ok(Err(err))) => Err(format!("the quarantine log could not be written: {err}")),
-                // A late write goes on; `Pool::expect_gone` refuses after a restart.
-                _ => Ok(()),
-            },
+            // A late write goes on; `Pool::expect_gone` refuses after a restart.
+            Some(write) => tokio::time::timeout_at(asked + lock_wait, write)
+                .await
+                .unwrap_or(Ok(())),
         };
         let why = match (&lock, durable) {
             (Ok(_), Ok(())) => return Ok(quarantine),
@@ -716,6 +718,14 @@ impl Pool {
         path: PathBuf,
     ) -> Self {
         let mut pool = Self::new(connector, cfg);
+        // Temporary files of earlier runs: a late rename there then fails.
+        let tmp = path.with_extension("tmp.");
+        let dir = path.parent().into_iter().flat_map(std::fs::read_dir);
+        for old in dir.flatten().flatten().map(|old| old.path()) {
+            if old.to_string_lossy().starts_with(&*tmp.to_string_lossy()) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
         let mut unreadable = None;
         let file = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<QuarantineFile>(&bytes) {
@@ -762,6 +772,7 @@ impl Pool {
                 path,
                 write: parking_lot::Mutex::new(()),
                 turn: Arc::default(),
+                waiting: Mutex::default(),
             });
         }
         // Drops the entries of processes that are gone. Not written while
@@ -1259,6 +1270,8 @@ impl Inner {
     fn persist(&self) -> std::io::Result<()> {
         let Some(log) = &self.log else { return Ok(()) };
         let _write = log.write.lock();
+        // Before the content is taken: a later change gets a new write.
+        *log.waiting.lock() = None;
         let file = {
             let state = self.state.lock();
             if let Some(err) = &state.log_unreadable {
@@ -1291,30 +1304,43 @@ impl Inner {
                 swept: state.swept.clone(),
             }
         };
-        write_atomically(&log.path, &file)
+        let tmp = write_tmp(&log.path, &file)?;
+        if self.state.lock().closing {
+            // The next fleetd may own the log now.
+            return std::fs::remove_file(tmp);
+        }
+        std::fs::rename(tmp, &log.path)
     }
 
-    /// Runs [`Self::persist`] on a blocking thread, one at a time, also when
-    /// the handle is dropped. `None` without a log. Each write takes its
-    /// content when it starts, so the last one writes the newest.
-    fn persist_soon(self: &Arc<Self>, asked: Instant) -> Option<JoinHandle<std::io::Result<()>>> {
-        let turn = Arc::clone(&self.log.as_ref()?.turn);
-        let pool = Arc::clone(self);
-        Some(tokio::spawn(async move {
-            let turn = turn.lock_owned().await;
-            tokio::task::spawn_blocking(move || {
-                let _turn = turn;
-                let started = Instant::now();
-                let written = pool.persist();
-                let (wait, write) = (started - asked, started.elapsed());
-                tracing::info!(?wait, ?write, "codex quarantine log write");
-                if let Err(err) = &written {
+    /// Runs [`Self::persist`] on a blocking thread, also when the result is
+    /// dropped. `None` without a log. At most one write runs and one waits. A
+    /// write takes its content when it starts, so it has every sharer's change.
+    fn persist_soon(self: &Arc<Self>, asked: Instant) -> Option<LogWrite> {
+        let log = self.log.as_ref()?;
+        let mut waiting = log.waiting.lock();
+        if waiting.is_none() {
+            let (turn, pool) = (Arc::clone(&log.turn), Arc::clone(self));
+            let write = async move {
+                let turn = turn.lock_owned().await;
+                let write = tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    let started = Instant::now();
+                    let written = pool.persist();
+                    let (wait, write) = (started - asked, started.elapsed());
+                    tracing::info!(?wait, ?write, "codex quarantine log write");
+                    written
+                });
+                let written = write.await.unwrap_or_else(|err| Err(err.into()));
+                written.map_err(|err| {
                     warn!(%err, "could not write the codex quarantine log");
-                }
-                written
-            })
-            .await?
-        }))
+                    format!("the quarantine log could not be written: {err}")
+                })
+            };
+            let write = write.boxed().shared();
+            tokio::spawn(write.clone());
+            *waiting = Some(write);
+        }
+        waiting.clone()
     }
 
     /// Marks the lease's slot draining and records the quarantine, always.
@@ -1330,6 +1356,7 @@ impl Inner {
     ) -> u64 {
         let identity = process.identity;
         let token = self.next_quarantine.fetch_add(1, Ordering::Relaxed);
+        let mut drains = false;
         let mut state = self.state.lock();
         if let Some(slot) = state
             .profiles
@@ -1338,21 +1365,12 @@ impl Inner {
             && !slot.draining
         {
             slot.draining = true;
-            drop(state);
-            warn!(
-                slot = release.slot,
-                leased = process.leased.load(Ordering::Relaxed),
-                thread = thread_id,
-                cause,
-                "codex app-server draining: a thread unload was not confirmed; its running turns continue"
-            );
-        } else {
-            drop(state);
+            drains = true;
         }
         // An earlier entry for this thread can only be one whose stop was not
         // confirmed (an open waits for any other); the newer process wins.
         // It is dropped without the lock: that may stop its process.
-        let _older = self.state.lock().quarantined.insert(
+        let _older = state.quarantined.insert(
             thread_id.to_owned(),
             Quarantined {
                 token,
@@ -1361,6 +1379,20 @@ impl Inner {
                 gone: watch::channel(()).0,
             },
         );
+        drop(state);
+        #[cfg(test)]
+        if let Some(gate) = tests::STATE_IS_FREE.take() {
+            gate();
+        }
+        if drains {
+            warn!(
+                slot = release.slot,
+                leased = process.leased.load(Ordering::Relaxed),
+                thread = thread_id,
+                cause,
+                "codex app-server draining: a thread unload was not confirmed; its running turns continue"
+            );
+        }
         token
     }
 
@@ -1491,12 +1523,12 @@ fn remove_slot(
     Some(Arc::clone(process))
 }
 
-/// Writes `file` as JSON to `path` through a temporary file and a rename.
-fn write_atomically(path: &std::path::Path, file: &QuarantineFile) -> std::io::Result<()> {
+/// Writes `file` as JSON to this process's own temporary file beside `path`.
+fn write_tmp(path: &std::path::Path, file: &QuarantineFile) -> std::io::Result<PathBuf> {
     let bytes = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    Ok(tmp)
 }
 
 /// Sleeps until the slot has been idle for `idle_ttl`, then removes and stops

@@ -483,10 +483,7 @@ daemon restart without a persisted counter or deleted-child records.
     write retires the process, and the thread stays refused (in memory) until
     that stop is confirmed, so no waiting open loads it in between; a log that cannot be read refuses every load
     of an existing Codex thread (retryable `unavailable`) and is not written
-    over until it is repaired or removed; a log write that takes longer
-    goes on without the session, and its failure is only logged: memory refuses
-    the thread in this run, and the sweep's survivors do in the next one; a
-    process whose existence cannot
+    over until it is repaired or removed; a process whose existence cannot
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end
@@ -497,7 +494,10 @@ daemon restart without a persisted counter or deleted-child records.
     parking and resume, and unconfirmed termination keeps the failed-close
     rule and refuses resume. The next resume opens a fresh process and reloads
     the conversation from Codex's rollout; an archive whose reply was lost is
-    handled by unarchiving before resume.
+    handled by unarchiving before resume. A log write that takes longer than the
+    500 ms goes on without the session: memory refuses the thread in this run,
+    and the sweep's survivors do in the next. No write replaces the log after
+    the pool's shutdown began.
   - *Stop* (`stop_session`, closing a tab, a tree stop, a forced worktree
     removal) is the **user's decision** to end the agent: a running turn is
     ended as `Interrupted` and the state is `Stopped`. The row still keeps
