@@ -640,6 +640,7 @@ impl Registry {
                 "Jobs {ids} occupy all four slots. Each slot returns on confirmed exit. Park does not release it. Without proof, it stays occupied until fleetd exits."
             )))
         })
+        .map_err(|error| if error == stopped() { full() } else { error })
     }
 
     fn setup_error(&self, key: &Key, fallback: ServiceError, failed: bool) -> ServiceError {

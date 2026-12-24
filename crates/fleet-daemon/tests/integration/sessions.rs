@@ -16766,7 +16766,9 @@ mod leases {
                             change.await.unwrap();
                             resume.send(()).unwrap();
                         });
-                        assert_eq!(result.unwrap_err().message, "background job limit reached");
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::Conflict);
+                        assert_eq!(error.message, "background job limit reached");
                         let message = run(start(&cwd)).await.unwrap_err().message;
                         assert!(message.contains("confirmed exit"), "{message}");
                         let warnings = std::fs::read_to_string(&log).unwrap();
