@@ -301,18 +301,17 @@ async fn turn_input(
 /// Removes a session: awaits `stop` (its tree's), and only once it succeeded
 /// awaits `hide`. Futures do nothing until awaited, so a failed stop never
 /// sends the hide. `discard` (its unsent uploads) runs last: a session that
-/// stays shown keeps them. Its failure is only logged; they expire in a day.
+/// stays shown keeps them. Answers its failure when uploads can remain.
 async fn stop_then_hide<T, U>(
     stop: impl Future<Output = Result<(), ClientError>>,
     hide: impl Future<Output = Result<T, ClientError>>,
     discard: impl Future<Output = Result<U, ClientError>>,
-) -> Result<(), ClientError> {
+) -> Result<Option<ClientError>, ClientError> {
     stop.await?;
     hide.await?;
-    if let Err(error) = discard.await {
-        tracing::warn!(%error, "could not remove a removed session's unsent uploads");
-    }
-    Ok(())
+    let failed = discard.await.err();
+    // An older daemon removed them at the stop.
+    Ok(failed.filter(|error| !matches!(error, ClientError::Unsupported { .. })))
 }
 
 impl NewSession {
@@ -416,12 +415,17 @@ async fn run(
             client.set_worktree_pinned(worktree, pinned).await?;
         }
         Action::RemoveSession { session } => {
-            stop_then_hide(
+            let failed = stop_then_hide(
                 client.stop_session_scoped(session, StopScope::Tree),
                 client.update_session(session, None, Some(true), None),
                 client.request(fleet_protocol::RequestBody::DiscardStagedUploads { session }),
             )
             .await?;
+            if let Some(error) = failed {
+                tracing::warn!(%error, "could not remove a removed session's unsent uploads");
+                let stay = "The session was removed. Any unsent files stay for up to a day.";
+                mailbox.push(Update::ActionFailed(stay.to_owned()));
+            }
         }
         Action::ReorderTabs { worktree, sessions } => {
             client.reorder_tabs(worktree, sessions).await?;
@@ -975,10 +979,14 @@ mod tests {
     async fn remove_hides_only_after_the_tree_stopped() {
         let log = RefCell::new(Vec::new());
         let discard = step(&log, "discard", false);
-        stop_then_hide(step(&log, "stop", true), step(&log, "hide", true), discard)
+        let failed = stop_then_hide(step(&log, "stop", true), step(&log, "hide", true), discard)
             .await
             .expect("a failed discard does not fail the removal");
         assert_eq!(*log.borrow(), ["stop", "hide", "discard"]);
+        assert!(failed.is_some(), "the app says that files stay");
+        let old = async { Err::<(), _>(ClientError::Unsupported { method: "" }) };
+        let failed = stop_then_hide(async { Ok(()) }, async { Ok(()) }, old).await;
+        assert!(matches!(failed, Ok(None)), "an older daemon kept no files");
     }
 
     #[tokio::test]
