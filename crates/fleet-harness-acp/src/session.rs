@@ -2100,9 +2100,7 @@ fn map_rpc_error(
     method: &str,
     caps: &AgentCaps,
 ) -> HarnessError {
-    if agent_client_protocol::is_connection_terminated(error)
-        || agent_client_protocol::is_incoming_transport_closed(error)
-    {
+    if crate::connection::connection_closed(error) {
         return HarnessError::Closed;
     }
     let code = error.code.into();

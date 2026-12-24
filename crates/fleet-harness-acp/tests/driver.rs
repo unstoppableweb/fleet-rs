@@ -5233,10 +5233,16 @@ async fn routed_process_exit_reports_status() {
 
 #[tokio::test]
 async fn routed_rpc_errors_report_the_failed_operation() {
+    let mut gone = mock("gone");
+    gone.command = "/bin/sh".into();
+    gone.args = vec!["-c".into(), "read line".into()];
     let (driver, _) = driver(vec![
+        gone,
         routed_mock("init").env("MOCK_INIT_ERROR", "1"),
         routed_mock("prompt"),
     ]);
+    let gone = open_spec(&driver, spec("gone")).await.err().unwrap();
+    assert!(gone.to_string().contains("ACP connection closed before"));
     let init = open_spec(&driver, routed_spec("init"))
         .await
         .err()
