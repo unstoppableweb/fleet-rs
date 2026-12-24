@@ -538,7 +538,6 @@ async fn a_login_word_at_the_cut_is_a_login_error() {
 
 #[tokio::test]
 async fn an_old_login_line_leaves_the_last_line_as_the_start_error() {
-    // The first line is before the last 2000 bytes.
     let line = "printf 'authentication succeeded%2000s\nstill broken\n' ''";
     let (fx, driver) = Fixture::new(&format!("{line} >&2\nexit 1\n"));
     let (sink, _stream) = channel(8);
