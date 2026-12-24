@@ -155,7 +155,7 @@ async fn follow_submission(
                     if let EventBody::Session { event, .. } = envelope.body
                         && event.session == session
                     {
-                        view.event(session, event.kind, as_json, &mut ended)?;
+                        view.event(event.kind, as_json, &mut ended)?;
                     }
                 }
                 SubscriptionItem::Deltas(batch) => view.deltas(session, &batch, as_json)?,
@@ -206,7 +206,7 @@ async fn follow_submission(
                         })?;
                     }
                     for request in pending {
-                        view.event(session, EventKind::ApprovalRequested { request }, as_json, &mut ended)?;
+                        view.event(EventKind::ApprovalRequested { request }, as_json, &mut ended)?;
                     }
                 }
             }
@@ -394,7 +394,7 @@ pub(crate) async fn attach(
                     let covered = matches!(event.kind, EventKind::ItemUpserted { .. })
                         && event.seq <= snapshot_seq;
                     if !covered {
-                        view.event(session, event.kind, false, &mut ended)?;
+                        view.event(event.kind, false, &mut ended)?;
                     }
                 }
             }
@@ -466,7 +466,6 @@ impl View {
 
     fn event(
         &mut self,
-        session: SessionId,
         kind: EventKind,
         as_json: bool,
         ended: &mut HashMap<TurnId, TurnOutcome>,
