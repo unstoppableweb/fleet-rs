@@ -445,10 +445,16 @@ impl RemoteService {
                 .store
                 .read(|db| fleet_store::kv::entries_with_prefix(db, "remote.slack/"))
                 .await?;
-            for (_, bytes) in maps {
+            let active = format!("remote.slack/{}", self.origin.key());
+            let mut threads = SlackThreads::new();
+            for (key, bytes) in maps {
                 let ids: Vec<_> = match serde_json::from_slice(&bytes)? {
                     SlackIndex::Accounts(map) => {
-                        map.into_values().flat_map(HashMap::into_values).collect()
+                        let ids = map.values().flat_map(HashMap::values).copied().collect();
+                        if key == active {
+                            threads = map;
+                        }
+                        ids
                     }
                     SlackIndex::Unscoped { _chats: chats } => chats.into_values().collect(),
                 };
@@ -456,6 +462,7 @@ impl RemoteService {
                     self.mark_external_root(id).await?;
                 }
             }
+            self.inner.lock().slack.set_threads(threads);
             *imported = true;
         }
         Ok(())

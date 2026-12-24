@@ -475,7 +475,6 @@ impl Env {
                 match op.state {
                     OperationState::Succeeded => {
                         let sid = recorded_session(&op).ok_or_else(indeterminate_create)?;
-                        self.copy_root_mark(&source, sid).await?;
                         let initial_turn = match op.data.get("initial_turn") {
                             Some(value) => serde_json::from_value(value.clone())
                                 .map_err(|_| indeterminate_create())?,
