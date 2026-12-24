@@ -7,6 +7,7 @@ pub(crate) const MAX_TABLES: usize = 4;
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 10_000;
 pub(crate) const MAX_CORE_INSTANCES: usize = 16;
 pub(crate) const MAX_COMPONENT_INSTANCES: usize = 16;
+pub(crate) const MAX_COMPONENT_DEPTH: usize = 64;
 pub(crate) const MAX_LIFT: usize = 256 * 1024;
 pub(crate) const FUEL: u64 = 10_000_000;
 pub(crate) const TICK_MS: u64 = 10;
