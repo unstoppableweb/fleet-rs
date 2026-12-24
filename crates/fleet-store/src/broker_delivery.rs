@@ -241,6 +241,7 @@ pub struct InputConditions {
 #[derive(Debug, Clone)]
 pub enum Write {
     BindSteer(SessionId, TurnId, ItemId, SendBinding),
+    RefuseSteer(SessionId, ItemId),
     ProveSteer(SessionId, ItemId, ItemId),
     BeginImport(Uuid),
     /// Record an independently observed settlement after the legacy sender
@@ -933,6 +934,11 @@ impl Prepared {
                 if bound != 1 {
                     return Err(refused("send_key_in_use"));
                 }
+            }
+            Write::RefuseSteer(session, echo) => {
+                let sql = "DELETE FROM broker_delivery_owner_operations WHERE operation_id = ?1
+                           AND session_id = ?2 AND kind = 'keyed_steer' AND steer_item IS NULL";
+                conn.execute(sql, params![echo.as_uuid(), session.as_uuid()])?;
             }
             Write::ProveSteer(session, echo, item) => {
                 conn.prepare_cached(

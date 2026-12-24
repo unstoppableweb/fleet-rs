@@ -1067,7 +1067,7 @@ impl Broker {
             drivers,
             reach,
             state: Mutex::new(State::starting()),
-            send_keys: Default::default(),
+            send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
