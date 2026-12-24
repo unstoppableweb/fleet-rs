@@ -555,6 +555,89 @@ fn catalog(
     list.into_any_element()
 }
 
+fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    let manager = &app.manager;
+    if let Some(result) = &manager.approval_note {
+        let notice = match result {
+            Ok(text) => Notice::new(NoticeIntent::Positive, text.clone()),
+            Err(text) => Notice::new(NoticeIntent::Destructive, text.clone()),
+        };
+        page.push(notice.into_any_element());
+    }
+    let data = match &manager.approvals {
+        Some(Ok(data)) => data,
+        Some(Err(error)) => {
+            let note = Notice::new(NoticeIntent::Destructive, "Cannot list approvals");
+            page.push(note.body(error.clone()).into_any_element());
+            return;
+        }
+        None => return,
+    };
+    if data.rows.is_empty() && manager.after.is_none() {
+        let empty = Notice::new(NoticeIntent::Neutral, "No current extension approvals");
+        page.push(empty.into_any_element());
+        return;
+    }
+    let mut list = EntryList::new(format!("Extension approvals · {} new", data.unseen));
+    for (index, row) in data.rows.iter().enumerate() {
+        let stamp = &row.approval.stamp;
+        let scope = match row.key.scope {
+            ApprovalScope::Project(id) => format!("Project · {id}"),
+            ApprovalScope::Session(id) => format!("Session · {id}"),
+        };
+        let time = stamp
+            .changed_at
+            .map_or_else(|| "Unknown time".into(), format::utc);
+        let origin = stamp.origin.as_deref().unwrap_or("unknown source");
+        let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
+        let session = stamp.session.map(|id| format!(" {id}")).unwrap_or_default();
+        let action = |label: &'static str, edit| {
+            let state = state.clone();
+            let key = row.key.clone();
+            let id =
+                gpui::SharedString::from(format!("{label}-{scope}-{}-{}", key.id, key.generation));
+            Button::new(id, label)
+                .aria_label(format!("{label}: {row}"))
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::GhostQuiet)
+                .disabled(manager.is_busy())
+                .tooltip(Some(row.to_string()))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.edit_approval(key.clone(), edit, cx));
+                })
+        };
+        let prefix = if stamp.seen { "" } else { "New · " };
+        let mut entry = Entry::new(("approval", index), format!("{prefix}{}", row.key.id))
+            .version(row.approval.mode.as_str())
+            .summary(scope.clone())
+            .facts(format!("{time} · {origin} · {caller}{session}"));
+        if !stamp.seen {
+            entry = entry.action(action("Mark seen", ApprovalAction::Seen));
+        }
+        list = list.entry(entry.action(action("Disable", ApprovalAction::Disable)));
+    }
+    let warning = "Disabling a project approval does not disable session copies.";
+    let note = Notice::new(NoticeIntent::Neutral, warning)
+        .body("The notice reports a change. It does not prove who made it.");
+    let mut links = div().flex().gap(px(space::TIGHT));
+    let newest = manager.after.as_ref().map(|_| ("Newest", None));
+    let older = data.next.clone().map(|key| ("Older", Some(key)));
+    for (label, after) in newest.into_iter().chain(older) {
+        let state = state.clone();
+        links = links.child(
+            Button::new(label, label)
+                .size(ButtonSize::Compact)
+                .disabled(manager.is_busy())
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.read_approvals(after.clone(), cx));
+                }),
+        );
+    }
+    page.push(note.trailing(links).into_any_element());
+    page.push(list.into_any_element());
+}
+
 /// The page's sections, in order.
 pub(super) fn page(
     app: &AppState,
@@ -569,6 +652,7 @@ pub(super) fn page(
         page.push(super::action_error::notice(error.to_owned(), state).into_any_element());
     }
     page.extend(status(app, state, t));
+    approvals(app, state, &mut page);
     match plugins {
         None => page.push(div().w_full().h(px(RESERVED_HEIGHT)).into_any_element()),
         Some([]) => page.push(empty(state)),

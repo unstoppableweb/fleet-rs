@@ -1360,6 +1360,8 @@ pub(super) async fn run(
                     });
                 }
                 Some(Command::ListPlugins) => mailbox.push(Update::PluginCatalog(plugins.catalog())),
+                Some(Command::ListApprovals(after)) => mailbox.push(Update::Approvals(after, Ok(fleet_core::plugins::ApprovalPage::default()))),
+                Some(Command::EditApproval(..)) => mailbox.push(Update::ApprovalEdited(Err("No approvals in demo mode".into()))),
                 Some(Command::ListPluginUsage) => {
                     mailbox.push(Update::PluginUsage(plugins.usage(|s| {
                         world.session_state(s).is_some_and(SessionState::is_live)

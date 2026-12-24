@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, WorktreeState};
 use fleet_core::order::Place;
+use fleet_core::plugins::{ApprovalAction, ApprovalCursor, ApprovalKey};
 use fleet_core::{EndpointId, ProjectId, SessionId, WorktreeId};
 use fleet_protocol::handshake::DaemonInfo;
 use fleet_protocol::{DaemonStatus, EventBody, McpHttpInfo};
@@ -1080,10 +1081,8 @@ impl AppState {
                 Update::Conn(state) => {
                     // A page opened before the daemon was reachable asked
                     // for a catalog nobody answered: ask again once connected.
-                    relist_catalog |= matches!(state, ConnState::Connected(_))
-                        && !matches!(self.conn, ConnState::Connected(_));
                     let differs = state != self.conn;
-                    self.set_conn(state);
+                    relist_catalog |= self.set_conn(state);
                     differs
                 }
                 Update::Transcript {
@@ -1146,6 +1145,21 @@ impl AppState {
                 }
                 Update::PluginUsage(usage) => {
                     self.manager.set_usage(usage);
+                    true
+                }
+                Update::Approvals(after, result) => {
+                    if after != self.manager.after {
+                        continue;
+                    }
+                    self.manager.approvals = Some(result);
+                    true
+                }
+                Update::ApprovalEdited(result) => {
+                    self.manager.editing = false;
+                    self.manager.approval_note = Some(result);
+                    if self.plugins_page_open() {
+                        self.send_command(Command::ListApprovals(self.manager.after.clone()), cx);
+                    }
                     true
                 }
                 Update::PluginDone { id, result } => {
@@ -1662,7 +1676,7 @@ impl AppState {
             .filter(|slot| slot.is_for(session, serial))
     }
 
-    fn set_conn(&mut self, state: ConnState) {
+    fn set_conn(&mut self, state: ConnState) -> bool {
         // Another daemon process is a fresh start for what we hold against it.
         if let ConnState::Connected(daemon) = &state {
             let process = (daemon.pid, daemon.started_at);
@@ -1700,6 +1714,7 @@ impl AppState {
         }
         self.conn = state;
         self.sync_mcp_section();
+        fresh
     }
 
     /// Opens the selected session's transcript and drops the previous one;
@@ -2327,6 +2342,7 @@ impl AppState {
         self.interrupted_page = None;
         self.scheduled_page = None;
         self.manager.set_origin(from);
+        self.manager.approval_note = None;
         self.action_error = None;
         self.list_catalog(cx);
         cx.notify();
@@ -2337,6 +2353,34 @@ impl AppState {
         if let Some(bridge) = cx.try_global::<Bridge>() {
             bridge.send(Command::ListPlugins);
             bridge.send(Command::ListPluginUsage);
+        }
+        if self.plugins_page_open() {
+            self.read_approvals(None, cx);
+        }
+    }
+
+    pub(crate) fn read_approvals(
+        &mut self,
+        after: Option<ApprovalCursor>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.manager.after.clone_from(&after);
+        self.manager.approvals = None;
+        self.send_command(Command::ListApprovals(after), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn edit_approval(
+        &mut self,
+        key: ApprovalKey,
+        action: ApprovalAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.manager.is_busy() {
+            self.manager.editing = true;
+            self.manager.approval_note = None;
+            self.send_command(Command::EditApproval(key, action), cx);
+            cx.notify();
         }
     }
 
@@ -2420,6 +2464,9 @@ impl AppState {
         }
         for command in commands.into_iter().flatten() {
             self.send_command(command, cx);
+        }
+        if usage && self.plugins_page_open() {
+            self.send_command(Command::ListApprovals(self.manager.after.clone()), cx);
         }
         // Numbered by the page, so not in the list above.
         if canopy {

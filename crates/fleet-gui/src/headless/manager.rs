@@ -515,5 +515,79 @@ pub fn render_manager_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     ]);
     app.with_state(|s, _| s.manager.dismiss());
     shot(&mut app, "plugins-manager-empty-dark.png")?;
+    approval_shots(&mut app, &mut shot)?;
     Ok(written)
+}
+
+fn approval_shots(
+    app: &mut HeadlessApp,
+    shot: &mut impl FnMut(&mut HeadlessApp, &str) -> Result<()>,
+) -> Result<()> {
+    use crate::bridge::Command;
+    use fleet_core::plugins::{ApprovalAction, ApprovalPage, ApprovalRow, ApprovalScope};
+    let mut capture = |app: &mut HeadlessApp, label: &str, page: &ApprovalPage| -> Result<()> {
+        app.push(&mut vec![Update::Approvals(None, Ok(page.clone()))]);
+        shot(app, &format!("approvals-{label}-dark.png"))?;
+        app.toggle_theme();
+        shot(app, &format!("approvals-{label}-light.png"))?;
+        app.toggle_theme();
+        Ok(())
+    };
+    let mut page = ApprovalPage::default();
+    app.push(&mut vec![Update::PluginCatalog(demo_plugin_catalog())]);
+    app.show_plugins_page(None);
+    expect(
+        app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(None))),
+        "open must read approvals",
+    )?;
+    capture(app, "empty", &page)?;
+    let row = |scope: ApprovalScope, origin: &str| -> serde_json::Result<ApprovalRow> {
+        serde_json::from_value(serde_json::json!({
+            "key":{"scope":scope,"id":"notes","generation":7},
+            "approval":{"id":"notes","digest":"a".repeat(64),"grants":["tools"],
+                "mode":"declared","origin":origin,"changed_at":1_798_082_951_000_i64,
+                "changed_by":"person","seen":true}
+        }))
+    };
+    page.rows = vec![
+        row(ApprovalScope::Project(ProjectId::new()), "cli")?,
+        row(ApprovalScope::Session(SessionId::new()), "inheritance")?,
+    ];
+    capture(app, "several", &page)?;
+    let session = SessionId::new();
+    let mut new = row(ApprovalScope::Session(session), "cli")?;
+    let stamp = &mut new.approval.stamp;
+    stamp.changed_by = Some("session".into());
+    stamp.session = Some(session);
+    stamp.changed_at = Some(fleet_core::Timestamp(1_798_083_100_000));
+    stamp.seen = false;
+    page.rows.insert(0, new);
+    page.unseen = 1;
+    capture(app, "new", &page)?;
+    for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
+        let key = page.rows[index].key.clone();
+        app.with_state(|s, cx| s.edit_approval(key.clone(), action, cx));
+        expect(
+            app.with_state(|s, _| s.commands.last() == Some(&Command::EditApproval(key, action))),
+            "action must use the displayed generation",
+        )?;
+        let message = if action == ApprovalAction::Seen {
+            page.rows[0].approval.stamp.seen = true;
+            page.unseen = 0;
+            "Marked as seen"
+        } else {
+            page.rows.remove(index);
+            "Project approval disabled. 2 session approvals still count. Select Disable for each session to remove them."
+        };
+        app.push(&mut vec![
+            Update::ApprovalEdited(Ok(message.into())),
+            Update::Approvals(None, Ok(page.clone())),
+        ]);
+        app.settle();
+        expect(
+            app.with_state(|s, _| s.manager.approvals.as_ref() == Some(&Ok(page.clone()))),
+            "the current rows must stay visible",
+        )?;
+    }
+    capture(app, "disabled", &page)
 }
