@@ -4059,6 +4059,7 @@ impl HarnessDriver for ControlledFake {
             check()?;
         }
         self.opening.pause(spec.session).await;
+        spec.ensure_can_open()?;
         if self
             .fail_open
             .lock()
@@ -15239,6 +15240,7 @@ async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
         ("once", None),
         ("for the sender", Some("sender narrowed")),
         ("each time", Some("of a Fleet session changed")),
+        ("and the sender leaves", Some("stopped before the start")),
     ] {
         let rig = Box::pin(Rig::new()).await;
         let (from, target, sessions) = (rig.root().await, rig.root().await, &rig.kernel.sessions);
@@ -15257,16 +15259,21 @@ async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
             let moved = next.is_none();
             if moved {
                 *probe.next_pid.lock() = Some(std::process::id());
-            }
-            if moved && moves == "each time" {
-                *next = change();
+                *next = change().filter(|_| moves == "each time");
             }
             let refused = moved && moves == "for the sender";
             let error = crate::ServiceError::new(ErrorCode::Unauthorized, "sender narrowed");
             Box::pin(async move { if refused { Err(error) } else { Ok(()) } })
         });
-        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("once only"));
-        let from = Agent { from };
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("one"));
+        let (from, cancel) = (Agent { from }, ctx.cancel.clone());
+        let (repeating, proceed) = rig.probe.opening.arm(target);
+        tokio::spawn(async move {
+            if moves == "and the sender leaves" && repeating.await.is_ok() {
+                cancel.cancel();
+            }
+            drop(proceed);
+        });
         let sent = sessions
             .send_turn_with_dispatch_fence(&ctx, target, input, from, Some(guard), None, true)
             .await;
@@ -15283,8 +15290,7 @@ async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
             assert_eq!(rights.floor, Some(fleet_core::model::PermissionMode::Ask));
             assert_eq!(sessions.harness_identities(target).identities.len(), 1);
         }
-        let texts = rig.user_texts(target).await;
-        let arrived = texts.concat().matches("once only").count();
+        let arrived = rig.user_texts(target).await.concat().matches("one").count();
         assert_eq!(arrived, usize::from(refusal.is_none()), "{moves}");
         rig.kernel.shutdown().await;
     }

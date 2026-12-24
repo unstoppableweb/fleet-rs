@@ -1461,11 +1461,12 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     #[cfg(not(unix))]
     let inherited_shell_path = false;
+    let repeatable = spec.clone();
     Ok(OpenPlan {
         profile,
         #[cfg(unix)]
         configured,
-        pool_check: spec.repeatable_check(),
+        pool_check: Some(Arc::new(move || repeatable.ensure_can_open())),
         build_check: spec.launch_check(),
         kind,
         model,

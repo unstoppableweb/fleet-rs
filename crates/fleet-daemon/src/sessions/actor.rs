@@ -1662,8 +1662,6 @@ pub(super) struct Actor {
     close_reply: Option<(Reply<()>, Option<UsageMark>)>,
     endpoint_change: Option<Box<EndpointCmd>>,
     startup: Option<Box<Startup>>,
-    /// What the open used of its first turn's `AUTHORITY_RECHECKS`.
-    pub(super) spent_rechecks: u32,
     finished: bool,
     /// Item versions not yet written to the store.
     pending: PendingItems,
@@ -1868,7 +1866,6 @@ impl Actor {
             close_reply: None,
             endpoint_change: None,
             startup: Some(Box::new(startup)),
-            spent_rechecks: 0,
             finished: false,
             pending: PendingItems::default(),
             orders: ItemOrders::default(),
@@ -4542,7 +4539,7 @@ impl Actor {
         let mut retried_refusal = false;
         // One budget for every rerun: a floor lowered while the checks ran,
         // or after them, before the adapter committed the turn.
-        let mut rechecks = std::mem::take(&mut self.spent_rechecks);
+        let mut rechecks = 0;
         loop {
             let mut input = given.clone();
             let mut epoch = None;

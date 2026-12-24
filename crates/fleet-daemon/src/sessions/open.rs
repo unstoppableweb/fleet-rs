@@ -960,9 +960,9 @@ async fn open_session_inner(
     let can_retry = !starts_managed_stdio;
     let retry = launch_guard.clone().filter(|_| can_retry);
     let open_cancel = caller.clone();
-    // The repeats used so far, and a repeated check's own refusal.
-    let reran = Arc::new(parking_lot::Mutex::new((rechecks, None)));
-    let rerun = Arc::clone(&reran);
+    // A repeated check's own refusal, which replaces the harness error.
+    let refusal = Arc::new(parking_lot::Mutex::new(None));
+    let refused = Arc::clone(&refusal);
     let bindings = Arc::clone(&process_bindings);
     let open_driver = async move {
         managed_open_check?;
@@ -985,16 +985,17 @@ async fn open_session_inner(
                 let check = credentials.settled_check_within(|| guard(), &mut rechecks);
                 let seen = tokio::select! {
                     biased;
-                    () = open_cancel.cancelled() => Err(ServiceError::conflict("stopped before the start; no message was sent")),
-                    result = check => result,
+                    () = open_cancel.cancelled() => return Err(HarnessError::LaunchCancelled),
+                    result = check => result.map_err(|error| {
+                        *refused.lock() = Some(error.not_sent());
+                        HarnessError::AuthorityChanged
+                    })?,
                 };
-                rerun.lock().0 = rechecks;
-                let seen = seen.map_err(|error| {
-                    rerun.lock().1 = Some(error.not_sent());
-                    HarnessError::AuthorityChanged
-                })?;
-                spec.open_authority =
-                    Some((credentials.authority_epoch(seen), Arc::clone(&committed)));
+                // Each check of a repeat also asks if the caller is still there.
+                let gone = open_cancel.clone();
+                let here = move |go: &mut dyn FnMut()| (!gone.is_cancelled()).then(go).is_some();
+                let epoch = credentials.authority_epoch(seen).with_check(Arc::new(here));
+                spec.open_authority = Some((epoch, Arc::clone(&committed)));
             }
         }
         attempt(spec, sink).await
@@ -1026,15 +1027,19 @@ async fn open_session_inner(
             }
             handle
         }
-        Some(Err(e)) => {
+        Some(Err(mut e)) => {
+            if matches!(e, HarnessError::AuthorityChanged) && caller.is_cancelled() {
+                e = HarnessError::LaunchCancelled;
+            }
+            let refused = refusal.lock().take();
             let refused_restore = matches!(e, HarnessError::RestoreRefused(_));
-            let refused = reran.lock().1.take();
             let known_refusal = matches!(
                 e,
                 HarnessError::Launch { .. }
                     | HarnessError::Unsupported(_)
                     | HarnessError::Auth(_)
                     | HarnessError::HistoryUnavailable(_)
+                    | HarnessError::LaunchCancelled
             ) || refused_restore
                 || refused.is_some()
                 || matches!(e, HarnessError::MissingStartFile(_));
@@ -1438,7 +1443,6 @@ async fn open_session_inner(
     }
     let live = Arc::new(live);
     let (ready_tx, ready_rx) = oneshot::channel();
-    let spent_rechecks = first_turn.as_ref().map_or(0, |_| reran.lock().0);
     let mut actor = Box::new(Actor::new(ActorParts {
         env: Arc::clone(&env),
         live: Arc::clone(&live),
@@ -1462,7 +1466,6 @@ async fn open_session_inner(
             existing_acp,
         },
     }));
-    actor.spent_rechecks = spent_rechecks;
     if claimed_model_choice {
         Box::pin(actor.settle_open_model_choice()).await;
     }
