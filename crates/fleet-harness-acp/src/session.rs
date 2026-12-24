@@ -3099,7 +3099,7 @@ pub(crate) async fn open(
                     Some(true) => {}
                     Some(false) => {
                         let error = HarnessError::Protocol(format!(
-                            "{SESSION_UNLISTED} `{id}` (it is not in session/list); \
+                            "{SESSION_UNLISTED} (it is not in session/list); \
                              restoring it would start an empty conversation"
                         ));
                         return Err(if verify_load {
@@ -3120,7 +3120,7 @@ pub(crate) async fn open(
                         Severity::Warning,
                         "session_unchecked",
                         format!(
-                            "session `{id}` was not found in the first {LIST_PAGES} pages of \
+                            "the session was not found in the first {LIST_PAGES} pages of \
                              session/list; restoring it unchecked"
                         ),
                     ))),
@@ -5004,7 +5004,10 @@ impl AcpSession {
                             Some(PermissionMode::AcceptEdits | PermissionMode::FullAccess)
                         ) =>
                     {
-                        Err(no_mode(want))
+                        Err(HarnessError::Protocol(
+                            "ACP agent has no mode for the permission mode Ask. The agent is already in a more permissive mode."
+                                .into(),
+                        ))
                     }
                     _ => {
                         // Doubt at open: no automatic authority.
