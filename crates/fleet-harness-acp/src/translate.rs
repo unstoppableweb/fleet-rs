@@ -741,10 +741,12 @@ impl Normalizer {
     fn note_settled(&mut self, key: &str) {
         if let Some(entry) = self.tools.get_mut(key)
             && entry.call.status.is_terminal()
-            && !entry.queued
         {
-            entry.queued = true;
-            self.settled.push_back(key.to_owned());
+            entry.said.clear();
+            if !entry.queued {
+                entry.queued = true;
+                self.settled.push_back(key.to_owned());
+            }
         }
     }
 
@@ -1715,6 +1717,24 @@ mod tests {
             EventKind::ItemUpserted { item: Item { body: ItemBody::Reasoning { text }, .. } } if text == "hmm"
         )));
         assert!(upserted_text(&out).contains(&"hi".to_owned()));
+    }
+
+    #[test]
+    fn a_call_keeps_its_content_for_a_request_until_it_ends() {
+        let mut n = Normalizer::default();
+        n.begin_turn(TurnId::new(), String::new());
+        let edit = || vec![ToolCallContent::Diff(acp::Diff::new("/w/a", "new"))];
+        let call = AcpToolCall::new("t1", "Edit").content(edit());
+        run(&mut n, SessionUpdate::ToolCall(call));
+        let ask = ToolCallUpdate::new("t1", ToolCallUpdateFields::new());
+        let asked = n.permission_requested(ask, None, &mut Output::default());
+        assert_eq!(asked.input["contentInRequest"][0]["newText"], "new");
+        let done = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+        for fields in [done, ToolCallUpdateFields::new().content(edit())] {
+            let update = ToolCallUpdate::new("t1", fields);
+            run(&mut n, SessionUpdate::ToolCallUpdate(update));
+            assert!(n.tools["t1"].said.is_empty());
+        }
     }
 
     #[test]
