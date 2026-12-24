@@ -68,11 +68,11 @@ impl ShutdownLadder {
 /// The ladder step at which the child finally went away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShutdownStage {
-    /// It had already exited before the ladder started.
+    /// Exit was confirmed at entry or before SIGTERM without a stdin close.
     AlreadyExited,
     /// It exited after stdin was closed.
     StdinClosed,
-    /// It exited after SIGTERM to its group.
+    /// It exited during the SIGTERM step, even if the gate withheld the signal.
     Terminated,
     /// It needed SIGKILL.
     Killed,
@@ -206,7 +206,12 @@ impl ChildShared {
 
     fn signal_best_effort(&self, sig: Sig) -> bool {
         #[cfg(not(windows))]
-        let (running, result) = self.gate.signal_observed(sig);
+        let (state, result) = self.gate.signal_observed(sig);
+        #[cfg(not(windows))]
+        let running = match sig {
+            Sig::Term => state != crate::sys::ChildState::Exited,
+            Sig::Kill => state == crate::sys::ChildState::Running,
+        };
         #[cfg(windows)]
         let (running, result) = (true, self.gate.signal(sig));
         if let Err(error) = result {
@@ -316,6 +321,7 @@ impl Child {
     /// Graceful stop: close stdin → wait `grace_stdin` → SIGTERM the group →
     /// wait `grace_term` → SIGKILL the group → reap. Stragglers in the group
     /// are killed (SIGKILL) when the leader exits, before it is reaped.
+    /// On Windows, SIGTERM does nothing and the kill step terminates the Job Object.
     pub async fn shutdown(&self, ladder: ShutdownLadder) -> Result<ShutdownOutcome> {
         self.shared.shutdown(ladder).await
     }

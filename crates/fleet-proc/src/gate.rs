@@ -31,6 +31,7 @@ use crate::sys::{self, ChildState, Target};
 pub(crate) struct Gate {
     /// The child's pid while it is unreaped; `None` once closed.
     leader: Mutex<Option<u32>>,
+    exited: std::sync::OnceLock<()>,
     #[cfg(all(test, unix))]
     pub(crate) kill_requested: std::sync::atomic::AtomicBool,
 }
@@ -59,6 +60,7 @@ impl Gate {
         {
             Self {
                 leader: Mutex::new(Some(pid)),
+                exited: std::sync::OnceLock::new(),
                 #[cfg(all(test, unix))]
                 kill_requested: std::sync::atomic::AtomicBool::new(false),
             }
@@ -91,13 +93,16 @@ impl Gate {
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn signal_observed(&self, sig: Sig) -> (bool, Result<()>) {
+    pub(crate) fn signal_observed(&self, sig: Sig) -> (ChildState, Result<()>) {
         #[cfg(all(test, unix))]
         if matches!(sig, Sig::Kill) {
             self.kill_requested
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let mut leader = self.leader.lock();
+        if self.exited.get().is_some() {
+            return (ChildState::Exited, Ok(()));
+        }
         send(&mut leader, sig)
     }
 
@@ -127,6 +132,7 @@ impl Gate {
     #[cfg(unix)]
     pub(crate) fn sweep_and_close(&self) {
         let mut leader = self.leader.lock();
+        let _ = self.exited.set(());
         if let Err(error) = send(&mut leader, Sig::Kill).1 {
             tracing::debug!(pid = ?*leader, %error, "group sweep at the leader's exit failed");
         }
@@ -223,22 +229,30 @@ impl Gate {
 /// child right before the signal. The caller holds the gate lock. An exit
 /// seen by another path (`ECHILD`) closes the gate here, with no signal.
 #[cfg(not(windows))]
-fn send(leader: &mut Option<u32>, sig: Sig) -> (bool, Result<()>) {
+fn send(leader: &mut Option<u32>, sig: Sig) -> (ChildState, Result<()>) {
     let Some(pid) = *leader else {
-        return (false, Ok(()));
+        return (ChildState::Unknown, Ok(()));
     };
     let state = sys::child_state(pid);
+    #[cfg(all(test, unix))]
+    let state = if crate::tests::UNKNOWN_ONCE.replace(false) {
+        ChildState::Unknown
+    } else {
+        state
+    };
     let leads_group =
         matches!(state, ChildState::Running | ChildState::Exited) && sys::leads_own_group(pid);
     let decision = sys::decide(Some(pid), state, leads_group);
+    let mut observed = state;
     if decision.close {
         tracing::warn!(
             pid,
             "a child's exit was reaped outside fleet; its gate is closed unsignalled"
         );
         *leader = None;
+        observed = ChildState::Unknown;
     }
-    (state == ChildState::Running, deliver(decision.target, sig))
+    (observed, deliver(decision.target, sig))
 }
 
 /// Sends `sig` to `target` (the one place the gate signals).
