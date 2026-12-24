@@ -594,25 +594,22 @@ impl Connector for SpawnConnector {
         };
         let child = Arc::new(child);
         let probe: Arc<dyn ExitProbe> = Arc::new(ChildProbe(Arc::clone(&child)));
-        // Beside the handshake: the child list names the server before it gets
-        // a thread, so a restart after a crash finds it.
-        let listed = async {
+        // The child list names the server before its first thread, for a restart after a crash.
+        // Before the handshake, because until then a cancelled start drops and stops the child.
+        let listed = tokio::time::timeout(Duration::from_secs(2), async {
             if let Some(children) = self.supervisor.orphan_registry() {
                 while !children.flush().await {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
-        };
-        let (connection, listed) = tokio::join!(
-            Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)),
-            tokio::time::timeout(Duration::from_secs(2), listed)
-        );
-        let connection = connection?;
-        if listed.is_err() {
+        });
+        if listed.await.is_err() {
             tracing::warn!(
                 "The child list does not name a new Codex server yet. If Fleet crashes now, the next start does not know this Codex server."
             );
         }
+        let connection =
+            Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)).await?;
         Ok(Process {
             connection,
             control: Box::new(ChildControl {
@@ -727,6 +724,12 @@ cat >/dev/null
         });
         let connector = SpawnConnector::new(supervisor, ConnectionConfig::default());
         let profile = SpawnProfile::new(&binary, PermissionMode::Ask, [], []);
+        // A start that is cancelled before the list names the server stops it.
+        let start = connector.connect(&profile);
+        let start = tokio::time::timeout(Duration::from_millis(300), start).await;
+        assert!(start.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connector.supervisor.live_count(), 0);
         let (process, ()) = tokio::join!(connector.connect(&profile), async {
             tokio::time::sleep(Duration::from_millis(300)).await;
             std::fs::remove_dir(&tmp).unwrap();

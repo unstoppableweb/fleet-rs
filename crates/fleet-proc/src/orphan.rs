@@ -209,6 +209,9 @@ struct Inner {
     flusher_running: AtomicBool,
     closed: AtomicBool,
     changed: tokio::sync::Notify,
+    flushes: AtomicU64,
+    /// The last finished flush: the flushes asked for when it began, its result.
+    last_flush: Arc<tokio::sync::Mutex<(u64, bool)>>,
     write_lock: Mutex<()>,
 }
 
@@ -288,6 +291,8 @@ impl OrphanRegistry {
                 flusher_running: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 changed: tokio::sync::Notify::new(),
+                flushes: AtomicU64::new(0),
+                last_flush: Arc::default(),
                 write_lock: Mutex::new(()),
             }),
         })
@@ -300,7 +305,7 @@ impl OrphanRegistry {
         for old in std::fs::read_dir(&run_dir).into_iter().flatten().flatten() {
             let name = old.file_name();
             let pid = name.to_str().and_then(|n| n.strip_prefix("children.tmp."));
-            if pid.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+            if name == "children.json.tmp" || pid.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
                 let _ = std::fs::remove_file(old.path());
             }
         }
@@ -418,11 +423,20 @@ impl OrphanRegistry {
         written
     }
 
-    /// [`Self::flush_now`] without blocking the async runtime.
+    /// [`Self::flush_now`] on one blocking thread. Callers share a write that began after them.
     pub async fn flush(&self) -> bool {
+        let asked = self.inner.flushes.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut last = Arc::clone(&self.inner.last_flush).lock_owned().await;
+        if last.0 >= asked {
+            return last.1;
+        }
         let registry = self.clone();
-        let written = tokio::task::spawn_blocking(move || registry.flush_now()).await;
-        written.unwrap_or(false)
+        let written = tokio::task::spawn_blocking(move || {
+            let began = registry.inner.flushes.load(Ordering::Acquire);
+            *last = (began, registry.flush_now());
+            last.1
+        });
+        written.await.unwrap_or(false)
     }
 
     /// No write replaces the file any more: the next daemon may own it. The
@@ -1107,6 +1121,9 @@ mod tests {
         let path = dir.path().join("children.json");
         let reg = OrphanRegistry::open_with(&path, Duration::from_millis(1)).unwrap();
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        // A flush shares a write that began after it was asked for.
+        *reg.inner.last_flush.lock().await = (1, true);
+        assert!(reg.flush().await && !path.exists());
         std::fs::create_dir(&tmp).unwrap();
         reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1128,14 +1145,14 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), last);
         // Only a start removes such files, before it reads the list (a link to one here).
         std::fs::remove_file(&path).unwrap();
-        for name in ["children.tmp.1", "children.tmp.backup"] {
+        for name in ["children.tmp.1", "children.json.tmp", "children.tmp.backup"] {
             std::fs::write(dir.path().join(name), &last).unwrap();
         }
         std::os::unix::fs::symlink("children.tmp.1", &path).unwrap();
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 3);
         let started = OrphanRegistry::in_run_dir(dir.path()).unwrap();
         assert_eq!(started.inherited().len(), 0);
-        assert!(dir.path().join("children.tmp.backup").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]
