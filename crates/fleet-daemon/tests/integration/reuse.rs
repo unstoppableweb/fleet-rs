@@ -921,9 +921,33 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
     );
     env.kernel.shutdown().await;
 
-    // A valid foreign admin prevents unrelated git failures from masking the proof.
     let env = Env::new(false, false).await?;
     let project = env.project().await?;
+    // Commits that only a detached `HEAD` has stop a recycle and a reuse.
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    git(&wt.path, &["checkout", "-q", "--detach"])?;
+    svc.recycle(wt.id, true, false).await?;
+    git(&wt.path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+    let head = git(&wt.path, &["rev-parse", "HEAD"])?;
+    let named = || reuse_request(project.id, Some(wt.id), "reuse-detached");
+    let refused = svc.reuse(&Env::ctx(), reuse_origin(), named()).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert!(refused.message.contains("git branch <name>"), "{refused:?}");
+    let auto = reuse_request(project.id, None, "reuse-detached");
+    let skipped = svc.reuse(&Env::ctx(), reuse_origin(), auto).await;
+    assert_eq!(skipped.unwrap_err().code, ErrorCode::NotFound);
+    svc.recycle(wt.id, false, false).await?;
+    let refused = svc.recycle(wt.id, true, false).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert_eq!(git(&wt.path, &["rev-parse", "HEAD"])?, head);
+    git(&project.mirror_path, &["branch", "keep", &head])?;
+    svc.recycle(wt.id, true, false).await?;
+    svc.reuse(&Env::ctx(), reuse_origin(), named()).await?;
+    assert_eq!(git(&project.mirror_path, &["rev-parse", "keep"])?, head);
+
+    // A valid foreign admin prevents unrelated git failures from masking the proof.
     let old = env.worktree(project.id).await?;
     let foreign = env.worktree(project.id).await?;
     env.kernel.worktrees.recycle(old.id, true, false).await?;

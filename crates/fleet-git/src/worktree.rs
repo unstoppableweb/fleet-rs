@@ -535,7 +535,10 @@ async fn last_removal_check(runner: &GitRunner, path: &Path, admin: &Path) -> Re
     let modules = crate::status::has_submodules(runner, path, admin).await;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
-        .map_err(|_| GitError::RemovalRefused("could not read git status".into()))?;
+        .map_err(|e| match e {
+            GitError::RemovalRefused(_) => e,
+            _ => GitError::RemovalRefused("could not read git status".into()),
+        })?;
     if status.is_dirty() {
         return Err(GitError::RemovalRefused(format!(
             "uncommitted changes: {names:?}"
