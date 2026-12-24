@@ -16708,10 +16708,19 @@ mod leases {
                         );
                         tokio::time::pause();
                         tokio::time::advance(Duration::from_mins(44)).await;
-                        assert!(sessions.park(owner).await.is_err());
-                        tokio::time::advance(Duration::from_mins(1)).await;
-                        tokio::time::sleep(Duration::from_millis(10)).await;
                         tokio::time::resume();
+                        assert!(sessions.park(owner).await.is_err());
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_mins(1)).await;
+                        tokio::time::resume();
+                        let read_log = || std::fs::read_to_string(&log).unwrap();
+                        tokio::time::timeout(WAIT, async {
+                            while read_log().matches("park deadline").count() < 4 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
                         let message = run(start(&cwd)).await.unwrap_err().message;
                         assert!(message.contains("confirmed exit"), "{message}");
                         let warnings = std::fs::read_to_string(&log).unwrap();
