@@ -115,12 +115,29 @@ pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) ->
 
 #[cfg(windows)]
 fn local_short_path(path: &Path) -> Option<String> {
+    local_short_path_with(path, crate::win_fs::short_path_name)
+}
+
+#[cfg(windows)]
+fn local_short_path_with(
+    path: &Path,
+    lookup: impl FnOnce(&Path) -> Option<std::path::PathBuf>,
+) -> Option<String> {
     use crate::win_fs as w;
+    // A non-listable parent with a non-8.3 direct child degrades to long-form-only.
+    let noop = || Ok(());
     w::ensure_local_drive_letter(windows_local_drive_letter(path)?).ok()?;
-    let h = w::open_dir_walk_no_follow(path).ok()?;
-    w::ensure_handle_on_local_disk(&h).ok()?;
-    let s = w::short_path_name(path)?;
-    windows_local_drive_letter(&s).and_then(|_| s.to_str().map(str::to_owned))
+    let pinned = w::open_dir_walk_pinned_traverse_no_follow_checked(path, false, &noop).ok()?;
+    w::ensure_handle_on_local_disk(pinned.dir()).ok()?;
+    let final_path = w::handle_final_path(pinned.dir()).ok()?;
+    let base_id = w::file_identity(pinned.dir()).ok()?.stable_id().ok()?;
+    let short = lookup(&final_path)?;
+    w::ensure_local_drive_letter(windows_local_drive_letter(&short)?).ok()?;
+    let short_pin =
+        w::open_dir_walk_pinned_traverse_no_follow_checked(&short, false, &noop).ok()?;
+    w::ensure_handle_on_local_disk(short_pin.dir()).ok()?;
+    let short_id = w::file_identity(short_pin.dir()).ok()?.stable_id().ok()?;
+    (short_id == base_id).then(|| short.to_str().map(w::strip_verbatim))?
 }
 
 #[cfg(windows)]
@@ -589,17 +606,40 @@ mod tests {
         let s83 = Some(r"C:\Users\ALICE~1");
         assert_eq!(hw(r"in C:\Users\ALICE~1\x", &[], s83), r"in ~\x");
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("Fleet Long Home Dir");
+        let (dir, other) = (
+            tmp.path().join("Fleet Long Home Dir"),
+            tmp.path().join("Other Dir"),
+        );
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
         let dl = dir.to_string_lossy();
+        let verified = local_short_path(&dir);
         if let Some(sh) = crate::win_fs::short_path_name(&dir)
             && !sh.to_string_lossy().eq_ignore_ascii_case(&dl)
         {
+            eprintln!("short_8_3_active=true");
+            assert!(
+                verified
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&sh.to_string_lossy()))
+            );
             let _fh = lock_fleet_home();
             set_fleet_home(&dir);
             let m = hide(&format!("in {}\\x", sh.display()));
             assert_eq!(m, r"in $FLEET_HOME\x");
+        } else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none_or(|v| v != "true"),
+                "this disk makes no 8.3 short names; set TEMP to a folder on a disk that creates 8.3 short names"
+            );
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"SKIPPED: 8.3 short-path check (this disk makes no 8.3 short names; set TEMP to a disk with 8.3 names enabled)\n",
+            );
+            assert!(verified.is_some());
         }
+        assert_eq!(local_short_path_with(&dir, |_| Some(other.clone())), None);
+        assert_eq!(local_short_path_with(&dir, |_| None), None);
         let fh = [f0, "//srv/team/.fleet", "/u/me/.fleet"].map(String::from);
         let uh = [u0, "//srv/u/alice", "/u/me"].map(String::from);
         for (inp, exp) in [
