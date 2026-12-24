@@ -407,6 +407,8 @@ pub struct ApprovalCard {
     detail: Option<SharedString>,
     pub(crate) warning: Option<AnyElement>,
     pub(crate) input: Option<AnyElement>,
+    /// The buttons keep their places but do nothing until the card is measured.
+    pub(crate) measuring: bool,
     preview: Option<AnyElement>,
     field: Option<AnyElement>,
     choices: SmallVec<[(ApprovalChoice, ClickHandler); 4]>,
@@ -421,6 +423,7 @@ impl ApprovalCard {
             detail: None,
             warning: None,
             input: None,
+            measuring: false,
             preview: None,
             field: None,
             choices: SmallVec::new(),
@@ -472,6 +475,7 @@ impl RenderOnce for ApprovalCard {
                 Button::new((choice.id, ix), choice.label)
                     .variant(choice.variant)
                     .size(ButtonSize::Compact)
+                    .disabled(self.measuring)
                     .on_click(on_click)
             });
         let title = div().medium().truncate().text_color(t.fg_primary);

@@ -117,6 +117,7 @@ struct ApprovalText {
     options: Vec<ApprovalOption>,
     targets: String,
     limited: bool,
+    more: bool,
     main: String,
     warnings: String,
     fields: String,
@@ -261,6 +262,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, open: bool, codex: bool)
             end = part.floor_char_boundary(room);
             end = part[..end].rfind('\n').unwrap_or(0);
         } else if !open && preview != FILE_LIST {
+            text.more |= preview < end;
             end = end.min(part.floor_char_boundary(preview));
         }
         text.limited |= limit;
@@ -280,7 +282,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, open: bool, codex: bool)
     }
     let mut deny = false;
     for (label, mut value) in warnings {
-        deny |= cut(bytes(&value, 200), &mut value);
+        deny |= cut(usize::MAX, &mut value);
         let _ = writeln!(text.warnings, "{label}{value}");
     }
     cut(usize::MAX, &mut text.targets);
@@ -302,6 +304,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, open: bool, codex: bool)
     let shown = clamp_lines(&text.main[..prefix], 4, prefix).0.len();
     deny |= cut(shown, &mut text.main);
     cut(384, &mut text.fields);
+    text.more |= !omitted.is_empty() && left > 0;
     text.limited |= omitted.iter().map(String::len).sum::<usize>() + newlines > left;
     let once = request.options.iter().any(|opt| opt.effect == DenyOnce);
     text.options.retain(|opt| match opt.effect {
@@ -416,6 +419,8 @@ pub struct SessionView {
     question: Entity<QuestionView>,
     deny: Entity<TextInput>,
     expanded_approval: Option<RequestId>,
+    /// A hash of the last warnings and the window size, and if they fit.
+    warnings_fit: Option<(u64, bool)>,
     /// What to change in a proposed plan (sent with "keep planning").
     feedback: Entity<TextInput>,
     /// The plan card's parsed plan, for the request it shows.
@@ -529,6 +534,7 @@ impl SessionView {
             question,
             deny,
             expanded_approval: None,
+            warnings_fit: None,
             feedback,
             plan_doc: None,
             rename: None,
@@ -2297,34 +2303,51 @@ impl SessionView {
         if expanded || text.hidden.is_some() {
             let note = div().min_w_0().debug_selector(|| "omission".into());
             let label = text.hidden.map(|msg| note.text_color(warning).child(msg));
-            let word = if expanded { "Show less" } else { "Show all" };
+            let more = ["Show all", "Show more"][usize::from(text.limited)];
+            let word = if expanded { "Show less" } else { more };
             let show = Button::new("approval-show-all", word)
                 .size(ButtonSize::Compact)
                 .variant(ButtonVariant::Secondary)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
             let line = div().flex().flex_none().flex_wrap().items_center();
-            body = body.child(line.gap(px(space::INLINE)).children(label).child(show));
+            let show = (expanded || text.more).then_some(show);
+            body = body.child(line.gap(px(space::INLINE)).children(label).children(show));
         }
         if !text.warnings.is_empty() {
-            let extra = window.viewport_size().height - px(crate::window_state::MIN_HEIGHT);
+            let size = window.viewport_size();
+            let extra = size.height - px(crate::window_state::MIN_HEIGHT);
             let room = px(36.) + extra.max(px(0.));
             let allow = text.options.iter().any(|option| option.effect.allows());
-            if allow && px(18.) * text.warnings.lines().count() > room {
-                text.options.retain(|option| !option.effect.allows());
+            let key = hash_of(&(id, &text.warnings, size.width, size.height));
+            let fit = self.warnings_fit.filter(|fit| fit.0 == key);
+            card.measuring = allow && fit.is_none();
+            if allow && fit == Some((key, false)) {
+                let once = |it: &ApprovalOption| it.effect == DecisionEffect::DenyOnce;
+                let any = text.options.iter().any(once);
+                let keep = |it: &ApprovalOption| once(it) || !any && !it.effect.allows();
+                text.options.retain(keep);
                 let note = "Some warnings do not fit here. Make the window larger to allow this.";
                 let line = div().type_xs().debug_selector(|| note.into());
                 body = body.child(line.text_color(warning).child(note));
             }
-            let block = div().type_xs().flex_none().text_color(warning).max_h(room);
+            let view = cx.entity();
+            let block = div().on_children_prepainted(move |rows, _, cx| {
+                let height: Pixels = rows.iter().map(|row| row.size.height).sum();
+                let fit = Some((key, height < room + px(1.)));
+                if view.read(cx).warnings_fit != fit {
+                    view.update(cx, |this, _| this.warnings_fit = fit);
+                    let view = view.entity_id();
+                    cx.defer(move |cx| cx.notify(view));
+                }
+            });
+            let block = block.type_xs().flex_none().text_color(warning).max_h(room);
             let block = block.id(("warnings", hash_of(&id))).overflow_y_scroll();
-            let rows = text.warnings.lines().enumerate().map(|(index, line)| {
+            let rows = text.warnings.lines().map(|line| {
                 let (label, value) = line.split_once(": ").unwrap_or((line, ""));
-                let row = div().flex().debug_selector(|| label.to_string());
-                let key = ("warn", hash_of(&(id, index)));
-                let scroll = div().id(key).overflow_x_scroll();
-                let value = scroll.whitespace_nowrap().child(value.to_string());
-                let label = div().flex_none().child(label.to_string());
-                row.gap(px(space::TIGHT)).child(label).child(value)
+                let value = div().flex_1().min_w_0().child(value.to_string());
+                let name = div().flex_none().debug_selector(|| label.to_string());
+                let row = div().flex().flex_none().items_start().gap(px(space::TIGHT));
+                row.child(name.child(label.to_string())).child(value)
             });
             card.warning = Some(block.children(rows).into_any_element());
         }
@@ -4092,6 +4115,9 @@ mod tests {
         let input = json!({"! Not shown":notice,"changes":changes});
         let text = approval_text(&approval_with(input), cwd, false, false);
         assert!(text.warnings.contains("123") && text.warnings.contains("456"));
+        let long = "o".repeat(300);
+        let text = show(&approval_with(json!({"cwd":long})), false);
+        assert!(text.warnings.contains(&long) && text.hidden.is_none() && !text.more);
         let huge = "x".repeat(70_000);
         let mut req = approval_with(json!({"grantRoot":huge}));
         assert_eq!(show(&req, true).name, "Bash");
@@ -4104,7 +4130,8 @@ mod tests {
         }
         assert_eq!(show(&req, true).name, "界".repeat(200));
         req.subject = ApprovalSubject::Plan { plan: huge };
-        assert!(show(&req, true).hidden.is_some());
+        let text = show(&req, false);
+        assert!(text.hidden.is_some() && !text.more);
         req = approval_with(json!({"fileSystem":{"write":["/out"]},"network":true,
             "future":true,"none":null,"empty":{},"paths":[],"blank":""}));
         if let ApprovalSubject::Tool { name, .. } = &mut req.subject {
@@ -4155,6 +4182,7 @@ mod tests {
         assert!(open.main == command && open.hidden.is_none());
         let text = show(&"界".repeat(350_000), true);
         assert_eq!(text.options, tool().options[2..]);
+        assert!(show(&"界".repeat(350_000), false).more);
         assert!(text.main.len() + text.fields.len() + text.warnings.len() <= 65_536);
         let note = "Not shown: 328,193 characters. The complete text cannot be shown here.";
         assert_eq!(text.hidden.as_deref(), Some(note));
@@ -4172,7 +4200,8 @@ mod tests {
     #[gpui::test]
     fn approval_shows_the_count_until_show_all(cx: &mut TestAppContext) {
         use crate::views::{Workspace, session_menu_tests};
-        let mut input = json!({"cwd":"a".repeat(5000),"network":true,"command":"make"});
+        let long = "make ".repeat(1000);
+        let mut input = json!({"cwd":"/other","network":true,"command":long});
         let mut plan = approval_with(input.clone());
         if let ApprovalSubject::Tool { name, input, .. } = &mut plan.subject {
             *name = CLAUDE_EXIT_PLAN.into();
@@ -4181,14 +4210,17 @@ mod tests {
         let cmd = approval_with(input.clone());
         input["changes"] = vec![json!({"path":"src/main.rs"}); 200].into();
         let files = approval_with(input);
-        let mut five = json!({"cwd":"/other","network":true,"command":"make",
-            "permissions":{"read":true},"sandbox_permissions":"require_escalated","workPermissions":{"write":true}});
-        let many = approval_with(five.clone());
-        five["command"] = "x".repeat(70_000).into();
-        let cases = [cmd, files, plan, many.clone(), many, approval_with(five)];
+        let mut wide = json!({"cwd":"/other","command":"make",
+            "networkApprovalContext":{"host":"o".repeat(300)}});
+        let mut wraps = approval_with(wide.clone());
+        let mut never = wraps.options[2].clone();
+        (never.id, never.effect) = ("never".into(), DecisionEffect::DenyAlways);
+        wraps.options.push(never);
+        wide["command"] = "x".repeat(70_000).into();
+        let cases = [cmd, files, plan, wraps.clone(), wraps, approval_with(wide)];
         for (index, request) in cases.into_iter().enumerate() {
             let width = if index < 3 { 1000. } else { 800. };
-            let height = if index == 4 { 554. } else { 500. };
+            let height = if index == 4 { 700. } else { 500. };
             let window = session_menu_tests::approval_window(cx);
             cx.simulate_window_resize(window.into(), size(px(width), px(height)));
             let view = window.read_with(cx, Workspace::session_view).unwrap();
@@ -4223,6 +4255,7 @@ mod tests {
                     assert_eq!(bounds.is_some(), visible, "{id}");
                     seen.extend(bounds);
                 }
+                assert!(visual.debug_bounds("never-1").is_none());
                 let toggle = visual.debug_bounds("approval-show-all");
                 seen.extend(toggle);
                 while let Some(bounds) = seen.pop() {
@@ -4230,6 +4263,10 @@ mod tests {
                     assert!(seen.iter().all(|other| !bounds.intersects(other)));
                 }
                 if index >= 3 || step == 2 {
+                    visual.simulate_resize(size(px(width), px(500.)));
+                    visual.update(|window, cx| window.draw(cx).clear(cx));
+                    let shown = visual.debug_bounds("allow_once-0").is_some();
+                    assert_eq!(shown, index < 3);
                     break;
                 }
                 visual.simulate_click(toggle.unwrap().center(), Modifiers::default());
