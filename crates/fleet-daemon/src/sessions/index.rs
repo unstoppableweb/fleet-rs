@@ -180,9 +180,11 @@ impl ProcessBindings {
         })
     }
 
-    fn revoke(&self) {
+    /// Takes back every binding: `again` before the open's next attempt, else for good.
+    pub(super) fn revoke(&self, again: bool) {
         let mut state = self.state.lock();
-        state.active = false;
+        state.active &= again;
+        state.unresolved &= !again;
         let mut sweep = false;
         for (_, mut guard) in state.identities.drain() {
             sweep |= guard.unregister().is_some();
@@ -203,7 +205,7 @@ pub(super) struct ProcessBindingsAdmission(Arc<ProcessBindings>);
 
 impl Drop for ProcessBindingsAdmission {
     fn drop(&mut self) {
-        self.0.revoke();
+        self.0.revoke(false);
     }
 }
 
@@ -1272,7 +1274,7 @@ mod tests {
 
         // Revoking sweeps with the binding state lock released.
         DURING_LIVENESS.sync_scope(make_probe(), || {
-            bindings.revoke();
+            bindings.revoke(false);
         });
         assert_eq!(receive.try_recv().unwrap(), (false, 0));
     }

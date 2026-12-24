@@ -4048,6 +4048,9 @@ impl HarnessDriver for ControlledFake {
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         if let Some((credentials, started)) = self.open_floor_change.lock().take() {
+            if let Some(pid) = self.next_pid.lock().take() {
+                spec.on_process.as_ref().unwrap()(pid);
+            }
             let check = spec.launch_check().unwrap();
             if started {
                 check()?;
@@ -15243,9 +15246,18 @@ async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
         let (probe, credentials) = (rig.probe.clone(), rig.kernel.deps.credentials.clone());
         let change = move || Some((credentials.clone(), false));
         *rig.probe.open_floor_change.lock() = change();
+        let mut first = tokio::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        *rig.probe.next_pid.lock() = first.id();
         let guard: crate::reach::SendGuard = Arc::new(move || {
             let mut next = probe.open_floor_change.lock();
             let moved = next.is_none();
+            if moved {
+                *probe.next_pid.lock() = Some(std::process::id());
+            }
             if moved && moves == "each time" {
                 *next = change();
             }
@@ -15266,6 +15278,10 @@ async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
             sent.unwrap();
             let ended = async || sessions.get(target).await.unwrap().last_turn;
             wait_for("turn end", ended).await;
+            first.kill().await.unwrap();
+            let rights = rig.inner().reach.session_authority(target).await;
+            assert_eq!(rights.floor, Some(fleet_core::model::PermissionMode::Ask));
+            assert_eq!(sessions.harness_identities(target).identities.len(), 1);
         }
         let texts = rig.user_texts(target).await;
         let arrived = texts.concat().matches("once only").count();

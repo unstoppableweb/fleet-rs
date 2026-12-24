@@ -963,6 +963,7 @@ async fn open_session_inner(
     // The repeats used so far, and a repeated check's own refusal.
     let reran = Arc::new(parking_lot::Mutex::new((rechecks, None)));
     let rerun = Arc::clone(&reran);
+    let bindings = Arc::clone(&process_bindings);
     let open_driver = async move {
         managed_open_check?;
         let attempt = async |candidate: SessionSpec, events| {
@@ -980,6 +981,7 @@ async fn open_session_inner(
                     return result;
                 }
                 rechecks += 1;
+                bindings.revoke(true);
                 let check = credentials.settled_check_within(|| guard(), &mut rechecks);
                 let seen = tokio::select! {
                     biased;

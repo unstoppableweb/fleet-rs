@@ -9864,7 +9864,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Fleet repeats a guarded open when the permission check moves, but only before
   a native request or a durable ACP reservation (Codex: before the thread request;
   its shared process and `config/read` do not count), and never with managed
-  stdio servers. The first turn uses what the open left of the budget. A
+  stdio servers. Each attempt takes back its process binding first. The first turn
+  uses what the open left of the budget, but a restart for changed settings begins
+  a new budget, and the one repeat of a stored input is outside it. In each case
+  Fleet runs the complete check again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
