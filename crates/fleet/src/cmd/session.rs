@@ -383,6 +383,22 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 .context("send turn")?;
             let turn = match submission {
                 TurnSubmission::Started(turn) => turn,
+                TurnSubmission::Replayed(turn, state) => {
+                    use fleet_protocol::response::TurnReplay;
+                    let status = match state {
+                        TurnReplay::Running => "already running".into(),
+                        TurnReplay::Ended { outcome } => {
+                            format!("already ended: {}", outcome.describe())
+                        }
+                        TurnReplay::EndUnknown => "end not known".into(),
+                    };
+                    if ctx.json {
+                        json(&serde_json::json!({"session": id, "turn": turn, "status": status}))?;
+                    } else {
+                        line(&render::terminal_safe(&format!("turn {turn} {status}")))?;
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
                 TurnSubmission::Held(turn) => {
                     follow::held(id, turn, ctx.json)?;
                     return Ok(ExitCode::SUCCESS);
@@ -1060,7 +1076,11 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         (!args.mcp_server.is_empty()).then(|| args.mcp_server.iter().map(Into::into).collect());
     let mut request = CreateSession {
         harness,
-        select: args.select,
+        select: fleet_core::capabilities::HarnessSelection::from_parts(
+            args.select.map(|choice| *choice),
+            args.disable_native_subagents,
+        )
+        .map_err(anyhow::Error::msg)?,
         labels: fleet_core::session_labels::SessionLabels::default(),
         worktree,
         cwd,

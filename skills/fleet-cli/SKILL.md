@@ -266,6 +266,36 @@ project   a repository fleet knows (it keeps its own bare mirror)
   If the agent lists one mode, an explicit request for a different mode
   returns `InvalidRequest` without launching the agent.
 
+## Read a live GitHub pull request
+
+Use `fleet run gh pr view <number> -R OWNER/REPO --json <fields>` with a running daemon.
+For example, `fleet run gh pr view 42 --repo acme/widgets --json state,mergeCommit,statusCheckRollup`.
+You can read any repository the daemon GitHub account can read. The CLI prints the account login on stderr on success.
+Only a local person or a verified local session with full access can use this command.
+For session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.
+The session needs a matching credential and process tree. It still needs full access when the answer starts.
+Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
+Windows sessions are refused. A local person can still read on Windows.
+Fleet refuses sessions mapped to Slack threads and all their delegates. This rule does not cover independent sessions they start.
+Do not supply GitHub credentials.
+
+One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
+
+Give one comma-separated list: `number`, `state`, `isDraft`, `headRefOid`, `baseRefName`, `mergeable`,
+`mergeStateStatus`, `mergeCommit`, `statusCheckRollup`, `url`, `title`.
+The command prints one fresh JSON object. It always includes `headRefOid`.
+This command takes a value after `--json`. It does not support queries or templates.
+Fleet reads all requested check pages or returns an error. It never substitutes the cached worktree status.
+
+Exit codes for `fleet run gh`:
+
+- `0`: success. A failed check in a PR view does not change this code.
+- `1`: reserved for a failed check. PR view never returns this code.
+- `2`: usage error or unknown field. An unknown field prints the allowed names.
+- `70`: access, authority, detected token change, network or other error, including an unavailable daemon.
+- `75`: quota stop. Wait until the UTC reset or retry time on stderr.
+- `76`: the head changed or a page contains data for different heads. Discard the read and request a new view.
+
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
@@ -347,12 +377,13 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Commands that need the daemon normally start it on demand, except
-  `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
+  `fleet run gh`, `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
 - Use the global `--no-start` or `FLEET_NO_START=1` to forbid daemon startup.
   For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
   With `--json`, stderr carries one object with `code: "daemon_not_running"` and
   `message`. Connection failures while fleetd is starting, shutting down, or
   unresponsive keep the ordinary failure exit code 1.
+  `fleet run gh` never starts fleetd. If fleetd is down, it exits 70 even with `--no-start`.
   Pass the flag when startup must be forbidden on older binaries, which reject it with exit 2 and ignore the variable.
   `fleet serve mcp` applies the option on tool calls and reconnects.
   The option refuses foreground startup, restart, and benchmarks that require a private daemon.
@@ -492,7 +523,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   starts, or restarts, the daemon of any root in that chain. If it is down,
   commands fail with "the person must start fleet", and `fleet daemon start
   --foreground` and `fleet daemon restart` refuse before stopping anything.
-  Ask the person; do not start it yourself. Neither `fleet run tool` nor `fleet run mcp` starts a daemon,
+  Ask the person to start it. No `fleet run` command starts a daemon,
   even in another root. Other commands keep their usual startup behavior in
   another root (`FLEET_HOME=$(mktemp -d)` for experiments). That daemon
   stays in your session: it takes you for its person and its agents for
@@ -548,14 +579,14 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
-  `fleet run tool` and `fleet run mcp` select one root in this order: `--home`, `$FLEET_HOME`,
+  All `fleet run` commands select one root in this order: `--home`, `$FLEET_HOME`,
   the first nonempty path in `$FLEET_SESSION_HOME`, then `~/.fleet`.
   The marker `?` means the session path list is unavailable.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
-- Exit codes: `0` success; `1` any failure (including a `--wait` turn that did not
+- Exit codes except for `fleet run gh`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`
   (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);
@@ -1149,6 +1180,14 @@ fleet session new --harness claude --worktree app/fix-x \
   --title "retry bug" --prompt "Find why the retry loop never backs off" --wait
 ```
 
+- Use `fleet_delegate` for delegation. In Fleet's `config.toml`, set
+  `disable_native_subagents` by harness: `[codex]` defaults to `true`
+  (no native spawn or wait tools); `[claude]` defaults to `false`
+  (leave `Agent`, `Task` and `Workflow` available to plugins). On `fleet session new`,
+  `--disable-native-subagents true|false` overrides that setting for the session.
+  `false` leaves the harness's tools alone. The choice applies at launch and
+  on reopen, never to a running session. Omit the flag to inherit the setting.
+  `true` survives all handoffs. A harness without native subagents drops `false`.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list
@@ -1242,6 +1281,16 @@ The CLI generates an idempotency key. To retry a queued send after a timeout or
 disconnect, specify `--idempotency-key KEY` on the first call and reuse it for
 the same input. Use a different key for a separate send, even with the same
 text. A disconnect does not cancel a queued send; stopping the session does.
+Once the broker assigns a slot to a waiting delegate's send, the same key
+works across restarts until seven days after the turn ends. After that it
+starts a new send. If submission is not confirmed, check the transcript
+before using a new key. Changing the input conflicts while the key is
+bound. If Codex refuses the start of the turn in time, the key is free
+immediately. A late refusal, or one from an ACP agent, does not free it
+immediately. Otherwise, if Fleet proves nothing was submitted, the key is
+reusable once the live receipt expires or the daemon restarts.
+"Started" does not mean that the agent accepted the turn: use `--wait`
+or read how the turn ended.
 
 `--attach PATH` (repeatable; at most 10 files, 32 MB each, 64 MB together; a relative path is
 the caller's) attaches files. The daemon copies each into the session's folder
@@ -1257,7 +1306,10 @@ attachments or local file references. Linux attachments must be on a supported d
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
-Unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
+Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
+On a repeated key, `--wait` follows a running turn or returns its stored
+outcome and exit code. If the end is unknown it exits 1 without waiting.
+Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```

@@ -114,6 +114,25 @@ impl std::fmt::Debug for SessionMcpToolResult {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GithubRead {
+    View {
+        login: String,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Quota {
+        retry_at: fleet_core::Timestamp,
+    },
+    HeadChanged,
+}
+
+impl std::fmt::Debug for GithubRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GithubRead(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -809,6 +828,16 @@ pub struct AcpFencePage {
     pub next: Option<OperationId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnReplay {
+    Running,
+    Ended {
+        outcome: fleet_core::event::TurnOutcome,
+    },
+    EndUnknown,
+}
+
 /// Successful result of a request. Wire shape:
 /// `{"type": "sessions", "data": {..}}`; payload-less variants omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -876,6 +905,10 @@ pub enum ResponseBody {
     TurnStarted {
         /// The new turn.
         turn: TurnId,
+    },
+    TurnReplayed {
+        turn: TurnId,
+        state: TurnReplay,
     },
     /// Answer to `send_turn` when it is queued for a delegation slot. Only
     /// sent to a client that lists `send_turn.queued_reply` in its hello.
@@ -946,6 +979,7 @@ pub enum ResponseBody {
     SessionMcpToolResult(
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
+    GithubRead(GithubRead),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.

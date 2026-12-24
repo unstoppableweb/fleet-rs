@@ -47,10 +47,10 @@ cannot grant consent or change an extension mode.
    batched into one, after about 0.75 s of quiet and at most 2.5 s). You may end your turn
    after starting delegates; the notice wakes you. A parked top-level session is not woken
    for a notice: it is held and delivered with the next turn a person starts. While your
-   turn runs, a notice waits for it to end, except while you sit in Codex's own
-   `collab_wait` (it waits only for Codex sub-agents, never for fleet delegates): then the
-   notice is steered into your turn, headed `[delegate update]`. Prefer ending your turn
-   over `collab_wait` to wait for fleet delegates.
+   turn runs, a notice normally waits for it to end. Codex's native `collab_wait`
+   is disabled by default and cannot wait for Fleet delegates. If an older session
+   or an override leaves a turn in that wait, Fleet steers the notice into the
+   turn, headed `[delegate update]`.
    If your session cannot accept steering, end your turn after launching delegates so Fleet can deliver their completion notices.
    Each notice ends with how many of your delegates are still running. If the count is
    zero, you can use `fleet_delegates` and `fleet_delegate_output` to inspect any results

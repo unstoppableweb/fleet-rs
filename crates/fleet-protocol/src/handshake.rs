@@ -328,6 +328,7 @@ pub mod feature {
     /// `TurnStarted` when a person's send needs a delegate slot.
     /// A daemon advertising this feature also honours `send_turn.if_busy`.
     pub const QUEUED_TURN_REPLIES: &str = "send_turn.queued_reply";
+    pub const REPLAYED_TURN_REPLIES: &str = "send_turn.replayed_reply";
 
     /// The peer supports held replies to `send_turn`.
     pub const HELD_TURN_REPLIES: &str = "send_turn.held_reply";
@@ -343,6 +344,7 @@ pub mod feature {
 
     /// Session rows, creation and settings honour inference speed.
     pub const SESSION_SPEED: &str = "session.speed";
+    pub const SESSION_NATIVE_SUBAGENTS: &str = "session.disable_native_subagents";
     pub const SESSION_SELECT: &str = "session.select";
     pub const SESSION_ROUTED_SELECT: &str = "session.routed_select";
 
@@ -567,10 +569,12 @@ pub mod feature {
         TURN_ATTACHMENTS,
         SEND_TURN_OPTIONS,
         QUEUED_TURN_REPLIES,
+        REPLAYED_TURN_REPLIES,
         HELD_TURN_REPLIES,
         NEXT_TURN,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
+        SESSION_NATIVE_SUBAGENTS,
         SESSION_SELECT,
         SESSION_ROUTED_SELECT,
         CLAUDE_SETTING_SOURCES,

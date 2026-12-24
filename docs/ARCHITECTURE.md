@@ -78,8 +78,9 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
 - **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
-  uses the existing connection attempt and skips launch admission. A missing
-  daemon returns exit `3` with `daemon_not_running` on stderr in JSON mode.
+  uses the existing connection attempt and skips launch admission. If the daemon
+  is down, commands that would start it return exit `3` with `daemon_not_running`
+  on stderr in JSON mode. `fleet run gh` never starts the daemon and returns `70` instead.
   A held instance lock without a serving socket is a connection failure.
   A CLI MCP server applies the same policy on tool calls and reconnects.
   Pass the flag for fail-closed behavior with older clients, which ignore the variable.
@@ -3921,6 +3922,23 @@ that harness is gone or at its usage limit and costs no model call.
   mid-flight): retry mutations with the idempotency key. Session admission
   waits for strictly less than `deadline_ms` and gives up when the client's
   connection is gone.
+- When the broker charges a slot for a keyed person send to a waiting
+  delegate, the claim also records the receiver, key hash, input and options
+  fingerprint, and turn. Both send routes check this receipt after restart.
+  A native start or exact native end confirms the original turn. Replays
+  leave automatic resumes unchanged. An unconfirmed submission
+  does not submit again. An exact undo or a definitive unsent End clears
+  the stored binding. A Codex start refusal that arrives in time clears both
+  stored and live receipts; a late one, or one from an ACP agent, does not.
+  Different input still conflicts while a live receipt
+  exists; once that receipt is gone, a freed key starts a new send.
+  Otherwise the binding lasts until seven days after the turn ends, when
+  the key can be reused. Without an end it does not expire. Removing the
+  receiver clears it. Ordinary originals and uncharged queue entries do
+  not create a binding.
+  Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
+  the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
+  With an older daemon, `--wait` still waits on a repeat of an already ended turn.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.
@@ -5641,6 +5659,32 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   (github.com only); a `Local` project's checkout `remote.origin.url`, read
   with one `git config` per project and re-read on `ProjectUpserted`.
   Anything else is not tracked.
+- **Live reads**: `fleet run gh pr view` requires a running daemon. The
+  `github_pr_view` method accepts a repository, a positive number and a fixed
+  field list. It does not accept a query, endpoint or GitHub credential.
+  A local person may read any repository the daemon GitHub account can read.
+  Sessions must be local, with matching credential and dedicated process
+  evidence. Remote, internal and uncertain callers cannot use the method.
+  The CLI prints the GitHub login from `viewer.login` on stderr on success.
+  Standard output contains only the requested JSON fields and `headRefOid`.
+
+  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. This works only in Claude sessions now. Support for Codex and ACP sessions comes later. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
+  2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
+  3. One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
+  4. Windows sessions are refused. The local person keeps the path of today.
+  5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off.
+
+  Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
+  This includes every delegate in that tree. An independent session has a new
+  root. The rule does not cover that session or restrict shell commands.
+  Only the caller check repeats on a pending first write.
+  The shared broker uses its background lane to respect the quota reserve
+  and return a retry time instead of waiting through a rate stop. Each
+  GraphQL page checks the canonical repository, PR number and head OID.
+  Only `statusCheckRollup` needs commit and context data. Its last commit
+  must match the head on every page. A partial response, more than 10,000
+  checks, an oversized response or a timeout fails the read. No live read
+  uses the projection as a fallback or publishes a result to the event bus.
 - **Tracking**: a Ready worktree on a branch of a GitHub project is a
   `BranchKey{repo, branch}` (detached HEADs are not), fed from the worktree
   index once at start and then from bus events in O(1) each:
@@ -6049,6 +6093,33 @@ model, since the mode's settings stand in for the turn's own. `capabilities.reas
 the request, and `create_session` with an effort, answer `Unsupported`; the
 GUI disables the control with that reason as its tooltip.
 
+**Native subagents.** Use `fleet_delegate` to start tracked delegates. The
+`disable_native_subagents` boolean in `config.toml` defaults to `true` under
+`[codex]` and `false` under `[claude]`. Some Claude plugins still require
+`Agent`. When disabled, Claude cannot use `Agent`, `Task` or `Workflow`.
+`fleet session new --disable-native-subagents true|false` and
+`fleet_session_create` set the optional `create_session.disable_native_subagents`
+override. Clients require `session.disable_native_subagents` for an explicit
+choice so older daemons cannot silently ignore it. Harnesses without native
+subagents refuse the override. `Capabilities.native_subagents` describes the
+harness mechanism, not whether this launch permits it.
+
+The session row stores the override, not the resolved default. In requests
+and rows, null or nil means absent for either `select` or
+`disable_native_subagents`. An absent override uses the driver's default on
+each launch. Native forks copy the source's choice after admission. An
+explicit `true` survives every handoff, including through ACP, where it
+sets no ACP option. A handoff to a harness without native subagents clears
+an explicit `false`.
+Delegates use their own harness setting, not a parent's explicit `true`.
+Fleet applies the policy only when opening a process or thread, never to a
+running session. `false` leaves native configuration alone. `true` removes
+the native delegation path independently of whether Fleet tools are granted.
+ACP `select` and `disable_native_subagents` are mutually exclusive wire keys.
+The daemon explicitly selects inheritance for an omitted override. A direct
+`SessionSpec::new` launch without that decision disables native subagents.
+Native transcript normalization and wait recovery still handle older sessions.
+
 **Session speed (Codex only).** `Session.speed` is `normal` (default, including
 old JSON rows), `fast`, or `ultrafast`; it survives park, restart and fork. The
 capability `Capabilities.speed` exposes the setting without clients branching
@@ -6246,6 +6317,7 @@ started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
 --permission-prompt-tool stdio --thinking-display=summarized
+[--disallowedTools=Agent,Task,Workflow]
 [--resume <id> | --session-id <uuid>]
 [--model …] [--permission-mode …] [--plugin-dir <root>]… [--setting-sources …]
 [--mcp-config <json> --strict-mcp-config]`. `initialize` control_request
@@ -6523,6 +6595,11 @@ JSON-RPC over stdio, LF-delimited, `jsonrpc` field omitted. `initialize` →
 `turn/completed` is the only authoritative turn end. Approvals arrive as
 server requests. Fleet tools via dynamic tools (preferred) or MCP HTTP; a
 resumed thread keeps (and is served) the dynamic tools it was started with (§9).
+With `disable_native_subagents`, Fleet sets `features.multi_agent=false` and
+`features.multi_agent_v2=false` in the dotted `config` map of `thread/start`,
+`thread/resume` and `thread/fork`. Both switches are independent. They belong
+to the thread, not the shared app-server process.
+On Codex 0.145.0 and later, Fleet also sets `agents.enabled=false` to override saved agent modes.
 Thread-scoped config (`model_provider`, `model_providers.<id>.*`) for
 endpoint routing. One builder applies the daemon's app-server environment
 policy to session and model discovery profiles. After any thread waits, pool

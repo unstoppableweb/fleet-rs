@@ -358,6 +358,13 @@ Create and change things:
   mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
   the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
+  Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
+  block native subagents, or `false` to leave the harness's tools alone. Omit
+  it to inherit `disable_native_subagents` from Fleet's `config.toml`:
+  `[codex]` defaults to `true`; `[claude]` defaults to `false` for plugins
+  that need `Agent`, `Task` or `Workflow`. The override applies at launch and on reopen,
+  never to a running session.
+  `true` survives all handoffs. A harness without native subagents drops `false`.
   Use `worktree` for project membership. A session started with `cwd` has no project
   even inside a registered checkout. Its session tool `fleet_sessions` needs
   `scope: "tree"` or `scope: "children"` instead of the default `project`.
@@ -1016,6 +1023,17 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
+Once the broker assigns a slot to a waiting delegate's send, the same key
+works across restarts until seven days after the turn ends. After that it
+starts a new send. If submission is not confirmed, check the transcript
+before using a new key. Changing the input conflicts while the key is
+bound. If Codex refuses the start of the turn in time, the key is free
+immediately. A late refusal, or one from an ACP agent, does not free it
+immediately. Otherwise, if Fleet proves nothing was submitted, the key is
+reusable once the live receipt expires or the daemon restarts.
+"Started" does not mean that the agent accepted the turn: set `wait: true`
+or read how the turn ended.
+The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:

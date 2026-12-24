@@ -471,6 +471,9 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.set_prepared_statement_cache_capacity(128);
         migrate::run(&mut conn, path, steps)?;
+        if steps.len() >= migrate::PERSON_WAKE_VERSION {
+            crate::broker_delivery::prune_person_wakes(&conn, None)?;
+        }
         presize_wal(&mut conn, path, config.wal_presize_bytes);
 
         // Its busy handler is installed by `Checkpointer::spawn`.

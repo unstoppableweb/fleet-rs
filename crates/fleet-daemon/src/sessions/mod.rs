@@ -508,6 +508,7 @@ impl SessionManager {
     /// no room is made in time. With `ctx.queue` (the broker's delegates) it
     /// waits in the delegates' queue instead, without a deadline.
     pub async fn create(&self, ctx: &RequestCtx, req: CreateSession) -> ServiceResult<Session> {
+        let req = (req, create::ChoiceSource::Requested);
         self.env.create_session(ctx, req).await
     }
 
@@ -1028,6 +1029,51 @@ impl SessionManager {
 
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
         self.env.tab_closed(id, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_replay_row(&self, id: SessionId, row: Option<Box<Session>>) {
+        *self.env.index.live(id).unwrap().provisional.lock() = row;
+    }
+
+    pub(crate) async fn turn_replay(
+        &self,
+        id: SessionId,
+        turn: TurnId,
+    ) -> ServiceResult<fleet_protocol::response::TurnReplay> {
+        use fleet_protocol::response::TurnReplay;
+        let stored = self.stored_replay(id, turn).await?;
+        if matches!(stored, TurnReplay::Ended { .. }) {
+            return Ok(stored);
+        }
+        if let Some(live) = self.env.index.live(id)
+            && *live.replay_turn.lock() == Some(turn)
+        {
+            return Ok(TurnReplay::Running);
+        }
+        self.env.store().flush().await?;
+        self.stored_replay(id, turn).await
+    }
+
+    async fn stored_replay(
+        &self,
+        id: SessionId,
+        turn: TurnId,
+    ) -> ServiceResult<fleet_protocol::response::TurnReplay> {
+        use fleet_protocol::response::TurnReplay;
+        let store = self.env.store();
+        let record = store
+            .read(move |db| fleet_store::turns::get(db, id, turn))
+            .await?;
+        Ok(match record {
+            Some(fleet_store::TurnRecord {
+                native_end: Some(fleet_store::NativeTurnEnd::Native { .. }),
+                ended_at: Some(_),
+                outcome: Some(outcome),
+                ..
+            }) => TurnReplay::Ended { outcome },
+            _ => TurnReplay::EndUnknown,
+        })
     }
 
     pub(crate) async fn slack_status(
