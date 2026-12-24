@@ -2384,7 +2384,7 @@ fn a_turn_fleet_ended_itself_stays_unconfirmed_until_codex_ends_it() {
     let mut r = Replay::new(true, &[]);
     let fleet = r.fleet_turn;
     r.engine
-        .turn_start_failed(fleet, TurnOutcome::Interrupted, true, &mut r.events);
+        .turn_start_failed(fleet, TurnOutcome::Interrupted, None, &mut r.events);
     assert!(r.engine.turn_end_unconfirmed());
     r.feed(&late_end);
     assert!(r.engine.turn_end_unconfirmed());
@@ -2405,15 +2405,16 @@ fn a_turn_fleet_ended_itself_stays_unconfirmed_until_codex_ends_it() {
         message: "refused".to_owned(),
         retryable: false,
     };
+    let error = || Some(crate::CodexError::Busy("thread".into()));
     r.engine
-        .turn_start_failed(fleet, refused.clone(), false, &mut r.events);
+        .turn_start_failed(fleet, refused.clone(), error(), &mut r.events);
     assert!(!r.engine.turn_end_unconfirmed());
 
     let mut r = Replay::new(true, &[]);
     let fleet = r.fleet_turn;
     r.engine.force_end_turn(&mut r.events);
     r.engine
-        .turn_start_failed(fleet, refused, false, &mut r.events);
+        .turn_start_failed(fleet, refused, error(), &mut r.events);
     assert!(!r.engine.has_unbound_predecessor());
     assert_eq!(r.engine.take_history_closure(), Some(fleet));
     assert_eq!(r.engine.take_history_closure(), None);

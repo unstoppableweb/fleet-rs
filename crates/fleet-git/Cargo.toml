@@ -16,6 +16,7 @@ compact_str.workspace = true
 fleet-core.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
+same-file.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

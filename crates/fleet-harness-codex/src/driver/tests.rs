@@ -448,6 +448,45 @@ fn defaults_disable_ambient_mcp_and_map_the_permission_mode() {
 }
 
 #[test]
+fn an_unconfigured_launch_disables_native_subagents_even_on_a_permissive_driver() {
+    let config = CodexConfig {
+        disable_native_subagents: false,
+        ..CodexConfig::default()
+    };
+    let plan = plan_open(&config, &spec()).unwrap();
+    for key in ["features.multi_agent", "features.multi_agent_v2"] {
+        assert_eq!(plan.config.0.get(key), Some(&Value::Bool(false)));
+    }
+}
+
+#[test]
+fn native_subagents_are_disabled_per_thread_unless_overridden() {
+    use fleet_harness::NativeSubagents::{Disabled, HarnessDefault, Unrestricted};
+    let enabled = CodexConfig {
+        disable_native_subagents: false,
+        ..CodexConfig::default()
+    };
+    let defaults = CodexConfig::default();
+    let mut session = spec();
+    for (config, choice, disabled) in [
+        (&defaults, HarnessDefault, true),
+        (&defaults, Unrestricted, false),
+        (&enabled, HarnessDefault, false),
+        (&enabled, Disabled, true),
+    ] {
+        session.native_subagents = choice;
+        let plan = plan_open(config, &session).unwrap();
+        for key in ["features.multi_agent", "features.multi_agent_v2"] {
+            assert_eq!(
+                plan.config.0.get(key),
+                disabled.then_some(&Value::Bool(false))
+            );
+        }
+        assert_eq!(plan.profile.config_overrides(), &[]);
+    }
+}
+
+#[test]
 fn guarded_threads_request_the_prepared_shell_path() {
     let mut spec = spec();
     spec.env = vec![

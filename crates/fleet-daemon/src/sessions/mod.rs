@@ -78,6 +78,7 @@ mod index;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod jobs;
+pub use jobs::BackgroundCommand;
 mod lifecycle;
 mod open;
 mod ops;
@@ -118,7 +119,7 @@ use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
 use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
-use crate::ctx::{Caller, OpenOrigin, RequestCtx};
+use crate::ctx::{Caller, HoldPolicy, OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
@@ -507,6 +508,7 @@ impl SessionManager {
     /// no room is made in time. With `ctx.queue` (the broker's delegates) it
     /// waits in the delegates' queue instead, without a deadline.
     pub async fn create(&self, ctx: &RequestCtx, req: CreateSession) -> ServiceResult<Session> {
+        let req = (req, create::ChoiceSource::Requested);
         self.env.create_session(ctx, req).await
     }
 
@@ -1029,6 +1031,51 @@ impl SessionManager {
         self.env.tab_closed(id, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn show_replay_row(&self, id: SessionId, row: Option<Box<Session>>) {
+        *self.env.index.live(id).unwrap().provisional.lock() = row;
+    }
+
+    pub(crate) async fn turn_replay(
+        &self,
+        id: SessionId,
+        turn: TurnId,
+    ) -> ServiceResult<fleet_protocol::response::TurnReplay> {
+        use fleet_protocol::response::TurnReplay;
+        let stored = self.stored_replay(id, turn).await?;
+        if matches!(stored, TurnReplay::Ended { .. }) {
+            return Ok(stored);
+        }
+        if let Some(live) = self.env.index.live(id)
+            && *live.replay_turn.lock() == Some(turn)
+        {
+            return Ok(TurnReplay::Running);
+        }
+        self.env.store().flush().await?;
+        self.stored_replay(id, turn).await
+    }
+
+    async fn stored_replay(
+        &self,
+        id: SessionId,
+        turn: TurnId,
+    ) -> ServiceResult<fleet_protocol::response::TurnReplay> {
+        use fleet_protocol::response::TurnReplay;
+        let store = self.env.store();
+        let record = store
+            .read(move |db| fleet_store::turns::get(db, id, turn))
+            .await?;
+        Ok(match record {
+            Some(fleet_store::TurnRecord {
+                native_end: Some(fleet_store::NativeTurnEnd::Native { .. }),
+                ended_at: Some(_),
+                outcome: Some(outcome),
+                ..
+            }) => TurnReplay::Ended { outcome },
+            _ => TurnReplay::EndUnknown,
+        })
+    }
+
     pub(crate) async fn slack_status(
         &self,
         row: &Session,
@@ -1093,7 +1140,7 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.submit_send(ctx, id, input, options, guard, false)
+        self.submit_send(ctx, id, input, options, guard, HoldPolicy::Never)
             .await
             .map(|(turn, _)| turn)
     }
@@ -1105,7 +1152,7 @@ impl SessionManager {
         input: TurnInput,
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        hold_if_busy: bool,
+        hold_policy: HoldPolicy,
     ) -> ServiceResult<(TurnId, bool)> {
         options
             .validate()
@@ -1122,7 +1169,7 @@ impl SessionManager {
                 Some(&options),
                 ops::TurnPlan {
                     guard,
-                    hold_if_busy,
+                    hold_policy,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1239,7 +1286,7 @@ impl SessionManager {
                     interactive_person: false,
                     hand_off: false,
                     handoff_deferred: false,
-                    hold_if_busy: false,
+                    hold_policy: HoldPolicy::Never,
                 },
             )
             .await
@@ -1756,6 +1803,26 @@ impl SessionManager {
                 (caller.is_person(), caller.open_origin()),
             )
             .await
+    }
+
+    pub(crate) async fn dismiss_plan(
+        &self,
+        id: SessionId,
+        request: RequestId,
+    ) -> ServiceResult<()> {
+        let claim = self
+            .env
+            .claim(id)
+            .map_err(|_| ServiceError::conflict("The session is live or changing state."))?;
+        let decision = Decision::Cancelled;
+        if !self
+            .env
+            .settle_kept(id, Some(request), decision, None, claim, Some(false))
+            .await?
+        {
+            return Err(ServiceError::conflict("This plan is no longer pending."));
+        }
+        Ok(())
     }
 
     /// Parks a session (releases its process; resumable). Only an idle,

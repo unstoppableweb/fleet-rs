@@ -148,6 +148,7 @@ pub(crate) struct ClaimedAnswer {
 
 #[derive(Debug)]
 pub(crate) struct SharedState {
+    pub tree_stop: Option<tokio::time::Instant>,
     pub mode: PermissionMode,
     /// Whether the session was created in full access (the only way to be in
     /// it later).
@@ -183,7 +184,7 @@ pub(crate) struct SharedState {
     pub history_started_turn: Option<TurnId>,
     pub history_closed_turns: VecDeque<TurnId>,
     pub history_native_end: Option<(TurnId, String)>,
-    pub history_refused_turn: Option<TurnId>,
+    pub history_refused_turn: Option<(TurnId, crate::CodexError)>,
     pub unresolved_prompt_count: usize,
     pub pending_start_reply_count: usize,
     pub complete_turn_history: bool,
@@ -256,6 +257,7 @@ impl Shared {
     pub(crate) fn new(mode: PermissionMode, plan_unknown: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SharedState {
+                tree_stop: None,
                 mode,
                 created_full_access: mode == PermissionMode::FullAccess,
                 model_override: None,
@@ -1450,9 +1452,10 @@ impl Engine {
         &mut self,
         fleet: TurnId,
         outcome: TurnOutcome,
-        may_have_started: bool,
+        refusal: Option<crate::CodexError>,
         out: &mut Vec<EventKind>,
     ) {
+        let may_have_started = refusal.is_none();
         let ours = {
             let mut st = self.shared.lock();
             let reserved = st
@@ -1468,9 +1471,11 @@ impl Engine {
                 st.plan_sent |= plan_sent;
                 st.proposal_outstanding |= outstanding;
             }
-            if restore.is_some() && !may_have_started {
+            if restore.is_some()
+                && let Some(error) = refusal
+            {
                 st.record_history_closure(fleet);
-                st.history_refused_turn = Some(fleet);
+                st.history_refused_turn = Some((fleet, error));
             }
             restore.is_some()
         };

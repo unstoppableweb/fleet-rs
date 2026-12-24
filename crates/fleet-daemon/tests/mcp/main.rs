@@ -2,12 +2,13 @@
 //! refresh and the gateway auth route, as one integration binary (each test
 //! binary links the whole daemon, so one per area keeps CI's disk use down).
 //! The `live_oauth` tests are `#[ignore]`d and opt-in (`FLEET_LIVE_TESTS=1`).
-#![cfg(unix)]
 
+#[cfg(unix)]
 #[path = "../common/wait.rs"]
 mod wait;
 
 /// Wait for real I/O without letting a paused Tokio clock expire the wait.
+#[cfg(unix)]
 pub(crate) async fn until_real(what: &str, mut ready: impl AsyncFnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !ready().await {
@@ -22,9 +23,11 @@ pub(crate) async fn until_real(what: &str, mut ready: impl AsyncFnMut() -> bool)
 /// One process-wide capture of every `tracing` event, at TRACE: the tests in
 /// this binary share a process, and only one global subscriber can exist. The
 /// no-secret checks read it.
+#[cfg(unix)]
 #[derive(Clone, Default)]
 pub(crate) struct Logs(pub(crate) std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
 
+#[cfg(unix)]
 impl std::io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().extend_from_slice(bytes);
@@ -35,6 +38,7 @@ impl std::io::Write for Logs {
     }
 }
 
+#[cfg(unix)]
 impl tracing_subscriber::fmt::MakeWriter<'_> for Logs {
     type Writer = Self;
     fn make_writer(&self) -> Self {
@@ -42,6 +46,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for Logs {
     }
 }
 
+#[cfg(unix)]
 #[expect(
     clippy::expect_used,
     reason = "tests: a second global subscriber is a broken setup"
@@ -62,13 +67,27 @@ pub(crate) fn logs() -> &'static Logs {
     })
 }
 
+// Uses Unix permission test helpers.
+#[cfg(unix)]
 mod auth;
+// Uses Unix permission test helpers.
+#[cfg(unix)]
 mod claude_managed;
 mod live_oauth;
+// Not enabled on this platform yet.
+#[cfg(unix)]
 mod migrations;
+// Uses Unix permission and symlink test helpers.
+#[cfg(unix)]
 mod oauth_injection;
+// Not enabled on this platform yet.
+#[cfg(unix)]
 mod selection;
+// Uses Unix permission test helpers.
+#[cfg(unix)]
 mod selection_service;
+// Uses Unix permission test helpers.
+#[cfg(unix)]
 mod servers;
 
 use ::tempfile as test_tempdir;

@@ -157,6 +157,7 @@ unsafe extern "system" {
     -> u32;
     fn GetLogicalDrives() -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
+    fn GetShortPathNameW(long: *const u16, short: *mut u16, cap: u32) -> u32;
     fn GetSystemDirectoryW(s: *mut u16, cap: u32) -> u32;
     fn GetVolumeInformationByHandleW(
         f: H,
@@ -758,6 +759,32 @@ pub fn volume_supports_named_streams(handle: &File) -> io::Result<bool> {
     Ok((flags & 0x0004_0000) != 0) // FILE_NAMED_STREAMS
 }
 
+/// Reports whether the volume backing `handle` uses `ReFS`.
+pub fn volume_is_refs(handle: &File) -> io::Result<bool> {
+    let (mut fs_name, n16, n32) = ([0u16; 64], null_mut(), null_mut());
+    // SAFETY: `handle` owns a valid file/dir handle and `fs_name` is writable for `fs_name.len()`.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw_handle(),
+            n16,
+            0,
+            n32,
+            n32,
+            n32,
+            fs_name.as_mut_ptr(),
+            u32::try_from(fs_name.len()).unwrap_or(0),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    Ok(String::from_utf16_lossy(&fs_name[..len]).eq_ignore_ascii_case("ReFS"))
+}
+
 /// Opens or creates NTFS alternate data stream `:{stream}:$DATA` bound directly to `handle`.
 ///
 /// # Errors
@@ -1097,6 +1124,12 @@ impl PinnedParent {
     #[must_use]
     pub fn dir(&self) -> &File {
         &self.ancestors[self.ancestors.len() - 1]
+    }
+
+    /// Returns all pinned ancestor directory handles from root to leaf.
+    #[must_use]
+    pub fn ancestors(&self) -> &[File] {
+        &self.ancestors
     }
 }
 
@@ -2436,7 +2469,7 @@ fn eq_wide_ci_with(
     a.len() == b.len() && cmp_wide_ci_with(a, b, max_len, compare).is_eq()
 }
 
-fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+pub(crate) fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
     let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
     eq_wide_ci_with(a, b, limit, compare_wide_ordinal_ci)
 }
@@ -3023,6 +3056,29 @@ fn full_win32_path_wide(raw: &[u16]) -> io::Result<Vec<u16>> {
         }
         buf.resize(len + 1, 0);
     }
+}
+
+/// Queries the Windows 8.3 short path form for an existing local path, stripping `\\?\`.
+pub(crate) fn short_path_name(path: &Path) -> Option<PathBuf> {
+    let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if input.is_empty() || input.contains(&0) {
+        return None;
+    }
+    input.push(0);
+    let mut buf = vec![0u16; input.len().max(260)];
+    for _ in 0..4 {
+        let cap = u32::try_from(buf.len()).ok()?;
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buf` holds `cap` writable `u16` units.
+        let n = unsafe { GetShortPathNameW(input.as_ptr(), buf.as_mut_ptr(), cap) };
+        let len = usize::try_from(n).ok().filter(|&l| l > 0)?;
+        if len < buf.len() {
+            buf.truncate(len);
+            let s = String::from_utf16(&buf).ok()?;
+            return Some(PathBuf::from(strip_verbatim(&s)));
+        }
+        buf.resize(len + 1, 0);
+    }
+    None
 }
 
 fn split_local_drive_steps(path: &Path) -> io::Result<(u8, Vec<WalkStep>, bool)> {
@@ -4968,6 +5024,7 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = open_dir_walk_no_follow(temp.path()).unwrap();
         assert!(volume_supports_named_streams(&dir).unwrap());
+        assert!(!volume_is_refs(&dir).unwrap());
         for bad in ["", "a:b", r"a\b", "a/b", "bad\0name"] {
             let err = open_handle_ads(&dir, bad, FILE_READ_DATA, SHARE_ALL, false).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -5090,11 +5147,17 @@ pub(crate) mod tests {
         );
         assert!(prepare_verbatim_root(&to_w("relative")).is_err());
         let tmp = tempfile::tempdir().unwrap();
-        let (drive, _) = parse_local_drive_path(tmp.path()).unwrap();
+        let prefix = match tmp.path().components().next() {
+            Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().into_owned(),
+            other => panic!("unexpected root {other:?}"),
+        };
         LAST_ROOT_OPEN_PATH.with(|s| s.borrow_mut().clear());
         assert!(open_dir_walk_no_follow(tmp.path()).is_ok());
         let opened = LAST_ROOT_OPEN_PATH.with(|s| s.borrow().clone());
-        let expected_root = to_w(&format!(r"\\?\{}:\", char::from(drive)));
+        let expected_root = to_w(&format!(
+            r"\\?\{}\",
+            prefix.strip_prefix(r"\\?\").unwrap_or(&prefix)
+        ));
         assert_eq!(opened, expected_root);
     }
 }
