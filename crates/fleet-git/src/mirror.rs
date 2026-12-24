@@ -250,16 +250,20 @@ pub async fn fetch(runner: &GitRunner, mirror: &Path, priority: Priority) -> Res
 pub async fn local_work(runner: &GitRunner, mirror: &Path) -> Result<Vec<LocalWork>, GitError> {
     let read = |args: &[&str]| {
         let call = GitCall::new(args.iter().copied()).git_dir(mirror);
+        // Git before 2.34 skips a broken ref without this.
+        let call = call.env("GIT_REF_PARANOIA", "1");
         runner.run(call.priority(Priority::Interactive))
     };
     // One call for every ref. `--all` includes the `HEAD` of each worktree.
     let format = "--format=%H%x00%P%x00%D";
     let log = ["log", "--no-show-signature", "--decorate=full", format];
     let log = read(&[&log[..], &["--all", "--not", "--remotes"]].concat()).await?;
-    let mut work = tokio::task::spawn_blocking(move || parse_local_commits(&log.stdout_lossy()))
+    let limit = runner.config().default_timeout;
+    let count = move || parse_local_commits(&log.stdout_lossy(), limit);
+    let mut work = tokio::task::spawn_blocking(count)
         .await
         .map_err(|e| GitError::io("read local commits", std::io::Error::other(e)))??;
-    let registered = crate::worktree::list_admin_dirs(mirror).await;
+    let registered = crate::worktree::read_admin_dirs(mirror, true).await;
     if !registered
         .map_err(|e| GitError::io("list worktrees", e))?
         .is_empty()

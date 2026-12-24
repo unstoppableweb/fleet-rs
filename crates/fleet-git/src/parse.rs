@@ -5,10 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use fleet_core::model::{LocalWork, LocalWorkKind, WorktreeStatus};
 use thiserror::Error;
+
+use crate::error::GitError;
 
 /// Output that did not look like what the command promises.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -382,13 +385,15 @@ pub fn parse_worktree_list(out: &[u8]) -> Result<Vec<WorktreeEntry>, ParseError>
 
 /// Parses `git log --decorate=full --format=%H%x00%P%x00%D` over the commits
 /// that no remote branch has. Each one is reachable from an entry of the
-/// result: a tip without a name is a worktree's detached `HEAD`.
-pub fn parse_local_commits(log: &str) -> Result<Vec<LocalWork>, ParseError> {
+/// result: a tip without a name is a worktree's detached `HEAD`. Each entry
+/// walks its commits again, so the whole count fails after `limit`.
+pub fn parse_local_commits(log: &str, limit: Duration) -> Result<Vec<LocalWork>, GitError> {
+    let started = Instant::now();
     let mut parents = HashMap::new();
     let mut rows = Vec::new();
     for line in log.lines() {
         let [oid, ups, refs] = line.split('\0').collect::<Vec<_>>()[..] else {
-            return Err(malformed("local commit", line.as_bytes()));
+            return Err(malformed("local commit", line.as_bytes()).into());
         };
         parents.insert(oid, ups);
         rows.push((oid, refs));
@@ -412,6 +417,12 @@ pub fn parse_local_commits(log: &str) -> Result<Vec<LocalWork>, ParseError> {
             names.push((LocalWorkKind::DetachedCommit, oid));
         }
         for (kind, name) in names {
+            if started.elapsed() >= limit {
+                return Err(GitError::Timeout {
+                    argv: "commit count".to_owned(),
+                    timeout: limit,
+                });
+            }
             let (mut seen, mut next) = (HashSet::new(), vec![oid]);
             while let Some(commit) = next.pop() {
                 if let Some(ups) = parents.get(commit)
@@ -440,6 +451,14 @@ mod tests {
     }
 
     const OID: &str = "fef20055d7532dfb3c5876994d835d586c809e99";
+
+    #[test]
+    fn local_commit_count_has_a_time_limit() {
+        let log = format!("{OID}\0\0refs/heads/a");
+        let count = |limit| parse_local_commits(&log, limit);
+        assert_eq!(count(Duration::MAX).unwrap()[0].commits, 1);
+        assert!(count(Duration::ZERO).unwrap_err().is_timeout());
+    }
 
     #[test]
     fn status_clean_with_upstream() {

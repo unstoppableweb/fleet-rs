@@ -82,6 +82,8 @@ const FETCH_CONCURRENCY: usize = 2;
 /// `Preparing{Queued}`. A clone can hold a git slot for minutes, and the
 /// runner's slots are shared with every interactive git call.
 const PREPARE_CONCURRENCY: usize = 3;
+/// How long a removal waits for a fetch or a source change of its project.
+const REMOVE_WAIT: Duration = Duration::from_secs(10);
 /// Window over which overdue first fetches are spread after a restart.
 const OVERDUE_SPREAD: Duration = Duration::from_secs(60);
 /// Slug retries when a concurrent add took the same one.
@@ -242,6 +244,11 @@ struct PrepareRun {
 /// failed) against a removal or retry of the same project.
 fn prepare_lock_key(id: ProjectId) -> String {
     format!("project.prepare.{id}")
+}
+
+/// Held by a fetch, an update or a removal; taken after [`prepare_lock_key`].
+fn update_lock_key(id: ProjectId) -> String {
+    format!("project.update.{id}")
 }
 
 /// Registers projects and owns their mirrors.
@@ -492,6 +499,20 @@ impl ProjectService {
         let inner = Arc::clone(&self.inner);
         let person = matches!(caller, Caller::Person);
         ledger::detached(async move { inner.remove(id, person, force && person).await }).await
+    }
+
+    /// Stops a removal between its check and the move. Also returns whether one waits there.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_order(&self) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
+        let guard = self.inner.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let waits = guard.contended();
+        (guard, waits)
+    }
+
+    /// Whether a fetch of the project could start now.
+    #[cfg(feature = "test-support")]
+    pub fn fetch_can_start(&self, id: ProjectId) -> bool {
+        self.inner.locks.try_lock(update_lock_key(id)).is_some()
     }
 }
 
@@ -1379,7 +1400,7 @@ impl Inner {
         // Serialize with removal/retry and with background fetches. The git
         // guard below also excludes worktree adds until the row is durable.
         let _serial = self.locks.lock(prepare_lock_key(id)).await;
-        let _guard = self.locks.lock(format!("project.update.{id}")).await;
+        let _guard = self.locks.lock(update_lock_key(id)).await;
         let mut project = self
             .find(id)
             .await?
@@ -1714,9 +1735,23 @@ impl Inner {
     // ---- remove ---------------------------------------------------------
 
     async fn remove(&self, id: ProjectId, person: bool, force: bool) -> ServiceResult<()> {
-        // Its last step takes the same lock as the removal below, so one of
-        // them goes first.
-        let _serial = self.locks.lock(prepare_lock_key(id)).await;
+        let locks = async {
+            // The last step of a clone takes this one: one of them goes first.
+            let clone = self.locks.lock(prepare_lock_key(id)).await;
+            if force {
+                return (clone, None);
+            }
+            // No fetch may change the mirror between the check and the move.
+            let fetch = self.locks.lock(update_lock_key(id)).await;
+            (clone, Some(fetch))
+        };
+        let locks = tokio::time::timeout(REMOVE_WAIT, locks).await;
+        let _locks = locks.map_err(|_| {
+            ServiceError::conflict(
+                "the project was not removed: Fleet is still reading from its source. Try again \
+                 later. Only a person can use --force, which does not wait for a fetch",
+            )
+        })?;
         let project = self
             .find(id)
             .await?
@@ -1808,15 +1843,12 @@ impl Inner {
     /// when Fleet cannot find out. Reads only.
     async fn refuse_local_work(&self, project: &Project) -> ServiceResult<()> {
         let mirror = &project.mirror_path;
-        let found = tokio::fs::symlink_metadata(mirror).await;
-        let gone = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        // A project that was never ready never had a worktree.
-        if gone
-            || matches!(
-                project.state,
-                ProjectState::Preparing { .. } | ProjectState::Failed { .. }
-            )
-        {
+        // A project that was never ready never had a worktree, and maybe no
+        // mirror. For a ready one, a missing mirror can be on an offline disk.
+        if matches!(
+            project.state,
+            ProjectState::Preparing { .. } | ProjectState::Failed { .. }
+        ) {
             return Ok(());
         }
         let refuse = |why: String| {
@@ -3332,7 +3364,7 @@ async fn load_freshness(inner: &Inner) -> Result<Vec<(ProjectId, Option<Timestam
 }
 
 async fn fetch_one(inner: &Inner, id: ProjectId) {
-    let _serial = inner.locks.lock(format!("project.update.{id}")).await;
+    let _serial = inner.locks.lock(update_lock_key(id)).await;
     let mirror_path = inner.deps.paths.mirror(id);
     let result = tokio::select! {
         () = inner.deps.shutdown.cancelled() => return,

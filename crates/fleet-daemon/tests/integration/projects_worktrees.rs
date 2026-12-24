@@ -871,6 +871,54 @@ async fn project_removal_takes_pushed_work_but_not_an_unreadable_mirror() -> Tes
     Ok(())
 }
 
+/// A fetch can prune the branch that made the check pass.
+#[tokio::test]
+async fn project_removal_keeps_a_fetch_out_from_the_check_to_the_move() -> TestResult {
+    let env = Env::new().await?;
+    let id = env.add_project(&env.source("repo", 2)?).await?.id;
+    let svc = &env.kernel.projects;
+    let (order, waits) = svc.hold_order().await;
+    let kernel = Arc::clone(&env.kernel);
+    let removal = tokio::spawn(async move { kernel.projects.remove(id).await });
+    eventually("the mirror is checked", || async { waits() }).await?;
+    assert!(!svc.fetch_can_start(id));
+    drop(order);
+    removal.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_removal_refuses_a_ready_project_whose_mirror_is_not_there() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let offline = project.mirror_path.with_extension("offline");
+    std::fs::rename(&project.mirror_path, &offline)?;
+    let refused = env.kernel.projects.remove(project.id).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(refused.message.contains("could not check"), "{refused:?}");
+    assert!(refused.message.contains("--force"), "{refused:?}");
+    std::fs::rename(&offline, &project.mirror_path)?;
+    env.kernel.projects.remove(project.id).await?;
+    Ok(())
+}
+
+/// Git does not list such a registration, and its `HEAD` can have commits.
+#[tokio::test]
+async fn project_removal_refuses_a_registration_without_a_gitdir() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    git(&wt.path, &["checkout", "-q", "--detach"])?;
+    git(&wt.path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::rename(&wt.path, wt.path.with_extension("offline"))?;
+    env.kernel.worktrees.remove(wt.id, false).await?;
+    std::fs::remove_file(admin.join("gitdir"))?;
+    let refused = env.kernel.projects.remove(project.id).await.unwrap_err();
+    assert!(refused.message.contains("readable gitdir"), "{refused:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn periodic_fetch_picks_up_new_upstream_commits() -> TestResult {
     let env = Env::with_config(DaemonConfig {
@@ -1498,6 +1546,7 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
     const DIRTY: &str = "has uncommitted changes";
     const UNREADABLE: &str = "could not read git status";
     const REPLACED: &str = "not the checkout that fleet made";
+    const UNNAMED: &str = "commits on no branch";
     let failed = || WorktreeState::Failed { reason: "x".into() };
     let removing = || WorktreeState::Removing {
         op: fleet_core::OperationId::new(),
@@ -1514,6 +1563,8 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
         (removing(), DIRTY),
         (removing(), UNREADABLE),
         (removing(), REPLACED),
+        (WorktreeState::Archived, UNNAMED),
+        (removing(), UNNAMED),
     ] {
         let mut wt = env.create_wt(project.id).await?.worktree;
         let keep = wt.path.join("keep.txt");
@@ -1531,6 +1582,12 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
                 git(&wt.path, &["init", "-q"])?;
                 git(&wt.path, &["add", "."])?;
                 git(&wt.path, &["commit", "-q", "-m", "other"])?;
+            }
+            UNNAMED => {
+                std::fs::write(keep, "mine")?;
+                git(&wt.path, &["checkout", "-q", "--detach"])?;
+                git(&wt.path, &["add", "."])?;
+                git(&wt.path, &["commit", "-q", "-m", "mine"])?;
             }
             _ => {}
         }
@@ -1560,6 +1617,47 @@ async fn removal_without_force_checks_the_checkout_in_every_state() -> TestResul
         kernel.worktrees.remove(wt.id, force).await?;
         assert!(!wt.path.exists());
     }
+    Ok(())
+}
+
+/// Commits that only a detached `HEAD` has need a ref, or force.
+#[tokio::test]
+async fn removal_without_force_needs_a_ref_for_detached_commits() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let (svc, mirror) = (&env.kernel.worktrees, &project.mirror_path);
+    // Only the remote branch has this commit.
+    let pushed = env.create_wt(project.id).await?.worktree;
+    git(&pushed.path, &["checkout", "-q", "--detach"])?;
+    git(mirror, &["branch", "-D", &pushed.branch])?;
+    svc.remove(pushed.id, false).await?;
+    assert!(!pushed.path.exists());
+
+    let wt = env.create_wt(project.id).await?.worktree;
+    git(&wt.path, &["checkout", "-q", "--detach"])?;
+    std::fs::write(wt.path.join("README"), "mine")?;
+    git(&wt.path, &["commit", "-qam", "mine"])?;
+    let head = git(&wt.path, &["rev-parse", "--short", "HEAD"])?;
+    // The `HEAD` of another worktree does not keep it.
+    let other = env.create_wt(project.id).await?.worktree;
+    git(&other.path, &["checkout", "-q", "--detach", &head])?;
+    let keep = format!("number: 1, newest: {head}). To keep them, run `git branch <name> {head}`");
+    let broken = mirror.join("refs/heads/broken");
+    for problem in [keep.as_str(), "could not check for commits"] {
+        if problem != keep {
+            std::fs::write(&broken, "not a commit\n")?;
+        }
+        let refused = svc.remove(wt.id, false).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert!(refused.message.contains(problem), "{refused:?}");
+        assert_eq!(svc.get(wt.id).await?.state, WorktreeState::Ready);
+        assert_eq!(git(&wt.path, &["rev-parse", "--short", "HEAD"])?, head);
+    }
+    std::fs::remove_file(broken)?;
+    git(mirror, &["branch", "keep", &head])?;
+    svc.remove(wt.id, false).await?;
+    assert!(!wt.path.exists());
+    assert_eq!(git(mirror, &["show", "keep:README"])?, "mine");
     Ok(())
 }
 
@@ -1638,7 +1736,7 @@ async fn unresolved_worktrees_root_keeps_allocated_checkouts() -> TestResult {
 async fn removal_rechecks_status_before_moving_the_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
-    for expected in ["late.txt", "status", "submodule data"] {
+    for expected in ["late.txt", "status", "submodule data", "on no branch"] {
         let wt = env.create_wt(project.id).await?.worktree;
         let index = git(&wt.path, &["rev-parse", "--git-path", "index"])?;
         let admin = git(&wt.path, &["rev-parse", "--absolute-git-dir"])?;
@@ -1653,6 +1751,11 @@ async fn removal_rechecks_status_before_moving_the_checkout() -> TestResult {
         std::fs::write(&saved, "keep")?;
         if expected == "status" {
             std::fs::write(wt.path.join(index), "bad index")?;
+        }
+        if expected == "on no branch" {
+            git(&wt.path, &["checkout", "-q", "--detach"])?;
+            git(&wt.path, &["add", "."])?;
+            git(&wt.path, &["commit", "-q", "-m", "late"])?;
         }
         drop(order);
         let err = removal.await?.expect_err("checkout must stay in place");

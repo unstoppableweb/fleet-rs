@@ -949,7 +949,8 @@ fleet project rm app                              # refused while only Fleet has
   Its uncommitted diff still measures changes against its own `HEAD`.
 - `project rm` deletes the project's mirror. It refuses when the mirror has work that no known
   remote branch has: commits of a branch, a tag, the stash or a detached worktree `HEAD`, and
-  files staged in an offline worktree. It also refuses when it cannot read the mirror. The text
+  files staged in an offline worktree. It also refuses when it cannot read the mirror or all of its
+  worktree registrations, or when a fetch or source change runs for more than 10 seconds. The text
   names the 10 newest; `--json` prints an error object on stderr (exit 1, `code` `conflict`) with
   all in `local_work`: `kind`, `name`, `commits` (only the newest stash). Fleet does not fetch, so
   squash-merged branches count too. Only a person can use `--force` to remove it anyway; for an
@@ -1000,6 +1001,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
+  It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
+  Keep them with the `git branch <name> <commit>` command in the message, then try again.
   `--force` can discard uncommitted work. Confirm with the user first.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
@@ -1143,6 +1146,7 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
 ```
 
 - `recycle` without `--force` is refused while sessions are live or changes are uncommitted.
+  `recycle` and `--reuse` count commits of a detached `HEAD` that are on no branch as changes.
   `--force` stops the sessions and marks it anyway. Recycling itself discards nothing.
 - Bare `--reuse` takes the most recently recycled checkout of the project that is still clean;
   one changed since it was recycled is skipped. A named `--reuse <wt>` must be recycled and
