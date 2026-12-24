@@ -2102,7 +2102,7 @@ impl Kernel {
                     session,
                     input,
                     options,
-                    if_busy: Default::default(),
+                    if_busy: fleet_protocol::request::SendTurnIfBusy::default(),
                     source_label,
                 }
             }
