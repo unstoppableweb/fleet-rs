@@ -3,6 +3,16 @@ use crate::DaemonConfig;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
+impl Registry {
+    fn start(
+        &mut self,
+        argv: Vec<String>,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
+    ) -> ServiceResult<Key> {
+        self.start_observed(argv, authorize, oneshot::channel().0)
+    }
+}
+
 struct Rig {
     home: crate::test_tempdir::TempDir,
     pool: Pool,
@@ -459,10 +469,8 @@ async fn exit_observation_outlives_the_worker() {
             jobs.active[0].worker.abort();
             assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
             let error = jobs.agent_snapshot(&key, false).unwrap_err();
-            assert_eq!(
-                serde_json::to_value(error.code).unwrap(),
-                "started_cleanup_pending"
-            );
+            let code = serde_json::to_value(error.code).unwrap();
+            assert_eq!(code, "started_cleanup_pending");
         } else {
             jobs.agent_snapshot(&key, true).unwrap();
             assert!(matches!(
@@ -505,10 +513,8 @@ async fn exit_observation_outlives_the_worker() {
         assert!(retry("intent").await.is_err());
         assert!(!recorded(&store).await);
         if !lost {
-            assert_eq!(
-                jobs.agent_snapshot(&key, false).unwrap().status,
-                JobStatus::Stopped
-            );
+            let job = jobs.agent_snapshot(&key, false).unwrap();
+            assert_eq!(job.status, JobStatus::Stopped);
         }
     }
 }
@@ -688,6 +694,8 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
 async fn unconfirmed_job_has_no_final_output() {
     let rig = Rig::new();
     let mut jobs = rig.open();
+    let (running, _store, _) = recorded_job(&rig).await;
+    let record = running.record.unwrap();
     let key = Key {
         owner: rig.owner,
         id: "unconfirmed".into(),
@@ -695,7 +703,7 @@ async fn unconfirmed_job_has_no_final_output() {
     jobs.results.push_back((
         key.clone(),
         Output {
-            pending: None,
+            pending: Some(record.clone()),
             expires: Instant::now() + RETENTION,
             agent: true,
             status: Status::ReapUnconfirmed,
@@ -711,6 +719,12 @@ async fn unconfirmed_job_has_no_final_output() {
         assert!(job.stdout.is_empty() && job.stderr.is_empty());
         assert!(!job.stdout_cut && !job.stderr_cut);
     }
+    record.proof.set(ExitKind::Code(7)).unwrap();
+    let job = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(job.status, JobStatus::Exited(7));
+    assert_eq!(job.stdout, "partial");
+    assert_eq!(job.stderr, "partial");
+    assert!(job.stdout_cut && job.stderr_cut);
 }
 
 #[tokio::test]

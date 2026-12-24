@@ -222,6 +222,7 @@ enum Command {
         Authorize,
         Arc<super::env::Hold>,
         Option<JobAccess>,
+        oneshot::Sender<String>,
         Reply,
     ),
     Inspect {
@@ -436,6 +437,7 @@ impl SessionManager {
         };
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
+        let mut receipt = None;
         let command = match action {
             Action::Get(id) => Command::Inspect {
                 id,
@@ -524,7 +526,9 @@ impl SessionManager {
                         }
                     })
                 };
-                Command::Start(argv, Box::new(check), hold, refusal, reply)
+                let (send, started) = oneshot::channel();
+                receipt = Some(started);
+                Command::Start(argv, Box::new(check), hold, refusal, send, reply)
             }
         };
         {
@@ -533,7 +537,7 @@ impl SessionManager {
             if !self.env.deps.credentials.authority_settled(seen) {
                 return Err(crate::credentials::authority_unsettled());
             }
-            let seat = if let Command::Start(_, _, lease, _, _) = &command {
+            let seat = if let Command::Start(_, _, lease, ..) = &command {
                 let live = live.ok_or_else(stopped)?;
                 if !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
@@ -563,7 +567,13 @@ impl SessionManager {
             };
             seat.tx.try_send(command).map_err(|_| full())?;
         }
-        result.await.map_err(|_| stopped())?
+        let answer = result.await.unwrap_or_else(|_| Err(stopped()));
+        if let (Err(_), Some(started)) = (&answer, receipt)
+            && let Ok(id) = started.await
+        {
+            return Err(start_error(&id));
+        }
+        answer
     }
 }
 
@@ -608,6 +618,11 @@ fn failed() -> ServiceError {
     ServiceError::unavailable("background job failed")
 }
 
+fn start_error(id: &str) -> ServiceError {
+    let message = format!("Job {id} may have started. Do not retry. Inspect the worktree.");
+    ServiceError::new(ErrorCode::StartedCleanupPending, message)
+}
+
 fn full() -> ServiceError {
     ServiceError::conflict("background job limit reached")
 }
@@ -628,17 +643,12 @@ impl Registry {
     }
 
     fn setup_error(&self, key: &Key, fallback: ServiceError, failed: bool) -> ServiceError {
-        let mut owners = self.pool.owners.lock();
-        if let Some(job) = owners
-            .get_mut(&key.owner.0)
-            .and_then(|seat| seat.jobs.get_mut(key))
+        if let Some(seat) = self.pool.owners.lock().get_mut(&key.owner.0)
+            && let Some(job) = seat.jobs.get_mut(key)
             && (failed || job.failed)
         {
             job.failed = true;
-            return ServiceError::new(
-                ErrorCode::StartedCleanupPending,
-                "Job started, clean-up pending. Do not retry.",
-            );
+            return start_error(&key.id);
         }
         fallback
     }
@@ -704,10 +714,16 @@ impl Registry {
                     }
                 },
                 Some(command) = rx.recv() => match command {
-                    Command::Start(argv, check, lease, refusal, reply) => {
-                        if refusal.is_none() { hold.get_or_insert(lease); }
-                        match self.start(argv, check) {
-                            Ok(key) => { replies.insert(key.id, reply); }
+                    Command::Start(argv, check, lease, refusal, receipt, reply) => {
+                        if refusal.is_none() { hold.get_or_insert(lease); } else { drop(lease); }
+                        match self.start_observed(argv, check, receipt) {
+                            Ok(key) => {
+                                #[cfg(feature = "test-support")]
+                                if !sessions.env.close_pauses.job_reply.released(session, key.id.clone()).await {
+                                    continue;
+                                }
+                                replies.insert(key.id, reply);
+                            }
                             Err(error) => {
                                 let result = match refusal {
                                     Some(access) if error == full() => self.capacity_error(&access),
@@ -763,10 +779,11 @@ impl Registry {
         self.results.clear();
     }
 
-    fn start(
+    fn start_observed(
         &mut self,
         argv: Vec<String>,
         authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
+        receipt: oneshot::Sender<String>,
     ) -> ServiceResult<Key> {
         if self.closed() || self.pool.supervisor.orphan_registry().is_none() {
             return Err(stopped());
@@ -863,7 +880,7 @@ impl Registry {
             let (ready, observed) = oneshot::channel();
             let (done, outcome) = oneshot::channel();
             let (permit, sent) = if let Some(record) = record.clone() {
-                let (prepared, receipt) = oneshot::channel();
+                let (prepared, written) = oneshot::channel();
                 let (send, start) = oneshot::channel::<fleet_proc::Started>();
                 tokio::spawn(async move {
                     let result = record.write().await;
@@ -878,6 +895,7 @@ impl Registry {
                         record.discard().await;
                         return;
                     };
+                    let _ = receipt.send(record.key.id.clone());
                     record.started(start.pid);
                     let _ = ready.send(());
                     let pid = start.pid;
@@ -902,7 +920,7 @@ impl Registry {
                         permit.forget();
                     }
                 });
-                receipt.await.map_err(|_| failed())??;
+                written.await.map_err(|_| failed())??;
                 (None, Some(send))
             } else {
                 (Some(permit), None)
@@ -1395,7 +1413,7 @@ fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
             .unwrap_or(out.status)
             .into()
     });
-    let output = output.filter(|out| out.status != Status::ReapUnconfirmed);
+    let output = output.filter(|_| status != JobStatus::ReapUnconfirmed);
     BackgroundJob {
         id,
         status,

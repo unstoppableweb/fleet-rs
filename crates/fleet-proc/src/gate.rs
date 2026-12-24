@@ -142,15 +142,14 @@ impl Gate {
     /// The leader has exited (or the reaper is tearing down): close the gate
     /// and terminate its Job Object so no descendants survive.
     #[cfg(windows)]
-    pub(crate) fn sweep_and_close(&self) {
-        let Some(state) = self.state.lock().take() else {
-            return;
-        };
-        if let Some(job) = state.job
+    pub(crate) fn sweep_and_close(&self) -> Option<Arc<crate::win_job::JobHandle>> {
+        let state = self.state.lock().take()?;
+        if let Some(job) = &state.job
             && let Err(error) = job.terminate(1)
         {
             tracing::debug!(pid = state.pid, %error, "job sweep at the leader's exit failed");
         }
+        state.job
     }
 
     /// Run an operation under the gate lock while the leader is unreaped.

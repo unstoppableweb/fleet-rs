@@ -863,6 +863,7 @@ impl Inner {
             }
         };
         Self::refuse_fleet_dirs(&canon, dirs).await?;
+        fleet_git::git_path_arg(&canon).map_err(|e| ServiceError::invalid(e.to_string()))?;
         match git_path_for(&canon).await {
             Ok(git_path) => {
                 Self::check_candidates(&git_path, true, dirs, canonicalize_candidate).await?;
@@ -3869,7 +3870,7 @@ mod tests {
         std::fs::write(unc.join(".git"), "gitdir: \\\\s\\sh\\r\n").unwrap();
         let r = |p| Inner::resolve_seed_against(&remote, Some(p), dirs);
         for (s, w) in [
-            (&dot, "local drive"),
+            (&dot, "ends with a dot or space"),
             (&bad, fleet_import::WINDOWS_GIT_CONFIG_ERROR),
             (&unc, "local drive"),
         ] {
@@ -4677,5 +4678,58 @@ mod tests {
         .unwrap();
         let drive_tid = observed.lock().expect("drive check ran");
         assert_ne!(drive_tid, async_tid);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_add_refuses_seed_path_rejected_by_git_path_arg() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let (p, sup) = (
+            crate::Paths::new(tmp.path().join("h")),
+            fleet_proc::Supervisor::new(),
+        );
+        let k = crate::Kernel::open(
+            p,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            sup,
+        )
+        .await
+        .unwrap();
+        let (base, lim) = (
+            std::fs::canonicalize(tmp.path()).unwrap(),
+            fleet_git::MAX_WIN_GIT_PATH_UNITS,
+        );
+        let plain_len = |p: &Path| p.as_os_str().encode_wide().count().saturating_sub(4);
+        let mut seed = tmp.path().to_path_buf();
+        while plain_len(&std::fs::canonicalize(&seed).unwrap()) <= lim {
+            seed.push("s".repeat(40));
+            std::fs::create_dir_all(&seed).unwrap();
+        }
+        assert!(plain_len(&std::fs::canonicalize(&seed).unwrap()) > lim);
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/org/repo.git".into(),
+        };
+        let ctx = crate::ctx::RequestCtx::internal();
+        let err = k
+            .projects
+            .add_with(&ctx, None, remote.clone(), None, true, Some(seed))
+            .await
+            .unwrap_err();
+        assert!(
+            err.code == ErrorCode::InvalidRequest && err.message.contains("200"),
+            "{err}"
+        );
+        let dot = base.join("repo.");
+        std::fs::create_dir(&dot).unwrap();
+        let res = k
+            .projects
+            .add_with(&ctx, None, remote, None, true, Some(dot.clone()))
+            .await;
+        let _ = std::fs::remove_dir(&dot);
+        assert_eq!(res.unwrap_err().code, ErrorCode::InvalidRequest);
+        let listed = k.projects.list(PageRequest::default()).await.unwrap();
+        assert_eq!(listed.items.len(), 0);
     }
 }

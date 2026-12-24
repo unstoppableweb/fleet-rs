@@ -283,6 +283,8 @@ pub struct ApprovalRow {
     pub enabled: bool,
     pub scope_label: String,
     pub requester: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_copies: Option<String>,
 }
 
 impl fmt::Display for ApprovalRow {
@@ -297,7 +299,7 @@ impl fmt::Display for ApprovalRow {
         let name = self.requester.as_deref().unwrap_or("untitled");
         let session = stamp
             .session
-            .map(|id| format!(" {name} {id}"))
+            .map(|id| format!(" {name:?} {id}"))
             .unwrap_or_default();
         let origin = stamp.origin.as_deref().unwrap_or("unknown");
         let new = if stamp.seen { "" } else { "new: " };
@@ -315,6 +317,8 @@ pub struct ApprovalPage {
     pub rows: Vec<ApprovalRow>,
     pub next: Option<ApprovalCursor>,
     pub unseen: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_totals: Option<(usize, usize)>,
 }
 
 /// The member and full grant set the person reviewed, independent of plugin selection.
@@ -675,6 +679,13 @@ pub struct PluginPatch {
 }
 
 impl PluginPatch {
+    pub fn disabled_extensions(&self) -> impl Iterator<Item = &CompactString> {
+        self.extensions.iter().filter_map(|change| match change {
+            ExtensionChange::Disable { id } => Some(id),
+            _ => None,
+        })
+    }
+
     /// Whether the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {

@@ -47,6 +47,8 @@ use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd
 const MAX_REASON_CHARS: usize = 300;
 /// The reason of a delegation interrupted by the daemon going down.
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
+/// The same for one that waited, with no turn of its own to continue.
+pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -911,7 +913,9 @@ impl Inner {
         st: &mut State,
         parent: SessionId,
     ) {
+        // A shutdown cuts the last delegate, too. The next start ends such a wait.
         if self.delivery.get().is_none()
+            || self.closing()
             || st.kids_of(parent) != 0
             || Self::report_work(st, parent)
             || st.intents.contains_key(&parent)
@@ -2849,6 +2853,14 @@ impl Inner {
             parent,
             life,
         };
+        // With manual recovery, a person who only opens the tab starts no turn.
+        let automatic =
+            self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+        // Nothing else starts a turn of a tab that the restart found idle.
+        let wakes = automatic
+            && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
+            if row.parent.is_none()
+                && row.interrupted.as_deref().is_some_and(|record| !record.mid_turn));
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -2881,7 +2893,11 @@ impl Inner {
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
-                entry.hold = Hold::ForPerson;
+                entry.hold = if wakes && super::notice::waited(&entry) {
+                    Hold::UntilOpen
+                } else {
+                    Hold::ForPerson
+                };
                 st.notices_of(parent, now).add_late(entry, now);
             }
             self.interest_changed(&st, parent);

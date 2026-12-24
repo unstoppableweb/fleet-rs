@@ -89,6 +89,13 @@ impl RequestCtx {
         matches!(self.caller, Caller::Internal)
     }
 
+    /// A person at a client of their own. In doubt it is an agent: an MCP
+    /// bridge of a person speaks for a model.
+    pub(crate) fn is_direct_person(&self) -> bool {
+        matches!(self.caller, Caller::Person)
+            && matches!(self.client.kind, ClientKind::Gui | ClientKind::Cli)
+    }
+
     pub(crate) fn allows_hold(&self) -> bool {
         self.held_turn_replies
             && self.meta.idempotency_key.is_none()

@@ -72,7 +72,8 @@ impl ReadPool {
     }
 
     /// Logs from an OS thread, because the async runtime can be what stands.
-    pub(crate) fn watch(self: Arc<Self>) -> std::io::Result<Arc<Self>> {
+    /// The store works without it, so a refused thread is only logged.
+    pub(crate) fn watch(self: Arc<Self>) -> Arc<Self> {
         let pool = Arc::downgrade(&self);
         let watch = std::thread::Builder::new().name("fleet-store-watch".into());
         let look = move || {
@@ -84,7 +85,10 @@ impl ReadPool {
                 std::thread::sleep(LIMIT / 8);
             }
         };
-        watch.spawn(look).map(|_| self)
+        if let Err(error) = watch.spawn(look) {
+            tracing::warn!(%error, "the read pool is not watched");
+        }
+        self
     }
 
     /// One line when all connections are in use, a caller waits and a read is

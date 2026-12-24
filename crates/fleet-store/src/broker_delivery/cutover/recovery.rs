@@ -16,9 +16,13 @@ use crate::broker_delivery::{
     owner_snapshot, ownership::dispatch::submission_transport, ownership::end::wait_expiry,
     ownership::reopen::provider_transport, ownership::wake::reserved_wake, refused, steer,
 };
-use crate::{Result, Store};
+use crate::{Result, Store, WriteCmd};
 
 const ATTEMPTS: usize = 2;
+/// The start of the last daemon that ended every wait left by the one before it.
+const RUN_STARTED_KEY: &str = "broker.run-started";
+/// The age limit of a wait that is still news while no such start is recorded.
+const UNRECORDED_RUN_MS: i64 = 24 * 60 * 60 * 1000;
 const SETTLEMENT_STEP_BUDGET: Duration = Duration::from_secs(5);
 
 /// The bounded verdict for an individual settlement operation.
@@ -220,11 +224,13 @@ async fn recover(
     gone: Option<Arc<HashSet<TransportProcess>>>,
 ) -> Result<Vec<GenerationId>> {
     tokio::time::timeout(ACTIVATION_BUDGET, async {
-        read(store, move |conn| {
+        let since = read(store, move |conn| {
             if activation(conn)? != Activation::Active(import) || !inspection_only(conn)? {
                 return Err(refused("generation recovery requires committed cutover"));
             }
-            Ok(())
+            Ok(crate::kv::get(conn, RUN_STARTED_KEY)?
+                .and_then(|value| serde_json::from_slice(&value).ok())
+                .unwrap_or(Timestamp(now.as_millis() - UNRECORDED_RUN_MS)))
         })
         .await?;
         recover_reopen_markers(store).await?;
@@ -263,7 +269,7 @@ async fn recover(
             after = Some(cursor);
             for (record, owner, cessation, released) in interrupted {
                 let id = GenerationId::from(&record);
-                if !interrupt(store, record, now, owner, cessation, released).await {
+                if !interrupt(store, record, (now, since), owner, cessation, released).await {
                     failed.push(id);
                 }
             }
@@ -294,6 +300,14 @@ async fn recover(
         reconcile(store, import, Projection::LegacyRepair, &mut failed).await?;
         if let Some(gone) = gone {
             recover_uncharged(store, gone).await?;
+        }
+        // Not after a failure: the next start judges the waits that remain by the same limit.
+        if failed.is_empty() {
+            let started = WriteCmd::PutKv {
+                key: RUN_STARTED_KEY.into(),
+                value: serde_json::to_vec(&now)?,
+            };
+            write(store, started, OPERATION_BUDGET, "record the daemon start").await?;
         }
         Ok(failed)
     })
@@ -660,7 +674,7 @@ fn pending_admission(conn: &Connection, after: [u8; 16]) -> Result<Vec<Delegatio
 async fn interrupt(
     store: &Store,
     record: Delegation,
-    now: Timestamp,
+    (now, since): (Timestamp, Timestamp),
     mut owner: Option<OwnerSnapshot>,
     mut cessation: Option<EndEvidence>,
     released: bool,
@@ -781,10 +795,9 @@ async fn interrupt(
         let expired = released || owner.phase == OwnerPhase::WaitClosed;
         // The broker reserves UUID version 8 for retry wait IDs.
         let retry_wait = wait.get_version() == Some(uuid::Version::Custom);
-        if !expired && !retry_wait && unresolved.is_none() {
-            return true;
-        }
+        let open_wait = !expired && !retry_wait && unresolved.is_none();
         let mut record = interrupted_record(record, now, unresolved);
+        let mut report = true;
         if expired || retry_wait {
             record.status = DelegationStatus::Failed;
             if expired {
@@ -792,10 +805,20 @@ async fn interrupt(
             } else {
                 record.reason = Some("daemon_restarted".into());
             }
-            if let Some(result) = record.results.last_mut() {
-                result.status = record.status;
-                result.reason.clone_from(&record.reason);
+        } else if open_wait {
+            let Ok((heard, own_turn)) =
+                read(store, move |conn| open_wait_end(conn, id, wait, since)).await
+            else {
+                return false;
+            };
+            report = heard;
+            if !own_turn {
+                record.reason = Some("daemon_restarted_waiting".into());
             }
+        }
+        if let Some(result) = record.results.last_mut() {
+            result.status = record.status;
+            result.reason.clone_from(&record.reason);
         }
         return retry(
             store,
@@ -807,11 +830,11 @@ async fn interrupt(
                 evidence: EndEvidence::Waiting(wait),
                 disposition: EndDisposition::Settle {
                     record: Box::new(record),
-                    report: true,
+                    report,
                 },
             })),
             SETTLEMENT_STEP_BUDGET,
-            "recover exact unresolved wait",
+            "recover exact wait",
         )
         .await;
     }
@@ -825,6 +848,33 @@ async fn interrupt(
         .await,
         SettlementCommit::Committed { .. },
     )
+}
+
+/// How the start ends an open wait. First: whether the parent hears of it,
+/// which needs a wait of the last run and both sessions still in use. Second:
+/// whether a turn of the delegate's own was cut, which recovery continues.
+fn open_wait_end(
+    conn: &Connection,
+    id: GenerationId,
+    wait: Uuid,
+    since: Timestamp,
+) -> Result<(bool, bool)> {
+    let (in_use, own_turn): (bool, bool) = conn
+        .prepare_cached(
+            "SELECT child.state NOT IN ('stopped', 'failed') AND EXISTS (
+                 SELECT 1 FROM sessions AS parent
+                 WHERE parent.id = ?2 AND parent.state NOT IN ('stopped', 'failed')),
+               child.state IN ('running', 'awaiting_approval') OR IFNULL(
+                 json_extract(child.data, '$.interrupted.mid_turn') = 1
+                   AND json_extract(child.data, '$.interrupted.continued') IS NOT 1, 0)
+             FROM sessions AS child WHERE child.id = ?1",
+        )?
+        .query_row(params![id.child.as_bytes(), id.parent.as_bytes()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    // A UUIDv7 starts with its time in milliseconds (48 bits).
+    let began = i64::try_from(wait.as_u128() >> 80).unwrap_or_default();
+    Ok((in_use && began >= since.as_millis(), own_turn))
 }
 
 fn interrupted_record(
