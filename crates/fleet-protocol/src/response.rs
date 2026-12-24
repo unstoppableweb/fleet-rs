@@ -593,6 +593,9 @@ pub struct DaemonStatus {
     /// Why the agent build environment could not be prepared at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_error: Option<String>,
+    /// Whether `fleetd` is running inside a Windows job object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_job: bool,
 }
 
 /// The recovery from an earlier fleetd run's leftovers: the same steps

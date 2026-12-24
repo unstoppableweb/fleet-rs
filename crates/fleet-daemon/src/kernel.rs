@@ -288,6 +288,7 @@ pub struct Kernel {
     restart_started: std::sync::atomic::AtomicBool,
     started: Instant,
     info: DaemonInfo,
+    in_job: bool,
 }
 
 /// A one-shot test gate for the direct steer authorization race.
@@ -1686,6 +1687,10 @@ impl Kernel {
             steer_test_gate: SteerTestGate::default(),
             restart_started: std::sync::atomic::AtomicBool::new(false),
             started: Instant::now(),
+            #[cfg(windows)]
+            in_job: crate::server::win_pipe::current_process_in_job(),
+            #[cfg(not(windows))]
+            in_job: false,
             info: DaemonInfo {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -1997,6 +2002,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            in_job: self.in_job,
         })
     }
 

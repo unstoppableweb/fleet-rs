@@ -46,6 +46,8 @@ struct Started {
     running: bool,
     already_running: bool,
     pid: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    in_job: bool,
 }
 
 /// Refuses, inside an agent session, to start (or restart) a daemon above it:
@@ -145,16 +147,21 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
         }
     };
     let pid = client.daemon().pid;
+    let in_job = client.daemon_status().await?.in_job;
     if ctx.json {
         json(&Started {
             running: true,
             already_running,
             pid,
+            in_job,
         })?;
     } else if already_running {
         line(&format!("fleetd already running (pid {pid})"))?;
     } else {
         line(&format!("fleetd started (pid {pid})"))?;
+        if in_job {
+            line("fleetd runs in this window's job; it can end when you close this window.")?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -506,6 +513,9 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
         out::line(&format!("{key:<width$}  {value}"))?;
     }
     out::line(&format!("connected as: {}", caller_summary(status)))?;
+    if status.in_job {
+        out::line("fleetd runs in this window's job; it can end when the window closes.")?;
+    }
     if let Some(shared) = &status.shared_sessions
         && !shared.leads_own_session
     {
