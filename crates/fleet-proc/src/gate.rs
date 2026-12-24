@@ -87,6 +87,11 @@ impl Gate {
     /// closed.
     #[cfg(not(windows))]
     pub(crate) fn signal(&self, sig: Sig) -> Result<()> {
+        self.signal_observed(sig).1
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn signal_observed(&self, sig: Sig) -> (bool, Result<()>) {
         #[cfg(all(test, unix))]
         if matches!(sig, Sig::Kill) {
             self.kill_requested
@@ -122,7 +127,7 @@ impl Gate {
     #[cfg(unix)]
     pub(crate) fn sweep_and_close(&self) {
         let mut leader = self.leader.lock();
-        if let Err(error) = send(&mut leader, Sig::Kill) {
+        if let Err(error) = send(&mut leader, Sig::Kill).1 {
             tracing::debug!(pid = ?*leader, %error, "group sweep at the leader's exit failed");
         }
         *leader = None;
@@ -218,9 +223,9 @@ impl Gate {
 /// child right before the signal. The caller holds the gate lock. An exit
 /// seen by another path (`ECHILD`) closes the gate here, with no signal.
 #[cfg(not(windows))]
-fn send(leader: &mut Option<u32>, sig: Sig) -> Result<()> {
+fn send(leader: &mut Option<u32>, sig: Sig) -> (bool, Result<()>) {
     let Some(pid) = *leader else {
-        return Ok(());
+        return (false, Ok(()));
     };
     let state = sys::child_state(pid);
     let leads_group =
@@ -233,7 +238,7 @@ fn send(leader: &mut Option<u32>, sig: Sig) -> Result<()> {
         );
         *leader = None;
     }
-    deliver(decision.target, sig)
+    (state == ChildState::Running, deliver(decision.target, sig))
 }
 
 /// Sends `sig` to `target` (the one place the gate signals).

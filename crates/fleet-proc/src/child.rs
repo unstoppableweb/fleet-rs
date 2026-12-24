@@ -180,23 +180,39 @@ impl ChildShared {
         // Step 2: SIGTERM the whole group. Signalling errors never abort the
         // ladder (macOS answers EPERM for a group of zombies, which is not an
         // emergency): only a reap timeout is reported.
-        self.signal_best_effort(Sig::Term);
+        let mut stage = if self.signal_best_effort(Sig::Term) {
+            ShutdownStage::Terminated
+        } else if closed_stdin {
+            ShutdownStage::StdinClosed
+        } else {
+            ShutdownStage::AlreadyExited
+        };
         if let Some(r) = self.wait_within(ladder.grace_term).await {
-            return self.finish(ShutdownStage::Terminated, r);
+            return self.finish(stage, r);
         }
 
         // Step 3: SIGKILL the group, then reap.
-        self.signal_best_effort(Sig::Kill);
+        if self.signal_best_effort(Sig::Kill) {
+            stage = ShutdownStage::Killed;
+        }
         match self.wait_within(ladder.grace_kill).await {
-            Some(r) => self.finish(ShutdownStage::Killed, r),
-            None => Err(ProcError::ReapTimeout { pid: self.pid }),
+            Some(r) => self.finish(stage, r),
+            None => Err(ProcError::ReapTimeout {
+                pid: self.pid,
+                stage,
+            }),
         }
     }
 
-    fn signal_best_effort(&self, sig: Sig) {
-        if let Err(error) = self.gate.signal(sig) {
+    fn signal_best_effort(&self, sig: Sig) -> bool {
+        #[cfg(not(windows))]
+        let (running, result) = self.gate.signal_observed(sig);
+        #[cfg(windows)]
+        let (running, result) = (true, self.gate.signal(sig));
+        if let Err(error) = result {
             tracing::debug!(pid = self.pid, ?sig, %error, "group signal failed; continuing ladder");
         }
+        running
     }
 
     fn finish(&self, stage: ShutdownStage, r: Option<ExitResult>) -> Result<ShutdownOutcome> {
