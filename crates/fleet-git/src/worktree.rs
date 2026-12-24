@@ -691,6 +691,18 @@ fn is_missing(path: &Path) -> bool {
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
+/// Whether anything but folders is below `dir`. Git leaves empty folders in
+/// `refs` after a bisect or a rebase.
+fn holds_file(dir: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || holds_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Who reads a registration to delete something. `Create` is the create of the
 /// checkout at this path, its rollback, its recovery and its reattach.
 #[derive(Clone, Copy, PartialEq)]
@@ -799,12 +811,12 @@ impl Registration {
                 tracing::warn!(path = %path.display(), ?name, "unknown file in a Git registration");
             }
         }
-        match std::fs::read_dir(self.dir.join("refs")).map(|mut refs| refs.next().is_none()) {
-            Ok(false) => Err("it has refs of its own"),
-            // Git before 2.44 makes no such folder.
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(UNCHECKED),
-            _ => Ok(true),
+        // Git before 2.44 makes no such folder.
+        let refs = self.dir.join("refs");
+        if !is_missing(&refs) && holds_file(&refs).map_err(|_| UNCHECKED)? {
+            return Err("it has refs of its own");
         }
+        Ok(true)
     }
 
     async fn find_missing(mirror: &Path, path: &Path, near: &Path) -> Option<(Ended, Self)> {
