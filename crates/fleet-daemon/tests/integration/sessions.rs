@@ -7960,13 +7960,19 @@ async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
     sqlite
         .execute_batch("DROP TRIGGER reject_confirmation")
         .unwrap();
+    reaffirm_checked_generation(&rig.kernel, id, revision).await;
+}
+
+async fn reaffirm_checked_generation(kernel: &Kernel, id: SessionId, revision: RequestId) {
+    let ctx = hold_person();
+    let sessions = &kernel.sessions;
     let request = || RequestBody::ReaffirmModelChoice { id, revision };
     // A reaffirmation parks only the session generation it checked.
     let (reached, release) = sessions.close_pauses().observed.arm(id);
-    let reaffirm = Box::pin(rig.kernel.handle(&ctx, request()));
+    let reaffirm = Box::pin(kernel.handle(&ctx, request()));
     let replace = Box::pin(async {
         reached.await.unwrap();
-        rig.kernel.handle(&ctx, request()).await.unwrap();
+        kernel.handle(&ctx, request()).await.unwrap();
         sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
         assert!(sessions.is_live(id), "the later session is live");
         release.send(()).unwrap();
@@ -15686,6 +15692,7 @@ mod leases {
         enum Race {
             Retention,
             Restart,
+            Reaffirm,
             Fork,
             DelayedReap,
             CloseRead,
@@ -15698,6 +15705,11 @@ mod leases {
         #[tokio::test]
         async fn settings_restart_keeps_the_job_and_parent_stop_ends_it() {
             Box::pin(exercise(Race::Restart)).await;
+        }
+
+        #[tokio::test]
+        async fn reaffirmation_keeps_the_job_and_checks_the_generation() {
+            Box::pin(exercise(Race::Reaffirm)).await;
         }
 
         #[tokio::test]
@@ -15875,19 +15887,21 @@ mod leases {
                 orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
                 ..SupervisorConfig::default()
             });
-            let drivers = fake(FakeConfig::default());
-            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor.clone()).await;
+            let probe = matches!(race, Race::Reaffirm).then(|| Arc::new(Probe::default()));
+            let (drivers, limits) = match &probe {
+                Some(probe) => (probe_registry(probe, true), limits(1, 1)),
+                None => (fake(FakeConfig::default()), limits(8, 4)),
+            };
+            let rig = wt_rig_with_supervisor(limits, drivers, supervisor.clone()).await;
             let kernel = &rig.kernel;
             let person = RequestCtx::internal();
             let mut req = rig.create_in_worktree(None);
             req.permission_mode = Some(PermissionMode::FullAccess);
-            let other = kernel
-                .sessions
-                .create(&person, req.clone())
-                .await
-                .unwrap()
-                .id;
-            let owner = if matches!(race, Race::Restart) {
+            let first = kernel.sessions.create(&person, req.clone()).await.unwrap();
+            let other = first.id;
+            let owner = if probe.is_some() {
+                first
+            } else if matches!(race, Race::Restart) {
                 req.model = Some("fake-deep".into());
                 kernel
                     .sessions
@@ -15959,6 +15973,28 @@ mod leases {
                 let job = run(start(&cwd)).await.unwrap();
                 assert_eq!(job.status, JobStatus::Running);
                 let get = || run(BackgroundCommand::Get(job.id.clone()));
+                if let Some(probe) = probe {
+                    use fleet_core::Change::{Keep, Set};
+                    let sessions = &kernel.sessions;
+                    let mut ctx = person.clone();
+                    ctx.meta.deadline_ms = Some(1_000);
+                    let next = sessions.create(&ctx, rig.create_in_worktree(None)).await;
+                    assert_eq!(next.unwrap_err().code, ErrorCode::ResourceExhausted);
+                    assert_eq!(sessions.stats().evictions, 0);
+                    probe.fault.store(true, Ordering::Relaxed);
+                    let model = Set("unknown-result".into());
+                    let result = sessions
+                        .update_settings_as(true, owner, model, Keep, None, None)
+                        .await;
+                    assert!(result.is_err());
+                    probe.fault.store(false, Ordering::Relaxed);
+                    let row = sessions.get(owner).await.unwrap();
+                    let revision = row.model_choice_attempt().unwrap().intent.revision;
+                    Box::pin(reaffirm_checked_generation(kernel, owner, revision)).await;
+                    assert_eq!(get().await.unwrap().status, JobStatus::Running);
+                    kernel.shutdown().await;
+                    return;
+                }
                 if matches!(race, Race::Restart) {
                     use fleet_core::Change::{Keep, Reset};
                     let sessions = &kernel.sessions;
@@ -16117,7 +16153,11 @@ mod leases {
                         tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
                         return (extra, replacement);
                     }
-                    Race::DelayedReap | Race::Fork | Race::Restart | Race::Retention => {
+                    Race::DelayedReap
+                    | Race::Fork
+                    | Race::Restart
+                    | Race::Retention
+                    | Race::Reaffirm => {
                         unreachable!()
                     }
                     Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
