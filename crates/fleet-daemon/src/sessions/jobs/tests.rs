@@ -509,6 +509,8 @@ fn recorded_pool(rig: &Rig) -> fleet_store::Store {
 async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
     let store = recorded_pool(rig);
     let record = Record {
+        proof: OnceLock::new(),
+        cause: OnceLock::new(),
         changed: Arc::default(),
         key: Key {
             owner: rig.owner,
@@ -523,11 +525,13 @@ async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
         revoked: rig.revoked.clone(),
         owner_stop: CancellationToken::new(),
         record: Some(Arc::new(record)),
-        permit: Reservation {
+        delayed: false,
+        permit: Some(Reservation {
+            _wake: Wake(Arc::default()),
             checkout: None,
             open: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             global: rig.pool.slots.clone().try_acquire_owned().unwrap(),
-        },
+        }),
     };
     (job, store, deadline)
 }
@@ -550,9 +554,9 @@ async fn completed_child_keeps_its_result_and_record() {
         .unwrap();
     child.wait().await.unwrap();
     job.owner_stop.cancel();
-    let result = shutdown_for(&child, Ok(Status::Stopped)).await;
+    let result = shutdown_for(&child, Ok(Status::Stopped), job.record.as_deref()).await;
     assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
-    job.finish(child, &result, None).await;
+    job.finish(child, &result).await;
     assert!(recorded(&store).await);
     assert!(rig.pool.blocking_job(rig.owner.0).is_none());
     rig.drained();
@@ -584,7 +588,7 @@ async fn first_shutdown_cause_decides_the_record() {
         assert!(child.try_status().is_some());
         rig.revoked.cancel();
         rig.pool.close();
-        job.finish(child, &result, None).await;
+        job.finish(child, &result).await;
         assert_eq!(result, expected);
         assert_eq!(recorded(&store).await, !owner_first);
         assert!(rig.pool.blocking_job(rig.owner.0).is_none());
@@ -599,14 +603,15 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     let (job, store, deadline) = recorded_job(&rig).await;
     let gate = rig.home.path().join("gate");
     make_fifo(&gate).await;
-    let child = rig
+    let mut child = rig
         .pool
         .supervisor
         .spawn(SpawnSpec::new("/bin/cat").arg(&gate).stdin(StdioMode::Null))
         .unwrap();
     job.record.as_ref().unwrap().started(child.pid());
     job.owner_stop.cancel();
-    let output = collect(child, deadline, job, rig.pool.clone(), true)
+    let pipe = child.take_stdout().unwrap();
+    let output = collect(child, pipe, deadline, job, rig.pool.clone(), true)
         .await
         .unwrap();
     assert_eq!(output.status, Status::ReapUnconfirmed);
@@ -619,8 +624,6 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
     tokio::time::advance(Duration::from_millis(1)).await;
     assert!(rig.pool.blocking_job(owner).is_none());
-    assert!(rig.pool.expire_one(owner).is_some());
-    assert!(rig.pool.expire_one(owner).is_none());
     assert_eq!(rig.pool.slots.available_permits(), 63);
     assert_eq!(rig.pool.supervisor.live_count(), 1);
     {
@@ -631,7 +634,14 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
             owner: (owner, seat.epoch),
             id: "test".into(),
         };
-        seat.jobs.insert(key, (cutoff + LIFETIME, None));
+        seat.jobs.insert(
+            key,
+            Claim {
+                deadline: cutoff + LIFETIME,
+                pid: None,
+                failed: false,
+            },
+        );
     }
     tokio::time::resume();
     tokio::fs::write(gate, []).await.unwrap();
@@ -653,6 +663,7 @@ async fn unconfirmed_job_has_no_final_output() {
     jobs.results.push_back((
         key.clone(),
         Output {
+            pending: None,
             expires: Instant::now() + RETENTION,
             agent: true,
             status: Status::ReapUnconfirmed,

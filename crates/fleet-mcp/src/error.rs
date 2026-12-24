@@ -81,6 +81,7 @@ fn client_message(error: &ClientError) -> String {
                     "Check the id: list valid ones with fleet_projects, fleet_worktrees, fleet_worktree_groups or fleet_sessions."
                 }
                 ErrorCode::InvalidRequest => "Fix the arguments and retry.",
+                ErrorCode::StartedCleanupPending => "The job started. Do not repeat the request.",
                 ErrorCode::StateMismatch => {
                     "No message was sent; inspect actual_state before deciding whether to retry."
                 }
