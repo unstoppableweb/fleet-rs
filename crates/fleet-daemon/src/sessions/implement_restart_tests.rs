@@ -288,6 +288,13 @@ fn conflict(result: crate::ServiceResult<()>, says: &str) {
 }
 
 impl Rig {
+    async fn refuse_dismissal(&self, session: SessionId, request: RequestId) {
+        let body = fleet_protocol::RequestBody::DismissPlan { session, request };
+        let ctx = RequestCtx::internal();
+        let error = self.kernel.handle(&ctx, body).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+
     async fn row(&self, id: SessionId) -> Session {
         self.kernel.sessions.get(id).await.unwrap()
     }
@@ -309,6 +316,28 @@ impl Rig {
         self.wait_implemented(id).await;
         assert_eq!(self.implementations(id).await, 1);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_holding_the_slot_wins_over_dismissal() {
+    let rig = Rig::new().await;
+    let (session, request) = rig.planned().await;
+    let id = session.id;
+    rig.refuse_dismissal(id, request).await;
+    rig.kernel.sessions.park(id).await.unwrap();
+    wait_for("parked", async || {
+        (!rig.kernel.sessions.is_live(id)).then_some(())
+    })
+    .await;
+    rig.refuse_dismissal(id, RequestId::new()).await;
+    let (opening, release) = rig.kernel.sessions.open_gate().arm(id);
+    tokio::join!(rig.resume(id), async {
+        reached(opening).await;
+        rig.refuse_dismissal(id, request).await;
+        release.send(()).unwrap();
+    });
+    rig.offered_plainly(id, request).await;
+    rig.kernel.shutdown().await;
 }
 
 /// Two answers while the actor that recorded the plan is still live: the
@@ -531,6 +560,8 @@ async fn keeping_planning_drops_an_orphaned_record() {
     let first = answer(&rig, session.id, request);
     reached(gate).await;
     first.abort();
+    rig.refuse_dismissal(session.id, request).await;
+    kept(&rig, session.id).await;
     rig.kernel
         .sessions
         .respond(session.id, request, keep_planning())
@@ -1188,6 +1219,9 @@ async fn a_crash_after_the_in_place_claim_leaves_the_plan_uncertain() {
     // The claim, with no record that a daemon without `claim` would
     // implement.
     let stored = rig.stored(session.id).await;
+    rig.refuse_dismissal(session.id, request).await;
+    let after = rig.stored(session.id).await;
+    assert_eq!(after.pending_plan, stored.pending_plan);
     assert!(
         stored.pending_plan.is_some_and(
             |p| p.implementing.is_none() && p.claim.is_some_and(|c| c.attempt == attempt)

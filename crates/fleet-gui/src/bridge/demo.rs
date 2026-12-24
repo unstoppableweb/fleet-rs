@@ -87,6 +87,7 @@ pub fn demo_daemon_summary() -> DaemonSummary {
         reorder: true,
         pins: true,
         fork: true,
+        dismiss_plan: true,
         created_by: true,
         created_by_session: true,
         focus: true,
@@ -742,6 +743,7 @@ impl DemoWorld {
             | Action::QueueHandoff { .. }
             | Action::Steer { .. }
             | Action::RespondApproval { .. }
+            | Action::DismissPlan(..)
             // Answered by the run loop, which owns the plugin state.
             | Action::UpdateSessionPlugins { .. }
             | Action::UpdateProjectPlugins { .. }

@@ -805,6 +805,7 @@ fn summary(client: &Client, connection: u64) -> DaemonSummary {
         canopy_telemetry: client.manifest().serves_method("set_canopy_telemetry"),
         canopy_ingest: client.manifest().serves_method("set_canopy_ingest"),
         canopy_web: client.manifest().serves_method("open_canopy_web"),
+        dismiss_plan: client.manifest().serves_method("dismiss_plan"),
         fork: client
             .manifest()
             .has_feature(fleet_protocol::handshake::feature::SESSION_FORK),

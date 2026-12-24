@@ -583,6 +583,8 @@ Destructive (confirm with the user first):
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks Git status again before the move and reports up to five changed paths.
+  Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
+  branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
@@ -1023,10 +1025,15 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
-Once the broker assigns a slot to a waiting delegate's send, the same key
+Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
+For ordinary starts, reuse `idempotency_key` with the same receiver, person
+or verified agent session, input and options. For a sender Fleet cannot verify,
+the key has no effect. Holds and steers do not bind keys. Each accepted steer
+adds the message again. The turn ID alone does not distinguish a start from a steer.
+Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
-before using a new key. Changing the input conflicts while the key is
+first. Do not send a duplicate. Changing the input conflicts while the key is
 bound. If Codex refuses the start of the turn in time, the key is free
 immediately. A late refusal, or one from an ACP agent, does not free it
 immediately. Otherwise, if Fleet proves nothing was submitted, the key is

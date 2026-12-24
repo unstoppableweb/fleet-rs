@@ -751,6 +751,10 @@ impl DirectoryPin {
         self
     }
 
+    pub(crate) fn worktree_admin(&self) -> Option<&Path> {
+        self.worktree_lock.as_deref()?.parent()
+    }
+
     fn check_unlocked(&self) -> io::Result<()> {
         let Some(lock) = &self.worktree_lock else {
             return Ok(());

@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use fleet_core::Capabilities;
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::model::{HarnessKind, NativeRef, PermissionMode};
+use fleet_core::session_credential::cut_tail;
 use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
@@ -673,7 +674,9 @@ impl ProcessControl for ChildProc {
                 }
             }
         };
-        let tail = tail_of(&self.child.stderr_tail(), STDERR_TAIL_IN_ERROR);
+        let stderr = self.child.stderr_tail();
+        let lost = self.child.stderr_dropped_bytes() > 0;
+        let tail = tail_of(&stderr, STDERR_TAIL_IN_ERROR, lost);
         let detail = if tail.is_empty() {
             exit
         } else {
@@ -692,17 +695,10 @@ fn describe_exit(kind: ExitKind) -> String {
     }
 }
 
-/// The last `max` bytes of `s`, cut on a char boundary, trimmed.
-fn tail_of(s: &str, max: usize) -> String {
-    let s = s.trim();
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("...{}", s[start..].trim_start())
+/// The last `max` bytes of `s`, marked when the start is missing.
+fn tail_of(s: &str, max: usize, lost: bool) -> String {
+    let (tail, cut) = cut_tail(s, max, lost);
+    format!("{}{tail}", if cut { "..." } else { "" })
 }
 
 fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
@@ -1221,7 +1217,11 @@ fn materialize_windows_mcp_config(
 
 /// Enriches a handshake failure with what the process said on stderr.
 fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
-    let tail = tail_of(&child.stderr_tail(), STDERR_TAIL_IN_ERROR);
+    let raw = child.stderr_tail();
+    let tail = tail_of(&raw, STDERR_TAIL_IN_ERROR, child.stderr_dropped_bytes() > 0);
+    let raw = raw.trim();
+    let from = raw.len().saturating_sub(STDERR_TAIL_IN_ERROR);
+    let recent = &raw[raw.ceil_char_boundary(from)..];
     let looks_like_auth = |s: &str| {
         let s = s.to_ascii_lowercase();
         [
@@ -1236,7 +1236,7 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
     };
     match error {
         HarnessError::Launch { program, message }
-            if looks_like_auth(&format!("{message} {tail}")) =>
+            if looks_like_auth(&format!("{message} {recent}")) =>
         {
             HarnessError::Auth(format!("{program}: {message}"))
         }
@@ -1318,8 +1318,8 @@ mod tests {
 
     #[test]
     fn tail_cuts_on_char_boundary() {
-        assert_eq!(tail_of("  short \n", 100), "short");
-        let t = tail_of(&"é".repeat(2000), 11);
+        assert_eq!(tail_of("  short \n", 100, false), "short");
+        let t = tail_of(&"é".repeat(2000), 11, false);
         assert!(t.starts_with("..."));
         assert!(t.len() <= 3 + 11);
     }

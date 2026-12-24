@@ -129,6 +129,7 @@ pub fn bind_keys(cx: &mut App) {
             crate::ui::text_input::Cancel,
             Some(OVERLAY_CONTEXT),
         ),
+        KeyBinding::new("enter", crate::ui::text_input::Enter, Some("DismissPlan")),
         KeyBinding::new("down", SelectNext, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("alt-up", MoveRowUp, Some(SIDEBAR_CONTEXT)),

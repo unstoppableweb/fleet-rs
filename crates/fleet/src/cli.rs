@@ -1518,11 +1518,14 @@ pub(crate) enum ProjectCommand {
         #[arg(long, value_name = "PROJECT")]
         after: Option<String>,
     },
-    /// Remove a project.
+    /// Remove a project and Fleet's mirror of its repository.
     #[command(visible_alias = "remove")]
     Rm {
         /// Project id or slug.
         project: String,
+        /// Remove even with commits that no remote has (person only).
+        #[arg(long)]
+        force: bool,
     },
     /// Change a project's source or worktree-reuse policy.
     #[command(
@@ -2272,7 +2275,7 @@ pub(crate) enum SessionCommand {
         /// the next turn instead of steering. A held receipt returns even with --wait.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
-        /// Reuse this key to retry the same queued send. A key prevents holding.
+        /// Retry a start or queued send, not a steer. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
         idempotency_key: Option<String>,

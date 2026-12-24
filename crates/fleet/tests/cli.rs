@@ -1660,6 +1660,11 @@ fn projects_and_worktrees_round_trip() {
     // A project with worktrees cannot be removed; once they are gone it can.
     let refused = fleet.output(&["project", "rm", "demo"]);
     assert!(!refused.status.success());
+    let left = fleet.json(&["wt", "list"]);
+    let (path, branch) = (&left[0]["worktree"]["path"], &left[0]["worktree"]["branch"]);
+    let path = Path::new(path.as_str().unwrap());
+    std::fs::write(path.join("README.md"), "mine\n").unwrap();
+    git(path, &["commit", "-qam", "mine"]);
     for entry in fleet.json(&["wt", "list"]).as_array().unwrap() {
         fleet.ok(&[
             "wt",
@@ -1669,7 +1674,26 @@ fn projects_and_worktrees_round_trip() {
         ]);
     }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !fleet.output(&["project", "rm", "demo"]).status.success() {
+    // The refusal lists the local work; `--force` removes the project.
+    let error = loop {
+        let refused = fleet.output(&["project", "rm", "demo", "--json"]);
+        assert_eq!(refused.status.code(), Some(1));
+        if let Ok(error) = serde_json::from_slice::<Value>(&refused.stderr) {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "the local work is not listed");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let work = serde_json::json!([{"kind": "branch", "name": branch, "commits": 1}]);
+    assert_eq!(
+        (&error["code"], &error["local_work"]),
+        (&"conflict".into(), &work)
+    );
+    while !fleet
+        .output(&["project", "rm", "demo", "--force"])
+        .status
+        .success()
+    {
         assert!(Instant::now() < deadline, "project could not be removed");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -3529,6 +3553,7 @@ async fn session_send_replayed_turn() {
     use futures::{SinkExt as _, StreamExt as _};
     use serde_json::json;
 
+    let hint = "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
     let session = fleet_core::SessionId::new().to_string();
     let turn = fleet_core::TurnId::new();
     for (status, wait, code) in [
@@ -3576,7 +3601,7 @@ async fn session_send_replayed_turn() {
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         if wait && status == "end_unknown" {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(error.contains("sent before; the end is not known"));
+            assert!(error.contains(hint));
         } else if status == "failed" {
             let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
             assert!(text.contains("bad?[2J?") && !text.contains('\u{1b}'));
@@ -3589,7 +3614,7 @@ async fn session_send_replayed_turn() {
                 let expected = match status {
                     "running" => "already running",
                     "completed" => "already ended: completed",
-                    _ => "end not known",
+                    _ => hint,
                 };
                 assert_eq!(result["status"], expected);
             }

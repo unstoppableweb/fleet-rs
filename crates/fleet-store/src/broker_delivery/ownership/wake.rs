@@ -25,8 +25,8 @@ pub enum PersonVerdict {
     Mismatch,
 }
 
-fn cutoff() -> i64 {
-    Timestamp::now().0 - 7 * 24 * 60 * 60 * 1000
+fn cutoff(now: Timestamp) -> i64 {
+    now.0 - 7 * 24 * 60 * 60 * 1000
 }
 
 pub fn person_verdict(
@@ -34,6 +34,16 @@ pub fn person_verdict(
     receiver: SessionId,
     key: [u8; 32],
     request: [u8; 32],
+) -> Result<Option<PersonVerdict>> {
+    person_verdict_at(conn, receiver, key, request, Timestamp::now())
+}
+
+pub(in crate::broker_delivery) fn person_verdict_at(
+    conn: &Connection,
+    receiver: SessionId,
+    key: [u8; 32],
+    request: [u8; 32],
+    now: Timestamp,
 ) -> Result<Option<PersonVerdict>> {
     Ok(conn
         .prepare_cached(
@@ -48,7 +58,7 @@ pub fn person_verdict(
                 receiver.as_uuid(),
                 key.as_slice(),
                 request.as_slice(),
-                cutoff()
+                cutoff(now)
             ],
             |row| {
                 Ok(if !row.get::<_, bool>(0)? {
@@ -76,7 +86,7 @@ pub(crate) fn prune_person_wakes(
             OR (session_id = ?3 AND person_key = ?4 AND person_ended_at <= ?1)",
     )?
     .execute(params![
-        cutoff(),
+        cutoff(Timestamp::now()),
         if adding.is_some() { 32 } else { -1 },
         adding.map(|(session, _)| session.as_uuid()),
         adding.map(|(_, key)| key)
@@ -167,6 +177,13 @@ pub(in crate::broker_delivery) fn claim(
     )?;
     if let Some(send) = person {
         prune_person_wakes(conn, Some((wake.receiver, &send.key)))?;
+        let mut bound = conn.prepare_cached(
+            "SELECT 1 FROM broker_delivery_owner_operations
+             WHERE session_id = ?1 AND person_key = ?2",
+        )?;
+        if bound.exists(params![wake.receiver.as_uuid(), send.key.as_slice()])? {
+            return Err(refused("send_key_in_use"));
+        }
         conn.prepare_cached(
             "UPDATE broker_delivery_owner_operations
              SET person_key = ?2, person_request = ?3, person_turn = ?4 WHERE operation_id = ?1",

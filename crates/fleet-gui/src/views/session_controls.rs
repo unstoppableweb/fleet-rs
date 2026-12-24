@@ -910,6 +910,7 @@ mod tests {
             native_key: 0,
             has_history: true,
             awaits_plan: false,
+            unanswered_plan: None,
             last_turn_failed: false,
             last_turn_sign_in: None,
             interrupted: None,

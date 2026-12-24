@@ -573,8 +573,18 @@ fn restart_evidence(
         .map(EndEvidence::RestartCessation))
 }
 
+#[derive(Debug, Clone)]
+pub struct RestartFence(Arc<HashSet<TransportProcess>>);
+
+impl RestartFence {
+    pub(in crate::broker_delivery) fn ended(&self, transport: DispatchTransport) -> bool {
+        ceased(transport, &self.0)
+    }
+}
+
 async fn recover_uncharged(store: &Store, gone: Arc<HashSet<TransportProcess>>) -> Result<()> {
     let mut after = [0_u8; 16];
+    let restart = |end| Write::RestartEnd(end, RestartFence(Arc::clone(&gone)));
     loop {
         let gone = Arc::clone(&gone);
         let (cursor, ended) = read(store, move |conn| {
@@ -606,7 +616,7 @@ async fn recover_uncharged(store: &Store, gone: Arc<HashSet<TransportProcess>>) 
         for (session, owner, turn, evidence) in ended {
             if !retry(
                 store,
-                Write::EndOwner(Box::new(EndOwner {
+                restart(Box::new(EndOwner {
                     operation: Uuid::now_v7(),
                     session,
                     owner,

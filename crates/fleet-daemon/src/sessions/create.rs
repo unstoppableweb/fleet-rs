@@ -1249,6 +1249,7 @@ impl Env {
                     }
                 }
                 FirstTurn {
+                    send: None,
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,

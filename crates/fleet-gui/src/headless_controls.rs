@@ -1076,6 +1076,7 @@ fn daemon_summary(build: BuildMatch, started_ago_ms: i64) -> DaemonSummary {
         reorder: false,
         pins: false,
         fork: false,
+        dismiss_plan: false,
         created_by: false,
         created_by_session: false,
         focus: false,

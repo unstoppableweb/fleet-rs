@@ -96,7 +96,7 @@ impl Target {
             },
             HarnessKind::Claude | HarnessKind::Fake => Self {
                 layout: Layout::Claude,
-                links: true,
+                links: !cfg!(windows),
             },
             HarnessKind::Acp => Self {
                 layout: Layout::Claude,
@@ -223,6 +223,7 @@ enum CatalogNotice {
 
 /// The catalog and the machinery that turns selections into plugin sets.
 pub struct PluginService {
+    home: PathBuf,
     db: Store,
     store: PluginStore,
     git: GitRunner,
@@ -230,7 +231,7 @@ pub struct PluginService {
     build_id: Arc<str>,
     memo: Mutex<HashMap<String, Arc<EffectivePlugin>>>,
     /// Serializes catalog changes (held across clones: take it first).
-    catalog_lock: AsyncMutex<()>,
+    catalog_lock: Arc<AsyncMutex<()>>,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
     sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
@@ -268,13 +269,14 @@ impl PluginService {
         .map_err(|e| ServiceError::internal(format!("plugin store task failed: {e}")))?
         .map_err(|e| ServiceError::internal(format!("opening the plugin store: {e}")))?;
         let service = Self {
+            home: paths.home.clone(),
             db,
             store,
             git,
             cfg,
             build_id: build_id.into(),
             memo: Mutex::new(HashMap::new()),
-            catalog_lock: AsyncMutex::new(()),
+            catalog_lock: Arc::new(AsyncMutex::new(())),
             selection_lock: Arc::new(AsyncMutex::new(())),
             sessions: OnceLock::new(),
             catalogs,
@@ -333,8 +335,8 @@ impl PluginService {
     /// Catalog lock for the atomic importer migration. Catalog mutations take
     /// this before the shared selection lock, so a migration holds the same
     /// order while it rechecks ownership and commits the replacement.
-    pub(crate) async fn lock_for_mcp_migration(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.catalog_lock.lock().await
+    pub(crate) async fn lock_for_import(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.catalog_lock.clone().lock_owned().await
     }
 
     /// Finishes the non-transactional side effects after a migration batch
@@ -435,13 +437,29 @@ impl PluginService {
     /// replacing an entry of the same name.
     pub async fn add(
         self: &Arc<Self>,
-        mut source: PluginSource,
+        source: PluginSource,
     ) -> ServiceResult<(PluginEntry, CatalogChange)> {
         let _guard = self.catalog_lock.lock().await;
+        self.add_locked(source, None).await
+    }
+
+    pub(crate) async fn add_locked(
+        &self,
+        mut source: PluginSource,
+        expected: Option<(&str, &Path)>,
+    ) -> ServiceResult<(PluginEntry, CatalogChange)> {
         if let PluginSource::Path { path, root } = &mut source {
             root.get_or_insert_with(|| path.clone());
         }
         let entry = self.ingest_source(source, false).await?;
+        if let Some((name, tree)) = expected
+            && (entry.name.as_str() != name
+                || !matches!(&entry.source, PluginSource::Path { path, .. } if path == tree))
+        {
+            return Err(ServiceError::invalid(
+                "the staged plugin changed during import",
+            ));
+        }
         self.ensure_catalog_names_available(std::slice::from_ref(&entry))
             .await?;
         let change = self.record(&entry).await?;
@@ -580,7 +598,15 @@ impl PluginService {
 
     /// Removes a plugin from the catalog and scrubs it from every stored
     /// selection.
-    pub async fn remove(&self, name: &str) -> ServiceResult<CatalogChange> {
+    pub async fn remove(self: &Arc<Self>, name: &str) -> ServiceResult<CatalogChange> {
+        let service = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { service.remove_inner(&name).await })
+            .await
+            .map_err(|error| ServiceError::internal(format!("plugin removal task: {error}")))?
+    }
+
+    async fn remove_inner(&self, name: &str) -> ServiceResult<CatalogChange> {
         let _guard = self.catalog_lock.lock().await;
         let entry = self.get(name).await?;
         if entry.builtin {
@@ -588,7 +614,27 @@ impl PluginService {
                 "built-in fleet-tools ships with fleetd; disable it in the session or project selection instead",
             ));
         }
-        let change = self.publish_catalog_change(name, None, true).await?;
+        let home = self.home.clone();
+        let key = name.to_owned();
+        let (entry, retired) = tokio::task::spawn_blocking(move || {
+            let retired = crate::import::retire(&home, &key, &entry)
+                .map_err(|error| ServiceError::conflict(format!("retiring wrapper: {error}")))?;
+            Ok::<_, ServiceError>((entry, retired))
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("wrapper task: {error}")))??;
+        let change = match self.publish_catalog_change(name, None, true).await {
+            Ok(change) => change,
+            Err(mut error) => {
+                if let Some(retired) = retired
+                    && let Err(reason) = retired.restore(name).await
+                {
+                    error.message.push_str("; ");
+                    error.message.push_str(&reason);
+                }
+                return Err(error);
+            }
+        };
         if let Ok(root) = plugin_ref(&entry) {
             let store = self.store.clone();
             let owner = catalog_owner(name);
@@ -1821,7 +1867,8 @@ impl PluginService {
                 change.links.insert(name.to_string(), direct);
                 roots.push(link);
             } else {
-                roots.push(direct.clone());
+                change.links.insert(name.to_string(), direct.clone());
+                roots.push(direct);
             }
             for server in &effective.mcp_servers {
                 mcp_servers.push(mcp_spec(name, server, authored, &mut warnings));
@@ -1976,11 +2023,10 @@ impl LeaseChange {
         }
         let mut roots = Vec::with_capacity(self.links.len());
         for (name, target) in &self.links {
-            let link = state.farm.as_ref()?.path_of(name);
-            roots.push(if launch_links.contains(&link) {
-                link
-            } else {
-                target.clone()
+            let link = state.farm.as_ref().map(|farm| farm.path_of(name));
+            roots.push(match link {
+                Some(link) if launch_links.contains(&link) => link,
+                _ => target.clone(),
             });
         }
         Some(roots)
@@ -2000,7 +2046,9 @@ impl LeaseChange {
 
     fn publish(mut self) -> ServiceResult<()> {
         let mut state = self.lease.state.lock();
-        if let Err(error) = state.publish_links(&self.links) {
+        if state.farm.is_some()
+            && let Err(error) = state.publish_links(&self.links)
+        {
             state.retain_both_pins(&mut self.pins);
             return Err(error);
         }
@@ -2799,6 +2847,10 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const LINKED_CLAUDE: Target = Target {
+        layout: Layout::Claude,
+        links: true,
+    };
 
     #[tokio::test]
     async fn empty_open_does_not_wait_for_selection_writes() {
@@ -3783,7 +3835,7 @@ mod tests {
             selection: PluginSelection::of(["loaded"]),
             generation: 0,
         };
-        let target = Target::for_kind(HarnessKind::Claude);
+        let target = LINKED_CLAUDE;
         let codex_target = Target::for_kind(HarnessKind::Codex);
         service
             .put_session_selection_for_target(sid, None, target, initial.clone())
@@ -3928,7 +3980,7 @@ mod tests {
 
         let pair = PluginSelection::of(["aux", colliding.as_str()]);
         let codex = Target::for_kind(HarnessKind::Codex);
-        let claude = Target::for_kind(HarnessKind::Claude);
+        let claude = LINKED_CLAUDE;
 
         let codex_sid = SessionId::new();
         service
@@ -4050,7 +4102,7 @@ mod tests {
                 .unwrap();
         }
 
-        let claude = Target::for_kind(HarnessKind::Claude);
+        let claude = LINKED_CLAUDE;
         let mixed = PluginSelection::of(["aux", aux_hash.as_str()]);
         let sid = SessionId::new();
         service

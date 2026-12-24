@@ -714,8 +714,10 @@ async fn main() -> Result<()> {
             async move |req: SetSessionConfigOptionRequest, responder, cx| {
                 log(&format!("set_config {}", req.config_id));
                 if flag("MOCK_SET_CONFIG_FAILS") {
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::internal_error());
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        "synthetic-settings-private-marker",
+                    ));
                 }
                 // `MOCK_CONFIG_DELAY_MS=<n>`: the change takes, and is
                 // answered, only after `n` ms.
@@ -1777,6 +1779,19 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashcredential" => {
+            if let Ok(value) = std::env::var("FLEET_SESSION_CREDENTIAL")
+                && let Some((_, bare)) = value.split_once('.')
+            {
+                eprintln!(
+                    "crash {value} / {}\n{}{:2000}",
+                    &bare[..23],
+                    &bare[23..],
+                    ""
+                );
+            }
+            std::process::exit(17);
+        }
         "crashroute" => {
             if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
                 eprintln!("{value}");

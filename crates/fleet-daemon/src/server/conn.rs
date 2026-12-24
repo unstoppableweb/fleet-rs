@@ -2515,6 +2515,64 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         (ctx, process)
     }
 
+    #[tokio::test]
+    async fn send_from_old_connection_after_pooled_reopen_and_exit() {
+        use fleet_protocol::request::{SendOptions, SendTurnIfBusy, StopScope, TurnInput};
+        use fleet_protocol::response::TurnReplay;
+
+        Box::pin(tokio::time::timeout(Duration::from_secs(30), async {
+            let mode = PermissionMode::FullAccess;
+            let rig = Fixture::open(HarnessKind::Claude, mode, false).await;
+            let (old, mut process) = github_delegate(&rig, mode).await;
+            let (other, mut peer) = github_delegate(&rig, mode).await;
+            let sessions = &rig.kernel.sessions;
+            let sender = *old.caller.session().unwrap();
+            let root = sessions.harness_identities(sender).identities[0];
+            let pool = rig.kernel.deps.credentials.bind_process(root.pid, root.start_time, rig.id, mode);
+            let send = async |caller: &RequestCtx, key: Option<&str>, text: &str| {
+                let ctx = RequestCtx { meta: key.map(RequestMeta::idempotent).unwrap_or_default(),
+                    replayed_turn_replies: true, ..caller.clone() };
+                let request = RequestBody::SendTurn { session: rig.id, input: TurnInput::text(text),
+                    options: SendOptions::default(), if_busy: SendTurnIfBusy::default(), source_label: None };
+                let result = Box::pin(rig.kernel.handle(&ctx, request)).await;
+                while sessions.activity(rig.id) != crate::sessions::Activity::Free {
+                    tokio::task::yield_now().await;
+                }
+                result
+            };
+            let own = Some("own");
+            let ResponseBody::TurnStarted { turn } = send(&old, own, "same").await.unwrap() else { panic!() };
+            for (gone, foreign) in [(false, Some("peer")), (true, Some("peer2"))] {
+                let witness = send(&other, foreign, "peer text").await.unwrap();
+                assert!(matches!(witness, ResponseBody::TurnStarted { .. }));
+                sessions.park(sender).await.unwrap();
+                if gone { process.wait().await.unwrap(); } else { *rig.driver.next_pid.lock() = Some(root.pid); }
+                sessions.resume(&RequestCtx::internal(), sender, StopScope::Session).await.unwrap();
+                assert_ne!(sessions.run_tool_generation(sender).unwrap(), old.tool_credential_generation.unwrap());
+                assert_eq!(sessions.harness_identities(sender).identities, [if gone { rig.root } else { root }]);
+                let plain = send(&old, None, "same").await;
+                let retry = send(&old, own, "same").await;
+                let changed = send(&old, own, "different").await;
+                let separate = send(&old, foreign, "my text").await;
+                if gone {
+                    let denied = plain.unwrap_err();
+                    assert_eq!(denied.code, ErrorCode::Unauthorized);
+                    for result in [retry, changed, separate] { assert_eq!(result.unwrap_err(), denied); }
+                } else {
+                    assert!(matches!(plain.unwrap(), ResponseBody::TurnStarted { turn: fresh } if fresh != turn));
+                    assert!(matches!(retry.unwrap(), ResponseBody::TurnReplayed { turn: first, state: TurnReplay::Ended { .. } } if first == turn));
+                    assert!(changed.unwrap_err().message.contains("operation_mismatch"));
+                    let answer = separate.unwrap();
+                    assert!(matches!(answer, ResponseBody::TurnStarted { .. }));
+                    assert_ne!(answer, witness);
+                }
+            }
+            drop(pool);
+            peer.wait().await.unwrap();
+            rig.kernel.shutdown().await;
+        })).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn github_read_lower_mode_delegate() {
         use crate::github::tests::inflight::SlowGithub;

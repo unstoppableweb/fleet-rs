@@ -17,6 +17,7 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
+use fleet_harness::acp::is_fleet_reason;
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
@@ -1038,7 +1039,31 @@ async fn open_session_inner(
                 && (matches!(e, HarnessError::Auth(_))
                     || matches!(&e, HarnessError::RestoreRefused(source)
                         if matches!(source.as_ref(), HarnessError::Auth(_))));
+            let mut cause = &e;
+            while let HarnessError::RestoreRefused(inner) | HarnessError::NotDispatched(inner) =
+                cause
+            {
+                cause = inner;
+            }
+            let resume_reply = match (session.harness.kind, cause) {
+                (HarnessKind::Acp, HarnessError::Protocol(why))
+                    if why.starts_with(fleet_harness::acp::SESSION_UNLISTED) =>
+                {
+                    Some(&crate::error::SESSION_GONE)
+                }
+                (HarnessKind::Acp, HarnessError::Protocol(why)) if !is_fleet_reason(why) => {
+                    Some(&crate::error::OPEN_UNKNOWN)
+                }
+                (HarnessKind::Acp, HarnessError::AgentRefused(_)) => Some(
+                    &"The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
+                ),
+                (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
+                    &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
+                ),
+                _ => None,
+            };
             let mut error = ServiceError::from(e);
+            error.resume_reply = resume_reply;
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {

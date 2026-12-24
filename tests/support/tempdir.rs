@@ -32,7 +32,13 @@ pub struct TempDir {
     identity: (u64, u64),
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct TempDir {
+    _raw: ::tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug)]
 pub struct TempDir(::tempfile::TempDir);
 
@@ -55,7 +61,17 @@ impl TempDir {
                 identity,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let raw = temp?;
+            let p = std::fs::canonicalize(raw.path())?;
+            let s = p.to_str().and_then(|s| s.strip_prefix(r"\\?\"));
+            let ok = |b: &[u8]| matches!(b, [c, b':', b'\\', ..] if c.is_ascii_alphabetic());
+            let out = s.filter(|s| ok(s.as_bytes())).map(Into::into);
+            let path = out.unwrap_or(p);
+            Ok(Self { _raw: raw, path })
+        }
+        #[cfg(not(any(unix, windows)))]
         temp.map(Self)
     }
 
@@ -64,11 +80,11 @@ impl TempDir {
     }
 
     pub fn path(&self) -> &Path {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             &self.path
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.0.path()
     }
 
@@ -132,10 +148,14 @@ fn repair_directory(directory: BorrowedFd<'_>) {
 }
 
 pub fn tempdir() -> io::Result<TempDir> {
+    #[cfg(windows)]
+    win::ensure_owner()?;
     TempDir::wrap(::tempfile::tempdir())
 }
 
 pub fn tempdir_in(path: impl AsRef<Path>) -> io::Result<TempDir> {
+    #[cfg(windows)]
+    win::ensure_owner()?;
     TempDir::wrap(::tempfile::tempdir_in(path))
 }
 
@@ -153,10 +173,72 @@ impl<'a> Builder<'a> {
     }
 
     pub fn tempdir(&self) -> io::Result<TempDir> {
+        #[cfg(windows)]
+        win::ensure_owner()?;
         TempDir::wrap(self.0.tempdir())
     }
 
     pub fn tempdir_in(&self, path: impl AsRef<Path>) -> io::Result<TempDir> {
+        #[cfg(windows)]
+        win::ensure_owner()?;
         TempDir::wrap(self.0.tempdir_in(path))
+    }
+}
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "set Windows test token owner to TokenUser")]
+mod win {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle as H};
+    use std::{ffi::c_void, io, ptr, sync::OnceLock};
+    type Raw = *mut c_void;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> Raw;
+        fn OpenProcessToken(proc_h: Raw, access: u32, tok: *mut Raw) -> i32;
+        fn GetTokenInformation(tok: Raw, cls: u32, info: Raw, len: u32, ret: *mut u32) -> i32;
+        fn SetTokenInformation(tok: Raw, cls: u32, info: *const c_void, len: u32) -> i32;
+        #[cfg(test)]
+        fn EqualSid(lhs: Raw, rhs: Raw) -> i32;
+        #[cfg(test)]
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    }
+    static OWNER_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    fn tok_sid(acc: u32, cls: u32, buf: &mut [u64; 32]) -> io::Result<(H, Raw)> {
+        let (mut r, mut got, bp) = (ptr::null_mut(), 0u32, buf.as_mut_ptr().cast());
+        let err = io::Error::last_os_error;
+        // SAFETY: `GetCurrentProcess` is the pseudo-handle; `buf` is 256 B (8-byte aligned).
+        unsafe {
+            let ok = OpenProcessToken(GetCurrentProcess(), acc, &raw mut r) != 0 && !r.is_null();
+            let tok = ok.then(|| H::from_raw_handle(r)).ok_or_else(err)?;
+            let ok = GetTokenInformation(tok.as_raw_handle(), cls, bp, 256, &raw mut got) != 0;
+            let sid = *buf.as_ptr().cast::<Raw>();
+            (ok && !sid.is_null()).then_some((tok, sid)).ok_or_else(err)
+        }
+    }
+    pub(super) fn ensure_owner() -> io::Result<()> {
+        let res = OWNER_INIT.get_or_init(|| {
+            let (mut buf, sz) = ([0u64; 32], u32::try_from(size_of::<Raw>()).unwrap_or(0));
+            let (tok, sid) = tok_sid(0x0088, 1, &mut buf).map_err(|e| e.to_string())?;
+            let (th, sp) = (tok.as_raw_handle(), (&raw const sid).cast());
+            // SAFETY: `sid` stays valid in `buf` during `SetTokenInformation` (`TokenOwner` = 4).
+            let ok = (unsafe { SetTokenInformation(th, 4, sp, sz) } != 0).then_some(());
+            ok.ok_or_else(|| format!("token owner: {}", io::Error::last_os_error()))
+        });
+        res.clone().map_err(io::Error::other)
+    }
+    #[test]
+    fn windows_owner_and_long_path() -> io::Result<()> {
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+        let (root, mut ub, mut ob) = (super::tempdir()?, [0u64; 32], [0u64; 32]);
+        let ((_, us), (_, os)) = (tok_sid(0x0008, 1, &mut ub)?, tok_sid(0x0008, 4, &mut ob)?);
+        let (long, mut sb) = (root.path().join("long dir name alias"), [0u16; 512]);
+        std::fs::create_dir(&long)?;
+        let wide: Vec<u16> = long.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (wp, sp) = (wide.as_ptr(), sb.as_mut_ptr());
+        // SAFETY: `us`/`os` live in `ub`/`ob`; `wp` is NUL-terminated; `sb` holds 512 `u16`s.
+        let (eq, len) = unsafe { (EqualSid(us, os), GetShortPathNameW(wp, sp, 512) as usize) };
+        assert!(eq != 0 && len > 0 && len < sb.len());
+        let sub = super::tempdir_in(std::ffi::OsString::from_wide(&sb[..len]))?;
+        assert_eq!(sub.path().parent(), Some(long.as_path()));
+        Ok(())
     }
 }

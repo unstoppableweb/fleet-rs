@@ -152,6 +152,7 @@ pub struct SessionRow {
     /// (`Session.pending_plan`): the session needs them though no turn is
     /// blocked.
     pub awaits_plan: bool,
+    pub unanswered_plan: Option<fleet_core::RequestId>,
     /// The session's last turn failed (`Session.last_turn`): it is idle, but
     /// not because it finished its work.
     pub last_turn_failed: bool,
@@ -203,6 +204,10 @@ impl From<Session> for SessionRow {
                 .map_or(0, crate::transcript::text::hash_of),
             has_history: s.last_turn.is_some(),
             awaits_plan: s.pending_plan.is_some(),
+            unanswered_plan: s
+                .pending_plan
+                .filter(|plan| plan.implementing.is_none() && plan.claim.is_none())
+                .map(|plan| plan.request),
             last_turn_failed: s
                 .last_turn
                 .is_some_and(|l| matches!(l.outcome, TurnOutcome::Failed { .. })),

@@ -270,7 +270,7 @@ fn resolve_windows_entry_with(
     use std::path::{Component, Prefix};
 
     let handle = fleet_core::win_fs::resolve_local_reparse_handle_with(path, is_local_drive)?;
-    fleet_core::win_fs::ensure_handle_on_local_disk(&handle)?;
+    fleet_core::win_fs::ensure_handle_on_local_disk(&handle).map_err(map_local_disk_err)?;
     let id = fleet_core::win_fs::file_identity(&handle)?.stable_id()?;
     let meta = handle.metadata()?;
     let canon = fleet_core::win_fs::handle_final_path(&handle)?;
@@ -303,6 +303,99 @@ fn resolve_windows_dir_with(
 }
 
 #[cfg(windows)]
+pub const WINDOWS_GIT_CONFIG_ERROR: &str = "Fleet on Windows cannot use a checkout whose own Git config has include files or core.worktree. Use a fresh clone of the project instead.";
+#[cfg(windows)]
+pub const WINDOWS_GIT_ALTERNATES_ERROR: &str = "Fleet on Windows cannot use a checkout that borrows Git objects from another folder (objects/info/alternates). Use a fresh clone of the project instead.";
+#[cfg(windows)]
+const WINDOWS_LOCAL_DRIVE_ERROR: &str =
+    "The checkout path must stay on a non-removable local drive";
+#[cfg(windows)]
+const CONFIG_LIMIT: u64 = 1024 * 1024;
+
+#[cfg(windows)]
+pub fn windows_checkout_refusal(e: &std::io::Error) -> Option<&'static str> {
+    let is_alt = e
+        .get_ref()
+        .is_some_and(|i| i.to_string() == WINDOWS_GIT_ALTERNATES_ERROR);
+    match e.kind() {
+        std::io::ErrorKind::InvalidData if is_alt => Some(WINDOWS_GIT_ALTERNATES_ERROR),
+        std::io::ErrorKind::InvalidData => Some(WINDOWS_GIT_CONFIG_ERROR),
+        std::io::ErrorKind::InvalidInput => Some(WINDOWS_LOCAL_DRIVE_ERROR),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn map_local_disk_err(e: std::io::Error) -> std::io::Error {
+    let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
+    if denied {
+        std::io::ErrorKind::InvalidInput.into()
+    } else {
+        e
+    }
+}
+
+#[cfg(windows)]
+fn has_disallowed_git_config(bytes: &[u8]) -> bool {
+    let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let inc = b.windows(8).any(|w| w.eq_ignore_ascii_case(b"[include"));
+    inc || b.windows(8).enumerate().any(|(i, w)| {
+        let ok = w.eq_ignore_ascii_case(b"worktree")
+            && !b
+                .get(i + 8)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'-');
+        let mut j = i;
+        while ok && j > 0 && matches!(b[j - 1], b' ' | b'\t' | b'\r') {
+            j -= 1;
+        }
+        ok && (j == 0 || matches!(b[j - 1], b'\n' | b']'))
+    })
+}
+
+#[cfg(windows)]
+fn check_owned_git_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use fleet_core::win_fs as wf;
+    use std::io::{Error, ErrorKind, Read as _};
+    let dat = |e: Error| Error::new(ErrorKind::InvalidData, e);
+    let acc = wf::FILE_GENERIC_READ | wf::SYNCHRONIZE;
+    let file = match wf::open_file_walk_no_follow(path, acc, wf::SHARE_ALL) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(dat(e)),
+    };
+    wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
+    let mut bytes = Vec::new();
+    file.take(CONFIG_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(dat)?;
+    if bytes.len() as u64 > CONFIG_LIMIT || has_disallowed_git_config(&bytes) {
+        return Err(Error::new(ErrorKind::InvalidData, WINDOWS_GIT_CONFIG_ERROR));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(windows)]
+fn check_no_git_alternates(common_dir: &Path) -> std::io::Result<()> {
+    use fleet_core::win_fs as wf;
+    use std::io::{Error, ErrorKind, Read as _};
+    let acc = wf::FILE_GENERIC_READ | wf::SYNCHRONIZE;
+    let info = common_dir.join("objects").join("info");
+    let refuse = || Error::new(ErrorKind::InvalidData, WINDOWS_GIT_ALTERNATES_ERROR);
+    let mut file = match wf::open_file_walk_no_follow(&info.join("alternates"), acc, wf::SHARE_ALL)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(refuse()),
+    };
+    wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
+    let mut buf = [0u8; 1];
+    if !matches!(file.read(&mut buf), Ok(0)) {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn read_verified_git_pointer(
     canon: &Path,
     expected_id: fleet_core::win_fs::StableFileId,
@@ -326,14 +419,13 @@ fn read_verified_git_pointer(
     if bytes.len() as u64 == POINTER_LIMIT {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    let raw = std::str::from_utf8(rest)
-        .map_err(|_| std::io::ErrorKind::InvalidInput)?
-        .trim();
-    if raw.is_empty() {
+    let rest = bytes
+        .strip_prefix(prefix)
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let text = std::str::from_utf8(rest).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let raw = text.strip_suffix('\n').unwrap_or(text);
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    if raw.is_empty() || raw.contains(['\r', '\n', '\0']) || raw.ends_with(char::is_whitespace) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     Ok(Some(std::path::PathBuf::from(raw)))
@@ -348,52 +440,71 @@ fn ordinary_base_path(canon: &Path) -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn verify_windows_git_entry_with(
+pub fn verify_windows_git_entry_with(
     canon: &Path,
+    require_dot_git: bool,
     is_local_drive: &mut dyn FnMut(u8) -> bool,
-) -> std::io::Result<()> {
-    let dot_git = resolve_windows_entry_with(&canon.join(".git"), is_local_drive)?;
+) -> std::io::Result<Option<Vec<u8>>> {
+    let dot_git = match resolve_windows_entry_with(&canon.join(".git"), is_local_drive) {
+        Ok(entry) => entry,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_dot_git => {
+            (canon.to_path_buf(), (0, 0), false, true)
+        }
+        Err(e) => return Err(e),
+    };
     let git_dir = if dot_git.2 {
-        let Some(target) = read_verified_git_pointer(&dot_git.0, dot_git.1, b"gitdir:")? else {
-            return Ok(());
+        let Some(target) = read_verified_git_pointer(&dot_git.0, dot_git.1, b"gitdir: ")? else {
+            return Ok(None);
         };
         let joined = ordinary_base_path(canon)?.join(target);
         match resolve_windows_entry_with(&joined, is_local_drive) {
-            Ok((dir, _, _, _)) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok((dir, _, _, true)) => dir,
+            Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         }
-    } else {
+    } else if dot_git.3 {
         dot_git.0
+    } else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     };
     let common_dir = match resolve_windows_entry_with(&git_dir.join("commondir"), is_local_drive) {
         Ok((common_file, common_id, true, _)) => {
             let Some(rel) = read_verified_git_pointer(&common_file, common_id, b"")? else {
-                return Ok(());
+                return Ok(None);
             };
             let joined = ordinary_base_path(&git_dir)?.join(rel);
             match resolve_windows_entry_with(&joined, is_local_drive) {
-                Ok((dir, _, _, _)) => dir,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Ok((dir, _, _, true)) => dir,
+                Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
             }
         }
-        Ok(_) => git_dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
+        Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
         Err(e) => return Err(e),
     };
-    match resolve_windows_entry_with(&common_dir.join("config"), is_local_drive) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    let cfg = check_owned_git_config(&common_dir.join("config"))?;
+    let _ = check_owned_git_config(&common_dir.join("config.worktree"))?;
+    if git_dir != common_dir {
+        let _ = check_owned_git_config(&git_dir.join("config.worktree"))?;
     }
+    check_no_git_alternates(&common_dir)?;
+    Ok(cfg)
 }
 
 #[cfg(windows)]
 fn is_checkout_dir_with(path: &Path, mut is_local_drive: impl FnMut(u8) -> bool) -> bool {
-    resolve_windows_dir_with(path, &mut is_local_drive)
-        .and_then(|canon| verify_windows_git_entry_with(&canon, &mut is_local_drive))
-        .is_ok()
+    use std::io::ErrorKind;
+    match resolve_windows_dir_with(path, &mut is_local_drive) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => false,
+        Err(_) => true,
+        Ok(canon) => !matches!(
+            verify_windows_git_entry_with(&canon, true, &mut is_local_drive),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        ),
+    }
 }
 
 fn is_checkout_dir(path: &Path) -> bool {
@@ -412,7 +523,7 @@ enum CheckoutProbe {
     Missing,
     NotGit,
     #[cfg(windows)]
-    Disallowed,
+    Disallowed(&'static str),
 }
 
 /// Builds one project item and decides, from the files alone, whether the
@@ -463,11 +574,13 @@ fn item_with(
             {
                 CheckoutProbe::Missing
             }
-            Err(_) => CheckoutProbe::Disallowed,
-            Ok(canon) => match verify_windows_git_entry_with(&canon, &mut is_local_drive) {
+            Err(_) => CheckoutProbe::Disallowed(WINDOWS_LOCAL_DRIVE_ERROR),
+            Ok(canon) => match verify_windows_git_entry_with(&canon, true, &mut is_local_drive) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckoutProbe::NotGit,
-                Err(_) => CheckoutProbe::Disallowed,
-                Ok(()) => CheckoutProbe::Valid(Some(canon)),
+                Err(e) => CheckoutProbe::Disallowed(
+                    windows_checkout_refusal(&e).unwrap_or(WINDOWS_LOCAL_DRIVE_ERROR),
+                ),
+                Ok(_) => CheckoutProbe::Valid(Some(canon)),
             },
         };
         #[cfg(not(windows))]
@@ -494,10 +607,9 @@ fn item_with(
                 unavailable = Some("The folder is not a git repository".to_owned());
             }
             #[cfg(windows)]
-            CheckoutProbe::Disallowed => {
+            CheckoutProbe::Disallowed(msg) => {
                 facts.push(ImportFact::new("Repository", repo_path));
-                unavailable =
-                    Some("The checkout path must stay on a non-removable local drive".to_owned());
+                unavailable = Some(msg.to_owned());
             }
             CheckoutProbe::Valid(canon) => {
                 managed = canon.is_some_and(|p| path_within(&p, canonical_root));
@@ -522,16 +634,44 @@ fn item_with(
     // they are not offered for attaching: the project is imported without
     // them. Anything that cannot be shown to lie outside the data directory
     // counts as inside.
-    let (private, worktrees): (Vec<WorktreeIntent>, Vec<WorktreeIntent>) =
-        worktrees.into_iter().partition(|wt| {
-            #[cfg(windows)]
-            let dir = resolve_windows_dir_with(&wt.path, &mut is_local_drive)
-                .and_then(|d| verify_windows_git_entry_with(&d, &mut is_local_drive).map(|()| d))
-                .ok();
-            #[cfg(not(windows))]
-            let dir = std::fs::canonicalize(&wt.path).ok();
-            dir.is_none_or(|dir| path_within(&dir, canonical_root))
-        });
+    let (mut private, mut kept) = (Vec::new(), Vec::new());
+    #[cfg(windows)]
+    let mut refused: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for wt in worktrees {
+        #[cfg(windows)]
+        {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            match resolve_windows_dir_with(&wt.path, &mut is_local_drive) {
+                Ok(d) if path_within(&d, canonical_root) => private.push(wt),
+                Ok(d) => match verify_windows_git_entry_with(&d, true, &mut is_local_drive) {
+                    Ok(_) => kept.push(wt),
+                    Err(e) if e.kind() == NotFound => private.push(wt),
+                    Err(e) => {
+                        let m = windows_checkout_refusal(&e).unwrap_or(WINDOWS_LOCAL_DRIVE_ERROR);
+                        *refused.entry(m).or_default() += 1;
+                    }
+                },
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => private.push(wt),
+                Err(_) => *refused.entry(WINDOWS_LOCAL_DRIVE_ERROR).or_default() += 1,
+            }
+        }
+        #[cfg(not(windows))]
+        if std::fs::canonicalize(&wt.path)
+            .ok()
+            .is_none_or(|d| path_within(&d, canonical_root))
+        {
+            private.push(wt);
+        } else {
+            kept.push(wt);
+        }
+    }
+    let worktrees = kept;
+    #[cfg(windows)]
+    for (r, n) in refused {
+        notes.push(ImportNote::warning(format!(
+            "{n} worktree(s) cannot be attached: {r}"
+        )));
+    }
     if !private.is_empty() {
         notes.push(ImportNote::info(format!(
             "Canopy has {} worktree(s) for it inside its own data directory. They are not \
@@ -704,12 +844,12 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!is_checkout_dir_with(&bad_gitdir, is_local_windows_drive));
-        assert!(!is_checkout_dir_with(&bad_common, is_local_windows_drive));
-        assert!(is_checkout_dir_with(&ok_wt, is_local_windows_drive));
-
-        // Rejecting the drive of a local linked worktree also skips it.
-        assert!(!is_checkout_dir_with(&ok_wt, |_| false));
+        let bad_cfg = tmp.path().join("bad_cfg_wt");
+        std::fs::create_dir_all(bad_cfg.join(".git")).unwrap();
+        std::fs::write(bad_cfg.join(".git/config"), "[include]\n\tpath = other\n").unwrap();
+        let miss = tmp.path().join("no");
+        let chk_d = |p| is_checkout_dir_with(p, is_local_windows_drive);
+        assert!(chk_d(&bad_cfg) && chk_d(&ok_wt) && !chk_d(&miss));
 
         // `item_with` retains only the valid local linked worktree.
         let spec = ItemSpec {
@@ -730,6 +870,10 @@ mod tests {
                 label: None,
             },
             WorktreeIntent {
+                path: bad_cfg.clone(),
+                label: None,
+            },
+            WorktreeIntent {
                 path: ok_wt.clone(),
                 label: None,
             },
@@ -741,5 +885,220 @@ mod tests {
         };
         assert_eq!(p.worktrees.len(), 1);
         assert_eq!(p.worktrees[0].path, ok_wt);
+        let warn = |ns: &[ImportNote], s: &str| {
+            ns.iter()
+                .any(|n| n.level == fleet_core::import::NoteLevel::Warning && n.text.contains(s))
+        };
+        assert!(
+            built
+                .notes
+                .iter()
+                .all(|n| !n.text.contains("data directory"))
+        );
+        assert!(warn(&built.notes, WINDOWS_LOCAL_DRIVE_ERROR));
+        assert!(warn(&built.notes, WINDOWS_GIT_CONFIG_ERROR));
+        let ok_c = resolve_windows_dir_with(&ok_wt, &mut is_local_windows_drive).unwrap();
+        let (common_wt, linked_wt) = (
+            ok_repo.join(".git/config.worktree"),
+            ok_admin.join("config.worktree"),
+        );
+        for (file, txt) in [
+            (common_wt, "[core]\nworktree = x\n"),
+            (linked_wt, "[include]\npath = x\n"),
+        ] {
+            std::fs::write(&file, txt).unwrap();
+            let err = verify_windows_git_entry_with(&ok_c, true, &mut is_local_windows_drive)
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            std::fs::remove_file(&file).unwrap();
+        }
+        let slot = canopy_dir.join("workspaces/ws1/worktrees/w1");
+        std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        crate::canopy::win_tests::create_junction(&slot, &bad_cfg).unwrap();
+        let (idx, ws_cfg): (IndexEntry, WorkspaceConfig) = (
+            serde_json::from_str(r#"{"id":"ws1","name":"ws1","type":"single-repo"}"#).unwrap(),
+            serde_json::from_value(serde_json::json!({"repoPath": ok_repo})).unwrap(),
+        );
+        let ready = [ReadyWorktree {
+            id: "w1".into(),
+            label: None,
+        }];
+        assert!(warn(
+            &workspace_items(&canopy_dir, &canonical_root, &idx, &ws_cfg, &ready)[0].notes,
+            WINDOWS_GIT_CONFIG_ERROR
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_git_config_byte_rule_matches_real_git_and_checks_owned_files() {
+        use std::os::windows::{fs::OpenOptionsExt as _, process::CommandExt as _};
+        use std::{fs, io::ErrorKind, process::Command};
+        let tmp = tempfile::tempdir().unwrap();
+        let tp = tmp.path();
+        let chk = |dir: &Path| {
+            let can = resolve_windows_dir_with(dir, &mut is_local_windows_drive).unwrap();
+            verify_windows_git_entry_with(&can, true, &mut is_local_windows_drive)
+        };
+        let is_dat = |dir: &Path| chk(dir).unwrap_err().kind() == ErrorKind::InvalidData;
+        let git = |dir: &Path, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.args(args).current_dir(dir).creation_flags(0x0800_0000);
+            cmd.env("GIT_CONFIG_GLOBAL", "nul")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.output().unwrap().status.success()
+        };
+        let cases = concat!(
+            "[include]\n\tpath = other\n\0",
+            "[includeIf \"gitdir:C:/tmp/\"]\n\tpath = other\n\0",
+            "[INCLUDE]\n\tpath = other\n\0[include] path = other\n\0",
+            "[core]\n\tworktree = ../wt\n\0[core] worktree = ../wt\n\0",
+            "[core]\rworktree = ../wt\n\0[core]\r\n\tworktree = ../wt\n\0",
+            "[core]\n# comment\nworktree = ../wt\n\0",
+            "\u{feff}[include]\n\tpath = other\n\0\u{feff}[core]\nworktree = ../wt\n\0",
+            "[core]\n\tworktree = \\\n\t../wt\n\0[core]\n\tWORKTREE = ../wt\n",
+        );
+        let (pr, pc) = (tp.join("p"), tp.join("p/.git/config"));
+        fs::create_dir_all(pr.join(".git")).unwrap();
+        let re = r"^(include|includeif|core\.worktree)";
+        let args = ["config", "--file", ".git/config", "--get-regexp", re];
+        let mut hits = 0usize;
+        for raw in cases.as_bytes().split(|&ch| ch == 0) {
+            fs::write(&pc, raw).unwrap();
+            hits += usize::from(git(&pr, &args));
+            assert!(has_disallowed_git_config(raw) && is_dat(&pr));
+        }
+        assert_eq!(hits, 13);
+        let safe = [
+            "[extensions]\nworktreeConfig = true\n",
+            "[branch \"x/worktree\"]\nremote = o\n",
+        ];
+        for ok in safe {
+            fs::write(&pc, ok).unwrap();
+            assert!(!git(&pr, &args) && !has_disallowed_git_config(ok.as_bytes()));
+            assert!(chk(&pr).unwrap().is_some());
+        }
+        let fresh = tp.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        assert!(git(&fresh, &["init", "-q", "-b", "main"]) && chk(&fresh).unwrap().is_some());
+        fs::write(&pc, vec![b'#'; 1_048_577]).unwrap();
+        assert!(is_dat(&pr));
+        fs::write(&pc, "[core]\n\tbare = false\n").unwrap();
+        {
+            let mut opts = fs::OpenOptions::new();
+            let _lk = opts.read(true).write(true).share_mode(0).open(&pc).unwrap();
+            assert!(is_dat(&pr));
+        }
+        fs::create_dir_all(tp.join("dc/.git/config")).unwrap();
+        assert!(is_dat(&tp.join("dc")));
+        let adm = tp.join("a");
+        fs::create_dir_all(&adm).unwrap();
+        fs::write(&pc, "[include]\npath = x\n").unwrap();
+        let ac = resolve_windows_dir_with(&adm, &mut is_local_windows_drive).unwrap();
+        for (p, k) in [
+            ("../p/.git\n", ErrorKind::InvalidData),
+            ("\\\\s\\s\\c\n", ErrorKind::InvalidInput),
+        ] {
+            fs::write(adm.join("commondir"), p).unwrap();
+            let r = verify_windows_git_entry_with(&ac, false, &mut is_local_windows_drive);
+            assert_eq!(r.unwrap_err().kind(), k);
+        }
+        let (lw, mut g_ok) = (tp.join("lw"), 0usize);
+        fs::create_dir_all(&lw).unwrap();
+        fs::write(adm.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(lw.join(".git"), "gitdir: ../a\n").unwrap();
+        fs::write(adm.join("commondir"), "../fresh/.git\n").unwrap();
+        assert!(git(&lw, &["rev-parse", "--git-common-dir"]) && chk(&lw).unwrap().is_some());
+        for s in [" ", "\t", "\n\n", "\r\n\n"] {
+            for (f, b, a) in [
+                (adm.join("commondir"), "../fresh/.git", "--git-common-dir"),
+                (lw.join(".git"), "gitdir: ../a", "--git-dir"),
+            ] {
+                fs::write(&f, format!("{b}{s}")).unwrap();
+                g_ok += usize::from(git(&lw, &["rev-parse", a]));
+                assert_eq!(chk(&lw).unwrap_err().kind(), ErrorKind::InvalidInput);
+                fs::write(&f, format!("{b}\n")).unwrap();
+            }
+        }
+        assert!(g_ok > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_git_object_alternates_refused_and_empty_allowed() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::{fs, io::ErrorKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let tp = tmp.path();
+        let chk = |dir: &Path, need_dot: bool| {
+            let can = resolve_windows_dir_with(dir, &mut is_local_windows_drive).unwrap();
+            verify_windows_git_entry_with(&can, need_dot, &mut is_local_windows_drive)
+        };
+        let refused = |dir: &Path, need_dot: bool| {
+            let e = chk(dir, need_dot).unwrap_err();
+            let msg = WINDOWS_GIT_ALTERNATES_ERROR;
+            assert!(
+                e.kind() == ErrorKind::InvalidData
+                    && windows_checkout_refusal(&e) == Some(msg)
+                    && e.to_string().contains(msg)
+            );
+        };
+        let (repo, wt, bare) = (tp.join("repo"), tp.join("wt"), tp.join("bare.git"));
+        let (info, admin, target) = (
+            repo.join(".git/objects/info"),
+            repo.join(".git/worktrees/w1"),
+            tp.join("jtarget"),
+        );
+        for d in [&info, &admin, &wt, &bare.join("objects/info"), &target] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let gd = format!("gitdir: {}\n", admin.display());
+        for (p, b) in [
+            (repo.join(".git/config"), "[core]\n\tbare = false\n"),
+            (admin.join("commondir"), "../..\n"),
+            (wt.join(".git"), gd.as_str()),
+            (bare.join("config"), "[core]\n\tbare = true\n"),
+            (bare.join("objects/info/alternates"), "C:\\other\\objects\n"),
+        ] {
+            fs::write(p, b).unwrap();
+        }
+        assert!(chk(&repo, true).unwrap().is_some() && chk(&wt, true).unwrap().is_some());
+        refused(&bare, false);
+        for (name, body, deny) in [
+            ("alternates", "", false),
+            ("alternates", "\\\\server\\share\\objects\n", true),
+            ("alternates", "C:\\other\\objects\n", true),
+            (
+                "http-alternates",
+                "https://example.invalid/objects\n",
+                false,
+            ),
+        ] {
+            let p = info.join(name);
+            fs::write(&p, body).unwrap();
+            if deny {
+                refused(&repo, true);
+                refused(&wt, true);
+                refused(&admin, false);
+            } else {
+                assert!(chk(&repo, true).unwrap().is_some() && chk(&wt, true).unwrap().is_some());
+            }
+            fs::remove_file(&p).unwrap();
+        }
+        let alt = info.join("alternates");
+        fs::write(&alt, "").unwrap();
+        {
+            let mut o = fs::OpenOptions::new();
+            let _lk = o.read(true).write(true).share_mode(0).open(&alt).unwrap();
+            refused(&repo, true);
+        }
+        fs::remove_file(&alt).unwrap();
+        fs::create_dir(&alt).unwrap();
+        refused(&repo, true);
+        fs::remove_dir(&alt).unwrap();
+        fs::remove_dir(&info).unwrap();
+        crate::canopy::win_tests::create_junction(&info, &target).unwrap();
+        refused(&repo, true);
+        refused(&wt, true);
     }
 }

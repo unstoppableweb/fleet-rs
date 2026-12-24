@@ -18,6 +18,7 @@ use crate::sessions::OwnedEnd;
 
 #[derive(Clone, Copy)]
 pub(super) struct OwnedTurn {
+    pub(super) confirm_start: bool,
     pub(super) key: InputOwner,
     pub(super) stamp: TurnStamp,
     attempt: Option<DispatchAttempt>,
@@ -286,6 +287,7 @@ impl Actor {
         Ok(key.life.map(|life| {
             (
                 OwnedTurn {
+                    confirm_start: key.reservation.is_some(),
                     key,
                     stamp: TurnStamp {
                         life,

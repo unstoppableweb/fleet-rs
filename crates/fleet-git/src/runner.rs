@@ -328,8 +328,8 @@ pub(crate) struct RunCleanup {
     /// Set when exit of a git process that may have started is unconfirmed
     /// after the bounded reap wait.
     pub(crate) reap_pending: bool,
-    /// Set on Windows once the first `ResumeThread` call is made for the child.
-    #[cfg(windows)]
+    /// Set once git is spawned (on Windows, once the first `ResumeThread`
+    /// call is made for the child).
     pub(crate) may_have_started: bool,
 }
 
@@ -598,10 +598,7 @@ impl GitRunner {
         cancelled: impl Future<Output = ()>,
         cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
-        #[cfg(windows)]
-        {
-            cleanup.may_have_started = false;
-        }
+        cleanup.may_have_started = false;
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
         let timeout = call.timeout.unwrap_or(cfg.default_timeout);
@@ -649,7 +646,10 @@ impl GitRunner {
             )
             .await?;
         #[cfg(not(windows))]
-        c.spawned.fetch_add(1, Ordering::Relaxed);
+        {
+            cleanup.may_have_started = true;
+            c.spawned.fetch_add(1, Ordering::Relaxed);
+        }
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);

@@ -296,6 +296,7 @@ pub(super) enum ClosePolicy {
 
 /// Start a turn.
 pub(super) struct StartTurnCmd {
+    pub(super) send: Option<super::OwnedSend>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
     pub(super) hold_policy: HoldPolicy,
@@ -860,6 +861,7 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
+    pub(super) send: Option<super::OwnedSend>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -915,6 +917,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
+    send: Option<super::OwnedSend>,
     commit_check: Option<crate::reach::CommitCheck>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
@@ -2495,6 +2498,7 @@ impl Actor {
             }
             Command::StartTurn(c) => {
                 let StartTurnCmd {
+                    send,
                     turn,
                     input,
                     hold_policy,
@@ -2538,6 +2542,7 @@ impl Actor {
                         (
                             guard,
                             TurnAdditions {
+                                send,
                                 commit_check,
                                 riders,
                                 delivery,
@@ -3929,6 +3934,7 @@ impl Actor {
             first.provenance,
             (None, guard),
             TurnAdditions {
+                send: first.send,
                 commit_check: first.commit_check,
                 riders: first.riders,
                 delivery: first.delivery,
@@ -4399,6 +4405,7 @@ impl Actor {
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
+            send,
             commit_check,
             riders,
             mut delivery,
@@ -4704,6 +4711,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
+                send: send.as_ref().map(|owned| owned.0),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -4764,7 +4772,7 @@ impl Actor {
                 }
                 dispatch_claim = Some(claim);
             }
-            if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
+            if let Some(mut owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
                     if let Err(failed) = self
                         .commit_owned_turn(
@@ -4788,6 +4796,7 @@ impl Actor {
                     }
                     committed_input = Some(input.clone());
                 }
+                owner.confirm_start |= send.is_some();
                 self.owned_turn = Some(Box::new(owner));
                 self.background_grace = None;
                 if delegated
@@ -7457,6 +7466,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
+                send: None,
                 commit_check: None,
                 riders: prepared.riders,
                 mail: None,
@@ -8620,8 +8630,13 @@ impl Actor {
             ended_at: None,
             outcome: None,
         });
+        let confirm_person_turn = self
+            .owned_turn
+            .as_ref()
+            .filter(|owner| owner.confirm_start)
+            .map(|owner| owner.stamp.turn);
         let record =
-            if self.charged_turn() == Some(turn) && self.live.handle.history_turn_started(turn) {
+            if confirm_person_turn == Some(turn) && self.live.handle.history_turn_started(turn) {
                 WriteCmd::Batch(vec![record, WriteCmd::ConfirmPersonStart(self.id, turn)])
             } else {
                 record

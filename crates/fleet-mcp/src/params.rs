@@ -525,7 +525,7 @@ pub(crate) struct SessionSendArgs {
     /// Seconds to wait when `wait` is true (default 60, max 600). On timeout the
     /// turn keeps running; use `fleet_session_wait`.
     pub timeout_s: Option<u64>,
-    /// Reuse this key to retry the same queued send. Generated if omitted.
+    /// Retry the same start or queued send, not a steer. Generated if omitted.
     pub idempotency_key: Option<String>,
 }
 
@@ -609,7 +609,7 @@ pub(crate) struct SessionSteerArgs {
     pub session: String,
     /// Text to inject into the running turn.
     pub text: String,
-    /// Optional idempotency key.
+    /// Checked against prior starts; does not deduplicate steers.
     pub idempotency_key: Option<String>,
 }
 

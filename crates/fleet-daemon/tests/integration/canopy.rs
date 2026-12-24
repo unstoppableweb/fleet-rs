@@ -792,10 +792,29 @@ fn assert_lacks(bytes: &[u8], token: &str) {
 fn scan_files(root: &Path, token: &str) {
     for entry in std::fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();
+        let path = entry.path();
         if entry.file_type().unwrap().is_dir() {
-            scan_files(&entry.path(), token);
+            scan_files(&path, token);
         } else {
-            assert_lacks(&std::fs::read(entry.path()).unwrap(), token);
+            #[cfg(windows)]
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.raw_os_error() == Some(33) => {
+                    match path.file_name().and_then(|name| name.to_str()) {
+                        Some("fleet.db.writer-lock" | "fleet.db.open-lock") => {
+                            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+                            continue;
+                        }
+                        // SQLite keeps only page numbers and lock marks here, no database content.
+                        Some("fleet.db-shm") => continue,
+                        _ => panic!("read {}: {err}", path.display()),
+                    }
+                }
+                Err(err) => panic!("read {}: {err}", path.display()),
+            };
+            #[cfg(not(windows))]
+            let bytes = std::fs::read(&path).unwrap();
+            assert_lacks(&bytes, token);
         }
     }
 }

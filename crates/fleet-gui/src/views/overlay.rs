@@ -22,7 +22,7 @@ use gpui::{
 use crate::actions::OVERLAY_CONTEXT;
 use crate::bridge::Action;
 use crate::model::NodeKey;
-use crate::state::{AppState, OverlayRequest};
+use crate::state::{AppState, OverlayRequest, PlanDismissal};
 use crate::theme::{TextStyle as _, Theme};
 use crate::ui::text_input::Cancel;
 use crate::ui::{
@@ -1269,6 +1269,97 @@ impl Render for ConfirmHandoff {
 
 // -- remove session -----------------------------------------------------------
 
+pub(super) struct ConfirmDismissPlan {
+    state: Entity<AppState>,
+    plan: PlanDismissal,
+    focus: FocusHandle,
+    _page: Subscription,
+}
+
+impl EventEmitter<DismissEvent> for ConfirmDismissPlan {}
+
+impl Focusable for ConfirmDismissPlan {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ConfirmDismissPlan {
+    pub(super) fn new(
+        state: Entity<AppState>,
+        plan: PlanDismissal,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let page = cx.observe(&state, move |_, state, cx| {
+            if state.read(cx).plan_dismissal(plan.session) != Some(plan) {
+                cx.emit(DismissEvent);
+            }
+        });
+        Self {
+            state,
+            plan,
+            focus: cx.focus_handle(),
+            _page: page,
+        }
+    }
+
+    fn confirm(&self, cx: &mut Context<'_, Self>) {
+        let plan = self.plan;
+        self.state.update(cx, |state, cx| {
+            if state.plan_dismissal(plan.session) == Some(plan)
+                && let Some(slot) = state.session.as_mut()
+                && slot.mark_answering(plan.request)
+            {
+                state.act(Action::DismissPlan(plan.session, plan.request), cx);
+                cx.notify();
+            }
+        });
+        cx.emit(DismissEvent);
+    }
+}
+
+impl Render for ConfirmDismissPlan {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let body = if self.plan.listed {
+            "The plan stays in the transcript. The agent stays stopped and won’t receive your feedback."
+        } else {
+            "The plan couldn’t be loaded. The transcript won’t change and the agent stays stopped."
+        };
+        let dialog = Dialog::new("Dismiss this plan?")
+            .body(
+                div()
+                    .type_xs()
+                    .text_color(cx.global::<Theme>().fg_secondary)
+                    .child(body),
+            )
+            .action(
+                Button::new("cancel-dismiss-plan", "Cancel")
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+            )
+            .action(
+                Button::new("confirm-dismiss-plan", "Dismiss plan")
+                    .variant(ButtonVariant::Primary)
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+            );
+        div()
+            .key_context(OVERLAY_CONTEXT)
+            .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
+            .child(
+                div()
+                    .key_context("DismissPlan")
+                    .track_focus(&self.focus)
+                    .on_action(
+                        cx.listener(|this, _: &crate::ui::text_input::Enter, _, cx| {
+                            this.confirm(cx);
+                        }),
+                    )
+                    .child(dialog),
+            )
+    }
+}
+
 /// The confirmation behind a session's "Remove…": it stops the session (and
 /// its delegates) and hides it; history is kept.
 pub(super) struct ConfirmRemoveSession {
@@ -1406,8 +1497,8 @@ impl Render for ConfirmRemoveProject {
         let dialog = Dialog::new("Remove this project?")
             .subtitle(name)
             .body(div().type_xs().text_color(t.fg_secondary).child(
-                "Fleet stops tracking it. Your repository is not changed; add the project \
-                 again whenever you like.",
+                "Fleet stops tracking it and deletes its own mirror of the repository. Your \
+                 repository is not changed; add the project again whenever you like.",
             ))
             .action(
                 Button::new("cancel-remove-project", "Cancel")

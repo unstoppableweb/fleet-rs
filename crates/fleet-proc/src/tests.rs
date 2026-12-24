@@ -378,6 +378,94 @@ async fn stderr_ring_is_bounded_and_child_never_blocks() {
 }
 
 #[tokio::test]
+async fn stderr_keeps_fleet_paths_and_short_values() {
+    let spec = sh(r#"echo "$FLEET_HOME/run/x.sock" true 11 "$SPACE$PADDED" >&2"#)
+        .set_env("SPACE", "        ")
+        .set_env("PADDED", "abc defg")
+        .set_env("FLEET_HOME", "/fixture/fleet")
+        .set_env("FLAG", "true")
+        .set_env("COUNT", "1");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    let expected = "/fixture/fleet/run/x.sock true 11         abc defg\n";
+    assert_eq!(child.stderr_tail(), expected);
+}
+
+#[tokio::test]
+async fn stderr_names_the_longest_match() {
+    let spec = sh("echo $DYE $CARGO_NEW >&2")
+        .set_env("DYE", "fake-blue")
+        .set_env("CARGO_NEW", "fake-blue-violet");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of DYE] [value of CARGO_NEW]\n");
+}
+
+#[tokio::test]
+async fn stderr_masks_cut_values_but_keeps_short_ones() {
+    let child = Supervisor::new()
+        .spawn(
+            sh(r#"printf '%s %s' "$COLOR" "$SHORT" >&2"#)
+                .set_env("COLOR", "fake-αβγδεζηθ")
+                .set_env("SHORT", "ééééééé")
+                .stderr_tail_bytes("αβγδεζηθ ééééééé".len()),
+        )
+        .unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of COLOR] ééééééé");
+}
+
+#[tokio::test]
+async fn stderr_expansion_drops_whole_markers() {
+    let spec = sh("printf %s $DYE$DYE >&2")
+        .set_env("DYE", "lavender")
+        .stderr_tail_bytes(16);
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of DYE]");
+    assert_eq!(child.stderr_dropped_bytes(), 0);
+    assert!(child.stderr_truncated());
+}
+
+#[tokio::test]
+async fn private_stderr_keeps_command_output() {
+    let spec = sh("echo $DYE >&2").set_env("DYE", "lavender");
+    let child = Supervisor::new().spawn(spec.private_stderr()).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "lavender\n");
+}
+
+#[tokio::test]
+async fn stderr_masks_inherited_credentials() {
+    const NAME: &str = "FIXTURE_Credential";
+    if std::env::var_os(NAME).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::stderr_masks_inherited_credentials"])
+            .env_clear()
+            .env(NAME, "fake-lavender")
+            .env("HTTP_PROXY", "http://user:fake%40blue@host.test")
+            .env("https_proxy", "http://host.test")
+            .env("NO_PROXY", "localhost")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let spec = sh("echo $HTTP_PROXY fake%40blue $https_proxy $NO_PROXY >&2");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    let expected = "[value of HTTP_PROXY] [value of HTTP_PROXY] http://host.test localhost\n";
+    assert_eq!(child.stderr_tail(), expected);
+    for policy in [EnvPolicy::inherit(), EnvPolicy::allowlist([NAME])] {
+        let child = Supervisor::new()
+            .spawn(sh("echo $FIXTURE_Credential >&2").env(policy))
+            .unwrap();
+        child.wait().await.unwrap();
+        assert_eq!(child.stderr_tail(), "[value of FIXTURE_Credential]\n");
+    }
+}
+
+#[tokio::test]
 async fn per_spec_stderr_capacity() {
     let sup = Supervisor::new();
     let child = sup

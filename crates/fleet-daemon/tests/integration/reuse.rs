@@ -921,9 +921,33 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
     );
     env.kernel.shutdown().await;
 
-    // A valid foreign admin prevents unrelated git failures from masking the proof.
     let env = Env::new(false, false).await?;
     let project = env.project().await?;
+    // Commits that only a detached `HEAD` has stop a recycle and a reuse.
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    git(&wt.path, &["checkout", "-q", "--detach"])?;
+    svc.recycle(wt.id, true, false).await?;
+    git(&wt.path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+    let head = git(&wt.path, &["rev-parse", "HEAD"])?;
+    let named = || reuse_request(project.id, Some(wt.id), "reuse-detached");
+    let refused = svc.reuse(&Env::ctx(), reuse_origin(), named()).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert!(refused.message.contains("git branch <name>"), "{refused:?}");
+    let auto = reuse_request(project.id, None, "reuse-detached");
+    let skipped = svc.reuse(&Env::ctx(), reuse_origin(), auto).await;
+    assert_eq!(skipped.unwrap_err().code, ErrorCode::NotFound);
+    svc.recycle(wt.id, false, false).await?;
+    let refused = svc.recycle(wt.id, true, false).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert_eq!(git(&wt.path, &["rev-parse", "HEAD"])?, head);
+    git(&project.mirror_path, &["branch", "keep", &head])?;
+    svc.recycle(wt.id, true, false).await?;
+    svc.reuse(&Env::ctx(), reuse_origin(), named()).await?;
+    assert_eq!(git(&project.mirror_path, &["rev-parse", "keep"])?, head);
+
+    // A valid foreign admin prevents unrelated git failures from masking the proof.
     let old = env.worktree(project.id).await?;
     let foreign = env.worktree(project.id).await?;
     env.kernel.worktrees.recycle(old.id, true, false).await?;
@@ -981,6 +1005,15 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
 
 #[tokio::test]
 async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResult {
+    restart_reuse(false).await
+}
+
+#[tokio::test]
+async fn restart_keeps_the_files_of_a_reuse_with_a_relative_registration() -> TestResult {
+    restart_reuse(true).await
+}
+
+async fn restart_reuse(relative: bool) -> TestResult {
     use std::os::unix::fs::MetadataExt as _;
 
     let tmp = tempfile::tempdir()?;
@@ -1077,6 +1110,11 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
     std::fs::write(&target, &target_bytes)?;
     let target_inode = std::fs::metadata(&target)?.ino();
     std::fs::write(admin_path.join("MERGE_HEAD"), format!("{base_oid}\n"))?;
+    if relative {
+        let path = old.path.strip_prefix(&paths.home)?.display();
+        let link = format!("../../../../{path}/.git\n");
+        std::fs::write(admin_path.join("gitdir"), link)?;
+    }
 
     let op_id = OperationId::new();
     let now = Timestamp::now();
@@ -1145,6 +1183,12 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
         let row = kernel.worktrees.get(new.id).await?;
         match &row.state {
             WorktreeState::Ready => break row,
+            WorktreeState::Failed { reason } if relative => {
+                assert!(reason.contains("not absolute"), "{reason}");
+                assert!(old.path.join("debris.tmp").exists());
+                kernel.shutdown().await;
+                return Ok(());
+            }
             WorktreeState::Failed { reason } => {
                 return Err(format!("reuse recovery failed: {reason}").into());
             }
@@ -1154,6 +1198,7 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
             state => return Err(format!("reuse recovery timed out in {state:?}").into()),
         }
     };
+    assert!(!relative, "a relative registration permits no reset");
     assert_eq!(recovered.path, old.path);
     assert_eq!(recovered.branch, branch);
     assert_eq!(git(&recovered.path, &["rev-parse", "HEAD"])?, base_oid);

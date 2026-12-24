@@ -838,6 +838,7 @@ pub enum TurnReplay {
     Ended {
         outcome: fleet_core::event::TurnOutcome,
     },
+    /// Handed to the adapter; neither agent acceptance nor execution is known.
     EndUnknown,
 }
 
@@ -1072,6 +1073,8 @@ pub enum ResponseBody {
     RemovalWarning(String),
 }
 
+pub const HANDOFF_NOTE: &str =
+    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";
 
 impl ResponseBody {

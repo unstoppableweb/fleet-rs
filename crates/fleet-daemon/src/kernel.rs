@@ -61,6 +61,9 @@ use crate::worktrees::WorktreeService;
 
 #[cfg(any(windows, test))]
 const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A status that waits longer for the store reports the last project count: the
+/// connection that asked reads nothing else in this time.
+const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -286,6 +289,8 @@ pub struct Kernel {
     #[cfg(feature = "test-support")]
     steer_test_gate: SteerTestGate,
     restart_started: std::sync::atomic::AtomicBool,
+    /// The project count of the last status.
+    projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
     info: DaemonInfo,
     in_job: bool,
@@ -1440,6 +1445,8 @@ impl Kernel {
             })?;
             if summary.disposed > 0
                 || summary.recovered > 0
+                || summary.unconfirmed_record_unlinks > 0
+                || summary.retained_records > 0
                 || summary.kept_leftovers > 0
                 || summary.skipped_sessions > 0
                 || summary.refused_subtrees > 0
@@ -1448,6 +1455,8 @@ impl Kernel {
                     disposed = summary.disposed,
                     recovered = summary.recovered,
                     records_cleared = summary.records_cleared,
+                    unconfirmed_record_unlinks = summary.unconfirmed_record_unlinks,
+                    retained_records = summary.retained_records,
                     kept_leftovers = summary.kept_leftovers,
                     skipped_sessions = summary.skipped_sessions,
                     refused_subtrees = summary.refused_subtrees,
@@ -1686,6 +1695,7 @@ impl Kernel {
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
             restart_started: std::sync::atomic::AtomicBool::new(false),
+            projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
             #[cfg(windows)]
             in_job: crate::server::win_pipe::current_process_in_job(),
@@ -1931,15 +1941,20 @@ impl Kernel {
         connections: u64,
         subscriptions: u64,
     ) -> ServiceResult<DaemonStatus> {
-        let projects = self
-            .deps
-            .store
-            .read(|conn| {
-                Ok(conn.query_row("SELECT COUNT(*) FROM projects", [], |row| {
-                    row.get::<_, i64>(0)
-                })?)
-            })
-            .await?;
+        let count = self.deps.store.read(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM projects", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        });
+        let seen = *self.projects_seen.lock();
+        let projects = match seen {
+            Some(seen) => match tokio::time::timeout(PROJECT_COUNT_WAIT, count).await {
+                Ok(count) => count?,
+                Err(_) => seen,
+            },
+            None => count.await?,
+        };
+        *self.projects_seen.lock() = Some(projects);
         let bus = self.deps.bus.stats();
         let stats = self.sessions.stats();
         let sessions = stats.counters;
@@ -2092,6 +2107,28 @@ impl Kernel {
                 _ => false,
             })
             .map(|caller| (self.reach.as_ref(), caller));
+        let explicit = matches!(body, R::Steer { .. }) && ctx.meta.idempotency_key.is_some();
+        let body = match body {
+            R::Steer {
+                session,
+                input,
+                source_label,
+            } if explicit => {
+                use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
+                let options = fleet_protocol::request::SendOptions {
+                    steer: true,
+                    if_state: Some(vec![Running, AwaitingApproval]),
+                };
+                R::SendTurn {
+                    session,
+                    input,
+                    options,
+                    if_busy: fleet_protocol::request::SendTurnIfBusy::default(),
+                    source_label,
+                }
+            }
+            other => other,
+        };
         match body {
             body @ (R::GetRemoteControl
             | R::GetRemoteMessaging
@@ -2169,7 +2206,7 @@ impl Kernel {
                 )
                 .await
                 .map(S::Project),
-            R::RemoveProject { id } => {
+            R::RemoveProject { id, force } => {
                 // Sessions bound to a worktree of the project are normally
                 // caught by "the project still has worktrees"; this also
                 // covers ones that are only queued or opening.
@@ -2178,7 +2215,7 @@ impl Kernel {
                         "sessions are live in this project; stop them first",
                     ));
                 }
-                self.projects.remove_as(id, &ctx.caller).await?;
+                self.projects.remove_as(id, force, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)
@@ -2432,20 +2469,40 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let keyed = ctx.meta.idempotency_key.is_some()
+                    && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed);
                 let before = self.scheduled.usage_mark(session);
-                let continuation = Box::pin(
-                    self.broker
-                        .send_waiting_continuation(ctx, session, &input, &options, if_busy),
-                )
-                .await?;
-                let response = match continuation {
+                let mut send = None;
+                let continuation = if keyed || ctx.caller.is_person() {
+                    Box::pin(
+                        self.broker
+                            .route_send(ctx, session, &input, &options, if_busy, &mut send),
+                    )
+                    .await
+                } else {
+                    Ok(None)
+                };
+                if keyed && let Some(check) = &guard {
+                    check().await.map_err(ServiceError::not_sent)?;
+                }
+                let replay = async |turn| {
+                    if ctx.replayed_turn_replies {
+                        let state = self.sessions.turn_replay(session, turn).await?;
+                        return Ok(S::TurnReplayed { turn, state });
+                    }
+                    if explicit {
+                        return Ok(S::Ok);
+                    }
+                    Ok(S::TurnStarted { turn })
+                };
+                let response = match continuation? {
                     Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
-                        if ctx.replayed_turn_replies {
-                            let state = self.sessions.turn_replay(session, turn).await?;
-                            return Ok(S::TurnReplayed { turn, state });
+                        let reply = replay(turn).await;
+                        if let Some(check) = guard {
+                            check().await.map_err(ServiceError::not_sent)?;
                         }
-                        return Ok(S::TurnStarted { turn });
+                        return reply;
                     }
                     Some(crate::broker::PersonSendResponse::QueueReplay(turn, queue_position)) => {
                         return Ok(S::TurnQueued {
@@ -2464,15 +2521,34 @@ impl Kernel {
                         queue_position,
                     },
                     None => {
-                        let (turn, held) = Box::pin(self.sessions.submit_send(
+                        let result = Box::pin(self.sessions.submit_send(
                             ctx,
                             session,
                             input,
                             options,
-                            guard,
-                            hold_policy,
+                            guard.clone(),
+                            (hold_policy, send.clone()),
                         ))
-                        .await?;
+                        .await;
+                        if let (Some((binding, _owner)), Err(error)) = (send, &result) {
+                            let stored =
+                                self.broker.stored_send(session, binding, Some(error)).await;
+                            let reply = match stored {
+                                Ok(Some(turn)) => replay(turn).await,
+                                Ok(None) => Err(error.clone()),
+                                Err(reason) => Err(reason),
+                            };
+                            if let Some(check) = guard
+                                && check().await.is_err()
+                            {
+                                if error.message == "send_key_in_use" {
+                                    return Err(ServiceError::conflict("send refused").not_sent());
+                                }
+                                return Err(error.clone());
+                            }
+                            return reply;
+                        }
+                        let (turn, held) = result?;
                         if held {
                             return Ok(S::TurnHeld {
                                 turn,
@@ -2483,7 +2559,7 @@ impl Kernel {
                     }
                 };
                 self.scheduled.supersede_usage_resume(session, before).await;
-                Ok(response)
+                Ok(if explicit { S::Ok } else { response })
             }
             R::Steer {
                 session,
@@ -2495,7 +2571,7 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, false);
                 let _staged = self
                     .attachments
                     .staged_uploads(session, Some(input.attachments.clone()))
@@ -2546,6 +2622,12 @@ impl Kernel {
                 .interrupt_from_request(session, scope, admission)
                 .await
                 .map(|()| S::Ok),
+            R::DismissPlan { session, request } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_approval(&auth, session).await?;
+                self.sessions.dismiss_plan(session, request).await?;
+                Ok(S::Ok)
+            }
             R::RespondApproval {
                 session,
                 request,
@@ -2635,7 +2717,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, false),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -3536,6 +3618,7 @@ fn request_send_guard(
     reach: &Arc<crate::reach::Reach>,
     caller: &Caller,
     target: SessionId,
+    keyed: bool,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3547,7 +3630,11 @@ fn request_send_guard(
         let caller = caller.clone();
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
-            reach.check_reach(&auth, target).await
+            reach.check_reach(&auth, target).await?;
+            if keyed && !reach.verified_sender(&caller, &auth) {
+                return Err(ServiceError::conflict("sender no longer verified").not_sent());
+            }
+            Ok(())
         })
     }))
 }
@@ -3587,7 +3674,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id),
+                request_send_guard(&self.reach, &ctx.caller, id, false),
             )
             .await
             .map(ResponseBody::Session)

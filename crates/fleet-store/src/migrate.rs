@@ -135,6 +135,9 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0036_person_wake.sql"),
     },
+    Step {
+        sql: include_str!("migrations/0037_accepted_send.sql"),
+    },
 ];
 
 pub(crate) const PERSON_WAKE_VERSION: usize = 36;
@@ -768,7 +771,8 @@ mod tests {
              VALUES (X'01', X'01', 'fake', 'parked', '{}', 0, 0);
              INSERT INTO broker_delivery_owner_operations
              (operation_id, session_id, session_incarnation, kind, outcome)
-             VALUES (X'02', X'01', 1, 'claim_wake', 'input_committed');",
+             VALUES (X'02', X'01', 1, 'claim_wake', 'input_committed'),
+                    (X'03', X'01', 1, 'accept_input', 'input_committed');",
         )
         .unwrap();
         drop(old);
@@ -779,10 +783,11 @@ mod tests {
         let conn = Connection::open(&copy).unwrap();
         let retained = || {
             conn.query_row(
-                "SELECT person_key IS NULL AND person_request IS NULL AND person_turn IS NULL
-                    AND person_ended_at IS NULL AND person_verdict IS NULL
+                "SELECT count(*) = 2
                  FROM broker_delivery_owner_operations
-                 WHERE operation_id = X'02' AND outcome = 'input_committed'",
+                 WHERE operation_id IN (X'02', X'03') AND outcome = 'input_committed'
+                   AND person_key IS NULL AND person_request IS NULL AND person_turn IS NULL
+                   AND person_ended_at IS NULL AND person_verdict IS NULL",
                 [],
                 |row| row.get::<_, bool>(0),
             )

@@ -25,6 +25,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, TurnOutcome, Usage, UsageScope,
 };
+use fleet_core::session_credential::{cut_end, push_capped};
 use serde_json::Value;
 
 use crate::wire::{
@@ -204,9 +205,9 @@ pub(crate) fn title_for(name: &str, input: &Value) -> String {
 /// First line of `s`, at most `max` characters, with an ellipsis when cut.
 pub(crate) fn one_line(s: &str, max: usize) -> String {
     let first = s.lines().next().unwrap_or("");
-    let cut = first.chars().count() > max || s.lines().nth(1).is_some();
-    let mut out: String = first.chars().take(max).collect();
-    if cut {
+    let cut = first.char_indices().nth(max).map(|(at, _)| at);
+    let mut out = first[..cut.map_or(first.len(), |at| cut_end(first, at))].to_owned();
+    if cut.is_some() || s.lines().nth(1).is_some() {
         out.push('\u{2026}');
     }
     out
@@ -456,10 +457,8 @@ impl Normalizer {
                     ("text_delta", SlotKind::Text) => delta.text.as_deref(),
                     ("thinking_delta", SlotKind::Thinking) => {
                         let t = delta.thinking.as_deref();
-                        if let Some(t) = t
-                            && slot.streamed.len() < MAX_REASONING_BYTES
-                        {
-                            slot.streamed.push_str(t);
+                        if let Some(t) = t {
+                            push_capped(&mut slot.streamed, t, MAX_REASONING_BYTES);
                         }
                         t
                     }

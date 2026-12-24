@@ -399,6 +399,9 @@ harness wrote it.
   the one `Primary`; the others ("No, keep planning"; Claude's "Deny") are
   `Secondary`, not destructive: keeping planning is not a refusal. The
   field's text goes with a denying option.
+- **Dismiss plan.** Only a stopped session’s unanswered proposal gets the
+  `Ghost` action. If the daemon cannot load the proposal, the session menu
+  offers it instead. Confirmation leaves the transcript and agent alone.
 - **One home for the plan.** A Codex plan lives in the transcript only (the
   "Proposed plan" row), as in Canopy, whose prompt asks and opens the plan
   rather than repeating it. The card shows the plan itself (markdown, the

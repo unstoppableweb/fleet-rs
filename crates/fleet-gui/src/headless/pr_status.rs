@@ -488,6 +488,7 @@ fn configure_daemon(app: &mut HeadlessApp) -> Timestamp {
             reorder: false,
             pins: false,
             fork: false,
+            dismiss_plan: false,
             created_by: false,
             created_by_session: false,
             focus: false,
