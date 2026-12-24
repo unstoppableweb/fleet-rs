@@ -2465,10 +2465,10 @@ impl Kernel {
                 if keyed && let Some(check) = &guard {
                     check().await.map_err(ServiceError::not_sent)?;
                 }
-                let replay = async |turn, added| {
+                let replay = async |turn| {
                     if ctx.replayed_turn_replies {
                         let state = self.sessions.turn_replay(session, turn).await?;
-                        return Ok(S::TurnReplayed { turn, state, added });
+                        return Ok(S::TurnReplayed { turn, state });
                     }
                     if explicit {
                         return Ok(S::Ok);
@@ -2476,8 +2476,8 @@ impl Kernel {
                     Ok(S::TurnStarted { turn })
                 };
                 let response = match continuation? {
-                    Some(crate::broker::PersonSendResponse::Replayed(turn, added)) => {
-                        let reply = replay(turn, added).await;
+                    Some(crate::broker::PersonSendResponse::Replayed(turn)) => {
+                        let reply = replay(turn).await;
                         if let Some(check) = guard {
                             check().await.map_err(ServiceError::not_sent)?;
                         }
@@ -2513,7 +2513,7 @@ impl Kernel {
                             let stored =
                                 self.broker.stored_send(session, binding, Some(error)).await;
                             let reply = match stored {
-                                Ok(Some((turn, added))) => replay(turn, added).await,
+                                Ok(Some(turn)) => replay(turn).await,
                                 Ok(None) => Err(error.clone()),
                                 Err(reason) => Err(reason),
                             };

@@ -2585,12 +2585,12 @@ impl Actor {
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
-                            Ok(()) => self.steer(c.input, &c.provenance, c.guard, None).await,
+                            Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
                             Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
                     },
-                    _ => self.steer(c.input, &c.provenance, c.guard, None).await,
+                    _ => self.steer(c.input, &c.provenance, c.guard).await,
                 };
                 // A person's steer is them writing into the running turn.
                 if result.is_ok() && c.provenance == Provenance::Human {
@@ -3526,8 +3526,7 @@ impl Actor {
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
             {
-                let binding = additions.send.as_ref().map(|owned| owned.0);
-                self.steer(input, &provenance, guard, binding)
+                self.steer(input, &provenance, guard)
                     .await
                     .inspect_err(|error| {
                         known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
@@ -5794,7 +5793,6 @@ impl Actor {
         let now = u64::try_from(Timestamp::now().as_millis()).unwrap_or(0);
         self.last_input_n = now.max(self.last_input_n + 1);
         self.echoes_owed.push(Owed {
-            keyed: kind == EchoKind::Steer(true),
             sent: Instant::now(),
             after_seq: self.emitter.seq(),
             n: self.last_input_n,
@@ -5988,7 +5986,6 @@ impl Actor {
         let mut late_echo = None;
         if let Some(at) = self.echoes_owed.iter().position(|o| o.record.echo == echo) {
             let Owed {
-                keyed,
                 after_seq,
                 n,
                 record: mut input,
@@ -6004,10 +6001,6 @@ impl Actor {
                 mail.observe(MailEvidence::Receipt(submission, verdict));
             }
             if let Some(item) = item {
-                if keyed {
-                    let proof = broker_delivery::Write::ProveSteer(self.id, echo, item);
-                    cmds.push(WriteCmd::BrokerDelivery(Box::new(proof)));
-                }
                 input.echo = item;
                 recorded_turn = Some(input.turn);
                 if self.has_turn(input.turn) {
@@ -6427,7 +6420,6 @@ impl Actor {
         mut input: TurnInput,
         provenance: &Provenance,
         guard: Option<crate::reach::SendGuard>,
-        binding: Option<broker_delivery::SendBinding>,
     ) -> Result<(), CallError> {
         self.check_steer_available()?;
         self.check_input_references(&mut input)
@@ -6461,8 +6453,6 @@ impl Actor {
         // A floor lowered after the guard settled, before the adapter sent
         // the steer, sent nothing: the guard runs again.
         let mut rechecks = 0;
-        let echo = ItemId::new();
-        let mut bound = false;
         loop {
             let mut epoch = None;
             if let Some(guard) = &guard {
@@ -6481,29 +6471,15 @@ impl Actor {
             // steer appears (Codex echoes only a steer it took), dropped on
             // a refusal or when the turn ends.
             let mut input = input.clone();
+            let echo = ItemId::new();
             input.meta.set_echo(echo);
-            if let Some(turn) = turn.filter(|id| self.has_turn(*id)) {
-                if let Some(send) = binding
-                    && !bound
-                {
-                    let bind = broker_delivery::Write::BindSteer(self.id, turn, echo, send);
-                    self.env
-                        .store()
-                        .write(WriteCmd::BrokerDelivery(Box::new(bind)))
-                        .await
-                        .map_err(owned_dispatch::writer_error)
-                        .map_err(ServiceError::not_sent)?;
-                    bound = true;
-                    #[cfg(test)]
-                    super::BEFORE_KEYED_STEER
-                        .pause_with(self.id, Some(handle.clone()))
-                        .await;
-                }
-                self.expect_echo(turn, &mut input, provenance, EchoKind::Steer(bound));
-            } else if binding.is_some() {
-                return Err(ServiceError::conflict("turn ended before steer")
-                    .not_sent()
-                    .into());
+            if let Some(turn) = self
+                .turn
+                .as_ref()
+                .map(|t| t.id)
+                .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
+            {
+                self.expect_echo(turn, &mut input, provenance, EchoKind::Steer);
             }
             let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
             let now = Instant::now();
@@ -6557,11 +6533,6 @@ impl Actor {
             }
             if let Some(turn) = ended {
                 self.settle_history(turn).await;
-            }
-            let stale = matches!(steered, Err(HarnessError::AuthorityChanged));
-            if bound && (refused || stale && rechecks >= AUTHORITY_RECHECKS) {
-                let undo = Box::new(broker_delivery::Write::RefuseSteer(self.id, echo));
-                let _ = self.env.store().write(WriteCmd::BrokerDelivery(undo)).await;
             }
             match steered {
                 Ok(()) => break,
@@ -7466,7 +7437,7 @@ impl Actor {
                 )
                 .into());
             }
-            return self.steer(input, &Provenance::Human, None, None).await;
+            return self.steer(input, &Provenance::Human, None).await;
         }
         self.start_person_turn(TurnId::new(), input)
             .await
@@ -12971,7 +12942,7 @@ const ECHO_PROOF_DEADLINE: Duration = Duration::from_mins(30);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EchoKind {
     Start,
-    Steer(bool),
+    Steer,
     JoinedReport,
 }
 
@@ -12992,7 +12963,6 @@ impl Drop for Actor {
 
 /// A tentative send record (see [`Actor::echoes_owed`]).
 struct Owed {
-    keyed: bool,
     /// When the input was sent.
     sent: Instant,
     /// The session's event seq then.

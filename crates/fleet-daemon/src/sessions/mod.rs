@@ -155,12 +155,6 @@ struct FollowupSettings {
 }
 
 #[cfg(test)]
-type SteerGate = crate::test_gate::Gate<Option<Arc<dyn fleet_harness::HarnessSession>>>;
-#[cfg(test)]
-pub(crate) static BEFORE_KEYED_STEER: std::sync::LazyLock<SteerGate> =
-    std::sync::LazyLock::new(crate::test_gate::Gate::default);
-
-#[cfg(test)]
 pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 

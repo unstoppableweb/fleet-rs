@@ -21,7 +21,6 @@ pub struct PersonWake {
 #[derive(Debug)]
 pub enum PersonVerdict {
     Sent(TurnId),
-    Steered(TurnId),
     Unknown,
     Mismatch,
 }
@@ -48,11 +47,9 @@ pub(in crate::broker_delivery) fn person_verdict_at(
 ) -> Result<Option<PersonVerdict>> {
     Ok(conn
         .prepare_cached(
-            "SELECT person_request IS ?3, person_turn, CASE WHEN kind = 'keyed_steer' THEN EXISTS (
-                 SELECT 1 FROM items WHERE session_id = ?1 AND item_id = steer_item AND turn_id = person_turn)
-             ELSE person_verdict IS 'sent' OR EXISTS (
+            "SELECT person_request IS ?3, person_turn, person_verdict IS 'sent' OR EXISTS (
                  SELECT 1 FROM turns WHERE session_id = ?1 AND turn_id = person_turn
-                   AND ended_at IS NOT NULL AND json_type(native_end, '$.Native') = 'object') END, kind = 'keyed_steer'
+                   AND ended_at IS NOT NULL AND json_type(native_end, '$.Native') = 'object')
              FROM broker_delivery_owner_operations WHERE session_id = ?1 AND person_key = ?2
                AND (person_ended_at IS NULL OR person_ended_at > ?4)",
         )?
@@ -66,8 +63,6 @@ pub(in crate::broker_delivery) fn person_verdict_at(
             |row| {
                 Ok(if !row.get::<_, bool>(0)? {
                     PersonVerdict::Mismatch
-                } else if row.get::<_, bool>(2)? && row.get::<_, bool>(3)? {
-                    PersonVerdict::Steered(TurnId::from_uuid(row.get(1)?))
                 } else if row.get::<_, bool>(2)? {
                     PersonVerdict::Sent(TurnId::from_uuid(row.get(1)?))
                 } else {

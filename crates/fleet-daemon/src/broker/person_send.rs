@@ -23,7 +23,7 @@ const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
-    Replayed(TurnId, bool),
+    Replayed(TurnId),
     QueueReplay(TurnId, u32),
     Queued { turn: TurnId, queue_position: u32 },
 }
@@ -119,7 +119,7 @@ impl Broker {
         child: SessionId,
         binding: SendBinding,
         original: Option<&ServiceError>,
-    ) -> ServiceResult<Option<(TurnId, bool)>> {
+    ) -> ServiceResult<Option<TurnId>> {
         let store = &self.inner.deps.store;
         let stored = store
             .read(move |conn| person_verdict(conn, child, binding.key, binding.request))
@@ -141,10 +141,9 @@ impl Broker {
         }
     }
 
-    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<(TurnId, bool)> {
+    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<TurnId> {
         match verdict {
-            Some(PersonVerdict::Sent(turn)) => Ok((*turn, false)),
-            Some(PersonVerdict::Steered(turn)) => Ok((*turn, true)),
+            Some(PersonVerdict::Sent(turn)) => Ok(*turn),
             Some(PersonVerdict::Mismatch) => Err(mismatch()),
             None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(UNCONFIRMED)),
         }
@@ -228,8 +227,8 @@ impl Broker {
             let mut state = inner.state.lock();
             live = live.or_else(|| probe(&mut state));
             if live.is_none() {
-                if let Some((turn, added)) = stored? {
-                    return Ok(Some(PersonSendResponse::Replayed(turn, added)));
+                if let Some(turn) = stored? {
+                    return Ok(Some(PersonSendResponse::Replayed(turn)));
                 }
                 if !reachable? {
                     if ctx.meta.idempotency_key.is_some() {
@@ -364,9 +363,9 @@ impl Broker {
                 .await?
             && turn == receipt.wake.turn
         {
-            return Ok(Some(PersonSendResponse::Replayed(turn, false)));
+            return Ok(Some(PersonSendResponse::Replayed(turn)));
         }
-        result.map(|turn| Some(PersonSendResponse::Replayed(turn, false)))
+        result.map(|turn| Some(PersonSendResponse::Replayed(turn)))
     }
 
     async fn send_unkeyed_continuation(
@@ -574,7 +573,7 @@ impl Inner {
             let verdict = store
                 .read(move |conn| person_verdict(conn, child, wake.key, wake.request))
                 .await?;
-            return Broker::claimed_turn(verdict.as_ref()).map(|answer| answer.0);
+            return Broker::claimed_turn(verdict.as_ref());
         }
         sent
     }
