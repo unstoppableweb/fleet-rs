@@ -725,6 +725,8 @@ impl Registry {
                                 replies.insert(key.id, reply);
                             }
                             Err(error) => {
+                                #[cfg(feature = "test-support")]
+                                sessions.env.close_pauses.job_inspection.pause(session).await;
                                 let result = match refusal {
                                     Some(access) if error == full() => self.capacity_error(&access),
                                     _ => Err(error),

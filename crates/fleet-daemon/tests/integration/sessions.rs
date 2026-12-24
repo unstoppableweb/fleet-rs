@@ -16758,6 +16758,15 @@ mod leases {
                         })
                         .await
                         .unwrap();
+                        let (queued, resume) = pauses.job_inspection.arm(owner);
+                        let (result, ()) = tokio::join!(run(start(&cwd)), async {
+                            tokio::time::timeout(WAIT, queued).await.unwrap().unwrap();
+                            let mode = Some(PermissionMode::Ask);
+                            let change = sessions.update_settings(other, Keep, Keep, mode, None);
+                            change.await.unwrap();
+                            resume.send(()).unwrap();
+                        });
+                        assert_eq!(result.unwrap_err().message, "background job limit reached");
                         let message = run(start(&cwd)).await.unwrap_err().message;
                         assert!(message.contains("confirmed exit"), "{message}");
                         let warnings = std::fs::read_to_string(&log).unwrap();
