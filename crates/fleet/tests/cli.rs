@@ -4256,10 +4256,13 @@ fn approvals_are_displayed_and_answered_from_another_command() {
         .skip(1)
         .collect();
     assert_eq!(words[..2], ["session", "approve"], "{command}");
+    let notice = std::fs::read_to_string(&err_file).unwrap();
+    assert!(notice.contains("\n  | echo step"), "{notice}");
     let shown = fleet.json(&["session", "show", words[2]]);
     assert_eq!(shown["pending_approvals"][0]["id"], words[3], "{shown}");
     let text = fleet.ok(&["session", "show", words[2]]);
     assert!(text.contains(words[3]), "{text}");
+    assert!(text.contains("\n  | echo step"), "{text}");
     fleet.ok(&words);
 
     let status = waiter.wait().unwrap();

@@ -2322,7 +2322,7 @@ pub(crate) enum SessionCommand {
     /// Deny a pending request.
     Deny(Respond),
     /// Answer an agent's questions (a pending request that lists questions,
-    /// as `fleet session show` and `fleet watch` print it). Name a question
+    /// as `fleet session show` prints it). Name a question
     /// by its number (1, 2, ...) or its id, an option by its label or
     /// number; with a single question the question can be left out. A
     /// question you do not answer is skipped. An agent that asked while it

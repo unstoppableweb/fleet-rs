@@ -1355,6 +1355,8 @@ fn bound_input(input: serde_json::Value) -> serde_json::Value {
         return input;
     }
     serde_json::json!({
+        // The approval text knows this key: no command allows what Fleet does not have.
+        "! Not shown": "the input is longer than 64 KiB, this is its first part",
         "truncated": true,
         "bytes": text.len(),
         "preview": truncate_preview(text),
@@ -1674,6 +1676,14 @@ mod tests {
             EventKind::ItemUpserted { item: Item { body: ItemBody::Reasoning { text }, .. } } if text == "hmm"
         )));
         assert!(upserted_text(&out).contains(&"hi".to_owned()));
+    }
+
+    #[test]
+    fn a_long_input_says_that_it_is_only_a_part() {
+        let long = json!({"command": "x".repeat(MAX_TOOL_INPUT_BYTES)});
+        assert!(bound_input(long)["! Not shown"].is_string());
+        let short = json!({"command": "ls"});
+        assert_eq!(bound_input(short.clone()), short);
     }
 
     #[test]

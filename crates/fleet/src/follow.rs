@@ -138,6 +138,7 @@ async fn follow_submission(
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
+        view.offer(client, session).await;
         if let (Some(turn), Some(reason)) = (turn, &gap) {
             bail!(
                 "events may have been missed for turn {turn} ({reason}); check `fleet session show {session}`"
@@ -155,7 +156,7 @@ async fn follow_submission(
                     if let EventBody::Session { event, .. } = envelope.body
                         && event.session == session
                     {
-                        view.event(session, event.kind, as_json, &mut ended)?;
+                        view.event(event.kind, as_json, &mut ended)?;
                     }
                 }
                 SubscriptionItem::Deltas(batch) => view.deltas(session, &batch, as_json)?,
@@ -206,7 +207,7 @@ async fn follow_submission(
                         })?;
                     }
                     for request in pending {
-                        view.event(session, EventKind::ApprovalRequested { request }, as_json, &mut ended)?;
+                        view.event(EventKind::ApprovalRequested { request }, as_json, &mut ended)?;
                     }
                 }
             }
@@ -235,9 +236,10 @@ async fn follow_submission(
         .collect();
     if !as_json {
         for request in waiting.iter().filter(|r| !view.offered.contains(&r.id)) {
-            note(&render::approval(session, request));
+            view.asked.push(request.clone());
         }
     }
+    view.offer(client, session).await;
 
     let turn = turn.context("the turn ended before it was acknowledged")?;
     if as_json {
@@ -340,7 +342,11 @@ pub(crate) async fn attach(
     loop {
         changes.clear();
         let item = tokio::select! {
-            item = opened.next_item(&mut changes) => item,
+            // Together, so that Ctrl-C also ends the read of the session.
+            item = async {
+                view.offer(client, session).await;
+                opened.next_item(&mut changes).await
+            } => item,
             _ = tokio::signal::ctrl_c() => {
                 if until_settled {
                     bail!("attach wait canceled");
@@ -394,7 +400,7 @@ pub(crate) async fn attach(
                     let covered = matches!(event.kind, EventKind::ItemUpserted { .. })
                         && event.seq <= snapshot_seq;
                     if !covered {
-                        view.event(session, event.kind, false, &mut ended)?;
+                        view.event(event.kind, false, &mut ended)?;
                     }
                 }
             }
@@ -425,6 +431,8 @@ fn settled_event_exit(event: &SessionState, current: &SessionState) -> Option<Ex
 
 /// What has been printed so far, so streamed and final text do not repeat.
 struct View {
+    /// Requests to print.
+    asked: Vec<ApprovalRequest>,
     /// Bytes of each assistant message already written to stdout.
     printed: HashMap<ItemId, usize>,
     /// Last announced status of each tool call.
@@ -438,10 +446,21 @@ struct View {
 impl View {
     fn new() -> Self {
         Self {
+            asked: Vec::new(),
             printed: HashMap::new(),
             tools: HashMap::new(),
             fresh_line: true,
             offered: HashSet::new(),
+        }
+    }
+
+    /// Prints the new requests, also if the row cannot be read. It is read for each: the harness
+    /// can change, and `session new --wait` starts to follow before the session exists.
+    async fn offer(&mut self, client: &Client, session: SessionId) {
+        for request in self.asked.drain(..) {
+            let row = client.get_session(session).await.ok();
+            let (row, width) = (row.as_ref(), render::columns());
+            note(&render::approval(session, row, &request, false, width));
         }
     }
 
@@ -463,7 +482,6 @@ impl View {
 
     fn event(
         &mut self,
-        session: SessionId,
         kind: EventKind,
         as_json: bool,
         ended: &mut HashMap<TurnId, TurnOutcome>,
@@ -526,7 +544,7 @@ impl View {
             EventKind::ApprovalRequested { request } => {
                 if self.offered.insert(request.id) && !as_json {
                     self.break_line()?;
-                    note(&render::approval(session, &request));
+                    self.asked.push(request);
                 }
             }
             EventKind::Notice { notice } if !as_json => {

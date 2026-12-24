@@ -150,7 +150,8 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 print_usage(usage.as_ref())?;
                 for request in &detail.pending_approvals {
                     line("")?;
-                    line(&render::approval(detail.session.id, request))?;
+                    let (id, row) = (detail.session.id, Some(&detail.session));
+                    line(&render::approval(id, row, request, true, render::columns()))?;
                 }
             }
         }
@@ -2275,6 +2276,10 @@ fn decide(
         None => found.options.iter().find(|o| o.effect.allows() == allow),
     };
     let Some(option) = option else {
+        if !allow && args.option.is_none() && found.subject.questions().is_none() {
+            note("the agent offers no choice to deny; cancelling the request");
+            return Ok(Decision::Cancelled);
+        }
         let choices: Vec<String> = found
             .options
             .iter()
@@ -2714,6 +2719,14 @@ mod tests {
         assert!(
             matches!(decision, Decision::Selected { option, effect: DecisionEffect::DenyOnce, .. } if option == "deny")
         );
+    }
+
+    #[test]
+    fn deny_without_a_denying_option_cancels() {
+        let mut req = request();
+        req.options.pop();
+        let decision = decide(false, Some(&req), &args(None), req.id).unwrap();
+        assert_eq!(decision, Decision::Cancelled);
     }
 
     #[test]
