@@ -381,17 +381,16 @@ fn check_no_git_alternates(common_dir: &Path) -> std::io::Result<()> {
     let acc = wf::FILE_GENERIC_READ | wf::SYNCHRONIZE;
     let info = common_dir.join("objects").join("info");
     let refuse = || Error::new(ErrorKind::InvalidData, WINDOWS_GIT_ALTERNATES_ERROR);
-    for name in ["alternates", "http-alternates"] {
-        let mut file = match wf::open_file_walk_no_follow(&info.join(name), acc, wf::SHARE_ALL) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return Err(refuse()),
-        };
-        wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
-        let mut buf = [0u8; 1];
-        if !matches!(file.read(&mut buf), Ok(0)) {
-            return Err(refuse());
-        }
+    let mut file = match wf::open_file_walk_no_follow(&info.join("alternates"), acc, wf::SHARE_ALL)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(refuse()),
+    };
+    wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
+    let mut buf = [0u8; 1];
+    if !matches!(file.read(&mut buf), Ok(0)) {
+        return Err(refuse());
     }
     Ok(())
 }
@@ -1067,10 +1066,13 @@ mod tests {
         refused(&bare, false);
         for (name, body, deny) in [
             ("alternates", "", false),
-            ("http-alternates", "", false),
             ("alternates", "\\\\server\\share\\objects\n", true),
             ("alternates", "C:\\other\\objects\n", true),
-            ("http-alternates", "https://example.invalid/objects\n", true),
+            (
+                "http-alternates",
+                "https://example.invalid/objects\n",
+                false,
+            ),
         ] {
             let p = info.join(name);
             fs::write(&p, body).unwrap();
