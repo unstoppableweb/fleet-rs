@@ -532,7 +532,8 @@ pub(crate) fn approval(
             );
         }
     }
-    let is_plan = matches!(request.subject, ApprovalSubject::Plan { .. });
+    let is_plan = matches!(request.subject, ApprovalSubject::Plan { .. })
+        || shown.plan.is_some() && harness == Some(Claude);
     // The words of Fleet for a choice, and the rows of the agent's label if it says more.
     let ours = matches!(harness, Some(Claude | Codex));
     let says = |option: &fleet_core::event::ApprovalOption| {
@@ -554,8 +555,18 @@ pub(crate) fn approval(
     let warnings = shown.warnings.lines();
     let warnings = warnings.filter(|line| !line.starts_with("Not shown before: "));
     let warnings: String = warnings.map(|line| marked('!', line, width)).collect();
+    // Fields with a short, plain value share a row. All others have their own.
+    let short = |line: &&str| {
+        let word = |ch: char| ch.is_ascii_alphanumeric() || "_-.".contains(ch);
+        let field = line.split_once(": ").filter(|_| line.len() <= 40);
+        field.is_some_and(|(key, value)| {
+            (key.to_owned() + value.trim_matches('"')).chars().all(word)
+        })
+    };
+    let (short, long): (Vec<_>, Vec<_>) = shown.fields.lines().partition(short);
+    let (short, long) = (short.join(", "), long.join("\n"));
     let agent = std::iter::once(&tool).chain(&shown.plan);
-    let agent = agent.chain([&shown.targets, &shown.main, &shown.fields]);
+    let agent = agent.chain([&shown.targets, &shown.main, &short, &long]);
     let agent = agent.flat_map(|text| text.lines());
     let agent: String = agent.map(|line| marked('|', line, width)).collect();
     // The warnings stand where a person sees them: first if rows can be cut, else at the choices.
@@ -599,26 +610,29 @@ pub(crate) fn approval(
         } else {
             "deny"
         };
-        // The Deny that `approval_text` adds has no id, and `session deny` needs none.
-        let added = option.id.is_empty() && !option.effect.allows();
-        if refused && option.effect.allows() || added && tool.is_empty() {
+        // Without an id, `session deny` takes this choice, or cancels if the agent offers none.
+        let denies = request.options.iter().filter(|it| !it.effect.allows());
+        let first = denies.min_by_key(|it| it.effect == DenyAlways);
+        let bare = !option.effect.allows() && first.is_none_or(|it| it.id == option.id);
+        if refused && option.effect.allows() || bare && first.is_none() && tool.is_empty() {
             continue;
         }
         let (words, label) = says(option);
         let plain = |ch: char| ch.is_ascii_alphanumeric() || "_-.:".contains(ch);
         let good = (1..=64).contains(&option.id.len()) && !option.id.starts_with('-');
-        let good = added || good && option.id.chars().all(plain);
-        if !good {
+        let good = good && option.id.chars().all(plain);
+        let id = if good { &*option.id } else { "" };
+        if !(good || bare) {
             let _ = writeln!(text, "{label}  {words:<22} answer this in the app");
             continue;
         }
         let _ = writeln!(
             text,
-            "{label}  {words:<22} fleet session {verb} {session} {} {}",
-            request.id, option.id
+            "{label}  {words:<22} fleet session {verb} {session} {} {id}",
+            request.id
         );
     }
-    if matches!(request.subject, ApprovalSubject::Question { .. }) {
+    if matches!(request.subject, ApprovalSubject::Question { .. }) && !refused {
         let _ = writeln!(
             text,
             "  answer with: fleet session approve {session} {} --message \"...\"",
@@ -1114,6 +1128,8 @@ mod tests {
             ["Bash", {"command": "x".repeat(2000), "cwd": "/w"},
                 "x\n  Not shown: 17 rows\n  No approve command: this text is not complete. All of it: fleet session show ", false, true],
             ["future", {"text": "x".repeat(500)}, "x\"\n  Allow once ", true, true],
+            ["shell", {"command": "ls", "id": "a".repeat(50), "kind": "command", "networkApprovalContext": null, "reason": "a b"},
+                "\n  | kind: \"command\", networkApprovalContext: null\n  | id: \"aaa", true, true],
             ["apply_patch", {"changes": files(1)}, "\"diff\":\"+a\"", true, true],
             ["apply_patch", {"changes": files(2000)}, "fleet --json ", false, false],
             ["acp", {"! Not shown": "a", "preview": "b"}, "only a part of this request. Look at the files", false, false],
@@ -1137,7 +1153,11 @@ mod tests {
             assert_eq!(unknown.contains("folder: "), !case[1]["cwd"].is_null());
             for id in ["", "-m", "a b", "a;b", "\u{1b}", &"a".repeat(65)[..]] {
                 request.options[0].id = id.into();
-                assert!(!approval(ses, row, &request, true, None).contains(" approve ses_"));
+                request.options[1].id = id.into();
+                let text = approval(ses, row, &request, true, None);
+                let deny = format!("fleet session deny {ses} {}", request.id);
+                assert!(!text.contains(" approve ses_"), "{text}");
+                assert!(text.ends_with(&deny), "{text}");
             }
         }
         // An id and a label can say less than the effect.
@@ -1149,6 +1169,14 @@ mod tests {
             let want = format!("\n  | Allow\n  {words:<22} fleet session approve ");
             assert!(text.contains(&want), "{text}");
         }
+        let mut claude = session.clone();
+        claude.harness.kind = fleet_core::model::HarnessKind::Claude;
+        let plan = ask(&json!(CLAUDE_EXIT_PLAN), &json!({"plan": "a"}));
+        let text = approval(ses, Some(&claude), &plan, false, None);
+        assert!(text.contains("\n  | a\n  Implement  ") && text.contains("\n  Keep planning  "));
+        let question = json!({"kind": "question", "prompt": "a".repeat(70_000)});
+        request.subject = serde_json::from_value(question).unwrap();
+        assert!(!approval(ses, row, &request, false, None).contains(" approve ses_"));
         // Each row in which a terminal shows the agent's text has a mark.
         for (at, width) in [40, 80, 200].into_iter().cycle().take(12).enumerate() {
             let bad = "a".repeat(at % 4) + &"  Go".repeat(80) + "\n  Go\u{1b}\u{9b}\u{202e}";

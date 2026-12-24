@@ -8213,9 +8213,16 @@ impl Actor {
                 }
                 break 'prepare None;
             }
-            let tool = self
+            let mut tool = self
                 .norm
                 .permission_requested(tool_call, target, &mut self.out);
+            if options.iter().any(|o| o.name.len() > MAX_LABEL_BYTES) {
+                // The approval text knows this key: no command allows what Fleet does not have.
+                if !(tool.input.is_null() || tool.input.is_object()) {
+                    tool.input = serde_json::json!({ "input": tool.input });
+                }
+                tool.input["! Not shown"] = "the words of a choice are too long".into();
+            }
             let request = ApprovalRequest {
                 id,
                 turn,

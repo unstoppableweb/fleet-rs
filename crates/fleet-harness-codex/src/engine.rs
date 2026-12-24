@@ -2019,7 +2019,7 @@ impl Engine {
                         f.reason
                             .clone()
                             .unwrap_or_else(|| "apply file changes".to_owned()),
-                        json!({"changes": "Codex did not send the changes"}),
+                        json!({"! Not shown": true, "changes": "Codex did not send the changes"}),
                     ),
                 };
                 // The approval may cover more than the one patch (`grantRoot`
@@ -2115,6 +2115,9 @@ impl Engine {
                 let mut input = json!({"messageFromAgent":e.message, "server":e.server_name,
                     "tool":tool,
                     "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))});
+                if arguments.is_none() {
+                    input["! Not shown"] = json!(true);
+                }
                 // The linked call and the request can disagree: show both.
                 let raw = ["tool_params", "tool_params_display"][usize::from(sources[1].is_null())];
                 for (key, sent) in [("tool", "tool_name"), ("arguments", raw)] {
