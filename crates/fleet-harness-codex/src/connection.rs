@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use compact_str::CompactString;
+use fleet_core::session_credential::display_text;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -362,6 +363,7 @@ impl Inner {
         };
         // Dropping the senders ends every inbox once its queue is drained.
         let routes = std::mem::take(&mut *self.routes.lock());
+        let reason = display_text(&reason);
         debug!(threads = routes.len(), %reason, "codex connection closed");
         drop(routes);
         self.cancel.cancel();

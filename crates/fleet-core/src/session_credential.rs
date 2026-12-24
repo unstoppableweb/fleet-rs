@@ -364,6 +364,16 @@ pub fn item(item: &mut Item) {
             if let Cow::Owned(clean) = clean_blocks(content) {
                 *content = clean;
             }
+            for block in content {
+                // Not an attachment: its address must open the kept copy.
+                if let ContentBlock::Resource {
+                    uri,
+                    attachment: None,
+                } = block
+                {
+                    redact(uri);
+                }
+            }
         }
         ItemBody::Reasoning { text } | ItemBody::FocusedResponse { text } => redact(text),
         ItemBody::ToolCall(call) => {
@@ -647,6 +657,40 @@ pub(crate) mod tests {
         assert_eq!(cut_start(&hex, 1_000), 1_094);
         // The mark stays when the whole text goes away.
         assert_eq!(crate::commands::one_line(&plain, 60), "…");
+    }
+
+    #[test]
+    fn row_and_report_texts_hide_a_credential() {
+        use crate::background::{BackgroundKind, BackgroundTask};
+        use crate::commands::{CommandInfo, CommandKind, CommandReport, CommandSyntax};
+        let id = SessionId::new();
+        let text = format!("x:{}", SessionCredential::new(id, SECRET).to_env_value());
+        let command = CommandInfo::new("go", CommandKind::Command).described(text.as_str());
+        let report = CommandReport::new(CommandSyntax::Slash, [command]);
+        let mut message: Item = serde_json::from_value(serde_json::json!({
+            "id": crate::ItemId::new(),
+            "body": {"type": "message", "role": "user", "content": [
+                {"type": "resource", "uri": text},
+            ]},
+        }))
+        .unwrap();
+        item(&mut message);
+        let ItemBody::Message { content, .. } = message.body else {
+            panic!("expected a message");
+        };
+        let ContentBlock::Resource { uri, .. } = &content[0] else {
+            panic!("expected a resource");
+        };
+        let task = BackgroundTask::new("1", BackgroundKind::Shell, &text);
+        let hold = crate::model::ModelHold::new(&text, None, None);
+        for (what, shown) in [
+            ("background task", &task.description),
+            ("command", &report.commands[0].description),
+            ("model fault", &hold.reason),
+            ("resource", uri),
+        ] {
+            assert_eq!(shown, &format!("x:{id}.[redacted]"), "{what}");
+        }
     }
 
     #[test]

@@ -863,17 +863,16 @@ impl ModelHold {
     /// The longest reason kept.
     pub const REASON_MAX: usize = 300;
 
-    /// A hold with `reason` (clipped on a character boundary).
+    /// A hold with `reason` (no session credential, clipped on a character
+    /// boundary): it can quote the agent.
     #[must_use]
     pub fn new(
         reason: &str,
         running_model: Option<CompactString>,
         running_effort: Option<CompactString>,
     ) -> Self {
-        let mut end = reason.len().min(Self::REASON_MAX);
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
+        let reason = crate::session_credential::display_text(reason);
+        let end = reason.floor_char_boundary(Self::REASON_MAX);
         Self {
             reason: reason[..end].to_owned(),
             running_model,
