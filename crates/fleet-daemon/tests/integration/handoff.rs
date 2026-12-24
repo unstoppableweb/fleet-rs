@@ -2142,7 +2142,7 @@ async fn acp_session_reopens_after_sign_in_without_a_restart() {
 
 #[tokio::test]
 async fn acp_resume_shows_only_the_reasons_that_fleet_wrote() {
-    let rig = Rig::new().await;
+    let rig = rig().await;
     let id = parked_acp_fixture(&rig).await;
     let ctx = RequestCtx::internal();
     let scope = fleet_protocol::StopScope::Session;
