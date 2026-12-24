@@ -425,7 +425,7 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
     let (_, bare) = value.split_once('.').unwrap();
-    let wrapped = format!("{}\n{}", &bare[..23], &bare[23..]);
+    let wrapped = format!("{}\n{}{:2000}", &bare[..23], &bare[23..], "");
     let agent = mock("mock")
         .max_sessions_per_process(1)
         .env("MOCK_ROUTE_VALUE", format!("crash {value} / {wrapped}"));
