@@ -65,6 +65,8 @@ cannot grant consent or change an extension mode.
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
+   on, and their reports come first in the turn that your message starts.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -399,7 +401,8 @@ delegate is stopped or failed; start a new one), `capability_unavailable`,
 `lifetime_limit_reached`, `depth_limit_reached`, `parent_unavailable` (not your
 descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying again can
 help. A settled delegation carries a `reason` such as `stopped_by_parent`,
-`ancestor_stopped`, `interrupted`, `daemon_restarted` or `launch_failed: ...`.
+`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_waiting` or
+`launch_failed: ...`.
 
 ## Patterns
 
