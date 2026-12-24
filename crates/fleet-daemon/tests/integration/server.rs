@@ -14,12 +14,10 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(unix)]
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -46,7 +44,6 @@ use fleet_protocol::{
 use fleet_protocol::{CallerKind, CallerView};
 use futures::{SinkExt as _, StreamExt as _};
 use tempfile::TempDir;
-#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[cfg(unix)]
@@ -73,10 +70,16 @@ async fn open_kernel(config: DaemonConfig) -> (TempDir, Paths, Arc<Kernel>) {
     let home = tempfile::tempdir().expect("tempdir");
     let paths = Paths::new(home.path());
     let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::default()));
-    let kernel =
-        fleet_daemon::test_support::open(paths.clone(), config, drivers, Supervisor::new())
-            .await
-            .expect("kernel opens");
+    #[cfg(windows)]
+    let supervisor = Supervisor::with_outer_job(
+        fleet_proc::SupervisorConfig::default(),
+        fleet_proc::create_agents_job().expect("agents job"),
+    );
+    #[cfg(not(windows))]
+    let supervisor = Supervisor::new();
+    let kernel = fleet_daemon::test_support::open(paths.clone(), config, drivers, supervisor)
+        .await
+        .expect("kernel opens");
     (home, paths, kernel)
 }
 
@@ -744,7 +747,6 @@ async fn daemon_status_reports_process_tree_attribution() {
 
 /// Child-only helper: the parent sets these variables and holds the child
 /// between two connections so it can bind the child's pid to a session.
-#[cfg(unix)]
 #[tokio::test]
 async fn caller_status_child_helper() {
     let (Some(mode), Some(socket), Some(token)) = (
@@ -801,7 +803,6 @@ async fn caller_status_child_helper() {
     write_caller_report(&mut client).await;
 }
 
-#[cfg(unix)]
 async fn write_caller_report(client: &mut Client) {
     let ResponseBody::DaemonStatus(status) = client
         .call(RequestBody::DaemonStatus)
@@ -1672,13 +1673,12 @@ async fn every_person_only_method_is_refused_on_the_socket_to_an_unverified_call
 // with no session credential, claiming to be the CLI and then the app, is
 // refused `shutdown` (answered on the connection) and a kernel person-only
 // method, and the daemon keeps serving.
-// Uses Unix parent-PID process-tree attribution without a Job Object.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_real_child_process_is_refused_person_only_methods_whatever_it_claims() {
     let d = start().await;
     for kind in ["cli", "gui"] {
         let executable = std::env::current_exe().expect("integration test executable");
+        #[cfg(unix)]
         let status = Command::new(executable)
             .args([
                 "--exact",
@@ -1695,13 +1695,37 @@ async fn a_real_child_process_is_refused_person_only_methods_whatever_it_claims(
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .status();
+        #[cfg(unix)]
         let status = tokio::time::timeout(WAIT, status)
             .await
             .expect("child test exits")
             .expect("run child test");
+        #[cfg(windows)]
+        let status = {
+            let endpoint = ipc::endpoint(&d.paths).expect("endpoint");
+            let spec = fleet_proc::SpawnSpec::new(executable)
+                .args(["--exact", "server::caller_status_child_helper"])
+                .set_env("FLEET_TEST_CALLER_MODE", "person_only")
+                .set_env("FLEET_TEST_CALLER_KIND", kind)
+                .set_env("FLEET_TEST_CALLER_SOCKET", endpoint)
+                .set_env("FLEET_TEST_CALLER_TOKEN", &d.paths.token)
+                .remove_env(fleet_core::session_credential::SESSION_CREDENTIAL_ENV)
+                .remove_env(fleet_core::session_credential::SESSION_HOME_ENV)
+                .stdin(fleet_proc::StdioMode::Null)
+                .stdout(fleet_proc::StdioMode::Null);
+            let child = d.kernel.deps.supervisor.spawn(spec).expect("spawn child");
+            tokio::time::timeout(WAIT, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+        };
         assert!(status.success(), "child claiming {kind}: {status}");
         assert!(!d.kernel.is_shutting_down(), "a child stopped the daemon");
     }
+    assert!(matches!(
+        d.client().await.call(RequestBody::Ping).await,
+        Ok(ResponseBody::Pong)
+    ));
     d.finish().await;
 }
 
@@ -1718,9 +1742,13 @@ async fn assert_endpoint_closed(paths: &Paths, endpoint: &Path) {
     #[cfg(windows)]
     {
         let _ = paths;
-        assert!(
-            ipc::connect_once(endpoint).await.is_err(),
-            "endpoint closed"
+        let err = ipc::connect_once(endpoint)
+            .await
+            .expect_err("endpoint closed");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "endpoint closed: {err}"
         );
     }
 }
