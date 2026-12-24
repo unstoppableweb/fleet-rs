@@ -3642,7 +3642,7 @@ async fn killed_child_logs_stderr_once_at_exit() {
         child.stderr_tail().ends_with('\n').then_some(())
     })
     .await;
-    assert!(std::fs::read(&log).unwrap().is_empty());
+    assert_eq!(std::fs::read(&log).unwrap(), [] as [u8; 0]);
     child.kill_tree().unwrap();
     child.wait().await.unwrap();
     let text = std::fs::read_to_string(log).unwrap();
