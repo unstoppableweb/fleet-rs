@@ -1074,8 +1074,12 @@ impl Env {
                     "session {id} failed: {reason}"
                 ))));
             }
+            // A parent's follow-up takes the held reports, too. A retry only repeats
+            // a turn, so it leaves them unread.
             SessionState::Parked
-                if matches!(provenance, Provenance::Human) || plan.held_first() =>
+                if matches!(provenance, Provenance::Human)
+                    || plan.held_first()
+                    || matches!(&plan.dispatch_fence, Some(fence) if fence.retry_cancel.is_none()) =>
             {
                 reopening = Some(
                     self.announce_reopened(id, false, None)

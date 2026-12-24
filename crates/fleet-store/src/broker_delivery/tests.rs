@@ -3503,21 +3503,18 @@ async fn restart_settles_an_unused_charged_start_once() {
     close(store).await;
 }
 
-#[tokio::test]
-async fn restart_undoes_an_unused_charged_wake_and_restores_its_wait_once() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("fleet.db");
-    let reporting_child = SessionId::new();
-    drop(fixture(&path, 28, &[reporting_child]));
-    let (store, issuer, running, accepted) = charged_input_fixture(&path).await;
-    let child = running.child;
+/// A delegate whose turn ended while it waits (`wait`) for its own delegates.
+async fn charged_wait_fixture(
+    path: &Path,
+    wait: Uuid,
+) -> (Store, ReservationIssuer, Delegation, TurnStamp) {
+    let (store, issuer, running, accepted) = charged_input_fixture(path).await;
     let turn = accepted.turn.unwrap();
-    let wait = Uuid::now_v7();
     write(
         &store,
         Write::DispatchOwner(Box::new(DispatchOwner {
             operation: Uuid::now_v7(),
-            session: child,
+            session: running.child,
             owner: accepted.key,
             turn,
             attempt: DispatchAttempt::First,
@@ -3530,7 +3527,7 @@ async fn restart_undoes_an_unused_charged_wake_and_restores_its_wait_once() {
         &store,
         Write::EndOwner(Box::new(EndOwner {
             operation: Uuid::now_v7(),
-            session: child,
+            session: running.child,
             owner: accepted.key,
             turn,
             evidence: EndEvidence::Confirmed(DispatchAttempt::First),
@@ -3539,6 +3536,87 @@ async fn restart_undoes_an_unused_charged_wake_and_restores_its_wait_once() {
     )
     .await
     .unwrap();
+    (store, issuer, running, turn)
+}
+
+/// The parent hears only of a wait of the last run, and only while both
+/// sessions are in use. A turn cut under any other wait is not continued. A
+/// start that could not end a wait leaves the limit as it was for the next.
+#[tokio::test]
+async fn restart_ends_an_open_wait_and_reports_only_the_last_run() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let now = Timestamp::now();
+    for (name, age, last_start, child_state, parent_state, report) in [
+        ("new", 1, None, "parked", "idle", true),
+        ("too old", 2 * DAY, None, "parked", "idle", false),
+        ("long", 2 * DAY, Some(3 * DAY), "parked", "idle", true),
+        ("before the last start", 2, Some(1), "parked", "idle", false),
+        ("stopped parent", 1, None, "parked", "stopped", false),
+        ("failed delegate", 1, None, "failed", "idle", false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let began = u64::try_from(now.as_millis() - age).unwrap();
+        let wait = uuid::Builder::from_unix_timestamp_millis(began, &[0; 10]).into_uuid();
+        let (store, _, running, _) = charged_wait_fixture(&path, wait).await;
+        let id = GenerationId::from(&running);
+        close(store).await;
+        let db = Connection::open(&path).unwrap();
+        if let Some(ago) = last_start {
+            let at = (now.as_millis() - ago).to_string().into_bytes();
+            db.execute("INSERT INTO kv VALUES ('broker.run-started', ?1)", [at])
+                .unwrap();
+        }
+        db.execute(
+            "UPDATE sessions SET state = IIF(id = ?1, ?2, ?3),
+                 data = '{\"interrupted\":{\"mid_turn\":true}}'",
+            params![id.child.as_bytes(), child_state, parent_state],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER blocked BEFORE UPDATE ON broker_delivery_turn_owners
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+        )
+        .unwrap();
+
+        let store = open(&path);
+        let import = cutover::activate_store(&store).await.unwrap();
+        let recover = || cutover::recover_generations_after_restart(&store, import, now, []);
+        assert_eq!(recover().await.unwrap(), [id], "{name}");
+        db.execute_batch("DROP TRIGGER blocked").unwrap();
+        assert_eq!(recover().await.unwrap(), [], "{name}");
+        store
+            .read_blocking(|conn| {
+                let ended = generation(conn, id)?.unwrap();
+                assert_eq!(ended.state, GenerationState::Settled, "{name}");
+                assert_eq!(ended.record.reason.as_deref(), Some("daemon_restarted"));
+                let reports = unread(conn, id.parent, None, 2)?.len();
+                assert_eq!(reports, usize::from(report), "{name}");
+                let left: bool = conn.query_row(
+                    "SELECT json_extract(data, '$.interrupted.continued') IS 1
+                     FROM sessions WHERE id = ?1",
+                    [id.child.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(left, !report, "{name}");
+                let started = crate::kv::get(conn, "broker.run-started")?.unwrap();
+                assert_eq!(started, now.as_millis().to_string().into_bytes());
+                Ok(())
+            })
+            .unwrap();
+        close(store).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_undoes_an_unused_charged_wake_and_ends_its_wait_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let reporting_child = SessionId::new();
+    drop(fixture(&path, 28, &[reporting_child]));
+    let wait = Uuid::now_v7();
+    let (store, issuer, running, turn) = charged_wait_fixture(&path, wait).await;
+    let child = running.child;
     let waiting = store
         .read_blocking(|conn| owner_snapshot(conn, child))
         .unwrap()
@@ -3578,19 +3656,15 @@ async fn restart_undoes_an_unused_charged_wake_and_restores_its_wait_once() {
         assert_eq!(errors, []);
         store
             .read_blocking(|conn| {
-                let restored = owner_snapshot(conn, child)?.unwrap();
-                assert_eq!(restored.phase, OwnerPhase::Waiting);
-                assert_eq!(restored.key.revision, reserved.key.revision + 1);
-                assert_eq!(restored.key.reservation, waiting.key.reservation);
-                assert_eq!(restored.turn, Some(turn));
-                assert_eq!(restored.wait, Some(wait));
-                assert!(!restored.slot_held);
-                assert_eq!(
-                    generation(conn, GenerationId::from(&running))?
-                        .unwrap()
-                        .state,
-                    GenerationState::Active
-                );
+                let ended = owner_snapshot(conn, child)?.unwrap();
+                assert_eq!(ended.phase, OwnerPhase::Idle);
+                assert_eq!(ended.key.revision, reserved.key.revision + 2);
+                assert_eq!((ended.turn, ended.wait), (None, None));
+                let run = generation(conn, GenerationId::from(&running))?.unwrap();
+                assert_eq!(run.state, GenerationState::Settled);
+                assert_eq!(run.record.updated_at, Timestamp(20));
+                let reason = run.record.reason.as_deref();
+                assert_eq!(reason, Some("daemon_restarted_waiting"));
                 assert_eq!(unread(conn, running.parent, None, 2)?, []);
                 let reports = unread(conn, child, None, 2)?;
                 assert_eq!(reports.len(), 1);
