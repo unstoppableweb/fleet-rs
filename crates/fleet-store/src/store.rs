@@ -1,9 +1,11 @@
 //! [`Store`]: open/migrate, the write front door, the read pool, shutdown.
 
 use std::io;
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use fleet_core::{SessionId, Timestamp, TurnId};
 use parking_lot::Mutex;
@@ -517,6 +519,7 @@ impl Store {
             readers.push(reader);
         }
 
+        let readers = ReadPool::new(readers).watch();
         let gauge = Arc::new(LoadGauge::new());
         let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let (reservation_authority, issuer_lock) = reservations.unzip();
@@ -542,7 +545,7 @@ impl Store {
             inner: Arc::new(Inner {
                 tx: Some(tx),
                 writer: Mutex::new(Some(handle)),
-                readers: ReadPool::new(readers),
+                readers,
                 fork_preparation: Arc::new(Semaphore::new(1)),
                 counters,
                 gauge,
@@ -766,15 +769,19 @@ impl Store {
     ///
     /// # Errors
     /// Whatever `f` returns, or [`StoreError::ReadTask`] if it panicked.
-    pub async fn read<R, F>(&self, f: F) -> Result<R>
+    #[track_caller]
+    pub fn read<R, F>(&self, f: F) -> impl Future<Output = Result<R>> + Send
     where
         R: Send + 'static,
         F: FnOnce(&Connection) -> Result<R> + Send + 'static,
     {
-        let lease = self.inner.readers.acquire().await?;
-        tokio::task::spawn_blocking(move || f(lease.conn()?))
-            .await
-            .map_err(|e| StoreError::ReadTask(e.to_string()))?
+        let ask = (Instant::now(), Location::caller());
+        async move {
+            let lease = self.inner.readers.acquire(ask).await?;
+            tokio::task::spawn_blocking(move || f(lease.conn()?))
+                .await
+                .map_err(|e| StoreError::ReadTask(e.to_string()))?
+        }
     }
 
     /// Synchronous [`read`](Self::read) for non-async callers and tests. Blocks
@@ -782,8 +789,10 @@ impl Store {
     ///
     /// # Errors
     /// Whatever `f` returns.
+    #[track_caller]
     pub fn read_blocking<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        let lease = self.inner.readers.acquire_blocking()?;
+        let ask = (Instant::now(), Location::caller());
+        let lease = self.inner.readers.acquire_blocking(ask)?;
         f(lease.conn()?)
     }
 
@@ -1200,6 +1209,42 @@ mod tests {
             .await
             .expect("the cancelled preparation must release the slot")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_read_pool_is_logged_once_and_once_when_it_ends() {
+        let limit = Duration::from_millis(20);
+        let dir = tempfile::tempdir().unwrap();
+        let config = StoreConfig {
+            read_pool_size: 1,
+            ..StoreConfig::default()
+        };
+        let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let held = Arc::clone(&gate);
+        let mut logged = None;
+        let mut look = |limit| store.inner.readers.look(limit, &mut logged);
+        let place = format!("store.rs:{}:", line!() + 1);
+        let mut holder = Box::pin(store.read(move |_| Ok((held.wait(), held.wait()))));
+        assert!(futures::poll!(&mut holder).is_pending());
+        gate.wait();
+        std::thread::sleep(limit);
+        let alone = look(limit);
+        let mut waiter = Box::pin(store.read(|_| Ok(())));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let seen = [look(Duration::from_secs(60)), look(limit), look(limit)];
+        gate.wait(); // Before any assertion: the closure blocks a thread.
+        holder.await.unwrap();
+        waiter.await.unwrap();
+        assert_eq!(alone, None, "no caller waits");
+        let [None, Some(line), None] = &seen else {
+            panic!("one line, after the limit: {seen:?}")
+        };
+        assert!(line.starts_with("read pool full: 1 wait;"), "{line}");
+        assert!(line.contains(&place), "{line} {place}");
+        let end = look(limit).unwrap();
+        assert!(end.starts_with("read pool was full for "), "{end}");
+        assert_eq!(look(limit), None);
     }
 }
 

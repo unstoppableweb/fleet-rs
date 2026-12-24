@@ -592,6 +592,13 @@ impl Credentials {
         (inner, status)
     }
 
+    pub(crate) fn serves_now(&self, process: ProcessIdentity, session: SessionId) -> bool {
+        let (inner, status) = self.probed_process(process);
+        let bindings = inner.processes.get(&process);
+        status == Liveness::Current
+            && bindings.is_some_and(|list| list.iter().any(|(id, _)| *id == session))
+    }
+
     /// Atomically snapshots a process's active sessions and sticky floor.
     /// Returns `None` when the identity has no history or the OS proves it is
     /// gone. An unknown lookup keeps its history and returns a `plan` floor.

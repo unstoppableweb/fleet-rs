@@ -3432,6 +3432,8 @@ that harness is gone or at its usage limit and costs no model call.
     Both replacement methods preserve approvals, even when a project selection
     includes an `extensions` list. Clients check `extensions.consent` before
     sending extension changes. The existing selection events apply (§10).
+    `list_extension_approvals` and `edit_extension_approval` require a local
+    person. The list uses a cursor (time, scope, ID) and returns up to 32 rows.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -3917,7 +3919,7 @@ that harness is gone or at its usage limit and costs no model call.
 - When the broker charges a slot for a keyed person send to a waiting
   delegate, the claim also records the receiver, key hash, input and options
   fingerprint, and turn. Both send routes check this receipt after restart.
-  A native start or exact native end confirms the original turn. Replays
+  Send keys work when delegation is enabled. A local start proves only handoff. Replays
   leave automatic resumes unchanged. An unconfirmed submission
   does not submit again. An exact undo or a definitive unsent End clears
   the stored binding. A Codex start refusal that arrives in time clears both
@@ -3926,8 +3928,27 @@ that harness is gone or at its usage limit and costs no model call.
   exists; once that receipt is gone, a freed key starts a new send.
   Otherwise the binding lasts until seven days after the turn ends, when
   the key can be reused. Without an end it does not expire. Removing the
-  receiver clears it. Ordinary originals and uncharged queue entries do
-  not create a binding.
+  receiver clears it. Ordinary starts bind at input acceptance per receiver
+  and sender (person or freshly verified agent session). For a sender Fleet
+  cannot verify at entry, the key has no effect. Later loss of verification
+  refuses the request. Check live receipts before disk and again after waits.
+  Apart from a timely Codex refusal, early release of an ordinary key needs
+  fenced recovery to prove non-submission and process exit in the same End
+  transaction. Uncharged queue entries create no binding.
+  One owner per key serializes lookup through queue publication or delivery.
+  Check for an earlier start before routing. Holds and steers bind no key.
+  Each accepted steer adds the message again, even after a restart. After End,
+  a repeat can start a turn if allowed. Both paths return a turn ID on SendTurn.
+
+  | Key state | Repeat (no new delivery except unused) | After restart |
+  |---|---|---|
+  | Unused, freed or expired | Start, steer, queue or refuse as requested | Same |
+  | Waiting for a slot | Same position and turn, or join | Uncharged: unused; charged: consult receipt |
+  | Accepted without proof | Not confirmed; check chat, do not duplicate | Same unless proved unsent |
+  | Handed off | Original turn; wait only if running | Exact end or `EndUnknown` |
+  | Different input or options | Conflict | Conflict while bound |
+
+  `EndUnknown`: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
   Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
   the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
   With an older daemon, `--wait` still waits on a repeat of an already ended turn.
@@ -6578,12 +6599,15 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | Event | Running job | Start still waiting for authority |
 | --- | --- | --- |
 | Stop | Fleet starts supervised shutdown. | Refused. |
-| Park (manual or automatic) | Continues. A new open can read retained results until they expire. | Refused for the old open. |
+| Person park or harness restart | Continues. A new open sees the same job and retained results. | Refused for the old open. |
+| Idle park, eviction or agent park | A running job blocks park until the cutoff below. | Refused if park wins. |
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
 
 The detached waiter keeps the agent job's checkout lease with both slots.
 Removal reports the checkout in use until Fleet confirms exit.
+After a fleetd crash, run `fleet status`. Check the survivor warnings for
+the PID and start time. A row marked `cannot be confirmed` is not proof.
 
 Fleet uses the base environment for session open, before harness settings,
 identity and routes. It keeps HOME, permitted owner variables and build edits.
@@ -6613,6 +6637,26 @@ Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
 command.
+
+**Agent job retention.** The pool tracks jobs by session, not harness open.
+The idle scan, eviction and agent park check the same live jobs. The actor
+checks again under the job claim that orders park against start. A running
+or unconfirmed job blocks park until 15 minutes after its time limit.
+A refused park does not cancel a fork that already captured the session.
+After a permission downgrade, Fleet closes the old command channel. If an
+exit is unconfirmed, the pool keeps the timer and tracks the waiter by
+its original epoch and job ID, separate from new requests.
+A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
+and PID once if exit is still unconfirmed. The waiter keeps the checkout
+lease and both permits. A person can still park or restart the harness.
+The worker commits a `kv` record before spawn. Its key is
+`agent-job:<session ID>:<job ID>` and its value is the start time in Unix
+milliseconds (signed little-endian 64-bit integer). It contains no command,
+environment or output. A failed spawn or a confirmed stop by the job owner
+removes the record. Other ends leave it for notice delivery. The worker
+uses the supervisor result and the first selected shutdown cause for both
+the record and the job state. This change does not enable notice delivery, change
+delegate waits or alter the park behavior of legacy `fleet bg` jobs.
 
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
@@ -11367,12 +11411,27 @@ with approvals. The store checks this in the transaction that removes it.
 
 Ordinary choices never grant or remove consent. Only an effective plugin can
 use a current approval. Removing the plugin from the selection leaves that
-approval inactive. Catalog removal clears it. A changed root or grant set, or
+approval inactive. The earlier approval stays valid, so an agent can switch
+on an approved extension. Catalog removal clears it. A changed root or grant set, or
 loss of the executable member, marks it stale until the person approves again.
 This includes changes outside the extension files and a return to old content.
 Fleet publishes the catalog and affected selections in one store batch under
 the selection lock. Each changed selection advances one generation. Sessions
 publish `session_plugins`. Projects publish `catalog_changed` for `project_plugins`.
+
+The daemon stamps added, changed, inherited and newly active approvals with
+`changed_at`, `changed_by`, the caller session if known, and the origin.
+Stored and returned stamped modes have a `stamped_` prefix. Older readers
+see an unknown mode. Requests still use only the original mode names.
+The notice reports a change but does not prove who made it.
+The list includes all matching project approvals and only matching session
+approvals with the plugin on. Missing stamps mean unknown time and unseen.
+Marking a row seen changes only the new count. Disable removes that approval
+and reports remaining session approvals for the same project and extension
+when applied to a project. Both actions check the selection generation under
+the selection lock. Project take-back also removes unpublished copies in
+the same transaction. The count includes copies published before that
+transaction. Removals do not create notices.
 
 New sessions, forks and delegated children copy only valid project approvals
 under the selection lock after admission, before opening the harness. This also
@@ -13217,8 +13276,17 @@ controller code over the stub relay.
 
 - `tracing` everywhere, structured fields, spans per session/turn; no secrets
   in fields.
+- When stderr logging is enabled, `fleet-proc` logs the agent's cleaned stderr
+  tail (16 KiB by default) once at debug level after exit. A hung agent shows
+  no stderr in the log while it runs. Run it alone in a terminal for live output.
+  Fleet matches literal environment values with at least eight non-whitespace
+  characters. If the buffer cuts through a value, up to seven trailing
+  characters can remain visible.
+  Fleet matches password-bearing URLs and their passwords as written.
 - Counters: live processes, git spawns, events/s, store batch sizes, queue
   depths, dropped/coalesced deltas, RSS. Exposed via `fleet status --metrics`.
+- An OS thread of the store warns when the read pool is full for more than 2 s,
+  and when that ends. The line names each holder's code place and times.
 - D5 delivery gauges in `daemon_status.counters`: `canopy.signals_sent`
   (accepted POSTs), `canopy.signals_dropped` (bounded queues or invalidated
   generations), `canopy.signals_failed` (terminal failures), and

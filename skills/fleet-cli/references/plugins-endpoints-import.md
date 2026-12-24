@@ -20,6 +20,7 @@ fleet plugin list                                      # the same catalog (SOURC
 fleet plugin skills ud-rust                            # skills, commands, agents, MCP servers and extension
 fleet plugin update ud-rust                            # re-read from its recorded source (--all for every plugin)
 fleet plugin usage ud-rust                             # which project defaults and sessions select it
+fleet plugin approvals                                # local person only, all current approvals, newest first
 fleet plugin rm ud-rust                                # also removes it from every selection
 ```
 
@@ -111,6 +112,10 @@ The person can use these repeatable flags on `fleet session plugins` and
   makes an approval stale. Review the current member before enabling it again.
 
 For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
+`fleet plugin approvals` reads all pages without marking rows seen. It shows the
+time, caller class and source. Text shows session IDs beside titles. JSON puts
+the known requesting session ID in `approval.session`. The notice reports a change but
+does not prove who made it. A project change does not revoke session copies.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals

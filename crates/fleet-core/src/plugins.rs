@@ -198,28 +198,123 @@ pub enum ExtensionMode {
     Declared,
     ToolsOnly,
     PanelOnly,
+    StampedDeclared,
+    StampedToolsOnly,
+    StampedPanelOnly,
     #[serde(untagged)]
     Unknown(String),
 }
 
 impl ExtensionMode {
+    pub fn mark_stamped(&mut self) {
+        match self {
+            Self::Declared => *self = Self::StampedDeclared,
+            Self::ToolsOnly => *self = Self::StampedToolsOnly,
+            Self::PanelOnly => *self = Self::StampedPanelOnly,
+            _ => {}
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Declared => "declared",
-            Self::ToolsOnly => "tools_only",
-            Self::PanelOnly => "panel_only",
+            Self::Declared | Self::StampedDeclared => "declared",
+            Self::ToolsOnly | Self::StampedToolsOnly => "tools_only",
+            Self::PanelOnly | Self::StampedPanelOnly => "panel_only",
             Self::Unknown(_) => "unknown",
         }
     }
 
     fn permits(&self, grants: &[String]) -> bool {
         match self {
-            Self::Declared => true,
-            Self::ToolsOnly => grants.iter().any(|grant| grant == "tools"),
-            Self::PanelOnly => grants.iter().any(|grant| grant == "ui.session_panel"),
+            Self::Declared | Self::StampedDeclared => true,
+            Self::ToolsOnly | Self::StampedToolsOnly => grants.iter().any(|grant| grant == "tools"),
+            Self::PanelOnly | Self::StampedPanelOnly => {
+                grants.iter().any(|grant| grant == "ui.session_panel")
+            }
             Self::Unknown(_) => false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalStamp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<ProjectId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<CompactString>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CompactString>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub seen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalScope {
+    Project(ProjectId),
+    Session(SessionId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalKey {
+    pub scope: ApprovalScope,
+    pub id: CompactString,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    Seen,
+    Disable,
+}
+
+pub type ApprovalCursor = (Option<Timestamp>, ApprovalScope, CompactString);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRow {
+    pub key: ApprovalKey,
+    pub approval: ExtensionConsent,
+    pub enabled: bool,
+    pub scope_label: String,
+    pub requester: Option<String>,
+}
+
+impl fmt::Display for ApprovalRow {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = &self.scope_label;
+        let state = if self.enabled { "on" } else { "off" };
+        let stamp = &self.approval.stamp;
+        let time = stamp
+            .changed_at
+            .map_or_else(|| "unknown time".to_owned(), Timestamp::utc);
+        let actor = stamp.changed_by.as_deref().unwrap_or("unknown");
+        let name = self.requester.as_deref().unwrap_or("untitled");
+        let session = stamp
+            .session
+            .map(|id| format!(" {name} {id}"))
+            .unwrap_or_default();
+        let origin = stamp.origin.as_deref().unwrap_or("unknown");
+        let new = if stamp.seen { "" } else { "new: " };
+        write!(
+            formatter,
+            "{new}{} ({}, {state}) · {scope} · {time} · {actor}{session} · {origin}",
+            crate::source::clean_label_with_limit(&self.key.id, MAX_NAME_LEN),
+            self.approval.mode.as_str()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPage {
+    pub rows: Vec<ApprovalRow>,
+    pub next: Option<ApprovalCursor>,
+    pub unseen: usize,
 }
 
 /// The member and full grant set the person reviewed, independent of plugin selection.
@@ -231,6 +326,8 @@ pub struct ExtensionConsent {
     pub mode: ExtensionMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    #[serde(flatten)]
+    pub stamp: ApprovalStamp,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -256,11 +353,32 @@ impl ExtensionConsent {
 }
 
 fn strict_consent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ExtensionConsent, D::Error> {
-    let consent = ExtensionConsent::deserialize(de)?;
-    if !consent.is_supported() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Review {
+        id: CompactString,
+        digest: String,
+        grants: Vec<String>,
+        mode: ExtensionMode,
+        #[serde(default)]
+        stale: bool,
+    }
+    let review = Review::deserialize(de)?;
+    if !matches!(
+        review.mode,
+        ExtensionMode::Declared | ExtensionMode::ToolsOnly | ExtensionMode::PanelOnly
+    ) {
         return Err(serde::de::Error::custom("unsupported extension approval"));
     }
-    Ok(consent)
+    Ok(ExtensionConsent {
+        id: review.id,
+        digest: review.digest,
+        grants: review.grants,
+        mode: review.mode,
+        stale: review.stale,
+        stamp: ApprovalStamp::default(),
+        extra: serde_json::Map::new(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

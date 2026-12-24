@@ -628,6 +628,7 @@ impl Env {
         worktrees: Arc<WorktreeService>,
     ) -> Arc<Self> {
         let limits = deps.limits.current();
+        let jobs = super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown);
         Arc::new(Self {
             admission: Admission {
                 live: LivePool::new(limits.max_live_sessions),
@@ -637,11 +638,11 @@ impl Env {
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
             tab_reads: Mutex::default(),
-            jobs: super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown),
+            index: Index::with_jobs(jobs.clone()),
+            jobs,
             deps,
             drivers,
             worktrees,
-            index: Index::default(),
             counters: Counters::default(),
             turn_signal_tap: super::TurnSignalTap::default(),
             ingest_tap: super::IngestTap::default(),

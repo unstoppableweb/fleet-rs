@@ -3603,6 +3603,117 @@ fn scripted(script: Script, resume: bool) -> DriverRegistry {
     DriverRegistry::new().with(Arc::new(ScriptedDriver { script, resume }))
 }
 
+#[tokio::test]
+async fn acp_stderr() {
+    agent_stderr(HarnessKind::Acp, "acp").await;
+}
+
+#[tokio::test]
+async fn claude_stderr() {
+    agent_stderr(HarnessKind::Claude, "claude").await;
+}
+
+#[tokio::test]
+async fn codex_stderr() {
+    agent_stderr(HarnessKind::Codex, "codex").await;
+}
+
+fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("off,fleet_proc::stderr=debug")
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(log).unwrap())
+            .finish(),
+    )
+}
+
+#[tokio::test]
+async fn killed_child_logs_stderr_once_at_exit() {
+    let root = TempDir::new().unwrap();
+    let log = root.path().join("debug");
+    let _trace = trace_stderr(&log);
+    let spec = fleet_proc::SpawnSpec::new("/bin/sh")
+        .args(["-c", "echo lavender >&2; read gate"])
+        .set_env("DYE", "lavender")
+        .label("gated");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    wait_for("stderr drained", || async {
+        child.stderr_tail().ends_with('\n').then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read(&log).unwrap(), [] as [u8; 0]);
+    child.kill_tree().unwrap();
+    child.wait().await.unwrap();
+    let text = std::fs::read_to_string(log).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("child=gated") && text.contains("[value of DYE]"));
+    assert!(!text.contains("lavender"));
+}
+
+async fn agent_stderr(kind: HarnessKind, name: &str) {
+    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
+    use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+    use fleet_harness_codex::{CodexConfig, CodexDriver};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary = cwd.path().join(name);
+    crate::steer_agent::install_steering_fixture(&binary);
+    std::fs::write(cwd.path().join("crash"), []).unwrap();
+    let log = cwd.path().join("debug");
+    let _trace = trace_stderr(&log);
+    let supervisor = Supervisor::new();
+    let driver: Arc<dyn HarnessDriver> = match kind {
+        HarnessKind::Acp => {
+            let agent = AcpAgentConfig::new("mock", binary).with_test_request_window(16, 64 * 1024);
+            Arc::new(AcpDriver::new(AcpDriverConfig::new().agent(agent)))
+        }
+        HarnessKind::Claude => Arc::new(ClaudeDriver::new(
+            ClaudeConfig::with_binary(binary),
+            supervisor.clone(),
+        )),
+        HarnessKind::Codex => Arc::new(CodexDriver::with_supervisor(
+            CodexConfig {
+                binary,
+                ..Default::default()
+            },
+            supervisor.clone(),
+        )),
+        HarnessKind::Fake => unreachable!(),
+    };
+    let color = "violet\nindigo\npink";
+    let config = DaemonConfig {
+        agent_env: vec![("FIXTURE_COLOR".into(), Some(color.into()))],
+        ..Default::default()
+    };
+    let drivers = DriverRegistry::new().with(driver);
+    let kernel =
+        fleet_daemon::test_support::open(Paths::new(home.path()), config, drivers, supervisor)
+            .await
+            .unwrap();
+    let rig = Rig { kernel, home, cwd };
+    let mut request = rig.req((kind == HarnessKind::Acp).then_some("mock"), None);
+    request.harness.kind = kind;
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    let mut sub = rig.subscribe();
+    rig.send(session.id, "go").await.unwrap();
+    let events = collect_until(&mut sub, |label| label.starts_with("turn_ended:failed")).await;
+    let items = rig.items(session.id).await;
+    rig.kernel.shutdown().await;
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    for text in [format!("{:?}", events.last()), format!("{items:?}"), log] {
+        assert!(text.contains("fatal [value of FIXTURE_COLOR]"), "{name}");
+        assert!(!color.lines().any(|part| text.contains(part)));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn harness_crash_mid_turn_fails_the_turn_and_parks_if_resumable() {
     let rig = rig_with(limits(8, 4), scripted(Script::CrashInTurn, true)).await;
@@ -7139,6 +7250,61 @@ async fn disconnect_never_replays_a_held_message() {
 }
 
 #[tokio::test]
+async fn keyed_send_requires_the_same_live_sender() {
+    use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+    use fleet_protocol::request::RequestMeta;
+
+    let probe = Arc::new(Probe::default());
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let session = guard_rig(&rig).await.0.id;
+    let mut person = hold_person();
+    person.meta = RequestMeta::idempotent("shared");
+    let owner = rig.create(None, None).await;
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let credentials = &rig.kernel.deps.credentials;
+    let binding = credentials.bind_process(pid, start_time, owner.id, PermissionMode::Ask);
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(owner.id),
+        harness: Some(ProcessIdentity { pid, start_time }),
+        evidence: Evidence::Tree,
+    });
+    let request = || hold_request(session, TurnInput::text("same"));
+    let start = async |caller: &RequestCtx| {
+        let reply = rig.kernel.handle(caller, request()).await.unwrap();
+        let ResponseBody::TurnStarted { turn } = reply else {
+            panic!()
+        };
+        hold_start_event(&probe, session, turn).await;
+        finish_fork_source_turn(&rig.kernel, &probe, session, turn).await;
+        turn
+    };
+    let mut turns = Vec::new();
+    for caller in [&person, &agent] {
+        let turn = start(caller).await;
+        turns.push(turn);
+        let replay = rig.kernel.handle(caller, request()).await.unwrap();
+        assert!(matches!(replay, ResponseBody::TurnStarted { turn: id } if id == turn));
+    }
+    assert_ne!(turns[0], turns[1]);
+    drop(binding);
+    let mut credential = agent.clone();
+    credential.meta = RequestMeta::idempotent("unused");
+    credential.caller = Caller::Session(SessionCaller {
+        session: Some(owner.id),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    for caller in [&agent, &agent, &credential, &credential] {
+        let turn = start(caller).await;
+        assert!(!turns.contains(&turn));
+        turns.push(turn);
+    }
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 6);
+}
+
+#[tokio::test]
 async fn send_without_hold_is_unchanged() {
     use fleet_core::Change;
     use fleet_core::attachment::AttachmentRequest;
@@ -8382,13 +8548,19 @@ async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
     sqlite
         .execute_batch("DROP TRIGGER reject_confirmation")
         .unwrap();
+    reaffirm_checked_generation(&rig.kernel, id, revision).await;
+}
+
+async fn reaffirm_checked_generation(kernel: &Kernel, id: SessionId, revision: RequestId) {
+    let ctx = hold_person();
+    let sessions = &kernel.sessions;
     let request = || RequestBody::ReaffirmModelChoice { id, revision };
     // A reaffirmation parks only the session generation it checked.
     let (reached, release) = sessions.close_pauses().observed.arm(id);
-    let reaffirm = Box::pin(rig.kernel.handle(&ctx, request()));
+    let reaffirm = Box::pin(kernel.handle(&ctx, request()));
     let replace = Box::pin(async {
         reached.await.unwrap();
-        rig.kernel.handle(&ctx, request()).await.unwrap();
+        kernel.handle(&ctx, request()).await.unwrap();
         sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
         assert!(sessions.is_live(id), "the later session is live");
         release.send(()).unwrap();
@@ -16110,12 +16282,31 @@ mod leases {
         use fleet_protocol::response::JobStatus;
 
         enum Race {
+            Retention,
+            Restart,
+            Reaffirm,
+            Fork,
             DelayedReap,
             CloseRead,
             ReplaceRead,
             LowerStop,
             CloseStart,
             ShareTree,
+        }
+
+        #[tokio::test]
+        async fn settings_restart_keeps_the_job_and_parent_stop_ends_it() {
+            Box::pin(exercise(Race::Restart)).await;
+        }
+
+        #[tokio::test]
+        async fn reaffirmation_keeps_the_job_and_checks_the_generation() {
+            Box::pin(exercise(Race::Reaffirm)).await;
+        }
+
+        #[tokio::test]
+        async fn refused_park_preserves_a_captured_fork() {
+            Box::pin(exercise(Race::Fork)).await;
         }
 
         #[tokio::test]
@@ -16288,15 +16479,31 @@ mod leases {
                 orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
                 ..SupervisorConfig::default()
             });
-            let drivers = fake(FakeConfig::default());
-            let rig = wt_rig_with_supervisor(limits(8, 4), drivers, supervisor.clone()).await;
+            let probe = matches!(race, Race::Reaffirm).then(|| Arc::new(Probe::default()));
+            let (drivers, limits) = match &probe {
+                Some(probe) => (probe_registry(probe, true), limits(1, 1)),
+                None => (fake(FakeConfig::default()), limits(8, 4)),
+            };
+            let rig = wt_rig_with_supervisor(limits, drivers, supervisor.clone()).await;
             let kernel = &rig.kernel;
             let person = RequestCtx::internal();
             let mut req = rig.create_in_worktree(None);
             req.permission_mode = Some(PermissionMode::FullAccess);
             let first = kernel.sessions.create(&person, req.clone()).await.unwrap();
-            let owner = first.id;
-            let other = kernel.sessions.create(&person, req).await.unwrap().id;
+            let other = first.id;
+            let owner = if probe.is_some() {
+                first
+            } else if matches!(race, Race::Restart) {
+                req.model = Some("fake-deep".into());
+                kernel
+                    .sessions
+                    .create_child(&person, other, req)
+                    .await
+                    .unwrap()
+            } else {
+                kernel.sessions.create(&person, req).await.unwrap()
+            }
+            .id;
             let pid = std::process::id();
             let start_time = fleet_proc::process_start_time(pid).unwrap();
             let root = ProcessIdentity { pid, start_time };
@@ -16309,7 +16516,8 @@ mod leases {
             });
             let cwd = rig.path.join("subdir");
             std::fs::create_dir(&cwd).unwrap();
-            let short = matches!(race, Race::DelayedReap | Race::CloseRead | Race::CloseStart);
+            let delayed = matches!(race, Race::DelayedReap | Race::Fork);
+            let short = delayed || matches!(race, Race::CloseRead | Race::CloseStart);
             let input = if short { "/dev/null" } else { "gate" };
             let start = |dir: &Path| BackgroundCommand::Start {
                 argv: vec!["/bin/cat".into(), input.into()],
@@ -16325,7 +16533,7 @@ mod leases {
                     .is_err()
             );
             assert!(run(start(&cwd)).await.is_err());
-            let _binding =
+            let binding =
                 credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
             if matches!(race, Race::CloseStart) {
                 let sibling = kernel
@@ -16344,28 +16552,168 @@ mod leases {
             }
             let mut fifo = Command::new("/usr/bin/mkfifo");
             assert!(fifo.arg(cwd.join("gate")).status().unwrap().success());
+            if matches!(race, Race::Retention) {
+                kernel.sessions.park(other).await.unwrap();
+                Box::pin(retention(&rig, &agent, owner, &cwd, &supervisor)).await;
+                return;
+            }
             let pauses = kernel.sessions.close_pauses();
             let (request, pause) = if matches!(race, Race::CloseStart) {
                 (start(&cwd), pauses.job_start.as_ref())
             } else {
-                let delay = matches!(race, Race::DelayedReap)
-                    .then(|| kernel.sessions.delay_next_job_reap());
+                let delay = delayed.then(|| kernel.sessions.delay_next_job_reap());
                 let job = run(start(&cwd)).await.unwrap();
                 assert_eq!(job.status, JobStatus::Running);
                 let get = || run(BackgroundCommand::Get(job.id.clone()));
+                if let Some(probe) = probe {
+                    use fleet_core::Change::{Keep, Set};
+                    let sessions = &kernel.sessions;
+                    let mut ctx = person.clone();
+                    ctx.meta.deadline_ms = Some(1_000);
+                    let next = sessions.create(&ctx, rig.create_in_worktree(None)).await;
+                    assert_eq!(next.unwrap_err().code, ErrorCode::ResourceExhausted);
+                    assert_eq!(sessions.stats().evictions, 0);
+                    probe.fault.store(true, Ordering::Relaxed);
+                    let model = Set("unknown-result".into());
+                    let result = sessions
+                        .update_settings_as(true, owner, model, Keep, None, None)
+                        .await;
+                    assert!(result.is_err());
+                    probe.fault.store(false, Ordering::Relaxed);
+                    let row = sessions.get(owner).await.unwrap();
+                    let revision = row.model_choice_attempt().unwrap().intent.revision;
+                    Box::pin(reaffirm_checked_generation(kernel, owner, revision)).await;
+                    assert_eq!(get().await.unwrap().status, JobStatus::Running);
+                    kernel.shutdown().await;
+                    return;
+                }
+                if matches!(race, Race::Restart) {
+                    use fleet_core::Change::{Keep, Reset};
+                    let sessions = &kernel.sessions;
+                    let park = || RequestBody::ParkSession { id: owner };
+                    let refusal = kernel.handle(&agent, park()).await.unwrap_err().message;
+                    for part in [&job.id[..], "--stop", "session stop", "ends the job"] {
+                        assert!(refusal.contains(part), "{refusal}");
+                    }
+                    kernel.handle(&hold_person(), park()).await.unwrap();
+                    assert_eq!(supervisor.live_count(), 1);
+                    sessions
+                        .resume(&hold_person(), owner, StopScope::Session)
+                        .await
+                        .unwrap();
+                    assert_eq!(get().await.unwrap().status, JobStatus::Running);
+                    assert!(sessions.park(owner).await.is_err());
+                    sessions
+                        .update_settings(owner, Reset, Keep, None, None)
+                        .await
+                        .unwrap();
+                    let (opened, release) = sessions.reopen_opened_pause().arm(owner);
+                    let mut events = kernel
+                        .bus()
+                        .subscribe(SubscriptionFilter::default(), None)
+                        .unwrap();
+                    let send = async {
+                        sessions
+                            .send_turn(&hold_person(), owner, TurnInput::text("after reset"))
+                            .await
+                            .unwrap();
+                        collect_until(&mut events, |label| label == "turn_ended:completed").await;
+                    };
+                    tokio::time::timeout(WAIT, async {
+                        tokio::join!(Box::pin(send), async {
+                            opened.await.unwrap();
+                            assert_eq!(supervisor.live_count(), 1);
+                            release.send(()).unwrap();
+                        });
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(get().await.unwrap().status, JobStatus::Running);
+                    assert!(
+                        kernel
+                            .handle(&agent, park())
+                            .await
+                            .unwrap_err()
+                            .message
+                            .contains(&job.id)
+                    );
+                    drop(binding);
+                    let _parent = credentials.bind_process(
+                        pid,
+                        start_time,
+                        other,
+                        PermissionMode::FullAccess,
+                    );
+                    agent.caller = Caller::Session(SessionCaller {
+                        session: Some(other),
+                        harness: Some(root),
+                        evidence: Evidence::Tree,
+                    });
+                    kernel
+                        .handle(
+                            &agent,
+                            RequestBody::StopSession {
+                                id: owner,
+                                scope: StopScope::Session,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(supervisor.live_count(), 0);
+                    kernel.shutdown().await;
+                    return;
+                }
                 let started = Instant::now();
                 while short && get().await.unwrap().status == JobStatus::Running {
                     assert!(started.elapsed() < WAIT);
                 }
                 if let Some(release) = delay {
+                    use fleet_core::Change::Keep;
                     assert_eq!(get().await.unwrap().status, JobStatus::ReapUnconfirmed);
                     kernel.sessions.park(other).await.unwrap();
-                    kernel.sessions.park(owner).await.unwrap();
+                    assert!(kernel.sessions.park(owner).await.is_err());
+                    let sessions = &kernel.sessions;
+                    if matches!(race, Race::Fork) {
+                        let (idle, proceed) = sessions.turn_idle_pause().arm(owner);
+                        sessions
+                            .send_turn(&person, owner, TurnInput::text("history"))
+                            .await
+                            .unwrap();
+                        tokio::time::timeout(WAIT, idle).await.unwrap().unwrap();
+                        proceed.send(()).unwrap();
+                        let (captured, resume) = sessions.fork_copy_pause().arm(owner);
+                        let (child, ()) =
+                            tokio::join!(Box::pin(sessions.fork(&person, owner)), async {
+                                tokio::time::timeout(WAIT, captured).await.unwrap().unwrap();
+                                let error = sessions.park(owner).await.unwrap_err();
+                                assert!(error.message.contains(&job.id));
+                                resume.send(()).unwrap();
+                            });
+                        release.send(()).unwrap();
+                        child.unwrap();
+                        kernel.shutdown().await;
+                        return;
+                    }
+                    sessions
+                        .update_settings(owner, Keep, Keep, Some(PermissionMode::Ask), None)
+                        .await
+                        .unwrap();
+                    let error = sessions.park(owner).await.unwrap_err();
+                    assert!(error.message.contains(&job.id));
+                    kernel
+                        .handle(&hold_person(), RequestBody::ParkSession { id: owner })
+                        .await
+                        .unwrap();
                     assert_eq!(rig.leases(), 1);
                     let error = rig.remove(false).await.unwrap_err();
                     assert!(error.message.contains("in use"));
                     release.send(()).unwrap();
                     rig.wait_leases(0).await;
+                    sessions
+                        .resume(&hold_person(), owner, StopScope::Session)
+                        .await
+                        .unwrap();
+                    sessions.park(owner).await.unwrap();
                     kernel.shutdown().await;
                     return;
                 }
@@ -16397,7 +16745,13 @@ mod leases {
                         tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
                         return (extra, replacement);
                     }
-                    Race::DelayedReap => unreachable!(),
+                    Race::DelayedReap
+                    | Race::Fork
+                    | Race::Restart
+                    | Race::Retention
+                    | Race::Reaffirm => {
+                        unreachable!()
+                    }
                     Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
                     Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
                     Race::ShareTree => {
@@ -16424,6 +16778,128 @@ mod leases {
                 usize::from(!matches!(race, Race::CloseStart | Race::CloseRead))
             );
             kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn job_park_check_survives_harness_updates_and_ends_before_record_expiry() {
+            Box::pin(exercise(Race::Retention)).await;
+        }
+
+        async fn retention(
+            rig: &WtRig,
+            agent: &RequestCtx,
+            owner: SessionId,
+            dir: &Path,
+            supervisor: &Supervisor,
+        ) {
+            let sessions = &rig.kernel.sessions;
+            let call = |command| rig.kernel.run_background_command(agent, command);
+            let start = |argv, cwd| BackgroundCommand::Start {
+                argv,
+                cwd,
+                path: None,
+                timeout: None,
+            };
+            let records = || {
+                rig.kernel.deps.store.read(move |conn| {
+                    fleet_store::kv::entries_with_prefix(conn, &format!("agent-job:{owner}:"))
+                })
+            };
+            {
+                let database =
+                    rusqlite::Connection::open(Paths::new(rig.tmp.path().join("fleet")).db)
+                        .unwrap();
+                database
+                    .execute_batch(
+                        "CREATE TRIGGER reject_job BEFORE INSERT ON kv WHEN NEW.key GLOB 'agent-job:*'
+                     BEGIN SELECT RAISE(ABORT, 'job write refused'); END;",
+                    )
+                    .unwrap();
+                let before = supervisor.spawned_total();
+                assert!(
+                    call(start(vec!["/usr/bin/true".into()], dir.to_owned()))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(supervisor.spawned_total(), before);
+                assert_eq!(records().await.unwrap(), Vec::new());
+                database.execute_batch("DROP TRIGGER reject_job").unwrap();
+            }
+            let blocked = || start(vec!["/bin/cat".into(), "gate".into()], dir.to_owned());
+            let (observed, release) = sessions.close_pauses().observed.arm(owner);
+            let launch = async {
+                observed.await.unwrap();
+                let job = call(blocked()).await.unwrap();
+                release.send(()).unwrap();
+                job
+            };
+            let (park, first) =
+                tokio::time::timeout(WAIT, async { tokio::join!(sessions.park(owner), launch) })
+                    .await
+                    .unwrap();
+            assert!(park.is_err());
+            let second = call(blocked()).await.unwrap();
+            assert_eq!(records().await.unwrap().len(), 2);
+            let mut events = rig
+                .kernel
+                .bus()
+                .subscribe(SubscriptionFilter::default(), None)
+                .unwrap();
+            for text in ["!background shell another", "!background clear"] {
+                sessions
+                    .send_turn(&RequestCtx::internal(), owner, TurnInput::text(text))
+                    .await
+                    .unwrap();
+                collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            }
+            assert_eq!(sessions.get(owner).await.unwrap().background, Vec::new());
+            assert_eq!(sessions.run_idle_park().await, 0);
+            assert!(sessions.park(owner).await.is_err());
+            let finished = async |id: String| {
+                let started = Instant::now();
+                loop {
+                    let status = call(BackgroundCommand::Get(id.clone()))
+                        .await
+                        .unwrap()
+                        .status;
+                    if status != JobStatus::Running {
+                        break status;
+                    }
+                    assert!(started.elapsed() < WAIT);
+                }
+            };
+            for (index, job) in [second, first].into_iter().enumerate() {
+                call(BackgroundCommand::Stop(job.id.clone())).await.unwrap();
+                assert_eq!(finished(job.id).await, JobStatus::Stopped);
+                assert_eq!(records().await.unwrap().len(), 1 - index);
+                if index == 0 {
+                    assert!(sessions.park(owner).await.is_err());
+                }
+            }
+            let quick = call(start(
+                vec!["/bin/echo".into(), "untrusted-output".into()],
+                dir.to_owned(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(quick.status, JobStatus::Running);
+            assert_eq!(finished(quick.id.clone()).await, JobStatus::Exited(0));
+            assert_eq!(
+                call(BackgroundCommand::Stop(quick.id.clone()))
+                    .await
+                    .unwrap()
+                    .status,
+                JobStatus::Exited(0)
+            );
+            let rows = records().await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, format!("agent-job:{owner}:{}", quick.id));
+            assert_eq!(rows[0].1.len(), 8);
+            sessions.park(owner).await.unwrap();
+            assert_eq!(records().await.unwrap(), rows);
+            assert!(call(blocked()).await.is_err());
+            assert_eq!(supervisor.live_count(), 0);
+            rig.kernel.shutdown().await;
         }
     }
 

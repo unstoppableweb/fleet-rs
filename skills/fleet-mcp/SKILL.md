@@ -447,6 +447,10 @@ Create and change things:
   the old process still exists. If the session was the last one on that
   app-server, the park waits for it to stop; if fleet cannot confirm the
   stop, the park fails and the session becomes `failed`.
+  If an agent job prevents park, the conflict names the job ID. Wait for the
+  job to exit, then retry. At the time limit, Fleet tries to stop the job.
+  An authorized caller can use `fleet_session_stop` to stop the whole
+  session and request that its jobs stop.
 - `fleet_session_interrupt` - stop the running turn; the session stays usable.
 - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
@@ -1026,17 +1030,25 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
-Once the broker assigns a slot to a waiting delegate's send, the same key
+Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
+For ordinary starts, reuse `idempotency_key` with the same receiver, person
+or verified agent session, input and options. For a sender Fleet cannot verify,
+the key has no effect. Holds and steers do not bind keys. Each accepted steer
+adds the message again. The turn ID alone does not distinguish a start from a steer.
+Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
-before using a new key. Changing the input conflicts while the key is
+first. Do not send a duplicate. Changing the input conflicts while the key is
 bound. If Codex refuses the start of the turn in time, the key is free
 immediately. A late refusal, or one from an ACP agent, does not free it
 immediately. Otherwise, if Fleet proves nothing was submitted, the key is
 reusable once the live receipt expires or the daemon restarts.
 "Started" does not mean that the agent accepted the turn: set `wait: true`
 or read how the turn ended.
-The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
+On a repeated start, `wait` follows only a running turn. A known end returns
+its outcome immediately; `end_unknown` indicates handoff, not proof that the agent ran the turn.
+A reply is included only if it belongs to that turn.
+An older daemon can still time out on a repeat of an ended turn.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:

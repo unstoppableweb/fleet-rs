@@ -982,6 +982,39 @@ async fn idle_connections_lose_their_lease() {
     d.finish().await;
 }
 
+/// Every read connection of the store is taken. A status still answers, so the
+/// connection goes on and its lease can be renewed.
+#[tokio::test]
+async fn status_answers_while_the_store_is_busy() {
+    let d = start().await;
+    let mut c = d.client().await;
+    assert!(c.call(RequestBody::DaemonStatus).await.is_ok());
+    let (taken, mut all) = tokio::sync::mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (store, taken, held) = (d.kernel.deps.store.clone(), taken.clone(), held.clone());
+        tokio::spawn(async move {
+            store
+                .read(move |_| {
+                    let _ = taken.send(());
+                    // Ends when the test drops `release`.
+                    let _ = held.lock().map(|held| held.recv());
+                    Ok(())
+                })
+                .await
+        });
+        all.recv().await.unwrap();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), c.call(RequestBody::DaemonStatus));
+    let Ok(Ok(ResponseBody::DaemonStatus(status))) = status.await else {
+        panic!("the status waits for the store");
+    };
+    assert_eq!(status.counters.projects, 0);
+    drop(release);
+    d.finish().await;
+}
+
 // -- subscriptions -----------------------------------------------------------
 
 #[tokio::test]
@@ -1306,6 +1339,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("clear_mcp_server_secret", Routing),
         // 3. Code that loads into the person's sessions.
         ("add_plugin", Code),
+        ("list_extension_approvals", Code),
+        ("edit_extension_approval", Code),
         ("remove_plugin", Code),
         ("update_plugin", Code),
         ("add_marketplace", Code),

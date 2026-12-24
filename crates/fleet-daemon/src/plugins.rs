@@ -39,7 +39,8 @@ use data_encoding::HEXLOWER;
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
-    CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MAX_ENABLED_PLUGINS,
+    ApprovalAction, ApprovalKey, ApprovalScope, ApprovalStamp, CatalogEffect,
+    EXTENSION_WARNING_PREFIX, ExtensionChange, ExtensionConsent, MAX_ENABLED_PLUGINS,
     MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry, PluginExtension,
     PluginInventory, PluginLayoutKind, PluginMcpServer, PluginMember, PluginPatch, PluginPreview,
     PluginSelection, PluginSource, PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
@@ -64,6 +65,50 @@ use crate::catalog_events::CatalogEvents;
 use crate::catalog_events::batched;
 use crate::config::{Paths, PluginsConfig};
 use crate::error::{ServiceError, ServiceResult};
+
+tokio::task_local! {
+    static SOURCE: (&'static str, Option<SessionId>, &'static str);
+}
+
+pub(crate) fn attributed<F: Future>(
+    ctx: &crate::ctx::RequestCtx,
+    parent: Option<SessionId>,
+    origin: &'static str,
+    work: F,
+) -> impl Future<Output = F::Output> {
+    let session = parent.or_else(|| ctx.caller.session().copied());
+    let caller = if parent.is_some() {
+        "session"
+    } else {
+        ctx.caller.kind()
+    };
+    let source = (caller, session, origin);
+    SOURCE.scope(source, work)
+}
+
+fn stamp(approval: &mut ExtensionConsent, previous: Option<&ExtensionConsent>, activated: bool) {
+    if let Some(old) = previous {
+        approval.stamp.clone_from(&old.stamp);
+        if old.stamp.changed_at.is_some() {
+            approval.mode.mark_stamped();
+        }
+        if !activated && approval == old {
+            return;
+        }
+    }
+    let (caller, session, origin) = SOURCE
+        .try_with(|source| *source)
+        .unwrap_or(("internal", None, "catalog"));
+    approval.mode.mark_stamped();
+    approval.stamp = ApprovalStamp {
+        inherited_from: None,
+        changed_at: Some(Timestamp::now()),
+        changed_by: Some(caller.into()),
+        session,
+        origin: Some(origin.into()),
+        seen: false,
+    };
+}
 
 /// Longest accepted plugin name.
 const MAX_PLUGIN_NAME: usize = 128;
@@ -722,6 +767,7 @@ impl PluginService {
                 for approval in &mut selection.extensions {
                     if approval.id == name && !approval.stale && !approval.matches(entry) {
                         approval.stale = true;
+                        stamp(approval, None, false);
                         changed = true;
                     }
                 }
@@ -1385,6 +1431,10 @@ impl PluginService {
             }
             None => Vec::new(),
         };
+        for approval in &mut record.selection.extensions {
+            stamp(approval, None, false);
+            approval.stamp.inherited_from = project;
+        }
         if record.selection == PluginSelection::none() {
             return Ok(());
         }
@@ -1448,7 +1498,7 @@ impl PluginService {
                     .await?;
             }
         }
-        let next = change.apply(current);
+        let mut next = change.apply(current);
         if next.enabled == current.enabled
             && next.disabled_skills == current.disabled_skills
             && next.mcp_servers == current.mcp_servers
@@ -1459,7 +1509,94 @@ impl PluginService {
         } else {
             self.validate(&next).await?;
         }
+        for approval in &mut next.extensions {
+            let old = current.consent(&approval.id);
+            let activated = target.is_some()
+                && !current.is_enabled(&approval.id)
+                && next.enabled.contains(&approval.id)
+                && !approval.stale
+                && approval.matches(&self.get(&approval.id).await?);
+            stamp(approval, old, activated);
+        }
         Ok(next)
+    }
+
+    pub(crate) async fn edit_approval(
+        &self,
+        key: ApprovalKey,
+        action: ApprovalAction,
+    ) -> ServiceResult<String> {
+        let guard = self.selection_lock.lock().await;
+        let scope = match key.scope {
+            ApprovalScope::Project(id) => SelectionScope::Project(id),
+            ApprovalScope::Session(id) => SelectionScope::Session(id),
+        };
+        let conflict = || ServiceError::conflict("The approval changed. Refresh the list.");
+        let mut record = self
+            .db
+            .read(move |conn| fleet_store::plugins::selection(conn, scope))
+            .await?
+            .filter(|row| row.generation == key.generation)
+            .ok_or_else(conflict)?;
+        let selection = &mut record.selection;
+        let index = selection
+            .extensions
+            .iter()
+            .position(|item| item.id == key.id)
+            .ok_or_else(conflict)?;
+        if matches!(scope, SelectionScope::Session(_)) && !selection.is_enabled(&key.id)
+            || !selection.extensions[index].matches(&self.get(&key.id).await?)
+        {
+            return Err(conflict());
+        }
+        match action {
+            ApprovalAction::Seen => selection.extensions[index].stamp.seen = true,
+            ApprovalAction::Disable => {
+                selection.extensions.remove(index);
+                record.generation = record.generation.checked_add(1).ok_or_else(conflict)?;
+            }
+        }
+        if action == ApprovalAction::Seen {
+            let write = WriteCmd::UpdatePluginSelection {
+                scope,
+                record,
+                required: true,
+            };
+            self.db.write(write).await?;
+        } else {
+            self.save_selection(scope, record, true).await?;
+        }
+        let message = match (action, scope) {
+            (ApprovalAction::Seen, _) => "Marked as seen".to_owned(),
+            (_, SelectionScope::Session(_)) => "Session approval disabled".to_owned(),
+            (_, SelectionScope::Project(project)) => {
+                let count = self
+                    .db
+                    .read(move |conn| {
+                        fleet_store::plugins::session_approval_count(conn, project, &key.id)
+                    })
+                    .await;
+                let remaining = count.map_or_else(
+                    |_| "Could not count remaining session approvals".to_owned(),
+                    |count| format!("{count} session approvals still count"),
+                );
+                format!(
+                    "Project approval disabled. {remaining}. Select Disable for each session to remove them."
+                )
+            }
+        };
+        drop(guard);
+        match scope {
+            SelectionScope::Project(project) => {
+                self.catalogs.announce(Catalog::ProjectPlugins { project });
+            }
+            SelectionScope::Session(session) => {
+                if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+                    sessions.plugins_catalog_changed(vec![session]).await;
+                }
+            }
+        }
+        Ok(message)
     }
 
     async fn check_extension_changes(
@@ -2876,6 +3013,7 @@ mod tests {
             grants: vec![],
             mode: ExtensionMode::Declared,
             stale: false,
+            stamp: ApprovalStamp::default(),
             extra: serde_json::Map::new(),
         });
         service
@@ -3014,9 +3152,15 @@ mod tests {
             assert_eq!(service.project_selection(project).await.unwrap(), approved);
             manifest(&dir, "api='0.1'\ngrants=[]");
             service.update("checklist").await.unwrap();
+            let updated = service.get("checklist").await.unwrap();
+            assert!(!approved.selection.extensions[0].matches(&updated));
             manifest(&dir, "api='0.1'\ngrants=['tools']");
             service.update("checklist").await.unwrap();
             let stale = service.project_selection(project).await.unwrap();
+            let restored = service.get("checklist").await.unwrap();
+            let previous = &stale.selection.extensions[0];
+            assert!(!previous.matches(&restored));
+            assert_eq!(previous.stamp.origin.as_deref(), Some("catalog"));
             assert_eq!(
                 to_value(stale.selection).unwrap()["extensions"][0]["stale"],
                 true
@@ -3026,7 +3170,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(valid().await.unwrap().selection, approved.selection);
+            assert!(valid().await.unwrap().selection.extensions[0].matches(&restored));
             let mut extended = to_value(&approved).unwrap();
             extended["selection"]["extensions"][0]["restriction"] = json!(true);
             service
@@ -3042,7 +3186,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(valid().await.unwrap().selection, approved.selection);
+            assert!(valid().await.unwrap().selection.extensions[0].matches(&restored));
             kernel.shutdown().await;
         }
 
