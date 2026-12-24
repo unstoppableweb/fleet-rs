@@ -2215,13 +2215,14 @@ impl PluginLease {
     pub(crate) fn new(service: &PluginService, session: SessionId) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Unique per lease: a session that is parked and resumed gets a new
-        // lease while the old one may still be dropping, and the two must not
-        // release each other's pins.
+        // lease while the old one may still be dropping, also in a fleetd that
+        // is ending, and the two must not release each other's pins.
         static LEASES: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
             store: service.store.clone(),
             owner: format!(
-                "session:{session}:{}",
+                "session:{session}:{}:{}",
+                std::process::id(),
                 LEASES.fetch_add(1, Ordering::Relaxed)
             ),
             state: Mutex::new(LeaseState::default()),
