@@ -1924,8 +1924,10 @@ Check the session state and request the reopen again if needed.
 including older reports omitted from notices. Outcomes include `report_unread`, `report_accepted`,
 `delivery_unknown`, `requires_new_request`, `delivery_unresolved`, and `storage_error`.
 Accepted means the report is stored on a turn, not necessarily read by the agent. A storage
-error means no settlement report committed for that generation. An unresolved delivery
-is not retried. This view does not accept reports or change their wakes. A separate
+error means no settlement report committed for that generation. If the turn
+completes without an echo, the report returns once, on a normal turn, after the line
+`This result may have reached you before`. No prompt or mail repeats, and no third copy comes.
+This view does not accept reports or change their wakes. A separate
 `OVERDUE` diagnostic (optional `notice_overdue` in `--json`) means
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with

@@ -4955,7 +4955,7 @@ async fn delegates_delivery_preserves_exact_generation_across_pages() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     for (generation, label) in [
         ("1", "delivery unknown"),
-        ("2", "delivery unresolved; not retried"),
+        ("2", "delivery unresolved; report available"),
     ] {
         assert!(
             stdout.lines().any(|line| {

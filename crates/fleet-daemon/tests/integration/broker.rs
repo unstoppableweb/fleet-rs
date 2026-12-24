@@ -6593,10 +6593,8 @@ async fn a_steered_notice_leaves_the_persons_async_question_open() {
     assert_eq!(detail.pending_approvals.len(), 1, "the question is open");
 }
 
-/// The end of a turn does not prove that a submitted report was never read.
-/// Retain the exact unresolved report without sending another notice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
+async fn a_steered_notice_without_an_echo_gets_one_marked_turn() {
     let rig = rig(limits()).await;
     let events = Events::start(&rig.kernel);
     let root = rig.root("fake:chunks=1,steer=1").await;
@@ -6610,6 +6608,19 @@ async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
         )
         .await;
     wait::turn_ended(&rig.kernel, root.id, turn).await;
+    events.wait_notices(root.id, 1).await;
+    let repeat = events
+        .all()
+        .into_iter()
+        .find_map(|body| match body {
+            EventBody::Session { event, .. } if event.session == root.id => match event.kind {
+                EventKind::TurnStarted { turn: id, .. } if id != turn => Some(id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    wait::turn_ended(&rig.kernel, root.id, repeat).await;
     let delegation = &rig.delegations(root.id).await[0];
     let (report, failed) = rig
         .host_call(root.id, "fleet_delegates", json!({"status": "delivery"}))
@@ -6619,8 +6630,9 @@ async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["child"], json!(delegation.child));
     assert_eq!(entries[0]["generation"], json!(delegation.generation));
-    assert_eq!(entries[0]["outcome"], "delivery_unresolved");
-    assert!(!delegation.notified);
+    assert_eq!(entries[0]["outcome"], "report_accepted");
+    assert!(delegation.notified);
+    rig.wait_idle(root.id).await;
     rig.run(root.id, "continue without a report").await;
     let sent = crate::send_records::wait_sent(&rig.kernel.deps.store, root.id, |sent| {
         crate::send_records::parts(sent).contains(&(
@@ -6633,14 +6645,10 @@ async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
         &sent,
         fleet_core::handoff::InputOrigin::Report
     ));
-    assert!(events.notice_turns(root.id).is_empty());
-    assert!(
-        !rig.user_texts(root.id)
-            .await
-            .last()
-            .unwrap()
-            .contains("[delegate update]")
-    );
+    assert_eq!(events.notice_turns(root.id), [delegation.child]);
+    let texts = rig.user_texts(root.id).await.join("\n");
+    let mark = "This result may have reached you before";
+    assert_eq!(texts.matches(mark).count(), 1);
 }
 
 /// `root`'s `turn` ends with its one delegate's notice steered into its wait,

@@ -173,8 +173,10 @@ Outcomes are `report_unread`, `report_accepted`, `delivery_unknown`, `requires_n
 `delivery_unresolved`, or `storage_error`. Unread includes held reports. Accepted means the
 report is stored on a turn, not necessarily read by the agent. Use the row's `child` and
 `generation` with `fleet_delegate_output` to read that result.
-A storage error means no settlement report committed for that generation. An unresolved
-delivery is not retried. Inspection does not accept a report or change its wake.
+A storage error means no settlement report committed for that generation. If the turn
+completes without an echo, the report returns once, on a normal turn, after the line
+`This result may have reached you before`. Prompts and mail do not repeat, and no third copy comes.
+Inspection does not accept a report or change its wake.
 
 `Report in flight` on a finished child's row gives the batch age in seconds.
 If waiting for that child, read its result now by generation with `fleet_delegate_output`.

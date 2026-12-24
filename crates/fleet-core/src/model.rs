@@ -1341,7 +1341,7 @@ impl DelegationDeliveryState {
             Self::ReportAccepted => "report accepted",
             Self::DeliveryUnknown => "delivery unknown",
             Self::RequiresNewRequest => "requires a new request",
-            Self::DeliveryUnresolved => "delivery unresolved; not retried",
+            Self::DeliveryUnresolved => "delivery unresolved; report available",
             Self::StorageError => "storage error; no report committed",
         }
     }

@@ -16972,6 +16972,9 @@ async fn cutover_native_wait_commits_the_exact_echo_or_fences_the_report() {
         let store = &inner.deps.store;
         let mut events = rig.kernel.bus().subscribe(SubscriptionFilter::default(), None).unwrap();
         for (prompt, child, echoed) in [("!wait", child, true), ("!wait-drop", rig.root().await, false)] {
+            if !echoed {
+                queue_peer_mail(&rig, parent, "peer-only-once");
+            }
             let turn = rig.send(parent, prompt).await;
             restart_event(&mut events, |body| {
                 matches!(body, EventBody::Session { event, .. } if event.session == parent &&
@@ -16997,6 +17000,23 @@ async fn cutover_native_wait_commits_the_exact_echo_or_fences_the_report() {
             } else {
                 assert!(accepted.is_none());
                 assert_eq!(unresolved, [report]);
+                rig.turn_ended(parent, turn).await;
+                rig.actor_idle(parent).await;
+                let repeat = rig.send(parent, "!silent").await;
+                rig.turn_ended(parent, repeat).await;
+                let texts = rig.user_texts(parent).await.join("\n");
+                for once in ["!wait-drop", "peer-only-once", "This result may have reached you before"] {
+                    assert_eq!(texts.matches(once).count(), 1, "{texts}");
+                }
+                let receipt = accepted_test_report(store, report).await.unwrap();
+                assert_eq!((receipt.target.turn, receipt.target.steer), (repeat, None));
+                assert_eq!(receipt.reports, [report]);
+                assert_eq!(inner.deliver_now(parent).await, None);
+                wait_for("the notice of the last copy", || async {
+                    let page = rig.kernel.sessions.transcript(parent, PageRequest::default()).await.unwrap();
+                    page.items.iter().any(|item| matches!(&item.body, ItemBody::Notice(notice)
+                        if notice.code == "report_repeat" && notice.message.contains(&child.to_string()))).then_some(())
+                }).await;
             }
         }
 
@@ -17440,7 +17460,7 @@ async fn busy_codex_command(case: &str) {
                 .unwrap();
             assert_eq!(
                 unresolved,
-                Vec::from_iter((case == "interrupt").then_some(report))
+                Vec::from_iter(matches!(case, "read" | "interrupt").then_some(report))
             );
             rig.kernel.shutdown().await;
         }),
@@ -18411,10 +18431,16 @@ async fn cutover_unresolved_steer_does_not_fail_a_completed_wait() {
         let report = GenerationId { parent, child, generation: 1 };
         assert!(accepted_test_report(store, report).await.is_none());
         assert_eq!(store.read(move |conn| steer::unresolved(conn, parent, None, 10)).await.unwrap(), [report]);
-        assert!(rig.queued(parent).is_empty(), "a submitted report is not retried");
+        assert_eq!(rig.queued(parent), [child]);
         release_end.send(()).unwrap();
 
-        parent_published.await.expect("the unresolved ID does not keep its parent waiting");
+        background_idle(&rig, root, parent).await;
+        assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
+        parent_published.await.unwrap();
+        let receipt = accepted_test_report(store, report).await.unwrap();
+        assert_ne!(receipt.target.turn, turn);
+        assert_eq!(receipt.target.steer, None);
+        assert!(store.read(move |conn| steer::unresolved(conn, parent, None, 10)).await.unwrap().is_empty());
         let key = GenerationId { parent: root, child: parent, generation: 1 };
         let result = store.read(move |conn| generation(conn, key)).await.unwrap().unwrap();
         release_parent.send(()).unwrap();
