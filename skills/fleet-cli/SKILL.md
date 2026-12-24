@@ -1304,6 +1304,7 @@ File attachments and local references must not name a multiply linked regular fi
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 
 Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
+Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 On a repeated key, `--wait` follows a running turn or returns its stored
 outcome and exit code. If the end is unknown it exits 1 without waiting.
 Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a

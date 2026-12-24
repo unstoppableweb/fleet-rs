@@ -180,7 +180,7 @@ async fn follow_submission(
                         turn = Some(id);
                         break outcome;
                     }
-                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown) => bail!("sent before; the end is not known"),
+                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown) => bail!("{}", fleet_protocol::response::HANDOFF_NOTE),
                     TurnSubmission::Held(turn) => return held(session, turn, as_json).map(|()| ExitCode::SUCCESS),
                     TurnSubmission::Queued { turn, queue_position } => {
                         return queued(session, turn, queue_position, as_json).map(|()| ExitCode::SUCCESS);
