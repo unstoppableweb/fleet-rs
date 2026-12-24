@@ -1134,7 +1134,7 @@ mod tests {
         std::os::unix::fs::symlink("children.tmp.1", &path).unwrap();
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 3);
         let started = OrphanRegistry::in_run_dir(dir.path()).unwrap();
-        assert!(started.inherited().is_empty());
+        assert_eq!(started.inherited().len(), 0);
         assert!(dir.path().join("children.tmp.backup").exists());
     }
 
