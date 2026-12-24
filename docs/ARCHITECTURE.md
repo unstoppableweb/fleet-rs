@@ -5479,7 +5479,7 @@ updates instead:
   state. A project can keep more top-level caches with `Project.reuse.keep`,
   e.g. `references/` or `node_modules/` (≤ 16 relative paths, no `..`,
   never `.git`).
-  An ignored file that a program writes while Fleet stops it goes away, too.
+  A file or a link with a kept name stays, too, also with force. An ignored file that a program writes while Fleet stops it goes away.
 
   **Warm pool and pruning:** `Project.reuse.warm_pool = N` is a hint, never a
   deletion. Fleet removes nothing for it. `worktree_hints` (one read of the
