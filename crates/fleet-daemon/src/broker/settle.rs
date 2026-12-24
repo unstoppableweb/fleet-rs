@@ -2853,8 +2853,12 @@ impl Inner {
             parent,
             life,
         };
+        // With manual recovery, a person who only opens the tab starts no turn.
+        let automatic =
+            self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
         // Nothing else starts a turn of a tab that the restart found idle.
-        let wakes = matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
+        let wakes = automatic
+            && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
             if row.parent.is_none()
                 && row.interrupted.as_deref().is_some_and(|record| !record.mid_turn));
         let mut cursor = None;

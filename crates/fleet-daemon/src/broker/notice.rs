@@ -17,7 +17,7 @@
 //! | being reopened | held; what settles during the reopen is news once it is over. A reopen that fails or is abandoned leaves what it loaded in memory, held, until the next settlement or reopen for that parent (at most its unread reports) |
 //!
 //! A held notice survives a restart (the `notified` column), and nobody
-//! resumes a user's parked tab just to tell it something. One is news after a
+//! resumes a user's parked tab just to tell it something. One is news after an automatic
 //! restart: a delegate's wait ended with it, and its tab was idle then, so
 //! nothing else would start a turn there. Reports a tab
 //! missed while it was stopped or parked stay held when it is reopened

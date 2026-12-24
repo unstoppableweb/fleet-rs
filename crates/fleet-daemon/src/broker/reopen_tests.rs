@@ -6623,6 +6623,23 @@ async fn reports_held_across_a_restart_wait_for_the_person() {
     rig.person_writes(root, "what happened?").await;
     rig.assert_report_leads_the_persons_turn(root, child).await;
     rig.kernel.shutdown().await;
+    // With manual recovery, so is the end of an open wait.
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let delegate = rig.idle_waiting_delegate(root).await;
+    let manual = Some(fleet_core::model::OnRestart::Manual);
+    rig.kernel.deps.on_restart.set(manual).await.unwrap();
+    rig.restart().await;
+    rig.resume(root).await;
+    assert_eq!(rig.state(root).await, SessionState::Idle);
+    assert_eq!(rig.inner().deliver_now(root).await, Some(Delivery::Held));
+    rig.person_writes(root, "what happened?").await;
+    let texts = rig.user_texts(root).await;
+    let report = format!("[delegate update]\ndelegate !wait ({delegate}) was waiting for");
+    assert!(texts[0].starts_with(&report), "{texts:?}");
+    assert!(texts[0].ends_with("what happened?"), "{texts:?}");
+    rig.kernel.shutdown().await;
 }
 
 /// A reopened tab with only reports held for its person is not pinned: it

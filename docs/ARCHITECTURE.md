@@ -10425,9 +10425,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     their reports lead the next turn that its parent or a person starts. The
     parent hears of the end only
     if the wait began in the last run (`broker.run-started` in `kv`, else within
-    24 hours) and neither session is stopped or failed. A tab that was idle at
-    the restart gets one turn for these reports, since nothing else would start
-    one. A turn cut under a wait whose end nobody hears is not continued.
+    24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
+    that was idle at the restart gets one turn for these reports. A turn cut under
+    a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
