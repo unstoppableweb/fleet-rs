@@ -16283,6 +16283,7 @@ mod leases {
 
         enum Race {
             Retention,
+            Cutoff,
             Restart,
             Reaffirm,
             Fork,
@@ -16307,6 +16308,11 @@ mod leases {
         #[tokio::test]
         async fn refused_park_preserves_a_captured_fork() {
             Box::pin(exercise(Race::Fork)).await;
+        }
+
+        #[tokio::test]
+        async fn job_capacity_follows_exit_observation() {
+            Box::pin(exercise(Race::Cutoff)).await;
         }
 
         #[tokio::test]
@@ -16516,7 +16522,7 @@ mod leases {
             });
             let cwd = rig.path.join("subdir");
             std::fs::create_dir(&cwd).unwrap();
-            let delayed = matches!(race, Race::DelayedReap | Race::Fork);
+            let delayed = matches!(race, Race::DelayedReap | Race::Fork | Race::Cutoff);
             let short = delayed || matches!(race, Race::CloseRead | Race::CloseStart);
             let input = if short { "/dev/null" } else { "gate" };
             let start = |dir: &Path| BackgroundCommand::Start {
@@ -16680,6 +16686,52 @@ mod leases {
                     kernel.sessions.park(other).await.unwrap();
                     assert!(kernel.sessions.park(owner).await.is_err());
                     let sessions = &kernel.sessions;
+                    if matches!(race, Race::Cutoff) {
+                        let mut releases = vec![release];
+                        let mut ids = vec![job.id];
+                        for _ in 1..4 {
+                            releases.push(sessions.delay_next_job_reap());
+                            let id = run(start(&cwd)).await.unwrap().id;
+                            let read = || run(BackgroundCommand::Get(id.clone()));
+                            while read().await.unwrap().status == JobStatus::Running {
+                                assert!(started.elapsed() < WAIT);
+                            }
+                            assert_eq!(read().await.unwrap().status, JobStatus::ReapUnconfirmed);
+                            ids.push(id);
+                        }
+                        let log = home.path().join("timer");
+                        let _guard = tracing::subscriber::set_default(
+                            tracing_subscriber::fmt()
+                                .with_ansi(false)
+                                .with_writer(std::fs::File::create(&log).unwrap())
+                                .finish(),
+                        );
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_mins(44)).await;
+                        assert!(sessions.park(owner).await.is_err());
+                        tokio::time::advance(Duration::from_mins(1)).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::time::resume();
+                        let message = run(start(&cwd)).await.unwrap_err().message;
+                        assert!(message.contains("confirmed exit"), "{message}");
+                        let warnings = std::fs::read_to_string(&log).unwrap();
+                        for id in &ids {
+                            assert!(message.contains(id), "{message}");
+                            assert_eq!(warnings.matches(id).count(), 1);
+                        }
+                        sessions.park(owner).await.unwrap();
+                        assert_eq!(rig.leases(), 4);
+                        for release in releases {
+                            release.send(()).unwrap();
+                        }
+                        rig.wait_leases(0).await;
+                        let warnings = std::fs::read_to_string(log).unwrap();
+                        for id in ids {
+                            assert_eq!(warnings.matches(&id).count(), 1);
+                        }
+                        kernel.shutdown().await;
+                        return;
+                    }
                     if matches!(race, Race::Fork) {
                         let (idle, proceed) = sessions.turn_idle_pause().arm(owner);
                         sessions
@@ -16753,6 +16805,7 @@ mod leases {
                         return (extra, replacement);
                     }
                     Race::DelayedReap
+                    | Race::Cutoff
                     | Race::Fork
                     | Race::Restart
                     | Race::Retention
