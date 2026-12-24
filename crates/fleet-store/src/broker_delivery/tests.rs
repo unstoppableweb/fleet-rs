@@ -1179,7 +1179,7 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
 }
 
 #[tokio::test]
-async fn cutover_inspects_older_generations_without_rearming_unresolved_ids() {
+async fn cutover_inspects_older_generations_and_recovers_only_unconfirmed_reports() {
     use fleet_core::model::DelegationDeliveryState as View;
 
     let directory = tempfile::tempdir().unwrap();
@@ -1267,7 +1267,8 @@ async fn cutover_inspects_older_generations_without_rearming_unresolved_ids() {
             expected.sort_by_key(|(child, generation, _)| (*child, *generation));
             assert_eq!(rows, expected);
             assert_eq!(cutover::outcomes(conn, stranger, &page)?.rows, []);
-            assert_eq!(unread(conn, parent, None, 10)?, []);
+            let exact = unread_generation(conn, id)?.unwrap();
+            assert_eq!(unread(conn, parent, None, 10)?, [exact]);
             Ok(())
         })
         .unwrap();

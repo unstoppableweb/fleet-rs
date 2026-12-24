@@ -496,6 +496,7 @@ pub async fn recover_steers(store: &Store) -> Result<()> {
                             steer::Pending::Reserved => steer::Verdict::NeverSubmitted,
                             steer::Pending::Submitted => steer::Verdict::Unresolved,
                         };
+                        tracing::info!(parent = %identity.parent, turn = %identity.turn(), operation = %identity.operation, ?verdict, "reconciling pending report steer at restart");
                         command(Write::Steer(steer::Write::Resolve { identity, verdict }))
                     })
                     .collect(),
