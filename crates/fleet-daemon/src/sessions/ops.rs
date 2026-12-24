@@ -1027,6 +1027,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
+        // During the worktree load: refuse before the interruption is dismissed.
+        if let Some(worktree) = session.worktree_id
+            && let Err(error) = self.worktrees.lease(worktree)
+            && error.code == fleet_protocol::ErrorCode::Unavailable
+        {
+            return Err(refuse(error));
+        }
         // Held until the turn has started (or the start failed).
         let mut reopening = None;
         let mut reopen_history = None;

@@ -11769,10 +11769,13 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
             .is_some()
     );
     let ctx = RequestCtx::internal();
-    let send = || kernel.sessions.send_turn(&ctx, host, TurnInput::text("hi"));
-    let refused = send().await.unwrap_err();
+    let send = |id| kernel.sessions.send_turn(&ctx, id, TurnInput::text("hi"));
+    let refused = send(root.id).await.unwrap_err();
     assert_eq!(refused.code, Unavailable, "{refused}");
     assert!(refused.not_sent && refused.retry_after_ms.is_some());
+    // The refused send keeps the mark: the recovery below continues the turn.
+    let kept = kernel.sessions.get(root.id).await.unwrap();
+    assert_eq!(kept.interrupted, parked.interrupted);
     let (id, force) = (worktree, true);
     let removal = kernel.handle(&ctx, RequestBody::RemoveWorktree { id, force });
     assert_eq!(removal.await.unwrap_err().code, Unavailable);
@@ -11782,7 +11785,7 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     row.cwd.clone_from(&rig.home);
     let write = fleet_store::WriteCmd::UpsertSession(row);
     kernel.deps.store.write(write).await.unwrap();
-    send().await.unwrap();
+    send(host).await.unwrap();
     let args = json!({"delegate": child.id, "message": "again"});
     let tools = kernel.broker.tool_host(host);
     let from = fleet_harness::ToolCallCtx::default();
