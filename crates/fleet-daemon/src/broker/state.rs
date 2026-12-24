@@ -388,8 +388,6 @@ pub(crate) struct Run {
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
-    pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
-    pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
@@ -517,8 +515,6 @@ impl Run {
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
-            unresolved_delivery: BTreeSet::new(),
-            delivery_teardown: None,
             queued_followup: None,
             wake_queued: false,
             live_ticket: None,
@@ -726,7 +722,6 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
         self.pending_retry = None;
@@ -1058,6 +1053,18 @@ impl Notices {
             first,
             quiet_at: after(last, quiet),
         })
+    }
+
+    pub(super) fn claim_age(&self, key: Key, now: Timestamp) -> Option<u64> {
+        if !self.delivering || self.keys.contains(&key) {
+            return None;
+        }
+        match *self.reports.get(&key)? {
+            ReportTiming::Claimed { first, .. } | ReportTiming::Recovered(first) => {
+                Some(now.since(first).as_secs())
+            }
+            ReportTiming::Queued(_) => None,
+        }
     }
 
     pub(crate) fn has_overdue(

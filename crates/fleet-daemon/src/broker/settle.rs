@@ -23,7 +23,7 @@ use fleet_store::broker_delivery::OwnerSnapshot;
 use fleet_store::broker_delivery::cutover::SettlementCommit;
 use fleet_store::broker_delivery::{
     EndDisposition, EndEvidence, EndOwner, Generation, GenerationId, OwnerPhase, Write,
-    owner_snapshot, settlement_receipt, steer, unread, unread_generation, unread_wake_parents,
+    owner_snapshot, settlement_receipt, unread, unread_generation, unread_wake_parents,
 };
 use fleet_store::delegations;
 use parking_lot::MutexGuard;
@@ -2083,18 +2083,12 @@ impl Inner {
         outcome: Outcome,
     ) -> Option<Delegation> {
         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
-        let outcome = if !run.unresolved_delivery.is_empty()
-            && (outcome.status == DelegationStatus::Completed
-                || outcome.reason.as_deref() == Some("resume_failed"))
-        {
-            let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
-            failed.excerpt = steer::unresolved_detail(run.unresolved_delivery.iter().copied());
-            failed
-        } else if outcome.status == DelegationStatus::Completed && !run.failed_reports.is_empty() {
-            Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))
-        } else {
-            outcome
-        };
+        let outcome =
+            if outcome.status == DelegationStatus::Completed && !run.failed_reports.is_empty() {
+                Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))
+            } else {
+                outcome
+            };
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
@@ -2229,7 +2223,6 @@ impl Inner {
                 run.rec.reason = None;
                 run.dropped_reports.clear();
                 run.failed_reports.clear();
-                run.unresolved_delivery.clear();
                 run.settling = false;
                 run.settlement_pending = false;
                 run.resume_after_stop = false;

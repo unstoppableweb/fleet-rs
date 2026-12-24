@@ -447,16 +447,6 @@ pub trait SessionHooks: Send + Sync + 'static {
         let _ = session;
     }
 
-    /// Records a steer verdict before the actor publishes a matching end.
-    fn report_steer_unresolved(
-        &self,
-        session: SessionId,
-        turn: fleet_core::TurnId,
-        reports: &[fleet_store::broker_delivery::GenerationId],
-    ) {
-        let _ = (session, turn, reports);
-    }
-
     /// `session` is being reopened: a `stopped` one (`resume_session`, a
     /// tree resume, or a person's message to it), or a `parked` one that
     /// `resume_session` starts without a turn. Whatever was undeliverable

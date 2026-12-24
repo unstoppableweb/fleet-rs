@@ -47,9 +47,7 @@ use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{DAEMON_RESTARTED, Outcome};
-use super::state::{
-    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
-};
+use super::state::{Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State};
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
@@ -70,7 +68,6 @@ const RESUME_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Failed resumes after which the delegation fails.
 pub(super) const MAX_RESUME_RETRIES: u32 = 8;
 const RECEIVER_READ_BUDGET: Duration = Duration::from_secs(5);
-const REPORT_WAIT_RECOVERY_GRACE: Duration = Duration::from_secs(25);
 
 /// Heads the completion notices that ride in front of a turn somebody else
 /// started (see [`Inner::prepare_turn`]), like `mail_text`'s header does for
@@ -1125,20 +1122,22 @@ impl Inner {
             }),
             started: Arc::clone(&started),
         };
+        let since = tokio::time::Instant::now();
         let mut submission = std::pin::pin!(self.sessions.steer_reports(parent, request));
         let result = match tokio::time::timeout(REPORT_STEER_BUDGET, &mut submission).await {
             Ok(Ok(result)) => result,
             _ if !started.swap(true, Ordering::AcqRel) => {
                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
             }
-            Err(_) if method == steer::Method::CodexTransport => {
-                tracing::warn!(%parent, %turn, "Codex report steer not confirmed yet");
+            Err(_) => {
+                tracing::warn!(%parent, %turn, ?method, reports = ?report_ids(parent, &entries), "report steer not confirmed yet");
                 submission
                     .await
                     .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
             }
-            _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
+            Ok(Err(_)) => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
+        tracing::info!(%parent, %turn, ?method, ?result, elapsed = ?since.elapsed(), reports = ?report_ids(parent, &entries), "report steer decision");
         match result {
             ReportSteerOutcome::Resolved(steer::Resolution::Accepted) => {
                 self.persist.reports_accepted(report_ids(parent, &entries));
@@ -1168,70 +1167,13 @@ impl Inner {
                 }
                 Delivery::Later
             }
-            _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
+            _ if self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
-                if method == steer::Method::NativeWait
-                    && let Some(stamp) = owner
-                    && let Some(run) = st.runs.get_mut(&parent)
-                {
-                    self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
-                }
                 Self::retire_claimed_reports(&mut st, parent, life, &entries);
                 Delivery::Fenced
             }
         }
-    }
-
-    pub(super) fn record_unresolved_steer(
-        self: &Arc<Self>,
-        run: &mut super::state::Run,
-        stamp: TurnStamp,
-        ids: impl IntoIterator<Item = (SessionId, u32)>,
-    ) {
-        if run.rec.generation != stamp.generation || run.turn_life != stamp.life || run.settling {
-            return;
-        }
-        run.unresolved_delivery.extend(ids);
-        if run.observed_turn() == Some(stamp) && run.delivery_teardown != Some(stamp) {
-            run.delivery_teardown = Some(stamp);
-            self.arm_delivery_teardown(run.rec.child, stamp);
-        }
-    }
-
-    fn arm_delivery_teardown(self: &Arc<Self>, parent: SessionId, stamp: TurnStamp) {
-        let inner = Arc::downgrade(self);
-        let shutdown = self.deps.shutdown.clone();
-        let deadline = tokio::time::Instant::now() + REPORT_WAIT_RECOVERY_GRACE;
-        tokio::spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep_until(deadline) => {}
-            }
-            let Some(inner) = inner.upgrade() else { return };
-            let claim_inner = Arc::clone(&inner);
-            let claim = Arc::new(move || {
-                claim_inner
-                    .state
-                    .lock()
-                    .runs
-                    .get(&parent)
-                    .is_some_and(|run| {
-                        !claim_inner.closing()
-                            && !run.settling
-                            && run.observed_turn() == Some(stamp)
-                            && run.delivery_teardown == Some(stamp)
-                    })
-            });
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                result = inner.sessions.end_report_wait(parent, stamp.turn, claim) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%parent, %error, "report wait teardown did not confirm exit");
-                    }
-                }
-            }
-        });
     }
 
     /// Steers `entries` (rendered as `text`) into `parent`'s running turn.

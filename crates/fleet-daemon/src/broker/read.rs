@@ -1,7 +1,7 @@
 //! Reading delegations: the protocol listing and the read-only tools
 //! (`fleet_delegates`, `fleet_delegate_output`, `fleet_sessions`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use fleet_core::SessionId;
@@ -203,7 +203,10 @@ impl Inner {
     }
 
     /// Uses live report identities, plus durable unread evidence for dropped batches.
-    pub(super) async fn overdue_receivers(&self, rows: &[Delegation]) -> HashSet<SessionId> {
+    pub(super) async fn overdue_receivers(
+        &self,
+        rows: &[Delegation],
+    ) -> HashMap<SessionId, String> {
         let dropped: Vec<_> = {
             let state = self.state.lock();
             rows.iter()
@@ -264,6 +267,17 @@ impl Inner {
         let now = self.deps.clock.now();
         rows.iter()
             .filter_map(|row| {
+                if let Some(batch) = state.notices.get(&row.parent)
+                    && let Some((generation, age)) = row.results.iter().find_map(|result| {
+                        let generation = result.generation;
+                        Some((generation, batch.claim_age((row.child, generation), now)?))
+                    })
+                {
+                    return Some((
+                        row.child,
+                        format!("Report in flight (run {generation}); age {age}s; read with fleet_delegate_output"),
+                    ));
+                }
                 let run = receiving_run(&state, row)?;
                 let overdue = state.notices.get(&row.child).is_some_and(|batch| {
                     batch.has_overdue(
@@ -283,7 +297,7 @@ impl Inner {
                                 .is_overdue(now, limits.notice_cap, NOTICE_OVERDUE_GRACE)
                         })
                 });
-                overdue.then_some(row.child)
+                overdue.then(|| (row.child, NOTICE_OVERDUE.to_owned()))
             })
             .collect()
     }
@@ -388,8 +402,8 @@ impl Inner {
             .zip(positions)
             .map(|((d, s), pos)| {
                 let mut row = delegate_json(d, s.as_ref(), pos);
-                if overdue.contains(&d.child) {
-                    row["notice_overdue"] = json!(NOTICE_OVERDUE);
+                if let Some(message) = overdue.get(&d.child) {
+                    row["notice_overdue"] = json!(message);
                 }
                 row
             })

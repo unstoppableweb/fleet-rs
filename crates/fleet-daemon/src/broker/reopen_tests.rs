@@ -17226,15 +17226,6 @@ async fn busy_codex_command(case: &str) {
             advance_retry_time(Duration::from_secs(46)).await;
             rig.finish_start_batch(parent, turn).await;
             advance_retry_time(Duration::from_secs(254)).await;
-            if inner
-                .state
-                .lock()
-                .runs
-                .get(&parent)
-                .is_some_and(|run| run.delivery_teardown.is_some())
-            {
-                rig.wait_state(parent, &SessionState::Parked).await;
-            }
             assert_eq!(rig.state(parent).await, SessionState::Running { turn });
             assert!(steers.try_recv().is_err());
             assert!(accepted_test_report(store, report).await.is_none());
@@ -17889,13 +17880,6 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
             panic!("expected live wait turn");
         };
         let inner = rig.inner();
-        let child = rig.root().await;
-        {
-            let mut state = inner.state.lock();
-            let run = state.runs.get_mut(&parent).unwrap();
-            let stamp = run.observed_turn().unwrap();
-            inner.record_unresolved_steer(run, stamp, [(child, 1)]);
-        }
         let (closing, release_close) = rig.probe.close_without_exit.arm(parent);
         let (ended, release_end) = inner.gates.turn.arm(parent);
         let close = tokio::spawn({
@@ -17964,13 +17948,6 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
             .record;
         assert_eq!(record.status, DelegationStatus::Failed);
         assert_eq!(record.reason.as_deref(), Some("resume_failed"));
-        assert!(
-            record
-                .latest_result()
-                .unwrap()
-                .excerpt
-                .contains(&child.to_string())
-        );
         assert!(!inner.state.lock().runs.contains_key(&parent));
         release_settle.send(()).unwrap();
         rig.kernel.shutdown().await;
@@ -17980,12 +17957,12 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
 }
 
 #[tokio::test]
-async fn cutover_unresolved_steer_releases_a_wait_without_turn_end() {
+async fn cutover_late_echo_keeps_the_native_wait() {
     assert_hung_steer_wait_outcome(1, None).await;
 }
 
 #[tokio::test]
-async fn cutover_unresolved_wait_failure_keeps_every_batch_id() {
+async fn cutover_late_echo_accepts_every_batch_id() {
     assert_hung_steer_wait_outcome(2, None).await;
 }
 
@@ -18011,9 +17988,9 @@ async fn assert_hung_steer_wait_outcome(batches: usize, restart: Option<Recovery
 macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) => {
     #[tokio::test] async fn $name() { $(steer_exit($count, None, $cause).await;)+ }
 }; }
-report_case! { codex_report_close_parks_active_generation, 1, "close" }
+report_case! { codex_report_late_echo_keeps_active_generation, 1, "late" }
 report_case! { codex_report_exit_waits_for_exact_proof, 1, "exit" }
-report_case! { codex_report_park_never_replays_unresolved_ids, 2, "close" }
+report_case! { codex_report_late_echo_accepts_the_batch_once, 2, "late" }
 report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault", "background_wait_timeout" }
 
 #[tokio::test]
@@ -18085,11 +18062,12 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
     use fleet_store::{Store, StoreConfig, WriteCmd};
     use uuid::Uuid;
 
-    let echo_budget = Duration::from_secs(16);
+    let echo_budget = Duration::from_secs(75);
     tokio::time::timeout(
         WAIT + echo_budget * u32::try_from(batches).unwrap() + WAIT,
         async {
-            let rig = Rig::new().await;
+            let clock = ManualClock::new(Timestamp::now());
+            let rig = Rig::with_clock(quiet(), Some(Arc::clone(&clock))).await;
             let kind = if cause == "legacy" { Fake } else { Codex };
             let root = rig.root_with_harness(kind, "fake:chunks=1").await;
             enable_cutover(&rig).await;
@@ -18128,6 +18106,9 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                     child,
                     generation: 1,
                 };
+                expected.push(report);
+            }
+            let (delivery, steer) = {
                 let delivery = tokio::spawn({
                     let inner = Arc::clone(inner);
                     async move { inner.deliver_now(parent).await }
@@ -18144,13 +18125,8 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                         .unwrap(),
                     Some(turn)
                 );
-                tokio::time::pause();
-                tokio::time::advance(echo_budget).await;
-                tokio::time::resume();
-                assert_eq!(delivery.await.unwrap(), Some(Delivery::Fenced));
-                expected.push(report);
-                assert!(accepted_test_report(store, report).await.is_none());
-            }
+                (delivery, attempt.steer)
+            };
             expected.sort_by_key(|id| (id.child, id.generation));
             let unresolved = |store: fleet_store::Store| async move {
                 store
@@ -18158,7 +18134,36 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                     .await
                     .unwrap()
             };
-            assert_eq!(unresolved(store.clone()).await, expected);
+            advance_retry_time(echo_budget).await;
+            clock.advance(echo_budget);
+            assert_eq!(rig.state(parent).await, SessionState::Running { turn });
+            assert!(unresolved(store.clone()).await.is_empty());
+            assert!(!delivery.is_finished());
+            let page = rig
+                .kernel
+                .broker
+                .list_rows(parent, PageRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(page.items.len(), batches);
+            for row in page.items {
+                assert!(row.notice_overdue.unwrap().contains("75s"));
+            }
+            if cause == "late" || kind == Fake && restart.is_none() {
+                rig.probe
+                    .sink(parent)
+                    .send(HarnessEvent::SteerEcho { turn, steer })
+                    .await
+                    .unwrap();
+                assert_eq!(delivery.await.unwrap(), Some(Delivery::Delivered));
+                for report in expected {
+                    let receipt = accepted_test_report(store, report).await.unwrap();
+                    assert_eq!(receipt.target.steer, Some(steer.as_uuid()));
+                }
+                assert!(attempts.try_recv().is_err());
+                rig.kernel.shutdown().await;
+                return;
+            }
             if kind == Codex {
                 let native = inner.sessions.get(parent).await.unwrap().native.id;
                 let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
@@ -18174,9 +18179,9 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                         let result = rig.tool(root, "fleet_delegate_stop", args).await;
                         assert_eq!(result["stopped"], true, "{result}");
                     }
-                    "close" => advance_retry_time(Duration::from_secs(25)).await,
                     _ => rig.probe.sink(parent).send(exit).await.unwrap(),
                 }
+                assert_eq!(delivery.await.unwrap(), Some(Delivery::Fenced));
                 while inner.sessions.is_live(parent) {
                     tokio::task::yield_now().await;
                 }
@@ -18354,32 +18359,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 assert_eq!(stored.record.results.len(), 1);
                 stored.record
             } else {
-                let result = wait_for(
-                    "an unresolved native wait to fail without a harness turn end",
-                    || async {
-                        let stored = store
-                            .read(move |conn| generation(conn, key))
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        let stats = rig.kernel.broker.tree_stats(root);
-                        (stored.state == GenerationState::Settled
-                            && stats.running == 0
-                            && stats.active == 0)
-                            .then_some(stored.record)
-                    },
-                )
-                .await;
-                assert!(
-                    !rig.kernel.sessions.has_slot(parent),
-                    "the failed wait frees its live session slot"
-                );
-                assert!(
-                    attempts.try_recv().is_err(),
-                    "unresolved reports are not sent again"
-                );
-                rig.kernel.shutdown().await;
-                result
+                unreachable!()
             };
             assert_eq!(result.status, DelegationStatus::Failed);
             assert_eq!(result.reason.as_deref(), Some("resume_failed"));
@@ -18397,7 +18377,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
 }
 
 #[tokio::test]
-async fn cutover_parent_wait_fails_when_only_an_unresolved_steer_remains() {
+async fn cutover_unresolved_steer_does_not_fail_a_completed_wait() {
     use fleet_core::event::EventKind;
     use fleet_protocol::event::{EventBody, SubscriptionFilter};
     use fleet_store::broker_delivery::{GenerationId, GenerationState, generation, steer};
@@ -18440,9 +18420,7 @@ async fn cutover_parent_wait_fails_when_only_an_unresolved_steer_remains() {
         release_parent.send(()).unwrap();
         rig.kernel.shutdown().await;
         assert_eq!(result.state, GenerationState::Settled);
-        assert_eq!(result.record.status, DelegationStatus::Failed, "an unresolved steer is not a completed wait");
-        assert_eq!(result.record.reason.as_deref(), Some("resume_failed"));
-        assert!(result.record.latest_result().unwrap().excerpt.contains(&child.to_string()));
+        assert_eq!(result.record.status, DelegationStatus::Completed);
     })
     .await
     .unwrap();
