@@ -1023,6 +1023,7 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
+Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
 the key has no effect. Holds and steers do not bind keys. Each accepted steer

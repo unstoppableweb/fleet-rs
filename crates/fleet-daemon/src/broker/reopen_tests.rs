@@ -11331,7 +11331,8 @@ async fn ordinary_send_retries_across_instance_restart() {
         };
         let (pending, commit) = rig.kernel.sessions.before_owned_input_commit().arm(root);
         let (accepted, dispatch) = rig.kernel.sessions.dispatch_pause().arm(root);
-        let submit = |rig: &Rig, typed| person_send_input(rig, root, TurnInput::text("!wait"), typed, true);
+        let send_to = |receiver| move |rig: &Rig, typed| person_send_input(rig, receiver, TurnInput::text("!wait"), typed, true);
+        let submit = send_to(root);
         let mut send = submit(&rig, false);
         tokio::select! { ready = pending => ready.unwrap(), early = &mut send => panic!("start after steer: {early:?}") }
         let before = snapshot();
@@ -11364,12 +11365,28 @@ async fn ordinary_send_retries_across_instance_restart() {
         rig.actor_idle(root).await;
         assert_eq!(rig.user_texts(root).await.iter().filter(|text| *text == "!wait").count(), 1);
         let ended = snapshot();
+        let local = rig.root_with("fake:dispatch_gate=1,local_ack=1").await;
+        let send = send_to(local)(&rig, true);
+        let queued = retry_dispatch(&mut attempts).await;
+        queued.reply.send(Ok(())).unwrap();
+        let started = fleet_core::EventKind::TurnStarted { turn: queued.turn, provenance: fleet_core::event::Provenance::Human };
+        rig.probe.sink(local).emit(started).await.unwrap();
+        assert_eq!(send.await.unwrap().unwrap(), ResponseBody::TurnStarted { turn: queued.turn });
+        rig.finish_start_batch(local, queued.turn).await;
+        rig.kernel.deps.store.flush().await.unwrap();
+        let (mut writer, agent) = tokio::io::duplex(64);
+        drop(agent);
+        assert!(tokio::io::AsyncWriteExt::write_all(&mut writer, &serde_json::to_vec(&queued.input).unwrap()).await.is_err());
+        let failed = snapshot();
         rig.kernel.shutdown().await;
 
         for (stage, copy) in [
+            ("write failed", failed),
             ("sent", sent), ("ended", ended), ("submitting", submitting),
             ("no process proof", refused), ("committed", committed), ("before", before),
         ] {
+            let (root, original) = if stage == "write failed" { (local, queued.turn) } else { (root, original) };
+            let submit = send_to(root);
             let paths = Paths::new(copy.path());
             let instance = crate::server::InstanceLock::acquire(&paths).await.unwrap();
             rig.kernel = Kernel::open_after_sweep(
@@ -11408,7 +11425,7 @@ async fn ordinary_send_retries_across_instance_restart() {
                     assert!(message.contains("Look at the chat first") && !message.contains("new key"));
                 } else if typed {
                     let state = match stage {
-                        "sent" => TurnReplay::EndUnknown,
+                        "sent" | "write failed" => TurnReplay::EndUnknown,
                         "ended" => TurnReplay::Ended { outcome: fleet_core::event::TurnOutcome::Completed },
                         _ => TurnReplay::Running,
                     };
