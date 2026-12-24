@@ -361,7 +361,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(spec, removals, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), removals, &[], guard)
     }
 
     fn spawn_inner(
