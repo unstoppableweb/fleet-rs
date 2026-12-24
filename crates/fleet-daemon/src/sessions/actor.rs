@@ -6565,6 +6565,11 @@ impl Actor {
             if let Some(turn) = ended {
                 self.settle_history(turn).await;
             }
+            let stale = matches!(steered, Err(HarnessError::AuthorityChanged));
+            if bound && (refused || stale && rechecks >= AUTHORITY_RECHECKS) {
+                let undo = Box::new(broker_delivery::Write::RefuseSteer(self.id, echo));
+                let _ = self.env.store().write(WriteCmd::BrokerDelivery(undo)).await;
+            }
             match steered {
                 Ok(()) => break,
                 Err(HarnessError::AuthorityChanged) if rechecks < AUTHORITY_RECHECKS => {

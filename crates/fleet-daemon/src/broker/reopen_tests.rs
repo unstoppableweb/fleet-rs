@@ -4407,6 +4407,9 @@ impl HarnessSession for GatedHarness {
         input: TurnInput,
         epoch: Option<fleet_harness::AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
+        if self.dispatch.is_none() && self.retry_failures.swap(0, Ordering::Relaxed) != 0 {
+            return Err(HarnessError::Busy);
+        }
         if let Some(fault) = &self.fail_peer_steer
             && fault.lock().take_if(|id| *id == self.session).is_some()
         {
@@ -11103,7 +11106,7 @@ async fn keyed_steer_replays_only_an_accepted_item() {
         for ended_before_handoff in [true, false] {
             let mut rig = Rig::new().await;
             enable_cutover(&rig).await;
-            let session = rig.root_with("fake:steer=1").await;
+            let session = rig.root_with(if ended_before_handoff { "fake:steer=1" } else { "fake:steer=1,retry_failures=1" }).await;
             let turn = rig.send_into_wait(session, "!wait").await;
             let ctx = RequestCtx { replayed_turn_replies: true, caller: crate::ctx::Caller::Person,
                 meta: RequestMeta::idempotent("guidance"), ..RequestCtx::internal() };
@@ -11119,7 +11122,9 @@ async fn keyed_steer_replays_only_an_accepted_item() {
                 }
                 release.send(()).unwrap();
             };
-            assert_eq!(tokio::join!(first, handoff).0.is_err(), ended_before_handoff);
+            let error = tokio::join!(first, handoff).0.unwrap_err();
+            assert_eq!(error.not_sent, !ended_before_handoff);
+            if !ended_before_handoff { rig.kernel.handle(&ctx, body.clone()).await.unwrap(); }
             rig.turn_ended(session, turn).await;
             rig.actor_idle(session).await;
             let options = SendOptions { steer: true, if_state: Some(vec![Running, AwaitingApproval]) };
