@@ -970,6 +970,8 @@ A failed, timed-out, or cancelled checkout removes its partial directory and
 registration (including Git's initialization lock) and deletes only a branch
 created by that attempt which has not moved and is unused. Existing branches
 survive failed reattachment. Cleanup failures are included in the error.
+A folder that Git did not link to Fleet's copy of the repository stays at the
+path, and the error names it.
 
 To retry debris from an older failed add, run `fleet wt new <project> --slug <slug>
 --branch <same-branch>` **without `--base`**: the retained branch is reattached,
