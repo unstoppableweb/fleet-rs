@@ -128,6 +128,95 @@ fn session_labels_round_trip_and_default() {
 }
 
 #[test]
+fn legacy_create_choices_decode_in_both_codecs() {
+    for raw in [
+        serde_json::json!({"harness":{"kind":"claude"}}),
+        serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}}),
+    ] {
+        for request in across::<_, request::CreateSession>(&raw) {
+            assert_eq!(serde_json::to_value(request).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
+fn null_harness_choices_are_absent_in_requests_and_rows() {
+    use fleet_core::model::Session;
+    use serde_json::json;
+
+    for (select, disable) in [
+        (json!(null), json!(null)),
+        (json!({"id":"other","value":"tiny"}), json!(null)),
+        (json!(null), json!(false)),
+        (json!(null), json!(true)),
+    ] {
+        let mut request = json!({"harness":{"kind":"codex"}});
+        let mut row = serde_json::to_value(session()).unwrap();
+        for raw in [&mut request, &mut row] {
+            raw["select"] = select.clone();
+            raw["disable_native_subagents"] = disable.clone();
+        }
+        let requests = across::<_, request::CreateSession>(&request);
+        let rows = across::<_, Session>(&row);
+        for raw in [&mut request, &mut row] {
+            raw.as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+        }
+        for decoded in requests {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+        for decoded in rows {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), row);
+        }
+    }
+}
+
+#[test]
+fn conflicting_or_malformed_harness_choices_are_rejected() {
+    use serde_json::json;
+    for (mut raw, message) in [
+        (
+            json!({"select":{"id":"other","value":"tiny"},"disable_native_subagents":false}),
+            "mutually exclusive",
+        ),
+        (json!({"select":42}), "select"),
+        (
+            json!({"disable_native_subagents":"false"}),
+            "disable_native_subagents",
+        ),
+    ] {
+        let mut row = serde_json::to_value(session()).unwrap();
+        row.as_object_mut()
+            .unwrap()
+            .extend(raw.as_object().unwrap().clone());
+        let error = serde_json::from_value::<fleet_core::model::Session>(row).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        raw["harness"] = json!({"kind":"codex"});
+        for codec in CODECS {
+            let frame = Frame::encode_message(codec, &raw).unwrap();
+            let error = frame
+                .decode_message::<request::CreateSession>()
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+}
+
+#[test]
+fn native_subagent_override_distinguishes_omission_from_false() {
+    for choice in [None, Some(false), Some(true)] {
+        let mut raw = serde_json::json!({"harness": {"kind": "codex"}});
+        if let Some(value) = choice {
+            raw["disable_native_subagents"] = value.into();
+        }
+        let request: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+        round_trip(&RequestBody::CreateSession(request));
+    }
+}
+
+#[test]
 fn session_labels_reject_invalid_maps() {
     use serde_json::json;
 
@@ -2072,15 +2161,18 @@ fn golden_json_handshake() {
             remote: None,
         }))
     );
-    insta::assert_snapshot!(
-        "welcome",
-        json(&ServerMessage::Welcome(Welcome {
-            protocol: 1,
-            epoch: Epoch(3),
-            daemon: daemon_info(),
-            manifest: Manifest::current(),
-        }))
-    );
+    // Sorted, one name per line: changes that add different names merge cleanly.
+    let mut manifest = Manifest::current();
+    manifest.methods.sort_unstable();
+    manifest.events.sort_unstable();
+    manifest.features.sort_unstable();
+    let welcome = ServerMessage::Welcome(Welcome {
+        protocol: 1,
+        epoch: Epoch(3),
+        daemon: daemon_info(),
+        manifest,
+    });
+    insta::assert_snapshot!("welcome", serde_json::to_string_pretty(&welcome).unwrap());
 }
 
 #[test]
@@ -2158,7 +2250,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 14 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 15 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2186,6 +2278,8 @@ fn golden_json_requests() {
                 acp_binding_id + 9
             } else if matches!(&body, RequestBody::CallSessionMcpTool(_)) {
                 acp_binding_id + 10
+            } else if matches!(&body, RequestBody::GithubPrView { .. }) {
+                acp_binding_id + 11
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -3085,6 +3179,30 @@ fn empty_meta_is_omitted_and_old_requests_still_parse() {
 
 #[test]
 fn meta_round_trips_and_validates() {
+    let next_turn = RequestMeta {
+        next_turn: true,
+        ..RequestMeta::default()
+    };
+    assert!(!next_turn.is_empty());
+    assert_eq!(json(&next_turn), r#"{"next_turn":true}"#);
+    round_trip(&next_turn);
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            ..RequestMeta::idempotent("key")
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            deadline_ms: Some(1000),
+            ..RequestMeta::default()
+        }
+        .validate()
+        .is_err()
+    );
     let mut req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
     round_trip(&req);
     assert_eq!(json(&req.meta), r#"{"idempotency_key":"abc"}"#);
@@ -3239,6 +3357,7 @@ fn old_session_rows_decode_with_tab_defaults() {
     let old: fleet_core::model::Session = serde_json::from_value(value).unwrap();
     assert_eq!(old.tab_order, 0);
     assert!(!old.hidden);
+    assert!(old.select.is_none());
 }
 
 #[test]

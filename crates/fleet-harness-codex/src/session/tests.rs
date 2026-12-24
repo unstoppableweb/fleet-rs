@@ -79,6 +79,7 @@ struct ChannelConnector {
     writer_queue: usize,
     stop_fails: Arc<AtomicBool>,
     home_reply: parking_lot::Mutex<HomeReply>,
+    user_agent: parking_lot::Mutex<&'static str>,
 }
 
 #[async_trait]
@@ -90,6 +91,7 @@ impl Connector for ChannelConnector {
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
         let mut server = Server::new(LineReader::new(sr, 1 << 20), sw);
+        server.user_agent = *self.user_agent.lock();
         server.auto_config();
         let cfg = ConnectionConfig {
             stall_timeout: Duration::from_millis(500),
@@ -164,6 +166,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         writer_queue,
         stop_fails: Arc::default(),
         home_reply: parking_lot::Mutex::new(HomeReply::default()),
+        user_agent: parking_lot::Mutex::new("fake/0.144.0"),
     });
     let driver = CodexDriver::with_connector(cfg, Arc::clone(&connector) as Arc<dyn Connector>);
     Rig {
@@ -465,6 +468,8 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
             "sandbox": "workspace-write",
             "developerInstructions": "Be terse.",
             "config": {
+                "features.multi_agent": false,
+                "features.multi_agent_v2": false,
                 "shell_environment_policy.set.FLEET_SESSION_CREDENTIAL": credential_value,
                 "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
             },
@@ -1164,6 +1169,8 @@ async fn failed_turn_start_ends_the_turn_failed_and_frees_the_session() {
         .await;
     // ... and the failure is an event: exactly one start and one failed end.
     let events = until_turn_end(&mut o.events).await;
+    assert!(o.session.start_was_refused(turn));
+    assert!(!o.session.history_turn_started(turn));
     assert!(matches!(&events[0], EventKind::TurnStarted { turn: t, .. } if *t == turn));
     assert!(
         matches!(events.last(),
@@ -2821,6 +2828,7 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
         extra_env: vec![("PATH".into(), None)],
         ..test_config()
     });
+    *rig.connector.user_agent.lock() = "fake/0.164.0 (test)";
     let mut server = None;
     let mut opened = Vec::new();
     let parent = SessionId::new();
@@ -2855,6 +2863,10 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
             .await;
         opened.push((open.await.unwrap().unwrap(), events));
         assert_eq!(request["params"]["config"][SHELL_KEY], expected, "{method}");
+        assert_eq!(request["params"]["config"]["agents.enabled"], false);
+        for key in ["features.multi_agent", "features.multi_agent_v2"] {
+            assert_eq!(request["params"]["config"][key], false, "{method}");
+        }
     }
     assert_eq!(rig.connector.connects.load(Ordering::SeqCst), 1);
     assert_eq!(rig.driver.pool().stats().leased, 3);
@@ -3662,6 +3674,8 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
@@ -3692,6 +3706,8 @@ async fn config_read_failure_does_not_fail_the_open() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
     );
@@ -4549,6 +4565,8 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl": {"command": "node", "args": [], "enabled": true},
             "mcp_servers.other.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,

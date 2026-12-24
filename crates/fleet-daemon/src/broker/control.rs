@@ -1080,7 +1080,6 @@ impl Inner {
             ));
         }
 
-        let input = || mail_input(&me.id, &text);
         // Checked again where the message is delivered (an idle turn's start,
         // or a steer), with the processes captured above.
         let authority = crate::reach::QueuedAuthority {
@@ -1106,7 +1105,7 @@ impl Inner {
                     .send_turn_with_dispatch_fence(
                         &launch_ctx(self),
                         to,
-                        input(),
+                        mail_input(&me.id, &text),
                         Provenance::Agent { from: me.id },
                         Some(Arc::clone(&guard)),
                         None,
@@ -1156,8 +1155,15 @@ impl Inner {
                             });
                             self.hold_for_parked(&target, me.id, &text, &authority)?
                         } else if current.state.is_live() && e.code == ErrorCode::Conflict {
-                            self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
-                                .await?
+                            self.deliver_to_busy(
+                                &target,
+                                me.id,
+                                &text,
+                                args.next_turn,
+                                &guard,
+                                &authority,
+                            )
+                            .await?
                         } else {
                             return Err(e.into());
                         }
@@ -1165,7 +1171,7 @@ impl Inner {
                 }
             }
             _ => {
-                self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
+                self.deliver_to_busy(&target, me.id, &text, args.next_turn, &guard, &authority)
                     .await?
             }
         };
@@ -1203,27 +1209,29 @@ impl Inner {
         Ok("held_until_next_turn")
     }
 
-    /// A busy recipient: steer when its agent can be steered, else queue the
+    /// A busy recipient: steer by default when supported, else queue the
     /// message behind its turn.
     async fn deliver_to_busy(
         self: &Arc<Self>,
         target: &fleet_core::model::Session,
         from: SessionId,
         text: &str,
-        input: TurnInput,
+        next_turn: bool,
         guard: &crate::reach::SendGuard,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let can_steer = self.drivers.get(target.harness.kind).is_some_and(|d| {
-            d.capabilities(target.harness.agent.as_deref())
-                .steer_mid_turn
-        });
-        if can_steer {
+        if !next_turn
+            && self.drivers.get(target.harness.kind).is_some_and(|driver| {
+                driver
+                    .capabilities(target.harness.agent.as_deref())
+                    .steer_mid_turn
+            })
+        {
             match self
                 .sessions
                 .steer_guarded(
                     target.id,
-                    input,
+                    mail_input(&from, text),
                     Provenance::Agent { from },
                     Some(Arc::clone(guard)),
                 )

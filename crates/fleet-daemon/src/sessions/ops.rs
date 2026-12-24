@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attachments::{InitialCopies, Resolved};
-use crate::ctx::{Caller, OpenOrigin};
+use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
@@ -365,7 +365,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) hold_if_busy: bool,
+    pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
@@ -495,7 +495,7 @@ impl Env {
                                     Command::StartTurn(Box::new(StartTurnCmd {
                                         turn,
                                         input: input.clone(),
-                                        hold_if_busy: plan.hold_if_busy,
+                                        hold_policy: plan.hold_policy,
                                         provenance: provenance.clone(),
                                         origin: request.origin,
                                         options: options.cloned(),

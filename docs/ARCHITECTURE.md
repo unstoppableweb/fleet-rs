@@ -78,8 +78,9 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
   while a verified `run/starting.json` marker is present). A timed-out start
   leaves the daemon working; another attempt waits without relaunching it.
 - **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
-  uses the existing connection attempt and skips launch admission. A missing
-  daemon returns exit `3` with `daemon_not_running` on stderr in JSON mode.
+  uses the existing connection attempt and skips launch admission. If the daemon
+  is down, commands that would start it return exit `3` with `daemon_not_running`
+  on stderr in JSON mode. `fleet run gh` never starts the daemon and returns `70` instead.
   A held instance lock without a serving socket is a connection failure.
   A CLI MCP server applies the same policy on tool calls and reconnects.
   Pass the flag for fail-closed behavior with older clients, which ignore the variable.
@@ -1669,9 +1670,34 @@ daemon restart without a persisted counter or deleted-child records.
     the stored observation per watched root. The limits of D5 and D8 are
     constants there (`WatchRowLimits`, `MAX_*`). Nothing in the daemon uses
     these types yet (phase 01 of the plan).
-  - *Held person sends.* A client that negotiates held replies can request
+  - *Next-turn sends.* `send_turn` with `meta.next_turn: true` starts normally
+    when idle. On a busy top-level Claude, Codex or ACP session, the live
+    actor reserves a turn ID and returns `TurnHeld` instead of steering.
+    This is explicit (`fleet session send --next-turn`, `fleet_session_send`
+    with `next_turn: true`), including for agents. Clients require the
+    daemon's `send_turn.next_turn` feature and negotiated `send_turn.held_reply`;
+    they never silently downgrade. Only nonempty plain text qualifies, without a
+    primary idempotency key, deadline, attachments or steering. A state
+    predicate must allow `idle` to hold and is checked again at delivery.
+    `if_busy` still controls only delegate slot admission on this path.
+    No delegate can acquire a turn outside its broker generation this way.
+
+    The session actor owns one volatile FIFO for both explicit and implicit
+    holds, not a timer or a waiting client. Each entry retains the authenticated
+    source, provenance, open origin, interactive-person status and send guard.
+    Normal dispatch rechecks reach and the authority epoch; an agent cannot
+    answer for the person or take their held reports. The head starts before
+    new mailbox commands (including racing scheduled sends); non-steering
+    schedules retain their own wait/retry policy. Normal broker preparation
+    can prepend unclaimed peer mail with its own guards, never duplicate an
+    in-flight mail claim. No global FIFO spans those owners.
+    A disconnect after acceptance does not cancel. A refused park leaves
+    the queue alone; accepted interruption, closure, shutdown or abnormal
+    predecessor end cancels the chain. No hold is replayed on reopen.
+
+    *Implicit Antigravity hold.* A client that negotiates held replies can request
     a hold for a plain-text send from a person to a busy top-level Antigravity
-    session. MCP sends do not qualify. The send must allow queueing.
+    session. MCP sends do not qualify implicitly. The send must allow queueing.
     A primary key, deadline, attachment, or steer request prevents a hold.
     A pending handoff or settings change also prevents a hold.
     The only eligible state condition is exactly `idle,parked` (either order),
@@ -1682,13 +1708,22 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
-    in a separate pool. After a matching normal turn end, Fleet checks the
+    Both policies share one pool of 1 MiB of encoded input and 64 messages
+    per daemon. Within that total, all callers other than the person together
+    may hold at most 32 messages and 512 KiB. The actor checks both limits
+    before enqueueing. Overflow refuses the send without changing the queue.
+    Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
-    If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
+    A sender guard refusal skips only that message. An attempted start that is
+    refused or unconfirmed cancels the tail. The actor asks the adapter for
+    one verdict per held start: taken, refused or unknown. Claude commits on
+    enqueue, Codex uses native start evidence and ACP uses work on the turn
+    or the first prompt's receipt, not a steer's. An error after work fails
+    the turn but does not undo delivery. Missing proof at end or exit means
+    `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn
@@ -3697,7 +3732,7 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn { session, input, if_state?, steer? }` adds optional fields (absent =
   legacy send). `fleet-client` gates both options in its common request path,
   including raw/idempotent requests, because an older daemon would ignore them.
-  Except for the negotiated `idle,parked` hold above (checked at dispatch),
+  Except for the negotiated holds above (checked at dispatch),
   the live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
@@ -3711,7 +3746,7 @@ that harness is gone or at its usage limit and costs no model call.
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
   Unsupported delivery options/capabilities carry optional `unsupported_feature`
-  (`send_turn.options` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
+  (`send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
   not classify unrelated `Unsupported` errors such as an unresumable session.
   An ACP raw `/compact` preflight refusal has no `unsupported_feature`, so both
   `fleet session send --steer` and `fleet_session_steer` keep CLI exit 1; other
@@ -3874,6 +3909,23 @@ that harness is gone or at its usage limit and costs no model call.
   mid-flight): retry mutations with the idempotency key. Session admission
   waits for strictly less than `deadline_ms` and gives up when the client's
   connection is gone.
+- When the broker charges a slot for a keyed person send to a waiting
+  delegate, the claim also records the receiver, key hash, input and options
+  fingerprint, and turn. Both send routes check this receipt after restart.
+  A native start or exact native end confirms the original turn. Replays
+  leave automatic resumes unchanged. An unconfirmed submission
+  does not submit again. An exact undo or a definitive unsent End clears
+  the stored binding. A Codex start refusal that arrives in time clears both
+  stored and live receipts; a late one, or one from an ACP agent, does not.
+  Different input still conflicts while a live receipt
+  exists; once that receipt is gone, a freed key starts a new send.
+  Otherwise the binding lasts until seven days after the turn ends, when
+  the key can be reused. Without an end it does not expire. Removing the
+  receiver clears it. Ordinary originals and uncharged queue entries do
+  not create a binding.
+  Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
+  the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
+  With an older daemon, `--wait` still waits on a repeat of an already ended turn.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.
@@ -4798,6 +4850,12 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
 
 ### Transcripts (modelled on T3 Code and Zed, not Canopy)
 
+For new transcript items, Fleet replaces the secret in a printed Fleet session
+credential with `[redacted]` before storing or publishing the whole item.
+This applies to complete values from any session. The check does not cover
+text shortened before it reaches this step, the reason a session failed to
+start, or live streaming pieces. A live view can show the value briefly.
+
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
 heaps). fleet follows T3 Code's event-sourced upserts and Zed's entry-level UI
@@ -5594,6 +5652,32 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   (github.com only); a `Local` project's checkout `remote.origin.url`, read
   with one `git config` per project and re-read on `ProjectUpserted`.
   Anything else is not tracked.
+- **Live reads**: `fleet run gh pr view` requires a running daemon. The
+  `github_pr_view` method accepts a repository, a positive number and a fixed
+  field list. It does not accept a query, endpoint or GitHub credential.
+  A local person may read any repository the daemon GitHub account can read.
+  Sessions must be local, with matching credential and dedicated process
+  evidence. Remote, internal and uncertain callers cannot use the method.
+  The CLI prints the GitHub login from `viewer.login` on stderr on success.
+  Standard output contains only the requested JSON fields and `headRefOid`.
+
+  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. This works only in Claude sessions now. Support for Codex and ACP sessions comes later. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
+  2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
+  3. One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
+  4. Windows sessions are refused. The local person keeps the path of today.
+  5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off.
+
+  Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
+  This includes every delegate in that tree. An independent session has a new
+  root. The rule does not cover that session or restrict shell commands.
+  Only the caller check repeats on a pending first write.
+  The shared broker uses its background lane to respect the quota reserve
+  and return a retry time instead of waiting through a rate stop. Each
+  GraphQL page checks the canonical repository, PR number and head OID.
+  Only `statusCheckRollup` needs commit and context data. Its last commit
+  must match the head on every page. A partial response, more than 10,000
+  checks, an oversized response or a timeout fails the read. No live read
+  uses the projection as a fallback or publishes a result to the event bus.
 - **Tracking**: a Ready worktree on a branch of a GitHub project is a
   `BranchKey{repo, branch}` (detached HEADs are not), fed from the worktree
   index once at start and then from bus events in O(1) each:
@@ -6002,6 +6086,33 @@ model, since the mode's settings stand in for the turn's own. `capabilities.reas
 the request, and `create_session` with an effort, answer `Unsupported`; the
 GUI disables the control with that reason as its tooltip.
 
+**Native subagents.** Use `fleet_delegate` to start tracked delegates. The
+`disable_native_subagents` boolean in `config.toml` defaults to `true` under
+`[codex]` and `false` under `[claude]`. Some Claude plugins still require
+`Agent`. When disabled, Claude cannot use `Agent`, `Task` or `Workflow`.
+`fleet session new --disable-native-subagents true|false` and
+`fleet_session_create` set the optional `create_session.disable_native_subagents`
+override. Clients require `session.disable_native_subagents` for an explicit
+choice so older daemons cannot silently ignore it. Harnesses without native
+subagents refuse the override. `Capabilities.native_subagents` describes the
+harness mechanism, not whether this launch permits it.
+
+The session row stores the override, not the resolved default. In requests
+and rows, null or nil means absent for either `select` or
+`disable_native_subagents`. An absent override uses the driver's default on
+each launch. Native forks copy the source's choice after admission. An
+explicit `true` survives every handoff, including through ACP, where it
+sets no ACP option. A handoff to a harness without native subagents clears
+an explicit `false`.
+Delegates use their own harness setting, not a parent's explicit `true`.
+Fleet applies the policy only when opening a process or thread, never to a
+running session. `false` leaves native configuration alone. `true` removes
+the native delegation path independently of whether Fleet tools are granted.
+ACP `select` and `disable_native_subagents` are mutually exclusive wire keys.
+The daemon explicitly selects inheritance for an omitted override. A direct
+`SessionSpec::new` launch without that decision disables native subagents.
+Native transcript normalization and wait recovery still handle older sessions.
+
 **Session speed (Codex only).** `Session.speed` is `normal` (default, including
 old JSON rows), `fast`, or `ultrafast`; it survives park, restart and fork. The
 capability `Capabilities.speed` exposes the setting without clients branching
@@ -6199,6 +6310,7 @@ started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
 --permission-prompt-tool stdio --thinking-display=summarized
+[--disallowedTools=Agent,Task,Workflow]
 [--resume <id> | --session-id <uuid>]
 [--model …] [--permission-mode …] [--plugin-dir <root>]… [--setting-sources …]
 [--mcp-config <json> --strict-mcp-config]`. `initialize` control_request
@@ -6476,6 +6588,11 @@ JSON-RPC over stdio, LF-delimited, `jsonrpc` field omitted. `initialize` →
 `turn/completed` is the only authoritative turn end. Approvals arrive as
 server requests. Fleet tools via dynamic tools (preferred) or MCP HTTP; a
 resumed thread keeps (and is served) the dynamic tools it was started with (§9).
+With `disable_native_subagents`, Fleet sets `features.multi_agent=false` and
+`features.multi_agent_v2=false` in the dotted `config` map of `thread/start`,
+`thread/resume` and `thread/fork`. Both switches are independent. They belong
+to the thread, not the shared app-server process.
+On Codex 0.145.0 and later, Fleet also sets `agents.enabled=false` to override saved agent modes.
 Thread-scoped config (`model_provider`, `model_providers.<id>.*`) for
 endpoint routing. One builder applies the daemon's app-server environment
 policy to session and model discovery profiles. After any thread waits, pool
@@ -9842,7 +9959,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `full_access` parent). Fleet checks a new delegate child's sender authority
   at admission and dispatch. For a peer wake or a guarded reopen of an existing
   session, Fleet rechecks sender authority before opening the driver. Fleet also
-  checks sender authority at dispatch on those paths. A peer message wakes an
+  checks sender authority at dispatch on those paths. `fleet_send_message`
+  with `next_turn: true` skips steering a busy recipient (including an idle
+  send that races a turn start). It returns `queued` through the same bounded
+  peer mailbox, retaining sender, process floors and delivery guards. The
+  usual idle wake handles a turn that ended during admission. This is not a
+  reserved turn or a delegate slot. A peer message wakes an
   eligible parked top-level session by default. With `wake: false`, or when the
   recipient is a parked delegate, the tool holds the message for the
   recipient’s next turn. If a wake is in progress and the recipient still
