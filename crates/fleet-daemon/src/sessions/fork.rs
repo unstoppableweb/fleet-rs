@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::acp_lifecycle::NativeKey;
+use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
 use fleet_core::event::{Notice, Severity};
 use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
 use fleet_core::order::Place;
@@ -1177,7 +1178,9 @@ impl Env {
                 .unwrap_or_default();
             let req = CreateSession {
                 labels: fleet_core::session_labels::SessionLabels::default(),
-                select: None,
+                select: source
+                    .select
+                    .filter(|choice| fresh && matches!(**choice, DisableNativeSubagents(_))),
                 harness: source.harness.clone(),
                 worktree: source.worktree_id,
                 cwd: source.worktree_id.is_none().then(|| source.cwd.clone()),
@@ -1210,6 +1213,7 @@ impl Env {
                     ServiceError::unavailable("fork preflight did not finish in time")
                 })??;
         let created = if fresh {
+            let req = (req, super::create::ChoiceSource::Stored);
             self.create_session(ctx, req).await?
         } else {
             self.create_fork(ctx, req, driver, (id, native_id), guard, admission_deadline)

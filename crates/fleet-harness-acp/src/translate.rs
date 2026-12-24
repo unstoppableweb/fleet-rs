@@ -1679,6 +1679,7 @@ mod tests {
     #[test]
     fn tool_call_updates_share_one_item_and_track_status() {
         let mut n = Normalizer::default();
+        let foreign = fleet_core::SessionId::new();
         n.begin_turn(TurnId::new(), String::new());
         let first = run(
             &mut n,
@@ -1694,7 +1695,7 @@ mod tests {
                 "t1",
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::Completed)
-                    .raw_output(json!("a.txt\nb.txt")),
+                    .raw_output(json!(format!("a.txt\n{foreign}.{}", "f".repeat(64)))),
             )),
         );
         let (EventKind::ItemUpserted { item: a }, EventKind::ItemUpserted { item: b }) =
@@ -1703,14 +1704,17 @@ mod tests {
             panic!("expected upserts");
         };
         assert_eq!(a.id, b.id);
-        let ItemBody::ToolCall(call) = &b.body else {
+        let mut shown = b.clone();
+        fleet_core::session_credential::item(&mut shown);
+        let ItemBody::ToolCall(call) = &shown.body else {
             panic!("expected tool call");
         };
         assert_eq!(call.status, ToolStatus::Completed);
         assert_eq!(call.kind, ToolKind::Execute);
         assert_eq!(call.title, "Run ls");
         assert_eq!(call.input, json!({"command": "ls"}));
-        assert_eq!(call.output.as_deref(), Some("a.txt\nb.txt"));
+        let expected = format!("a.txt\n{foreign}.[redacted]");
+        assert_eq!(call.output.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

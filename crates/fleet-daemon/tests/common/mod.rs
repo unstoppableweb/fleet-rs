@@ -6,9 +6,12 @@
     reason = "each test binary uses a different subset of this shared module"
 )]
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use fleet_daemon::test_support::FakeWatchSource;
 
@@ -22,6 +25,7 @@ pub const EVENT_WAIT: Duration = Duration::from_secs(120);
 /// before running the real one, so a test can say exactly which git processes
 /// the daemon ran (`for-each-ref` once, no `worktree list`, no `rev-parse`)
 /// and *where*, not just how many.
+#[cfg(unix)]
 pub struct GitLog {
     pub log: PathBuf,
     pub wrapper: PathBuf,
@@ -30,6 +34,7 @@ pub struct GitLog {
 /// Runs a freshly written script once, so its first exec is not inside a timed
 /// call, retrying while another test's fork still holds it open for writing
 /// (Linux ETXTBSY, errno 26). The script answers `__warm_up__` at once.
+#[cfg(unix)]
 fn warm_up(path: &Path) {
     for _ in 0..500 {
         match std::process::Command::new(path).arg("__warm_up__").status() {
@@ -45,6 +50,7 @@ fn warm_up(path: &Path) {
     panic!("{} stayed busy (ETXTBSY) for 5 s", path.display());
 }
 
+#[cfg(unix)]
 impl GitLog {
     pub fn install(dir: &Path) -> TestResult<Self> {
         use std::os::unix::fs::PermissionsExt as _;

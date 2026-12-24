@@ -607,20 +607,23 @@ async fn migrate_mcp_atomic(
             }
             _ => continue,
         };
-        writes.push(WriteCmd::PutPluginSelection { scope, record });
+        writes.push(WriteCmd::UpdatePluginSelection {
+            scope,
+            record,
+            required: true,
+        });
     }
     writes.sort_by_key(|write| match write {
-        WriteCmd::PutPluginSelection {
+        WriteCmd::UpdatePluginSelection {
             scope: SelectionScope::Project(project),
             ..
         } => (0_u8, project.to_string()),
-        WriteCmd::PutPluginSelection {
+        WriteCmd::UpdatePluginSelection {
             scope: SelectionScope::Session(session),
             ..
         } => (1_u8, session.to_string()),
         _ => (2_u8, String::new()),
     });
-    let selection_write_count = writes.len();
     writes.insert(
         0,
         WriteCmd::PutMcpServer {
@@ -632,13 +635,15 @@ async fn migrate_mcp_atomic(
 
     // A SQL failure in any later write rolls back the server insert, all
     // selection generations and the plugin deletion as one savepoint.
-    let outcome = deps.store.write(WriteCmd::Batch(writes)).await?;
-    let expected_rows = u64::try_from(selection_write_count + 2).unwrap_or(u64::MAX);
-    if outcome.rows != expected_rows {
-        return Err(ServiceError::internal(
-            "MCP migration batch did not write its complete catalog and selection set",
-        ));
-    }
+    deps.store
+        .write(WriteCmd::BatchOneRowEach(writes))
+        .await
+        .map_err(|error| match error {
+            fleet_store::StoreError::SelectionMissing => ServiceError::conflict(
+                "a project or session changed during the migration; nothing was changed, try again",
+            ),
+            other => ServiceError::from(other),
+        })?;
 
     affected_sessions.sort_unstable();
     affected_sessions.dedup();

@@ -1142,6 +1142,11 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             tool: "search".into(),
             arguments: serde_json::Map::new(),
         }),
+        RequestBody::GithubPrView {
+            repo: "acme/widgets".into(),
+            number: 42,
+            fields: vec!["title".into()],
+        },
     ]
 }
 
@@ -1881,6 +1886,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             is_error: Some(false),
             structured_content: None,
         }),
+        ResponseBody::GithubRead(response::GithubRead::Quota { retry_at: T0 }),
     ]
 }
 

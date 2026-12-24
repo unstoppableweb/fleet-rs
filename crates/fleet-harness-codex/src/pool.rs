@@ -323,6 +323,7 @@ struct Inner {
 /// The process pool. Cheap to clone.
 #[derive(Clone)]
 pub struct Pool {
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
     inner: Arc<Inner>,
 }
 
@@ -336,6 +337,7 @@ impl fmt::Debug for Pool {
 
 /// A reserved thread slot on a pooled process. Dropping it releases the slot.
 pub struct Lease {
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
     process: Arc<PooledProcess>,
     release: Release,
 }
@@ -357,6 +359,10 @@ impl Lease {
 
     pub(crate) fn profile(&self) -> &SpawnProfile {
         &self.release.profile
+    }
+
+    pub(crate) fn siblings(&self) -> usize {
+        self.process.leased.load(Ordering::Relaxed) - 1
     }
 
     /// The connection closed before the process stop was confirmed. Refuse
@@ -667,6 +673,7 @@ impl Pool {
             ..cfg
         };
         Self {
+            shutdown: tokio_util::sync::CancellationToken::new(),
             inner: Arc::new(Inner {
                 gateway_env_names: GatewayEnvBinding::default(),
                 connector,
@@ -845,6 +852,7 @@ impl Pool {
                     }
                     process.leased.fetch_add(1, Ordering::Relaxed);
                     return Ok(Lease {
+                        shutdown: self.shutdown.clone(),
                         process: Arc::clone(process),
                         release,
                     });

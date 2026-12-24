@@ -29,8 +29,16 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "DIR", env = "FLEET_HOME")]
     pub(crate) home: Option<PathBuf>,
     /// Machine-readable output: JSON (JSON lines for streams).
-    #[arg(long, global = true)]
-    pub(crate) json: bool,
+    #[arg(long, global = true, num_args = 0, default_missing_value = "true")]
+    pub(crate) json: Option<String>,
+    /// Never start fleetd (env: FLEET_NO_START=1). If fleetd is down, most commands exit 3. `fleet run gh` exits 70.
+    #[arg(
+        long,
+        global = true,
+        env = "FLEET_NO_START",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub(crate) no_start: bool,
     /// The fleetd binary to start when no daemon runs (default: $FLEETD_BIN,
     /// next to this executable, then PATH).
     #[arg(
@@ -50,9 +58,14 @@ pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
+    ///
+    /// Model calls that require Fleet credentials are unavailable in the job.
+    /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
+    /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
+    /// same call does not supply variables to `fleet bg`.
     Bg {
         session: String,
-        /// Read a job's status and output instead of starting a command.
+        /// Read the status and, after the job ends, its output.
         #[arg(long, value_name = "ID", conflicts_with = "argv")]
         get: Option<String>,
         #[arg(last = true, required_unless_present = "get", num_args = 1..)]
@@ -84,7 +97,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Run a Fleet operation from a live local session.
+    /// Run a local Fleet operation through a running daemon.
     Run {
         #[command(subcommand)]
         command: RunCommand,
@@ -933,6 +946,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        extra: serde_json::Map::new(),
     })
 }
 
@@ -986,6 +1000,11 @@ pub(crate) struct PluginToggles {
 
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
+    /// Read live GitHub data through Fleet's broker.
+    Gh {
+        #[command(subcommand)]
+        command: GhCommand,
+    },
     #[command(
         about = "List permitted managed stdio servers for this Claude session or call a permitted tool. Returns JSON."
     )]
@@ -1009,10 +1028,36 @@ pub(crate) enum RunCommand {
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
         })
     }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GhCommand {
+    /// Read a pull request.
+    Pr {
+        #[command(subcommand)]
+        command: GhPrCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GhPrCommand {
+    /// Read a live pull request. Always includes headRefOid.
+    #[command(
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses Slack sessions and their delegates, not independent sessions they start.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+    )]
+    View {
+        #[arg(value_parser = clap::value_parser!(i32).range(1..))]
+        number: i32,
+        #[arg(short = 'R', long, value_name = "OWNER/REPO")]
+        repo: String,
+        #[arg(long, value_name = "FIELDS", help = format!("Comma-separated fields: {}", fleet_core::pull_request::PR_VIEW_FIELDS.join(", ")))]
+        json: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1595,6 +1640,7 @@ pub(crate) enum WorktreeCommand {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
         /// Remove even with uncommitted changes or live sessions.
+        /// Local submodule data requires --force even after git submodule deinit.
         #[arg(long)]
         force: bool,
     },
@@ -1991,6 +2037,13 @@ pub(crate) struct SessionNew {
     /// Codex inference speed (default: normal). Ultrafast requires account support.
     #[arg(long, value_enum)]
     pub(crate) speed: Option<SpeedArg>,
+    #[arg(
+        long,
+        value_name = "true|false",
+        conflicts_with = "select",
+        help = "Override the Codex or Claude native subagent restriction at launch"
+    )]
+    pub(crate) disable_native_subagents: Option<bool>,
     /// Autonomy level.
     #[arg(long, value_enum)]
     pub(crate) mode: Option<ModeArg>,
@@ -2191,12 +2244,11 @@ pub(crate) enum SessionCommand {
     /// Send a prompt to a session. A parked session is resumed by it, and so
     /// is a stopped one that can resume (it runs the prompt as its turn, with
     /// any delegate reports it missed in front). A busy session refuses the
-    /// prompt unless you use --steer or the send qualifies for holding.
+    /// prompt unless you use --steer, --next-turn or the send qualifies for holding.
     /// Without --wait, Fleet can hold a person's plain-text send to a busy
     /// top-level Antigravity session.
-    /// If Fleet refuses the oldest held message, it refuses all messages held
-    /// behind it and posts one notice for each message. To send a refused
-    /// message, send it again.
+    /// Fleet skips a held message if its sender loses permission. A refused
+    /// or unconfirmed start cancels later holds with a notice for each.
     Send {
         /// Session id.
         session: String,
@@ -2216,6 +2268,10 @@ pub(crate) enum SessionCommand {
         /// Steer an active turn; otherwise start a turn (opt-in).
         #[arg(long)]
         steer: bool,
+        /// Start now if idle; on a busy top-level session hold nonempty text for
+        /// the next turn instead of steering. A held receipt returns even with --wait.
+        #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
+        next_turn: bool,
         /// Reuse this key to retry the same queued send. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
@@ -2223,7 +2279,7 @@ pub(crate) enum SessionCommand {
         /// Queue when a waiting delegate needs a slot, or reject without queueing.
         #[arg(long, value_enum, default_value = "queue")]
         if_busy: SendTurnIfBusyArg,
-        /// Stream the turn until it ends, or return its queue receipt if queued.
+        /// Stream an immediate turn until it ends. For held or queued sends, print the receipt and exit.
         #[arg(long)]
         wait: bool,
         /// A short name for the program that sends this (for example
@@ -2621,6 +2677,23 @@ pub(crate) struct McpArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_new_accepts_explicit_native_subagent_choices() {
+        let args = "fleet session new --harness codex --cwd . --disable-native-subagents"
+            .split_whitespace();
+        for (choice, value) in [(false, "false"), (true, "true")] {
+            let cli = Cli::try_parse_from(args.clone().chain([value])).unwrap();
+            let Command::Session {
+                command: SessionCommand::New(args),
+            } = cli.command
+            else {
+                panic!("expected session new");
+            };
+            assert_eq!(args.disable_native_subagents, Some(choice));
+        }
+        assert!(Cli::try_parse_from(args.chain(["false", "--select", "other=tiny"])).is_err());
+    }
 
     #[test]
     fn acp_select_cli_argument() {

@@ -16,6 +16,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use fleet_core::SessionId;
 use fleet_core::build_id::BuildMatch;
+use fleet_core::capabilities::HarnessSelection;
 use fleet_protocol::handshake::{RemoteProof, feature};
 use fleet_protocol::response::SessionCreateReceipt;
 use fleet_protocol::{
@@ -1327,6 +1328,16 @@ impl Client {
     ) -> Result<ResponseBody> {
         self.check_request(&body)?;
         meta.validate().map_err(ClientError::Daemon)?;
+        if meta.next_turn
+            && (!self.core.held_turn_replies || !self.manifest().has_feature(feature::NEXT_TURN))
+        {
+            return Err(ClientError::Daemon(
+                fleet_protocol::ProtoError::unsupported(
+                    "next_turn requires held replies and a daemon with send_turn.next_turn",
+                )
+                .with_unsupported_feature(feature::NEXT_TURN),
+            ));
+        }
         if matches!(&body, RequestBody::SendTurn { .. })
             && meta.hold_if_busy
             && !self.core.held_turn_replies
@@ -1340,13 +1351,27 @@ impl Client {
 
     fn check_request(&self, body: &RequestBody) -> Result<()> {
         let method = body.method();
-        if matches!(body,
-            RequestBody::CreateSession(params)
-            | RequestBody::CreateSessionWithTurn(params)
-            | RequestBody::CreateSessionWithTurnAndSubscribe(params) if params.select.is_some())
-            && !self.manifest().has_feature(feature::SESSION_SELECT)
+        if let RequestBody::CreateSession(params)
+        | RequestBody::CreateSessionWithTurn(params)
+        | RequestBody::CreateSessionWithTurnAndSubscribe(params) = body
         {
-            return Err(ClientError::SelectUnsupported);
+            match params.select.as_deref() {
+                Some(HarnessSelection::Acp(_))
+                    if !self.manifest().has_feature(feature::SESSION_SELECT) =>
+                {
+                    return Err(ClientError::SelectUnsupported);
+                }
+                Some(HarnessSelection::DisableNativeSubagents(_))
+                    if !self
+                        .manifest()
+                        .has_feature(feature::SESSION_NATIVE_SUBAGENTS) =>
+                {
+                    return Err(ClientError::Unsupported {
+                        method: feature::SESSION_NATIVE_SUBAGENTS,
+                    });
+                }
+                _ => {}
+            }
         }
         if matches!(body,
             RequestBody::CreateSession(params)
