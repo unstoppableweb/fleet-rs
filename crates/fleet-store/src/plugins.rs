@@ -148,8 +148,9 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
 }
 
 pub fn session_approval_count(conn: &Connection, project: ProjectId, id: &str) -> Result<usize> {
+    let snapshot = conn.unchecked_transaction()?;
     let mut count = 0;
-    visit_approvals(&conn.unchecked_transaction()?, |row, owner| {
+    visit_approvals(&snapshot, |row, owner| {
         if owner == Some(project) && row.key.id == id {
             count += 1;
         }
