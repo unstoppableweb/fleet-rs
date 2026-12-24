@@ -5327,11 +5327,13 @@ async fn model_messages_hold_no_endpoint_secret() {
         let turn = session.start_turn(TurnId::new(), TurnInput::text("ok"));
         let turn = turn.await;
         let chosen = session.choose_settings(Some(model.into()), None).await;
-        seen += &format!("{turn:?} {:?}", chosen.err());
+        let replies = format!("{turn:?} {:?}", chosen.err());
+        seen += &replies;
         driver.shutdown().await;
         let start = seen.len();
         while !seen[start..].contains("Exited") {
-            seen += &format!("{:?}", recv(&mut stream).await);
+            let event = format!("{:?}", recv(&mut stream).await);
+            seen += &event;
         }
     }
     for text in [
