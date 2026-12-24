@@ -443,11 +443,19 @@ async fn stderr_masks_inherited_credentials() {
             .args(["--exact", "tests::stderr_masks_inherited_credentials"])
             .env_clear()
             .env(NAME, "fake-lavender")
+            .env("HTTP_PROXY", "http://user:fake%40blue@host.test")
+            .env("https_proxy", "http://host.test")
+            .env("NO_PROXY", "localhost")
             .status()
             .unwrap();
         assert!(status.success());
         return;
     }
+    let spec = sh("echo $HTTP_PROXY fake%40blue $https_proxy $NO_PROXY >&2");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    let expected = "[value of HTTP_PROXY] [value of HTTP_PROXY] http://host.test localhost\n";
+    assert_eq!(child.stderr_tail(), expected);
     for policy in [EnvPolicy::inherit(), EnvPolicy::allowlist([NAME])] {
         let child = Supervisor::new()
             .spawn(sh("echo $FIXTURE_Credential >&2").env(policy))

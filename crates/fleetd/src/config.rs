@@ -631,7 +631,11 @@ impl FileConfig {
                 format!(" at line {line}, column {column}")
             });
             let path = origin.display();
-            anyhow::anyhow!("invalid config {path}{position}: {}", error.message())
+            let mut msg = error.message();
+            if msg.starts_with("invalid type:") || msg.starts_with("invalid value:") {
+                msg = msg.rfind(", expected ").map_or("", |at| &msg[at + 2..]);
+            }
+            anyhow::anyhow!("invalid config {path}{position}: {msg}")
         })?;
         if config.ri.binary.as_deref().is_some_and(Path::is_relative) {
             bail!("[ri] binary must be an absolute path");
@@ -1174,6 +1178,8 @@ mod tests {
         let text = format!("{error:#}");
         assert!(text.contains("test.toml") && text.contains("line 2"));
         assert!(!text.contains("fake-lavender"));
+        let err = parse("[[acp.custom]]\nenv.COLOR = 12345678").unwrap_err();
+        assert!(err.to_string().ends_with("column 13: expected a string"));
     }
 
     #[test]

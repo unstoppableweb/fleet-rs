@@ -13169,6 +13169,7 @@ controller code over the stub relay.
   Fleet matches literal environment values with at least eight non-whitespace
   characters. If the buffer cuts through a value, up to seven trailing
   characters can remain visible.
+  Fleet matches password-bearing URLs and their passwords as written.
 - Counters: live processes, git spawns, events/s, store batch sizes, queue
   depths, dropped/coalesced deltas, RSS. Exposed via `fleet status --metrics`.
 - D5 delivery gauges in `daemon_status.counters`: `canopy.signals_sent`

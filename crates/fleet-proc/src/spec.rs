@@ -87,6 +87,19 @@ impl EnvPolicy {
         ];
         let mut values = Vec::new();
         let mut add = |name: OsString, value: OsString, inherited: bool| {
+            if let Some((_, rest)) = value.to_str().and_then(|url| url.split_once("://"))
+                && let Some(authority) = rest.split(['/', '?', '#']).next()
+                && let Some((login, _)) = authority.rsplit_once('@')
+                && let Some((_, pass)) = login.split_once(':')
+                && !pass.is_empty()
+            {
+                let key = name.to_string_lossy().into_owned();
+                if pass.chars().filter(|ch| !ch.is_whitespace()).count() >= 8 {
+                    values.push((key.clone(), pass.to_owned()));
+                }
+                values.push((key, value.to_string_lossy().into_owned()));
+                return;
+            }
             #[cfg(windows)]
             let readable = |key: &str| crate::windows_env_key_eq(&name, OsStr::new(key));
             #[cfg(not(windows))]
