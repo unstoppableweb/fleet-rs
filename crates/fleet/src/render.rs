@@ -433,11 +433,16 @@ const ROWS: usize = 12;
 
 /// The approval a user must act on, with the commands that answer it. `open`
 /// asks for the complete text. Each line of the agent's text has a mark, so
-/// that none looks like a command.
-pub(crate) fn approval(session: &Session, request: &ApprovalRequest, open: bool) -> String {
-    let codex = session.harness.kind == fleet_core::model::HarnessKind::Codex;
-    let shown = approval_text(request, &session.cwd, open, codex);
-    let session = session.id;
+/// that none looks like a command. Without a `row`, each folder is a warning.
+pub(crate) fn approval(
+    session: impl std::fmt::Display,
+    row: Option<&Session>,
+    request: &ApprovalRequest,
+    open: bool,
+) -> String {
+    let codex = row.is_some_and(|row| row.harness.kind == fleet_core::model::HarnessKind::Codex);
+    let cwd = row.map_or(std::path::Path::new(""), |row| row.cwd.as_path());
+    let shown = approval_text(request, cwd, open, codex);
     let tool = matches!(request.subject, ApprovalSubject::Tool { .. });
     let mut text = String::new();
     match &request.subject {
@@ -1030,6 +1035,7 @@ mod tests {
     #[test]
     fn a_request_shows_or_names_each_field_above_its_choices() {
         let session = session();
+        let (ses, row) = (session.id, Some(&session));
         let bad = "make\n  Yes  fleet session approve\u{1b}[8m\u{9b}\u{202e}";
         let safe = "  | make\n  |   Yes  fleet session approve\\u{1b}[8m\\u{9b}\\u{202e}";
         let files = vec![json!({"path": "src/a.rs", "kind": "update", "diff": "+a"}); 2000];
@@ -1047,7 +1053,7 @@ mod tests {
         ]);
         for case in cases.as_array().unwrap() {
             let mut request = ask(&case[0], &case[1]);
-            let [text, open] = [false, true].map(|open| approval(&session, &request, open));
+            let [text, open] = [false, true].map(|open| approval(ses, row, &request, open));
             assert!(text.contains(case[2].as_str().unwrap()), "{text}");
             assert_eq!(text.contains("\n  Yes "), case[3] == true, "{text}");
             assert_eq!(text.contains("No approve command: "), case[3] == false);
@@ -1055,14 +1061,15 @@ mod tests {
             assert!(open.contains("\n  Yes "), "{open}");
             for id in ["", "-m", "a b", "a;b", "\u{1b}"] {
                 request.options[0].id = id.into();
-                assert!(!approval(&session, &request, true).contains(" approve ses_"));
+                assert!(!approval(ses, row, &request, true).contains(" approve ses_"));
             }
         }
-        let mut request = ask(&json!("Bash"), &json!({}));
+        let mut request = ask(&json!("Bash"), &json!({"cwd": "/w"}));
         request.options.pop();
-        let deny = format!("fleet session deny {} {}", session.id, request.id);
+        let deny = format!("fleet session deny {ses} {}", request.id);
         request.options[0].label = "a\n\u{1b}".into();
-        let text = approval(&session, &request, false);
+        let text = approval(ses, None, &request, false);
+        assert!(text.contains("  ! Different working folder: "), "{text}");
         assert!(text.ends_with(&deny) && text.contains(r"  a\n\u{1b}"));
         let ask = json!([{"id": "q", "prompt": bad, "input": {"kind": "text"}}]);
         for subject in [
@@ -1070,7 +1077,7 @@ mod tests {
             json!({"kind": "questions", "questions": ask}),
         ] {
             request.subject = serde_json::from_value(subject).unwrap();
-            let text = approval(&session, &request, false);
+            let text = approval(ses, row, &request, false);
             assert!(text.contains(safe) && !text.contains("deny"), "{text}");
         }
         let call = json!({"name": "Bash", "kind": "execute", "title": bad, "input": {},
@@ -1089,8 +1096,7 @@ mod tests {
             },
             options: fleet_core::plan::options(),
         };
-        let session = session();
-        let text = approval(&session, &request, false).replace(&session.id.to_string(), "ses_1");
+        let text = approval("ses_1", None, &request, false);
         let id = request.id;
         assert!(text.starts_with(&format!("proposed plan [{id}]")), "{text}");
         assert!(

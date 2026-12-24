@@ -132,12 +132,13 @@ async fn follow_submission(
     as_json: bool,
     steering: bool,
 ) -> Result<ExitCode> {
-    let mut view = View::new(client.get_session(session).await?);
+    let mut view = View::new();
     let mut turn: Option<TurnId> = None;
     let mut gap = None;
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
 
     let outcome = loop {
+        view.offer(client, session).await;
         if let (Some(turn), Some(reason)) = (turn, &gap) {
             bail!(
                 "events may have been missed for turn {turn} ({reason}); check `fleet session show {session}`"
@@ -235,9 +236,10 @@ async fn follow_submission(
         .collect();
     if !as_json {
         for request in waiting.iter().filter(|r| !view.offered.contains(&r.id)) {
-            note(&render::approval(&view.session, request, false));
+            view.asked.push(request.clone());
         }
     }
+    view.offer(client, session).await;
 
     let turn = turn.context("the turn ended before it was acknowledged")?;
     if as_json {
@@ -306,7 +308,7 @@ pub(crate) async fn attach(
         .await
         .context("open the session")?;
     let snapshot_seq = opened.model().snapshot_seq();
-    let mut view = View::new(opened.model().session().clone());
+    let mut view = View::new();
     if as_json {
         json(opened.model().session())?;
         for item in opened.model().iter() {
@@ -338,6 +340,7 @@ pub(crate) async fn attach(
     let mut changes = Vec::new();
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
     loop {
+        view.offer(client, session).await;
         changes.clear();
         let item = tokio::select! {
             item = opened.next_item(&mut changes) => item,
@@ -425,8 +428,10 @@ fn settled_event_exit(event: &SessionState, current: &SessionState) -> Option<Ex
 
 /// What has been printed so far, so streamed and final text do not repeat.
 struct View {
-    /// Its folder and harness decide which fields of a request are warnings.
-    session: Session,
+    /// The session, read for the first request.
+    row: Option<Session>,
+    /// Requests to print.
+    asked: Vec<ApprovalRequest>,
     /// Bytes of each assistant message already written to stdout.
     printed: HashMap<ItemId, usize>,
     /// Last announced status of each tool call.
@@ -438,13 +443,26 @@ struct View {
 }
 
 impl View {
-    fn new(session: Session) -> Self {
+    fn new() -> Self {
         Self {
-            session,
+            row: None,
+            asked: Vec::new(),
             printed: HashMap::new(),
             tools: HashMap::new(),
             fresh_line: true,
             offered: HashSet::new(),
+        }
+    }
+
+    /// Prints the new requests, also if the row cannot be read. Not read earlier: `session new
+    /// --wait` starts to follow before the session exists.
+    async fn offer(&mut self, client: &Client, session: SessionId) {
+        if self.row.is_none() && !self.asked.is_empty() {
+            self.row = client.get_session(session).await.ok();
+        }
+        for request in self.asked.drain(..) {
+            let row = self.row.as_ref();
+            note(&render::approval(session, row, &request, false));
         }
     }
 
@@ -528,7 +546,7 @@ impl View {
             EventKind::ApprovalRequested { request } => {
                 if self.offered.insert(request.id) && !as_json {
                     self.break_line()?;
-                    note(&render::approval(&self.session, &request, false));
+                    self.asked.push(request);
                 }
             }
             EventKind::Notice { notice } if !as_json => {
