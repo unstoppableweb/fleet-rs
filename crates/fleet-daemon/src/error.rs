@@ -152,11 +152,15 @@ impl ServiceError {
     }
 }
 
+/// The reply to a resume or a message when the agent lost the conversation.
+pub(crate) const SESSION_GONE: &str = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
+
 impl From<ServiceError> for ProtoError {
     fn from(e: ServiceError) -> Self {
+        let gone = e.resume_reply.filter(|reply| *reply == SESSION_GONE);
         ProtoError {
             code: e.code,
-            message: e.message,
+            message: gone.map_or(e.message, Into::into),
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,

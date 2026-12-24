@@ -385,6 +385,7 @@ async fn open_acp_lifecycle_kernel(
 
     let script = r#"
         model=fast; effort=low; other=large
+        [ ! -f "$2/lists-no-session" ] || set -- '{"sessionCapabilities":{"resume":{},"close":{},"list":{}}}' "$2"
         if [ -f "$2/select" ]; then scenario=$(cat "$2/select"); fi
         case "$scenario" in notified) model=slow ;; cold|learned) printf N >> "$2/order" ;; esac
         options() {
@@ -433,6 +434,7 @@ async fn open_acp_lifecycle_kernel(
                     else
                         printf '{"jsonrpc":"2.0","id":%s,"result":{"_meta":{}%s}}\n' "$id" "$(options "$@")"
                     fi ;;
+                *'"session/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[]}}\n' "$id" ;;
                 *'"session/fork"'*)
                     : > "$2/fork-was-sent"
                     if [ -f "$2/distinct-fork-child" ]; then child=synthetic-discarded; else child=synthetic-parked; fi
@@ -2096,6 +2098,7 @@ async fn acp_resume_projects_sign_in_and_preserves_missing_program_guidance() {
 #[tokio::test]
 async fn acp_session_reopens_after_sign_in_without_a_restart() {
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    std::fs::write(rig.cwd.path().join("lists-no-session"), []).unwrap();
     let id = parked_acp_fixture(&rig).await;
     let signed_out = rig.cwd.path().join("auth-restore");
     let ctx = RequestCtx::internal();
@@ -2112,6 +2115,13 @@ async fn acp_session_reopens_after_sign_in_without_a_restart() {
             sessions.resume(&ctx, id, scope).await.unwrap();
             sessions.park(id).await.unwrap();
         }
+    }
+    sessions.park(id).await.unwrap();
+    let resumed = sessions.resume(&ctx, id, scope).await.unwrap_err();
+    let sent = sessions.send_turn(&ctx, id, TurnInput::text("hi")).await;
+    for error in [resumed, sent.unwrap_err()].map(fleet_protocol::ProtoError::from) {
+        let gone = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
+        assert_eq!(error, ServiceError::internal(gone).into());
     }
     rig.kernel.shutdown().await;
 }

@@ -10,6 +10,9 @@ use crate::HarnessError;
 
 pub use fleet_core::acp_lifecycle::ForkCommitCheck;
 
+/// Starts Fleet's own error for a saved session that the agent does not list.
+pub const SESSION_UNLISTED: &str = "the agent does not know session";
+
 /// Work that must have a durable intent before dispatch.
 #[derive(Debug, Clone, Copy)]
 pub enum AcpWork {

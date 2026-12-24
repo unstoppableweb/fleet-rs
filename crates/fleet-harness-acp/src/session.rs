@@ -85,7 +85,7 @@ use fleet_core::handoff::HeldSettings;
 use fleet_core::model::{NativeRef, PermissionMode};
 use fleet_core::question::QuestionDelivery;
 use fleet_core::{ItemId, OperationId, RequestId, TurnId};
-use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork};
+use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork, SESSION_UNLISTED};
 use fleet_harness::attachments::{self, InlineImage};
 use fleet_harness::sink::{HarnessEvent, ModelChoiceFence, ModelReportOrigin};
 use fleet_harness::spi::{OpenCheck, check_admission};
@@ -3065,7 +3065,7 @@ pub(crate) async fn open(
                     Some(true) => {}
                     Some(false) => {
                         let error = HarnessError::Protocol(format!(
-                            "the agent does not know session `{id}` (it is not in session/list); \
+                            "{SESSION_UNLISTED} `{id}` (it is not in session/list); \
                              restoring it would start an empty conversation"
                         ));
                         return Err(if verify_load {

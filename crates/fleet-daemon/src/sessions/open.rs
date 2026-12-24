@@ -1029,6 +1029,11 @@ async fn open_session_inner(
                 cause = inner;
             }
             let resume_reply = match (session.harness.kind, cause) {
+                (HarnessKind::Acp, HarnessError::Protocol(why))
+                    if why.starts_with(fleet_harness::acp::SESSION_UNLISTED) =>
+                {
+                    Some(crate::error::SESSION_GONE)
+                }
                 (HarnessKind::Acp, HarnessError::Protocol(_)) => Some(
                     "The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
                 ),

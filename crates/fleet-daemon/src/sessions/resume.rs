@@ -178,6 +178,8 @@ impl Env {
                 if let Some(message) = error.resume_reply.take() {
                     let code = if error.code == fleet_protocol::ErrorCode::Unauthorized {
                         "sign_in"
+                    } else if message == crate::error::SESSION_GONE {
+                        "missing"
                     } else {
                         error
                             .message
