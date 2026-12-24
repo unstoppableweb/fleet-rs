@@ -305,6 +305,8 @@ fn resolve_windows_dir_with(
 #[cfg(windows)]
 pub const WINDOWS_GIT_CONFIG_ERROR: &str = "Fleet on Windows cannot use a checkout whose own Git config has include files or core.worktree. Use a fresh clone of the project instead.";
 #[cfg(windows)]
+pub const WINDOWS_GIT_ALTERNATES_ERROR: &str = "Fleet on Windows cannot use a checkout that borrows Git objects from another folder (objects/info/alternates). Use a fresh clone of the project instead.";
+#[cfg(windows)]
 const WINDOWS_LOCAL_DRIVE_ERROR: &str =
     "The checkout path must stay on a non-removable local drive";
 #[cfg(windows)]
@@ -312,7 +314,11 @@ const CONFIG_LIMIT: u64 = 1024 * 1024;
 
 #[cfg(windows)]
 pub fn windows_checkout_refusal(e: &std::io::Error) -> Option<&'static str> {
+    let is_alt = e
+        .get_ref()
+        .is_some_and(|i| i.to_string() == WINDOWS_GIT_ALTERNATES_ERROR);
     match e.kind() {
+        std::io::ErrorKind::InvalidData if is_alt => Some(WINDOWS_GIT_ALTERNATES_ERROR),
         std::io::ErrorKind::InvalidData => Some(WINDOWS_GIT_CONFIG_ERROR),
         std::io::ErrorKind::InvalidInput => Some(WINDOWS_LOCAL_DRIVE_ERROR),
         _ => None,
@@ -366,6 +372,27 @@ fn check_owned_git_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         return Err(Error::new(ErrorKind::InvalidData, WINDOWS_GIT_CONFIG_ERROR));
     }
     Ok(Some(bytes))
+}
+
+#[cfg(windows)]
+fn check_no_git_alternates(common_dir: &Path) -> std::io::Result<()> {
+    use fleet_core::win_fs as wf;
+    use std::io::{Error, ErrorKind, Read as _};
+    let acc = wf::FILE_GENERIC_READ | wf::SYNCHRONIZE;
+    let info = common_dir.join("objects").join("info");
+    let refuse = || Error::new(ErrorKind::InvalidData, WINDOWS_GIT_ALTERNATES_ERROR);
+    let mut file = match wf::open_file_walk_no_follow(&info.join("alternates"), acc, wf::SHARE_ALL)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(refuse()),
+    };
+    wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
+    let mut buf = [0u8; 1];
+    if !matches!(file.read(&mut buf), Ok(0)) {
+        return Err(refuse());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -463,6 +490,7 @@ pub fn verify_windows_git_entry_with(
     if git_dir != common_dir {
         let _ = check_owned_git_config(&git_dir.join("config.worktree"))?;
     }
+    check_no_git_alternates(&common_dir)?;
     Ok(cfg)
 }
 
@@ -549,10 +577,9 @@ fn item_with(
             Err(_) => CheckoutProbe::Disallowed(WINDOWS_LOCAL_DRIVE_ERROR),
             Ok(canon) => match verify_windows_git_entry_with(&canon, true, &mut is_local_drive) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckoutProbe::NotGit,
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    CheckoutProbe::Disallowed(WINDOWS_GIT_CONFIG_ERROR)
-                }
-                Err(_) => CheckoutProbe::Disallowed(WINDOWS_LOCAL_DRIVE_ERROR),
+                Err(e) => CheckoutProbe::Disallowed(
+                    windows_checkout_refusal(&e).unwrap_or(WINDOWS_LOCAL_DRIVE_ERROR),
+                ),
                 Ok(_) => CheckoutProbe::Valid(Some(canon)),
             },
         };
@@ -994,5 +1021,84 @@ mod tests {
             }
         }
         assert!(g_ok > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_git_object_alternates_refused_and_empty_allowed() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::{fs, io::ErrorKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let tp = tmp.path();
+        let chk = |dir: &Path, need_dot: bool| {
+            let can = resolve_windows_dir_with(dir, &mut is_local_windows_drive).unwrap();
+            verify_windows_git_entry_with(&can, need_dot, &mut is_local_windows_drive)
+        };
+        let refused = |dir: &Path, need_dot: bool| {
+            let e = chk(dir, need_dot).unwrap_err();
+            let msg = WINDOWS_GIT_ALTERNATES_ERROR;
+            assert!(
+                e.kind() == ErrorKind::InvalidData
+                    && windows_checkout_refusal(&e) == Some(msg)
+                    && e.to_string().contains(msg)
+            );
+        };
+        let (repo, wt, bare) = (tp.join("repo"), tp.join("wt"), tp.join("bare.git"));
+        let (info, admin, target) = (
+            repo.join(".git/objects/info"),
+            repo.join(".git/worktrees/w1"),
+            tp.join("jtarget"),
+        );
+        for d in [&info, &admin, &wt, &bare.join("objects/info"), &target] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let gd = format!("gitdir: {}\n", admin.display());
+        for (p, b) in [
+            (repo.join(".git/config"), "[core]\n\tbare = false\n"),
+            (admin.join("commondir"), "../..\n"),
+            (wt.join(".git"), gd.as_str()),
+            (bare.join("config"), "[core]\n\tbare = true\n"),
+            (bare.join("objects/info/alternates"), "C:\\other\\objects\n"),
+        ] {
+            fs::write(p, b).unwrap();
+        }
+        assert!(chk(&repo, true).unwrap().is_some() && chk(&wt, true).unwrap().is_some());
+        refused(&bare, false);
+        for (name, body, deny) in [
+            ("alternates", "", false),
+            ("alternates", "\\\\server\\share\\objects\n", true),
+            ("alternates", "C:\\other\\objects\n", true),
+            (
+                "http-alternates",
+                "https://example.invalid/objects\n",
+                false,
+            ),
+        ] {
+            let p = info.join(name);
+            fs::write(&p, body).unwrap();
+            if deny {
+                refused(&repo, true);
+                refused(&wt, true);
+                refused(&admin, false);
+            } else {
+                assert!(chk(&repo, true).unwrap().is_some() && chk(&wt, true).unwrap().is_some());
+            }
+            fs::remove_file(&p).unwrap();
+        }
+        let alt = info.join("alternates");
+        fs::write(&alt, "").unwrap();
+        {
+            let mut o = fs::OpenOptions::new();
+            let _lk = o.read(true).write(true).share_mode(0).open(&alt).unwrap();
+            refused(&repo, true);
+        }
+        fs::remove_file(&alt).unwrap();
+        fs::create_dir(&alt).unwrap();
+        refused(&repo, true);
+        fs::remove_dir(&alt).unwrap();
+        fs::remove_dir(&info).unwrap();
+        crate::canopy::win_tests::create_junction(&info, &target).unwrap();
+        refused(&repo, true);
+        refused(&wt, true);
     }
 }
