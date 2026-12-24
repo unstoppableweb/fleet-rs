@@ -133,6 +133,7 @@ mod tests {
     fn events_hide_session_credentials() {
         let id = fleet_core::SessionId::new();
         let value = format!("{id}.{}", "ab".repeat(32));
+        let long = "x".repeat(100_000);
         for json in [false, true] {
             let memory = Memory::default();
             let sink = memory.clone();
@@ -143,7 +144,7 @@ mod tests {
                 fmt::layer().with_writer(writer).boxed()
             };
             tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-                tracing::warn!(error = %value, "stopped: {value}");
+                tracing::warn!(error = %value, "stopped: {long} {value}");
             });
             let writes = memory.0.lock();
             assert_eq!(writes.len(), 1, "one event is one write");
