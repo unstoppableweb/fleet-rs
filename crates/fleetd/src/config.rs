@@ -2143,7 +2143,7 @@ esac
                 label: fleet_harness_codex::APP_SERVER_LABEL.into(),
                 program: "codex".into(),
             }],
-            ..clear
+            ..fleet_proc::SweepReport::default()
         };
         assert_eq!(config(&survivor).swept_app_servers.len(), 1);
     }
