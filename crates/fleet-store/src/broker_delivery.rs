@@ -178,6 +178,7 @@ pub struct Generation {
     pub state: GenerationState,
     pub record: Delegation,
     pub report: bool,
+    pub repeat: bool,
     pub accepted_by: Option<Uuid>,
     /// The starting slot grant, not an indication that a slot is still held.
     pub reservation: Option<ReservationId>,
@@ -620,13 +621,14 @@ fn read_generation(row: &rusqlite::Row<'_>) -> Result<Generation> {
         report: row.get(2)?,
         accepted_by: row.get(3)?,
         reservation: row.get::<_, Option<Uuid>>(5)?.map(ReservationId::from_uuid),
+        repeat: row.get(6)?,
     })
 }
 
 /// Reads one generation, including non-runnable legacy rows.
 pub fn generation(conn: &Connection, id: GenerationId) -> Result<Option<Generation>> {
     let mut statement = conn.prepare_cached(
-        "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
+        "SELECT state, data, report, accepted_by, unknown_reason, reservation_id, 0 FROM broker_delivery_generations
          WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3",
     )?;
     let mut rows = statement.query(params![
@@ -640,7 +642,7 @@ pub fn generation(conn: &Connection, id: GenerationId) -> Result<Option<Generati
 /// Reads the original settlement receipt, before any acceptance or cleanup.
 pub fn settlement_receipt(conn: &Connection, operation: Uuid) -> Result<Option<Generation>> {
     let mut statement = conn.prepare_cached(
-        "SELECT state, data, receipt_report, NULL, unknown_reason, reservation_id FROM broker_delivery_generations
+        "SELECT state, data, receipt_report, NULL, unknown_reason, reservation_id, 0 FROM broker_delivery_generations
          WHERE state = 'settled' AND operation = ?1",
     )?;
     let mut rows = statement.query([operation])?;
@@ -696,19 +698,32 @@ pub fn unread(
     page(conn, Some(parent), after, limit, true)
 }
 
+macro_rules! unread_sql {
+    ($selection:literal) => {
+        concat!(
+            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id,
+                    fence.operation IS NOT NULL
+             FROM broker_delivery_generations
+             LEFT JOIN broker_delivery_steer_reports AS fence USING (parent_id, child_id, generation)
+             WHERE parent_id = ?1 AND report = 1 AND accepted_by IS NULL
+               AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND hidden = 0)
+               AND (fence.operation IS NULL OR EXISTS (
+                   SELECT 1 FROM broker_delivery_steers AS steer
+                   JOIN broker_delivery_turn_owners AS owning ON owning.session_id = steer.parent_id
+                   WHERE steer.operation = fence.operation AND steer.phase = 'unresolved'
+                     AND owning.provider_fence_id IS NULL AND owning.phase IN ('idle', 'waiting')))
+               AND ",
+            $selection
+        )
+    };
+}
+
 /// Reads one runnable unread report by its exact generation.
 pub fn unread_generation(conn: &Connection, id: GenerationId) -> Result<Option<Generation>> {
     if !matches!(activation(conn)?, Activation::Active(_)) {
         return Ok(None);
     }
-    let mut statement = conn.prepare_cached(
-        "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
-         WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
-           AND report = 1 AND accepted_by IS NULL
-           AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
-               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3)
-           AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND hidden = 0)",
-    )?;
+    let mut statement = conn.prepare_cached(unread_sql!("child_id = ?2 AND generation = ?3"))?;
     let mut rows = statement.query(params![
         id.parent.as_bytes(),
         id.child.as_bytes(),
@@ -758,18 +773,13 @@ fn page(
     let after_generation = after.map_or(-1, |id| i64::from(id.generation));
     let sql = match (unread, parent.is_some()) {
         (true, _) => {
-            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
-         WHERE report = 1 AND accepted_by IS NULL AND parent_id = ?1
-         AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
-             WHERE fence.parent_id = broker_delivery_generations.parent_id
-               AND fence.child_id = broker_delivery_generations.child_id
-               AND fence.generation = broker_delivery_generations.generation)
-         AND EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND hidden = 0)
-         AND (parent_id, child_id, generation) > (?2, ?3, ?4)
-         ORDER BY parent_id, child_id, generation LIMIT ?5"
+            unread_sql!(
+                "(parent_id, child_id, generation) > (?2, ?3, ?4)
+                 ORDER BY parent_id, child_id, generation LIMIT ?5"
+            )
         }
         (false, true) => {
-            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
+            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id, 0 FROM broker_delivery_generations
          WHERE state = 'active' AND parent_id = ?1
          AND NOT EXISTS (SELECT 1 FROM broker_delivery_cutover_dispositions AS failed
              WHERE failed.child_id = broker_delivery_generations.child_id
@@ -780,7 +790,7 @@ fn page(
          ORDER BY parent_id, child_id, generation LIMIT ?5"
         }
         (false, false) => {
-            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
+            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id, 0 FROM broker_delivery_generations
          WHERE state = 'active' AND (parent_id, child_id, generation) > (?2, ?3, ?4)
          AND NOT EXISTS (SELECT 1 FROM broker_delivery_cutover_dispositions AS failed
              WHERE failed.child_id = broker_delivery_generations.child_id

@@ -176,6 +176,8 @@ report is stored on a turn, not necessarily read by the agent. Use the row's `ch
 A storage error means no settlement report committed for that generation. If the turn
 completes without an echo, the report returns once, on a normal turn, after the line
 `This result may have reached you before`. Prompts and mail do not repeat, and no third copy comes.
+After a restart, `delivery_unresolved` stays visible until acceptance. The marked
+copy waits for proof that the prior turn ended or its owner was released.
 Inspection does not accept a report or change its wake.
 
 `Report in flight` on a finished child's row gives the batch age in seconds.

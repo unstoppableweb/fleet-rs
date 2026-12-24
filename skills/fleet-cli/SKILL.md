@@ -1927,6 +1927,8 @@ Accepted means the report is stored on a turn, not necessarily read by the agent
 error means no settlement report committed for that generation. If the turn
 completes without an echo, the report returns once, on a normal turn, after the line
 `This result may have reached you before`. No prompt or mail repeats, and no third copy comes.
+After a restart, `delivery_unresolved` stays visible until acceptance. The marked
+copy waits for proof that the prior turn ended or its owner was released.
 This view does not accept reports or change their wakes. A separate
 `OVERDUE` diagnostic (optional `notice_overdue` in `--json`) means
 the delegate on that row is still owed a completion notice from one of its own

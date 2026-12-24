@@ -6604,6 +6604,37 @@ async fn antigravity_opt_out_holds_a_parked_delegates_report_without_retry() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn restart_between_report_end_and_repeat_preserves_the_mark_once() {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let parent = rig.root_with("fake:chunks=1,steer=1").await;
+    let child = rig.root().await;
+    let turn = rig.send_into_wait(parent, "!wait-drop").await;
+    let report = commit_test_report(rig.inner(), parent, child).await;
+    rig.report(parent, child);
+    assert!(rig.inner().deliver_now(parent).await.is_some());
+    rig.turn_ended(parent, turn).await;
+    rig.actor_idle(parent).await;
+    rig.restart().await;
+    rig.resume(parent).await;
+    let repeat = rig.send(parent, "next").await;
+    rig.turn_ended(parent, repeat).await;
+    rig.actor_idle(parent).await;
+    let receipt = accepted_test_report(&rig.inner().deps.store, report)
+        .await
+        .unwrap();
+    assert_eq!((receipt.target.turn, receipt.target.steer), (repeat, None));
+    rig.restart().await;
+    rig.resume(parent).await;
+    rig.person_writes(parent, "last").await;
+    let texts = rig.user_texts(parent).await.join("\n");
+    let mark = "This result may have reached you before";
+    assert_eq!(texts.matches(mark).count(), 1);
+    assert_eq!(texts.matches("!wait-drop").count(), 1);
+    rig.kernel.shutdown().await;
+}
+
 /// Reports held across a restart are the person's: opening the tab and
 /// its timer firing do not turn them into a turn of their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -18249,9 +18280,11 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 assert_eq!(retry_owner(&rig, parent).await.key.generation, Some(1));
                 rig.finish(parent, sibling).await;
                 assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
-                assert_eq!(unresolved(store.clone()).await, expected);
+                assert_eq!(unresolved(store.clone()).await, [] as [GenerationId; 0]);
                 for report in expected {
-                    assert!(accepted_test_report(store, report).await.is_none());
+                    let receipt = accepted_test_report(store, report).await.unwrap();
+                    assert_ne!(receipt.target.turn, turn);
+                    assert!(receipt.target.steer.is_none());
                 }
                 assert!(attempts.try_recv().is_err());
                 return;
@@ -18349,12 +18382,16 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 };
                 let store = &recovered.deps.store;
                 assert_eq!(unresolved(store.clone()).await, expected);
-                let (stored, current, reports) = store
+                let (stored, current, reports, available) = store
                     .read(move |conn| {
                         Ok((
                             generation(conn, key)?.unwrap(),
                             owner_snapshot(conn, parent)?.unwrap(),
                             unread(conn, root, None, 2)?,
+                            unread(conn, parent, None, 10)?
+                                .iter()
+                                .map(|row| GenerationId::from(&row.record))
+                                .collect::<Vec<_>>(),
                         ))
                     })
                     .await
@@ -18369,8 +18406,10 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                     );
                     assert_eq!((stats.running, stats.active), (1, 1));
                     assert_eq!(reports, [] as [fleet_store::broker_delivery::Generation; 0]);
+                    assert_eq!(available, [] as [GenerationId; 0]);
                     return;
                 }
+                assert_eq!(available, expected);
                 assert_eq!(stored.state, GenerationState::Settled);
                 assert!(!current.slot_held);
                 assert_eq!((stats.running, stats.active), (0, 0));
@@ -18381,13 +18420,13 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
             } else {
                 unreachable!()
             };
-            assert_eq!(result.status, DelegationStatus::Failed);
-            assert_eq!(result.reason.as_deref(), Some("resume_failed"));
+            assert_eq!(result.status, DelegationStatus::Stopped);
+            assert_eq!(result.reason.as_deref(), Some("daemon_restarted"));
             let excerpt = &result.latest_result().unwrap().excerpt;
             for report in expected {
                 assert!(
                     excerpt.contains(&format!("{} run {}", report.child, report.generation)),
-                    "the visible failure must keep every exact unresolved ID"
+                    "the restart notice must keep every exact unresolved ID"
                 );
             }
         },

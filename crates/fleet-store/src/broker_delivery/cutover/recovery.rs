@@ -823,20 +823,9 @@ fn interrupted_record(
     unresolved: Option<String>,
 ) -> Delegation {
     let id = GenerationId::from(&record);
-    record.status = if unresolved.is_some() {
-        DelegationStatus::Failed
-    } else {
-        DelegationStatus::Stopped
-    };
+    record.status = DelegationStatus::Stopped;
     record.phase = DelegationPhase::Idle;
-    record.reason = Some(
-        if unresolved.is_some() {
-            "resume_failed"
-        } else {
-            "daemon_restarted"
-        }
-        .into(),
-    );
+    record.reason = Some("daemon_restarted".into());
     record.waiting_on = None;
     record.notified = false;
     record.updated_at = now;

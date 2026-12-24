@@ -2984,7 +2984,12 @@ fn durable_entry(generation: &Generation) -> Option<NoticeEntry> {
         .results
         .iter()
         .find(|item| item.generation == record.generation)?;
-    Some(recovered_entry(record, result))
+    let mut entry = recovered_entry(record, result);
+    if generation.repeat {
+        tracing::info!(parent = %record.parent, child = %record.child, generation = record.generation, "recover unconfirmed report for marked turn");
+        entry.retried = true;
+    }
+    Some(entry)
 }
 
 fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
