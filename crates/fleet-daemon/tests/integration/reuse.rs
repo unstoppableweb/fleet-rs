@@ -350,6 +350,64 @@ async fn work_that_git_status_does_not_show_stays() -> TestResult {
     Ok(())
 }
 
+/// Git status is clean, and the text names the command that ends the operation.
+/// What else Git leaves in a registration does not refuse.
+#[tokio::test]
+async fn an_open_git_operation_stays_until_its_owner_ends_it() -> TestResult {
+    let env = Env::new(false, true).await?;
+    let project = env.project().await?;
+    let svc = &env.kernel.worktrees;
+    let mut wt = env.worktree(project.id).await?;
+    let (path, admin) = (wt.path.clone(), git_admin(&wt.path)?);
+    let reuse = |id, branch| {
+        let request = reuse_request(project.id, Some(id), branch);
+        async move { svc.reuse(&Env::ctx(), reuse_origin(), request).await }
+    };
+    let run = |command: &str| run_git(&path, &command.split(' ').collect::<Vec<_>>());
+    run("format-patch -1 --output=../p origin/side")?;
+    for row in [
+        "merge origin/side => MERGE_HEAD => merge --abort",
+        "rebase origin/side => rebase-merge => rebase --abort",
+        "rebase --apply origin/side => rebase-apply => rebase --abort",
+        "am ../p => rebase-apply => am --abort",
+        "cherry-pick origin/side => CHERRY_PICK_HEAD => cherry-pick --abort",
+        "revert origin/side => REVERT_HEAD => revert --abort",
+        "bisect start HEAD HEAD~1 => BISECT_LOG => bisect reset",
+        "cherry-pick origin/side HEAD => sequencer => cherry-pick --quit",
+        "revert origin/side HEAD => sequencer => revert --quit",
+    ] {
+        let (start, rest) = row.split_once(" => ").ok_or(row)?;
+        let (name, end) = rest.split_once(" => ").ok_or(row)?;
+        svc.recycle(wt.id, true, false).await?;
+        run(start)?;
+        run("checkout HEAD -- merge.txt")?;
+        if name == "sequencer" {
+            run("commit --allow-empty -m part")?;
+        }
+        assert_eq!(git(&path, &["status", "--porcelain"])?, "", "{row}");
+        let reused = reuse(wt.id, "next").await.expect_err(row);
+        svc.recycle(wt.id, false, false).await?;
+        let recycled = svc.recycle(wt.id, true, false).await.expect_err(row);
+        let removed = svc.remove(wt.id, false).await.expect_err(row);
+        for text in [reused.message, recycled.message, removed.message] {
+            assert!(text.contains(name) && text.contains(end), "{row}: {text}");
+        }
+        assert!(admin.join(name).exists(), "{row}");
+        assert!(run(end)?.status.success(), "{row}");
+    }
+    let head = git(&path, &["rev-parse", "HEAD"])?;
+    let rests = [("AUTO_MERGE", "a"), ("REBASE_HEAD", "b")];
+    for (name, branch) in rests.into_iter().chain([("config.worktree", "c")]) {
+        let text = if branch == "c" { "" } else { &*head };
+        std::fs::write(admin.join(name), text)?;
+        svc.recycle(wt.id, true, false).await?;
+        wt = reuse(wt.id, branch).await.expect(name).worktree;
+        std::fs::write(admin.join(name), text)?;
+    }
+    svc.remove(wt.id, false).await?;
+    Ok(())
+}
+
 /// A program saves files when Fleet stops it: the reset does not start. After
 /// that, a retry without force keeps all work and stops no process.
 #[tokio::test]
@@ -380,7 +438,7 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
         &*path.to_string_lossy(),
         "README",
         "and 2 more",
-        "force deletes them",
+        "force deletes it all",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
@@ -1219,6 +1277,7 @@ async fn restart_keeps_work_in_an_interrupted_reuse() -> TestResult {
         "scratch.log",
         "git branch <name>",
         "registration ",
+        "MERGE_HEAD",
     ] {
         Box::pin(restart_reuse(case)).await?;
     }
@@ -1332,8 +1391,9 @@ async fn restart_reuse(case: &str) -> TestResult {
     std::fs::create_dir_all(target.parent().ok_or("cache file has no parent")?)?;
     std::fs::write(&target, &target_bytes)?;
     let target_inode = std::fs::metadata(&target)?.ino();
-    std::fs::write(admin_path.join("MERGE_HEAD"), format!("{base_oid}\n"))?;
-    if case.contains("registration") {
+    if case == "MERGE_HEAD" {
+        std::fs::write(admin_path.join(case), format!("{base_oid}\n"))?;
+    } else if case.contains("registration") {
         std::fs::remove_file(admin_path.join("gitdir"))?;
         std::os::unix::fs::symlink("gitdir", admin_path.join("gitdir"))?;
     } else if case == "relative" {
@@ -1446,7 +1506,6 @@ async fn restart_reuse(case: &str) -> TestResult {
     );
     assert_eq!(std::fs::read(&target)?, target_bytes);
     assert_eq!(std::fs::metadata(&target)?.ino(), target_inode);
-    assert!(!admin_path.join("MERGE_HEAD").exists());
     let recovered_op = kernel
         .deps
         .store

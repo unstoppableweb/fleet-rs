@@ -798,13 +798,13 @@ impl Registration {
             return Err("its disk may not be connected");
         }
         // Submodules have their own repositories in `modules`.
-        let blocks = "rebase-merge rebase-apply sequencer MERGE_HEAD MERGE_AUTOSTASH \
-                      CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG BISECT_START index.lock modules";
+        let mut blocks = vec!["index.lock", "modules"];
+        blocks.extend(crate::status::OPEN_OPERATIONS.map(|(name, _)| name));
         let settled =
             "COMMIT_EDITMSG FETCH_HEAD HEAD MERGE_RR ORIG_HEAD commondir gitdir index logs refs";
         for entry in std::fs::read_dir(&self.dir).map_err(|_| UNCHECKED)? {
             let name = entry.map_err(|_| UNCHECKED)?.file_name();
-            if blocks.split(' ').any(|block| name == block) {
+            if blocks.iter().any(|block| name == *block) {
                 return Err("it holds an open Git operation or submodules");
             }
             if !settled.split(' ').any(|known| name == known) {

@@ -420,9 +420,52 @@ async fn status_snapshot(
     Ok((st, out.stdout))
 }
 
+/// What Git keeps in a registration while an operation is open. The first one
+/// counts: a rebase can also have the names below it.
+pub(crate) const OPEN_OPERATIONS: [(&str, &str); 9] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("MERGE_AUTOSTASH", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "cherry-pick"),
+    ("BISECT_LOG", "bisect"),
+    ("BISECT_START", "bisect"),
+];
+
+/// The open Git operation in a checkout, and the commands that end it.
+fn open_operation(checkout: &Path) -> Option<String> {
+    let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(checkout) else {
+        return Some("Fleet cannot find its Git registration".into());
+    };
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let there = |name: &str| !dir.join(name).symlink_metadata().is_err_and(missing);
+    let (name, operation) = OPEN_OPERATIONS.into_iter().find(|(name, _)| there(name))?;
+    let todo = || std::fs::read_to_string(dir.join("sequencer/todo")).unwrap_or_default();
+    let git = match name {
+        "rebase-apply" if there("rebase-apply/applying") => "am",
+        "sequencer" if todo().starts_with("revert") => "revert",
+        _ => operation,
+    };
+    let end = match name {
+        "BISECT_LOG" | "BISECT_START" => "`git bisect reset`".into(),
+        "MERGE_AUTOSTASH" => "`git commit` or `git merge --quit`".into(),
+        // After a `git commit` of one, the next ones are still missing.
+        "sequencer" => {
+            format!("`git {git} --continue` or, if no commit is missing, `git {git} --quit`")
+        }
+        _ => format!("`git {git} --continue` or `git {git} --abort`"),
+    };
+    Some(format!(
+        "a Git operation is open in it: {git} ({name}). Its owner ends it there with {end}"
+    ))
+}
+
 /// Refuses what a status before a deletion does not name: a folder that Git
-/// cannot read, and a changed file that Git is told not to look at. Only reads. A
-/// marked file that is not there is no change: a sparse checkout has many.
+/// cannot read, an open Git operation, and a changed file that Git is told not to
+/// look at. Only reads. A marked file that is not there is no change: a sparse
+/// checkout has many.
 async fn refuse_unseen_changes(
     git: &GitRunner,
     path: &Path,
@@ -433,6 +476,11 @@ async fn refuse_unseen_changes(
     let refuse = |why| Err(GitError::RemovalRefused(why));
     if let Some(line) = warnings.lines().find(unread) {
         return refuse(format!("Git cannot read a folder in it: {line}"));
+    }
+    let root = path.to_owned();
+    let open = tokio::task::spawn_blocking(move || open_operation(&root)).await;
+    if let Some(why) = open.map_err(|e| GitError::io("open operation", std::io::Error::other(e)))? {
+        return refuse(why);
     }
     let call = |args: &'static str| worktree_call(path, Priority::Interactive, args.split(' '));
     let index = git.run(call("ls-files -s -v -z")).await?.stdout;

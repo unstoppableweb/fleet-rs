@@ -1016,6 +1016,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch,
   when Git cannot read a folder, or when a file marked `skip-worktree` or `assume-unchanged` changed.
   Keep them with the `git branch <name> <commit>` command in the message, then try again.
+  An open merge, rebase, `am`, cherry-pick, revert or bisect also refuses removal, recycling and reuse.
+  The message names the command that ends it. End only your own operation, never one of somebody else.
   `--force` can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. Move files that you want to

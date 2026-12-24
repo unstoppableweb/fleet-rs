@@ -55,7 +55,7 @@ struct Intent {
 fn reset_failed(path: &Path, error: GitError) -> ServiceError {
     let mut error = match error {
         GitError::RemovalRefused(why) => {
-            ServiceError::conflict(format!("{why}. Look into it first: force deletes them"))
+            ServiceError::conflict(format!("{why}. Look into it first: force deletes it all"))
         }
         error => map_git(error),
     };
@@ -241,7 +241,7 @@ impl Inner {
                 Ok(()) => return Ok(Some((claim, row))),
                 Err(GitError::RemovalRefused(why)) => format!(
                     "worktree {} changed since it was recycled; checkout kept at {}: {why}. \
-                     Look into it first: force deletes them",
+                     Look into it first: force deletes it all",
                     row.slug,
                     row.path.display()
                 ),
