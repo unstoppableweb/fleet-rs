@@ -533,7 +533,10 @@ fn approval_shots(
         app.toggle_theme();
         Ok(())
     };
-    let mut page = ApprovalPage::default();
+    let mut page = ApprovalPage {
+        session_totals: Some((0, 0)),
+        ..ApprovalPage::default()
+    };
     app.push(&mut vec![Update::PluginCatalog(demo_plugin_catalog())]);
     app.show_plugins_page(None);
     expect(
@@ -559,8 +562,10 @@ fn approval_shots(
         row(ApprovalScope::Session(SessionId::new()), "inheritance")?,
     ];
     page.rows[0].session_copies = Some("0 on, 1 off".into());
+    page.session_totals = Some((0, 1));
     capture(app, "several", &page)?;
     page.rows[0].session_copies = Some("1 on, 1 off".into());
+    page.session_totals = Some((1, 1));
     let session = SessionId::new();
     let mut new = row(ApprovalScope::Session(session), "cli")?;
     new.enabled = true;
@@ -608,5 +613,9 @@ fn approval_shots(
             "the current rows must stay visible",
         )?;
     }
-    capture(app, "disabled", &page)
+    capture(app, "disabled", &page)?;
+    page.session_totals = None;
+    page.rows.retain(|row| row.enabled);
+    app.show_plugins_page(None);
+    capture(app, "older", &page)
 }

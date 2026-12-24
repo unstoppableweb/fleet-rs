@@ -556,7 +556,7 @@ fn catalog(
 }
 
 fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
-    use fleet_core::plugins::ApprovalAction;
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
     let manager = &app.manager;
     let data = match &manager.approvals {
         Some(Ok(data)) => data,
@@ -573,12 +573,20 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         };
         page.push(notice.into_any_element());
     }
-    if data.rows.is_empty() && manager.after.is_none() {
+    let title = if let Some((on, off)) = data.session_totals {
+        let new = data.unseen;
+        format!("Extension approvals · {new} new · Sessions: {on} on, {off} off")
+    } else {
+        let text = fleet_client::Client::APPROVAL_COPY_NOTICE;
+        page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
+        "Extension approvals".to_owned()
+    };
+    if data.rows.is_empty() && manager.after.is_none() && data.session_totals.is_some() {
         let empty = EmptyState::new(IconName::Puzzle, "No current extension approvals");
         page.push(div().h(px(RESERVED_HEIGHT)).child(empty).into_any_element());
         return;
     }
-    let mut list = EntryList::new(format!("Extension approvals · {} new", data.unseen));
+    let mut list = EntryList::new(title);
     for (index, row) in data.rows.iter().enumerate() {
         let stamp = &row.approval.stamp;
         let time = stamp
@@ -594,12 +602,15 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         let action = |label: &'static str, edit| {
             let state = state.clone();
             let key = row.key.clone();
+            let needs_counts = edit == ApprovalAction::Disable
+                && matches!(key.scope, ApprovalScope::Project(_))
+                && row.session_copies.is_none();
             let id = gpui::SharedString::from(format!("{label}-{key:?}"));
             Button::new(id, label)
                 .aria_label(format!("{label}: {row}"))
                 .size(ButtonSize::Compact)
                 .variant(ButtonVariant::GhostQuiet)
-                .disabled(manager.is_busy())
+                .disabled(manager.is_busy() || needs_counts)
                 .tooltip(Some(row.to_string()))
                 .on_click(move |_, _, cx| {
                     state.update(cx, |s, cx| s.request_approval(key.clone(), edit, cx));
