@@ -419,6 +419,11 @@ impl SessionManager {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn acp_recovery_pause(&self) -> &env::TestPause {
+        &acp::ACP_RECOVERY_PAUSE
+    }
+
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn acp_close_waiters(&self, id: SessionId) -> Option<usize> {
         let live = self.env.index.live(id)?;

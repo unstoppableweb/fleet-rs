@@ -1991,6 +1991,9 @@ async fn acp_deferred_plan_uses_fixed_text_for_a_malformed_routed_restore() {
 
 #[tokio::test]
 async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
+    // With one live subscriber, `tracing` turns a line off for the process when
+    // a thread without a subscriber reaches it first. With more, it asks all.
+    let _others = [(); 2].map(|()| tracing::Dispatch::new(tracing_subscriber::registry()));
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
     let mut ctx = RequestCtx::internal();
     let id = parked_acp_fixture(&rig).await;
@@ -2064,6 +2067,7 @@ async fn acp_resume_projects_sign_in_and_preserves_missing_program_guidance() {
     let error = result.unwrap_err();
     assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
     rig.kernel.shutdown().await;
+    let (held, release) = rig.kernel.sessions.acp_recovery_pause().arm(id);
     std::fs::write(rig.cwd.path().join("missing-program-fixture"), []).unwrap();
     rig.kernel = open_acp_lifecycle_kernel(
         rig.home.path(),
@@ -2073,13 +2077,42 @@ async fn acp_resume_projects_sign_in_and_preserves_missing_program_guidance() {
         AcpFixtureResume::Resume,
     )
     .await;
+    // The recovery has not cleared the first refusal when the resume runs.
+    tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
     let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
+    drop(release);
     let message = result.unwrap_err().message;
-    assert!(message.contains("failed to launch") && message.contains("synthetic-missing-agent"));
+    assert!(
+        message.contains("failed to launch") && message.contains("synthetic-missing-agent"),
+        "{message}"
+    );
     assert_eq!(
         error.message,
         "The agent needs you to sign in. Sign in with the agent's own program, then resume again."
     );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_session_reopens_after_sign_in_without_a_restart() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = parked_acp_fixture(&rig).await;
+    let signed_out = rig.cwd.path().join("auth-restore");
+    let ctx = RequestCtx::internal();
+    let scope = fleet_protocol::StopScope::Session;
+    let sessions = &rig.kernel.sessions;
+    for by_message in [false, true] {
+        std::fs::write(&signed_out, []).unwrap();
+        let error = sessions.resume(&ctx, id, scope).await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
+        std::fs::remove_file(&signed_out).unwrap();
+        if by_message {
+            rig.turn(id, "synthetic signed in").await.unwrap();
+        } else {
+            sessions.resume(&ctx, id, scope).await.unwrap();
+            sessions.park(id).await.unwrap();
+        }
+    }
     rig.kernel.shutdown().await;
 }
 
