@@ -110,6 +110,7 @@ pub(super) enum ChoiceSource {
 #[derive(Default)]
 struct CreateOptions<'a> {
     fork: Option<ForkRequest>,
+    fresh_source: Option<SessionId>,
     guard: Option<SendGuard>,
     launch_guard: Option<SendGuard>,
     may_have_dispatched: Option<&'a mut bool>,
@@ -211,8 +212,9 @@ impl Env {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         req: (CreateSession, ChoiceSource),
+        fresh_source: Option<SessionId>,
     ) -> ServiceResult<Session> {
-        Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
+        Box::pin(self.create_session_inner(ctx, req, None, None, "create_session", fresh_source))
             .await
             .map(|receipt| receipt.session)
     }
@@ -226,7 +228,7 @@ impl Env {
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
         let req = (req, ChoiceSource::Requested);
-        self.create_session_inner(ctx, req, Some(authority), create_id, method)
+        self.create_session_inner(ctx, req, Some(authority), create_id, method, None)
             .await
     }
 
@@ -237,6 +239,7 @@ impl Env {
         authority: Option<CreateAuthority<'_>>,
         create_id: Option<SessionId>,
         method: &'static str,
+        fresh_source: Option<SessionId>,
     ) -> ServiceResult<SessionCreateReceipt> {
         let binding = ctx
             .meta
@@ -253,7 +256,7 @@ impl Env {
                     driver,
                     create_id.unwrap_or_default(),
                     None,
-                    guard,
+                    (guard, fresh_source),
                 )
                 .await
             }
@@ -266,7 +269,8 @@ impl Env {
                         "a keyed session create requires a verified caller and request",
                     )
                 })?;
-                self.create_idempotent(ctx, key, (req, source), &binding, authority)
+                let req = (req, source);
+                self.create_idempotent(ctx, key, req, &binding, authority, fresh_source)
                     .await
             }
         }
@@ -432,6 +436,7 @@ impl Env {
         (mut req, source): (CreateSession, ChoiceSource),
         binding: &str,
         authority: Option<CreateAuthority<'_>>,
+        fresh_source: Option<SessionId>,
     ) -> ServiceResult<SessionCreateReceipt> {
         let ledger_key = format!("session.create:{key}");
         let running_data = || {
@@ -548,7 +553,7 @@ impl Env {
 
         let id = recorded_session(&op).ok_or_else(indeterminate_create)?;
         let req = (req, source);
-        self.create_standalone_attempt(ctx, req, driver, id, Some(op), launch_guard)
+        self.create_standalone_attempt(ctx, req, driver, id, Some(op), (launch_guard, fresh_source))
             .await
     }
 
@@ -559,7 +564,7 @@ impl Env {
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         op: Option<Operation>,
-        guard: Option<SendGuard>,
+        (guard, fresh_source): (Option<SendGuard>, Option<SessionId>),
     ) -> ServiceResult<SessionCreateReceipt> {
         let mut may_have_dispatched = false;
         let result = self
@@ -572,6 +577,7 @@ impl Env {
                 CreateOptions {
                     may_have_dispatched: Some(&mut may_have_dispatched),
                     guard,
+                    fresh_source,
                     ..CreateOptions::default()
                 },
             )
@@ -670,11 +676,13 @@ impl Env {
     ) -> ServiceResult<CreatedSession> {
         let CreateOptions {
             fork: fork_request,
+            fresh_source,
             guard,
             launch_guard,
             may_have_dispatched,
         } = options;
         let fork = fork_request.as_ref().map(|request| request.source);
+        let fork_source = fork.or(fresh_source);
         let (fork_guard, guard) = if fork.is_some() {
             (guard, None)
         } else {
@@ -893,6 +901,10 @@ impl Env {
             || wait_of(ctx),
             |request| Wait::Until(request.admission_deadline),
         );
+        #[cfg(feature = "test-support")]
+        if let Some(source) = fork_source {
+            self.fork_admission_pause.pause(source).await;
+        }
         let mut admitted = self.admit(&wait, hold, &ctx.cancel).await?;
         let admitted_at = Instant::now();
         let attempt = fork_request.map(|request| {
@@ -1148,6 +1160,29 @@ impl Env {
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
             fleet_core::session_credential::redact(&mut title);
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
+            let mut permission_mode = permission_mode.unwrap_or(PermissionMode::Ask);
+            let fork_authority = if let Some(source_id) = fork_source {
+                // Keep the selected mode valid across the adapter's own launch waits.
+                let credentials = &self.deps.credentials;
+                let seen = credentials.authority_generation();
+                let source = self
+                    .get_optional_session(source_id)
+                    .await?
+                    .filter(|source| !source.hidden)
+                    .ok_or_else(|| ServiceError::not_found(source_id))?;
+                let source_mode = match fresh_source.and(source.authorized_mode) {
+                    Some(mode) if mode.within(source.permission_mode) => mode,
+                    _ => source.permission_mode,
+                };
+                permission_mode =
+                    std::cmp::min_by_key(permission_mode, source_mode, |mode| mode.rank());
+                if !credentials.authority_settled(seen) {
+                    return Err(ServiceError::fork_authority_changed(true));
+                }
+                Some(credentials.authority_epoch(seen))
+            } else {
+                None
+            };
             let session = Session {
                 pinned: false,
                 open_questions: 0,
@@ -1178,7 +1213,7 @@ impl Env {
                 reasoning_effort,
                 select,
                 speed: speed.unwrap_or_default(),
-                permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
+                permission_mode,
                 endpoint: endpoint_id,
                 title,
                 labels,
@@ -1383,6 +1418,7 @@ impl Env {
                 resume,
                 resume_mode,
                 fork_history,
+                fork_authority,
                 endpoint,
                 route_choice: lineage.map_or_default(|lineage| lineage.route_choice),
                 explicit: super::settings::Explicit::default(),

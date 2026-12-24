@@ -207,6 +207,8 @@ pub(super) struct Env {
     pub(crate) compaction_marker_write_pause: TestPause,
     #[cfg(test)]
     pub(crate) lose_submission_ack: AtomicBool,
+    #[cfg(feature = "test-support")]
+    pub(crate) fork_admission_pause: TestPause,
     /// Pauses a fork after admission, before it holds its source
     /// (`SessionManager::fork_admitted_pause`).
     #[cfg(feature = "test-support")]
@@ -709,6 +711,8 @@ impl Env {
             dispatch_pause: TestPause::default(),
             #[cfg(test)]
             lose_submission_ack: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            fork_admission_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
             compaction_preflight_pause: TestPause::default(),
             #[cfg(feature = "test-support")]

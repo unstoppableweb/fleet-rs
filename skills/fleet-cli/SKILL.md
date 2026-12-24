@@ -1514,8 +1514,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   resume can then be messaged again by its parent.
 - `fork` makes a new session from a settled one (idle, parked or stopped): same worktree,
   harness, model, effort, speed, mode, endpoint and plugin selection. It copies native
-  history and the transcript. Fleet checks the source's endpoint and native sign-in
-  choice after admission. An explicit native choice takes precedence over a stored
+  history and the transcript. The fork uses the lower of the mode copied before
+  admission and the source mode after admission. Fleet checks the source's
+  endpoint and native sign-in choice after admission. An explicit native choice takes precedence over a stored
   endpoint. Fleet does not add a default endpoint to a native source. It is titled
   `<title> (fork)`, placed right after the source, and ends `idle` with no turn sent;
   the source is untouched. Prints (or `--json` returns) the new session. Refused, with
@@ -1529,6 +1530,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   A legacy itemless turn with no recorded sequence can prevent
   an exact copy. Codex uses the harness's current thread history, without a pinned turn.
   Fleet refuses a Codex fork while source compaction history is unreconciled.
+  If changing permissions prevent the fork from starting, you can try again.
 - Claude sends and live plan feedback check local file references. The provider receives the checked path, not preloaded contents.
   A slash command reaches Claude as text if the message contains an at sign immediately followed by a non-whitespace character.
   This also applies to an email address or to text that Fleet adds. Without that pattern, the command runs natively.

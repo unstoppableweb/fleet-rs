@@ -517,6 +517,8 @@ Create and change things:
   local person can use `fleet session fork <session> --fresh-history` to start
   without inherited history.
   Fleet checks the source's endpoint and native sign-in choice after admission.
+  The fork uses the lower of the mode copied before admission and the source mode after admission.
+  If changing permissions prevent the fork from starting, you can try again.
   An explicit native choice takes precedence over a stored endpoint. Fleet does
   not add a default endpoint to a native source.
   Claude Code forks at the recorded native point.

@@ -79,6 +79,7 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
                 resume: None,
                 resume_mode: ResumeMode::Continue,
                 fork_history: None,
+                fork_authority: None,
                 endpoint: None,
                 route_choice: crate::sessions::DelegateRouteChoice::default(),
                 explicit: crate::sessions::settings::Explicit::default(),

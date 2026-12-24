@@ -4345,6 +4345,7 @@ impl HarnessDriver for ProbeDriver {
         if let Some(gate) = &self.probe.gate {
             gate.entered.add_permits(1);
             gate.release.acquire().await.unwrap().forget();
+            spec.ensure_can_open()?;
         }
         if matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. }) {
             *self.probe.opened_fork_route.lock().unwrap() =
@@ -14087,6 +14088,123 @@ async fn model_guard_store_order_fork_copies_the_admitted_pair_without_the_choic
             .chosen
     );
     assert!(sessions.get(id).await.unwrap().model_hold.unwrap().chosen);
+}
+
+#[tokio::test]
+async fn fork_uses_the_lower_permission_mode_after_admission() {
+    use PermissionMode::{Ask, FullAccess, Plan};
+    use fleet_core::Change::Keep;
+
+    for (case, stop, edit, expected) in [
+        ("lowered", false, Some(Plan), Some(Plan)),
+        ("raised", false, Some(FullAccess), Some(Ask)),
+        ("stopped", true, Some(Plan), Some(Plan)),
+        ("removed", true, None, None),
+    ] {
+        let (rig, probe, source, route) = fork_with_route_gate().await;
+        let sessions = &rig.kernel.sessions;
+        let store = &rig.kernel.deps.store;
+        assert_eq!(sessions.get(source).await.unwrap().permission_mode, Ask);
+        let (waiting, release) = sessions.fork_admission_pause().arm(source);
+        let ctx = RequestCtx::internal();
+        let (result, ()) = tokio::time::timeout(WAIT, async {
+            tokio::join!(sessions.fork(&ctx, source), async {
+                waiting.await.unwrap();
+                if stop {
+                    sessions.stop(source).await.unwrap();
+                }
+                if let Some(mode) = edit {
+                    sessions
+                        .update_settings(source, Keep, Keep, Some(mode), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(sessions.get(source).await.unwrap().permission_mode, mode);
+                } else {
+                    store
+                        .write(fleet_store::WriteCmd::DeleteSession(source))
+                        .await
+                        .unwrap();
+                }
+                route.release.add_permits(1);
+                release.send(()).unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        if let Some(mode) = expected {
+            let child = result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(child.permission_mode, mode, "{case}: returned row");
+            assert_eq!(
+                *probe.opened_modes.lock().unwrap(),
+                [Ask, mode],
+                "{case}: harness"
+            );
+            let id = child.id;
+            let saved = store
+                .read(move |conn| fleet_store::sessions::get(conn, id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.permission_mode, mode, "{case}: stored row");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound);
+            assert!(error.message.contains("not found"), "{error:?}");
+            assert!(probe.opened_forks.lock().unwrap().is_empty());
+            assert_eq!(*probe.opened_modes.lock().unwrap(), [Ask]);
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn fork_refuses_a_lowering_during_the_native_launch_wait() {
+    assert_fork_launch_refusal(true).await;
+    assert_fork_launch_refusal(false).await;
+}
+
+async fn assert_fork_launch_refusal(lower_source: bool) {
+    use PermissionMode::{Ask, Plan};
+    use fleet_core::Change::Keep;
+
+    let probe = Arc::new(Probe {
+        gate: Some(Gate::new()),
+        ..Probe::default()
+    });
+    let gate = probe.gate.as_ref().unwrap();
+    gate.release.add_permits(1);
+    let (rig, _, source, route) = fork_with_probe_route_gate(Arc::clone(&probe)).await;
+    gate.wait().await;
+    route.release.add_permits(1);
+    gate.release.add_permits(1);
+    let other = rig.create(None, None).await.id;
+    gate.wait().await;
+    let target = if lower_source { source } else { other };
+    let ctx = RequestCtx::internal();
+    let sessions = &rig.kernel.sessions;
+    let (result, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(sessions.fork(&ctx, source), async {
+            gate.wait().await;
+            sessions
+                .update_settings(target, Keep, Keep, Some(Plan), None)
+                .await
+                .unwrap();
+            gate.release.add_permits(1);
+        })
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.code.is_transient() && error.not_sent);
+    assert!(error.message.contains("Nothing was started."));
+    assert!(error.message.contains("try again."));
+    assert!(probe.opened_forks.lock().unwrap().is_empty());
+    gate.release.add_permits(1);
+    let expected = if lower_source { Plan } else { Ask };
+    sessions.fork(&ctx, source).await.unwrap();
+    assert_eq!(probe.opened_modes.lock().unwrap().last(), Some(&expected));
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

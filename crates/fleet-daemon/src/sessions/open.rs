@@ -7,7 +7,7 @@
 //! *waiting* happens before this, in the caller, where cancellation is free.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fleet_core::capabilities::HarnessSelection;
@@ -20,8 +20,8 @@ use fleet_core::{Capabilities, OperationId, Timestamp};
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
-    CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook, ResumeMode, SessionSpec,
-    StartupEffortCheck,
+    AuthorityEpoch, CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook,
+    ResumeMode, SessionSpec, StartupEffortCheck,
 };
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::{
@@ -122,6 +122,7 @@ pub(super) struct OpenParams {
     /// source's).
     pub(super) resume_mode: ResumeMode,
     pub(super) fork_history: Option<ForkHistory>,
+    pub(super) fork_authority: Option<AuthorityEpoch>,
     /// The endpoint profile to route through (activated here, once the
     /// session is admitted); `None` = the harness's own authentication.
     pub(super) endpoint: Option<crate::endpoints::Prepared>,
@@ -277,6 +278,7 @@ async fn open_session_inner(
         resume,
         resume_mode,
         mut fork_history,
+        fork_authority,
         mut endpoint,
         route_choice,
         explicit,
@@ -683,7 +685,12 @@ async fn open_session_inner(
     let fork_attempt = fork_history
         .as_ref()
         .map(|fork| Arc::downgrade(&fork.attempt));
+    let fork_epoch = fork_authority.map(|epoch| (epoch, Arc::<AtomicBool>::default()));
+    let launch = fork_epoch.clone();
     let on_process: ProcessHook = Arc::new(move |pid| {
+        if let Some((_, started)) = &launch {
+            started.store(true, Ordering::Relaxed);
+        }
         if let Some(attempt) = fork_attempt.as_ref().and_then(std::sync::Weak::upgrade) {
             attempt.process_started();
         }
@@ -731,7 +738,7 @@ async fn open_session_inner(
         credential: Some(credential),
         on_process: Some(on_process),
         check_open,
-        open_authority: None,
+        open_authority: fork_epoch.clone(),
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
         select,
@@ -1038,7 +1045,14 @@ async fn open_session_inner(
                 && (matches!(e, HarnessError::Auth(_))
                     || matches!(&e, HarnessError::RestoreRefused(source)
                         if matches!(source.as_ref(), HarnessError::Auth(_))));
-            let mut error = ServiceError::from(e);
+            let mut error = match (e, fork_epoch) {
+                (HarnessError::AuthorityChanged, Some((_, started))) => {
+                    let unstarted =
+                        admitted.managed_stdio.is_none() && !started.load(Ordering::Relaxed);
+                    ServiceError::fork_authority_changed(unstarted)
+                }
+                (error, _) => error.into(),
+            };
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {
@@ -1921,6 +1935,7 @@ mod origin_tests {
                         resume: None,
                         resume_mode: ResumeMode::Continue,
                         fork_history: None,
+                        fork_authority: None,
                         endpoint: None,
                         route_choice: crate::sessions::DelegateRouteChoice::default(),
                         explicit: crate::sessions::settings::Explicit::default(),

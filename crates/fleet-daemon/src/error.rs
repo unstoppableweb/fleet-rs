@@ -16,6 +16,7 @@ pub(crate) enum UnsentCause {
     HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
+    ForkAuthorityChanged,
     WaitExpiryCheck,
     HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
@@ -104,6 +105,16 @@ impl ServiceError {
         self.not_sent = true;
         self.unsent_cause = Some(cause);
         self
+    }
+
+    pub(crate) fn fork_authority_changed(unstarted: bool) -> Self {
+        let message = "A session's permissions changed while the fork was starting.";
+        if unstarted {
+            Self::unavailable(format!("{message} Nothing was started. You can try again."))
+                .unsent(UnsentCause::ForkAuthorityChanged)
+        } else {
+            Self::unavailable(format!("{message} You can try again."))
+        }
     }
 
     pub(crate) fn shutting_down() -> Self {

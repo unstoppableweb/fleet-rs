@@ -509,7 +509,7 @@ impl SessionManager {
     /// waits in the delegates' queue instead, without a deadline.
     pub async fn create(&self, ctx: &RequestCtx, req: CreateSession) -> ServiceResult<Session> {
         let req = (req, create::ChoiceSource::Requested);
-        self.env.create_session(ctx, req).await
+        self.env.create_session(ctx, req, None).await
     }
 
     /// Creates a session after checking its resolved permission mode against
@@ -1449,6 +1449,12 @@ impl SessionManager {
     #[cfg(feature = "test-support")]
     pub fn turn_end_pause(&self) -> &env::TestPause {
         &self.env.turn_end_pause
+    }
+
+    /// Holds a fork at admission entry, after it has copied the source settings.
+    #[cfg(feature = "test-support")]
+    pub fn fork_admission_pause(&self) -> &env::TestPause {
+        &self.env.fork_admission_pause
     }
 
     /// Pauses a fork after its admission, before it holds its source and

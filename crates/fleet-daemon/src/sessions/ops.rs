@@ -1739,6 +1739,7 @@ impl Env {
             resume,
             resume_mode: fleet_harness::ResumeMode::Continue,
             fork_history: None,
+            fork_authority: None,
             endpoint,
             route_choice: endpoint::DelegateRouteChoice::default(),
             explicit,
