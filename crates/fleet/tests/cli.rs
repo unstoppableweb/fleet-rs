@@ -6406,6 +6406,34 @@ fn revoke_consent_after_skill_removal() {
     }
 }
 
+fn approval_reply() -> Value {
+    let session = fleet_core::SessionId::new();
+    serde_json::json!({"ok":{"type":"extension_approvals","data":{"unseen":0,"next":null,"rows":[{
+        "key":{"scope":{"session":session},"id":"notes","generation":1},"enabled":true,
+        "scope_label":"session editor","approval":{"id":"notes","digest":"root","grants":[],"mode":"declared"}
+    }]}}})
+}
+
+#[tokio::test]
+async fn approval_switch_between_pages() {
+    use fleet_protocol::RequestBody::ListExtensionApprovals as List;
+    use serde_json::json;
+    let mut first = approval_reply();
+    let page = &mut first["ok"]["data"];
+    let cursor = json!([null, page["rows"][0]["key"]["scope"], "notes"]);
+    let after = serde_json::from_value(cursor.clone()).unwrap();
+    page["next"] = cursor;
+    page["session_totals"] = json!([1, 1]);
+    let last = json!({"ok":{"type":"extension_approvals","data":{
+        "unseen":1,"next":null,"rows":[],"session_totals":[2,0]}}});
+    let replies = [(List { after: None }, first), (List { after }, last)];
+    let output = run_scripted_cli(&["plugin", "approvals"], replies).await;
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.ends_with("Session approvals: 2 on, 0 off\n"), "{text}");
+    let warning = "The list changed while it was read. Run it again.\n";
+    assert_eq!(output.stderr, warning.as_bytes());
+}
+
 #[tokio::test]
 async fn approval_copies_on_an_older_daemon() {
     use fleet_protocol::RequestBody::UpdateProjectPlugins;
@@ -6423,8 +6451,12 @@ async fn approval_copies_on_an_older_daemon() {
     let out = run_with_contract_daemon(&args, old.clone(), [(request, reply)], run).await;
     let answer = String::from_utf8(out.stdout).unwrap();
     assert_eq!(answer.lines().next_back(), Some(notice));
-    let out = run_with_contract_daemon(&["plugin", "approvals"], old, [], run).await;
-    assert!(out.stdout.is_empty() && out.stderr == format!("{notice}\n").as_bytes());
+    let list = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let replies = [(list, approval_reply())];
+    let out = run_with_contract_daemon(&["plugin", "approvals"], old, replies, run).await;
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success() && text.contains("notes") && !text.contains("Session approvals:"));
+    assert_eq!(out.stderr, format!("{notice}\n").as_bytes());
 }
 
 #[test]
