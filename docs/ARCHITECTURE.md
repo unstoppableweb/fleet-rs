@@ -4998,8 +4998,9 @@ updates instead:
   `GIT_CONFIG_GLOBAL=/dev/null` on Unix and `GIT_CONFIG_GLOBAL=nul` on Windows.
   On Windows, `attach.rs`, `worktree.rs`, and `watch.rs` keep canonical
   verbatim (`\\?\`) paths for ownership checks, protected-root comparisons,
-  and filesystem watching so repository and worktree roots past `MAX_PATH`
-  work end to end, stripping `\\?\` only for Git CLI options such as
+  and filesystem watching, while `git_path_arg` strips `\\?\` and enforces a
+  200-character limit on plain paths for `worktree add`, `clone`, and mirror
+  seeding, and strips `\\?\` without that cap for Git CLI options such as
   `--git-dir` and `GIT_CEILING_DIRECTORIES`. Every spawn is counted (metric).
   Quick calls default to 60 s; checkout, clone, fetch, and local mirror seeding
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with

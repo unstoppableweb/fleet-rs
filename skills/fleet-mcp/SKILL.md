@@ -330,7 +330,7 @@ Create and change things:
   or restart, it tries to clone the URL. That clone can fail.
   The add tool does not switch sources. A source switch requires a ready
   project and a URL, not a plain path. New `file://` URLs get the same checks.
-- `fleet_worktree_create` - a new owned worktree (waits until ready by default).
+- `fleet_worktree_create` - a new owned worktree (waits until ready by default; on Windows, the worktree path must stay within 200 characters).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.
   Failure, timeout, and cancellation roll back the partial checkout, initialization
