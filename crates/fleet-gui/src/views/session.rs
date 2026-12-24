@@ -4301,7 +4301,7 @@ mod tests {
     #[test]
     fn approval_counts_and_restores_long_text() {
         let cwd = Path::new("/work");
-        let show = |cmd, open| approval_text(&sample::approval_for(cmd), cwd, open, false);
+        let show = |cmd: &str, open| approval_text(&sample::approval_for(cmd), cwd, open, false);
         let command = "界".repeat(10_000);
         let closed = show(&command, false);
         assert_eq!(closed.options[0].effect, DecisionEffect::AllowOnce);
