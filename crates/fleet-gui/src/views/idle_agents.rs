@@ -10,6 +10,7 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
+pub(super) use fleet_core::approval::plural;
 use fleet_core::{SessionId, Timestamp};
 use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement as _, Styled as _,
@@ -167,12 +168,6 @@ fn counts<const N: usize>(parts: [(u32, &str); N]) -> String {
         .map(|(n, word)| format!("{} {word}", format::int(u64::from(*n))))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// `"1 delegate"`, `"3 delegates"`.
-pub(super) fn plural(n: u32, noun: &str) -> String {
-    let s = if n == 1 { "" } else { "s" };
-    format!("{} {noun}{s}", format::int(u64::from(n)))
 }
 
 impl Detail {
