@@ -719,7 +719,7 @@ async fn uploads_are_staged_then_moved_when_sent() {
         staged
             .path
             .to_string_lossy()
-            .ends_with("-screenshot-2026-11-04-at-10-00-00.png")
+            .ends_with("_screenshot-2026-11-04-at-10-00-00.png")
     );
     assert_eq!(r.staged(s.id), 1);
 

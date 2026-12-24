@@ -961,8 +961,10 @@ impl Attachments {
                 )));
             }
             // Never used again: an old reference must not find a later upload.
+            // The `_` marks the unique part: `disk_name` never writes one.
             let unique = format!("{}-{}", uuid::Uuid::now_v7().simple(), disk_name(&name));
-            let (leaf, mut file) = with_free_name(&unique, |name| dir.create(name))
+            let leaf = OsString::from(disk_name(&unique).replacen('-', "_", 1));
+            let mut file = dir.create(&leaf.to_string_lossy())
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
                 let expected =
@@ -1461,7 +1463,7 @@ fn display_name(name: &str) -> ServiceResult<CompactString> {
 
 /// A staged file's name without the unique part [`Attachments::stage`] adds.
 fn plain_name(leaf: &str) -> &str {
-    leaf.split_once('-')
+    leaf.split_once('_')
         .filter(|(id, _)| uuid::Uuid::try_parse(id).is_ok())
         .map_or(leaf, |(_, name)| name)
 }
@@ -1889,6 +1891,8 @@ mod tests {
         assert!(display_name("").is_err());
         assert!(display_name("a\nb").is_err());
         assert!(display_name(&"x".repeat(300)).is_err());
+        let old_upload = "00000000000000000000000000000000-report.txt";
+        assert_eq!(plain_name(old_upload), old_upload);
     }
 
     #[cfg(windows)]

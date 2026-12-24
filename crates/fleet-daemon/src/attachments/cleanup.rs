@@ -311,6 +311,8 @@ fn keep_nonempty(error: io::Error) -> io::Result<()> {
 
 fn stored_name(name: &str) -> bool {
     use fleet_core::attachment::disk_name;
+    let marked = super::plain_name(name) != name;
+    let name: &str = &name.replacen('_', "-", usize::from(marked));
     let (stem, ext) = name.rfind('.').map_or((name, ""), |at| name.split_at(at));
     let base_matches = |stem: &str| {
         let base = format!("{stem}{ext}");

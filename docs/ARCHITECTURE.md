@@ -1879,6 +1879,7 @@ daemon restart without a persisted counter or deleted-child records.
   `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
+  Very long file names are shortened.
 
 ### Normalized events
 
