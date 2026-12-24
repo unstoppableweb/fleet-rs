@@ -1043,7 +1043,10 @@ immediately. Otherwise, if Fleet proves nothing was submitted, the key is
 reusable once the live receipt expires or the daemon restarts.
 "Started" does not mean that the agent accepted the turn: set `wait: true`
 or read how the turn ended.
-The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
+On a repeated start, `wait` follows only a running turn. A known end returns
+its outcome immediately; `end_unknown` indicates handoff, not proof that the agent ran the turn.
+A reply is included only if it belongs to that turn.
+An older daemon can still time out on a repeat of an ended turn.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:
