@@ -13,7 +13,7 @@ use fleet_client::{Client, Subscription, SubscriptionItem, TurnSubmission};
 use fleet_core::event::{
     ApprovalRequest, Delta, EventKind, ItemBody, Role, TurnInput, TurnOutcome,
 };
-use fleet_core::model::{Session, SessionState};
+use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId, TurnId};
 use fleet_protocol::response::TurnReplay;
 use fleet_protocol::{DeltaBatch, EventBody, RequestMeta, SubscriptionFilter, Topics};
@@ -428,8 +428,6 @@ fn settled_event_exit(event: &SessionState, current: &SessionState) -> Option<Ex
 
 /// What has been printed so far, so streamed and final text do not repeat.
 struct View {
-    /// The session, read for the first request.
-    row: Option<Session>,
     /// Requests to print.
     asked: Vec<ApprovalRequest>,
     /// Bytes of each assistant message already written to stdout.
@@ -445,7 +443,6 @@ struct View {
 impl View {
     fn new() -> Self {
         Self {
-            row: None,
             asked: Vec::new(),
             printed: HashMap::new(),
             tools: HashMap::new(),
@@ -454,15 +451,13 @@ impl View {
         }
     }
 
-    /// Prints the new requests, also if the row cannot be read. Not read earlier: `session new
-    /// --wait` starts to follow before the session exists.
+    /// Prints the new requests, also if the row cannot be read. It is read for each: the harness
+    /// can change, and `session new --wait` starts to follow before the session exists.
     async fn offer(&mut self, client: &Client, session: SessionId) {
-        if self.row.is_none() && !self.asked.is_empty() {
-            self.row = client.get_session(session).await.ok();
-        }
         for request in self.asked.drain(..) {
-            let row = self.row.as_ref();
-            note(&render::approval(session, row, &request, false));
+            let row = client.get_session(session).await.ok();
+            let (row, width) = (row.as_ref(), render::columns());
+            note(&render::approval(session, row, &request, false, width));
         }
     }
 

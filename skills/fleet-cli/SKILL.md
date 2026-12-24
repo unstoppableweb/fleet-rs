@@ -1324,10 +1324,10 @@ fleet session deny <ses> <req> -m "use the test db instead"
 fleet session approve <ses> <req> <option> --effect allow-once   # journal no longer has it
 ```
 
-- `!` marks wider access or missing text, `|` marks text from the agent. `--wait` and `attach`
-  print at most 12 rows of a tool request. A `Not shown` line names what is missing. If a field
-  is missing or the rows are cut, there is no approve line: `fleet session show <ses>` prints
-  the complete text (up to 64 KiB) with the approve line below it. Scripts use `--json`.
+- `!` marks wider access or missing text, `|` each row of the agent's text (80 columns at most; a
+  terminal that gets narrower can wrap old rows). `--wait` and `attach` print at most 12 rows of a
+  tool request. A `Not shown` line names what is missing. If a field is missing or rows are cut,
+  there is no approve line: `fleet session show <ses>` prints up to 64 KiB. Scripts use `--json`.
 - `deny` cancels the request if the agent offers no choice to deny.
 - Read `fleet session show <ses>` for pending `req_` ids and options, even if nobody
   was watching when the request arrived. With `--json`, the session object includes

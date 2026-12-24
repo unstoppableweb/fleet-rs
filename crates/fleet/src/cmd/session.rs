@@ -150,8 +150,8 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 print_usage(usage.as_ref())?;
                 for request in &detail.pending_approvals {
                     line("")?;
-                    let row = Some(&detail.session);
-                    line(&render::approval(detail.session.id, row, request, true))?;
+                    let (id, row) = (detail.session.id, Some(&detail.session));
+                    line(&render::approval(id, row, request, true, render::columns()))?;
                 }
             }
         }
