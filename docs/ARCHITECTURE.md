@@ -90,7 +90,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 
 | Crate | Kind | Owns |
 |---|---|---|
-| `fleet-core` | lib | Domain types: typed IDs, Project/Worktree/Session models, normalized `SessionEvent`, capability sets, `EndpointProfile`, errors. Shared synchronous path and descriptor checks give consumers one attachment boundary without a dependency on the daemon. No Tokio dependency. |
+| `fleet-core` | lib | Domain types: typed IDs, Project/Worktree/Session models, normalized `SessionEvent`, capability sets, `EndpointProfile`, errors. Shared synchronous path and descriptor checks give consumers one attachment boundary without a dependency on the daemon. `approval` holds the one set of rules for the text of an approval request. No Tokio dependency. |
 | `fleet-protocol` | lib | Client↔daemon wire: frame codec (len-prefixed, msgpack/JSON), handshake, typed `Request`/`Response`/`Event` enums, protocol version manifest. |
 | `fleet-store` | lib | SQLite (WAL) persistence: schema, migrations, single writer thread with group commit, read pool. |
 | `fleet-proc` | lib | Process supervision: process groups, kill ladder (stdin close → SIGTERM → SIGKILL), the per-child signal gate (no signal after the reap), stderr ring buffer, orphan report (no signal from saved pids), pid+start-time identity, and the reaper (kqueue `EVFILT_PROC` on macOS, one owned `pidfd` per child on Linux: O(1) per exit). |
