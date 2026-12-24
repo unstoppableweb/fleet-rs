@@ -994,6 +994,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
   `--force` can discard uncommitted work. Confirm with the user first.
+  If a daemon stop interrupts a create or a removal, files at the path stay and the worktree is
+  `failed` with the path in its reason. Run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
