@@ -443,7 +443,50 @@ async fn timeout_reaps_before_releasing_capacity() {
     rig.drained();
 }
 
-async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
+#[tokio::test]
+async fn exit_observation_outlives_the_worker() {
+    for lost in [true, false] {
+        let rig = Rig::new();
+        let mut jobs = rig.open();
+        jobs.store = Some(recorded_pool(&rig));
+        let (release, delay) = oneshot::channel();
+        *rig.pool.reap_pause.lock() = Some(delay);
+        make_fifo(&rig.home.path().join("gate")).await;
+        let key = start_agent(&rig, &mut jobs, &["/bin/cat", "gate"]);
+        assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+        if lost {
+            jobs.active[0].worker.abort();
+            assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
+            let error = jobs.agent_snapshot(&key, false).unwrap_err();
+            assert_eq!(
+                serde_json::to_value(error.code).unwrap(),
+                "started_cleanup_pending"
+            );
+        } else {
+            jobs.agent_snapshot(&key, true).unwrap();
+            assert!(matches!(
+                event(&mut jobs).await,
+                Event::Finished(_, Status::ReapUnconfirmed, true)
+            ));
+        }
+        assert_eq!(rig.pool.slots.available_permits(), 63);
+        assert_eq!(jobs.slots.available_permits(), 3);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_some());
+        release.send(()).unwrap();
+        let all = jobs.slots.acquire_many(4);
+        drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+        assert_eq!(rig.pool.slots.available_permits(), 64);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+        if !lost {
+            assert_eq!(
+                jobs.agent_snapshot(&key, false).unwrap().status,
+                JobStatus::Stopped
+            );
+        }
+    }
+}
+
+fn recorded_pool(rig: &Rig) -> fleet_store::Store {
     let store = fleet_store::Store::open(
         rig.home.path().join("jobs.db"),
         fleet_store::StoreConfig::default(),
@@ -460,6 +503,11 @@ async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
             jobs: HashMap::new(),
         },
     );
+    store
+}
+
+async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
+    let store = recorded_pool(rig);
     let record = Record {
         changed: Arc::default(),
         key: Key {
