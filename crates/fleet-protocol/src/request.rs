@@ -1346,8 +1346,9 @@ pub enum RequestBody {
     /// uploads the session holds unsent (at most `MAX_STAGED_PER_SESSION`),
     /// stores the bytes in the session's attachment folder and answers with
     /// `AttachmentStaged`: the path to name in `TurnInput::attachments` and
-    /// what clients show. An upload that is never sent is removed when the
-    /// session stops, or after a day. Manifest-gated (`stage_attachment`).
+    /// what clients show. An upload that is never sent stays for a day, also
+    /// when the session stops; `DiscardStagedUploads` removes it at once.
+    /// Manifest-gated (`stage_attachment`).
     StageAttachment {
         /// The session the message is for.
         session: SessionId,

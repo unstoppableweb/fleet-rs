@@ -504,7 +504,7 @@ async fn promotion_uses_the_selected_entry() {
         if !isolated {
             std::fs::rename(path, path.with_extension("saved")).unwrap();
             std::fs::write(path, b"other").unwrap();
-        } else if path.ends_with("occupied") {
+        } else if path.to_string_lossy().ends_with("occupied") {
             std::fs::write(path, b"later").unwrap();
         }
     });
@@ -718,7 +718,8 @@ async fn uploads_are_staged_then_moved_when_sent() {
     assert!(
         staged
             .path
-            .ends_with("staged/screenshot-2026-11-04-at-10-00-00.png")
+            .to_string_lossy()
+            .ends_with("-screenshot-2026-11-04-at-10-00-00.png")
     );
     assert_eq!(r.staged(s.id), 1);
 
@@ -778,7 +779,7 @@ async fn direct_send_keeps_its_staged_upload_until_delivery() {
     let session = r.create(None).await.id;
     let upload = r.stage(session, "direct-send.txt", vec![1]).await.unwrap();
     r.kernel.attachments.set_claim_hook(|path, isolated| {
-        if !isolated && path.ends_with("staged/direct-send.txt") {
+        if !isolated && path.to_string_lossy().ends_with("direct-send.txt") {
             CLAIM.notify_one();
             let wait = RELEASE.get().unwrap().lock().unwrap();
             wait.recv_timeout(WAIT).unwrap();
@@ -933,7 +934,9 @@ async fn cleanup_keeps_other_names() {
             "a".repeat(fleet_core::attachment::MAX_NAME_BYTES - 5)
         );
         let file = staged_file(&store, id, &label, 1).await;
-        let numbered = staged_file(&store, id, &label, 1).await;
+        // A name from before uploads got a unique part.
+        let numbered = file.with_file_name(label.replace("abc", "-2"));
+        std::fs::write(&numbered, [1]).unwrap();
         let dir = store.session_dir(id);
         let kept = [file.with_file_name("other name"), dir.join("other name")];
         for path in &kept {
@@ -959,7 +962,7 @@ async fn cleanup_keeps_the_redirected_session() {
     let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
     let outside = TempDir::new().unwrap();
     let id = SessionId::new();
-    store.stage(id, "note".into(), vec![1]).await.unwrap();
+    let note = staged_file(&store, id, "note", 1).await;
     let session = store.session_dir(id);
     let saved = session.with_file_name("previous");
     std::fs::rename(&session, &saved).unwrap();
@@ -968,7 +971,8 @@ async fn cleanup_keeps_the_redirected_session() {
     std::fs::write(staged.join("note"), [2]).unwrap();
     std::os::unix::fs::symlink(outside.path(), &session).unwrap();
     store.sweep_for_test(None, |_| false).await;
-    assert_eq!(std::fs::read(saved.join("staged/note")).unwrap(), [1]);
+    let note = saved.join("staged").join(note.file_name().unwrap());
+    assert_eq!(std::fs::read(note).unwrap(), [1]);
     assert_eq!(std::fs::read(staged.join("note")).unwrap(), [2]);
 }
 
@@ -983,8 +987,9 @@ async fn cleanup_contract_expiry() {
     let selected = staged_file(&store, changed, "old", 3).await;
     let replacement = store.session_dir(changed).join("other");
     std::fs::create_dir(&replacement).unwrap();
-    std::fs::write(replacement.join("old"), [4]).unwrap();
-    for path in [&old, &selected, &replacement.join("old")] {
+    let leaf = selected.file_name().unwrap();
+    std::fs::write(replacement.join(leaf), [4]).unwrap();
+    for path in [&old, &selected, &replacement.join(leaf)] {
         mark_old(path);
     }
     let staged = selected.parent().unwrap().to_owned();
@@ -999,11 +1004,9 @@ async fn cleanup_contract_expiry() {
         .await;
     assert!(!old.exists());
     assert_eq!(std::fs::read(fresh).unwrap(), [2]);
-    assert_eq!(std::fs::read(selected).unwrap(), [4]);
-    assert_eq!(
-        std::fs::read(store.session_dir(changed).join("previous/old")).unwrap(),
-        [3]
-    );
+    assert_eq!(std::fs::read(&selected).unwrap(), [4]);
+    let previous = store.session_dir(changed).join("previous");
+    assert_eq!(std::fs::read(previous.join(leaf)).unwrap(), [3]);
 }
 
 #[tokio::test]

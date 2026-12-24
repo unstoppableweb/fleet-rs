@@ -783,6 +783,10 @@ impl Attachments {
             let file_name = real
                 .file_name()
                 .map_or_else(|| "attachment".into(), |n| n.to_string_lossy().into_owned());
+            let file_name = match staging {
+                Some(_) => plain_name(&file_name).to_owned(),
+                None => file_name,
+            };
             let (stored, file) = if let Some(staged) = staging {
                 // An upload: move it beside the sent ones.
                 let was = leaf.ok_or_else(refused_reference)?;
@@ -956,7 +960,9 @@ impl Attachments {
                     "{waiting} uploads are waiting to be sent in this session; send or remove some first"
                 )));
             }
-            let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
+            // Never used again: an old reference must not find a later upload.
+            let unique = format!("{}-{}", uuid::Uuid::now_v7().simple(), disk_name(&name));
+            let (leaf, mut file) = with_free_name(&unique, |name| dir.create(name))
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
                 let expected =
@@ -1025,14 +1031,14 @@ impl Attachments {
                     store.note_caller_path_probe();
                     match file.path.canonicalize() {
                         Ok(path) if path.parent() == Some(staged.as_path()) => {
-                            uploads.push((file.path, Some(path)));
+                            uploads.push((file, Some(path)));
                         }
                         Err(_)
                             if file.path.starts_with(&staged)
                                 || SourceLocation::resolve(&file.path)
                                     .is_ok_and(|source| source.path().starts_with(&staged)) =>
                         {
-                            uploads.push((file.path, None));
+                            uploads.push((file, None));
                         }
                         _ => {}
                     }
@@ -1041,10 +1047,13 @@ impl Attachments {
                     return Ok(None);
                 }
                 let lock = dir.try_lock_staged_shared()?;
-                if uploads.into_iter().any(|(path, resolved)| {
-                    resolved.is_none() || path.canonicalize().ok() != resolved
+                if let Some((file, _)) = uploads.iter().find(|(file, resolved)| {
+                    resolved.is_none() || file.path.canonicalize().ok() != *resolved
                 }) {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                    let leaf = file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let name = file.name.as_deref().unwrap_or_else(|| plain_name(&leaf));
+                    let gone = format!("staged upload gone: {name}");
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, gone));
                 }
                 return Ok(Some(lock));
             }
@@ -1064,7 +1073,7 @@ impl Attachments {
         .map_err(|error| ServiceError::internal(format!("attachment task: {error}")))?
         .map_err(|error: io::Error| match error.kind() {
             io::ErrorKind::WouldBlock => ServiceError::conflict("staged uploads are in use"),
-            io::ErrorKind::InvalidInput => ServiceError::invalid("staged upload gone").not_sent(),
+            io::ErrorKind::InvalidInput => ServiceError::invalid(error.to_string()).not_sent(),
             _ => internal("access staged uploads", &error),
         })
     }
@@ -1450,6 +1459,13 @@ fn display_name(name: &str) -> ServiceResult<CompactString> {
     Ok(name.into())
 }
 
+/// A staged file's name without the unique part [`Attachments::stage`] adds.
+fn plain_name(leaf: &str) -> &str {
+    leaf.split_once('-')
+        .filter(|(id, _)| uuid::Uuid::try_parse(id).is_ok())
+        .map_or(leaf, |(_, name)| name)
+}
+
 fn internal(what: &str, e: &io::Error) -> ServiceError {
     ServiceError::internal(format!("could not {what}: {e}"))
 }
@@ -1668,7 +1684,7 @@ mod tests {
             .unwrap()
             .folder_for_discard(session)
             .unwrap();
-        folder.empty_staged().unwrap();
+        folder.expire(SystemTime::now() + STAGED_MAX_AGE).unwrap();
         let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
         let busy = store
             .staged_uploads_local(session, files())
@@ -1676,12 +1692,15 @@ mod tests {
             .unwrap_err();
         assert_eq!(busy.code, ErrorCode::Conflict);
         drop(folder);
+        let again = store.stage_local(session, "note".into(), vec![2]).await;
+        assert_ne!(again.unwrap().path, upload.path);
         let missing = store
             .staged_uploads_local(session, files())
             .await
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::InvalidRequest);
         assert!(missing.not_sent);
+        assert_eq!(missing.message, "staged upload gone: note");
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
     }
@@ -2067,14 +2086,15 @@ mod tests {
             .stage_local(session, "second.txt".into(), b"second".to_vec())
             .await
             .unwrap();
+        let [one, two] = [&first, &second].map(|it| it.path.file_name().unwrap());
         let dir = Directory::session(base.path(), session).unwrap();
         let staged = dir.child(STAGED).unwrap();
-        let f1 = staged.entry("first.txt".as_ref()).unwrap();
+        let f1 = staged.entry(one).unwrap();
         let first_id = directory::file_ino(&f1).unwrap();
         let first_tok = directory::EntryToken::from_file(&f1).unwrap();
         drop(f1);
         let (to, ()) = staged
-            .with_claim("first.txt".as_ref(), &first_tok, &dir, |e| {
+            .with_claim(one, &first_tok, &dir, |e| {
                 with_free_name("first.txt", |n| e.move_to(&dir, n.as_ref()))
             })
             .unwrap();
@@ -2082,16 +2102,16 @@ mod tests {
             dir: dir.clone(),
             now: to.clone(),
             staged: staged.clone(),
-            was: "first.txt".into(),
+            was: one.into(),
             expected: first_tok,
         }]);
         assert!(!first.path.exists());
         assert_eq!(fs::read(dir.path.join(&to)).unwrap(), b"first");
-        let reader = staged.entry("second.txt".as_ref()).unwrap();
+        let reader = staged.entry(two).unwrap();
         let second_tok = directory::EntryToken::from_file(&reader).unwrap();
         assert!(
             staged
-                .with_claim("second.txt".as_ref(), &second_tok, &dir, |e| {
+                .with_claim(two, &second_tok, &dir, |e| {
                     e.move_to(&dir, "second.txt".as_ref())
                 })
                 .is_err()

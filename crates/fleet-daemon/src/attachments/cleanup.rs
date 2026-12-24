@@ -81,6 +81,17 @@ impl Folder {
     }
 
     pub(super) fn expire(&self, before: SystemTime) -> io::Result<()> {
+        // The lock refuses uploads and sends, so look for an old file without it.
+        let old = |entry: std::fs::DirEntry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            entry.file_name().to_str().is_some_and(stored_name)
+                && modified.is_ok_and(|at| at < before)
+        };
+        if let Some(staged) = &self.staged
+            && !std::fs::read_dir(&staged.path)?.flatten().any(old)
+        {
+            return Ok(());
+        }
         let lock_guard = if self.staged.is_some() && self.lock.is_none() {
             Some(self.dir.try_lock_staged_exclusive()?)
         } else {
@@ -408,6 +419,7 @@ mod tests {
         let future = SystemTime::now() + std::time::Duration::from_secs(60);
 
         let f_exp = root.folder(sid).unwrap();
+        f_exp.expire(SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(
             f_exp.expire(future).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
