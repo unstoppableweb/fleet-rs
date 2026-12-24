@@ -11083,7 +11083,7 @@ async fn keyed_steer_replays_only_an_accepted_item() {
             rig.turn_ended(session, turn).await;
             rig.actor_idle(session).await;
             let options = SendOptions { steer: true, if_state: Some(vec![Running, AwaitingApproval]) };
-            let repeat = RequestBody::SendTurn { session, input, options, source_label: None, if_busy: Default::default() };
+            let repeat = RequestBody::SendTurn { session, input, options, source_label: None, if_busy: fleet_protocol::request::SendTurnIfBusy::default() };
             for restart in [false, true] {
                 if restart { rig.restart().await; }
                 let changed = RequestBody::Steer { session, input: TurnInput::text("other"), source_label: None };
