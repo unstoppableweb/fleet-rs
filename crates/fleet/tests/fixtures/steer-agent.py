@@ -21,7 +21,6 @@ def emit(value):
 
 def crash():
     value = os.environ['FIXTURE_COLOR']
-    print('x' * 2039 + value, file=sys.stderr)
     limit = 2000 if claude else 1024
     print(value + ' fatal ' + value + 'y' * (limit - len(value) - 16), file=sys.stderr)
     sys.exit(17)

@@ -379,13 +379,16 @@ async fn stderr_ring_is_bounded_and_child_never_blocks() {
 
 #[tokio::test]
 async fn stderr_keeps_fleet_paths_and_short_values() {
-    let spec = sh(r#"echo "$FLEET_HOME/run/x.sock" true 11 >&2"#)
+    let spec = sh(r#"echo "$FLEET_HOME/run/x.sock" true 11 "$SPACE$PADDED" >&2"#)
+        .set_env("SPACE", "        ")
+        .set_env("PADDED", "abc defg")
         .set_env("FLEET_HOME", "/fixture/fleet")
         .set_env("FLAG", "true")
         .set_env("COUNT", "1");
     let child = Supervisor::new().spawn(spec).unwrap();
     child.wait().await.unwrap();
-    assert_eq!(child.stderr_tail(), "/fixture/fleet/run/x.sock true 11\n");
+    let expected = "/fixture/fleet/run/x.sock true 11         abc defg\n";
+    assert_eq!(child.stderr_tail(), expected);
 }
 
 #[tokio::test]
@@ -420,7 +423,7 @@ async fn stderr_expansion_drops_whole_markers() {
     let child = Supervisor::new().spawn(spec).unwrap();
     child.wait().await.unwrap();
     assert_eq!(child.stderr_tail(), "[value of DYE]");
-    assert_eq!(child.stderr_dropped_bytes(), 14);
+    assert_eq!(child.stderr_dropped_bytes(), 0);
     assert!(child.stderr_truncated());
 }
 

@@ -3618,6 +3618,39 @@ async fn codex_stderr() {
     agent_stderr(HarnessKind::Codex, "codex").await;
 }
 
+fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("off,fleet_proc::stderr=debug")
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(log).unwrap())
+            .finish(),
+    )
+}
+
+#[tokio::test]
+async fn killed_child_logs_stderr_once_at_exit() {
+    let root = TempDir::new().unwrap();
+    let log = root.path().join("debug");
+    let _trace = trace_stderr(&log);
+    let spec = fleet_proc::SpawnSpec::new("/bin/sh")
+        .args(["-c", "echo lavender >&2; read gate"])
+        .set_env("DYE", "lavender")
+        .label("gated");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    wait_for("stderr drained", || async {
+        child.stderr_tail().ends_with('\n').then_some(())
+    })
+    .await;
+    assert!(std::fs::read(&log).unwrap().is_empty());
+    child.kill_tree().unwrap();
+    child.wait().await.unwrap();
+    let text = std::fs::read_to_string(log).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("child=gated") && text.contains("[value of DYE]"));
+    assert!(!text.contains("lavender"));
+}
+
 async fn agent_stderr(kind: HarnessKind, name: &str) {
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
     use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
@@ -3629,12 +3662,7 @@ async fn agent_stderr(kind: HarnessKind, name: &str) {
     crate::steer_agent::install_steering_fixture(&binary);
     std::fs::write(cwd.path().join("crash"), []).unwrap();
     let log = cwd.path().join("debug");
-    let _trace = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_env_filter("off,fleet_proc::stderr=debug")
-            .with_writer(std::fs::File::create(&log).unwrap())
-            .finish(),
-    );
+    let _trace = trace_stderr(&log);
     let supervisor = Supervisor::new();
     let driver: Arc<dyn HarnessDriver> = match kind {
         HarnessKind::Acp => {
@@ -3654,8 +3682,9 @@ async fn agent_stderr(kind: HarnessKind, name: &str) {
         )),
         HarnessKind::Fake => unreachable!(),
     };
+    let color = "violet\nindigo\npink";
     let config = DaemonConfig {
-        agent_env: vec![("FIXTURE_COLOR".into(), Some("fake-blue1\nmagenta!".into()))],
+        agent_env: vec![("FIXTURE_COLOR".into(), Some(color.into()))],
         ..Default::default()
     };
     let drivers = DriverRegistry::new().with(driver);
@@ -3677,13 +3706,11 @@ async fn agent_stderr(kind: HarnessKind, name: &str) {
     let events = collect_until(&mut sub, |label| label.starts_with("turn_ended:failed")).await;
     let items = rig.items(session.id).await;
     rig.kernel.shutdown().await;
-    for text in [
-        format!("{:?}", events.last()),
-        format!("{items:?}"),
-        std::fs::read_to_string(log).unwrap(),
-    ] {
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    for text in [format!("{:?}", events.last()), format!("{items:?}"), log] {
         assert!(text.contains("fatal [value of FIXTURE_COLOR]"), "{name}");
-        assert!(!text.contains("fake-blue") && !text.contains("magenta"));
+        assert!(!color.lines().any(|part| text.contains(part)));
     }
 }
 

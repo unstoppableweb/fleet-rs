@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::capture::{LineLogger, StderrBuf};
+use crate::capture::{STDERR_TARGET, StderrBuf};
 use crate::child::{Child, ChildShared, ExitResult, ShutdownLadder, ShutdownStage};
 use crate::error::{ProcError, Result};
 use crate::orphan::{OrphanRecord, OrphanRegistry};
@@ -660,11 +660,10 @@ async fn run_child(
     buf: Arc<StderrBuf>,
     tx: watch::Sender<Option<ExitResult>>,
     deregister: Deregister,
-    mut log: Option<Arc<str>>,
+    log: Option<Arc<str>>,
     mut env: Option<EnvPolicy>,
 ) {
     let diagnostic = env.is_some();
-    let mut lines: Option<LineLogger> = None;
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -692,15 +691,7 @@ async fn run_child(
                         buf.mark_truncated();
                         stderr = None;
                     }
-                    Ok(n) => {
-                        if let Some(policy) = env.take() {
-                            lines = buf.start(policy, log.take());
-                        }
-                        buf.push(&chunk[..n]);
-                        if let Some(lines) = &mut lines {
-                            lines.feed(&chunk[..n]);
-                        }
-                    }
+                    Ok(n) => buf.push(&chunk[..n], env.take()),
                 }
             }
             () = async {
@@ -714,11 +705,11 @@ async fn run_child(
             }
         }
     }
-    if let Some(mut lines) = lines {
-        lines.finish();
-    }
     if diagnostic && env.is_none() {
-        buf.finish();
+        let tail = buf.finish();
+        if let Some(label) = log {
+            tracing::debug!(target: STDERR_TARGET, child = %label, stderr = ?tail);
+        }
     }
     // Deregister before publishing so that `wait()` returning implies the
     // supervisor no longer counts the child as live.

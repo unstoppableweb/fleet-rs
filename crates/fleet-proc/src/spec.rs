@@ -107,12 +107,8 @@ impl EnvPolicy {
             let value = value
                 .into_string()
                 .unwrap_or_else(|raw| raw.to_string_lossy().into_owned());
-            if value.chars().nth(7).is_some() {
-                if value.contains('\n') {
-                    for line in value.lines().filter(|line| line.chars().nth(7).is_some()) {
-                        values.push((name.to_string(), line.to_owned()));
-                    }
-                }
+            let mut visible = value.chars().filter(|ch| !ch.is_whitespace());
+            if visible.nth(7).is_some() {
                 values.push((name.into_owned(), value));
             }
         };
@@ -449,7 +445,7 @@ impl SpawnSpec {
         self
     }
 
-    /// Capture stderr for caller-side redaction without forwarding debug lines.
+    /// Capture stderr for caller-side redaction without forwarding it to tracing.
     #[must_use]
     pub fn capture_only_stderr(mut self) -> Self {
         self.log_stderr = false;
