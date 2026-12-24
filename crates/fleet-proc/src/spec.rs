@@ -88,22 +88,42 @@ impl EnvPolicy {
         let mut values = Vec::new();
         let mut add = |name: OsString, value: OsString, inherited: bool| {
             let text = value.to_string_lossy();
-            let items = text.split(|ch: char| ch == ',' || ch.is_whitespace());
-            for (url, pass) in items.filter_map(|url| {
-                let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-                let (login, host) = rest.rsplit_once('@')?;
-                let (user, pass) = login.split_once(':')?;
-                let (host, port) = host.split_once(':').unwrap_or((host, "0"));
-                let ok = |ch: char| ch.is_alphanumeric() || ".-".contains(ch);
-                let dns = !host.is_empty() && host.chars().all(ok) && port.parse::<u16>().is_ok();
-                let credentials = !pass.is_empty() && !user.contains(['/', '?', '#']);
-                (credentials && (dns || !scheme.is_empty())).then_some((url, pass))
-            }) {
+            let mut found = Vec::new();
+            let mut address = |url: &str, part: &str| {
+                let (scheme, _) = url.split_once("://").unwrap_or_default();
+                let Some((login, host)) = part.rsplit_once('@') else {
+                    return;
+                };
+                let (user, pass) = login.split_once(':').unwrap_or_default();
+                let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+                let ok = |ch: char| ch.is_alphanumeric() || ".-_:[]".contains(ch);
+                let bare = user != "mailto" && !host.is_empty() && host.chars().all(ok);
+                if !pass.is_empty()
+                    && !user.contains(['/', '?', '#'])
+                    && (bare || !scheme.is_empty())
+                {
+                    found.push((url.to_owned(), pass.to_owned()));
+                }
+            };
+            // The complete value first: a password can hold a separator of a list.
+            if let Some((_, rest)) = text.split_once("://") {
+                address(
+                    &text,
+                    rest.split(['/', '?', '#']).next().unwrap_or_default(),
+                );
+            }
+            for url in text.split(|ch: char| ",;|".contains(ch) || ch.is_whitespace()) {
+                let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+                address(url, rest.split(['/', '?', '#']).next().unwrap_or_default());
+                address(url, rest);
+            }
+            found.dedup();
+            for (url, pass) in found {
                 let key = name.to_string_lossy().into_owned();
                 if pass.chars().filter(|ch| !ch.is_whitespace()).count() >= 8 {
-                    values.push((key.clone(), pass.to_owned()));
+                    values.push((key.clone(), pass));
                 }
-                values.push((key, url.to_owned()));
+                values.push((key, url));
             }
             #[cfg(windows)]
             let readable = |key: &str| crate::windows_env_key_eq(&name, OsStr::new(key));

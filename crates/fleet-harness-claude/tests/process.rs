@@ -535,7 +535,7 @@ async fn a_login_word_at_the_cut_is_a_login_error() {
     let (fx, driver) = Fixture::new(&body);
     let (sink, _stream) = channel(8);
     let mut spec = fx.spec();
-    spec.env.push(("NOTE".into(), Some("login yy".into())));
+    spec.env.push(("NOTE".into(), Some("login yyy".into())));
     let err = driver.open(spec, sink).await.unwrap_err();
     assert!(matches!(err, HarnessError::Auth(_)), "{err:?}");
 }

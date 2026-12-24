@@ -461,7 +461,11 @@ async fn stderr_masks_inherited_credentials() {
         ("http://user:Pa#ssword1@host.test", "Pa#ssword1"),
         ("https://a.test,https://u:pa/ss?12@b.test", "pa/ss?12"),
         ("user:password1@proxy.test:8080", "password1"),
+        ("http://user:Pa,ssword12@host.test", "Pa,ssword12"),
+        ("https://user:TOKEN123@host.test/repo.git@v1", "TOKEN123"),
+        ("user:password2@[::1]:8080/", "password2"),
         ("https://host.test/a@b", ""),
+        ("mailto:security@example.test", ""),
     ] {
         let env = EnvPolicy::snapshot(&[("GOPROXY".into(), address.into())]);
         let found = env.stderr_values().into_iter().next().unwrap_or_default();
