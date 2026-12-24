@@ -1150,6 +1150,10 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             number: 42,
             fields: vec!["title".into()],
         },
+        RequestBody::DismissPlan {
+            session: session_id(),
+            request: request_id(),
+        },
     ]
 }
 

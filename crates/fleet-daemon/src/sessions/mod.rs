@@ -1805,6 +1805,26 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn dismiss_plan(
+        &self,
+        id: SessionId,
+        request: RequestId,
+    ) -> ServiceResult<()> {
+        let claim = self
+            .env
+            .claim(id)
+            .map_err(|_| ServiceError::conflict("The session is live or changing state."))?;
+        let decision = Decision::Cancelled;
+        if !self
+            .env
+            .settle_kept(id, Some(request), decision, None, claim, Some(false))
+            .await?
+        {
+            return Err(ServiceError::conflict("This plan is no longer pending."));
+        }
+        Ok(())
+    }
+
     /// Parks a session (releases its process; resumable). Only an idle,
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {

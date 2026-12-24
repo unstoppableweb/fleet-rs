@@ -25,8 +25,8 @@ use fleet_protocol::request::{MAX_ATTACH_PATHS, RequestMeta};
 use fleet_store::{SelectionScope, WriteCmd};
 use sha2::{Digest, Sha256};
 
-use super::plan::{Action, Judged};
-use super::wrapper::{self, SkillInput};
+use super::plan::{Action, FleetView, Judged};
+use super::wrapper::{self, SkillInput, Target};
 use super::{ImportService, RunCtx};
 use crate::ctx::RequestCtx;
 use crate::error::ServiceError;
@@ -351,6 +351,7 @@ impl ImportService {
     pub(super) async fn add_skills(
         &self,
         run: &RunCtx,
+        view: &FleetView,
         plugin: &str,
         group: &[&Judged<'_>],
     ) -> Vec<ImportItemResult> {
@@ -368,28 +369,53 @@ impl ImportService {
                 _ => None,
             })
             .collect();
-        let seed = self.catalog_copy(plugin).await;
+        let refuse = |message: String| {
+            group
+                .iter()
+                .map(|item| failed(item, message.clone()))
+                .collect()
+        };
+        let plugins = &self.deps.plugins;
+        let guard = plugins.lock_for_import().await;
+        let entry = match plugins.get(plugin).await {
+            Ok(entry) if view.is_owned(&entry, plugin) => Some(entry),
+            Ok(_) => return refuse(format!("The catalog entry for `{plugin}` changed")),
+            Err(error) if error.code == ErrorCode::NotFound => None,
+            Err(error) => return refuse(error.message),
+        };
         let (home, source, name, description) = (
             run.home.clone(),
             run.source,
             plugin.to_owned(),
             first.plugin_description.clone(),
         );
+        let store = plugins.store().clone();
         let staged = tokio::task::spawn_blocking(move || {
-            wrapper::stage_skills(&home, source, &name, &description, &inputs, seed)
+            let target = match entry {
+                None => Target::New,
+                Some(entry) => {
+                    let reference =
+                        crate::plugins::plugin_ref(&entry).map_err(|err| err.message)?;
+                    Target::Owned(store.read_root(&reference).map_err(|err| err.to_string())?)
+                }
+            };
+            let staged =
+                wrapper::stage_skills(&home, source, &name, &description, &inputs, target)?;
+            Ok::<_, String>((staged, guard))
         })
         .await;
-        let staged = match staged {
+        let (staged, guard) = match staged {
             Ok(Ok(staged)) => staged,
-            Ok(Err(message)) => return group.iter().map(|j| failed(j, message.clone())).collect(),
-            Err(e) => {
-                let message = format!("staging task failed: {e}");
-                return group.iter().map(|j| failed(j, message.clone())).collect();
-            }
+            Ok(Err(message)) => return refuse(message),
+            Err(error) => return refuse(format!("staging task failed: {error}")),
         };
         let any_staged = staged.results.iter().any(Result::is_ok);
         let ingested = if any_staged {
-            Some(self.ingest_wrapper(staged.tree).await)
+            let tree = run.staging.join(plugin).join("plugin");
+            Some(
+                self.ingest_wrapper(staged.tree, (plugin, &tree), staged.created, guard)
+                    .await,
+            )
         } else {
             None
         };
@@ -410,27 +436,50 @@ impl ImportService {
             .collect()
     }
 
-    /// The catalog's copy of a wrapper plugin, to restore a lost staging tree.
-    async fn catalog_copy(&self, plugin: &str) -> Option<fleet_plugins::FileMap> {
-        let entry = self.deps.plugins.get(plugin).await.ok()?;
-        let reference = crate::plugins::plugin_ref(&entry).ok()?;
-        let store = self.deps.plugins.store().clone();
-        tokio::task::spawn_blocking(move || store.read_root(&reference))
-            .await
-            .ok()?
-            .ok()
-    }
-
     /// Ingests a staged wrapper plugin into the catalog.
-    async fn ingest_wrapper(&self, tree: PathBuf) -> Result<PluginEntry, ServiceError> {
-        let (entry, change) = self
-            .deps
-            .plugins
-            .add(PluginSource::Path {
-                path: tree,
-                root: None,
-            })
-            .await?;
+    async fn ingest_wrapper(
+        &self,
+        tree: PathBuf,
+        expected: (&str, &Path),
+        created: Option<wrapper::CreatedWrapper>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<PluginEntry, ServiceError> {
+        let plugins = &self.deps.plugins;
+        let added = plugins
+            .add_locked(
+                PluginSource::Path {
+                    path: tree,
+                    root: None,
+                },
+                Some(expected),
+            )
+            .await;
+        let (entry, change) = match added {
+            Ok(added) => added,
+            Err(mut error) => {
+                if let Some(created) = created
+                    && plugins
+                        .get(expected.0)
+                        .await
+                        .is_err_and(|err| err.code == ErrorCode::NotFound)
+                {
+                    let plugin = expected.0.to_owned();
+                    let rollback = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        created.rollback(&plugin)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(wrapper::occupied_message(expected.0)));
+                    if let Err(reason) = rollback {
+                        error.message.push_str("; ");
+                        error.message.push_str(&reason);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        drop(created);
+        drop(guard);
         self.sessions
             .plugins_catalog_changed(change.affected_sessions)
             .await;
@@ -455,7 +504,7 @@ async fn migrate_mcp_atomic(
     // Catalog mutations consistently take catalog -> server -> selection.
     // Holding all three through the batch prevents a plugin replacement,
     // competing MCP write or selection edit from invalidating the checks.
-    let _catalog_guard = deps.plugins.lock_for_mcp_migration().await;
+    let _catalog_guard = deps.plugins.lock_for_import().await;
     let first = match migration_intent(
         Arc::clone(&scan),
         staging.clone(),

@@ -423,8 +423,18 @@ async fn eof_fails_pending_requests() {
 
 #[tokio::test]
 async fn methods_missing_from_the_manifest_are_unsupported_and_never_sent() {
-    let script = Script::default().without_method("interrupt");
+    let script = Script::default()
+        .without_method("interrupt")
+        .without_method("dismiss_plan");
     let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let request = fleet_core::RequestId::new();
+    let result = client.dismiss_plan(SessionId::new(), request).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Unsupported {
+            method: "dismiss_plan"
+        })
+    ));
     let error = client.interrupt(SessionId::new()).await.unwrap_err();
     assert!(
         matches!(

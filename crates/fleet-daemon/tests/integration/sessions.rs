@@ -19487,6 +19487,34 @@ async fn a_parked_plan_is_kept_planning_without_starting_the_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dismissed_stopped_plan_stays_in_history_after_restart() {
+    let mut rig = rig(limits(8, 4), FakeConfig::default()).await;
+    let (session, request) = planned(&rig).await;
+    let id = session.id;
+    rig.kernel.sessions.stop(id).await.unwrap();
+    rig.wait_live(0).await;
+    let body = RequestBody::DismissPlan {
+        session: id,
+        request: request.id,
+    };
+    let ctx = RequestCtx::internal();
+    rig.kernel.handle(&ctx, body.clone()).await.unwrap();
+    let error = rig.kernel.handle(&ctx, body).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    rig.kernel.shutdown().await;
+    rig.kernel = open_kernel(rig.home.path(), limits(8, 4), fake(FakeConfig::default())).await;
+    let detail = rig.kernel.sessions.detail(id).await.unwrap();
+    assert_eq!(detail.session.state, SessionState::Stopped);
+    assert!(detail.session.pending_plan.is_none());
+    assert_eq!(detail.pending_approvals, [] as [ApprovalRequest; 0]);
+    assert!(rig.items(id).await.iter().any(|item| {
+        Some(item.id) == request.item
+            && matches!(&item.body, ItemBody::Plan { markdown, .. }
+            if markdown.as_deref() == request.subject.plan())
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plan_of_a_session_that_cannot_reopen_can_still_be_dismissed() {
     let rig = rig(limits(8, 4), FakeConfig::default()).await;
     let gone = tempfile::tempdir().unwrap();
