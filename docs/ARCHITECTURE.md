@@ -6584,12 +6584,15 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | Event | Running job | Start still waiting for authority |
 | --- | --- | --- |
 | Stop | Fleet starts supervised shutdown. | Refused. |
-| Park (manual or automatic) | Continues. A new open can read retained results until they expire. | Refused for the old open. |
+| Person park or harness restart | Continues. A new open sees the same job and retained results. | Refused for the old open. |
+| Idle park, eviction or agent park | A running job blocks park until the cutoff below. | Refused if park wins. |
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
 
 The detached waiter keeps the agent job's checkout lease with both slots.
 Removal reports the checkout in use until Fleet confirms exit.
+After a fleetd crash, run `fleet status`. Check the survivor warnings for
+the PID and start time. A row marked `cannot be confirmed` is not proof.
 
 Fleet uses the base environment for session open, before harness settings,
 identity and routes. It keeps HOME, permitted owner variables and build edits.
@@ -6619,6 +6622,26 @@ Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
 command.
+
+**Agent job retention.** The pool tracks jobs by session, not harness open.
+The idle scan, eviction and agent park check the same live jobs. The actor
+checks again under the job claim that orders park against start. A running
+or unconfirmed job blocks park until 15 minutes after its time limit.
+A refused park does not cancel a fork that already captured the session.
+After a permission downgrade, Fleet closes the old command channel. If an
+exit is unconfirmed, the pool keeps the timer and tracks the waiter by
+its original epoch and job ID, separate from new requests.
+A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
+and PID once if exit is still unconfirmed. The waiter keeps the checkout
+lease and both permits. A person can still park or restart the harness.
+The worker commits a `kv` record before spawn. Its key is
+`agent-job:<session ID>:<job ID>` and its value is the start time in Unix
+milliseconds (signed little-endian 64-bit integer). It contains no command,
+environment or output. A failed spawn or a confirmed stop by the job owner
+removes the record. Other ends leave it for notice delivery. The worker
+uses the supervisor result and the first selected shutdown cause for both
+the record and the job state. This change does not enable notice delivery, change
+delegate waits or alter the park behavior of legacy `fleet bg` jobs.
 
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a

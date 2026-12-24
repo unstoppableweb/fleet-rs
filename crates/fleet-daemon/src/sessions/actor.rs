@@ -271,6 +271,8 @@ pub(super) enum ClosePolicy {
     IdleOnly,
     Unused,
     RequestPark(OpenOrigin),
+    Restart(OpenOrigin),
+    KeepJobs,
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
     /// Park the old harness of a harness handoff: an idle session only, but
@@ -2746,7 +2748,9 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     return;
                 }
-                let policy = if let ClosePolicy::RequestPark(origin) = policy {
+                let policy = if let ClosePolicy::RequestPark(origin)
+                | ClosePolicy::Restart(origin) = policy
+                {
                     if let Err(error) = self
                         .env
                         .check_harness_launch(&self.live.row.lock().harness, origin)
@@ -2754,7 +2758,11 @@ impl Actor {
                         let _ = reply.send(Err(error.into()));
                         return;
                     }
-                    ClosePolicy::IdleOnly
+                    if origin == OpenOrigin::Person || matches!(policy, ClosePolicy::Restart(_)) {
+                        ClosePolicy::KeepJobs
+                    } else {
+                        ClosePolicy::IdleOnly
+                    }
                 } else {
                     policy
                 };
@@ -2952,7 +2960,7 @@ impl Actor {
         }
         self.endpoint_change = Some(command);
         let (reply, mut result) = oneshot::channel();
-        self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+        self.close(CloseMode::Park, ClosePolicy::KeepJobs, reply, None, None)
             .await;
         if self.closing.is_none() && !self.finished {
             // A close failure leaves the old live process and row intact.
@@ -6988,7 +6996,7 @@ impl Actor {
         if failing {
             let _ = reply.send(Err(ServiceError::conflict("test: the park fails").into()));
         } else {
-            self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+            self.close(CloseMode::Park, ClosePolicy::KeepJobs, reply, None, None)
                 .await;
         }
         if let Ok(Err(error)) = refused.try_recv() {
@@ -7560,6 +7568,12 @@ impl Actor {
                 return;
             }
         }
+        let check_jobs = mode == CloseMode::Park
+            && matches!(policy, ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout);
+        let policy = match policy {
+            ClosePolicy::KeepJobs => ClosePolicy::IdleOnly,
+            other => other,
+        };
         if matches!(
             policy,
             ClosePolicy::Stop | ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout
@@ -7644,7 +7658,11 @@ impl Actor {
         } else {
             None
         };
-        let history = self.env.source_uses.invalidate(self.id).await;
+        let history = self
+            .env
+            .source_uses
+            .reserve_close(self.id, check_jobs)
+            .await;
         let mut reclaimed = None;
         if self.reclaiming {
             let env = Arc::clone(&self.env);
@@ -7684,17 +7702,18 @@ impl Actor {
             return;
         }
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
-        let closing = !stale()
-            && self.live.with_shown_row(|_| {
-                if stale() {
-                    return false;
-                }
-                self.live.set_phase(Phase::Closing);
-                true
-            });
-        if !closing {
-            let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
+        let closing = self.live.with_shown_row(|_| {
+            if stale() {
+                return Err(crate::credentials::authority_unsettled());
+            }
+            self.env.index.begin_close(&self.live, check_jobs)
+        });
+        if let Err(error) = closing {
+            let _ = reply.send(Err(error.into()));
             return;
+        }
+        if check_jobs {
+            history.abort_forks();
         }
         self.close_started = Some(started);
         self.closing = Some(Closing {

@@ -662,7 +662,7 @@ impl Env {
                                 self.close_session(
                                     id,
                                     CloseMode::Park,
-                                    ClosePolicy::RequestPark(request.origin),
+                                    ClosePolicy::Restart(request.origin),
                                     false,
                                     None,
                                     None,
@@ -1289,7 +1289,7 @@ impl Env {
             .close_session(
                 id,
                 CloseMode::Park,
-                ClosePolicy::RequestPark(request.origin),
+                ClosePolicy::Restart(request.origin),
                 false,
                 None,
                 None,
@@ -2500,12 +2500,13 @@ impl Env {
     pub(super) async fn park(
         self: &Arc<Self>,
         id: SessionId,
+        policy: ClosePolicy,
         expected: Option<&super::index::Generation>,
     ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
-            ClosePolicy::IdleOnly,
+            policy,
             false,
             None,
             None,
