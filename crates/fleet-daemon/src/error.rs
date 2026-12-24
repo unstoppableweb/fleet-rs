@@ -60,6 +60,8 @@ pub struct ServiceError {
     pub harness_open: bool,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
+    /// The message for the person, when it is not for an agent. Never on the wire.
+    pub(crate) for_person: Option<String>,
 }
 
 impl ServiceError {
@@ -85,6 +87,7 @@ impl ServiceError {
             harness_open: false,
             acp_admission_deferred: false,
             stale_settings: false,
+            for_person: None,
         }
     }
 

@@ -201,6 +201,8 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
     let fx = fixture().await?;
     let other = disconnect_checkout(&fx).await?;
     let path = add_wt(&fx, "debris").await?;
+    // Git writes the index last: an add that never ended has none.
+    std::fs::remove_file(fx.mirror.join("worktrees/debris/index"))?;
     git(
         &fx.mirror,
         &[
@@ -224,21 +226,57 @@ async fn missing_initializing_checkout_is_recovered() -> Result<()> {
 async fn branch_retry_recovers_a_missing_checkout_at_another_path() -> Result<()> {
     let fx = fixture().await?;
     let old = add_wt(&fx, "old-debris").await?;
-    git(
-        &fx.mirror,
-        &[
-            "worktree",
-            "lock",
-            "--reason",
-            "initializing",
-            old.to_str().context("UTF-8 path")?,
-        ],
-    )?;
     std::fs::remove_dir_all(&old)?;
     let path = fx.path("wt/retry");
     worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old-debris", P).await?;
     assert!(path.join("README").exists());
     assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reattach_keeps_a_registration_that_still_holds_work() -> Result<()> {
+    let mut lost = Vec::new();
+    for (case, target, why) in [
+        ("staged", "wt/other", "staged files"),
+        ("staged", "disk/old", "staged files"),
+        ("disk", "wt/other", "disk may not be connected"),
+        ("commit", "disk/old", "on no branch"),
+        ("merge", "wt/other", "unfinished Git operation"),
+        ("lock", "wt/other", "unfinished Git operation"),
+    ] {
+        let fx = fixture().await?;
+        let (old, path) = (fx.path("disk/old"), fx.path(target));
+        std::fs::create_dir_all(fx.path("wt"))?;
+        worktree::add(&fx.runner, &fx.mirror, &old, "fleet/old", BASE, P).await?;
+        let admin = fx.mirror.join("worktrees/old");
+        std::fs::write(old.join("README"), "mine")?;
+        match case {
+            "staged" => drop(git(&old, &["add", "README"])?),
+            "commit" => {
+                git(&old, &["checkout", "-q", "--detach"])?;
+                git(&old, &["commit", "-qam", "mine"])?;
+            }
+            "merge" => std::fs::write(admin.join("MERGE_HEAD"), "")?,
+            "lock" => std::fs::write(admin.join("index.lock"), "")?,
+            _ => {}
+        }
+        let (gone, held) = if case == "disk" {
+            ("disk", "off")
+        } else {
+            ("disk/old", "held")
+        };
+        std::fs::rename(fx.path(gone), fx.path(held))?;
+        let added =
+            worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old", P).await;
+        if added.is_ok() || !admin.join("index").exists() {
+            lost.push((case, target));
+            continue;
+        }
+        let error = added.err().context("refused")?.to_string();
+        assert!(error.contains(why) && error.contains("disk/old"), "{error}");
+    }
+    assert!(lost.is_empty(), "the registration must stay: {lost:?}");
     Ok(())
 }
 

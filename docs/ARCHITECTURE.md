@@ -5229,6 +5229,12 @@ updates instead:
   Interrupted create cleanup and missing checkout recovery clear only a
   uniquely matched registration. They recheck its identity, backlink, lock
   and checkout absence under the mirror lock before deleting it.
+  They clear it only if the add never ended (Git's `initializing` lock and no
+  index), or if all of these are true: the parent directory can be read and is
+  on the disk of the project's worktrees; the index equals `HEAD`; a branch or
+  a remote reaches `HEAD`; the registration holds only the files of a settled
+  worktree. Otherwise the create is refused with the path and the reason. Only
+  a person gets the Git command that clears it; others get "Ask the person".
   Recovery is triggered by a git collision, so fresh adds do not scan all
   worktrees. Existing directories and deliberately locked missing worktrees
   are refused with an explanation. Retrying with an existing branch requires

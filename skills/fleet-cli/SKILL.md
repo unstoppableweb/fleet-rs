@@ -969,7 +969,10 @@ To retry debris from an older failed add, run `fleet wt new <project> --slug <sl
 --branch <same-branch>` **without `--base`**: the retained branch is reattached,
 and a missing checkout's stale initialization registration is recovered, even if
 its old path differs. Existing directories and deliberate worktree locks are
-preserved and explained. If a `Failed` worktree still reserves the slug, retry
+preserved and explained. The create is also refused if the missing checkout can
+hold work: its disk is not connected, it has staged files, commits on no branch or
+an open Git operation. Then ask the person; never run Git in Fleet's own copy of
+the repository. If a `Failed` worktree still reserves the slug, retry
 with another `--slug` or use `fleet wt rm <id>` with the ID from the conflict
 to remove the failed worktree, with `--force` if files are left at the path. No manual edits under
 `$FLEET_HOME` are needed. Use one worktree per agent that edits files.

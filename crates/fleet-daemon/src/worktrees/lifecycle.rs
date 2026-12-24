@@ -674,6 +674,7 @@ impl Inner {
                 | GitError::BranchInUse(_)
                 | GitError::BadRef(_)
                 | GitError::InvalidInput(_)
+                | GitError::MissingCheckout { .. }
                 | GitError::PathExists(_)
         );
         if request_error {
@@ -1403,8 +1404,9 @@ impl Inner {
     async fn release_registration(&self, project: &Project, row: &Worktree) {
         if !row.origin.is_attached() && self.owns_dir(project, row).await {
             let mirror = &project.mirror_path;
-            let _guard = self.deps.git.lock_repo(mirror).await;
-            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
+            let guard = self.deps.git.lock_repo(mirror).await;
+            let found = worktree::Registration::missing(&guard, mirror, &row.path, &row.path);
+            if let Ok(admin) = found.await {
                 self.pruner.request(project.id, mirror.clone(), admin);
             }
         }

@@ -562,12 +562,19 @@ impl WorktreeService {
     ) -> ServiceResult<WorktreeEntry> {
         let inner = Arc::clone(&self.inner);
         let key = ledger::ledger_key(lifecycle::KIND_CREATE, ctx);
-        ledger::detached(async move {
+        let created = ledger::detached(async move {
             inner
                 .create(key, origin, project, slug, base_ref, branch, group)
                 .await
+        });
+        created.await.map_err(|mut error| {
+            if let Some(message) = error.for_person.take()
+                && matches!(ctx.caller, Caller::Person)
+            {
+                error.message = message;
+            }
+            error
         })
-        .await
     }
 
     /// Lists a project's groups in navigation order with their member counts.
@@ -1266,6 +1273,24 @@ fn projects_only() -> fleet_protocol::event::SubscriptionFilter {
     }
 }
 
+/// The refusal `text`, with the Git command only in the message for the person:
+/// nobody else runs Git in Fleet's own copy. A quote is not safe to paste.
+fn missing_checkout(text: &str, mirror: &Path, path: &Path) -> ServiceError {
+    let mut person = format!("{text}. If its disk is not connected, connect it");
+    let run = format!(
+        "git --git-dir='{}' worktree remove '{}'",
+        mirror.display(),
+        path.display()
+    );
+    if run.matches('\'').count() == 4 {
+        person += ". If you deleted the folder and need nothing from it, run: ";
+        person += &run;
+    }
+    let mut error = ServiceError::conflict(format!("{text}. Ask the person"));
+    error.for_person = Some(person);
+    error
+}
+
 /// Maps a git failure onto the wire error classes.
 pub(crate) fn map_git(e: GitError) -> ServiceError {
     match e {
@@ -1280,6 +1305,11 @@ pub(crate) fn map_git(e: GitError) -> ServiceError {
         }
         GitError::BadRef(r) => ServiceError::invalid(format!("unknown ref: {r}")),
         GitError::InvalidInput(m) => ServiceError::invalid(m),
+        GitError::MissingCheckout {
+            ref mirror,
+            ref path,
+            ..
+        } => missing_checkout(&e.to_string(), mirror, path),
         e @ GitError::Timeout { .. } => ServiceError::new(ErrorCode::Timeout, e.to_string()),
         other => ServiceError::internal(format!("git: {other}")),
     }
@@ -1318,5 +1348,19 @@ impl Inner {
             row.group = current.group;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quote_in_a_path_leaves_the_command_out() {
+        for (path, command) in [("/a b", true), ("/a'b", false)] {
+            let error = missing_checkout("text", Path::new("/m"), Path::new(path));
+            let person = error.for_person.unwrap_or_default();
+            assert_eq!(person.contains("git --git-dir="), command, "{person}");
+        }
     }
 }

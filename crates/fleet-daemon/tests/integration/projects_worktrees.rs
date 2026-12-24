@@ -2882,6 +2882,34 @@ async fn restart_keeps_files_at_the_path_of_an_interrupted_create() -> TestResul
 }
 
 #[tokio::test]
+async fn restart_keeps_the_index_of_an_offline_interrupted_create() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("offline"));
+    let svc = &env.kernel.worktrees;
+    let created = svc.create(&ctx, project.id, None, None, None).await?;
+    let wt = created.worktree;
+    rewind_create(&env.kernel, "offline", &wt).await?;
+    std::fs::write(wt.path.join("README"), "staged")?;
+    git(&wt.path, &["add", "README"])?;
+    std::fs::write(wt.path.join("README"), "unstaged")?;
+    let offline = wt.path.with_extension("offline");
+    std::fs::rename(&wt.path, &offline)?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    // A create with a chosen name first runs any clean-up that is still owed.
+    let (svc, ctx, slug) = (&kernel.worktrees, Env::ctx(None), Slug::parse("flush"));
+    svc.create(&ctx, project.id, slug, None, None).await?;
+    assert_eq!(
+        git(&offline, &["show", ":README"]).ok().as_deref(),
+        Some("staged"),
+        "the staged version must stay after a restart"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
@@ -3611,6 +3639,30 @@ async fn an_existing_branch_without_a_checkout_is_reattached() -> TestResult {
         0,
         "failed requests leave no rows"
     );
+    Ok(())
+}
+
+/// Only a person gets the Git command for Fleet's own copy.
+#[tokio::test]
+async fn refused_reattach_tells_an_agent_to_ask_the_person() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    std::fs::write(wt.path.join("README"), "mine")?;
+    git(&wt.path, &["add", "README"])?;
+    std::fs::rename(&wt.path, wt.path.with_extension("held"))?;
+    let person = client_ctx(ClientKind::Cli, "fleet", "1");
+    for (ctx, command) in [(Env::ctx(None), false), (person, true)] {
+        let branch = Some(wt.branch.clone());
+        let svc = &env.kernel.worktrees;
+        let refused = svc.create(&ctx, project.id, None, None, branch).await;
+        let error = refused.expect_err("the staged version must stay");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains(&*wt.path.to_string_lossy()));
+        assert_eq!(error.message.contains("git --git-dir="), command);
+        assert_eq!(error.message.contains("Ask the person"), !command);
+        assert_eq!(svc.count(), 1);
+    }
     Ok(())
 }
 
