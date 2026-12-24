@@ -138,7 +138,6 @@ impl super::SessionManager {
                     || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
                     || live.try_autonomy()?.floor != FullAccess
-                    || !live.try_dedicated_root(*root)?
                 {
                     return Ok(None);
                 }
@@ -148,14 +147,16 @@ impl super::SessionManager {
                     None
                 };
                 live.try_with_shown_row(|session| {
+                    let pooled = !managed_mcp && session.harness.kind == HarnessKind::Codex;
                     if !session.state.is_live()
-                        || (managed_mcp && session.harness.kind != HarnessKind::Claude)
+                        || (!pooled && session.harness.kind != HarnessKind::Claude)
+                        || !live.try_matching_root(*root, pooled)?
                         || session.permission_mode != FullAccess
                         || live.mode_edits_pending()
                     {
                         return Ok(None);
                     }
-                    probed.try_with_authority(Some(epoch), || {
+                    probed.try_with_authority(Some((epoch, pooled)), || {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }

@@ -209,6 +209,7 @@ pub struct SpawnProfile {
     #[cfg(unix)]
     install_file: Option<(u64, u64)>,
     mode: PermissionMode,
+    pub(crate) external_origin: bool,
     config_overrides: Vec<(String, String)>,
     env: Vec<(String, Option<String>)>,
     session_assignments: BTreeSet<String>,
@@ -229,6 +230,7 @@ impl SpawnProfile {
             #[cfg(unix)]
             install_file: None,
             mode,
+            external_origin: false,
             config_overrides: canonicalize(config_overrides),
             env: canonicalize_env(env),
             session_assignments: BTreeSet::new(),

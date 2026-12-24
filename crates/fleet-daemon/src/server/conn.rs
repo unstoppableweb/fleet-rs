@@ -1498,6 +1498,7 @@ mod run_mcp {
         kind: HarnessKind,
         driver: FakeDriver,
         next_pid: parking_lot::Mutex<Option<u32>>,
+        last_origin: parking_lot::Mutex<Option<bool>>,
     }
 
     const CALL_SERVER: &str = r"
@@ -1545,6 +1546,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             sink: EventSink,
         ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
             let pid = self.next_pid.lock().take().unwrap_or_else(std::process::id);
+            *self.last_origin.lock() = Some(spec.external_origin);
             spec.on_process.as_ref().unwrap()(pid);
             self.driver.open(spec, sink).await
         }
@@ -1606,6 +1608,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                 kind,
                 driver: FakeDriver::new(FakeConfig::default()),
                 next_pid: parking_lot::Mutex::new(None),
+                last_origin: parking_lot::Mutex::new(None),
             });
             let drivers = DriverRegistry::new().with(driver.clone());
             let supervisor = fleet_proc::Supervisor::new();
@@ -2570,6 +2573,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         .unwrap();
         let sessions = &rig.kernel.sessions;
         assert_eq!(sessions.create(&ctx, request).await.unwrap().id, id);
+        assert_eq!(rig.driver.last_origin.lock().take(), Some(marked));
         assert_eq!(sessions.harness_identities(id).identities, [rig.root]);
         id
     }
@@ -2593,7 +2597,17 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let sessions = &kernel.sessions;
         let read = || kernel.handle(&rig.ctx, github_view(number));
         stub.allow_view();
-        let baseline = read().await;
+        let baseline = Box::pin(queued_reply(
+            Arc::clone(kernel),
+            rig.ctx.clone(),
+            github_view(number),
+            false,
+            false,
+            Some(async { Ok(()) }),
+        ))
+        .await
+        .unwrap()
+        .result;
         if number == 99 {
             assert!(matches!(baseline.unwrap(), ResponseBody::GithubRead(
                 GithubRead::View { fields, .. }) if fields["title"] == "Live view"));
@@ -2635,6 +2649,15 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
         stub.allow_view();
         assert_eq!(read().await.unwrap_err().code, ErrorCode::Unauthorized);
+        if matches!(change, PoolChange::Reopen) {
+            let mut fresh = rig.ctx.clone();
+            fresh.tool_credential_generation = sessions.run_tool_generation(rig.id);
+            stub.allow_view();
+            assert!(matches!(
+                kernel.handle(&fresh, github_view(99)).await,
+                Ok(ResponseBody::GithubRead(GithubRead::View { .. }))
+            ));
+        }
         kernel.shutdown().await;
     }
 

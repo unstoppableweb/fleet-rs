@@ -3481,7 +3481,9 @@ that harness is gone or at its usage limit and costs no model call.
     only one session at a time: the
     permission mode a session opens in is part of the pool key (Codex
     `SpawnProfile`, ACP `PoolKey`), and a process starts out serving one
-    mode. Each pooled process keeps the same sticky floor in the harness. A
+    mode. Codex also keys the pool by origin. An unknown origin counts as
+    external. The process retains that classification until it exits.
+    Each pooled process keeps the same sticky floor in the harness. A
     session lowered below its process's mode (by fleet, or by the agent
     itself) *drains* the process: it takes no new sessions, resumes
     included, and is stopped as soon as its last session leaves, instead of
@@ -5721,12 +5723,12 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   `github_pr_view` method accepts a repository, a positive number and a fixed
   field list. It does not accept a query, endpoint or GitHub credential.
   A local person may read any repository the daemon GitHub account can read.
-  Sessions must be local, with matching credential and dedicated process
+  Sessions must be local, with matching credential and live process
   evidence. Remote, internal and uncertain callers cannot use the method.
   The CLI prints the GitHub login from `viewer.login` on stderr on success.
   Standard output contains only the requested JSON fields and `headRefOid`.
 
-  1. The only permission: the session has full access at admission, and again before the first byte of any answer, also of an error that names the content. This works only in Claude sessions now. Support for Codex and ACP sessions comes later. A delegate follows the rule that main has: its own mode decides, and lowering a parent does not lower a running delegate.
+  1. The session and process must retain full access at admission and before the first byte of any answer, including an error that names content. A delegate uses its own mode. Lowering a parent does not lower a running delegate.
   2. It reads what the daemon GitHub account can read. No limit by repository. The help and the text say this in clear words, with the name of the account in the answer or in the status, so that a person sees whose view it is.
   3. One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
   4. Windows sessions are refused. The local person keeps the path of today.

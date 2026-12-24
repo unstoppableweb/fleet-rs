@@ -699,7 +699,7 @@ async fn open_session_inner(
         let Some(process_bindings) = process_bindings_weak.upgrade() else {
             return;
         };
-        process_bindings.bind(pid);
+        process_bindings.bind_for_open(pid, external_origin);
     });
     let check_open = agent_build.open_check();
     let (select, native_subagents) = match session.select.as_deref() {
@@ -1021,7 +1021,7 @@ async fn open_session_inner(
             // Which process serves the session, so a socket peer under it is
             // known to be this session's (or this pool's) agent.
             if let Some(pid) = handle.os_pid() {
-                process_bindings.bind(pid);
+                process_bindings.bind_for_open(pid, external_origin);
             }
             handle
         }

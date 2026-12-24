@@ -108,23 +108,29 @@ impl ProbedToolCaller<'_> {
     /// Recheck the credential and binding under the final lock, without waiting.
     pub(crate) fn try_with_authority<T>(
         &self,
-        mcp_epoch: Option<u64>,
+        full_access: Option<(u64, bool)>,
         use_authority: impl FnOnce() -> Option<T>,
     ) -> Result<Option<T>, ToolBusy> {
         let inner = self.credentials.inner.try_lock().ok_or(ToolBusy)?;
         let Some(bound) = inner.processes.get(&self.root) else {
             return Ok(None);
         };
-        if let Some(epoch) = mcp_epoch
-            && (bound.len() != 1
-                || inner
-                    .served_ever
-                    .get(&self.root)
-                    .is_none_or(|ids| ids.len() != 1)
-                || inner.floor(self.root) != Some(PermissionMode::FullAccess)
-                || !self.credentials.authority_settled(epoch))
-        {
-            return Ok(None);
+        if let Some((epoch, pooled)) = full_access {
+            let Some(floor) = inner.process_floors.get(&self.root) else {
+                return Ok(None);
+            };
+            if floor.mode != PermissionMode::FullAccess
+                || floor.external_origin
+                || !self.credentials.authority_settled(epoch)
+                || (!pooled
+                    && (bound.len() != 1
+                        || inner
+                            .served_ever
+                            .get(&self.root)
+                            .is_none_or(|ids| ids.len() != 1)))
+            {
+                return Ok(None);
+            }
         }
         let issued = inner.issued.get(&self.session);
         if issued.is_none_or(|entry| entry.generation != self.generation)
@@ -299,6 +305,7 @@ const fn missing_start_liveness(exists: Option<bool>) -> Liveness {
 #[derive(Debug)]
 struct ProcessFloor {
     mode: PermissionMode,
+    external_origin: bool,
     last_binding: u64,
 }
 
@@ -519,6 +526,17 @@ impl Credentials {
         session: SessionId,
         floor: PermissionMode,
     ) -> ProcessGuard {
+        self.register_open(identity, session, floor, false)
+    }
+
+    #[must_use]
+    pub(crate) fn register_open(
+        self: &Arc<Self>,
+        identity: ProcessIdentity,
+        session: SessionId,
+        floor: PermissionMode,
+        external_origin: bool,
+    ) -> ProcessGuard {
         let mut inner = self.inner.lock();
         inner.next_generation += 1;
         let generation = inner.next_generation;
@@ -532,8 +550,10 @@ impl Credentials {
             .entry(identity)
             .or_insert(ProcessFloor {
                 mode: floor,
+                external_origin,
                 last_binding: generation,
             });
+        sticky.external_origin |= external_origin;
         sticky.last_binding = generation;
         if floor.within(sticky.mode) && floor != sticky.mode {
             sticky.mode = floor;

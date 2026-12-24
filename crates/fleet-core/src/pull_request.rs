@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
 
+pub const PR_VIEW_REFUSED: &str = "Fleet cannot verify access for this read, so use `gh` instead.";
+
 pub const PR_VIEW_FIELDS: &[&str] = &[
     "number",
     "state",

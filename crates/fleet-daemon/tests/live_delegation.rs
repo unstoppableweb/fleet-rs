@@ -269,4 +269,147 @@ async fn a_claude_parent_delegates_to_a_codex_child_and_hears_back() {
     kernel.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs authenticated Codex, fleet, jq and FLEET_LIVE_TESTS=1"]
+async fn codex_two_thread_identity() {
+    use fleet_core::event::ToolStatus;
+    use fleet_daemon::server::{Server, ServerOptions};
+    use fleet_protocol::StopScope;
+
+    if !live() {
+        return;
+    }
+    let supervisor = Supervisor::new();
+    let read_only = ModePolicy {
+        approval: fleet_harness_codex::protocol::ApprovalPolicy::Never,
+        sandbox: fleet_harness_codex::protocol::SandboxMode::ReadOnly,
+        network_access: false,
+    };
+    let driver = Arc::new(CodexDriver::with_supervisor(
+        CodexConfig {
+            mode_policies: ModePolicies {
+                ask: read_only,
+                accept_edits: read_only,
+                plan: read_only,
+                full_access: read_only,
+            },
+            ..CodexConfig::default()
+        },
+        supervisor.clone(),
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap().join("fleet");
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.clone()),
+        DaemonConfig {
+            limits: Limits {
+                idle_park_after: Duration::from_hours(1),
+                ..Limits::default()
+            }
+            .into(),
+            ..DaemonConfig::default()
+        },
+        DriverRegistry::new().with(driver.clone()),
+        supervisor,
+    )
+    .await
+    .unwrap();
+    let server = Server::bind(Arc::clone(&kernel), ServerOptions::default())
+        .await
+        .unwrap();
+    let stop = server.stop_token().drop_guard();
+    let task = tokio::spawn(server.run());
+    let sessions = &kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let open = async |name: &str| {
+        let cwd = root.path().join(name);
+        std::fs::create_dir(&cwd).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "harness":{"kind":"codex"}, "cwd":cwd.canonicalize().unwrap(),
+            "model":codex_model(), "permission_mode":"plan", "no_endpoint":true
+        }))
+        .unwrap();
+        sessions.create(&ctx, request).await.unwrap().id
+    };
+    let first = open("first").await;
+    let second = open("second").await;
+    let command = format!(
+        "FLEET_NO_START=1 fleet --home '{}' --json status | jq -er '.caller.session'",
+        home.to_str().unwrap().replace('\'', "'\\''")
+    );
+    let prompt = format!(
+        "Run this exact command once in the shell: {command}\nDo nothing else. Reply only with OK."
+    );
+    let process = sessions.harness_identities(second);
+    assert!(!process.unresolved);
+    assert_eq!(process.identities.len(), 1);
+    let check_pair = async |peer| {
+        assert_ne!(peer, second);
+        let check_process = || {
+            assert_eq!(driver.pool().stats().leased, 2);
+            for id in [peer, second] {
+                let current = sessions.harness_identities(id);
+                assert!(!current.unresolved);
+                assert_eq!(current.identities, process.identities);
+            }
+        };
+        for id in [peer, second] {
+            check_process();
+            let turn = sessions
+                .send_turn(&ctx, id, TurnInput::text(prompt.clone()))
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if sessions.get(id).await.unwrap().state == SessionState::Idle {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            check_process();
+            let page = sessions
+                .transcript(
+                    id,
+                    PageRequest {
+                        limit: 200,
+                        after: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut calls = page.items.iter().filter_map(|item| match &item.body {
+                ItemBody::ToolCall(call) if item.turn == Some(turn) => Some(call),
+                _ => None,
+            });
+            let call = calls.next().expect("expected a fresh shell call");
+            assert!(calls.next().is_none());
+            assert_eq!(call.kind, ToolKind::Execute);
+            assert_eq!(call.status, ToolStatus::Completed);
+            assert!(call.title.contains("fleet --home") && call.title.contains(".caller.session"));
+            let observed = call
+                .output
+                .as_deref()
+                .and_then(|text| text.trim().parse::<fleet_core::SessionId>().ok());
+            assert_eq!(observed, Some(id));
+        }
+    };
+    check_pair(first).await;
+    sessions.park(first).await.unwrap();
+    sessions
+        .resume(&ctx, first, StopScope::Session)
+        .await
+        .unwrap();
+    check_pair(first).await;
+    sessions.park(first).await.unwrap();
+    let fork = sessions.fork(&ctx, first).await.unwrap();
+    assert_ne!(fork.id, first);
+    check_pair(fork.id).await;
+    drop(stop);
+    task.await.unwrap().unwrap();
+}
+
 use ::tempfile as test_tempdir;
