@@ -52,6 +52,8 @@ pub(super) struct Projects {
 
 /// Reads every code workspace under `root`.
 pub(super) fn scan(root: &Path, canonical_root: &Path, notes: &mut Notes) -> Projects {
+    #[cfg(windows)]
+    let _cfg_pass = WindowsGitConfigPass::enter();
     let index: WorkspaceIndex = match read_versioned(
         &root.join("workspaces/index.json"),
         "workspaces/index.json",
@@ -174,6 +176,8 @@ fn workspace_items(
     config: &WorkspaceConfig,
     worktrees: &[ReadyWorktree],
 ) -> Vec<SourceItem> {
+    #[cfg(windows)]
+    let _cfg_pass = WindowsGitConfigPass::enter();
     let org = config
         .owner
         .as_ref()
@@ -336,20 +340,165 @@ fn map_local_disk_err(e: std::io::Error) -> std::io::Error {
 }
 
 #[cfg(windows)]
-fn has_disallowed_git_config(bytes: &[u8]) -> bool {
-    let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let inc = b.windows(8).any(|w| w.eq_ignore_ascii_case(b"[include"));
-    inc || b.windows(8).enumerate().any(|(i, w)| {
-        let ok = w.eq_ignore_ascii_case(b"worktree")
-            && !b
-                .get(i + 8)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'-');
-        let mut j = i;
-        while ok && j > 0 && matches!(b[j - 1], b' ' | b'\t' | b'\r') {
-            j -= 1;
+const GIT_CFG_OUT_LIMIT: usize = 4 * 1024 * 1024;
+#[cfg(windows)]
+const GIT_CFG_CACHE_BYTES_LIMIT: usize = 8 * 1024 * 1024;
+#[cfg(windows)]
+type GitConfigCacheState = (
+    std::collections::HashMap<fleet_core::win_fs::StableFileId, Option<Vec<u8>>>,
+    usize,
+);
+#[cfg(windows)]
+thread_local! {
+    static GIT_CFG_CACHE: std::cell::RefCell<Option<GitConfigCacheState>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static GIT_CFG_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scoped per-pass deduplication guard for Windows Git config checks.
+#[cfg(windows)]
+#[derive(Debug)]
+#[must_use]
+pub struct WindowsGitConfigPass(bool);
+
+#[cfg(windows)]
+impl WindowsGitConfigPass {
+    /// Enters a per-pass cache scope; nested guards reuse the outer scope.
+    pub fn enter() -> Self {
+        Self(GIT_CFG_CACHE.with(|c| {
+            let mut s = c.borrow_mut();
+            s.is_none()
+                .then(|| *s = Some((std::collections::HashMap::new(), 0)))
+                .is_some()
+        }))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsGitConfigPass {
+    fn drop(&mut self) {
+        if self.0 {
+            GIT_CFG_CACHE.with(|c| *c.borrow_mut() = None);
         }
-        ok && (j == 0 || matches!(b[j - 1], b'\n' | b']'))
+    }
+}
+
+#[cfg(windows)]
+fn configure_git_config_check_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("GIT_"))
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    let vars = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GCM_INTERACTIVE", "never"),
+        ("GIT_PAGER", "cat"),
+        ("GIT_EDITOR", "true"),
+        ("LC_ALL", "C"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_COUNT", "0"),
+        ("GIT_CONFIG_GLOBAL", ""),
+    ];
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+}
+
+#[cfg(windows)]
+fn validate_git_config_list(out: &[u8], limit: usize) -> bool {
+    if out.len() > limit || (!out.is_empty() && !out.ends_with(&[0])) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(out) else {
+        return false;
+    };
+    text.strip_suffix('\0').is_none_or(|body| {
+        body.split('\0').all(|rec| {
+            let k = rec.split('\n').next().unwrap_or(rec).to_ascii_lowercase();
+            !k.is_empty()
+                && !matches!(k.as_str(), "core.worktree" | "include" | "includeif")
+                && !k.starts_with("include.")
+                && !k.starts_with("includeif.")
+        })
     })
+}
+
+#[cfg(windows)]
+fn check_git_config_bytes_with(
+    bytes: &[u8],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    limit: usize,
+) -> bool {
+    use std::io::{Read as _, Write as _};
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[cfg(test)]
+    GIT_CFG_SPAWNS.with(|n| n.set(n.get() + 1));
+
+    let mut cmd = Command::new("git");
+    cmd.args(["config", "--file", "-", "--no-includes", "--null", "--list"])
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    configure_git_config_check_env(&mut cmd);
+    let tmp = std::env::temp_dir();
+    if tmp.is_dir() {
+        cmd.current_dir(tmp);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let stop = |c: &mut std::process::Child| {
+        let _ = (c.kill(), c.wait());
+    };
+    let (Some(mut sin), Some(sout)) = (child.stdin.take(), child.stdout.take()) else {
+        stop(&mut child);
+        return false;
+    };
+    let input = bytes.to_vec();
+    let Ok(w) = std::thread::Builder::new().spawn(move || {
+        let _ = sin.write_all(&input);
+    }) else {
+        stop(&mut child);
+        return false;
+    };
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let Ok(r) = std::thread::Builder::new().spawn(move || {
+        let mut out = Vec::new();
+        sout.take(cap).read_to_end(&mut out).map(|_| out)
+    }) else {
+        stop(&mut child);
+        let _ = w.join();
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                stop(&mut child);
+                break None;
+            }
+        }
+    };
+    let _ = w.join();
+    let Ok(Ok(out)) = r.join() else {
+        return false;
+    };
+    status.is_some_and(|s| s.success()) && validate_git_config_list(&out, limit)
 }
 
 #[cfg(windows)]
@@ -357,6 +506,7 @@ fn check_owned_git_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     use fleet_core::win_fs as wf;
     use std::io::{Error, ErrorKind, Read as _};
     let dat = |e: Error| Error::new(ErrorKind::InvalidData, e);
+    let refuse = || Error::new(ErrorKind::InvalidData, WINDOWS_GIT_CONFIG_ERROR);
     let acc = wf::FILE_GENERIC_READ | wf::SYNCHRONIZE;
     let file = match wf::open_file_walk_no_follow(path, acc, wf::SHARE_ALL) {
         Ok(file) => file,
@@ -364,12 +514,33 @@ fn check_owned_git_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(dat(e)),
     };
     wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
+    let id = wf::file_identity(&file)
+        .map_err(dat)?
+        .stable_id()
+        .map_err(dat)?;
+    if let Some(hit) =
+        GIT_CFG_CACHE.with(|c| c.borrow().as_ref().and_then(|(m, _)| m.get(&id).cloned()))
+    {
+        return hit.map_or_else(|| Err(refuse()), |b| Ok(Some(b)));
+    }
     let mut bytes = Vec::new();
     file.take(CONFIG_LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(dat)?;
-    if bytes.len() as u64 > CONFIG_LIMIT || has_disallowed_git_config(&bytes) {
-        return Err(Error::new(ErrorKind::InvalidData, WINDOWS_GIT_CONFIG_ERROR));
+    let ok = bytes.len() as u64 <= CONFIG_LIMIT
+        && check_git_config_bytes_with(&bytes, &[], GIT_CFG_OUT_LIMIT);
+    GIT_CFG_CACHE.with(|c| {
+        if let Some((m, used)) = c.borrow_mut().as_mut() {
+            if !ok {
+                m.insert(id, None);
+            } else if used.saturating_add(bytes.len()) <= GIT_CFG_CACHE_BYTES_LIMIT {
+                *used += bytes.len();
+                m.insert(id, Some(bytes.clone()));
+            }
+        }
+    });
+    if !ok {
+        return Err(refuse());
     }
     Ok(Some(bytes))
 }
@@ -931,7 +1102,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_git_config_byte_rule_matches_real_git_and_checks_owned_files() {
+    fn windows_git_config_stdin_check_matches_real_git_and_caches_per_pass() {
         use std::os::windows::{fs::OpenOptionsExt as _, process::CommandExt as _};
         use std::{fs, io::ErrorKind, process::Command};
         let tmp = tempfile::tempdir().unwrap();
@@ -966,21 +1137,62 @@ mod tests {
         for raw in cases.as_bytes().split(|&ch| ch == 0) {
             fs::write(&pc, raw).unwrap();
             hits += usize::from(git(&pr, &args));
-            assert!(has_disallowed_git_config(raw) && is_dat(&pr));
+            assert!(is_dat(&pr));
         }
         assert_eq!(hits, 13);
         let safe = [
             "[extensions]\nworktreeConfig = true\n",
             "[branch \"x/worktree\"]\nremote = o\n",
+            "# [include]\n[remote \"origin\"]\n\turl = https://example.com/[include]/repo.git\n",
         ];
         for ok in safe {
             fs::write(&pc, ok).unwrap();
-            assert!(!git(&pr, &args) && !has_disallowed_git_config(ok.as_bytes()));
-            assert!(chk(&pr).unwrap().is_some());
+            assert!(!git(&pr, &args) && chk(&pr).unwrap().is_some());
         }
+        fs::write(&pc, "[core\n\tbare = false\n").unwrap();
+        assert!(is_dat(&pr));
+        let (hm, xdg) = (tp.join("hm"), tp.join("xdg"));
+        fs::create_dir_all(xdg.join("git")).unwrap();
+        fs::create_dir_all(&hm).unwrap();
+        fs::write(hm.join(".gitconfig"), "[include]\n\tpath = x\n").unwrap();
+        fs::write(xdg.join("git/config"), "[core]\n\tworktree = x\n").unwrap();
+        let env = [
+            ("HOME", hm.as_os_str()),
+            ("USERPROFILE", hm.as_os_str()),
+            ("XDG_CONFIG_HOME", xdg.as_os_str()),
+        ];
+        assert!(check_git_config_bytes_with(
+            b"[core]\n\tbare = false\n",
+            &env,
+            GIT_CFG_OUT_LIMIT
+        ));
+        let big = format!(
+            "[s]\n{}",
+            "\tk = 0123456789abcdef0123456789abcdef\n".repeat(2000)
+        );
+        assert!(
+            big.len() > 65_536
+                && check_git_config_bytes_with(big.as_bytes(), &[], GIT_CFG_OUT_LIMIT)
+        );
+        assert!(
+            !validate_git_config_list(b"a\n\xff\0", 64)
+                && !validate_git_config_list(b"a\nb", 64)
+                && !validate_git_config_list(b"a\nb\0", 2)
+        );
         let fresh = tp.join("fresh");
         fs::create_dir_all(&fresh).unwrap();
         assert!(git(&fresh, &["init", "-q", "-b", "main"]) && chk(&fresh).unwrap().is_some());
+        {
+            let _pass = WindowsGitConfigPass::enter();
+            let _nested = WindowsGitConfigPass::enter();
+            GIT_CFG_SPAWNS.with(|n| n.set(0));
+            let first = chk(&fresh).unwrap().unwrap();
+            let second = chk(&fresh).unwrap().unwrap();
+            assert!(first == second && !first.is_empty() && is_dat(&pr) && is_dat(&pr));
+            assert_eq!(GIT_CFG_SPAWNS.with(std::cell::Cell::get), 2);
+        }
+        GIT_CFG_SPAWNS.with(|n| n.set(0));
+        assert!(chk(&fresh).is_ok() && GIT_CFG_SPAWNS.with(std::cell::Cell::get) == 1);
         fs::write(&pc, vec![b'#'; 1_048_577]).unwrap();
         assert!(is_dat(&pr));
         fs::write(&pc, "[core]\n\tbare = false\n").unwrap();

@@ -878,6 +878,7 @@ async fn filter_windows_worktrees_with(
 ) -> Vec<WorktreeIntent> {
     let paths: Vec<std::path::PathBuf> = worktrees.iter().map(|wt| wt.path.clone()).collect();
     let checks = tokio::task::spawn_blocking(move || {
+        let _pass = fleet_import::WindowsGitConfigPass::enter();
         paths
             .into_iter()
             .map(|p| crate::projects::resolve_local_checkout(&p, override_drive).map(|(c, _)| c))
