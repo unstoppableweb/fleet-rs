@@ -259,12 +259,28 @@ async fn branch_retry_recovers_a_missing_checkout_at_another_path() -> Result<()
 }
 
 #[tokio::test]
+async fn branch_retry_accepts_empty_folders_below_refs() -> Result<()> {
+    let fx = fixture().await?;
+    let old = add_wt(&fx, "old-bisect").await?;
+    // What a bisect and a rebase with merges leave behind.
+    let refs = fx.mirror.join("worktrees/old-bisect/refs");
+    std::fs::create_dir_all(refs.join("bisect"))?;
+    std::fs::create_dir_all(refs.join("rewritten/deep"))?;
+    std::fs::remove_dir_all(&old)?;
+    let path = fx.path("wt/retry");
+    worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old-bisect", P).await?;
+    assert!(path.join("README").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn reattach_keeps_a_registration_that_still_holds_work() -> Result<()> {
     let rows = [
         ("staged", "wt/other", "staged files"),
         ("staged", "disk/old", "staged files"),
         ("disk", "wt/other", "disk may not be connected"),
         ("commit", "disk/old", "on no branch"),
+        ("refs/worktree/a/b", "wt/other", "refs of its own"),
     ];
     let open = "MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge index.lock modules";
     let open = open
@@ -284,7 +300,11 @@ async fn reattach_keeps_a_registration_that_still_holds_work() -> Result<()> {
                 git(&old, &["commit", "-qam", "mine"])?;
             }
             "disk" => {}
-            file => std::fs::write(admin.join(file), "")?,
+            file => {
+                let file = admin.join(file);
+                std::fs::create_dir_all(file.parent().context("parent")?)?;
+                std::fs::write(file, "")?;
+            }
         }
         let gone = if case == "disk" { "disk" } else { "disk/old" };
         std::fs::rename(fx.path(gone), fx.path("held"))?;
