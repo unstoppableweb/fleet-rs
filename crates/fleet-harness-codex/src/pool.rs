@@ -49,6 +49,7 @@ use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
 use fleet_harness::spi::{OpenCheck, check_admission};
 use parking_lot::Mutex;
 use tokio::sync::{OnceCell, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -115,6 +116,7 @@ async fn wait_for_stop(mut done: StopReceiver) -> StopResult {
 /// has stopped writing rollouts or running tools.
 struct PooledProcess {
     process: Process,
+    identity: Option<ProcIdentity>,
     /// Set when the stop starts; resolves with its result.
     stopped: OnceLock<StopReceiver>,
     /// The stop result, published by the stop task. It exists from the
@@ -165,8 +167,8 @@ impl PooledProcess {
     }
 
     /// The OS identity (pid, start time) of the process, when known.
-    fn identity(&self) -> Option<ProcIdentity> {
-        let pid = self.connection().os_pid()?;
+    fn identity(process: &Process) -> Option<ProcIdentity> {
+        let pid = process.connection.os_pid()?;
         let start_time = fleet_proc::process_start_time(pid)?;
         Some(ProcIdentity { pid, start_time })
     }
@@ -237,6 +239,8 @@ struct QuarantineLog {
     path: PathBuf,
     /// Orders the writes; held while a snapshot is taken and written.
     write: parking_lot::Mutex<()>,
+    /// The queue for `write`: a write that hangs holds one thread, not many.
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A thread whose unload is not confirmed (see [`Lease::quarantine`]).
@@ -409,11 +413,13 @@ impl Lease {
             .pool
             .upgrade()
             .ok_or_else(|| "the process pool is gone".to_owned())?;
+        let asked = Instant::now();
         let lock = Inner::lock_thread(&pool, thread_id, lock_wait).await;
         // The refusal goes in whatever happens next: on the fallback path the
         // caller retires the process, and no open may load the thread before
         // that stop is confirmed.
-        let (token, durable) = pool.quarantine(&self.release, &self.process, thread_id, cause);
+        let token = pool.quarantine(&self.release, &self.process, thread_id, cause);
+        let write = pool.persist_soon(asked);
         let quarantine = Quarantine {
             pool: Weak::clone(&self.release.pool),
             thread_id: thread_id.to_owned(),
@@ -421,6 +427,17 @@ impl Lease {
             process: Arc::clone(&self.process),
             profile: Arc::clone(&self.release.profile),
             slot: self.release.slot,
+        };
+        let durable = match write {
+            None => Ok(()),
+            Some(_) if self.process.identity.is_none() => {
+                Err("the app-server's process identity could not be read".to_owned())
+            }
+            Some(write) => match tokio::time::timeout_at(asked + lock_wait, write).await {
+                Ok(Ok(Err(err))) => Err(format!("the quarantine log could not be written: {err}")),
+                // A late write goes on; `Pool::expect_gone` refuses after a restart.
+                _ => Ok(()),
+            },
         };
         let why = match (&lock, durable) {
             (Ok(_), Ok(())) => return Ok(quarantine),
@@ -744,6 +761,7 @@ impl Pool {
             inner.log = Some(QuarantineLog {
                 path,
                 write: parking_lot::Mutex::new(()),
+                turn: Arc::default(),
             });
         }
         // Drops the entries of processes that are gone. Not written while
@@ -826,6 +844,7 @@ impl Pool {
                             .map(|process| {
                                 inner.spawned_total.fetch_add(1, Ordering::Relaxed);
                                 Arc::new(PooledProcess {
+                                    identity: PooledProcess::identity(&process),
                                     process,
                                     stopped: OnceLock::new(),
                                     stop_result: watch::channel(None).0,
@@ -1058,8 +1077,8 @@ impl Pool {
                     state.swept.len() != before
                 };
                 // Removed from the log only now, after each exit is confirmed.
-                if changed && let Err(err) = self.inner.persist() {
-                    warn!(%err, "could not write the codex quarantine log");
+                if changed {
+                    self.inner.persist_soon(Instant::now());
                 }
                 if gone.len() == swept.len() && !unknown {
                     continue;
@@ -1275,10 +1294,31 @@ impl Inner {
         write_atomically(&log.path, &file)
     }
 
+    /// Runs [`Self::persist`] on a blocking thread, one at a time, also when
+    /// the handle is dropped. `None` without a log. Each write takes its
+    /// content when it starts, so the last one writes the newest.
+    fn persist_soon(self: &Arc<Self>, asked: Instant) -> Option<JoinHandle<std::io::Result<()>>> {
+        let turn = Arc::clone(&self.log.as_ref()?.turn);
+        let pool = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let turn = turn.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let started = Instant::now();
+                let written = pool.persist();
+                let (wait, write) = (started - asked, started.elapsed());
+                tracing::info!(?wait, ?write, "codex quarantine log write");
+                if let Err(err) = &written {
+                    warn!(%err, "could not write the codex quarantine log");
+                }
+                written
+            })
+            .await?
+        }))
+    }
+
     /// Marks the lease's slot draining and records the quarantine, always.
-    /// Returns the entry's token, and an error when the quarantine is not
-    /// durable (with a log: an unknown process identity, or a failed write).
-    /// The entry stays in memory either way: on that error the caller
+    /// Returns the entry's token. If the quarantine is not durable, the caller
     /// retires the process, and the entry refuses the thread until the stop
     /// is confirmed.
     fn quarantine(
@@ -1287,8 +1327,8 @@ impl Inner {
         process: &Arc<PooledProcess>,
         thread_id: &str,
         cause: &str,
-    ) -> (u64, Result<(), String>) {
-        let identity = process.identity();
+    ) -> u64 {
+        let identity = process.identity;
         let token = self.next_quarantine.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock();
         if let Some(slot) = state
@@ -1298,17 +1338,21 @@ impl Inner {
             && !slot.draining
         {
             slot.draining = true;
+            drop(state);
             warn!(
-                slot = slot.id,
+                slot = release.slot,
                 leased = process.leased.load(Ordering::Relaxed),
                 thread = thread_id,
                 cause,
                 "codex app-server draining: a thread unload was not confirmed; its running turns continue"
             );
+        } else {
+            drop(state);
         }
         // An earlier entry for this thread can only be one whose stop was not
         // confirmed (an open waits for any other); the newer process wins.
-        state.quarantined.insert(
+        // It is dropped without the lock: that may stop its process.
+        let _older = self.state.lock().quarantined.insert(
             thread_id.to_owned(),
             Quarantined {
                 token,
@@ -1317,25 +1361,12 @@ impl Inner {
                 gone: watch::channel(()).0,
             },
         );
-        drop(state);
-        if self.log.is_some() && identity.is_none() {
-            return (
-                token,
-                Err("the app-server's process identity could not be read".to_owned()),
-            );
-        }
-        if let Err(err) = self.persist() {
-            return (
-                token,
-                Err(format!("the quarantine log could not be written: {err}")),
-            );
-        }
-        (token, Ok(()))
+        token
     }
 
     /// Ends the quarantine `token` of `thread_id`, if it is still the current
     /// one. Dropping the entry wakes its waiters.
-    fn unquarantine(&self, thread_id: &str, token: u64) {
+    fn unquarantine(self: &Arc<Self>, thread_id: &str, token: u64) {
         let removed = {
             let mut state = self.state.lock();
             match state.quarantined.get(thread_id) {
@@ -1344,22 +1375,18 @@ impl Inner {
             }
         };
         // A failed write keeps the entry in the file: more refusal, not less.
-        if removed.is_some()
-            && let Err(err) = self.persist()
-        {
-            warn!(%err, "could not write the codex quarantine log");
+        if removed.is_some() {
+            self.persist_soon(Instant::now());
         }
         // Dropped outside the lock: it may drop the last process handle.
         drop(removed);
     }
 
     /// Forgets an inherited quarantine whose old process is gone.
-    fn forget_inherited(&self, thread_id: &str) {
+    fn forget_inherited(self: &Arc<Self>, thread_id: &str) {
         let removed = self.state.lock().inherited.remove(thread_id);
-        if removed.is_some()
-            && let Err(err) = self.persist()
-        {
-            warn!(%err, "could not write the codex quarantine log");
+        if removed.is_some() {
+            self.persist_soon(Instant::now());
         }
     }
 

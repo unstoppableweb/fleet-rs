@@ -24,11 +24,12 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::CodexDriver;
 use crate::connection::tests::Server;
-use crate::connection::{Connection, ConnectionConfig};
+use crate::connection::{Connection, ConnectionConfig, ExitProbe};
 use crate::driver::CodexConfig;
 use crate::error::CodexError;
 use crate::framing::LineReader;
 use crate::plan_mode::{DEFAULT_MODE_DEVELOPER_INSTRUCTIONS, ProposalMode};
+use crate::pool::tests::{OwnPid, hold_log};
 use crate::process::{Connector, Process, ProcessControl, SpawnProfile};
 
 #[derive(Debug)]
@@ -80,6 +81,7 @@ struct ChannelConnector {
     stop_fails: Arc<AtomicBool>,
     home_reply: parking_lot::Mutex<HomeReply>,
     user_agent: parking_lot::Mutex<&'static str>,
+    own_pid: AtomicBool,
 }
 
 #[async_trait]
@@ -110,8 +112,10 @@ impl Connector for ChannelConnector {
             HomeReply::Missing => None,
             HomeReply::Explicit(home) => Some(home.as_str()),
         };
+        let own_pid = self.own_pid.load(Ordering::SeqCst);
+        let probe = own_pid.then(|| Arc::new(OwnPid) as Arc<dyn ExitProbe>);
         let (connection, ()) = tokio::join!(
-            async { Connection::connect(cr, cw, cfg, None).await },
+            async { Connection::connect(cr, cw, cfg, probe).await },
             server.handshake_with_home(reported_home)
         );
         let connection = connection?;
@@ -167,6 +171,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         stop_fails: Arc::default(),
         home_reply: parking_lot::Mutex::new(HomeReply::default()),
         user_agent: parking_lot::Mutex::new("fake/0.144.0"),
+        own_pid: AtomicBool::new(false),
     });
     let driver = CodexDriver::with_connector(cfg, Arc::clone(&connector) as Arc<dyn Connector>);
     Rig {
@@ -2795,6 +2800,29 @@ async fn a_quarantined_thread_reports_unconfirmed_exit_while_its_process_stays_l
         HarnessEvent::UnconfirmedExit { error: None }
     );
     assert_eq!(rig.driver.pool().stats().leased, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_session_exits_while_the_quarantine_log_write_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(CodexConfig {
+        quarantine_log: Some(dir.path().join("log.json")),
+        ..test_config()
+    });
+    rig.connector.own_pid.store(true, Ordering::SeqCst);
+    let mut server = None;
+    let mut target = rig.open(&mut server, spec(), "th-1").await;
+    let _sibling = rig.open(&mut server, spec(), "th-2").await;
+    let _hung = hold_log(rig.driver.pool()).await;
+    target.session.close(CloseMode::Stop).await.unwrap();
+    server.as_mut().unwrap().expect("thread/archive").await;
+    // `next` waits for 5 s at most.
+    let exit = HarnessEvent::UnconfirmedExit { error: None };
+    assert_eq!(next(&mut target.events).await, exit);
+    let pool = rig.driver.pool();
+    let resume = pool.await_release("th-1", Duration::from_secs(1)).await;
+    assert!(matches!(resume, Err(CodexError::Quarantined(_))));
+    assert_eq!(pool.stats().processes, 1);
 }
 
 #[tokio::test]

@@ -483,7 +483,10 @@ daemon restart without a persisted counter or deleted-child records.
     write retires the process, and the thread stays refused (in memory) until
     that stop is confirmed, so no waiting open loads it in between; a log that cannot be read refuses every load
     of an existing Codex thread (retryable `unavailable`) and is not written
-    over until it is repaired or removed; a process whose existence cannot
+    over until it is repaired or removed; a log write that takes longer
+    goes on without the session, and its failure is only logged: memory refuses
+    the thread in this run, and the sweep's survivors do in the next one; a
+    process whose existence cannot
     be read counts as alive; and a quarantined thread whose route is lost
     while the connection is open retires its process. A closed connection, or an unconfirmed unload while Codex has not
     confirmed the session's own turn over (by `turn/completed`; a watchdog end

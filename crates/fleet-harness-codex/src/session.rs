@@ -113,6 +113,7 @@ const ARCHIVE_RETRY_PAUSE: Duration = Duration::from_secs(5);
 /// Longest a teardown waits for the thread's open lock before it quarantines
 /// (see [`Lease::quarantine`]); after it, it retires. Small, so the three
 /// teardown steps, this wait and the stop ladder stay below the 16 s grace.
+/// A quarantine log write that is not done by then goes on without the session.
 const QUARANTINE_LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// A process that drains for longer than this after a quarantine is logged

@@ -48,7 +48,7 @@ pub(crate) struct FakeConnector {
 }
 
 /// Reports this test process's pid (see [`FakeConnector::own_pid`]).
-struct OwnPid;
+pub(crate) struct OwnPid;
 
 #[async_trait]
 impl crate::connection::ExitProbe for OwnPid {
@@ -96,6 +96,13 @@ impl Connector for FakeConnector {
             }),
         })
     }
+}
+
+/// Holds the queue of the log writes, after the ones asked for so far.
+pub(crate) async fn hold_log(pool: &Pool) -> tokio::sync::OwnedMutexGuard<()> {
+    tokio::task::yield_now().await;
+    let turn = Arc::clone(&pool.inner.log.as_ref().unwrap().turn);
+    turn.lock_owned().await
 }
 
 fn profile(tag: &str) -> SpawnProfile {
@@ -953,6 +960,37 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
 }
 
 #[tokio::test]
+async fn a_late_log_write_has_the_newest_content_and_its_failure_stops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("codex-quarantine.json");
+    let connector = Arc::new(FakeConnector {
+        own_pid: true,
+        ..FakeConnector::default()
+    });
+    let pool = Pool::with_quarantine_log(
+        Arc::clone(&connector) as Arc<dyn Connector>,
+        PoolConfig::default(),
+        path.clone(),
+    );
+    let lease = pool.acquire(&profile("a")).await.unwrap();
+    let late = async |thread| lease.quarantine(thread, "", Duration::ZERO).await.unwrap();
+    let hung = hold_log(&pool).await;
+    late("th-1").await.clear();
+    let _second = late("th-2").await;
+    drop(hung);
+    let hung = hold_log(&pool).await;
+    let logged = std::fs::read_to_string(&path).unwrap();
+    assert!(logged.contains("th-2") && !logged.contains("th-1"));
+    // The next write fails after its session has left.
+    let _third = late("th-3").await;
+    std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+    drop(hung);
+    drop(hold_log(&pool).await);
+    assert_eq!(pool.stats().quarantined, 2);
+    assert_eq!(connector.shutdowns.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn with_a_log_an_unsafe_quarantine_is_refused_so_the_caller_retires() {
     let dir = tempfile::tempdir().unwrap();
     // No process identity: the record could not be checked after a restart.
@@ -1231,6 +1269,7 @@ async fn swept_app_servers_stay_refused_across_a_second_restart_until_they_exit(
         .await
         .unwrap();
     reaper.join().unwrap().unwrap();
+    drop(hold_log(&second).await);
     let logged: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(logged["swept"], serde_json::json!([]));
 }
