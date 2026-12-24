@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use common::{add_wt, commit_file, fake_git, fixture, git, test_runner_with};
+use fleet_git::reuse::{Reset, reset};
 use fleet_git::{GitError, Priority, worktree};
 
 const P: Priority = Priority::Interactive;
@@ -611,5 +612,24 @@ exec git "$@"
         .is_err(),
         "a tip lookup failure must not leave the new branch behind"
     );
+    Ok(())
+}
+
+/// A retry may reset the checkout, and what has the name of a kept root stays.
+#[tokio::test]
+async fn a_reset_keeps_a_file_a_link_and_an_empty_folder_with_a_kept_name() -> Result<()> {
+    let fx = fixture().await?;
+    for kind in ["file", "link", "folder"] {
+        let path = add_wt(&fx, kind).await?;
+        let kept = path.join("target");
+        match kind {
+            "file" => std::fs::write(&kept, "mine")?,
+            "link" => std::os::unix::fs::symlink("nowhere", &kept)?,
+            _ => std::fs::create_dir(&kept)?,
+        }
+        let (branch, keep) = (format!("fleet/{kind}"), ["target".into()]);
+        reset(&fx.runner, &fx.mirror, &path, &branch, &keep, Reset::Again).await?;
+        assert!(kept.symlink_metadata().is_ok(), "the {kind} must stay");
+    }
     Ok(())
 }

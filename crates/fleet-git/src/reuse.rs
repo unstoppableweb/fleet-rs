@@ -204,15 +204,11 @@ pub async fn reset_locked(
         )
         .await?;
 
-    let mut clean_args = vec![
-        OsString::from("clean"),
-        OsString::from("-ffdx"),
-        OsString::from("-e"),
-        OsString::from("/target/"),
-    ];
+    let mut clean_args = vec![OsString::from("clean"), OsString::from("-ffdx")];
     for root in keep {
         let root = root.trim_matches('/');
-        if root.is_empty() || root == "target" {
+        // The checks ask the same function, so all agree on what stays.
+        if !is_inside_kept_root(root.as_bytes(), keep) {
             continue;
         }
         clean_args.push(OsString::from("-e"));

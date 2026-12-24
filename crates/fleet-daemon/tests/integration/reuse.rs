@@ -334,11 +334,8 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
         assert_eq!(std::fs::read_to_string(path.join(file))?, "late\n");
     }
     assert_eq!(std::fs::read(path.join("scratch.log"))?, b"ignored");
-    let mut rows = svc
-        .list(Some(project.id), PageRequest::default())
-        .await?
-        .items;
-    let failed = rows.pop().ok_or("failed reuse")?.worktree;
+    let rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let failed = rows.items[0].worktree.clone();
     assert!(matches!(failed.state, WorktreeState::Failed { .. }));
     for case in ["new.txt", "scratch.log", "README", "git branch <name>"] {
         clean_up(path)?;
@@ -364,7 +361,7 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     Ok(())
 }
 
-/// The removal of a reused worktree was interrupted: that is no failed reuse.
+/// A removal after a failed reuse was interrupted: that ends each retry.
 #[tokio::test]
 async fn reuse_refuses_a_row_that_failed_in_another_way() -> TestResult {
     let env = Env::new(false, false).await?;
@@ -373,10 +370,12 @@ async fn reuse_refuses_a_row_that_failed_in_another_way() -> TestResult {
     let svc = &env.kernel.worktrees;
     svc.recycle(old.id, true, false).await?;
     let first = reuse_request(project.id, Some(old.id), "first");
-    let mut wt = svc
-        .reuse(&Env::ctx(), reuse_origin(), first)
-        .await?
-        .worktree;
+    let lock = git_admin(&old.path)?.join("index.lock");
+    std::fs::write(&lock, "")?;
+    assert!(svc.reuse(&Env::ctx(), reuse_origin(), first).await.is_err());
+    std::fs::remove_file(lock)?;
+    let rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let mut wt = rows.items[0].worktree.clone();
     for file in ["README", "scratch.log"] {
         std::fs::write(wt.path.join(file), "mine")?;
     }

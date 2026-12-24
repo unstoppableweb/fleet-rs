@@ -219,15 +219,8 @@ impl Inner {
                 return Ok(Some((claim, row)));
             }
             if let WorktreeState::Failed { reason } = &row.state {
-                let id = OperationId::from_uuid(row.id.as_uuid());
-                let store = &self.deps.store;
-                let op = store.read(move |conn| fleet_store::operations::get(conn, id));
-                let retry = op.await?.is_some_and(|op| {
-                    op.kind == KIND
-                        && op.state != OperationState::Succeeded
-                        && ledger::recorded_id(&op, "new") == Some(row.id)
-                });
-                if !retry {
+                // Only `fail_reuse` marks a failed row; each other failure ends it.
+                if row.recyclable_since.is_none() {
                     let path = row.path.display();
                     return Err(ServiceError::conflict(format!(
                         "{path} did not fail in a reuse: {reason}. Look into it first: \
@@ -521,8 +514,7 @@ impl Inner {
         origin.reused_from = Some(old.id);
         origin.reused_branch = Some(old.branch.clone());
         let mut row = Worktree {
-            // A retry finds the operation of a failed reuse by this id.
-            id: WorktreeId::from_uuid(op_id.as_uuid()),
+            id: WorktreeId::new(),
             branch: branch.clone(),
             base_ref,
             base_branch,
@@ -849,6 +841,7 @@ impl Inner {
             state: WorktreeState::Failed {
                 reason: error.message.clone(),
             },
+            recyclable_since: Some(op.updated_at),
             ..row.clone()
         };
         let _order = self.order_lock(row.project_id).await;

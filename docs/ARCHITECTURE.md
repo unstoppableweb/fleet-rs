@@ -5435,7 +5435,7 @@ updates instead:
   6. One store batch writes the durable intent (an operation:
      `{old, new, path, branch, base_oid, keep}`), deletes the old row and
      inserts the new one. The new row has the same project, slug, path and
-     rank, the id of the operation, a new branch, base and label, `Creating{op}`, and
+     rank, a new id, branch, base and label, `Creating{op}`, and
      `created_by.kind: reuse` with `reused_from`. `WorktreeRemoved(old)` then
      `WorktreeUpserted(new)`.
   7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
@@ -5447,7 +5447,7 @@ updates instead:
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with
      force, so that Git refuses to overwrite a later edit),
-     `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
+     `clean -ffdx -e /target [-e /<keep>…]`, then `status --ignored` must
      show only the kept paths.
   8. `Ready`.
 
@@ -5466,7 +5466,8 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`. A retry by name needs a recorded reuse that did not succeed; any
+  `Failed`. A retry by name needs the mark of a failed reuse
+  (`recyclable_since`); a failed or interrupted removal ends it. Any
   other `Failed` row needs force. Nobody can tell the rest of an interrupted
   reset from new work, so recovery and retry refuse each changed, untracked or
   ignored file outside the kept roots, and commits of a detached `HEAD` on no
@@ -5478,6 +5479,7 @@ updates instead:
   state. A project can keep more top-level caches with `Project.reuse.keep`,
   e.g. `references/` or `node_modules/` (≤ 16 relative paths, no `..`,
   never `.git`).
+  An ignored file that a program writes while Fleet stops it goes away, too.
 
   **Warm pool and pruning:** `Project.reuse.warm_pool = N` is a hint, never a
   deletion. Fleet removes nothing for it. `worktree_hints` (one read of the

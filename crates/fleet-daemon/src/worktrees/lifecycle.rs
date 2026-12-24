@@ -1132,7 +1132,9 @@ impl Inner {
         reason: String,
         leave_group: bool,
     ) {
-        self.settle_row(row, WorktreeState::Failed { reason }, leave_group)
+        let mut row = row.clone();
+        row.recyclable_since = None; // no retry of a failed reuse
+        self.settle_row(&row, WorktreeState::Failed { reason }, leave_group)
             .await;
     }
 
