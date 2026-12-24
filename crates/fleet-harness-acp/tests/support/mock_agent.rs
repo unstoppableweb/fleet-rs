@@ -714,8 +714,10 @@ async fn main() -> Result<()> {
             async move |req: SetSessionConfigOptionRequest, responder, cx| {
                 log(&format!("set_config {}", req.config_id));
                 if flag("MOCK_SET_CONFIG_FAILS") {
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::internal_error());
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        "synthetic-settings-private-marker",
+                    ));
                 }
                 // `MOCK_CONFIG_DELAY_MS=<n>`: the change takes, and is
                 // answered, only after `n` ms.
