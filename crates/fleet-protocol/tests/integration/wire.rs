@@ -2161,15 +2161,18 @@ fn golden_json_handshake() {
             remote: None,
         }))
     );
-    insta::assert_snapshot!(
-        "welcome",
-        json(&ServerMessage::Welcome(Welcome {
-            protocol: 1,
-            epoch: Epoch(3),
-            daemon: daemon_info(),
-            manifest: Manifest::current(),
-        }))
-    );
+    // Sorted, one name per line: changes that add different names merge cleanly.
+    let mut manifest = Manifest::current();
+    manifest.methods.sort_unstable();
+    manifest.events.sort_unstable();
+    manifest.features.sort_unstable();
+    let welcome = ServerMessage::Welcome(Welcome {
+        protocol: 1,
+        epoch: Epoch(3),
+        daemon: daemon_info(),
+        manifest,
+    });
+    insta::assert_snapshot!("welcome", serde_json::to_string_pretty(&welcome).unwrap());
 }
 
 #[test]
