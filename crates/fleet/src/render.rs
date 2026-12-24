@@ -554,8 +554,18 @@ pub(crate) fn approval(
     let warnings = shown.warnings.lines();
     let warnings = warnings.filter(|line| !line.starts_with("Not shown before: "));
     let warnings: String = warnings.map(|line| marked('!', line, width)).collect();
+    // Fields with a short, plain value share a row. All others have their own.
+    let short = |line: &&str| {
+        let word = |ch: char| ch.is_ascii_alphanumeric() || "_-.".contains(ch);
+        let field = line.split_once(": ").filter(|_| line.len() <= 40);
+        field.is_some_and(|(key, value)| {
+            (key.to_owned() + value.trim_matches('"')).chars().all(word)
+        })
+    };
+    let (short, long): (Vec<_>, Vec<_>) = shown.fields.lines().partition(short);
+    let (short, long) = (short.join(", "), long.join("\n"));
     let agent = std::iter::once(&tool).chain(&shown.plan);
-    let agent = agent.chain([&shown.targets, &shown.main, &shown.fields]);
+    let agent = agent.chain([&shown.targets, &shown.main, &short, &long]);
     let agent = agent.flat_map(|text| text.lines());
     let agent: String = agent.map(|line| marked('|', line, width)).collect();
     // The warnings stand where a person sees them: first if rows can be cut, else at the choices.
@@ -1114,6 +1124,8 @@ mod tests {
             ["Bash", {"command": "x".repeat(2000), "cwd": "/w"},
                 "x\n  Not shown: 17 rows\n  No approve command: this text is not complete. All of it: fleet session show ", false, true],
             ["future", {"text": "x".repeat(500)}, "x\"\n  Allow once ", true, true],
+            ["shell", {"command": "ls", "id": "a".repeat(50), "kind": "command", "networkApprovalContext": null, "reason": "a b"},
+                "\n  | kind: \"command\", networkApprovalContext: null\n  | id: \"aaa", true, true],
             ["apply_patch", {"changes": files(1)}, "\"diff\":\"+a\"", true, true],
             ["apply_patch", {"changes": files(2000)}, "fleet --json ", false, false],
             ["acp", {"! Not shown": "a", "preview": "b"}, "only a part of this request. Look at the files", false, false],

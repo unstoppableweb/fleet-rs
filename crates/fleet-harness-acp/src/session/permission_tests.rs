@@ -2142,6 +2142,22 @@ async fn regression_manual_move_keeps_announced_input_when_omitted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_request_says_that_the_words_of_a_choice_are_cut() {
+    run_in_mode(PermissionMode::Ask, async |peer| {
+        peer.announce(TOOL, "write_file").await;
+        for (id, size) in [(1, MAX_LABEL_BYTES), (2, MAX_LABEL_BYTES + 1)] {
+            let options = json!([{"optionId":"allow","name":"a".repeat(size),"kind":"allow_once"},
+                {"optionId":"deny","name":"Deny","kind":"reject_once"}]);
+            peer.ask_with_options(id, TOOL, &options);
+            let card = peer.manual(id, None).await;
+            assert!(matches!(card.subject, ApprovalSubject::Tool { input, .. }
+                if input["! Not shown"].is_null() == (id == 1)));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn regression_ask_does_not_report_automatic_approval_limits() {
     run_in_mode(PermissionMode::Ask, async |peer| {
         peer.announce(TOOL, "write_file").await;

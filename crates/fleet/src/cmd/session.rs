@@ -2072,19 +2072,16 @@ fn answers_of(
     for raw in &args.choices {
         let (q, value) = keyed(questions, raw, "--choice")?;
         let Some(label) = q.option_label(value) else {
-            let options: Vec<String> = q
-                .options()
-                .iter()
-                .enumerate()
-                .map(|(i, o)| format!("{}) {}", i + 1, o.label))
-                .collect();
-            if options.is_empty() {
-                bail!("question {} has no options; answer it with --text", q.id);
+            if q.options().is_empty() {
+                bail!(
+                    "question {} has no options; answer it with --text",
+                    at(q) + 1
+                );
             }
             bail!(
-                "question {} has no option `{value}`; options: {}",
-                q.id,
-                options.join(", ")
+                "question {} has no option `{value}`; see `fleet session show {}`",
+                at(q) + 1,
+                args.session
             );
         };
         let slot = &mut replies[at(q)].chosen;
@@ -2280,21 +2277,10 @@ fn decide(
             note("the agent offers no choice to deny; cancelling the request");
             return Ok(Decision::Cancelled);
         }
-        let choices: Vec<String> = found
-            .options
-            .iter()
-            .map(|o| format!("{} ({:?})", o.id, o.effect))
-            .collect();
-        match &args.option {
-            Some(id) => bail!(
-                "request {request} has no option `{id}`; options: {}",
-                choices.join(", ")
-            ),
-            None => bail!(
-                "request {request} has no option to {verb}; options: {}",
-                choices.join(", ")
-            ),
-        }
+        bail!(
+            "request {request} has no such option to {verb}; see `fleet session show {}`",
+            args.session
+        );
     };
     check_direction(option.effect, allow, &option.id)?;
     Ok(Decision::Selected {
@@ -2737,11 +2723,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_options_list_the_choices() {
+    fn an_unknown_option_names_the_command_that_lists_them() {
         let req = request();
         let error = decide(true, Some(&req), &args(Some("maybe")), req.id).unwrap_err();
         let text = error.to_string();
-        assert!(text.contains("allow") && text.contains("deny"), "{text}");
+        assert!(
+            text.contains("session show") && !text.contains("allow"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2842,7 +2831,7 @@ mod tests {
         .unwrap();
         assert_eq!(out[1].reply, Reply::skipped());
         assert_eq!(out[2].reply, Reply::skipped());
-        // Several questions need the question named; a wrong option says the options.
+        // Several questions need the question named; a wrong option does not repeat the agent's text.
         let err = answers_of(
             &qs,
             &answer_args(&["Venus"], &[], &[], false),
@@ -2856,7 +2845,7 @@ mod tests {
             &mut no_stdin,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("2) Mercury"), "{err}");
+        assert!(!err.to_string().contains("Mercury"), "{err}");
         // A lone question needs no name; `=` in the text is kept.
         let one = &qs[2..];
         let out = answers_of(one, &answer_args(&[], &["a=b"], &[], false), &mut no_stdin).unwrap();
