@@ -73,7 +73,7 @@ async fn open_kernel(config: DaemonConfig) -> (TempDir, Paths, Arc<Kernel>) {
     #[cfg(windows)]
     let supervisor = Supervisor::with_outer_job(
         fleet_proc::SupervisorConfig::default(),
-        fleet_proc::create_agents_job().expect("agents job"),
+        fleet_proc::create_anonymous_job().expect("agents job"),
     );
     #[cfg(not(windows))]
     let supervisor = Supervisor::new();
