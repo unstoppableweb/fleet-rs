@@ -18280,7 +18280,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 assert_eq!(retry_owner(&rig, parent).await.key.generation, Some(1));
                 rig.finish(parent, sibling).await;
                 assert_eq!(inner.deliver_now(parent).await, Some(Delivery::Delivered));
-                assert!(unresolved(store.clone()).await.is_empty());
+                assert_eq!(unresolved(store.clone()).await, [] as [GenerationId; 0]);
                 for report in expected {
                     let receipt = accepted_test_report(store, report).await.unwrap();
                     assert_ne!(receipt.target.turn, turn);
@@ -18406,7 +18406,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                     );
                     assert_eq!((stats.running, stats.active), (1, 1));
                     assert_eq!(reports, [] as [fleet_store::broker_delivery::Generation; 0]);
-                    assert!(available.is_empty());
+                    assert_eq!(available, [] as [GenerationId; 0]);
                     return;
                 }
                 assert_eq!(available, expected);
